@@ -35,6 +35,11 @@ fn taken(tried: Result<(), TryLockError>) -> std::io::Result<bool> {
 }
 
 impl Admission {
+    /// The lock for a process this one starts: it stays taken until both have let go.
+    pub fn share(&self) -> std::io::Result<File> {
+        self._lock.try_clone()
+    }
+
     /// Waits up to `at_most`. With `priority`, other plans' ticks let this one go first, as
     /// `--admission-priority-plan` does. `None` when the lock stayed taken.
     pub async fn acquire(

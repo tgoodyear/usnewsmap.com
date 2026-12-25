@@ -42,6 +42,10 @@ impl StatusPage {
         })
     }
 
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     pub async fn read(&self) -> anyhow::Result<Apps> {
         let mut response = self
             .http

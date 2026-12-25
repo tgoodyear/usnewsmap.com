@@ -24,7 +24,7 @@ fn pages(names: &[&str]) -> Vec<String> {
 }
 
 /// An empty ledger, open in this mode.
-async fn opened(mode: Mode) -> Option<Db> {
+pub(crate) async fn opened(mode: Mode) -> Option<Db> {
     let db = Db::new(&location()?).unwrap();
     let restore_no = restore::close(&db).await.unwrap().restore_no;
     let empty = format!(r#"{{"restore_no":{restore_no},"pages":[],"charges":[]}}"#);
@@ -35,7 +35,7 @@ async fn opened(mode: Mode) -> Option<Db> {
     Some(db)
 }
 
-async fn sql(db: &Db, statement: &str) {
+pub(crate) async fn sql(db: &Db, statement: &str) {
     db.transaction(async |t| Ok(t.batch_execute(statement).await?))
         .await
         .unwrap();

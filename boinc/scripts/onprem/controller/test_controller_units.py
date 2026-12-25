@@ -26,7 +26,7 @@ TIMER = HERE / "usnm-boinc-priority-controller@.timer"
 LEASE_BREAK_UNIT = HERE / "usnm-boinc-controller-lease-break.service"
 LEASE_BREAK = HERE / "break-stale-lease.sh"
 RUST_UNITS = [HERE / "usnm-controller-schedule.service", HERE / "usnm-controller-refill.service",
-              HERE / "usnm-controller-hold.service"]
+              HERE / "usnm-controller-refill-live.service", HERE / "usnm-controller-hold.service"]
 LOCK = "/run/usnm-boinc-controller-tick.lock"
 sys.path.insert(0, str(ONPREM.parent))
 import feed_collect  # noqa: E402
@@ -260,7 +260,15 @@ class UnitFiles(unittest.TestCase):
                 self.assertEqual(unit["Install"]["WantedBy"], ["multi-user.target"])
                 [start] = service["ExecStart"]
                 self.assertTrue(start.startswith("/usr/local/bin/usnm-controller "), start)
-                self.assertEqual("refill" in path.name, " refill --shadow " in start)
+                self.assertEqual(path.name == "usnm-controller-refill.service", " refill --shadow " in start)
+                self.assertEqual("refill" in path.name, " refill " in start)
+
+    def test_a_killed_refill_workers_steps_go_on(self):
+        # They have the admission lock until they end (Commands in host.rs).
+        unit = parse_unit(HERE / "usnm-controller-refill-live.service")
+        self.assertEqual(unit["Service"]["KillMode"], ["process"])
+        self.assertEqual(unit["Service"]["OOMPolicy"], ["continue"])
+        self.assertEqual(unit["Unit"]["Conflicts"], ["usnm-controller-refill.service"])
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
     def test_systemd_analyze_verifies_an_instance(self):

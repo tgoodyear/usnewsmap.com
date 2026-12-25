@@ -746,10 +746,12 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     gone, that plan would export it again under the same deterministic job id, whose workunit
     row still exists, and every tick would refuse with an SQL/journal mismatch (#1713). A page
     in `passed`, an ownership conflict this plan's tick passes over (#1685), stays too, every
-    plan's journals of it, for reconcile."""
+    plan's journals of it, for reconcile. So does one the plan's refill worker has news of: its
+    claim in state.json, which the batch moves out, changes at the next tick."""
     queue = config.get("source") == "queue"
     kept = kept_result(blobs) if include_held else set()
     claims, selected = state.get("claims", {}), state.get("selected", {})
+    pending = frozenset(state.get("refill_worker_pending", ()))
     # A fixed plan's configured pages are allocated whether or not they are selected yet.
     configured = set() if queue else {page["page"] for page in config.get("pages", [])}
     by_page = {}
@@ -794,6 +796,9 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
             continue
         if page in others:
             skip("claimed_by_another_plan")
+            continue
+        if page in pending:
+            skip("waits_for_the_next_tick")
             continue
         if plan == config["plan"]:
             if not queue:
@@ -906,7 +911,7 @@ def open_batch(archive):
     return archive / "batches" / f"{number:04d}", False
 
 
-def other_plans_pages(args):
+def other_plans_pages(scheduler, args):
     """Pages other plans on the hand-off have claimed or selected: their state directories,
     from --check-state-dir (#1713). Each must hold a readable state.json."""
     pages = set()
@@ -914,7 +919,7 @@ def other_plans_pages(args):
     for directory in getattr(args, "check_state_dir", None) or []:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        other = read_json(directory / "state.json")
+        other = scheduler.with_refill_worker(read_json(directory / "state.json"))
         for key in ("claims", "selected"):
             entries = other.get(key, {})
             require(isinstance(entries, dict), f"{directory}/state.json has no valid {key}")
@@ -941,7 +946,7 @@ def plan_batch(scheduler, config, state, container, now, args):
         check["error"] = str(error)
     chosen, pages = choose(config, state, records, blobs, now, pages=args.pages,
                            min_age_hours=args.min_age_hours, include_held=include_held,
-                           others=other_plans_pages(args), passed=frozenset(conflicts_before))
+                           others=other_plans_pages(scheduler, args), passed=frozenset(conflicts_before))
     jobs = sorted(job for page in chosen for job in page["jobs"])
     require(len(set(jobs)) == len(jobs), "a job belongs to two pages; reconcile the journals first")
     entries = state_entries(config, state, chosen, now)
@@ -1155,7 +1160,7 @@ def dispatch(args):
             "a Surya plan has no dispatch journals to archive")
     args.state_dir = args.state_dir.resolve()
     state_path = args.state_dir / "state.json"
-    state = read_json(state_path)
+    state = scheduler.with_refill_worker(read_json(state_path))
     require(state.get("config_sha256") == scheduler.digest(config),
             "the state directory belongs to another allocation; give the controller's own config")
     container = open_container(args, args.config, config)
@@ -1183,7 +1188,7 @@ def dispatch(args):
     require(lease in FREE_LEASE_STATES, f"the controller lease is {lease}: a tick may be running")
     lock = args.state_dir / "controller.lock"
     with flocked([lock], existing=[lock], step="dispatch", plan=config["plan"]), leased(container, LEASE_BLOB):
-        state = read_json(state_path)
+        state = scheduler.with_refill_worker(read_json(state_path))
         batch, planned = open_batch(archive)
         if planned:
             manifest = read_json(batch / "manifest.json")
@@ -1191,7 +1196,7 @@ def dispatch(args):
                     and manifest["config_sha256"] == scheduler.digest(config),
                     f"batch {batch.name} was planned for another allocation")
             # Another plan may have claimed a batch page since it was planned (#1713).
-            claimed = sorted({page["page"] for page in manifest["pages"]} & other_plans_pages(args))
+            claimed = sorted({page["page"] for page in manifest["pages"]} & other_plans_pages(scheduler, args))
             require(not claimed, f"{len(claimed)} of batch {batch.name}'s pages are claimed or selected by a "
                                  f"checked plan since it was planned (first: {claimed[0] if claimed else ''}); "
                                  "reconcile before resuming")
@@ -1302,7 +1307,7 @@ def restore_held(args):
     config = scheduler.load_config(args.config)
     args.state_dir = args.state_dir.resolve()
     state_path = args.state_dir / "state.json"
-    state = read_json(state_path)
+    state = scheduler.with_refill_worker(read_json(state_path))
     require(state.get("config_sha256") == scheduler.digest(config),
             "the state directory belongs to another allocation; give the controller's own config")
     require(BATCH_NAME.fullmatch(args.batch), "--batch is a batch number such as 0011")
@@ -1333,7 +1338,7 @@ def restore_held(args):
     require(lease in FREE_LEASE_STATES, f"the controller lease is {lease}: a tick may be running")
     lock = args.state_dir / "controller.lock"
     with flocked([lock], existing=[lock], step="restore-held", plan=config["plan"]), leased(container, LEASE_BLOB):
-        state = read_json(state_path)
+        state = scheduler.with_refill_worker(read_json(state_path))
         pages, done, blobs = restore_plan(manifest, batch, state, args.page)
         live = list_job_blobs(container)
         room = restore_room(scheduler, state, pages, blobs, live)
@@ -1405,13 +1410,13 @@ class Plan:
         self.config = scheduler.load_config(config_path)
         self.state_dir = state_dir.resolve()
         self.state_path = self.state_dir / "state.json"
-        self.state = read_json(self.state_path)
+        self.state = scheduler.with_refill_worker(read_json(self.state_path))
         self.name = self.config["plan"]
         require(self.state.get("config_sha256") == scheduler.digest(self.config),
                 f"{state_dir} is not {config_path}'s state directory (the state belongs to another allocation)")
 
     def reload(self, scheduler):
-        self.state = read_json(self.state_path)
+        self.state = scheduler.with_refill_worker(read_json(self.state_path))
         require(self.state.get("config_sha256") == scheduler.digest(self.config),
                 f"{self.state_path} changed allocation; stop and reconcile by hand")
 

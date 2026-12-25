@@ -920,12 +920,17 @@ class BuildInputs(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn("image", self.select(path))
 
+    def test_the_tick_runs_the_tests_of_the_controller_that_follows_it(self):
+        self.assertIn("rust", self.select("boinc/scripts/batch_scheduler.py", event="pull_request"))
+        self.assertNotIn("rust", self.select("boinc/scripts/archive_history.py", event="pull_request"))
+
     def test_the_queue_job_runs_for_its_crates_and_schemas_only(self):
         for path in ["scripts/onprem/queue/setup.sql", "scripts/onprem/queue/ci-fixture.sh",
                      "scripts/onprem/quality/load.py", "crates/usnm-store/src/lib.rs",
                      "crates/usnm-state/src/lib.rs", "rust-toolchain.toml",
                      "scripts/onprem/fetch/setup.sql", "crates/usnm-ocr-worker/src/fetcher/pg.rs",
-                     "scripts/onprem/queue/controller.sql", "crates/usnm-controller/src/db.rs"]:
+                     "scripts/onprem/queue/controller.sql", "scripts/onprem/queue/refill.sql",
+                     "crates/usnm-controller/src/db.rs"]:
             with self.subTest(path=path):
                 self.assertIn("queue", self.select(path, event="pull_request"))
         # The queue's scripts are no crate's input, so they don't run the Rust job.
