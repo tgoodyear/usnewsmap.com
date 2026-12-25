@@ -47,6 +47,20 @@ const BETWEEN: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
+/// While the fetcher keeps the queues from the claim step: the first wait between two holds, the
+/// longest, and how long the job goes on so. Each wait is twice the one before.
+const LOCKED_WAITS: (Duration, Duration) = if cfg!(test) {
+    (Duration::from_millis(20), Duration::from_millis(80))
+} else {
+    (Duration::from_secs(15), Duration::from_secs(120))
+};
+const LOCKED_MOST: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(30 * 60)
+};
+/// Why a hold did nothing: the fetcher held its lock, so nobody knows what the queues have.
+const CLAIMS_LOCKED: &str = "claims_locked";
 /// Why a hold did nothing: the ledger holds nothing in its shadow mode.
 pub(crate) const IN_SHADOW: &str = "ledger_in_shadow";
 /// Why a hold without a job ends when all went well.
@@ -94,6 +108,8 @@ enum Hold {
     /// It got on, and there may be more: this many pages submitted.
     /// With a reason, the job ends here all the same.
     Done(usize, Option<&'static str>),
+    /// As `Done`, until the fetcher's lock kept the queues from the claim step.
+    Locked(usize),
     Nothing(&'static str),
 }
 
@@ -272,6 +288,19 @@ impl<'a, R: Runner> Worker<'a, R> {
         Ok(())
     }
 
+    /// Waits without any lock, and ends the wait early with the worker.
+    async fn rest(&self, wait: Duration) -> anyhow::Result<()> {
+        let from = Instant::now();
+        loop {
+            self.go()?;
+            let left = wait.saturating_sub(from.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            tokio::time::sleep(left.min(BETWEEN)).await;
+        }
+    }
+
     /// Refills until there is nothing to do.
     pub async fn run(&self) -> anyhow::Result<Done> {
         let refill = self
@@ -285,10 +314,16 @@ impl<'a, R: Runner> Worker<'a, R> {
                 holds: 0,
                 ended: "",
             };
+            // Since when the fetcher's lock is all that stops the refill, and the next wait.
+            let mut locked: Option<(Instant, Duration)> = None;
             loop {
                 self.go()?;
                 done.holds += 1;
-                match self.hold(refill).await? {
+                let held = self.hold(refill).await?;
+                if !matches!(held, Hold::Nothing(_)) {
+                    locked = None;
+                }
+                match held {
                     Hold::Done(pages, ends) => {
                         done.submitted += pages;
                         if let Some(why) = ends {
@@ -296,9 +331,27 @@ impl<'a, R: Runner> Worker<'a, R> {
                             return Ok(done);
                         }
                     }
-                    Hold::Nothing(why) => {
+                    Hold::Nothing(why)
+                        if why != CLAIMS_LOCKED
+                            || locked.is_some_and(|(since, _)| since.elapsed() >= LOCKED_MOST) =>
+                    {
                         done.ended = why;
                         return Ok(done);
+                    }
+                    held @ (Hold::Locked(_) | Hold::Nothing(_)) => {
+                        if let Hold::Locked(pages) = held {
+                            done.submitted += pages;
+                        }
+                        // The hold gave every lock back, and had reserved nothing.
+                        let (since, wait) = locked.unwrap_or((Instant::now(), LOCKED_WAITS.0));
+                        locked = Some((since, (wait * 2).min(LOCKED_WAITS.1)));
+                        tracing::info!(
+                            plan = self.plan.plan,
+                            wait_secs = wait.as_secs(),
+                            "the fetcher holds its lock: claiming again later"
+                        );
+                        self.rest(wait).await?;
+                        continue;
                     }
                 }
                 tokio::time::sleep(BETWEEN).await;
@@ -407,7 +460,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 .locked(refill, &settings, &fence, hold, &mut waits)
                 .await;
             let outcome = match &done {
-                Ok(Hold::Done(..)) => "done".to_owned(),
+                Ok(Hold::Done(..) | Hold::Locked(_)) => "done".to_owned(),
                 Ok(Hold::Nothing(why)) => (*why).to_owned(),
                 Err(error) => format!("{error:#}"),
             };
@@ -490,7 +543,12 @@ impl<'a, R: Runner> Worker<'a, R> {
         let (inventory, journals, apps) =
             tokio::join!(host.inventory(), host.journals(), self.page.read());
         let (inventory, journals) = (inventory?, journals?);
-        let counts = apps?;
+        // Settling adds nothing, so it does not need the counts.
+        let counts = if self.job.is_none() {
+            apps.unwrap_or_default()
+        } else {
+            apps?
+        };
         let counts = match settings.status {
             Status::Unread => None,
             Status::Url(_) | Status::File => counts.get(&self.plan.app),
@@ -687,7 +745,6 @@ impl<'a, R: Runner> Worker<'a, R> {
         let mut last = false;
         loop {
             let out = queue.pop_front();
-            let beside = out.is_some();
             let more = queue.is_empty() && !last;
             let (next, sent) = tokio::join!(
                 async {
@@ -710,16 +767,17 @@ impl<'a, R: Runner> Worker<'a, R> {
             let next = next?;
             pages += sent.pages;
             settled += next.gone + sent.settled;
-            // One more look at the queues, when only the lock kept the claim from them.
-            let again = next.busy && beside;
-            if next.busy && !again {
-                why = "claims_locked";
-            }
             if let Some(ended) = sent.ends {
                 why = ended;
                 break;
             }
-            if last || (more && next.taken == 0 && !again) {
+            // An export would wait for the same lock, with all of the worker's. The next hold
+            // offers the claimed pages again.
+            if next.busy {
+                why = CLAIMS_LOCKED;
+                break;
+            }
+            if last || (more && next.taken == 0) {
                 break;
             }
             // A room is only as good as its ticket, and the locks have others waiting. A slice
@@ -741,7 +799,11 @@ impl<'a, R: Runner> Worker<'a, R> {
             return Ok(Hold::Nothing(why));
         }
         // Another hold would export more pages for the host to refuse.
-        Ok(Hold::Done(pages, (why == JOBS_REFUSED).then_some(why)))
+        Ok(match why {
+            JOBS_REFUSED => Hold::Done(pages, Some(why)),
+            CLAIMS_LOCKED => Hold::Locked(pages),
+            _ => Hold::Done(pages, None),
+        })
     }
 
     /// Records the entries, and takes them into the claims.
@@ -844,7 +906,10 @@ impl<'a, R: Runner> Worker<'a, R> {
         let more = (room - made.new).min(most - made.taken);
         if more > 0 {
             let (claimed, busy) = self.claim(refill, work, more).await?;
-            made.busy = busy && claimed.is_empty();
+            if busy {
+                made.busy = true;
+                return Ok(made);
+            }
             made.taken += claimed.len();
             made.new += claimed.len();
             let waiting = work

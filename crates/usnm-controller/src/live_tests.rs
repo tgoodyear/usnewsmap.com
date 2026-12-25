@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::admission::Admission;
 use crate::config::{Config, Plan, Refill};
 use crate::db::Db;
 use crate::host::{self, Output, Runner};
@@ -337,6 +338,8 @@ struct Bench {
     db: Db,
     config: Config,
     page: StatusPage,
+    /// What the page says is unsent. It fails without one.
+    unsent: Arc<StdMutex<Option<u64>>>,
     fake: Fake,
     dir: PathBuf,
     digest: String,
@@ -364,7 +367,8 @@ impl Bench {
         let mut tick = settings::tests::config();
         tick["plan"] = json!(plan);
         tick["batch_size"] = json!(40);
-        let status = page_of(APP, Arc::new(StdMutex::new(Some(0)))).await;
+        let unsent = Arc::new(StdMutex::new(Some(0)));
+        let status = page_of(APP, unsent.clone()).await;
         tick["server_status_url"] = json!(status.url());
         let flags = settings::tests::FLAGS
             .replace("/var/lib/handover/plan-1.json", handover.to_str().unwrap())
@@ -401,6 +405,7 @@ impl Bench {
             db,
             config,
             page: status,
+            unsent,
             fake,
             dir,
             digest: settings.digest,
@@ -907,6 +912,8 @@ async fn pg_controller_a_killed_hold_is_settled_without_a_job() {
             )
             .await;
         }
+        // Settling adds nothing, so it does not wait for the counts.
+        bench.unsent.lock().unwrap().take();
         bench.settle(all).await.unwrap();
         bench.all_done(1..=10, "").await;
         assert_eq!(bench.ran("claim"), claims);
@@ -955,10 +962,80 @@ async fn pg_controller_a_claim_waits_for_the_fetcher() {
     let Some(bench) = Bench::new(5, Mode::Live, "").await else {
         return;
     };
-    bench.fake.world.borrow_mut().busy = 1;
+    bench.fake.world.borrow_mut().busy = 3;
+    let lock = bench.config.plans[0]
+        .refill
+        .as_ref()
+        .unwrap()
+        .admission_lock
+        .clone();
+    // A tick gets its turn while the worker waits.
+    let tick = async {
+        while bench.ran("claim") == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let turn = loop {
+            let turn = Admission::acquire(&lock, false, Duration::ZERO).await;
+            if let Some(turn) = turn.unwrap() {
+                break turn;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        assert!(bench.ran("claim") <= 3, "the worker did not wait");
+        assert!(bench.fake.world.borrow().locked.is_empty());
+        let charges = ledger::open_charges(&bench.db, bench.plan()).await;
+        assert_eq!(charges.unwrap().len(), 0);
+        drop(turn);
+    };
+    // The same job goes on.
+    let (step, ()) = tokio::join!(bench.step("w1"), tick);
+    assert_ne!(step, Step::PutBack);
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["submitted"], 5);
+    assert_eq!(result["refill"]["ended"], "dry");
+    assert!(bench.ran("claim") >= 4);
+    bench.all_done(1..=5, "").await;
+}
+
+/// An export waits for the fetcher's lock too, so pages that are ready wait without the locks.
+/// Jobs that have been exported need no such lock.
+#[tokio::test]
+async fn pg_controller_nothing_is_exported_under_the_fetchers_lock() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(3, Mode::Live, "").await else {
+        return;
+    };
+    claimed_by_the_tick(&bench, &[11, 12]);
+    bench.fake.world.borrow_mut().busy = usize::MAX;
     bench.step("w1").await;
     assert_eq!(bench.result().await["refill"]["ended"], "claims_locked");
+    assert_eq!(bench.ran("export"), 0);
+    bench.fake.world.borrow_mut().journals.insert(11);
+    bench.job().await;
+    bench.step("w1").await;
+    assert_eq!(bench.ran("export"), 0);
+    assert_eq!(bench.result().await["refill"]["submitted"], 1);
+    bench.fake.world.borrow_mut().busy = 0;
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done([1, 2, 3, 11, 12].into_iter(), "").await;
+}
+
+/// The job does not wait for good, and does not call the queues empty.
+#[tokio::test]
+async fn pg_controller_a_fetcher_that_never_ends_is_not_an_empty_queue() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(5, Mode::Live, "").await else {
+        return;
+    };
+    bench.fake.world.borrow_mut().busy = usize::MAX;
+    bench.step("w1").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["ended"], "claims_locked");
+    assert!(result["refill"]["holds"].as_i64().unwrap() > 2, "{result}");
     assert!(bench.submitted().is_empty());
+    // The next job begins anew.
+    bench.fake.world.borrow_mut().busy = 0;
     bench.job().await;
     bench.step("w1").await;
     bench.all_done(1..=5, "").await;
