@@ -38,6 +38,10 @@ pub(crate) struct OniFetchArgs {
     /// cataloged separately from the LoC-only OCR scan index.
     #[arg(long)]
     scans_root: Option<PathBuf>,
+    /// Read and hash every stored scan again. By default a scan is not read
+    /// when its sidecar has the bag's MD5 and the file's size.
+    #[arg(long, requires = "scans_root")]
+    rehash_scans: bool,
     /// Where to write the batch list (JSON) for `enqueue --list`.
     #[arg(long)]
     list_out: PathBuf,
@@ -80,6 +84,7 @@ pub(crate) async fn oni_fetch_command(
         exts: args.exts.clone(),
         issued_before: args.issued_before,
         scans_root: args.scans_root.clone(),
+        rehash_scans: args.rehash_scans,
     };
     let tmp = cli.stores.work_dir.join("oni");
     let mut list = Vec::new();
