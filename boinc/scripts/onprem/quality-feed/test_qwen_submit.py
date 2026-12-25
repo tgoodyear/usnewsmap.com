@@ -216,11 +216,13 @@ class PhaseTest(unittest.TestCase):
                 "prompt_version": 3, "page_records": None, "sample": path, **more}),
                 self.share / "qwen/camp", self.share / "quality/camp", 2)
         ((cmd, named),) = seen
+        self.assertEqual("--pack-whole-root" in cmd, named is not None and more.get("bundle_size", 32) > 1)
         return cmd[cmd.index("--max-pages") + 1], named
 
     def test_a_chunk_reads_and_stages_its_own_pages_only(self):
         docs = ["sn1_1900-01-01_ed-1_seq-1", "sn1_1900-01-01_ed-1_seq-2"]
         self.assertEqual(self.stage_chunk([1, 2]), ("2", docs))
+        self.assertEqual(self.stage_chunk([1, 2], bundle_size=1), ("2", docs))
         # Page 9 has no quality.json: LoC had no scan of it.
         self.assertEqual(self.stage_chunk([2, 9]), ("2", docs[1:]))
 

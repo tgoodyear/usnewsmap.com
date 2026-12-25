@@ -1330,6 +1330,9 @@ def _stage_root(a, root, quality, new_pages):
             json.dump(chunked, members)
             members.flush()
             stage += ["--members", members.name]
+            if a.bundle_size > 1:
+                # This feed publishes the whole root, so a bundle may mix chunks (held pages do).
+                stage.append("--pack-whole-root")
         with held_run(root):
             subprocess.run(stage, check=True)
 

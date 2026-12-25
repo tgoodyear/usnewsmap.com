@@ -462,10 +462,17 @@ pub(super) fn check_retained_source(root: &Path, page: &Path, unit: &Path) -> an
 /// no unit. The quality unit's `sample.json`, when there, is copied along
 /// for `collect`.
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
-    run_selected(opts, None).await
+    run_selected(opts, None, false).await
 }
 
-pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Result<Summary> {
+/// Stages the pages `members` names, or every one. Packing takes all of the root's unbundled
+/// pages, so bundling a named list must be allowed with `pack_whole_root`: a bundle that mixes
+/// pages in and out of the list can't be submitted by the list.
+pub async fn run_selected(
+    opts: &Options,
+    members: Option<&Path>,
+    pack_whole_root: bool,
+) -> anyhow::Result<Summary> {
     let bundle_size = if opts.bundle_size == 0 {
         1
     } else {
@@ -474,6 +481,10 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
     ensure!(
         (1..=MAX_BUNDLE_PAGES).contains(&bundle_size),
         "--bundle-size must be 1 to {MAX_BUNDLE_PAGES}"
+    );
+    ensure!(
+        members.is_none() || bundle_size == 1 || pack_whole_root,
+        "--members with --bundle-size above 1 requires --pack-whole-root"
     );
     // Without bundles a unit is the staged page itself, which later bundling reads.
     ensure!(
@@ -558,7 +569,9 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
     };
     let mut summary = Summary::default();
     for page in pages {
-        if summary.staged + summary.no_crops + summary.too_large >= opts.max_pages {
+        let full = summary.staged + summary.no_crops + summary.too_large >= opts.max_pages;
+        // Of a named list, the pages staged before are still checked.
+        if full && members.is_none() {
             break;
         }
         let name = page
@@ -591,6 +604,9 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
             check_retained_source(&opts.quality_root, &page, existing)?;
             check_same_reader(existing, opts)?;
             summary.already += 1;
+            continue;
+        }
+        if full {
             continue;
         }
         let quality_bytes = read(&page.join(crate::quality::JOB_FILE), MAX_QUALITY_JOB)?;
@@ -2195,7 +2211,7 @@ pub(crate) mod tests {
             crate::quality::work::tests::unit(&unit);
             bind_source(&qroot, &unit);
         }
-        let opts = Options {
+        let mut opts = Options {
             quality_root: qroot,
             root: tmp.path().join("qwen"),
             engine: engine(),
@@ -2214,11 +2230,20 @@ pub(crate) mod tests {
         };
         let members = tmp.path().join("members.json");
         atomic(&members, &serde_json::to_vec(&[selected]).unwrap()).unwrap();
-        assert_eq!(run_selected(&opts, Some(&members)).await.unwrap().staged, 1);
+        assert_eq!(
+            run_selected(&opts, Some(&members), false)
+                .await
+                .unwrap()
+                .staged,
+            1
+        );
         assert!(units(&opts.root).join(selected).join(JOB_FILE).exists());
         assert!(!units(&opts.root).join(unrelated).exists());
         assert_eq!(
-            run_selected(&opts, Some(&members)).await.unwrap().already,
+            run_selected(&opts, Some(&members), false)
+                .await
+                .unwrap()
+                .already,
             1
         );
         assert!(!units(&opts.root).join(unrelated).exists());
@@ -2228,9 +2253,24 @@ pub(crate) mod tests {
         )
         .unwrap();
         // --max-pages bounds the new pages, not the list: a staged one takes none of it.
-        let s = run_selected(&opts, Some(&members)).await.unwrap();
+        let s = run_selected(&opts, Some(&members), false).await.unwrap();
         assert_eq!((s.staged, s.already), (1, 1));
         assert!(units(&opts.root).join(unrelated).exists());
+        // With the budget spent, a page not staged yet is left, and a staged one after it is
+        // still checked.
+        std::fs::remove_dir_all(units(&opts.root).join(unrelated)).unwrap();
+        atomic(
+            &members,
+            &serde_json::to_vec(&[unrelated, selected]).unwrap(),
+        )
+        .unwrap();
+        opts.max_pages = 0;
+        let s = run_selected(&opts, Some(&members), false).await.unwrap();
+        assert_eq!((s.staged, s.already), (0, 1));
+        assert!(!units(&opts.root).join(unrelated).exists());
+        let source = crate::quality::units(&opts.quality_root).join(selected);
+        std::fs::write(source.join("quality.json"), b"{").unwrap();
+        assert!(run_selected(&opts, Some(&members), false).await.is_err());
     }
 
     #[tokio::test]
@@ -2264,17 +2304,22 @@ pub(crate) mod tests {
         let choose =
             |docs: &[String]| atomic(&members, &serde_json::to_vec(docs).unwrap()).unwrap();
         choose(&[doc(1)]);
-        let s = run_selected(&opts, Some(&members)).await.unwrap();
+        assert!(run_selected(&opts, Some(&members), false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("--pack-whole-root"));
+        let s = run_selected(&opts, Some(&members), true).await.unwrap();
         assert_eq!((s.staged, s.already, s.bundles), (1, 0, 1));
         // Neither the bundled page's own job nor another chunk's quality job is read.
         std::fs::write(opts.root.join("pages").join(doc(1)).join(JOB_FILE), b"{").unwrap();
         let other = crate::quality::units(&qroot).join(doc(3));
         std::fs::write(other.join("quality.json"), b"{").unwrap();
         choose(&[doc(2)]);
-        let s = run_selected(&opts, Some(&members)).await.unwrap();
+        let s = run_selected(&opts, Some(&members), true).await.unwrap();
         assert_eq!((s.staged, s.already, s.bundles), (1, 0, 1));
         assert!(!opts.root.join("pages").join(doc(3)).exists());
-        let s = run_selected(&opts, Some(&members)).await.unwrap();
+        let s = run_selected(&opts, Some(&members), true).await.unwrap();
         assert_eq!((s.staged, s.already, s.bundles), (0, 1, 0));
     }
 
