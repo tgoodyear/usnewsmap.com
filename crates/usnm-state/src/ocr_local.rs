@@ -46,6 +46,11 @@ pub const OCR_LOCAL_FILE: &str = "ocr_local.json";
 /// The format's first 8 bytes; the last is its version.
 pub const MAGIC: [u8; 8] = *b"USNMOLP\x02";
 
+/// The newest format this build reads, [`MAGIC`]'s last byte. `/v1/meta`
+/// reports it, and `release.sh --step publish` compares it with the staged
+/// file's, so a version isn't published before the APIs can load it (#2639).
+pub const FORMAT: u8 = MAGIC[7];
+
 /// The first 8 bytes of a version 1 file, whose entries have no `read`.
 pub const MAGIC_V1: [u8; 8] = *b"USNMOLP\x01";
 

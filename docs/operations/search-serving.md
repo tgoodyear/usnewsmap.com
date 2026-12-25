@@ -242,7 +242,7 @@ Main merges don't roll the spare (#308). From 1 to 6 November 2026, 20 merges ea
 
 Roll it onto the image on-prem follows:
 
-- before promoting a version that the spare's image can't read. An API from before #2639 can't load a version whose `ocr_local_pages.bin` is in format 2, and a newer API also reads the older formats, so the roll can come first;
+- before an index publish to the spare, when the image it holds can't read the new version. `release.sh --step publish` checks this and stops. An API from before #2639 can't load a version whose `ocr_local_pages.bin` is in format 2, and a newer API also reads the older formats, so the roll can come first;
 - otherwise after an index publish to the spare, once the new version is promoted;
 - before a cold drill, then let it return to zero replicas before the drill's first step;
 - when a change must reach the spare, such as a fix that a failover would need, or a `searcher.yaml` change.
