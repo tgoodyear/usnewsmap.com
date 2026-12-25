@@ -1983,28 +1983,21 @@ def bridge_plan(manifest, handoff_dir, results):
     }
 
 
-def version_of(path):
-    """What tells one version of a file from another without reading it. A new link to the file
-    changes none of these."""
-    info = path.lstat()
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
-
-
 def move(source, target, entry):
     """Moves one file into the archive, resumably: the archived copy is checked against the
     planned hash before the source goes."""
     if source.exists():
-        hashed = version_of(source)  # before it is read, so that a later change shows
-
-        def is_planned(path):
-            """Whether the file is the one hashed below, unchanged, or holds the same bytes."""
-            return version_of(path) == hashed or sha256_file(path) == entry["sha256"]
+        def drop_source():
+            """Removes the source once the archived file has been read back. A hard link is the
+            file just read; a separate source is read again, for it may have been rewritten."""
+            require(os.path.samefile(source, target) or sha256_file(source) == entry["sha256"],
+                    f"{source} changed while it was moved; stop and reconcile")
+            source.unlink()
 
         require(source.is_file() and not source.is_symlink() and sha256_file(source) == entry["sha256"],
                 f"{source} changed since the batch was planned; stop and reconcile")
         if target.is_file() and sha256_file(target) == entry["sha256"]:
-            require(is_planned(source), f"{source} changed while it was moved; stop and reconcile")
-            source.unlink()
+            drop_source()
             return
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         partial = target.with_name(target.name + ".partial")
@@ -2017,8 +2010,7 @@ def move(source, target, entry):
         # Read again even when it is a hard link: the file may have been rewritten in place.
         require(sha256_file(target) == entry["sha256"], f"the archived copy of {source} does not match")
         fsync_dir(target.parent)
-        require(is_planned(source), f"{source} changed while it was moved; stop and reconcile")
-        source.unlink()
+        drop_source()
         return
     require(target.is_file() and sha256_file(target) == entry["sha256"],
             f"{source} is gone but its archived copy is missing or wrong")

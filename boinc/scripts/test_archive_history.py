@@ -1154,6 +1154,33 @@ class MoveTests(unittest.TestCase):
                     self.move_when(when, rewrite)
                 self.assertEqual(self.source.read_bytes(), b"pag3")
 
+    def test_a_source_rewritten_beside_its_copy_is_kept(self):
+        real_copy = archive.copy_atomic
+
+        def copied(source, target):
+            real_copy(source, target)
+            self.rewrite(b"pag3")
+
+        with mock.patch.object(archive.os, "link", side_effect=OSError(18, "cross-device")), \
+                mock.patch.object(archive, "copy_atomic", copied), self.assertRaises(archive.Refused):
+            archive.move(self.source, self.target, self.entry)
+        self.assertEqual(self.source.read_bytes(), b"pag3")
+
+    def test_a_source_rewritten_beside_an_earlier_copy_is_kept(self):
+        self.target.parent.mkdir()
+        self.target.write_bytes(b"page")
+        real = archive.sha256_file
+
+        def hashed(path):
+            digest = real(path)
+            if path == self.target:
+                self.rewrite(b"pag3")
+            return digest
+
+        with mock.patch.object(archive, "sha256_file", hashed), self.assertRaises(archive.Refused):
+            archive.move(self.source, self.target, self.entry)
+        self.assertEqual(self.source.read_bytes(), b"pag3")
+
     def test_a_source_replaced_by_the_same_bytes_is_read_again_and_moved(self):
         self.move_when("before", lambda: self.replace(b"page"))
         self.assertEqual(self.target.read_bytes(), b"page")
