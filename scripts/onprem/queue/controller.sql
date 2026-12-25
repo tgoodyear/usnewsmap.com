@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS usnm_controller.jobs (
   claim_no      bigint NOT NULL DEFAULT 0,
   failures      integer NOT NULL DEFAULT 0,
   last_error    text,
+  -- The plan's low period that was open at the last claim: only that period's next job waits
+  -- because this one ended.
+  low_period    bigint,
   result        jsonb,
   created_at    timestamptz NOT NULL DEFAULT now(),
   updated_at    timestamptz NOT NULL DEFAULT now(),
@@ -59,7 +62,10 @@ CREATE TABLE IF NOT EXISTS usnm_controller.low_periods (
   min_unsent bigint NOT NULL,
   started_at timestamptz NOT NULL DEFAULT now(),
   decided_at timestamptz,
-  ended_at   timestamptz
+  ended_at   timestamptz,
+  -- Ended because the plan left the configuration or changed there, not because it recovered.
+  retired    boolean NOT NULL DEFAULT false,
+  CHECK (NOT retired OR ended_at IS NOT NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS low_periods_one_open ON usnm_controller.low_periods (plan)
   WHERE ended_at IS NULL;

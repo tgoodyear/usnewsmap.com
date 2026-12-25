@@ -11,7 +11,8 @@ use crate::config::{Config, Plan};
 use crate::db::Db;
 use crate::jobs::{self, Kind};
 use crate::refill::{self, Decision, Step};
-use crate::scheduler::observe;
+use crate::report;
+use crate::scheduler::{observe, retire};
 use crate::status::{AppCounts, Apps, StatusPage};
 
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -167,6 +168,14 @@ async fn pg_controller_a_lost_claim_changes_nothing() {
     assert!(claim().await.unwrap().is_none(), "claimed twice");
     assert!(jobs::heartbeat(&db, &first, LEASE).await.unwrap());
     end_lease(&db, first.id).await;
+    // Nobody took the row yet, but the lease is over.
+    assert!(!jobs::heartbeat(&db, &first, LEASE).await.unwrap());
+    assert!(!jobs::fail(&db, &first, "late").await.unwrap());
+    assert!(
+        !refill::settle(&db, &first, Decision::WouldRefill, &serde_json::json!({}))
+            .await
+            .unwrap()
+    );
     let second = claim().await.unwrap().unwrap();
     assert_eq!((second.id, second.claim_no), (first.id, first.claim_no + 1));
 
@@ -277,4 +286,173 @@ async fn pg_controller_a_failed_transaction_writes_nothing_and_the_next_one_work
         .await
         .unwrap()
         .is_none());
+}
+
+async fn priority(db: &Db) -> i32 {
+    db.transaction(async |t| {
+        Ok(t.query_one(
+            "SELECT priority FROM usnm_controller.jobs WHERE state='queued'",
+            &[],
+        )
+        .await?
+        .get(0))
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn pg_controller_a_waiting_jobs_priority_follows_the_count() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some((db, config)) = fixture().await else {
+        return;
+    };
+    for (unsent, added, want) in [(5, 1, 0), (0, 1, 100), (5, 0, 0), (0, 1, 100), (500, 0, 0)] {
+        let n = observe(&db, &config, &counts(unsent), AGAIN).await.unwrap();
+        assert_eq!((n, priority(&db).await), (added, want), "{unsent} unsent");
+    }
+}
+
+#[tokio::test]
+async fn pg_controller_a_decision_belongs_to_the_period_it_was_claimed_in() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some((db, config)) = fixture().await else {
+        return;
+    };
+    let look = async |unsent| observe(&db, &config, &counts(unsent), AGAIN).await.unwrap();
+    look(1).await;
+    let job = jobs::claim(&db, Kind::Refill, "w", LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    // The plan recovers and runs low again while the worker decides.
+    look(500).await;
+    assert_eq!(look(1).await, 0, "the job is still open");
+    assert!(
+        refill::settle(&db, &job, Decision::WouldRefill, &serde_json::json!({}))
+            .await
+            .unwrap()
+    );
+    let decided: Vec<bool> = db
+        .transaction(async |t| {
+            Ok(t.query(
+                "SELECT decided_at IS NOT NULL FROM usnm_controller.low_periods
+                 WHERE plan=$1 ORDER BY id",
+                &[&job.plan],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect())
+        })
+        .await
+        .unwrap();
+    assert_eq!(decided, [false, false]);
+    assert_eq!(look(1).await, 1, "the new period waits for the old one's");
+}
+
+#[tokio::test]
+async fn pg_controller_a_look_and_a_decision_do_not_deadlock() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some((db, config)) = fixture().await else {
+        return;
+    };
+    let worker = Db::new(&location().unwrap()).unwrap();
+    observe(&db, &config, &counts(1), AGAIN).await.unwrap();
+    let job = jobs::claim(&worker, Kind::Refill, "w", LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = serde_json::json!({});
+    // The scheduler's order: the period, then the job.
+    let look = db.transaction(async |t| {
+        t.execute(
+            "UPDATE usnm_controller.low_periods SET min_unsent=0 WHERE id=$1",
+            &[&job.low_period],
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok(t.execute(
+            "UPDATE usnm_controller.jobs SET priority=1 WHERE id=$1",
+            &[&job.id],
+        )
+        .await?)
+    });
+    let settle = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        refill::settle(&worker, &job, Decision::WouldRefill, &result).await
+    };
+    let (look, settled) = tokio::join!(look, settle);
+    assert_eq!(look.unwrap(), 1);
+    assert!(settled.unwrap());
+}
+
+#[tokio::test]
+async fn pg_controller_the_report_keeps_open_retired_and_older_periods_apart() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some((db, mut config)) = fixture().await else {
+        return;
+    };
+    let plan = config.plans[0].plan.clone();
+    db.transaction(async |t| {
+        // Began before the window and ended in it; ended before it; began and ended in it.
+        for (began, ended) in [(30, 20), (50, 40), (4, 2)] {
+            t.execute(
+                "INSERT INTO usnm_controller.low_periods
+                   (plan, app, low_mark, unsent, min_unsent, started_at, decided_at, ended_at)
+                 VALUES($1, 'app', 100, 7, 7, now() - make_interval(hours => $2),
+                   now() - make_interval(hours => $2) + interval '60 s',
+                   now() - make_interval(hours => $3))",
+                &[&plan, &began, &ended],
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    observe(&db, &config, &counts(3), AGAIN).await.unwrap();
+    let read = async || {
+        let lines = report::lines(&db, 1).await.unwrap();
+        lines
+            .iter()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["plan"] == plan.as_str())
+            .unwrap()
+    };
+    let numbers = |v: &serde_json::Value| {
+        [
+            "low_periods",
+            "still_low",
+            "retired",
+            "recovered",
+            "decided",
+            "min_unsent",
+        ]
+        .map(|k| v[k].as_i64().unwrap())
+    };
+    let hours = |v: &serde_json::Value| (v["low_secs_p50"].as_f64().unwrap() / 3600.0).round();
+
+    // A configured plan's period stays open.
+    retire(&db, &config).await.unwrap();
+    let line = read().await;
+    assert_eq!(numbers(&line), [2, 1, 0, 2, 1, 3]);
+    assert_eq!(hours(&line), 6.0, "the median of 10 and 2");
+    assert!(line["still_low_secs"].as_f64().unwrap() < 60.0);
+
+    // The plan leaves the configuration: closed, but not as a recovery.
+    config.plans.clear();
+    retire(&db, &config).await.unwrap();
+    let line = read().await;
+    assert_eq!(numbers(&line), [2, 0, 1, 2, 1, 3]);
+    assert_eq!(hours(&line), 6.0);
+    assert!(line["still_low_secs"].is_null());
+}
+
+#[test]
+fn a_single_run_fails_unless_its_job_was_settled() {
+    assert!(Step::Idle.settled().is_ok());
+    assert!(Step::Decided(Decision::NotNeeded).settled().is_ok());
+    assert!(Step::PutBack.settled().is_err());
+    assert!(Step::Lost.settled().is_err());
 }

@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use usnm_controller::config::Config;
 use usnm_controller::db::Db;
 use usnm_controller::refill::{self, Step};
+use usnm_controller::report;
 use usnm_controller::scheduler;
 use usnm_controller::status::StatusPage;
 
@@ -90,11 +91,16 @@ async fn schedule(worker: &Worker, again_after: Duration) -> anyhow::Result<()> 
     let page = StatusPage::new(&config.server_status_url)?;
     let db = open(&worker.database)?;
     let mut pruned: Option<Instant> = None;
+    let mut retired = false;
     let mut every = tokio::time::interval(Duration::from_secs(worker.poll_secs));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
         let look = async {
+            if !retired {
+                scheduler::retire(&db, &config).await?;
+                retired = true;
+            }
             let apps = page.read().await?;
             scheduler::observe(&db, &config, &apps, again_after).await?;
             if pruned.is_none_or(|at| at.elapsed() > Duration::from_secs(86_400)) {
@@ -122,7 +128,7 @@ async fn refill(worker: &Worker) -> anyhow::Result<()> {
     loop {
         let step = refill::step(&db, &config, &page, &who).await;
         if worker.once {
-            return step.map(drop);
+            return step?.settled();
         }
         match step {
             // Another job may be waiting.
@@ -137,32 +143,6 @@ async fn refill(worker: &Worker) -> anyhow::Result<()> {
         }
         db.wait(Duration::from_secs(worker.poll_secs)).await;
     }
-}
-
-async fn report(db: &Db, days: u16) -> anyhow::Result<()> {
-    let rows = db
-        .transaction(async |t| {
-            Ok(t.query(
-                "SELECT json_build_object('plan', plan, 'low_periods', count(*),
-                   'still_low', count(*) FILTER (WHERE ended_at IS NULL),
-                   'min_unsent', min(min_unsent),
-                   'decided', count(decided_at),
-                   'decide_secs_p50', percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM decided_at - started_at)),
-                   'decide_secs_p90', percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM decided_at - started_at)),
-                   'low_secs_p50', percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM coalesce(ended_at, now()) - started_at)),
-                   'low_secs_p90', percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM coalesce(ended_at, now()) - started_at)))::text
-                 FROM usnm_controller.low_periods
-                 WHERE coalesce(ended_at, now()) > now() - make_interval(days => $1)
-                 GROUP BY plan ORDER BY plan",
-                &[&i32::from(days)],
-            )
-            .await?)
-        })
-        .await?;
-    for row in rows {
-        println!("{}", row.get::<_, String>(0));
-    }
-    Ok(())
 }
 
 #[tokio::main]
@@ -186,7 +166,12 @@ async fn main() -> anyhow::Result<()> {
                 );
                 refill(worker).await
             }
-            Command::Report { database, days } => report(&open(database)?, *days).await,
+            Command::Report { database, days } => {
+                for line in report::lines(&open(database)?, *days).await? {
+                    println!("{line}");
+                }
+                Ok(())
+            }
         }
     };
     tokio::select! {

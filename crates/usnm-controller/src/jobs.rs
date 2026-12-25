@@ -31,25 +31,28 @@ pub struct Claimed {
     pub id: i64,
     pub claim_no: i64,
     pub plan: String,
+    /// The plan's low period that was open at the claim.
+    pub low_period: Option<i64>,
 }
 
-/// Adds a job, or raises the priority of the plan's queued one. True when either happened: then
-/// the workers are woken as the transaction commits. No job is added within `again_after` of the
-/// end of the last one that ended since `since`.
+/// Adds a job for a plan's low period, or gives the plan's queued one this priority. True when a
+/// job was added or raised: then the workers are woken as the transaction commits. No job is
+/// added within `again_after` of the end of the last one that was claimed in the same period.
 pub async fn add(
     t: &Transaction<'_>,
     kind: Kind,
     plan: &str,
     priority: i32,
-    since: std::time::SystemTime,
+    low_period: i64,
     again_after: Duration,
 ) -> anyhow::Result<bool> {
+    lower(t, kind, plan, priority).await?;
     let changed = t
         .execute(
             "INSERT INTO usnm_controller.jobs(kind, plan, priority)
              SELECT $1, $2, $3 WHERE NOT EXISTS (
                SELECT FROM usnm_controller.jobs WHERE kind=$1 AND plan=$2
-                 AND state IN ('done', 'exhausted') AND updated_at >= $4
+                 AND state IN ('done', 'exhausted') AND low_period = $4
                  AND updated_at > now() - make_interval(secs => $5))
              ON CONFLICT (kind, plan) WHERE state IN ('queued', 'claimed')
              DO UPDATE SET priority = excluded.priority, updated_at = now()
@@ -58,7 +61,7 @@ pub async fn add(
                 &kind.name(),
                 &plan,
                 &priority,
-                &since,
+                &low_period,
                 &again_after.as_secs_f64(),
             ],
         )
@@ -68,6 +71,22 @@ pub async fn add(
             .await?;
     }
     Ok(changed > 0)
+}
+
+/// Takes a plan's queued job down to `priority` if it is above it.
+pub async fn lower(
+    t: &Transaction<'_>,
+    kind: Kind,
+    plan: &str,
+    priority: i32,
+) -> anyhow::Result<()> {
+    t.execute(
+        "UPDATE usnm_controller.jobs SET priority=$3, updated_at=now()
+         WHERE kind=$1 AND plan=$2 AND state='queued' AND priority > $3",
+        &[&kind.name(), &plan, &priority],
+    )
+    .await?;
+    Ok(())
 }
 
 /// The next job of a kind, highest priority first, for `lease`. A row whose lease ran out is
@@ -83,12 +102,14 @@ pub async fn claim(
             .query_opt(
                 "UPDATE usnm_controller.jobs SET state='claimed', claimed_by=$2,
                    claim_expires = now() + make_interval(secs => $3), claim_no = claim_no + 1,
+                   low_period = (SELECT p.id FROM usnm_controller.low_periods p
+                     WHERE p.plan = jobs.plan AND p.ended_at IS NULL),
                    updated_at = now()
                  WHERE id = (SELECT id FROM usnm_controller.jobs
                    WHERE kind=$1 AND ((state='queued' AND not_before <= now())
                                       OR (state='claimed' AND claim_expires < now()))
                    ORDER BY priority DESC, id FOR UPDATE SKIP LOCKED LIMIT 1)
-                 RETURNING id, claim_no, plan",
+                 RETURNING id, claim_no, plan, low_period",
                 &[&kind.name(), &who, &lease.as_secs_f64()],
             )
             .await?;
@@ -96,19 +117,22 @@ pub async fn claim(
             id: r.get(0),
             claim_no: r.get(1),
             plan: r.get(2),
+            low_period: r.get(3),
         }))
     })
     .await
 }
 
-/// Keeps a claim for `lease` from now. False when it was lost.
+/// Keeps a claim for `lease` from now. False when it was lost: a lease that ran out is lost, even
+/// before another worker takes the row.
 pub async fn heartbeat(db: &Db, job: &Claimed, lease: Duration) -> anyhow::Result<bool> {
     db.transaction(async |t| {
         let n = t
             .execute(
                 "UPDATE usnm_controller.jobs SET updated_at = now(),
                    claim_expires = now() + make_interval(secs => $3)
-                 WHERE id=$1 AND claim_no=$2 AND state='claimed'",
+                 WHERE id=$1 AND claim_no=$2 AND state='claimed'
+                   AND claim_expires > clock_timestamp()",
                 &[&job.id, &job.claim_no, &lease.as_secs_f64()],
             )
             .await?;
@@ -128,7 +152,8 @@ pub async fn finish(
         .execute(
             "UPDATE usnm_controller.jobs SET state='done', claim_expires=NULL, result=$3,
                last_error=NULL, updated_at=now()
-             WHERE id=$1 AND claim_no=$2 AND state='claimed'",
+             WHERE id=$1 AND claim_no=$2 AND state='claimed'
+                   AND claim_expires > clock_timestamp()",
             &[&job.id, &job.claim_no, result],
         )
         .await?;
@@ -146,7 +171,8 @@ pub async fn fail(db: &Db, job: &Claimed, error: &str) -> anyhow::Result<bool> {
                    state = CASE WHEN failures + 1 >= $3 THEN 'exhausted' ELSE 'queued' END,
                    not_before = now() + make_interval(secs => 15 * 2 ^ failures),
                    last_error = $4, updated_at = now()
-                 WHERE id=$1 AND claim_no=$2 AND state='claimed'",
+                 WHERE id=$1 AND claim_no=$2 AND state='claimed'
+                   AND claim_expires > clock_timestamp()",
                 &[&job.id, &job.claim_no, &MAX_FAILURES, &error],
             )
             .await?;

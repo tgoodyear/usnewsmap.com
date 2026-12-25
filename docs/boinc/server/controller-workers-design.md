@@ -182,4 +182,4 @@ One binary, `usnm-controller`, with one service per worker: separate services re
 4. Run the `controller-build` workflow on the commit to deploy, check its `SHA256SUMS`, and install the binary as `/usr/local/bin/usnm-controller`.
 5. Run `boinc/scripts/onprem/controller/install.sh`, then `systemctl enable --now usnm-controller-schedule.service usnm-controller-refill.service`.
 
-`usnm-controller report --database-file /etc/usnm/controller-service/location --days 1` prints one line per plan: how many times it ran low, how long the shadow worker took to decide, and how long the plan stayed low. To remove stage 2, disable both services and drop the schema.
+`usnm-controller report --database-file /etc/usnm/controller-service/location --days 1` prints one line per plan: how many times it ran low, how long the shadow worker took to decide, and how long the periods that ended lasted. A plan that is low now is counted apart (`still_low`, `still_low_secs`), and so is one that was taken out of the configuration while low (`retired`). To remove stage 2, disable both services and drop the schema.

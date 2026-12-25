@@ -1,7 +1,7 @@
 //! The scheduler: reads BOINC's counts, and adds a job for each plan that needs something. It
 //! does no plan's work itself, so nothing it does can hold up the next look.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_postgres::Transaction;
 
@@ -28,21 +28,31 @@ async fn observe_plan(
             &[&plan.plan],
         )
         .await?;
+        // A job still waiting is not urgent any more.
+        jobs::lower(t, Kind::Refill, &plan.plan, 0).await?;
         return Ok(false);
     }
-    let since: SystemTime = t
+    let low_period: i64 = t
         .query_one(
             "INSERT INTO usnm_controller.low_periods(plan, app, low_mark, unsent, min_unsent)
              VALUES($1, $2, $3, $4, $4)
              ON CONFLICT (plan) WHERE ended_at IS NULL
              DO UPDATE SET min_unsent = least(low_periods.min_unsent, excluded.min_unsent)
-             RETURNING started_at",
+             RETURNING id",
             &[&plan.plan, &plan.app, &low_mark, &unsent],
         )
         .await?
         .get(0);
     let priority = if unsent == 0 { EMPTY } else { 0 };
-    jobs::add(t, Kind::Refill, &plan.plan, priority, since, again_after).await
+    jobs::add(
+        t,
+        Kind::Refill,
+        &plan.plan,
+        priority,
+        low_period,
+        again_after,
+    )
+    .await
 }
 
 /// One look at every plan. A plan whose app the page doesn't list is reported and left alone: a
@@ -74,6 +84,29 @@ pub async fn observe(
         }
     }
     Ok(added)
+}
+
+/// Closes the low periods of plans the configuration no longer has as they were: nobody will see
+/// them end. They are marked as retired, so the report doesn't take them for a recovery.
+pub async fn retire(db: &Db, config: &Config) -> anyhow::Result<u64> {
+    let plans: Vec<&str> = config.plans.iter().map(|p| p.plan.as_str()).collect();
+    let apps: Vec<&str> = config.plans.iter().map(|p| p.app.as_str()).collect();
+    let marks: Vec<i64> = config
+        .plans
+        .iter()
+        .map(|p| i64::from(p.low_unsent))
+        .collect();
+    db.transaction(async |t| {
+        Ok(t.execute(
+            "UPDATE usnm_controller.low_periods p SET ended_at=now(), retired=true
+             WHERE ended_at IS NULL AND NOT EXISTS (
+               SELECT FROM unnest($1::text[], $2::text[], $3::bigint[]) AS c(plan, app, low_mark)
+               WHERE c.plan=p.plan AND c.app=p.app AND c.low_mark=p.low_mark)",
+            &[&plans, &apps, &marks],
+        )
+        .await?)
+    })
+    .await
 }
 
 /// Removes hints that ended two weeks ago.

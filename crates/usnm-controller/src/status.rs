@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context};
+use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -74,6 +75,16 @@ struct App {
     name: Option<String>,
     unsent: Option<String>,
     in_progress: Option<String>,
+    /// The field being read. As in the Python reader, only the first of a repeated field counts,
+    /// even when it is empty, and only its text before any element inside it.
+    reading: Option<Field>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Name,
+    Unsent,
+    InProgress,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -121,12 +132,8 @@ pub fn parse(xml: &str) -> anyhow::Result<Apps> {
                     );
                     rooted = true;
                 }
-                if app.is_some() && in_app(&path) {
-                    // The first of a repeated field counts, as in the Python reader; an empty
-                    // field stays an empty string, which is no count.
-                    if let Some(field) = app.as_mut().and_then(|a| a.field(&name)) {
-                        field.get_or_insert_with(String::new);
-                    }
+                if let Some(app) = app.as_mut() {
+                    app.reading = in_app(&path).then(|| app.open(&name)).flatten();
                 }
                 path.push(name);
                 if in_app(&path) {
@@ -135,24 +142,53 @@ pub fn parse(xml: &str) -> anyhow::Result<Apps> {
             }
             Event::Empty(tag) => {
                 let name = tag.name();
-                ensure!(
-                    !path.is_empty() || AsRef::<str>::as_ref(&name) == "server_status",
-                    "not a server status page"
-                );
-                rooted = true;
+                let name = AsRef::<str>::as_ref(&name);
+                if path.is_empty() {
+                    ensure!(
+                        !rooted && name == "server_status",
+                        "not a server status page"
+                    );
+                    rooted = true;
+                }
+                if let Some(app) = app.as_mut() {
+                    if in_app(&path) {
+                        app.open(name);
+                    }
+                    app.reading = None;
+                } else if name == "app" && path.last().is_some_and(|list| list == "tasks_by_app") {
+                    bail!("an app without a name in the server status");
+                }
             }
             Event::Text(text) => {
-                if let ([parent @ .., tag], Some(app)) = (path.as_slice(), app.as_mut()) {
-                    if in_app(parent) {
-                        if let Some(field) = app.field(tag) {
-                            field
-                                .get_or_insert_with(String::new)
-                                .push_str(&text.into_inner());
-                        }
-                    }
+                let text = text.into_inner();
+                ensure!(
+                    !path.is_empty() || text.trim().is_empty(),
+                    "text outside the server status"
+                );
+                push(&mut app, &text);
+            }
+            Event::CData(text) => {
+                ensure!(!path.is_empty(), "text outside the server status");
+                push(&mut app, &text.into_inner());
+            }
+            Event::GeneralRef(reference) => {
+                ensure!(!path.is_empty(), "text outside the server status");
+                match reference
+                    .resolve_char_ref()
+                    .context("invalid character reference in the server status")?
+                {
+                    Some(c) => push(&mut app, c.encode_utf8(&mut [0; 4])),
+                    None => push(
+                        &mut app,
+                        resolve_xml_entity(&reference.into_inner())
+                            .context("undefined reference in the server status")?,
+                    ),
                 }
             }
             Event::End(_) => {
+                if let Some(app) = app.as_mut() {
+                    app.reading = None;
+                }
                 if in_app(&path) {
                     let done = app.take().unwrap_or_default();
                     let name = done.name.unwrap_or_default();
@@ -178,12 +214,38 @@ pub fn parse(xml: &str) -> anyhow::Result<Apps> {
 }
 
 impl App {
-    fn field(&mut self, tag: &str) -> Option<&mut Option<String>> {
-        match tag {
-            "name" => Some(&mut self.name),
-            "unsent" => Some(&mut self.unsent),
-            "in_progress" => Some(&mut self.in_progress),
-            _ => None,
+    fn field(&mut self, field: Field) -> &mut Option<String> {
+        match field {
+            Field::Name => &mut self.name,
+            Field::Unsent => &mut self.unsent,
+            Field::InProgress => &mut self.in_progress,
+        }
+    }
+
+    /// Opens a field with no text yet. None when the tag is no field, or one seen before.
+    fn open(&mut self, tag: &str) -> Option<Field> {
+        let field = match tag {
+            "name" => Field::Name,
+            "unsent" => Field::Unsent,
+            "in_progress" => Field::InProgress,
+            _ => return None,
+        };
+        let slot = self.field(field);
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(String::new());
+        Some(field)
+    }
+}
+
+/// Adds text to the field being read, if any.
+fn push(app: &mut Option<App>, text: &str) {
+    if let Some(app) = app {
+        if let Some(field) = app.reading {
+            app.field(field)
+                .get_or_insert_with(String::new)
+                .push_str(text);
         }
     }
 }
@@ -224,6 +286,22 @@ mod tests {
     }
 
     #[test]
+    fn reads_text_as_xml_and_only_the_first_of_a_repeated_field() {
+        let read = |inner: &str| parse(&page(&format!("<app>{inner}</app>"))).unwrap()["a"].unsent;
+        let rest = "<name>a</name><in_progress>2</in_progress>";
+        for (unsent, want) in [
+            ("<unsent>1</unsent><unsent>2</unsent>", 1),
+            ("<unsent>1&#50;&#x33;</unsent>", 123),
+            ("<unsent><![CDATA[12]]>3</unsent>", 123),
+            ("<unsent>1<!-- note -->2</unsent>", 12),
+            ("<unsent>1<b>5</b>2</unsent>", 1),
+            ("<more><unsent>9</unsent></more><unsent>1</unsent>", 1),
+        ] {
+            assert_eq!(read(&format!("{rest}{unsent}")), want, "{unsent}");
+        }
+    }
+
+    #[test]
     fn refuses_a_page_it_cannot_trust() {
         let good = page(&app("usnm_ocr", "1", "2"));
         for bad in [
@@ -239,6 +317,16 @@ mod tests {
             page(&app("usnm ocr", "1", "2")),
             page(&(app("a", "1", "2") + &app("a", "1", "2"))),
             page("<app><name>usnm_ocr</name><unsent>1</unsent></app>"),
+            page("<app/>"),
+            // The first field counts, even an empty one.
+            page("<app><name>a</name><unsent/><unsent>1</unsent><in_progress>2</in_progress></app>"),
+            page("<app><name>a</name><unsent></unsent><unsent>1</unsent><in_progress>2</in_progress></app>"),
+            page(&app("a", "1&unknown;", "2")),
+            page(&app("a", "1&#xD800;", "2")),
+            page(&app("a", "1&#x20;", "2")),
+            page("&unknown;"),
+            format!("{good}<server_status/>"),
+            format!("{good}1"),
         ] {
             assert!(parse(&bad).is_err(), "accepted {bad:?}");
         }

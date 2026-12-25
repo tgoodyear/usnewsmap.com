@@ -9,6 +9,7 @@ pub mod config;
 pub mod db;
 pub mod jobs;
 pub mod refill;
+pub mod report;
 pub mod scheduler;
 pub mod status;
 
