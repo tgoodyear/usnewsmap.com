@@ -170,6 +170,23 @@ in_ct() {
   printf -v quoted '%q ' "$@"
   "${SSH[@]}" "pct exec $CT -- $quoted"
 }
+# A preparation runs without the step lock but holds the one that serializes staging, and a
+# `podman exec` keeps running on the server after its ssh client dies. So it gets a stdin that
+# says `hold` and then stays open for as long as this shipper and its ssh live: qwen_submit.py
+# goes no further once that stdin closes. The subshell drops the write end, or ssh would hold its own
+# stdin open.
+HOLD=
+prepare_on_server() {
+  if [ -z "$HOLD" ]; then
+    exec {HOLD}<> <(:)
+    exec {HOLD_READ}< "/dev/fd/$HOLD"
+  fi
+  echo hold >&"$HOLD"
+  (
+    exec <&"$HOLD_READ" {HOLD_READ}<&- {HOLD}>&-
+    in_ct podman exec -i usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py "$@" --phase prepare
+  )
+}
 # With --step-window-minutes N, native publication starts only in the first N minutes of an
 # hour, which leaves the rest of the hour to the priority controller. Sets LOCK_WAIT to the
 # seconds left to take the lock, so a queued step can't start after the window closes.
@@ -374,11 +391,11 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
     # Admission, staging and the shared models' checksums need no step lock, so they run first
     # (phase prepare); the lock covers only admission again and create_work (phase publish).
     log "$chunk: native staging, outside the step lock"
-    if in_ct podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
+    if prepare_on_server \
       --campaign "$target" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS" \
       --sample "$sample" --max-pages "$n" --max-ready "$QWEN_MAX_READY" --prompt-version "$version" \
       ${bundle:+--bundle-size "$bundle"} ${bundle:+${PAGE_RECORDS:+--page-records "$PAGE_RECORDS"}} \
-      ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half} ${eng[@]+"${eng[@]}"} --phase prepare; then
+      ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half} ${eng[@]+"${eng[@]}"}; then
       :
     else
       rc=$?
@@ -443,8 +460,7 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "
     --bundle-size "$QWEN_BUNDLE" ${PAGE_RECORDS:+--page-records "$PAGE_RECORDS"}
     ${SUBMIT_BINARY:+--submit-binary "$SUBMIT_BINARY"} ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half}
     ${ENGLISH[@]+"${ENGLISH[@]}"} --held-only)
-  if in_ct podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
-    "${held_args[@]}" --phase prepare; then
+  if prepare_on_server "${held_args[@]}"; then
     :
   else
     rc=$?

@@ -119,7 +119,8 @@ pub const ALTO_PLATFORM_FAMILY: &str = "usnm_platform_family";
 pub const ALTO_JOB_ID: &str = "usnm_job_id";
 /// The `fileIdentifierLocation` of a column-cut read's options (#2122): the read's
 /// `options_json`, whose `column_cut` gives the cut positions, `none`, `right to left` or
-/// `not decoded`, so a cut read and one read whole can be told apart.
+/// `not decoded`, and whose `column_cut_slope` gives the page's tilt when it was looked at
+/// for gutters, so a cut read and one read whole can be told apart.
 pub const ALTO_READ_OPTIONS: &str = "usnm_read_options";
 
 impl Provenance {

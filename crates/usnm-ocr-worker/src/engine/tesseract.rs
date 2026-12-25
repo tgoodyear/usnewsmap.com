@@ -504,7 +504,7 @@ impl Tesseract {
             self.read_page_cut(image, models, work, level).await
         } else {
             let out = self.read_page(image, models, work, level).await?;
-            Ok(cut_options(out, "right to left"))
+            Ok(cut_options(out, "right to left", None))
         }
     }
 
@@ -702,8 +702,8 @@ impl Tesseract {
     /// page. The page timeout holds for the whole read: decoding, cutting,
     /// writing the strips and reading them, or reading the page whole when
     /// it falls back. A page with one strip, or a scan the worker can't
-    /// decode, is read whole. The read's options record the cut positions,
-    /// `none` or `not decoded`. The strips' text and ALTO together are held
+    /// decode, is read whole. The read's options record the cut positions (or
+    /// `none`) and the page's slope, or `not decoded`. The strips' text and ALTO together are held
     /// to the limits of one page's (`MAX_TEXT`, `MAX_ALTO`).
     async fn read_page_cut(
         &self,
@@ -727,21 +727,21 @@ impl Tesseract {
             deadline,
             tokio::task::spawn_blocking(move || {
                 column_cut::decode_gray(&bytes).map(|g| {
-                    let strips = column_cut::strips(&g);
-                    (g, strips)
+                    let cut = column_cut::cut(&g);
+                    (g, cut)
                 })
             }),
         )
         .await
         .map_err(|_| self.timed_out())?
         .context("the column cut's task")?;
-        let (gray, strips) = match cut {
-            Ok((g, s)) if s.len() > 1 => (g, s),
-            Ok(_) => {
+        let (gray, cut) = match cut {
+            Ok((g, c)) if c.strips.len() > 1 => (g, std::sync::Arc::new(c)),
+            Ok((_, c)) => {
                 let out = self
                     .read_page_by(image, models, work, level, Some(deadline))
                     .await?;
-                return Ok(cut_options(out, "none"));
+                return Ok(cut_options(out, &c.describe(), Some(c.slope)));
             }
             Err(e) => {
                 tracing::warn!(
@@ -751,28 +751,28 @@ impl Tesseract {
                 let out = self
                     .read_page_by(image, models, work, level, Some(deadline))
                     .await?;
-                return Ok(cut_options(out, "not decoded"));
+                return Ok(cut_options(out, "not decoded", None));
             }
         };
         let gray = std::sync::Arc::new(gray);
-        let mut texts = Vec::with_capacity(strips.len());
-        let mut altos = Vec::with_capacity(strips.len());
+        let mut texts = Vec::with_capacity(cut.strips.len());
+        let mut altos = Vec::with_capacity(cut.strips.len());
         let (mut text_bytes, mut alto_bytes) = (0u64, 0u64);
-        for (k, &(x0, x1)) in strips.iter().enumerate() {
+        for k in 0..cut.strips.len() {
             let base = format!("strip-{k}");
             let name = format!("{base}.png");
             let path = work.join(&name);
-            let g = gray.clone();
+            let (g, c) = (gray.clone(), cut.clone());
             // Encoded in memory, so a task left running after a timeout
             // writes nothing into the scratch directory.
-            let png = tokio::time::timeout_at(
+            let (x0, png) = tokio::time::timeout_at(
                 deadline,
                 tokio::task::spawn_blocking(move || {
                     let mut png = std::io::Cursor::new(Vec::new());
-                    image::imageops::crop_imm(&*g, x0, 0, x1 - x0, g.height())
-                        .to_image()
+                    let (x0, strip) = c.crop(&g, k);
+                    strip
                         .write_to(&mut png, image::ImageFormat::Png)
-                        .map(|()| png.into_inner())
+                        .map(|()| (x0, png.into_inner()))
                 }),
             )
             .await
@@ -821,7 +821,7 @@ impl Tesseract {
             .into());
         }
         let out = self.output(models, text, alto)?;
-        Ok(cut_options(out, &column_cut::describe(&strips)))
+        Ok(cut_options(out, &cut.describe(), Some(cut.slope)))
     }
 
     /// The runs record's engine fields for a read with `profile`: the
@@ -886,11 +886,15 @@ async fn write_new(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
     })
 }
 
-/// `out` with the column cut (`cut`) in its read's options.
-fn cut_options(mut out: EngineOutput, cut: &str) -> EngineOutput {
+/// `out` with the column cut (`cut`) in its read's options, and the page's
+/// slope when the page was looked at for cuts.
+fn cut_options(mut out: EngineOutput, cut: &str, slope: Option<f64>) -> EngineOutput {
     let mut options: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&out.read.options_json).unwrap_or_default();
     options.insert("column_cut".into(), cut.into());
+    if let Some(slope) = slope {
+        options.insert("column_cut_slope".into(), slope.into());
+    }
     out.read.options_json = serde_json::Value::Object(options).to_string();
     out
 }

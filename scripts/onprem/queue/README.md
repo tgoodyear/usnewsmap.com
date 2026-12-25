@@ -30,11 +30,13 @@ into `_`: `ocr-priority`, `ocr-bulk` and `ocr-deadletter` are `ocr_priority`,
 | `ingest_producer` | Send to every queue; read and delete `ocr_deadletter`                                 |
 | `dash_reader`     | Metrics and peek                                                                      |
 
-`controller.sql` adds the BOINC controller's job table in its own schema,
+`controller.sql` adds the BOINC controller's job table and reservation ledger in their own schema,
 `usnm_controller`, and its role `controller_service`, which may use nothing
 else in the database
 ([design](../../../docs/boinc/server/controller-workers-design.md)). It is run
-by hand in the same way and is not part of `setup.sql`.
+by hand in the same way and is not part of `setup.sql`. After this database is
+restored from a backup, the ledger has to be rebuilt before any controller
+worker starts: `usnm-controller restore`, in the design's last section.
 
 Each role logs in only with a certificate whose CN is the role
 (`queue-ct.sh --issue-client --role <name>`), and none has a password. Tested
