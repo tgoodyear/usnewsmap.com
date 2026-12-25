@@ -294,6 +294,18 @@ class DryRun(Case):
             self.kept("another workunit names it")
             self.w.sql("DELETE FROM workunit WHERE id = ?", unit)
 
+    def test_a_link_that_leads_nowhere_in_a_batch_ends_the_run(self):
+        self.w.bundle(row=False)
+        batch = self.w.archive / "batches/0001"
+        for part in ("handoff", "handoff/dispatch", "handoff/dispatch/jobs", "db"):
+            with self.subTest(part=part):
+                link = batch / part
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(self.w.base / "nowhere")
+                with self.assertRaises(SystemExit):
+                    self.w.run()
+                link.unlink()
+
     def test_every_export_of_an_archived_row_counts(self):
         bundle, _ = self.w.bundle(row=False)
         first = self.w.archive_rows(bundle)

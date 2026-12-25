@@ -344,6 +344,22 @@ class Database:
 
 # --- the archive -----------------------------------------------------------------------------
 
+def directory_look(batch, *parts):
+    """What a batch's directory looks like now, through links, or None when the batch has none.
+    A link that leads nowhere on the way ends the run: what is behind it is not known."""
+    path = os.path.join(batch, *parts)
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        for n in range(1, len(parts) + 1):
+            if os.path.islink(part := os.path.join(batch, *parts[:n])):
+                die(f"{part} is a link that leads nowhere")
+        return None
+    except OSError as e:
+        die(f"{path} cannot be looked up ({e})")
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
+
+
 class Archive:
     """What archive_history.py moved out: the dispatch records of archived jobs, and the rows of
     archived workunits, from every --archive's batches/NNNN/."""
@@ -361,7 +377,7 @@ class Archive:
         for batch in self.batches:
             self.alive()
             jobs = os.path.join(batch, "handoff", "dispatch", "jobs")
-            look = hr.file_look(jobs)
+            look = directory_look(batch, "handoff", "dispatch", "jobs")
             if look is None:
                 continue
             known = self.records.get(jobs)
@@ -393,7 +409,7 @@ class Archive:
         chunks = {}
         for batch in self.batches:
             directory = os.path.join(batch, "db")
-            if hr.file_look(directory) is None:
+            if directory_look(batch, "db") is None:
                 continue
             for name in sorted(filter(CHUNK_FILE.fullmatch, os.listdir(directory))):
                 self.alive()
