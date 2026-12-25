@@ -1876,8 +1876,8 @@ def paused_by(maintenance, unit=None):
 ARCHIVE_QUEUED_DIR = Path("/run/usnm-boinc-held-archive.lock.queued.d")
 ARCHIVE_NO_PAUSE_DIR = Path("/run/usnm-boinc-held-archive.lock.no-pause.d")
 # A held-archive.sh --alongside run pauses the controller only while it dispatches a batch. It keeps
-# its latest pause here, under its invocation: "<start> <end>" in Unix seconds, "<start>" while the
-# pause lasts, and empty before the first.
+# its pauses here, under its invocation, one a line, oldest first: "<start> <end>" in Unix seconds,
+# "<start>" while the last one lasts, and an empty file before the first.
 ARCHIVE_PAUSES_DIR = Path("/run/usnm-boinc-held-archive.lock.pauses.d")
 INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -1887,24 +1887,32 @@ def _archive_run_paused_nothing(invocation):
         (folder / invocation).exists() for folder in (ARCHIVE_QUEUED_DIR, ARCHIVE_NO_PAUSE_DIR))
 
 
-def _archive_pause(invocation, entry, now):
-    """`entry`, a run as archive_runs reports it, cut to the pause the run recorded: None when it has
-    paused nothing yet, and the entry unchanged when it recorded nothing that can be read."""
+def _archive_pauses(invocation, entry, now):
+    """The pauses the run recorded, each in the form of `entry`, the run as archive_runs reports it:
+    [] when it has paused nothing yet, and None when it recorded nothing that can be read."""
     try:
         if not INVOCATION_ID.fullmatch(invocation):
-            return entry
-        times = [int(word) for word in (ARCHIVE_PAUSES_DIR / invocation).read_text().split()]
+            return None
+        lines = [[int(word) for word in line.split()]
+                 for line in (ARCHIVE_PAUSES_DIR / invocation).read_text().splitlines()]
     except (OSError, ValueError):
-        return entry
-    if not times:
         return None
-    # A run that ended in a pause (it failed, or was killed) ended the pause with it at the latest.
-    start, end = times[0], times[1] if len(times) == 2 else entry[1]
-    if end is not None:
-        end = min(end, int(now))
-    if len(times) > 2 or not 0 <= start <= (int(now) if end is None else end):
-        return entry
-    return [start, end, *entry[2:]]
+    pauses, after = [], 0
+    for n, times in enumerate(lines):
+        if len(times) == 2:
+            start, end = times
+        elif len(times) == 1 and n == len(lines) - 1:
+            # A run that ended in a pause (it failed, or was killed) ended the pause with it at the latest.
+            start, end = times[0], entry[1]
+        else:
+            return None
+        if end is not None:
+            end = min(end, int(now))
+        if not after <= start <= (int(now) if end is None else end):
+            return None
+        pauses.append([start, end, *entry[2:]])
+        after = end
+    return pauses
 
 
 def archive_runs(maintenance=()):
@@ -1914,8 +1922,9 @@ def archive_runs(maintenance=()):
     evaluator remembers the earlier ones (feed_status.archive_runs). A unit that never ran is left out,
     and so is a run that is only queued or that ended with nothing to archive (ARCHIVE_QUEUED_DIR,
     ARCHIVE_NO_PAUSE_DIR): it paused nothing, so it must not excuse usnm_ocr_no_work, however long it
-    took. A run that recorded its pauses (--alongside, ARCHIVE_PAUSES_DIR) is reported as its latest
-    pause, not as the whole run, for the same reason: the controller ticks beside its bridge steps."""
+    took. A run that recorded its pauses (--alongside, ARCHIVE_PAUSES_DIR) is reported as those
+    pauses, not as the whole run, for the same reason: the controller ticks beside its bridge steps. Past
+    MAX_ARCHIVE_RUNS entries the oldest pauses are left out (the evaluator has seen them)."""
     raw = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--no-pager",
                *ARCHIVE_UNIT_GLOBS]).decode()
     units = set(maintenance)
@@ -1923,7 +1932,7 @@ def archive_runs(maintenance=()):
         fields = line.split()
         if fields and ARCHIVE_UNIT.fullmatch(fields[0]):
             units.add(fields[0])
-    runs = []
+    runs, pauses = [], []
     for unit in sorted(units):
         status = dict(line.split("=", 1) for line in run([
             "systemctl", "show", unit, "-p", "LoadState", "-p", "SubState",
@@ -1945,14 +1954,19 @@ def archive_runs(maintenance=()):
             entry = [started, max(started, int(now - (mono - end)))]
             if status.get("Result", "success") != "success":
                 entry.append(True)  # failed: it excuses no gap (feed_status.archive_excuse)
-        entry = entry and _archive_pause(status.get("InvocationID", ""), entry, now)
-        if entry:
+        recorded = entry and _archive_pauses(status.get("InvocationID", ""), entry, now)
+        if recorded is not None:
+            pauses += recorded
+        elif entry:
             runs.append(entry)
     # One run is one entry: two units that report the same start and end (a parent and its child
     # pass) are the same run.
     runs = [list(r) for r in dict.fromkeys(tuple(r) for r in runs)]
     if len(runs) > MAX_ARCHIVE_RUNS:
         raise ValueError("too many archive units")
+    # The one under way last, so it is never the one left out.
+    pauses.sort(key=lambda r: (r[1] is None, r[0]))
+    runs += pauses[max(0, len(runs) + len(pauses) - MAX_ARCHIVE_RUNS):]
     return sorted(runs, key=lambda r: r[0])
 
 

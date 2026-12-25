@@ -1325,7 +1325,15 @@ class MaintenanceTests(unittest.TestCase):
             "1" * 32: ("dead", 1300, 4003, "success", f"{NOW - 1010} {NOW - 1020}\n", [NOW - 3700, NOW - 997]),
             "2" * 32: ("dead", 1400, 4004, "success", None, [NOW - 3600, NOW - 996]),
             # A second's rounding never puts a pause in the future.
-            "3" * 32: ("start", 4300, 0, "success", f"{NOW - 200} {NOW + 1}\n", [NOW - 200, NOW])}
+            "3" * 32: ("start", 4300, 0, "success", f"{NOW - 200} {NOW + 1}\n", [NOW - 200, NOW]),
+            # Every pause of a run, and only the last may be open.
+            "4" * 32: ("start", 1500, 0, "success", f"{NOW - 3000} {NOW - 2700}\n{NOW - 90}\n",
+                       [NOW - 3000, NOW - 2700], [NOW - 90, None]),
+            "5" * 32: ("dead", 1600, 4005, "exit-code", f"{NOW - 2900} {NOW - 2600}\n{NOW - 1500}\n",
+                       [NOW - 2900, NOW - 2600, True], [NOW - 1500, NOW - 995, True]),
+            "6" * 32: ("dead", 1700, 4006, "success", f"{NOW - 2800}\n{NOW - 1500} {NOW - 1400}\n",
+                       [NOW - 3300, NOW - 994])}
+        expected = [entry for case in cases.values() for entry in case[5:] if entry]
         units = {f"usnm-boinc-held-archive-native-feed-{n}.service": invocation for n, invocation in enumerate(cases)}
 
         def run(argv, **_):
@@ -1337,7 +1345,7 @@ class MaintenanceTests(unittest.TestCase):
                     f"ExecMainExitTimestampMonotonic={end * 10**6}\nResult={result}\n"
                     f"InvocationID={invocation}\n").encode()
         with tempfile.TemporaryDirectory() as folder, patch.object(C, "run", side_effect=run), \
-                patch.object(C, "MAX_ARCHIVE_RUNS", len(cases)), \
+                patch.object(C, "MAX_ARCHIVE_RUNS", len(expected)), \
                 patch.object(C, "ARCHIVE_PAUSES_DIR", Path(folder)), \
                 patch.object(C.time, "time", return_value=NOW), \
                 patch.object(C.time, "clock_gettime", return_value=5000):
@@ -1346,7 +1354,21 @@ class MaintenanceTests(unittest.TestCase):
                     (Path(folder) / invocation).write_text(case[4])
             runs = C.archive_runs()
             C.validate_archive_runs(runs, NOW)
-        self.assertCountEqual(runs, [case[5] for case in cases.values() if case[5]])
+        self.assertCountEqual(runs, expected)
+
+    def test_archive_runs_drop_the_oldest_pauses_past_the_limit(self):
+        def run(argv, **_):
+            if argv[1] == "list-units":
+                return b"usnm-boinc-held-archive.service loaded activating start Archive\n"
+            return (f"LoadState=loaded\nSubState=start\nExecMainStartTimestampMonotonic={1000 * 10**6}\n"
+                    f"ExecMainExitTimestampMonotonic=0\nResult=success\nInvocationID={'a' * 32}\n").encode()
+        pauses = [[NOW - 3900 + 100 * n, NOW - 3890 + 100 * n] for n in range(C.MAX_ARCHIVE_RUNS + 3)]
+        with tempfile.TemporaryDirectory() as folder, patch.object(C, "run", side_effect=run), \
+                patch.object(C, "ARCHIVE_PAUSES_DIR", Path(folder)), \
+                patch.object(C.time, "time", return_value=NOW), \
+                patch.object(C.time, "clock_gettime", return_value=5000):
+            (Path(folder) / ("a" * 32)).write_text("".join(f"{start} {end}\n" for start, end in pauses))
+            self.assertEqual(C.archive_runs(), pauses[3:])
 
     def test_archive_runs_leave_out_a_run_that_paused_nothing(self):
         # #2131: a --skip-if-idle dry run can take minutes, and the run then ends with nothing to

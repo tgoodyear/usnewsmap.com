@@ -1793,6 +1793,9 @@ class SlicedBridgeTests(BridgeTests):
         super().setUp()
         self.dispatch = Path(self.tmp.name) / "handoff-root"
         (self.dispatch / "dispatch/jobs").mkdir(parents=True)
+        no_gap = mock.patch.object(archive, "DEFAULT_SLICE_GAP_SECS", 0)
+        no_gap.start()
+        self.addCleanup(no_gap.stop)
 
     def argv(self, *extra):
         return super().argv("--slice-secs", "5", "--dispatch-root", str(self.dispatch), *extra)
@@ -2018,11 +2021,9 @@ class SlicedBridgeTests(BridgeTests):
                     with self.between_slices(change, hold):
                         self.refused(said, "stop and reconcile")
                     self.assertEqual((self.handoff / "jobs" / job_id(1)).exists(), hold == 2)
-                    # A resume finds the same, sliced or (for a bundle, as it has no dispatch
-                    # root to look at) whole.
+                    # A resume finds the same, sliced or whole (the plan names the dispatch root).
                     self.refused(said, "stop and reconcile")
-                    if name != "export":
-                        self.refused(said, "stop and reconcile", argv=super().argv(*self.APPLY))
+                    self.refused(said, "stop and reconcile", argv=super().argv(*self.APPLY))
                     self.assertEqual(spool, tree(self.results))
                 self.tearDown()
                 self.setUp()
@@ -2030,6 +2031,54 @@ class SlicedBridgeTests(BridgeTests):
     def test_a_journal_that_came_back_stops_the_run(self):
         with self.between_slices(lambda: self.write_journal(1), 3):
             self.refused("has a journal again", "stop and reconcile")
+
+    def stopped_after_the_last_move(self):
+        with mock.patch.object(archive, "archived_entries", side_effect=OSError("injected")):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        self.assertFalse(any((self.handoff / "jobs" / job_id(n)).exists() for n in (1, 2, 3, 5)))
+        self.assertFalse((self.batch / "receipts/bridge.json").exists())
+
+    def test_a_resume_with_nothing_left_to_move_still_checks_the_batch(self):
+        changes = {"new journal": ("in use again", lambda: self.write_journal(7, bundle=self.bundle_x)),
+                   "export": ("exported again", lambda: self.export_again(1))}
+        for name, (said, change) in changes.items():
+            with self.subTest(change=name):
+                self.stopped_after_the_last_move()
+                change()
+                self.refused(said, "stop and reconcile")
+                self.refused(said, "stop and reconcile", argv=super().argv(*self.APPLY))
+            self.tearDown()
+            self.setUp()
+        self.stopped_after_the_last_move()
+        # Under the locks: with one of them held elsewhere it does not finish.
+        with open(self.locks[0], "a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.assertEqual(run(self.argv(*self.APPLY, "--lock-wait-mins", "0"))[0], 1)
+        self.finish()
+
+    def test_a_whole_resume_needs_the_dispatch_root_the_plan_names(self):
+        with self.between_slices(lambda: self.export_again(1), 2):
+            self.refused("exported again")
+        shutil.rmtree(self.dispatch)
+        self.refused("dispatch/jobs", argv=super().argv(*self.APPLY))
+        self.assertTrue((self.handoff / "jobs" / job_id(1) / "record.json").is_file())
+
+    def test_the_locks_are_let_go_before_every_slice(self):
+        events, real = [], archive.flocked
+
+        @contextlib.contextmanager
+        def flocked(paths, *args, **kwargs):
+            with real(paths, *args, **kwargs):
+                if kwargs.get("step") == "bridge":
+                    events.append("hold")
+                yield
+
+        with mock.patch.object(archive, "flocked", flocked), \
+                mock.patch.object(archive.time, "sleep", events.append):
+            code, _, errors = run(self.argv(*self.APPLY, "--slice-gap-secs", "7"))
+        self.assertEqual(code, 0, errors)
+        # The plan's check, the journals, the outputs.
+        self.assertEqual(events, ["hold", 7, "hold", 7, "hold"])
 
     def test_a_file_rewritten_with_the_same_size_while_planning_moves_nothing(self):
         for path in (self.handoff / "jobs" / job_id(1) / "page", self.handoff / "jobs" / job_id(2) / "record.json",

@@ -2033,9 +2033,9 @@ def bundle_refs(record):
 
 class BatchGuard:
     """What has to stay true of a batch while its files are moved, looked at again under every
-    lock hold of a sliced bridge step (check): between two holds the controller and the bridge's
-    other steps run, and any of them can write a journal or export a job again. Only journals
-    that changed since the last look are read again.
+    lock hold of a sliced bridge step and of a resumed one (check): between two holds the controller
+    and the bridge's other steps run, and any of them can write a journal or export a job again. Only
+    journals that changed since the last look are read again.
 
     `marks` is what the files of the batch looked like when the plan was made (confirm_plan)."""
 
@@ -2184,8 +2184,8 @@ class Turn:
 
 def in_slices(hold, check, function, items, slice_secs, gap_secs):
     """function(item, turn) on every item, FILE_WORKERS at a time, holding `hold()` (the bridge's
-    locks) for about slice_secs at a stretch, with gap_secs between two stretches in which a
-    waiting step takes them. Each stretch starts with check(), whose time counts. No item starts
+    locks) for about slice_secs at a stretch, with gap_secs before each one, the first too (the
+    caller has just let the locks go), in which a waiting step takes them. Each stretch starts with check(), whose time counts. No item starts
     after the stretch's time is up, except the first of a stretch, and none is split between two:
     one under way is finished. A function that returns False has left its item untouched for the
     next stretch, and ends this one. The first failure ends it all, after the items under way have
@@ -2211,11 +2211,8 @@ def in_slices(hold, check, function, items, slice_secs, gap_secs):
                 else:
                     turn.finished += 1
 
-    first = True
     while waiting:
-        if not first:
-            time.sleep(gap_secs)
-        first = False
+        time.sleep(gap_secs)
         with hold():
             turn = Turn(slice_secs)
             check()
@@ -2636,8 +2633,8 @@ def bridge(args):
     require_apply(args)
     sliced = args.slice_secs is not None
     exported = args.dispatch_root.resolve() / "dispatch/jobs" if args.dispatch_root else None
-    require(not sliced or (exported is not None and exported.is_dir()),
-            "--slice-secs needs --dispatch-root, the hand-off root that holds dispatch/jobs/")
+    require(exported.is_dir() if exported else not sliced,
+            "--slice-secs needs --dispatch-root, and that must be the hand-off root that holds dispatch/jobs/")
 
     def hold():
         # /run is emptied at boot, but the bridge has created its state directory's lock.
@@ -2650,14 +2647,22 @@ def bridge(args):
     # as live and leave the bundle's outputs behind.
     with flocked([batch.parent / BRIDGE_RUN_LOCK], wait_secs=args.lock_wait_mins * 60, step="bridge-run",
                  plan=manifest.get("plan", "")), contextlib.nullcontext() if sliced else hold():
-        guard = BatchGuard(manifest, handoff_dir, exported if sliced else None)
+        guard = BatchGuard(manifest, handoff_dir, exported)
         resumed = plan_path.is_file()
         if resumed:
             plan = planned()
             progress(f"resuming bridge step of batch {batch.name}")
+            if exported is None and plan.get("dispatch_root") and not receipt_path.is_file():
+                # The locks were let go since, so what the plan was made to look at is looked at
+                # whatever options this run was given.
+                guard.exported = Path(plan["dispatch_root"]) / "dispatch/jobs"
+                require(guard.exported.is_dir(), f"{guard.exported} is gone, which bridge-plan.json names to look for "
+                                                 "jobs exported again; name the hand-off root with --dispatch-root")
         else:
             plan = {**bridge_plan(manifest, handoff_dir, results, guard=guard if sliced else None),
                     "manifest_sha256": manifest_sha256}
+            if exported:
+                plan["dispatch_root"] = str(args.dispatch_root.resolve())
             need = sum(entry["size"] for files in plan["jobs"].values() for entry in files) \
                 + sum(entry["size"] for entry in plan["spool"])
             batch.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2717,12 +2722,15 @@ def bridge(args):
                     # What an earlier run moved needs no lock: it is checked against the plan below.
                     there = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
                     guard.gone = set(plan["jobs"]) - set(there)
+                    outputs = [entry for entry in plan["spool"] if (results / entry["path"]).exists()]
+                    if resumed and not there and not outputs:
+                        # No slice follows to look at the batch again, and the receipt says it is drained.
+                        with hold():
+                            check()
                     in_slices(hold, check, archive_job, there, args.slice_secs, args.slice_gap_secs)
-                    in_slices(hold, check, archive_spool,
-                              [entry for entry in plan["spool"] if (results / entry["path"]).exists()],
-                              args.slice_secs, args.slice_gap_secs)
+                    in_slices(hold, check, archive_spool, outputs, args.slice_secs, args.slice_gap_secs)
                 else:
-                    if resumed:  # the locks were let go since the plan was made
+                    if resumed or exported:  # the locks were let go since the plan was made, or the dispatch
                         guard.check(plan)
                     for job in plan["jobs"]:
                         archive_job(job)
@@ -3114,10 +3122,11 @@ def main(argv=None):
                           "at most half of it, and a move under way when the time is up is finished. "
                           "Needs --dispatch-root")
     two.add_argument("--slice-gap-secs", type=slice_length, default=DEFAULT_SLICE_GAP_SECS,
-                     help=f"how long the locks are let go between two slices (default: {DEFAULT_SLICE_GAP_SECS})")
+                     help=f"how long the locks are let go before each slice (default: {DEFAULT_SLICE_GAP_SECS})")
     two.add_argument("--dispatch-root", type=Path,
-                     help="the controller's hand-off root on this host, which holds dispatch/jobs/: a sliced run "
-                          "stops at a job exported again since the dispatch step")
+                     help="the controller's hand-off root on this host, which holds dispatch/jobs/: the step "
+                          "stops at a job exported again since the dispatch step. The plan keeps it, and a run "
+                          "that resumes the plan without this option looks there too")
     two.add_argument("--leave-kept-pages", action="store_true",
                      help="remove a job's `page` without archiving it when a --kept-root holds the same bytes, "
                           "read and compared just before (#2508); any other page is archived")
