@@ -15,8 +15,12 @@ import logging
 from pathlib import Path
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 # The first app version that reads each request version (qwen-auto-cohort.py keeps the same table
@@ -1274,6 +1278,27 @@ def stage_roots_lock(share, wait_secs=None):
         yield
 
 
+def chunk_jobs(a, quality):
+    """The quality.json of each page this run may stage: with --sample the chunk's own, none with
+    --held-only, otherwise the whole campaign's. A campaign grows to tens of thousands of pages on
+    the share, and reading them all kept the staging lock from every other root. A page with no
+    quality.json (LoC had no scan of it) is left out here; publication checks each page's outcome."""
+    if getattr(a, "held_only", False):
+        return []
+    if getattr(a, "sample", None) is None:
+        return [*quality.glob("pages/*/quality.json"), *quality.glob("units/*/quality.json")]
+    paths = []
+    for doc in dict.fromkeys(json.loads(line)["doc_id"] for line in a.sample.read_text().splitlines()):
+        if not re.fullmatch(r"[a-z0-9]+_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+", doc):
+            raise RuntimeError("Invalid source document identity")
+        # As in qwen stage --members: a page not under pages/ may be an older one under units/.
+        path = next((p for p in (quality / layout / doc / "quality.json" for layout in ("pages", "units"))
+                     if p.exists()), None)
+        if path is not None:
+            paths.append(path)
+    return paths
+
+
 def stage_root(a, root, quality, new_pages):
     """The pages this run stages into `root`, after the checks that no page is English, unclassified
     or already in another root. The checks and the staging hold one lock for every root: the bridge
@@ -1285,22 +1310,34 @@ def stage_root(a, root, quality, new_pages):
 
 def _stage_root(a, root, quality, new_pages):
     elsewhere = held_elsewhere(a.share, root, getattr(a, "reread_half", False))
-    for path in [*quality.glob("pages/*/quality.json"), *quality.glob("units/*/quality.json")]:
+    paths = chunk_jobs(a, quality)
+    for path in paths:
         job = json.loads(path.read_text())
         if (job["language"] in ("", "und") or (job["language"] == "eng" and not getattr(a, "allow_english", False))
                 or job["doc_id"] in elsewhere):
             raise RuntimeError(f"Refusing English, unclassified or duplicate page: {path}")
         assert_request_cohort(job, a.prompt_version)
+    # A chunk with no page to stage names none, and stages none: only held pages can be packed.
+    sampled = getattr(a, "sample", None) is not None
+    chunked = [path.parent.name for path in paths] if sampled else []
     engine = json.loads(a.engine_plan.read_text())["engine"]
     stage = [a.stage_binary, "qwen", "stage", "--quality-root", str(quality), "--root", str(root),
              "--engine-image", engine["image"], "--engine-llama", engine["llama"],
-             "--engine-weights", engine["weights"], "--max-pages", str(new_pages),
+             "--engine-weights", engine["weights"], "--max-pages", str(new_pages if chunked or not sampled else 0),
              "--gpu-timeout-secs", "14400", "--cpu-timeout-secs", "7200", "--bundle-size", str(a.bundle_size),
              "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version), *crop_args(a)]
     if a.page_records is not None:
         stage += ["--page-records", str(a.page_records)]
-    with held_run(root):
-        subprocess.run(stage, check=True)
+    with tempfile.NamedTemporaryFile("w", prefix="qwen-members-", suffix=".json") as members:
+        if chunked:
+            json.dump(chunked, members)
+            members.flush()
+            stage += ["--members", members.name]
+            if a.bundle_size > 1:
+                # This feed publishes the whole root, so a bundle may mix chunks (held pages do).
+                stage.append("--pack-whole-root")
+        with whole_step(), held_run(root):
+            subprocess.run(stage, check=True)
 
 
 def crop_args(a):
@@ -1312,6 +1349,69 @@ def crop_args(a):
     if getattr(a, "crop_res", None):
         args += ["--crop-res", a.crop_res]
     return args
+
+
+# This preparation's client: whether it is gone, and whether a step runs that must finish first.
+CLIENT = {"gone": False, "in_step": False}
+
+
+@contextlib.contextmanager
+def whole_step():
+    """Around a child that must not be killed half-way (staging, the shared models' copy): if the
+    client goes away meanwhile, the preparation stops when the step has ended."""
+    CLIENT["in_step"] = True
+    try:
+        yield
+    finally:
+        CLIENT["in_step"] = False
+    if CLIENT["gone"]:
+        raise SystemExit(CLIENT_GONE)
+
+
+CLIENT_GONE = "the shipper went away; preparation stopped"
+
+
+def stop_with_client(fd=0):
+    """Ends this preparation when the shipper that asked for it goes away. `podman exec` leaves
+    the process running after its client dies, and an orphan would wait for the staging lock and
+    then keep it from every later preparation. The shipper writes `hold` to stdin, a pipe
+    (`podman exec -i`), and keeps it open. A pipe that closes before the whole line came counts as
+    gone too. A stdin that is no pipe (/dev/null: a shipper from before this) or that says
+    something else is not watched, nor is a closed one. A step that has begun finishes first
+    (whole_step)."""
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        return
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        return
+    main_thread = threading.main_thread().ident
+
+    def gone(signum, frame):
+        CLIENT["gone"] = True
+        if not CLIENT["in_step"]:
+            signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+            raise SystemExit(CLIENT_GONE)
+
+    def watch():
+        try:
+            line = b""
+            while line != b"hold\n":
+                byte = os.read(fd, 1)
+                if not byte:
+                    break
+                line += byte
+                if not b"hold\n".startswith(line):
+                    return
+            while byte:
+                byte = os.read(fd, 4096)
+        except OSError:
+            return
+        # To the main thread by name: that interrupts a wait for the lock.
+        signal.pthread_kill(main_thread, signal.SIGUSR1)
+
+    signal.signal(signal.SIGUSR1, gone)
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def main():
@@ -1396,6 +1496,8 @@ def main():
         return
     if a.allow_english and a.prompt_version != XIAOMI_VERSION:
         ap.error("--allow-english is for a Xiaomi-OCR-0 root (--prompt-version 5) only")
+    if a.phase == "prepare":
+        stop_with_client()
     target, batch = route(a.prompt_version, getattr(a, "crop_res", None) or "half")
     state = inventory(a.share, a.project, batch, documents_held=a.inventory)
     if a.inventory:
@@ -1458,8 +1560,9 @@ def main():
     if a.phase == "prepare":
         # The shared model files are hashed here, outside the step lock; publication only checks
         # that they are staged.
-        subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
-                        "--target", target, "--model-dir", str(a.models), "--models-only"], check=True)
+        with whole_step():
+            subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
+                            "--target", target, "--model-dir", str(a.models), "--models-only"], check=True)
         print(json.dumps({"campaign": a.campaign, "phase": "prepared", "staged_unsent_units": unsubmitted_units(root),
                           "held_pages": held_pages(root) if a.bundle_size > 1 else 0}, sort_keys=True))
         return

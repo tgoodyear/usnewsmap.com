@@ -35,7 +35,7 @@ SIDE_BY_SIDE_FILE = "/etc/usnm/boinc-priority-controller.side-by-side"
 PLAN = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 DELETE_CHUNK = 400
 # One read-many call: at most this many names and (by their listed sizes) bytes.
-READ_MANY_NAMES = 200
+READ_MANY_NAMES = 1000
 READ_MANY_BYTES = 64 * 1024 * 1024
 # How long a change waits for the host's hand-off lock, which the archive's parallel jobs (and a
 # sibling step) hold for moments: the host's own setting is 0 or 100 s.
@@ -194,7 +194,7 @@ class SshHandoff:
             raise HandoffRefused(f"reading {name} came short or damaged") from None
 
     def get_many(self, items):
-        """{name: (data, etag)} for (name, size) pairs, a few hundred to a call (read-many): an
+        """{name: (data, etag)} for (name, size) pairs, up to READ_MANY_NAMES to a call (read-many): an
         archive reads thousands of small objects, and an ssh session each is slow on a busy host."""
         found = {}
         chunk, chunk_bytes = [], 0

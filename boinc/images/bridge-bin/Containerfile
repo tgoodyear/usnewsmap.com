@@ -1,15 +1,18 @@
 # The usnm-boinc binary (PR #441's crate) and usnm-ocr-survey (the gold bundle builder, for the
 # gold-bundle step), compiled in release mode. boinc/scripts/build-boinc-images.sh
 # tags it with a hash of the Rust sources (crates/, Cargo.toml, Cargo.lock, rust-toolchain.toml),
-# embedded templates (boinc/apps/), .dockerignore and this file, and builds it only when that
-# tag is missing; the bridge image copies it out.
+# embedded templates (boinc/apps/) and lists (boinc/project/), .dockerignore and this file, and
+# builds it only when that tag is missing; the bridge image copies it out.
 #
 #   docker build -f boinc/images/bridge-bin/Containerfile .   (context: the repository)
 FROM ghcr.io/tgoodyear/mirror/rust:1-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS build
 ARG BUILD_JOBS=2
+# The commit the binary is built from. It is the exporter build a job's record carries
+# (docs/boinc/server/job-gate.md); without it records carry none.
+ARG USNM_GIT_SHA=
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked --jobs "$BUILD_JOBS" -p usnm-boinc -p usnm-ocr-survey
+RUN USNM_GIT_SHA="$USNM_GIT_SHA" cargo build --release --locked --jobs "$BUILD_JOBS" -p usnm-boinc -p usnm-ocr-survey
 
 FROM scratch
 COPY --from=build /src/target/release/usnm-boinc /usnm-boinc

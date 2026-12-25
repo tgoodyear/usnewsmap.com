@@ -735,6 +735,9 @@ with open({str(lock_path)!r}, 'a') as lock:
             images = artifacts.build(source, "a" * 40)
         self.assertEqual(run.call_count, 3)
         self.assertEqual(images["base"], "sha256:" + "1" * 64)
+        # Only the binary is built with the commit its job records name.
+        self.assertEqual(["USNM_GIT_SHA=" + "a" * 40 in call.args[0] for call in run.call_args_list],
+                         [True, False, False])
         with patch.object(artifacts, "inspect", side_effect=ValueError("source differs")), patch.object(artifacts, "run_build") as run:
             with self.assertRaises(ValueError):
                 artifacts.build(source, "b" * 40)

@@ -66,9 +66,10 @@
 #                         scheduler/held-pages/<plan>.<NNNN>.json lists as settled held is deleted. Only pages on the newest
 #                         fetched-scans list for the manifest's version are taken, and with
 #                         CLAIM_LANGUAGES only pages in those source languages (#866)
-#   HANDOFF_STEP=release  HANDOFF_DOCS=<doc_id>[,<doc_id>...]
+#   HANDOFF_STEP=release  HANDOFF_DOCS=<doc_id>[:<message sha256>[:<claimed_at>]][,...] (up to 100)
 #                         gives claimed pages back to their queue, for the nodes (a scan that
-#                         wasn't on the scan server after all)
+#                         wasn't on the scan server after all). An entry that names its claim
+#                         leaves another claim of the page alone (#2667)
 #   HANDOFF_STEP=renew    HANDOFF_RENEW=<doc_id>:<message sha256>[:<claimed_at>][,...] (up to 100)
 #                         CLAIM_LEASE_HOURS=<1 to 168> RENEW_NONCE=<8 to 64 letters or digits>
 #                         extends held claims' leases to CLAIM_LEASE_HOURS from now and saves each
@@ -710,11 +711,20 @@ case "${HANDOFF_STEP:-}" in
     exit "$rc" ;;
   release)
     [ -n "${QUEUE_URL:-}" ] || fail "QUEUE_URL is not set (the job's own setting)"
-    [[ ${HANDOFF_DOCS:-} =~ ^[A-Za-z0-9_,-]+$ ]] || fail "HANDOFF_DOCS is a comma-separated list of doc ids"
+    # The whole value first: `read` stops at a newline, which would drop an entry's claim.
+    [[ ${HANDOFF_DOCS:-} =~ ^[A-Za-z0-9_,:.+-]+$ ]] || fail "HANDOFF_DOCS is a comma-separated list of pages"
     IFS=, read -r -a docs <<< "$HANDOFF_DOCS"
-    [ "${#docs[@]}" -le 100 ] || fail "HANDOFF_DOCS is at most 100 doc ids"
+    [ "${#docs[@]}" -le 100 ] || fail "HANDOFF_DOCS is at most 100 pages"
     doc_args=()
-    for d in "${docs[@]}"; do doc_args+=(--doc-id "$d"); done
+    for d in "${docs[@]}"; do
+      if [[ $d =~ ^[A-Za-z0-9_-]+$ ]]; then
+        doc_args+=(--doc-id "$d")
+      elif [[ $d =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}(:[0-9TZ:.+-]{10,40})?$ ]]; then
+        doc_args+=(--claim "$d")
+      else
+        fail "HANDOFF_DOCS is <doc_id>[:<message sha256>[:<claimed_at>]][,...]"
+      fi
+    done
     usnm-boinc claim release --handoff-url "$HANDOFF_URL" --queue-url "$QUEUE_URL" "${doc_args[@]}" ;;
   renew)
     # Held claims' leases extended, so a page the plan still holds doesn't come back for

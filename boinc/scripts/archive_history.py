@@ -111,6 +111,11 @@ DEFAULT_BRIDGE_LOCKS = ("/run/usnm-boinc-step.lock", "/run/usnm-boinc-handoff.lo
 # for minutes; the bridge step waits this long for them (#835), well inside its 60-minute step.
 DEFAULT_BRIDGE_LOCK_WAIT_MINS = 30
 LOCK_RETRY_SECS = 5
+# Files hashed, copied or moved at a time, each with its own fsyncs.
+FILE_WORKERS = 8
+# The dispatch step's jobs copied and then deleted together (job_groups).
+GROUP_BLOBS = 6000
+GROUP_BYTES = 256 << 20
 # bridge --leave-kept-pages (#2508). The kept store's layout is scan_confirm.py's, and the rules
 # for a kept copy are handoff_retention.py's (kept_paths, kept_digest, primary_confirmed).
 PAGE = "page"
@@ -219,8 +224,9 @@ def tree_digest(entries):
 def archived_entries(root):
     if not root.is_dir():
         return []
-    return [{"path": str(path.relative_to(root)), "size": path.stat().st_size, "sha256": sha256_file(path)}
-            for path in sorted(root.rglob("*")) if path.is_file() and not path.name.endswith(".partial")]
+    paths = [path for path in sorted(root.rglob("*")) if path.is_file() and not path.name.endswith(".partial")]
+    return in_parallel(lambda path: {"path": str(path.relative_to(root)), "size": path.stat().st_size,
+                                     "sha256": sha256_file(path)}, paths, FILE_WORKERS)
 
 
 def emit(payload, stream=None):
@@ -504,12 +510,16 @@ def in_parallel(function, items, workers=REQUESTS):
     errors = []
     results = [None] * len(items)
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        index = {pool.submit(function, item): i for i, item in enumerate(items)}
-        for future in concurrent.futures.as_completed(index):
-            try:
-                results[index[future]] = future.result()
-            except Exception as error:  # every worker finishes; the first failure is raised
-                errors.append(error)
+        try:
+            index = {pool.submit(function, item): i for i, item in enumerate(items)}
+            for future in concurrent.futures.as_completed(index):
+                try:
+                    results[index[future]] = future.result()
+                except Exception as error:  # every worker finishes; the first failure is raised
+                    errors.append(error)
+        except BaseException:  # a stop: finish what has started, drop the rest, let the locks go
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
     if errors:
         raise errors[0]
     return results
@@ -965,6 +975,21 @@ def delete_blobs(container, doomed):
     return sum(container.delete(name, etag) for name, etag in doomed)
 
 
+def job_groups(jobs, planned):
+    """The jobs' name lists in groups of whole jobs, each of at most GROUP_BLOBS blobs and
+    GROUP_BYTES bytes (a job over either is a group of its own): what is held in memory at once."""
+    group, count, size = [], 0, 0
+    for names in jobs:
+        job_bytes = sum(planned[name]["size"] for name in names)
+        if group and (count + len(names) > GROUP_BLOBS or size + job_bytes > GROUP_BYTES):
+            yield group
+            group, count, size = [], 0, 0
+        group.append(names)
+        count, size = count + len(names), size + job_bytes
+    if group:
+        yield group
+
+
 def handoff_step(manifest, container, batch):
     """Copies each of the batch's blobs into the archive, checks the copy, then deletes the
     blob only while it is still the version copied (If-Match). A job's record.json goes last,
@@ -983,37 +1008,54 @@ def handoff_step(manifest, container, batch):
     for name in planned:
         by_job.setdefault(JOB_BLOB.fullmatch(name)[1], []).append(name)
 
-    def archive_job(names):
-        doomed = []
-        ordered = sorted(names, key=lambda name: (bool(RECORD_BLOB.fullmatch(name)), name))
-        # The blobs still to copy, read together where the store allows.
-        # Each copy is hashed once: a resume re-reads what is already archived only to check it.
-        copied = {name: verified_copy(root / name, digests / (name + ".sha256"), planned[name])
-                  for name in ordered if name in live}
-        todo = [name for name in ordered if name in live and not copied[name]]
-        got = fetch_blobs(container, [(name, planned[name]["size"]) for name in todo]) \
-            if hasattr(container, "get_many") and todo else {}
-        for name in ordered:
-            blob, path = planned[name], root / name
-            digest_path = digests / (name + ".sha256")
-            if name in live:
-                if not copied[name]:
-                    data, etag = got[name] if name in got else container.get(name)
-                    require(etag == blob["etag"], f"{name} changed while it was copied; stop and reconcile")
-                    require(len(data) == blob["size"], f"{name} copy is incomplete")
-                    if blob.get("md5"):
-                        require(base64.b64encode(hashlib.md5(data).digest()).decode() == blob["md5"],
-                                f"{name} copy does not match its Content-MD5")
-                    write_atomic(path, data)
-                    write_atomic(digest_path, (sha256_bytes(data) + "\n").encode())
-                doomed.append((name, blob["etag"]))
-            else:
-                require(verified_copy(path, digest_path, blob),
-                        f"{name} is gone from the container but its archived copy is missing or wrong")
-        # The record is last in the list, so a job is counted until all its blobs are archived.
-        return delete_blobs(container, doomed)
+    def copied(name):
+        """Whether the archive holds the blob already: a resume re-reads what is there to check it.
+        One that is gone from the store must be there."""
+        done = verified_copy(root / name, digests / (name + ".sha256"), planned[name])
+        require(done or name in live, f"{name} is gone from the container but its archived copy is missing or wrong")
+        return done
 
-    deleted = sum(in_parallel(archive_job, list(by_job.values()), workers_for(container)))
+    def keep(name, data, etag):
+        blob = planned[name]
+        require(etag == blob["etag"], f"{name} changed while it was copied; stop and reconcile")
+        require(len(data) == blob["size"], f"{name} copy is incomplete")
+        if blob.get("md5"):
+            require(base64.b64encode(hashlib.md5(data).digest()).decode() == blob["md5"],
+                    f"{name} copy does not match its Content-MD5")
+        write_atomic(root / name, data)
+        write_atomic(digests / (name + ".sha256"), (sha256_bytes(data) + "\n").encode())
+        # Read back: what was hashed is what was downloaded, and the blob is about to be deleted.
+        require(verified_copy(root / name, digests / (name + ".sha256"), blob),
+                f"the archived copy of {name} is not what was written; nothing of its job was deleted")
+
+    def doomed(names):
+        """The job's live blobs to delete, its record last, so a job is counted until all its
+        blobs are archived."""
+        return [(name, planned[name]["etag"]) for name in
+                sorted(names, key=lambda name: (bool(RECORD_BLOB.fullmatch(name)), name)) if name in live]
+
+    def archive_job(names):
+        for name in names:
+            if not copied(name):
+                data, etag = container.get(name)
+                keep(name, data, etag)
+        return delete_blobs(container, doomed(names))
+
+    def archive_group(group):
+        """Several whole jobs at once, for a store that takes many objects to a request, so that a
+        batch does not pay an ssh session or two for each job while the controller is paused.
+        Every copy of the group is on disk and read back before its first delete."""
+        names = [name for job in group for name in job]
+        done = in_parallel(copied, names, FILE_WORKERS)
+        todo = [name for name, there in zip(names, done) if not there]
+        got = container.get_many([(name, planned[name]["size"]) for name in todo]) if todo else {}
+        in_parallel(lambda name: keep(name, *got[name]), todo, FILE_WORKERS)
+        return delete_blobs(container, [pair for job in group for pair in doomed(job)])
+
+    if hasattr(container, "get_many") and hasattr(container, "delete_many"):
+        deleted = sum(archive_group(group) for group in job_groups(list(by_job.values()), planned))
+    else:
+        deleted = sum(in_parallel(archive_job, list(by_job.values()), workers_for(container)))
     left = sorted(name for name, blob in list_job_blobs(container).items() if blob["job"] in jobs)
     require(not left, f"{len(left)} of the batch's blobs are still in the container")
     entries = archived_entries(root)
@@ -1892,6 +1934,17 @@ def server_record(path):
     return json.loads(path.read_text())
 
 
+def job_entries(jobs_root, job):
+    """The job's files under jobs_root, sorted by path, each with its size and sha256."""
+    files = []
+    for path, is_file in walk(jobs_root / job):
+        require(is_file or (path.is_dir() and not path.is_symlink()), f"{path} is not a regular file")
+        if is_file:
+            files.append({"path": str(path.relative_to(jobs_root)), "size": path.stat().st_size,
+                          "sha256": sha256_file(path)})
+    return sorted(files, key=lambda entry: entry["path"])
+
+
 def bridge_plan(manifest, handoff_dir, results):
     jobs = set(manifest["jobs"])
     jobs_root = handoff_dir / "jobs"
@@ -1911,13 +1964,8 @@ def bridge_plan(manifest, handoff_dir, results):
         require(record.get("stage") in DRAINED_SERVER_STAGES,
                 f"job {job} is {record.get('stage')} on the server, not drained; stop and reconcile")
         bundles |= refs
-        files = []
-        for path, is_file in walk(record_path.parent):
-            require(is_file or (path.is_dir() and not path.is_symlink()), f"{path} is not a regular file")
-            if is_file:
-                files.append({"path": str(path.relative_to(jobs_root)), "size": path.stat().st_size,
-                              "sha256": sha256_file(path)})
-        planned[job] = sorted(files, key=lambda entry: entry["path"])
+        planned[job] = None
+    planned = dict(zip(planned, in_parallel(lambda job: job_entries(jobs_root, job), list(planned), FILE_WORKERS)))
     for job in sorted(jobs - set(planned)):
         require(not (jobs_root / job).exists(), f"{jobs_root / job} has no record.json; stop and reconcile")
         absent.append(job)
@@ -1948,10 +1996,17 @@ def move(source, target, entry):
     """Moves one file into the archive, resumably: the archived copy is checked against the
     planned hash before the source goes."""
     if source.exists():
+        def drop_source():
+            """Removes the source once the archived file has been read back. A hard link is the
+            file just read; a separate source is read again, for it may have been rewritten."""
+            require(os.path.samefile(source, target) or sha256_file(source) == entry["sha256"],
+                    f"{source} changed while it was moved; stop and reconcile")
+            source.unlink()
+
         require(source.is_file() and not source.is_symlink() and sha256_file(source) == entry["sha256"],
                 f"{source} changed since the batch was planned; stop and reconcile")
         if target.is_file() and sha256_file(target) == entry["sha256"]:
-            source.unlink()
+            drop_source()
             return
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         partial = target.with_name(target.name + ".partial")
@@ -1961,9 +2016,10 @@ def move(source, target, entry):
             os.replace(partial, target)
         except OSError:
             copy_atomic(source, target)
+        # Read again even when it is a hard link: the file may have been rewritten in place.
         require(sha256_file(target) == entry["sha256"], f"the archived copy of {source} does not match")
         fsync_dir(target.parent)
-        source.unlink()
+        drop_source()
         return
     require(target.is_file() and sha256_file(target) == entry["sha256"],
             f"{source} is gone but its archived copy is missing or wrong")

@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 import shutil
 import subprocess
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -65,6 +66,14 @@ elif "/project/ops/qwen-feed/qwen_submit.py" in args:
     phase = "preflight" if preflight else "prepared" if prepare else "locked_recheck"
     code = int(os.environ.get("SHIP_TEST_PREFLIGHT_EXIT" if preflight else
                               "SHIP_TEST_PREPARE_EXIT" if prepare else "SHIP_TEST_PUBLISH_EXIT", "0"))
+    if prepare and "-i" in args:
+        hold = os.read(0, 5)
+        (root / "hold").write_bytes(hold)
+        if os.environ.get("SHIP_TEST_PREPARE_WAITS"):
+            while os.read(0, 4096):
+                pass
+            (root / "client-gone").touch()
+            sys.exit(1)
     print(json.dumps({"phase": phase, "status": "deferred" if code == 75 else "admitted",
                       "reason": "fresh_original_watermark" if code == 75 else None}))
     sys.exit(code)
@@ -112,6 +121,33 @@ elif "python3" in args and "-" in args:
                     capture_output=True, text=True, timeout=5)
                 self.assertEqual(probe.returncode, 0, probe.stderr)
                 self.assertEqual(probe.stdout, "locked argv survives")
+
+    def wait_for(self, name):
+        deadline = time.monotonic() + 20
+        while not (self.root / name).exists():
+            self.assertLess(time.monotonic(), deadline, f"no {name}")
+            time.sleep(0.02)
+
+    def test_a_preparation_sees_its_stdin_close_only_when_the_shipper_dies(self):
+        chunk = self.root / "outbox/test/c00001"
+        chunk.mkdir(parents=True)
+        (chunk / "READY").write_text("1\n")
+        (chunk / "langs.txt").write_text("rus\n")
+        shipper = subprocess.Popen(
+            ["bash", str(HERE / "quality-ship.sh"), "--campaign", "test",
+             "--engine-image", "sha256:" + "a" * 64, "--outbox", str(self.root / "outbox"),
+             "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models"],
+            env={**self.env, "SHIP_TEST_PREPARE_WAITS": "1", "HOLD": "7"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(shipper.wait)
+        self.addCleanup(shipper.kill)
+        self.wait_for("hold")
+        time.sleep(0.3)
+        self.assertFalse((self.root / "client-gone").exists())
+        shipper.kill()
+        self.wait_for("client-gone")
+        self.assertEqual((self.root / "hold").read_bytes(), b"hold\n")
+        self.assertTrue((chunk / "READY").exists())
 
     def ssh_targets(self):
         """The ssh destination and the pct exec container id of every recorded remote call."""
@@ -368,6 +404,7 @@ elif "python3" in args and "-" in args:
         drain = ship(["--qwen-bundle-size", "32", "--qwen-page-records", "/project/usnmocr/qwen/pages"], True)
         self.assertEqual(len(drain), 2)
         self.assertEqual([c[c.index("--phase") + 1] for c in drain], ["prepare", "publish"])
+        self.assertEqual(["-i" in c for c in drain], [True, False])
         self.assertNotIn("/run/usnm-boinc-step.lock", drain[0])
         self.assertIn("/run/usnm-boinc-step.lock", drain[1])
         for call in drain:
@@ -588,6 +625,8 @@ sed -i.bak 1d {minutes}
         self.assertEqual(prepare[prepare.index("--phase") + 1], "prepare")
         self.assertEqual(publish[publish.index("--phase") + 1], "publish")
         self.assertNotIn("flock", prepare)
+        self.assertIn("-i", prepare)
+        self.assertNotIn("-i", publish)
         self.assertNotIn("/run/usnm-boinc-step.lock", prepare)
         self.assertIn("flock", publish)
         self.assertIn("/run/usnm-boinc-step.lock", publish)
