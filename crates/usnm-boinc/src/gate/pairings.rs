@@ -54,8 +54,9 @@ const KINDS: [&str; 12] = [
 
 /// What the worker says when it won't take a job, before it reads a page: the checks of
 /// `Job::validate` and `Bundle::validate`, the request's own parse, and what the worker's image
-/// has (engine version, routes, models and profile). A scan that arrived damaged, a missing model file and an engine's
-/// failure are left out: those are the computer's or the page's.
+/// has (engine version, routes, models and profile). A scan that arrived damaged, a missing
+/// model file and an engine's failure are left out: those are the computer's or the page's.
+/// They go into SQL as they are: no quotes, `%` or `_`.
 const REFUSALS: [&str; 45] = [
     "job identity mismatch",
     "bundle identity mismatch",
@@ -83,7 +84,7 @@ const REFUSALS: [&str; 45] = [
     "bundles are Tesseract pages only",
     "bundle scan offsets are not contiguous",
     "bundle scans over size limit",
-    "a bundle's pages share one image",
+    "pages share one image, engine version, deadline",
     "bundle size overflow",
     "no line route for language",
     "a line job reads 1 to",
@@ -660,6 +661,19 @@ mod tests {
     }
 
     /// The contract still says what this file looks for: a changed message would go unseen.
+    /// [`refused_sql`] puts them between quotes in a `LIKE`: a quote would break the query, and
+    /// with it every opening and stop.
+    #[test]
+    fn the_refusals_are_plain_text_in_sql() {
+        for said in REFUSALS {
+            assert!(!said.contains(['\'', '"', '\\', '%', '_']), "{said}");
+        }
+        assert_eq!(
+            refused_sql(0).matches('\'').count(),
+            2 * (REFUSALS.len() + 1)
+        );
+    }
+
     #[test]
     fn the_contract_still_says_these_words() {
         let source = include_str!("../../../usnm-ocr-contract/src/boinc.rs");
