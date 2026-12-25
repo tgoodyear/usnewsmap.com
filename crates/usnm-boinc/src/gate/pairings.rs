@@ -105,9 +105,6 @@ const REFUSALS: [&str; 45] = [
     "invalid type",
     "invalid value",
 ];
-/// How many of [`REFUSALS`], at its end, are serde's.
-#[cfg(test)]
-const SERDE_WORDS: usize = 5;
 
 /// Why the worker refused its job, from a failed result's stderr as BOINC stored it. `None`
 /// for any other failure: a crash, a timeout, an engine failure or a damaged download.
@@ -660,7 +657,9 @@ mod tests {
         assert_eq!(refusal(format!("{IDENTITY}{engine}\n").as_bytes()), None);
     }
 
-    /// The contract still says what this file looks for: a changed message would go unseen.
+    /// How many of [`REFUSALS`], at its end, are serde's.
+    const SERDE_WORDS: usize = 5;
+
     /// [`refused_sql`] puts them between quotes in a `LIKE`: a quote would break the query, and
     /// with it every opening and stop.
     #[test]
@@ -674,6 +673,7 @@ mod tests {
         );
     }
 
+    /// The contract still says what this file looks for: a changed message would go unseen.
     #[test]
     fn the_contract_still_says_these_words() {
         let source = include_str!("../../../usnm-ocr-contract/src/boinc.rs");
