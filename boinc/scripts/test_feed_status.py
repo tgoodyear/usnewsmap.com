@@ -679,6 +679,35 @@ class DurationTest(unittest.TestCase):
         self.assertEqual(F.archive_excuse([[NOW + 600, NOW + 1200, NOW + 1300, True]], NOW - 10, NOW + 1300), None)
         self.assertIsNotNone(F.archive_excuse([[NOW + 600, NOW + 1200, NOW + 1300]], NOW - 10, NOW + 1300))
 
+    def test_a_recorded_pause_under_a_minute_still_excuses_its_gap(self):
+        # The newest workunit is NOW - 10. A whole run that short paused nothing; a recorded pause did.
+        def runs(kind):
+            return lambda at: [] if at < 600 else [[NOW + 600, NOW + 620, *kind]]
+        check = self.run_archive(0, 4200, runs([F.ARCHIVE_PAUSE]))
+        self.assertEqual((check["state"], check["archive_until"]), ("pending", NOW + 620 + 3600))
+        self.assertEqual(self.run_archive(4260, 4260, runs([F.ARCHIVE_PAUSE]))["state"], "firing")
+        for kind in ([], [True], ["other"]):
+            self.state = {}
+            self.assertEqual(self.run_archive(0, 3700, runs(kind))["state"], "firing", kind)
+
+    def test_a_recorded_pause_is_remembered_as_one(self):
+        kind = F.ARCHIVE_PAUSE
+        runs = F.archive_runs([[NOW, None, kind]], [], NOW + 20)
+        self.assertEqual(runs, [[NOW, None, NOW + 20, kind]])
+        # Not reported any more: it ended when last seen, and is still a pause.
+        gone = F.archive_runs([], json.loads(json.dumps(runs)), NOW + 80)
+        self.assertEqual(gone, [[NOW, NOW + 20, NOW + 20, kind]])
+        self.assertIsNotNone(F.archive_excuse(gone, NOW - 10, NOW + 80))
+        # The run failed in the end.
+        failed = F.archive_runs([[NOW, NOW + 30, True]], runs, NOW + 80)
+        self.assertEqual(failed, [[NOW, NOW + 30, NOW + 80, True]])
+        self.assertIsNone(F.archive_excuse(failed, NOW - 10, NOW + 80))
+
+    def test_a_run_still_going_is_kept_past_the_limit(self):
+        ended = [[NOW + 10 * n, NOW + 10 * n + 5] for n in range(1, F.MAX_ARCHIVE_RUNS + 1)]
+        runs = F.archive_runs([[NOW, None], *ended], [], NOW + 700)
+        self.assertEqual([run[:2] for run in runs], [[NOW, None], *ended[1:]])
+
     def test_a_failed_flag_survives_remembering_and_a_run_before_the_gap_excuses_nothing(self):
         runs = F.archive_runs([[NOW, NOW + 600, True]], [], NOW + 700)
         self.assertEqual(runs, [[NOW, NOW + 600, NOW + 700, True]])

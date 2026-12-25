@@ -113,6 +113,15 @@ if args[args.index("--step") + 1] == "lock-wait":
     if os.path.exists(lock + ".gap"):
         time.sleep(float(os.environ.get("FAKE_LOCK_WAIT_GAP_SLEEP", "0")))
     sys.exit(1 if os.environ.get("FAKE_LOCK_WAIT_FAILS") else 0)
+if os.environ.get("FAKE_BRIDGE_PROBE"):
+    # What the plans' ticks would see while the bridge step runs (--alongside).
+    import subprocess
+    def state(path):
+        return "free" if subprocess.run(["flock", "-n", path, "true"]).returncode == 0 else "held"
+    lock = os.environ["USNM_HELD_ARCHIVE_LOCK"]
+    open(os.environ["FAKE_LOG"], "a").write("bridge: timer %s, archive lock %s, tick lock %s, run lock %s, gap file %s\n" % (
+        open(os.environ["FAKE_TIMER"]).read().strip(), state(lock), state(os.environ["FAKE_BRIDGE_PROBE"]),
+        state(lock + ".run"), "present" if os.path.exists(lock + ".gap") else "absent"))
 time.sleep(float(os.environ.get("FAKE_BRIDGE_SLEEP", "0")))
 if os.environ.get("FAKE_BRIDGE_FAILS"):
     sys.exit(1)
@@ -165,10 +174,23 @@ case "$1" in
       *) echo inactive ;;
     esac ;;
   stop) echo inactive > "$FAKE_TIMER" ;;
+  show)
+    # The queued or running tick of a `start --no-block`: its job is there for FAKE_JOB_LOOKS looks.
+    n=$(cat "$FAKE_LOG.job" 2> /dev/null || echo 0)
+    if [ "$n" -gt 0 ]; then
+      echo $((n - 1)) > "$FAKE_LOG.job"
+      # An operator stops the timer while the tick runs.
+      [ "$n" != "$FAKE_JOB_STOP" ] || echo inactive > "$FAKE_TIMER"
+      [ "$n" -gt 1 ] || echo "started tick ended" >> "$FAKE_LOG"
+      # With FAKE_JOB_CHANGES every look finds another tick's job, as when they run back to back.
+      if [ -n "$FAKE_JOB_CHANGES" ]; then echo $((77 + n)); else echo 77; fi
+    else echo; fi ;;
   start)
     [ -z "$FAKE_START_FAILS" ] || exit 1
+    if [ -n "$FAKE_JOB_LOOKS" ] && [ "$2" = --no-block ]; then echo "$FAKE_JOB_LOOKS" > "$FAKE_LOG.job"; fi
     # The tick before a batch (--pre-batch-tick) starts the plan's service and waits for it.
     case "$2" in *.service)
+      [ -z "$FAKE_TICK_STOP" ] || echo inactive > "$FAKE_TIMER"  # by an operator, while the tick runs
       if [ -n "$FAKE_TICK_SLEEP" ]; then
         trap 'kill $p 2> /dev/null; exit 143' TERM
         sleep "$FAKE_TICK_SLEEP" & p=$!
@@ -206,6 +228,7 @@ class HeldArchive(unittest.TestCase):
         (root / "state/state.json").write_text(json.dumps({"claims": {"a": 1}, "archived_held": {"b": 1, "c": 2}}))
         (root / "config.json").write_text(json.dumps(
             {"env": "prod", "step_command": ["python3", str(root / "step.py"), "--"]}))
+        (root / "config.flags").write_text("--ssh-reads\n--local-lock\n")
         (root / "timer").write_text("active\n")
         (root / "left").write_text("2")
 
@@ -213,7 +236,10 @@ class HeldArchive(unittest.TestCase):
         root = self.root
         environment = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
                        "FAKE_LOG": str(root / "log"), "FAKE_TIMER": str(root / "timer"),
-                       "FAKE_LEFT": str(root / "left"), "USNM_HELD_ARCHIVE_LOCK": str(root / "lock"), **env}
+                       "FAKE_LEFT": str(root / "left"), "USNM_HELD_ARCHIVE_LOCK": str(root / "lock"),
+                       # As the shipped units set it; --alongside is refused without it.
+                       **({"USNM_HELD_ARCHIVE_TICK_LOCK": str(root / "tick")} if "--alongside" in extra else {}),
+                       **env}
         return subprocess.run(
             ["bash", str(SCRIPT), "--config", str(root / "config.json"), "--state-dir", str(root / "state"),
              "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--wait-mins", "1", *extra],
@@ -304,6 +330,256 @@ class HeldArchive(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("the dispatch step failed", done.stderr)
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    TIMER = "usnm-boinc-priority-controller@main.timer"
+    BESIDE = "bridge: timer active, archive lock free, tick lock free, run lock held, gap file present"
+
+    def order(self):
+        """The run's pauses, dispatches and bridge steps, in order."""
+        names = {f"systemctl stop {self.TIMER}": "pause", f"systemctl start {self.TIMER}": "resume"}
+        return [names[line] if line in names else "dispatch" if line.startswith("tool dispatch") else "bridge"
+                for line in self.log() if line in names or line.startswith("step ")
+                or (line.startswith("tool dispatch") and "--apply" in line)]
+
+    def test_alongside_pauses_for_the_dispatch_only(self):
+        tick = str(self.root / "tick")
+        # The options of the shipped unit, which --alongside is added to.
+        done = self.run_archive("--alongside", "--gap-mins", "10", "--max-pause-mins", "30", "--max-batches", "2",
+                                "--tick-lock", tick, FAKE_BRIDGE_PROBE=tick, FAKE_LOCK_PROBE="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"] * 2)
+        log = self.log()
+        self.assertEqual([line for line in log if line.startswith("bridge: ")], [self.BESIDE] * 2)
+        self.assertEqual([line for line in log if line.startswith("dispatch sees")],
+                         ["dispatch sees: archive lock held, gap file absent"] * 2)
+        self.assertEqual([line for line in log if line.startswith("step ")],
+                         [f"step -- --env prod --target archive --step bridge --var ARCHIVE_BATCH={n} "
+                          "--var ARCHIVE_SLICE_SECS=20 --wait-mins 1" for n in ("0001", "0002")])
+        self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+        self.assertFalse((self.root / "lock.gap").exists())
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def test_alongside_bridges_an_earlier_batch_before_it_pauses(self):
+        tick = str(self.root / "tick")
+        done = self.run_archive("--alongside", FAKE_BRIDGE_FAILS="1", FAKE_BRIDGE_PROBE=tick)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+        self.assertFalse((self.root / "archive/batches/0001/receipts/bridge.json").exists())
+        (self.root / "log").write_text("")
+        done = self.run_archive("--alongside", "--tick-lock", tick, FAKE_BRIDGE_PROBE=tick)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order()[:5], ["bridge", "pause", "dispatch", "resume", "bridge"])
+        self.assertEqual({line for line in self.log() if line.startswith("bridge: ")}, {self.BESIDE})
+        self.assertTrue((self.root / "archive/batches/0001/receipts/bridge.json").exists())
+
+    def test_alongside_a_spent_budget_ends_the_run_unpaused(self):
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", FAKE_BRIDGE_SLEEP="31")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # 31 s of the minute went to the first batch: another would not fit, and none is paused for.
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
+        self.assertTrue(self.summary(done)["budget_ended"])
+
+    def test_alongside_sizes_a_batch_by_its_pause(self):
+        # The size of a run without --alongside, whose pause holds the bridge step too, is kept apart.
+        (self.root / "archive/held-archive.pages").write_text("700\n")
+        (self.root / "archive/held-archive.alongside.pages").write_text("50\n")
+        done = self.run_archive("--alongside", "--max-pause-mins", "30", "--max-batches", "1", "--pages", "1000",
+                                FAKE_SECS_PER_PAGE="0.02", FAKE_BRIDGE_SLEEP="4", USNM_HELD_ARCHIVE_MAX_PAUSE_SECS="2")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        size = next(json.loads(line) for line in done.stdout.splitlines() if "boinc_held_archive_batch_size" in line)
+        self.assertLess(size["seconds"], 4)
+        self.assertEqual(size["pages"], 50)
+        self.assertEqual((self.root / "archive/held-archive.pages").read_text(), "700\n")
+        self.assertEqual(int((self.root / "archive/held-archive.alongside.pages").read_text()), size["next_pages"])
+
+    def test_alongside_the_started_tick_ends_before_the_next_pause(self):
+        done = self.run_archive("--alongside", "--max-batches", "2", FAKE_JOB_LOOKS="3")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        log = self.log()
+        pauses = [n for n, line in enumerate(log) if line == f"systemctl stop {self.TIMER}"]
+        self.assertEqual(len(pauses), 2)
+        self.assertLess(log.index("started tick ended"), pauses[1])
+
+    def test_alongside_a_started_tick_that_does_not_end_spends_the_budget_and_no_pause_follows(self):
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", SECONDS="52",
+                                FAKE_JOB_LOOKS="1000")
+        self.assert_ended_on_budget(done, ["pause", "dispatch", "resume", "bridge"])
+
+    def test_alongside_a_later_tick_is_not_waited_out_as_the_started_one(self):
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", "--max-batches", "2",
+                                SECONDS="30", FAKE_JOB_LOOKS="1000", FAKE_JOB_CHANGES="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"] * 2)
+
+    def test_alongside_the_controller_ticks_through_the_closing_dry_run(self):
+        batch = ["pause", "dispatch", "resume", "bridge"]
+        for left, order in (("0", batch[:3]), ("1", batch + batch[:3])):
+            with self.subTest(left=left):
+                (self.root / "left").write_text(left)
+                (self.root / "log").write_text("")
+                done = self.run_archive("--alongside", FAKE_DRY_PROBE="1")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.order(), order)
+                self.assertEqual([line for line in self.log() if line.startswith("dry run: ")],
+                                 ["dry run: archive lock free, queued , timer active"])
+
+    def test_alongside_leaves_a_controller_an_operator_stopped_meanwhile(self):
+        # The timer is stopped during the bridge step, when the run itself pauses nothing.
+        (self.root / "step.py").write_text(FAKE_STEP.replace(
+            'if os.environ.get("FAKE_BRIDGE_FAILS")',
+            'open(os.environ["FAKE_TIMER"], "w").write("inactive")\nif os.environ.get("FAKE_BRIDGE_FAILS")'))
+        done = self.run_archive("--alongside", "--pre-batch-tick")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
+        self.assertTrue(self.summary(done)["operator_paused"])
+        self.assertEqual((self.root / "timer").read_text().strip(), "inactive")
+        # After the run's last batch too, and when the bridge step fails.
+        for fails in ("", "1"):
+            with self.subTest(fails=fails):
+                (self.root / "timer").write_text("active")
+                (self.root / "left").write_text("1")
+                done = self.run_archive("--alongside", "--max-batches", "1", FAKE_BRIDGE_FAILS=fails)
+                self.assertEqual(done.returncode, 1 if fails else 0, done.stderr)
+                self.assertEqual((self.root / "timer").read_text().strip(), "inactive")
+                if not fails:
+                    self.assertTrue(self.summary(done)["operator_paused"])
+                    self.assertEqual(self.summary(done)["closing_dry_run"], "skipped")
+
+    def test_alongside_an_operators_stop_ends_the_wait_for_the_started_tick(self):
+        done = self.run_archive("--alongside", "--max-batches", "2", FAKE_JOB_LOOKS="12", FAKE_JOB_STOP="11")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.summary(done)["operator_paused"])
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
+        self.assertEqual((self.root / "timer").read_text().strip(), "inactive")
+        self.assertNotIn("started tick ended", self.log())
+
+    def test_alongside_an_operators_stop_ends_the_wait_for_the_tick_before_the_batch(self):
+        started = time.monotonic()
+        done = self.run_archive("--alongside", "--pre-batch-tick", FAKE_TICK_STOP="1", FAKE_TICK_SLEEP="20")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertTrue(self.summary(done)["operator_paused"])
+        self.assertEqual(self.order(), [])
+
+    def test_alongside_refuses_a_lock_wait_under_the_pause(self):
+        done = self.run_archive("--alongside", "--bridge-lock-wait-mins", "5")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--bridge-lock-wait-mins", done.stderr)
+        self.assertFalse((self.root / "log").exists())
+
+    def test_alongside_refuses_a_run_without_the_tick_lock(self):
+        # Another plan's tick could be running beside the dispatch: the archive lock was let go.
+        done = self.run_archive("--alongside", USNM_HELD_ARCHIVE_TICK_LOCK="")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--alongside needs --tick-lock", done.stderr)
+        self.assertFalse((self.root / "log").exists())
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def test_alongside_refuses_a_plan_whose_handoff_is_on_azure(self):
+        # Its dispatch takes and its ticks renew a blob lease; only the on-prem path was made for this.
+        for flags in (None, "--ssh-reads\n", "--local-lock\n"):
+            with self.subTest(flags=flags):
+                path = self.root / "config.flags"
+                path.unlink(missing_ok=True)
+                if flags:
+                    path.write_text(flags)
+                done = self.run_archive("--alongside")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("--alongside needs the on-prem hand-off", done.stderr)
+                self.assertFalse((self.root / "log").exists())
+        self.assertEqual(self.run_archive().returncode, 0)
+
+    def assert_ended_on_budget(self, done, order):
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), order)
+        summary = self.summary(done)
+        self.assertTrue(summary.get("budget_ended"), summary)
+        # No closing dry run: it would read with the timer stopped for nothing.
+        self.assertEqual([line for line in self.log() if line.startswith("tool ") and "--apply" not in line], [])
+
+    def test_alongside_a_tick_that_spends_the_budget_is_followed_by_no_pause(self):
+        done = self.run_archive("--alongside", "--max-minutes", "2", "--batch-mins", "1", "--pre-batch-tick",
+                                SECONDS="50", FAKE_TICK_SLEEP="12")
+        self.assert_ended_on_budget(done, [])
+
+    def test_alongside_a_pause_that_spends_the_budget_ends_at_once(self):
+        ticks = {"FAKE_OWN_TICK": "2", "FAKE_OWN_TICK_N": str(self.root / "own")}
+        # The plan's own tick outlasts the timer by 10 s: the 1-minute estimate no longer fits.
+        done = self.run_archive("--alongside", "--max-minutes", "2", "--batch-mins", "1", SECONDS="52", **ticks)
+        self.assert_ended_on_budget(done, ["pause", "resume"])
+
+    def test_alongside_a_later_pause_that_spends_the_budget_ends_at_once(self):
+        ticks = {"FAKE_OWN_TICK": "2", "FAKE_OWN_TICK_N": str(self.root / "own"), "FAKE_OWN_TICK_AFTER_APPLY": "1"}
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", SECONDS="30",
+                                FAKE_BRIDGE_SLEEP="12", **ticks)
+        self.assert_ended_on_budget(done, ["pause", "dispatch", "resume", "bridge", "pause", "resume"])
+
+    INVOCATION = "0123456789abcdef0123456789abcdef"
+
+    def pauses(self):
+        """What monitoring (feed_collect.archive_runs) reads of this run's pauses."""
+        path = Path(f"{self.root / 'lock'}.pauses.d") / self.INVOCATION
+        return [[int(word) for word in line.split()] for line in path.read_text().splitlines()]
+
+    def test_alongside_records_its_pause_and_not_its_bridge_step(self):
+        old = Path(f"{self.root / 'lock'}.pauses.d") / ("f" * 32)
+        old.parent.mkdir()
+        old.touch()
+        os.utime(old, (1, 1))
+        before = int(time.time())
+        # One batch, 4 s of bridge step, and no closing dry run worth a second.
+        done = self.run_archive("--alongside", "--max-batches", "1", FAKE_BRIDGE_SLEEP="4", INVOCATION_ID=self.INVOCATION)
+        after = int(time.time())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        [[start, end]] = self.pauses()
+        self.assertTrue(before <= start <= end <= after - 4, (before, start, end, after))
+        self.assertEqual([path.name for path in old.parent.iterdir()], [self.INVOCATION])
+
+    def test_alongside_a_run_that_paused_nothing_records_no_pause(self):
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "2", INVOCATION_ID=self.INVOCATION)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.pauses(), [])
+
+    def test_alongside_a_controller_left_stopped_leaves_its_pause_open(self):
+        done = self.run_archive("--alongside", FAKE_START_FAILS="1", INVOCATION_ID=self.INVOCATION)
+        self.assertNotEqual(done.returncode, 0)
+        [pause] = self.pauses()
+        self.assertEqual(len(pause), 1)
+
+    def test_alongside_a_pause_record_that_cannot_be_updated_goes(self):
+        # Without a record monitoring counts the whole run; an old one would say that nothing paused.
+        mv = self.root / "bin/mv"
+        mv.write_text(f"""#!/bin/sh
+case "$*" in *pauses.d*)
+  n=$(cat "$FAKE_LOG.mv" 2> /dev/null || echo 0); echo $((n + 1)) > "$FAKE_LOG.mv"
+  case " $FAKE_MV_FAILS " in *" $n "*) exit 1 ;; esac ;;
+esac
+exec {shutil.which("mv")} "$@"
+""")
+        mv.chmod(0o755)
+        for fails, left in (("1 2", []), ("1", [self.INVOCATION])):
+            with self.subTest(fails=fails):
+                (self.root / "log.mv").unlink(missing_ok=True)
+                (self.root / "left").write_text("1")
+                done = self.run_archive("--alongside", "--max-batches", "1", FAKE_MV_FAILS=fails,
+                                        INVOCATION_ID=self.INVOCATION)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("could not record this run's pauses", done.stderr)
+                self.assertEqual(os.listdir(f"{self.root / 'lock'}.pauses.d"), left)
+        [[start, end]] = self.pauses()  # written again by the next update, whole
+        self.assertLessEqual(start, end)
+
+    def test_alongside_records_every_pause_of_the_run(self):
+        done = self.run_archive("--alongside", "--max-batches", "2", FAKE_BRIDGE_SLEEP="2",
+                                INVOCATION_ID=self.INVOCATION)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        first, second = self.pauses()
+        self.assertTrue(first[0] <= first[1] < second[0] <= second[1], (first, second))
+
+    def test_without_alongside_no_pause_is_recorded(self):
+        done = self.run_archive(INVOCATION_ID=self.INVOCATION)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(Path(f"{self.root / 'lock'}.pauses.d").exists())
 
     def hold_tick_lock(self, tick, seconds):
         """A tick queued on the lock: it holds it for `seconds`, logs its release, and has the

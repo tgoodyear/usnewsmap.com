@@ -80,6 +80,11 @@
 # --scan-stage names the staging tree: a file on its filesystem never counts as a kept copy.
 # A second --var ARCHIVE_LOCK_WAIT_MINS=<N> is how long the apply waits for those locks (the
 # tool's --lock-wait-mins; its default, 30 minutes, without it).
+# A last --var ARCHIVE_SLICE_SECS=<N> (held-archive.sh --alongside) runs the apply beside the
+# controller's ticks: the tool holds the locks for about N seconds at a time (--slice-secs, with
+# the hand-off root as --dispatch-root). There is no dry run then: it reads and hashes every file
+# of the batch, as the apply does before it moves anything. An installed tool without the option
+# refuses it and changes nothing.
 #
 # --target archive --step lock-wait [--var ARCHIVE_LOCK_WAIT_MINS=<N>] (#2118) changes nothing: it
 # runs the installed tool's bridge-locks step, which waits until the locks the bridge step's
@@ -196,13 +201,20 @@ case $TARGET in
   archive)
     [ -z "$APPVER_IMAGE" ] || die "--image is for --target publish"
     # How long the tool waits for the bridge step locks, in minutes (its own default without it).
-    ARCHIVE_LOCK_WAIT=""
+    ARCHIVE_LOCK_WAIT="" ARCHIVE_SLICE=""
     case $STEP in
       bridge)
-        [ ${#VARS[@]} -ge 1 ] && [ ${#VARS[@]} -le 2 ] && [[ ${VARS[0]} =~ ^ARCHIVE_BATCH=[0-9]{4}$ ]] &&
-          { [ ${#VARS[@]} -eq 1 ] || [[ ${VARS[1]} =~ ^ARCHIVE_LOCK_WAIT_MINS=[0-9]{1,4}$ ]]; } ||
-          die "--target archive --step bridge takes --var ARCHIVE_BATCH=<NNNN>, then at most --var ARCHIVE_LOCK_WAIT_MINS=<N>, and nothing else"
-        [ ${#VARS[@]} -eq 1 ] || ARCHIVE_LOCK_WAIT=${VARS[1]#*=} ;;
+        # The optional two in this order, each once and each its own --var: every element is
+        # matched whole, as one that holds two settings must not pass.
+        next=1
+        if [[ ${VARS[next]-} =~ ^ARCHIVE_LOCK_WAIT_MINS=([0-9]{1,4})$ ]]; then
+          ARCHIVE_LOCK_WAIT=${BASH_REMATCH[1]} next=$((next + 1))
+        fi
+        if [[ ${VARS[next]-} =~ ^ARCHIVE_SLICE_SECS=([0-9]{1,2})$ ]]; then
+          ARCHIVE_SLICE=${BASH_REMATCH[1]} next=$((next + 1))
+        fi
+        [[ ${VARS[0]-} =~ ^ARCHIVE_BATCH=[0-9]{4}$ ]] && [ ${#VARS[@]} -eq "$next" ] ||
+          die "--target archive --step bridge takes --var ARCHIVE_BATCH=<NNNN>, then at most --var ARCHIVE_LOCK_WAIT_MINS=<N> and --var ARCHIVE_SLICE_SECS=<N>, and nothing else" ;;
       lock-wait)
         [ ${#VARS[@]} -eq 0 ] ||
           { [ ${#VARS[@]} -eq 1 ] && [[ ${VARS[0]} =~ ^ARCHIVE_LOCK_WAIT_MINS=[0-9]{1,4}$ ]]; } ||
@@ -732,9 +744,14 @@ print(json.dumps({"event": "boinc_archive_bridge", "apply": True, "already": Tru
       echo "warning: $CONF/archive-leave-kept-pages is there but $CONF/kept-scans names no directory; every page is archived" >&2
     fi
   fi
-  timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" || die "batch $batch's bridge dry run failed"
+  slice=()
+  if [ -n "$ARCHIVE_SLICE" ]; then
+    slice=(--slice-secs "$ARCHIVE_SLICE" --dispatch-root "$HANDOFF_LOCK_ROOT")
+  else
+    timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" || die "batch $batch's bridge dry run failed"
+  fi
   timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" --apply --confirm-controller-paused \
-    ${lock_wait[@]+"${lock_wait[@]}"} ${leave_kept[@]+"${leave_kept[@]}"} ||
+    ${lock_wait[@]+"${lock_wait[@]}"} ${slice[@]+"${slice[@]}"} ${leave_kept[@]+"${leave_kept[@]}"} ||
     die "batch $batch's bridge step failed; it resumes when run again"
   exit 0
 fi
