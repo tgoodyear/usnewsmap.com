@@ -1986,6 +1986,39 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(code, 0, errors)
         self.assertEqual((receipt["journals"]["files"], receipt["spool"]["files"]), (12, 6))
 
+    def older_unfinished_plan(self):
+        """A plan of a tool that did not keep what the files looked like, with nothing moved yet."""
+        with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        path = self.batch / "bridge-plan.json"
+        plan = json.loads(path.read_text())
+        plan.pop("marks", None)
+        path.write_text(json.dumps(plan))
+
+    def test_an_older_tools_plan_is_resumed_only_with_the_files_it_planned(self):
+        # The last job and the last output, so that the ones before them would be moved first.
+        for name in ("journal", "output", "journal gone"):
+            with self.subTest(changed=name):
+                self.older_unfinished_plan()
+                plan = json.loads((self.batch / "bridge-plan.json").read_text())
+                if name == "output":
+                    changed = self.results / plan["spool"][-1]["path"]
+                else:
+                    changed = self.handoff / "jobs" / plan["jobs"][list(plan["jobs"])[-1]][-1]["path"]
+                if name == "journal gone":
+                    changed.unlink()
+                else:
+                    changed.write_bytes(bytes(reversed(changed.read_bytes())) + b" ")
+                before = self.snapshot()
+                for retry, argv in self.retries().items():
+                    code, _, errors = run(argv)
+                    self.assertEqual(code, 1, retry)
+                    self.assertIn("stop and reconcile", errors[-1]["error"])
+                    self.assertIn(changed.name, errors[-1]["error"])
+                    self.assertEqual(before, self.snapshot(), retry)
+            self.tearDown()
+            self.setUp()
+
     def test_a_bridge_plan_resumes_only_with_its_own_manifest(self):
         argv = self.argv("--apply", "--confirm-controller-paused")
         with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):
@@ -2031,6 +2064,38 @@ class SlicedBridgeTests(BridgeTests):
     def test_a_step_stopped_after_leaving_pages_out_resumes(self):
         with mock.patch.object(archive, "FILE_WORKERS", 1):
             super().test_a_step_stopped_after_leaving_pages_out_resumes()
+
+    def test_an_older_tools_files_are_read_before_the_locks(self):
+        for changes in (False, True):
+            with self.subTest(changes=changes):
+                self.older_unfinished_plan()
+                path = self.handoff / "jobs" / job_id(1) / "request.json"
+                real, looked, under = archive.sha256_file, archive.BatchGuard.check, []
+
+                def digest(file, under=under):
+                    with open(self.locks[0], "a") as probe:
+                        try:
+                            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            under.append(Path(file))
+                    return real(file)
+
+                def check(guard, plan, *said, path=path, changes=changes):
+                    if changes and "marks" not in plan:
+                        path.write_bytes(path.read_bytes())  # the same bytes, written since they were read
+                    return looked(guard, plan, *said)
+
+                # One worker, so that no probe meets another's.
+                with mock.patch.object(archive, "sha256_file", digest), \
+                        mock.patch.object(archive, "FILE_WORKERS", 1), \
+                        mock.patch.object(archive.BatchGuard, "check", check), \
+                        mock.patch.object(archive, "in_slices", side_effect=archive.Refused("injected")):
+                    self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+                # Under them only what was written since is read again.
+                self.assertEqual(under, [path] if changes else [])
+                self.finish()
+            self.tearDown()
+            self.setUp()
 
     def test_the_locks_are_let_go_between_slices(self):
         real, seen, done = archive.in_slices, [], threading.Event()
@@ -2814,9 +2879,8 @@ class LockWaitTests(unittest.TestCase):
                 thread.join()
         phases = [(event["phase"], event["lock"]) for event in self.lock_events()]
         # The gate first, let go once the locks behind it are held.
-        self.assertEqual(phases[-5:], [("acquired", "step.lock"), ("acquired", lock.name), ("released", gate.name),
-                                       ("released", "step.lock"), ("released", lock.name)])
-        self.assertLess(phases.index(("acquired", gate.name)), phases.index(("acquired", lock.name)))
+        self.assertEqual(phases, [("acquired", gate.name), ("acquired", lock.name), ("acquired", "step.lock"),
+                                  ("released", gate.name), ("released", lock.name), ("released", "step.lock")])
 
     def test_the_gate_is_free_while_another_lock_is_waited_for(self):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
@@ -2834,6 +2898,30 @@ class LockWaitTests(unittest.TestCase):
             with archive.flocked([self.locks[0], lock], wait_secs=0.2, gated=True):
                 self.fail("took a held lock")
         self.assertTrue(waits)
+
+    def test_no_other_lock_is_touched_while_the_hand_off_lock_or_its_gate_is_held(self):
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        gate = lock.with_name(lock.name + ".gate")
+        for busy, phases in ((gate, [("refused", gate.name)]),
+                             (lock, [("acquired", gate.name), ("refused", lock.name), ("released", gate.name)])):
+            with self.subTest(busy=busy.name):
+                self.lock_log.unlink(missing_ok=True)
+                held = self.hold(busy)
+                real, tries = archive.try_lock, []
+
+                def try_lock(path, tries=tries, real=real):
+                    tries.append(path)
+                    return real(path)
+
+                with mock.patch.object(archive, "GATE_RETRY_SECS", 0.02), \
+                        mock.patch.object(archive, "try_lock", try_lock), \
+                        self.assertRaisesRegex(archive.Refused, f"{busy.name} is locked"):
+                    with archive.flocked([self.locks[0], lock, self.locks[1]], wait_secs=0.2, gated=True):
+                        self.fail("took a held lock")
+                held.close()
+                self.assertGreater(tries.count(busy), 2)
+                self.assertEqual(set(tries), {gate, busy})
+                self.assertEqual([(event["phase"], event["lock"]) for event in self.lock_events()], phases)
 
     def test_a_held_gate_is_waited_for_within_the_deadline(self):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"

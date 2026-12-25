@@ -299,14 +299,18 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
     Every holder creates its lock file as it takes it, so a missing one is created, except one
     in `existing`: its absence means the path isn't the one its holder uses.
 
-    With `gated`, the hand-off lock is taken as onprem-step.sh takes it: its gate first, kept while
-    this waits for the hand-off lock itself, so that no new shared step gets in ahead. The gate is
-    let go when another lock is the one held, and once every lock is taken.
+    With `gated`, the hand-off lock is taken before the others, as onprem-step.sh takes it: its gate
+    first, kept while this waits for the hand-off lock itself, so that no new shared step gets in
+    ahead. Until it has both, a try touches no other lock. The gate is let go when another lock is
+    the one held, and once every lock is taken. No order can deadlock: no try waits while it holds
+    a lock, and between tries the gate is all that is kept.
 
     Telemetry (lock_event, named by `step` and `plan`): each lock taken, with the time since it
     was first found held (0 for one that was free), and each let go, after its unlock, with how
     long it was held, so a try that lets go of the locks it took logs those too; a lock still
     held at the deadline is refused, with the time since it was first found held."""
+    if gated:
+        paths = sorted(paths, key=lambda path: path.name != HANDOFF_LOCK)
     started = time.monotonic()
     deadline = started + wait_secs
     waited_before = False
@@ -2306,13 +2310,28 @@ def adopt_root(plan, root):
     return recorded != str(root)
 
 
-def adopt_marks(plan, guard, batch, left_out):
+def read_in_place(plan, guard, read):
+    """Reads the planned files that are in place into `read`, as path: (mark_of, sha256), except those
+    it has as they look now."""
+    def one(path):
+        with contextlib.suppress(FileNotFoundError):
+            mark = mark_of(path)
+            if read.get(path, (None,))[0] != mark and path.is_file() and not path.is_symlink():
+                read[path] = (mark, sha256_file(path))
+
+    in_parallel(one, [guard.jobs_root / entry["path"] for files in plan["jobs"].values() for entry in files]
+                + [guard.results / entry["path"] for entry in plan["spool"]], FILE_WORKERS)
+
+
+def adopt_marks(plan, guard, batch, left_out, read):
     """Puts the marks into an unfinished plan of an older tool, which has none, before anything moves
-    and with the bridge's locks held. The files in place are taken for the planned ones, except where
-    the archive (or the list of left-out pages) already has the file, since that can be a file
-    written anew. True when that changed the plan."""
+    and with the bridge's locks held. Each file in place must hold the planned bytes; `read` has what
+    read_in_place found before the locks, and only a file written since is read here. A file that the
+    archive (or the list of left-out pages) also has is refused, since it can be one written anew, and
+    so is one that is nowhere. True when that changed the plan."""
     if "marks" in plan:
         return False
+    read_in_place(plan, guard, read)
     marks = {}
     for kind, entries, source_root, target_root in (
             ("jobs", [entry for files in plan["jobs"].values() for entry in files], guard.jobs_root,
@@ -2326,6 +2345,10 @@ def adopt_marks(plan, guard, batch, left_out):
                                   else not (kind == "jobs" and left_out.has(entry))),
                     f"{source} is in place and already archived, and bridge-plan.json does not say whether it "
                     "was written again since; stop and reconcile")
+            require(there or present(target) or (kind == "jobs" and left_out.has(entry)),
+                    f"{source} is gone and not in the archive; stop and reconcile")
+            require(not there or read.get(source) == (mark_of(source), entry["sha256"]),
+                    f"{source} changed since the batch was planned; stop and reconcile")
             marks[kind][entry["path"]] = plan_mark(source) if there else None
     plan["marks"] = marks
     return True
@@ -2917,6 +2940,8 @@ def bridge(args):
                 if present(source):
                     move(source, batch / "spool" / entry["path"], entry, plan["marks"]["spool"][entry["path"]])
 
+            read = {}  # for adopt_marks
+
             def check():
                 guard.check(plan)
 
@@ -2925,7 +2950,7 @@ def bridge(args):
                 if dispatch_root and adopt_root(plan, dispatch_root):
                     write_json(plan_path, plan)
                 check()
-                if adopt_marks(plan, guard, batch, left_out):
+                if adopt_marks(plan, guard, batch, left_out, read):
                     write_json(plan_path, plan)
                     guard.as_planned(plan)
                 # A plan of an older tool, or a hand-off root it was given just now.
@@ -2937,8 +2962,10 @@ def bridge(args):
             with KeptStore(roots, own, args.scan_stage, kept_secs(), read_secs) as store:
                 if sliced:
                     if resumed:
-                        guard.look()  # most of the reading, before the locks
-                    if resumed:
+                        # Most of the reading, before the locks.
+                        guard.look()
+                        if "marks" not in plan:
+                            read_in_place(plan, guard, read)
                         with hold():
                             check_and_adopt()
                     # Every job and output, whether or not it seems to be in place now: that is asked

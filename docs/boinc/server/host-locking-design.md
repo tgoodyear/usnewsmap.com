@@ -199,7 +199,7 @@ The archive bridge today plans the batch, then moves every job's journals and ev
 - The locks are both host locks, held for about 20 seconds at a time, and a slice moves as many whole jobs as fit.
 - There is no marker file. The step runs only after the batch's dispatch is complete, so its jobs are out of `dispatch/jobs/`, where export, submit and collect find their work. Each time the locks are taken, before anything is moved, all of the batch's jobs are checked against `dispatch/jobs/`, and every current journal outside the batch is checked for a bundle the plan counts as drained. Either one stops the step.
 - The files are hashed without the locks. Under them, the plan is checked by name, inode, size and modification time before it is written, and each move checks the sha256.
-- The hand-off lock is taken as `onprem-step.sh` takes it: its `.gate` first, then the lock.
+- The hand-off lock is taken as `onprem-step.sh` takes it: its `.gate` first, then the lock. The step lock comes after it. No script in this repository waits for one of the two while it holds the other, and a slice lets go of what it took when one is busy, so the order cannot deadlock.
 - One run lock for each archive keeps two batches that share a bundle from running at once.
 
 **The marker lives outside the moved files.** The plan hashes every file under a job's directory, `record.json` included. A mark written into the record after planning would make `move()` refuse it, and would break the unsliced rollback. So the mark is a separate per-batch file, `archiving/<batch>.json` in the state directory:
