@@ -1783,6 +1783,27 @@ mod lease_tests {
         releaser.await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_held_throughout_is_tried_until_the_wait_runs_out() {
+        for limit in [Duration::from_secs(95), LOCK_WAIT_MAX] {
+            let state = state();
+            state
+                .lock(crate::LOCK, "other", chrono::Duration::days(1))
+                .await
+                .unwrap();
+            let started = Instant::now();
+            let deadline = (limit < LOCK_WAIT_MAX).then(|| started + limit);
+            let err = Lease::take_waiting(&state, "me", deadline)
+                .await
+                .err()
+                .unwrap();
+            let waited = started.elapsed();
+            assert!(err.to_string().contains("still held"), "{err:#}");
+            assert!(waited < limit, "{waited:?} of {limit:?}");
+            assert!(waited + LOCK_WAIT_POLL >= limit, "{waited:?} of {limit:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_held_lock_past_the_deadline_fails_at_once() {
         let state = state();
