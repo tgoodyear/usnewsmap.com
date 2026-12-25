@@ -33,8 +33,8 @@ A file is eligible when all of these hold:
      digests). A bundle with a row in neither place is kept: db_purge may have taken it;
   3. no other workunit's xml_doc names the file;
   4. every member page is settled: its dispatch record (live, or in an archive batch) is
-     `published` or `failed` and not held, and no live bridge journal has it in this bundle
-     before `submitted`. A page that was put back and is on its way through another workunit
+     `published` or `failed` and not held, and no live bridge journal has it before
+     `submitted`. A page that was put back and is on its way through another workunit
      keeps the bundle until it settles;
   5. for every scan, read now: its slice of the file hashes to the manifest's sha256, and so
      does a file of the same size in the kept store that is on another storage pool. A recorded
@@ -43,7 +43,7 @@ A file is eligible when all of these hold:
 
 Pools: a ZFS mount's pool is read from /proc/self/mountinfo by the device of the file that was
 hashed. Any other mount (NFS, say) must be named: --download-pool NAME, --kept-pool DIR=NAME.
-A kept copy whose pool is not known, or is the download tree's, does not count.
+A kept copy whose pool is not known, or is the bundle file's, does not count.
 
 Scope: --max-examined bundles are looked at and --max-checks of them read in one run. With
 --cursor FILE the next run goes on past the last one, in directory and name order, and the
@@ -95,8 +95,6 @@ CURSOR = re.compile(r"[0-9a-f]{1,8}/[0-9a-f]{64}")
 CHUNK_FILE = re.compile(r"chunk-[0-9]{4}\.json")
 # BOINC's values: sched_util / boinc_db_types.h.
 RESULT_OVER, ASSIMILATE_DONE, FILE_DELETE_DONE, NO_TRANSITION = 5, 2, 2, 2**31 - 1
-# Ids are given out before a transaction commits: new rows are looked for this far back.
-ID_SLACK = 10_000
 MAX_REFERENCES = 20_000
 DB_BATCH = 100
 MOUNTINFO = "/proc/self/mountinfo"
@@ -216,10 +214,29 @@ def scans_of(data, bundle, size):
 
 # --- pools -----------------------------------------------------------------------------------
 
+def device_of(path, secs):
+    """The device a kept directory is on, looked up by a time-limited child: the store can be a
+    network mount that does not answer."""
+    child = subprocess.Popen([sys.executable, "-I", "-c", "import os, sys; print(os.stat(sys.argv[1]).st_dev)", path],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        out, _ = child.communicate(timeout=secs)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.stdout.close()
+        # A child stuck in the kernel may not die: leave it.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=1)
+        die(f"{path} did not answer within {secs:g} s")
+    if child.returncode != 0:
+        die(f"{path} cannot be looked up")
+    return int(out)
+
+
 class Pools:
     """Which storage pool a device is on: a ZFS mount's own, else the name the operator gave."""
 
-    def __init__(self, download, download_pool, kept):
+    def __init__(self, download, download_pool, kept, secs):
         self.zfs, self.named = {}, {}
         with open(MOUNTINFO) as f:
             for line in f:
@@ -228,23 +245,22 @@ class Pools:
                 if len(fields) > 2 and len(tail) > 1 and tail[0] == "zfs":
                     major, minor = fields[2].split(":")
                     self.zfs[os.makedev(int(major), int(minor))] = tail[1].split("/")[0]
-        for path, name in ([(download, download_pool)] if download_pool else []) + kept:
-            try:
-                dev = os.stat(path).st_dev
-            except OSError as e:
-                die(f"{path} cannot be looked up ({e})")
+        own = os.stat(download).st_dev
+        for path, dev, name in ([(download, own, download_pool)] if download_pool else []) \
+                + [(path, device_of(path, secs), name) for path, name in kept]:
             for known in (self.zfs.get(dev), self.named.get(dev)):
                 if known not in (None, name):
                     die(f"{path} is on pool {known}, not {name}")
             self.named[dev] = name
-        self.download = self.of(os.stat(download).st_dev)
+        self.download = self.of(own)
 
     def of(self, dev):
         return self.zfs.get(dev) or self.named.get(dev)
 
-    def elsewhere(self, dev):
-        """Whether the device is on a known pool that is not the download tree's."""
-        return self.of(dev) not in (None, self.download)
+    def apart(self, bundle, kept):
+        """Whether the devices of a bundle's file and of a kept copy are on two known pools. The
+        file's own device counts: a directory of the download tree can be a mount of its own."""
+        return None not in (self.of(bundle), self.of(kept)) and self.of(bundle) != self.of(kept)
 
 
 # --- the database ----------------------------------------------------------------------------
@@ -257,11 +273,14 @@ class Database:
             die("--database is not a plain name")
         self.argv = [a.mysql, f"--defaults-file={a.mysql_defaults_file}", f"--database={a.database}",
                      "--batch", "--raw", "--skip-column-names", "--execute"]
-        self.secs, self.alive = a.db_secs, alive
+        self.secs, self.alive, self.primary = a.db_secs, alive, a.apply
 
     def query(self, sql):
-        """The rows of one SELECT, as lists of bytes. Ends the run when it fails."""
-        text = f"SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY; {sql}; COMMIT"
+        """The rows of one SELECT, as lists of bytes. Ends the run when it fails, and with
+        --apply when the server that answered it is read-only: each query is a connection, and
+        a failover can put a replica behind any of them."""
+        text = ("SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY; "
+                f"SELECT @@global.read_only; {sql}; COMMIT")
         try:
             child = subprocess.Popen(self.argv + [text], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -279,50 +298,48 @@ class Database:
                     die("the database did not answer in time")
         if child.returncode != 0:
             die("a database query failed")
-        return [line.split(b"\t") for line in out.split(b"\n") if line]
-
-    def replica(self):
-        return [r[0] for r in self.query("SELECT @@global.read_only")] not in ([b"0"], [b"OFF"])
+        read_only, *rows = [line.split(b"\t") for line in out.split(b"\n") if line] or [None]
+        if self.primary and read_only not in ([b"0"], [b"OFF"]):
+            die("the database is read-only, so a replica whose rows can be late: use the primary")
+        return rows
 
     def workunits(self, bundles):
-        """{bundle: [workunit row, ...]} for the bundles' own workunits."""
-        found, by_id = {}, {}
+        """{bundle: [workunit row, ...]} for the bundles' own workunits, each with its results.
+        One statement reads both: the archive step can delete them at any time."""
+        found = {}
         for i in range(0, len(bundles), DB_BATCH):
             names = ", ".join(f"'{WORKUNIT}{b}'" for b in bundles[i:i + DB_BATCH] if ID.fullmatch(b))
             for row in self.query(
-                    "SELECT id, name, canonical_resultid, error_mask, assimilate_state, file_delete_state, "
-                    f"transition_time, LOCATE(CONCAT(SUBSTRING(name, {len(WORKUNIT) + 1}), '_pages'), xml_doc) > 0 "
-                    f"FROM workunit WHERE name IN ({names})"):
-                unit = {"id": int(row[0]), "canonical": int(row[2]), "error": int(row[3]),
-                        "assimilate": int(row[4]), "file_delete": int(row[5]), "transition": int(row[6]),
-                        "names_file": row[7] == b"1", "results": [], "source": "database"}
-                by_id[unit["id"]] = unit
-                found.setdefault(row[1].decode()[len(WORKUNIT):], []).append(unit)
-        ids = sorted(by_id)
-        for i in range(0, len(ids), DB_BATCH):
-            listed = ", ".join(str(n) for n in ids[i:i + DB_BATCH])
-            for row in self.query("SELECT workunitid, server_state, report_deadline FROM result "
-                                  f"WHERE workunitid IN ({listed})"):
-                by_id[int(row[0])]["results"].append((int(row[1]), int(row[2])))
-        return found
+                    "SELECT w.id, w.name, w.canonical_resultid, w.error_mask, w.assimilate_state, w.file_delete_state, "
+                    f"w.transition_time, "
+                    f"LOCATE(CONCAT(SUBSTRING(w.name, {len(WORKUNIT) + 1}), '_pages'), w.xml_doc) > 0, "
+                    "COALESCE(r.server_state, -1), COALESCE(r.report_deadline, -1) "
+                    f"FROM workunit w LEFT JOIN result r ON r.workunitid = w.id WHERE w.name IN ({names})"):
+                units = found.setdefault(row[1].decode()[len(WORKUNIT):], {})
+                unit = units.setdefault(int(row[0]), {
+                    "id": int(row[0]), "canonical": int(row[2]), "error": int(row[3]), "assimilate": int(row[4]),
+                    "file_delete": int(row[5]), "transition": int(row[6]), "names_file": row[7] == b"1",
+                    "results": []})
+                if row[8] != b"-1":
+                    unit["results"].append((int(row[8]), int(row[9])))
+        return {bundle: list(units.values()) for bundle, units in found.items()}
 
-    def references(self, above=0):
-        """(the bundles whose file a workunit other than their own names, the highest id). The
-        own name is taken out of a bundle workunit's xml_doc, so what comes back is only the
-        odd rows, and one pass of the table serves every bundle."""
-        top = int(self.query("SELECT COALESCE(MAX(id), 0) FROM workunit")[0][0])
-        own = (f"CASE WHEN SUBSTRING(name, 1, {len(WORKUNIT)}) = '{WORKUNIT}' "
-               f"THEN CONCAT(SUBSTRING(name, {len(WORKUNIT) + 1}), '_pages') ELSE name END")
+    def references(self):
+        """The bundles whose file a workunit other than their own names. The own name is taken
+        out of a bundle workunit's xml_doc, so what comes back is only the odd rows, and one
+        pass of the table serves every bundle."""
+        own = f"CONCAT(SUBSTRING(name, {len(WORKUNIT) + 1}), '_pages')"
         rows = self.query(
-            f"SELECT name, HEX(xml_doc) FROM workunit WHERE id > {int(above)} AND LOCATE('_pages', xml_doc) > 0 "
-            f"AND LOCATE('_pages', REPLACE(xml_doc, {own}, '')) > 0 LIMIT {MAX_REFERENCES + 1}")
+            "SELECT name, HEX(xml_doc) FROM workunit WHERE LOCATE('_pages', xml_doc) > 0 AND LOCATE('_pages', "
+            f"CASE WHEN SUBSTRING(name, 1, {len(WORKUNIT)}) = '{WORKUNIT}' AND LENGTH(name) = {len(WORKUNIT) + 64} "
+            f"THEN REPLACE(xml_doc, {own}, '') ELSE xml_doc END) > 0 LIMIT {MAX_REFERENCES + 1}")
         if len(rows) > MAX_REFERENCES:
             die("too many workunits name a _pages file that is not their own")
         named = set()
         for name, doc in rows:
             named |= {f.decode() for f in PAGES_IN_XML.findall(bytes.fromhex(doc.decode()))
                       if name.decode() != WORKUNIT + f.decode()}
-        return named, top
+        return named
 
 
 # --- the archive -----------------------------------------------------------------------------
@@ -332,67 +349,87 @@ class Archive:
     archived workunits, from every --archive's batches/NNNN/."""
 
     def __init__(self, a, alive, throttle):
-        self.alive, self.throttle, self.records, self.rows = alive, throttle, {}, None
-        self.batches = [batch for root in dict.fromkeys(a.archive) for batch in hr.batch_dirs(root)]
-        for index, batch in enumerate(self.batches):
-            alive()
+        self.roots, self.alive, self.throttle = list(dict.fromkeys(a.archive)), alive, throttle
+        self.records = {}  # a batch's records directory: (its look, the jobs in it)
+        self.chunks = None  # an export's record: (its look, {bundle: [workunit row, ...]})
+        self.refresh()
+
+    def refresh(self):
+        """Lists again what has changed: the archive step goes on while this one runs."""
+        self.batches = [batch for root in self.roots for batch in hr.batch_dirs(root)]
+        records = {}
+        for batch in self.batches:
+            self.alive()
             jobs = os.path.join(batch, "handoff", "dispatch", "jobs")
-            if hr.file_look(jobs) is None:
+            look = hr.file_look(jobs)
+            if look is None:
                 continue
-            try:
-                names = os.listdir(jobs)
-            except OSError as e:
-                die(f"{jobs} cannot be listed ({e})")
-            for name in names:
-                if ID.fullmatch(name):
-                    self.records.setdefault(bytes.fromhex(name), []).append(index)
+            known = self.records.get(jobs)
+            if known is None or known[0] != look:
+                try:
+                    known = look, {bytes.fromhex(name) for name in os.listdir(jobs) if ID.fullmatch(name)}
+                except OSError as e:
+                    die(f"{jobs} cannot be listed ({e})")
+            records[jobs] = known
+        self.records = records
+        if self.chunks is not None:
+            self._exports()
 
     def dispatch(self, job):
-        return [os.path.join(self.batches[i], "handoff", "dispatch", "jobs", job, "record.json")
-                for i in self.records.get(bytes.fromhex(job), ())]
+        wanted = bytes.fromhex(job)
+        return [os.path.join(jobs, job, "record.json") for jobs, (_, there) in self.records.items() if wanted in there]
 
-    def workunits(self, bundle):
-        if self.rows is None:
-            self.rows = {}
-            for batch in self.batches:
-                self._export(os.path.join(batch, "db"))
-        return self.rows.get(bundle, [])
+    def workunits(self, bundle, again=False):
+        """The bundle's exported rows. With `again` their exports are read and tested again."""
+        if self.chunks is None:
+            self._exports()
+        if again:
+            for path, (_, rows) in list(self.chunks.items()):
+                if bundle in rows:
+                    self.chunks[path] = hr.file_look(path), self._export(path)
+        return [unit for _, rows in self.chunks.values() for unit in rows.get(bundle, ())]
 
-    def _export(self, directory):
-        if hr.file_look(directory) is None:
-            return
-        for name in sorted(filter(CHUNK_FILE.fullmatch, os.listdir(directory))):
-            self.alive()
-            path = os.path.join(directory, name)
-            try:
-                with open(path) as f:
-                    chunk = json.load(f)
-                # A row an attempt exported but did not delete is not in either list.
-                gone = set(chunk["deleted"]) | set(chunk["deleted_earlier"])
-                digests = dict(chunk["files"])
-            except (OSError, ValueError, KeyError, TypeError) as e:
-                die(f"{path} is not a usable export record ({e})")
-            units = {}
-            # workunit.tsv first: a chunk's result rows are matched to its workunits.
-            for part in sorted(digests, key=lambda p: (not p.endswith("workunit.tsv"), p)):
-                for row in self._table(directory, part, digests[part]):
-                    if part.endswith("workunit.tsv"):
-                        if int(row["id"]) not in gone or not row["name"].startswith(WORKUNIT):
-                            continue
-                        bundle = row["name"][len(WORKUNIT):]
-                        unit = {"id": int(row["id"]), "canonical": int(row["canonical_resultid"]),
-                                "error": int(row["error_mask"]), "assimilate": int(row["assimilate_state"]),
-                                "file_delete": int(row["file_delete_state"]),
-                                "transition": int(row["transition_time"]),
-                                "names_file": bundle + "_pages" in row["xml_doc"],
-                                "results": [], "source": "archive"}
-                        if unit["id"] not in units:
-                            units[unit["id"]] = unit
-                            self.rows.setdefault(bundle, []).append(unit)
-                    elif int(row["workunitid"]) in units:
-                        # Every attempt's rows are tested: one that is not over keeps the bundle.
-                        units[int(row["workunitid"])]["results"].append(
-                            (int(row["server_state"]), int(row["report_deadline"])))
+    def _exports(self):
+        chunks = {}
+        for batch in self.batches:
+            directory = os.path.join(batch, "db")
+            if hr.file_look(directory) is None:
+                continue
+            for name in sorted(filter(CHUNK_FILE.fullmatch, os.listdir(directory))):
+                self.alive()
+                path = os.path.join(directory, name)
+                look, known = hr.file_look(path), (self.chunks or {}).get(path)
+                chunks[path] = known if known and known[0] == look else (look, self._export(path))
+        self.chunks = chunks
+
+    def _export(self, path):
+        """{bundle: [workunit row, ...]} of one chunk: every attempt's export of every row the
+        chunk's record says was deleted, so one attempt that does not pass keeps the bundle."""
+        try:
+            with open(path) as f:
+                chunk = json.load(f)
+            # A row an attempt exported but did not delete is not in either list.
+            gone = set(chunk["deleted"]) | set(chunk["deleted_earlier"])
+            digests = dict(chunk["files"])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            die(f"{path} is not a usable export record ({e})")
+        rows, results = {}, {}
+        for part, digest in sorted(digests.items()):
+            for row in self._table(os.path.dirname(path), part, digest):
+                if not part.endswith("workunit.tsv"):
+                    results.setdefault(int(row["workunitid"]), []).append(
+                        (int(row["server_state"]), int(row["report_deadline"])))
+                elif int(row["id"]) in gone and row["name"].startswith(WORKUNIT):
+                    bundle = row["name"][len(WORKUNIT):]
+                    rows.setdefault(bundle, []).append({
+                        "id": int(row["id"]), "canonical": int(row["canonical_resultid"]),
+                        "error": int(row["error_mask"]), "assimilate": int(row["assimilate_state"]),
+                        "file_delete": int(row["file_delete_state"]), "transition": int(row["transition_time"]),
+                        "names_file": bundle + "_pages" in row["xml_doc"]})
+        for units in rows.values():
+            for unit in units:
+                unit["results"] = results.get(unit["id"], [])
+        return rows
 
     def _table(self, directory, part, digest):
         path = os.path.join(directory, part)
@@ -440,7 +477,7 @@ def unfinished(units, now):
     return None
 
 
-def unsettled(a, archive, bundle, scans):
+def unsettled(a, archive, scans):
     """Why a member page may still need the bundle, or None."""
     for _, _, _, job in scans:
         paths = [os.path.join(root, job["id"], "record.json")
@@ -453,7 +490,8 @@ def unsettled(a, archive, bundle, scans):
                 return "a page's bridge journal is unreadable"
             if journal.get("held") is not None:
                 return "a page is held"
-            if journal.get("bundle") == bundle and journal["stage"] not in hr.SUBMITTED:
+            # Put back, it names no bundle, and an older dispatch record can still be there.
+            if journal["stage"] not in hr.SUBMITTED:
                 return "a page is still being submitted"
         if there[1]:
             if dispatch is None or dispatch["job"].get("id") != job["id"]:
@@ -477,6 +515,7 @@ class Throttle:
 
     def __call__(self, count):
         self.bytes += count
+        self.alive()
         if self.rate:
             self.until = max(self.until, time.monotonic()) + count / self.rate
         while (left := self.until - time.monotonic()) > 0:
@@ -499,7 +538,7 @@ def unproven(a, tree, pools, throttle, bundle, st, scans):
         same = [copy.get("dev") for copy in copies if copy.get("sha256") == sha and copy.get("bytes") == n]
         if not same:
             return "a scan has no matching original in the kept store"
-        if not any(map(pools.elsewhere, same)):
+        if not any(pools.apart(st.st_dev, dev) for dev in same):
             return "a scan's original is on the same or an unknown pool"
     return None
 
@@ -507,7 +546,7 @@ def unproven(a, tree, pools, throttle, bundle, st, scans):
 class Checker:
     def __init__(self, a, alive):
         self.a, self.tree, self.now = a, Tree(a.download, a.fanout), time.time
-        self.pools = Pools(a.download, a.download_pool, a.kept_pool)
+        self.pools = Pools(a.download, a.download_pool, a.kept_pool, a.kept_read_secs)
         if self.pools.download is None:
             die("the download tree's storage pool is not known: name it with --download-pool")
         hr.check_kept_roots(a)
@@ -518,9 +557,9 @@ class Checker:
                 die(f"{option}: {path} is not a directory")
         self.throttle = Throttle(a.max_read_mib_per_sec, alive)
         self.db, self.archive = Database(a, alive), Archive(a, alive, self.throttle)
-        self.referenced, self.top = self.db.references()
+        self.referenced = self.db.references()
 
-    def cheap(self, bundle, units):
+    def cheap(self, bundle, units, again=False):
         """(the file's lstat, its scans, why it is kept): conditions 1 to 4."""
         st, why = self.tree.stat(bundle)
         if why:
@@ -529,9 +568,9 @@ class Checker:
             return st, None, "newer than the minimum age"
         scans, why = scans_of(self.tree.manifest(bundle), bundle, st.st_size)
         # The archive's rows are read only for a bundle the database does not have.
-        why = why or unfinished(units or self.archive.workunits(bundle), self.now()) \
+        why = why or unfinished(units or self.archive.workunits(bundle, again), self.now()) \
             or ("another workunit names it" if bundle in self.referenced else None) \
-            or unsettled(self.a, self.archive, bundle, scans)
+            or unsettled(self.a, self.archive, scans)
         return st, scans, why
 
     def read(self, bundle, st, scans):
@@ -542,11 +581,13 @@ class Checker:
             return "it changed while it was read"
         return why
 
-    def again(self, bundle):
-        """Conditions 1 to 4 as they are now, for the moment before an unlink."""
-        fresh, top = self.db.references(max(0, self.top - ID_SLACK))
-        self.referenced, self.top = self.referenced | fresh, max(self.top, top)
-        return self.cheap(bundle, self.db.workunits([bundle]).get(bundle))
+    def again(self, bundle, last=False):
+        """Conditions 1 to 4 as they are now. The `last` look before an unlink goes through the
+        whole workunit table for the file's name and reads an archived row's export again."""
+        if last:
+            self.referenced = self.db.references()
+        self.archive.refresh()
+        return self.cheap(bundle, self.db.workunits([bundle]).get(bundle), again=last)
 
 
 # --- the two runs ----------------------------------------------------------------------------
@@ -622,6 +663,7 @@ def dry_run(a):
     last, stop = after, False
     # A small batch: the rows are read just before the bundles they are for.
     for batch in batched(found, DB_BATCH):
+        checker.archive.refresh()
         rows = checker.db.workunits([bundle for _, bundle in batch])
         for name, bundle in batch:
             if totals.examined >= a.max_examined or totals.checked >= a.max_checks:
@@ -702,8 +744,6 @@ def apply(a):
             die(f"another run holds {a.journal}")
         checker, totals = Checker(a, alive), Totals()
         entries = load_plan(a, checker.tree)
-        if checker.db.replica():
-            die("the database is read-only, so a replica whose rows can be late: use the primary")
         for entry in entries:
             alive()
             bundle, size = entry["bundle"], entry["bytes"]
@@ -727,7 +767,7 @@ def apply(a):
                     break
             if not why:
                 # The reads took a while: everything recorded is looked at once more.
-                st, _, why = checker.again(bundle)
+                st, _, why = checker.again(bundle, last=True)
             if why:
                 totals.keep(why, size)
                 continue
@@ -780,7 +820,8 @@ def main(argv=None):
     ap.add_argument("--db-secs", type=float, default=1800.0, help="give up a query after this long")
     ap.add_argument("--min-age-days", type=float, default=7.0)
     ap.add_argument("--max-checks", type=int, default=100, help="bundles to read in one run")
-    ap.add_argument("--max-read-mib-per-sec", type=float, default=20.0, help="every scan and export read is counted; 0: no limit")
+    ap.add_argument("--max-read-mib-per-sec", type=float, default=20.0,
+                    help="every scan and export read is counted; 0: no limit")
     ap.add_argument("--kept-read-secs", type=float, default=60.0,
                     help="end the run when one scan's reads take longer than this")
     ap.add_argument("--stall-secs", type=float, default=300.0,

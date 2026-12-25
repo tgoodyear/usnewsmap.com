@@ -29,14 +29,14 @@ FAKE_MYSQL = """#!{python}
 import sqlite3, sys
 sql = sys.argv[sys.argv.index("--execute") + 1]
 assert any(x.startswith("--defaults-file=") for x in sys.argv)
-prefix = "SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY; "
+prefix = "SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY; SELECT @@global.read_only; "
 assert sql.startswith(prefix + "SELECT ") and sql.endswith("; COMMIT"), sql
 sql = sql[len(prefix):-len("; COMMIT")]
 assert ";" not in sql
 db = sqlite3.connect("file:{db}?mode=ro", uri=True)
 db.create_function("LOCATE", 2, lambda needle, hay: hay.find(needle) + 1)
 db.create_function("CONCAT", 2, lambda a, b: a + b)
-sql = sql.replace("@@global.read_only", "(SELECT value FROM settings)")
+print(db.execute("SELECT value FROM settings").fetchone()[0])
 for row in db.execute(sql):
     print("\\t".join(str(x) for x in row))
 """
@@ -136,8 +136,8 @@ class World:
         """One run. The test's files are all on one device, so whether a kept copy is on another
         pool is `other_pool`, or with None what the tool finds."""
         out = io.StringIO()
-        elsewhere = bic.Pools.elsewhere if self.other_pool is None else lambda pools, dev: self.other_pool
-        with contextlib.redirect_stdout(out), mock.patch.object(bic.Pools, "elsewhere", elsewhere):
+        apart = bic.Pools.apart if self.other_pool is None else lambda pools, bundle, kept: self.other_pool
+        with contextlib.redirect_stdout(out), mock.patch.object(bic.Pools, "apart", apart):
             self.code = bic.main([
                 "--download", str(self.download), "--root", str(self.root), "--dispatch-jobs", str(self.dispatch),
                 "--archive", str(self.archive), "--allow-root-device", "--kept-root", str(self.kept),
@@ -287,6 +287,26 @@ class DryRun(Case):
         self.w.sql("UPDATE workunit SET name = 'retry_1' WHERE name LIKE '%eeee'")
         self.kept("another workunit names it")
 
+    def test_a_file_named_by_a_workunit_whose_own_name_is_like_it_is_seen(self):
+        bundle, _ = self.w.bundle()
+        for name in (bundle + "_pages", "_pages", "usnm_ocrb_"):
+            unit = self.w.workunit(name, f"<a>{bundle}_pages</a>")
+            self.kept("another workunit names it")
+            self.w.sql("DELETE FROM workunit WHERE id = ?", unit)
+
+    def test_every_export_of_an_archived_row_counts(self):
+        bundle, _ = self.w.bundle(row=False)
+        first = self.w.archive_rows(bundle)
+        second = first.parent / "chunk-0000-attempt-2"
+        second.mkdir()
+        (second / "workunit.tsv").write_text(
+            (first / "workunit.tsv").read_text().replace(str(2**31 - 1), str(NOW + 100)))
+        chunk = json.loads(self.w.chunk.read_text())
+        chunk["files"]["chunk-0000-attempt-2/workunit.tsv"] = \
+            hashlib.sha256((second / "workunit.tsv").read_bytes()).hexdigest()
+        self.w.chunk.write_text(json.dumps(chunk))
+        self.kept("a transition is scheduled")
+
     def test_keeps_a_bundle_with_an_unsettled_page(self):
         bundle, jobs = self.w.bundle()
         job, journals = jobs[1], self.w.root / "jobs"
@@ -299,8 +319,9 @@ class DryRun(Case):
         self.assertEqual(self.w.run()["bundles"], 1)
         self.w.record(job, "reserved", journals, bundle=bundle)
         self.kept("a page is still being submitted")
-        self.w.record(job, "reserved", journals, bundle="0" * 64)
-        self.assertEqual(self.w.run()["bundles"], 1)
+        # Put back: the journal names no bundle, and the first dispatch record is still there.
+        self.w.record(job, "reserved", journals)
+        self.kept("a page is still being submitted")
         self.w.record(job, "submitted", journals, bundle=bundle)
         self.assertEqual(self.w.run()["bundles"], 1)
         (journals / job["id"] / "record.json").write_text("{")
@@ -372,6 +393,11 @@ class DryRun(Case):
         self.w.run("--max-read-mib-per-sec", "1")
         self.assertGreater(time.monotonic() - began, 0.35)
 
+    def test_reads_without_a_rate_still_tell_the_watchdog(self):
+        beats = []
+        bic.Throttle(0, lambda: beats.append(1))(10)
+        self.assertEqual(beats, [1])
+
 
 class Pool(unittest.TestCase):
     def test_a_zfs_mount_gives_its_pool_and_another_needs_a_name(self):
@@ -382,17 +408,23 @@ class Pool(unittest.TestCase):
                             "37 35 0:999 / /y rw,noatime shared:1 - zfs cold/y rw\n"
                             "38 35 0:998 / /z rw - nfs4 server:/z rw\n")
             with mock.patch.object(bic, "MOUNTINFO", str(info)):
-                pools = bic.Pools(tmp, None, [])
+                pools = bic.Pools(tmp, None, [], 60)
                 self.assertEqual(pools.download, "fast")
-                self.assertFalse(pools.elsewhere(dev))
-                self.assertTrue(pools.elsewhere(os.makedev(0, 999)))
-                self.assertFalse(pools.elsewhere(os.makedev(0, 998)))
+                cold, unnamed = os.makedev(0, 999), os.makedev(0, 998)
+                self.assertTrue(pools.apart(dev, cold))
+                for pair in ((dev, dev), (dev, unnamed), (unnamed, cold), (cold, cold)):
+                    self.assertFalse(pools.apart(*pair))
                 with self.assertRaises(SystemExit):
-                    bic.Pools(tmp, None, [(tmp, "cold")])
+                    bic.Pools(tmp, None, [(tmp, "cold")], 60)
             info.write_text("")
             with mock.patch.object(bic, "MOUNTINFO", str(info)):
-                self.assertIsNone(bic.Pools(tmp, None, []).download)
-                self.assertFalse(bic.Pools(tmp, "a", [(tmp, "a")]).elsewhere(dev))
+                self.assertIsNone(bic.Pools(tmp, None, [], 60).download)
+                self.assertFalse(bic.Pools(tmp, "a", [(tmp, "a")], 60).apart(dev, dev))
+
+    def test_a_kept_directory_that_does_not_answer_ends_the_run(self):
+        with mock.patch.object(bic.subprocess, "Popen", lambda argv, _real=bic.subprocess.Popen, **k:
+                                  _real(["sleep", "30"], **k)), self.assertRaises(SystemExit):
+            bic.device_of("/", 0.2)
 
     def test_the_hierarchy_is_boincs(self):
         # dir_hier_path("input_1") with a fanout of 1024: md5 characters 1 to 7.
@@ -464,22 +496,59 @@ class Apply(Case):
                 self.assertEqual(self.w.journal.read_text(), "")
 
     def test_a_change_while_the_scans_are_read_keeps_the_bundle(self):
-        real = bic.unproven
         for change, why in ((lambda b: self.w.workunit("retry", b + "_pages"), "another workunit names it"),
                             (lambda b: os.utime(self.w.pages(b)), "it changed while it was read")):
             with self.subTest(why=why):
                 self.setUp()
                 bundle, _ = self.w.bundle()
                 summary = self.w.planned()
-
-                def during(*args):
-                    found = real(*args)
-                    change(bundle)
-                    return found
-
-                with mock.patch.object(bic, "unproven", during):
+                with self.during_the_reads(lambda c=change, b=bundle: c(b)):
                     self.assertEqual(list(self.w.apply(summary)["kept"]), [why])
                 self.assertTrue(self.w.pages(bundle).exists())
+
+    def during_the_reads(self, change):
+        real = bic.unproven
+
+        def during(*args):
+            found = real(*args)
+            change()
+            return found
+
+        return mock.patch.object(bic, "unproven", during)
+
+    def test_what_is_archived_while_the_scans_are_read_counts(self):
+        bundle, jobs = self.w.bundle()
+        summary = self.w.planned()
+        live = self.w.dispatch / jobs[0]["id"]
+        self.w.record(jobs[0], "published", self.w.archive / "batches/0001/handoff/dispatch/jobs")
+
+        def archive():
+            (live / "record.json").unlink()
+            live.rmdir()
+            self.w.record(jobs[0], "published", self.w.archive / "batches/0002/handoff/dispatch/jobs", held="scope")
+
+        with self.during_the_reads(archive):
+            self.assertEqual(list(self.w.apply(summary)["kept"]),
+                             ["a page's archived dispatch record is unreadable or disputed"])
+        self.assertTrue(self.w.pages(bundle).exists())
+
+    def test_an_export_changed_while_the_scans_are_read_ends_the_run(self):
+        bundle, _ = self.w.bundle(row=False)
+        attempt = self.w.archive_rows(bundle)
+        summary = self.w.planned()
+        with self.during_the_reads(lambda: (attempt / "result.tsv").write_text("changed")), \
+                self.assertRaises(SystemExit):
+            self.w.apply(summary)
+        self.assertTrue(self.w.pages(bundle).exists())
+        self.assertEqual(self.w.journal.read_text(), "")
+
+    def test_a_replica_that_answers_after_a_failover_ends_the_run(self):
+        bundle, _ = self.w.bundle()
+        summary = self.w.planned()
+        with self.during_the_reads(lambda: self.w.sql("UPDATE settings SET value = 1")), \
+                self.assertRaises(SystemExit):
+            self.w.apply(summary)
+        self.assertTrue(self.w.pages(bundle).exists())
 
     def test_a_failed_unlink_ends_the_run(self):
         for _ in range(2):

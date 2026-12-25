@@ -25,8 +25,7 @@ counts it under the reason.
    scheduled. Every result is over and its report deadline has passed.
 3. **No other workunit names the file** in its `xml_doc`.
 4. **Every page is settled.** Each member's dispatch record is `published` or `failed` and
-   not held. No live bridge journal has the page in this bundle at a stage before
-   `submitted`. A page that was put back and is on its way through another workunit keeps
+   not held. No live bridge journal has the page at a stage before `submitted`. A page that was put back and is on its way through another workunit keeps
    the bundle until that work ends.
 5. **Every scan has a kept original on another storage pool.** The tool reads each scan's
    slice of the bundle and the kept file, and both must have the manifest's size and sha256.
@@ -34,7 +33,8 @@ counts it under the reason.
 The archive's database step deletes finished rows after it exports them. When the database
 has no row, the tool reads that export instead, and only accepts a row that the step's
 record lists as deleted and whose export files still have their recorded digests. A bundle
-with no row in either place stays, because nothing shows how its workunit ended.
+with no row in either place stays, because nothing shows how its workunit ended. When the
+step exported a row more than once, every export must pass.
 
 The manifest gives each scan's offset and length, so a bundle that mixes JPEG and JP2 scans
 is read correctly. The tool never looks for image signatures.
@@ -53,7 +53,7 @@ For a ZFS mount the pool is read from the mount table, by the device of the file
 hashed. Other mounts, NFS for example, do not say which pool they are on, so name them with
 `--download-pool NAME` and `--kept-pool DIR=NAME`. The tool cannot check a name given for a
 mount that is not ZFS: the operator answers for it. A kept copy on an unnamed mount, or on
-the same pool as `download/`, does not count.
+the same pool as the bundle's file, does not count.
 
 ## What reads the files
 
@@ -130,13 +130,15 @@ python3 -I bundle_input_cleanup.py <the same paths and database options> \
 ```
 
 This also needs write access to the directories under `download/`, and the primary database:
-the tool refuses a server that is read-only, because a replica can be behind. One run deletes
+the tool tests on every query that the server is not read-only, because a replica can be
+behind. One run deletes
 at most `--max-bundles` (default 25) and `--max-bytes` (default 10 GB). Run it again with the
 same plan to go on. It refuses a plan whose digest differs, a plan for another tree, and a
 plan older than `--max-plan-age-hours` (default 72).
 
 For each bundle it checks every condition again, reads every scan again, and then repeats
-conditions 1 to 4 right before the unlink. The file must have the inode, size and times the
+conditions 1 to 4 right before the unlink. That last check goes through the whole `workunit`
+table again, so a run makes one pass over it for each bundle it is about to delete. The file must have the inode, size and times the
 plan gives. Directories are opened without following links. The journal gets a line before
 and a line after each unlink, both written to disk before the run goes on. The run stops with
 exit status 1 if an unlink fails or the kept store stops answering, and a watchdog kills a run
