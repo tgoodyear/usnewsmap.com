@@ -94,7 +94,9 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
   `rsc_fpops_est`, `rsc_fpops_bound` and `rsc_disk_bound` scale with the bundle. A group whose
   scans pass 512 MiB is cut into more bundles. A group of one, and a page that failed by
   itself in an earlier bundle (`unbundled`), go as single-page units. A page taken out of a
-  bundle that failed as a whole (`left_bundle`) can join another bundle.
+  bundle that failed as a whole (`left_bundle`) can join another bundle. A bundle's id comes from
+  its pages, so if the same pages would make the bundle they left again, the last page goes alone
+  and the others make a new one.
 - **Inventory.** `batch-inventory` also reads `usnm_ocrb_` workunits and spools and reports
   them as their pages. A bundle workunit's pending and existing state, and its spool once it
   is assimilated, go to each page whose server record names it. So the controller's counts,
@@ -214,6 +216,14 @@ production. Times are US Eastern.
    `unbundled` or `left_bundle`, and `requeued` markers under `spool/`). To roll back, start a plan without
    `pages_per_unit`. Bundles already in flight finish and collect under the new images.
    Rolling back the images too would strand them, so let them drain first.
+
+   Draining is not enough to go back to a server image older than `left_bundle`. That field stays
+   on a page's server record after the page is done, and an older image refuses to read a record
+   that has it. Before installing such an image, stop the plans, list the records that have the field
+   (`grep -l '"left_bundle"' <hand-off root>/jobs/*/record.json`, the server's own records), and
+   move every listed job out with `archive_history.py bridge` once it is drained. Install the
+   older image only when the list is empty. If a listed job can't be drained, stay on an image
+   that knows the field.
 
 ## Line jobs: the `docker_lines` plan class
 

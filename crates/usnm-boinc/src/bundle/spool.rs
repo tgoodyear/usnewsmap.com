@@ -500,9 +500,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_same_pages_never_make_the_bundle_they_left_again() {
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let first = submit(&s.root, &s.project, &ids, Some(106))
+            .await
+            .unwrap()
+            .bundles
+            .remove(0);
+        for id in &ids {
+            requeue(&s.root, id, "cancelled", Failure::Bundle).unwrap();
+        }
+        // The next tick claims the same three pages in the same order: the last goes alone,
+        // so the other two make a bundle with an id of its own.
+        let again = submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
+        assert_eq!(again.alone, vec![ids[2].clone()]);
+        assert_eq!(again.bundles.len(), 1);
+        assert_ne!(again.bundles[0], first);
+        for id in &ids[..2] {
+            let r = load(&s.root, id).unwrap();
+            assert_eq!(r.bundle.as_ref(), Some(&again.bundles[0]));
+        }
+        // Two pages that left a bundle of two have no other bundle to make: both go alone.
+        let (s, ids) = Server::new(&[1, 2]);
+        submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
+        for id in &ids {
+            requeue(&s.root, id, "cancelled", Failure::Bundle).unwrap();
+        }
+        let mut again = submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
+        again.alone.sort();
+        let mut both = ids.to_vec();
+        both.sort();
+        assert_eq!((again.alone, again.bundles), (both, vec![]));
+    }
+
+    #[tokio::test]
     async fn a_page_that_failed_by_itself_stays_alone_even_after_leaving_a_failed_bundle() {
         let (s, ids) = Server::new(&[1, 2, 3]);
-        let mut r = load(&s.root, &ids[0]).unwrap();
+        let mut r = load(&s.root, &ids[1]).unwrap();
         r.left_bundle = Some("b".repeat(64));
         save(&s.root, &r).unwrap();
         let bundle_id = submit(&s.root, &s.project, &ids, Some(106))
@@ -518,7 +552,7 @@ mod tests {
         let r = load(&s.root, &ids[1]).unwrap();
         assert_eq!(
             (r.unbundled.as_deref(), r.left_bundle),
-            (Some(bundle_id.as_str()), None)
+            (Some(bundle_id.as_str()), Some("b".repeat(64)))
         );
         assert!(r.error.unwrap().ends_with("requeued alone"));
     }

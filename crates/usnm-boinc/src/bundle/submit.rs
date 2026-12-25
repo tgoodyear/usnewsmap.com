@@ -121,6 +121,20 @@ struct Plan {
     app_version: u32,
 }
 
+/// Whether bundling `group` would make again a bundle that one of its pages already left.
+fn rejoins(
+    group: &[String],
+    records: &std::collections::HashMap<String, crate::Record>,
+) -> anyhow::Result<bool> {
+    if group.iter().all(|id| records[id].left_bundle.is_none()) {
+        return Ok(false);
+    }
+    let bundle = Bundle::new(group.iter().map(|id| records[id].job.clone()).collect())?;
+    Ok(group
+        .iter()
+        .any(|id| records[id].left_bundle.as_ref() == Some(&bundle.id)))
+}
+
 /// Sorts a unit's reserved pages `ids`, for a caller that holds the root's lock, and checks
 /// from the records what submitting them checks again: every page is reserved, and each
 /// bundle's pages belong to one plan and make a valid bundle. It creates nothing.
@@ -162,7 +176,14 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
     // Split by the bundle's byte limit as well as its page count, in order; a page left on
     // its own goes alone.
     let mut bundles = vec![];
-    for group in by_bytes(together, boinc::bundle::MAX_PAGES_BYTES as u64) {
+    for mut group in by_bytes(together, boinc::bundle::MAX_PAGES_BYTES as u64) {
+        // A bundle's id comes from its pages, so the pages of a bundle that failed as a whole,
+        // claimed together again, would make that same bundle: its old workunit and failed
+        // spool would answer for the new attempt. The last page goes alone instead, which
+        // gives the others a new id.
+        while group.len() > 1 && rejoins(&group, &records)? {
+            alone.extend(group.pop());
+        }
         if group.len() == 1 {
             alone.extend(group);
         } else {
