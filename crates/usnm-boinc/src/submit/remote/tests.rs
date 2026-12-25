@@ -87,6 +87,7 @@ impl Fixture {
                 ledger: None,
                 bundle: None,
                 unbundled: None,
+                left_bundle: None,
                 held: None,
                 origin: None,
                 engine_failure: None,

@@ -214,8 +214,9 @@ pub async fn run(command: HandoffCommands) -> anyhow::Result<()> {
                         }
                     }
                 }
-                x::Spooled::Requeued(why) => {
-                    eprintln!("{job} failed in its bundle ({why}); requeued to go alone");
+                x::Spooled::Requeued { why, alone } => {
+                    let next = crate::bundle::spool::next_step(alone);
+                    eprintln!("{job} failed in its bundle ({why}); requeued {next}");
                     println!("requeued");
                 }
             }

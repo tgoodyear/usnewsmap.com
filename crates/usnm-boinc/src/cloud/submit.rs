@@ -355,7 +355,11 @@ fn spec(record: &Record) -> anyhow::Result<JobSpec> {
 fn skip_reason(record: &Record) -> Option<&'static str> {
     if record.retry.is_some() {
         Some("a retry")
-    } else if record.bundle.is_some() || record.unbundled.is_some() {
+    } else if record.bundle.is_some() || record.unbundled.is_some() || record.left_bundle.is_some()
+    {
+        // A page that left a bundle, alone for good or with one more bundle allowed, is not a
+        // first attempt: where its next unit runs, and what follows if that fails, is the
+        // BOINC bundle path's to decide.
         Some("bundled or unbundled")
     } else if record.job.lines.is_some() {
         Some("a line job")
@@ -1189,6 +1193,7 @@ mod tests {
             ledger: None,
             bundle: None,
             unbundled: None,
+            left_bundle: None,
             held: None,
             origin: None,
             engine_failure: None,
@@ -1377,7 +1382,8 @@ mod tests {
         let failed = record(page, 1, |r| r.stage = Stage::Failed);
         let bundled = record(page, 2, |r| r.bundle = Some("b".repeat(64)));
         let unbundled = record(page, 3, |r| r.unbundled = Some("b".repeat(64)));
-        for r in [&failed, &bundled, &unbundled] {
+        let left = record(page, 4, |r| r.left_bundle = Some("b".repeat(64)));
+        for r in [&failed, &bundled, &unbundled, &left] {
             stage(root.path(), r, page);
         }
         let (s, base) = serve(Mock::default()).await;
@@ -1386,7 +1392,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             report.to_string(),
-            "submitted 0, already there 0, skipped 3, failed 0"
+            "submitted 0, already there 0, skipped 4, failed 0"
         );
         let m = s.lock().unwrap();
         assert!(m.puts.is_empty() && m.posts.is_empty());
