@@ -1109,9 +1109,9 @@ WIDE_STEP_IDS = 500
 # A tick's claim goes on past a step that took fewer pages than it asked for when that step read
 # a queue to its receive budget (the queue may hold usable pages further back: settled held pages
 # and unusable ones are read past, not claimed), but starts no new step after this many seconds
-# of claiming. A claim step takes 30-40 s for up to STEP_IDS pages (29 Nov), so 600 s is room
-# for about MAX_TICK_PAGES; at 300 s a tick never claimed much past 450, whatever its refill cap.
-CLAIM_SECONDS = 600
+# of claiming. 2,000 pages took 298 s on 25 Dec 2026, so 1200 s is room for MAX_TICK_PAGES with
+# some to spare; at 300 s a tick never claimed much past 450 (29 Nov), whatever its refill cap.
+CLAIM_SECONDS = 1200
 # Held claims one renew step takes (#2146): each hand-off renew call is batched at STEP_IDS.
 RENEW_BATCH = STEP_IDS
 # A tick renews as many steps as its plan's held claims need (renew_quota): a claim is due once
@@ -1143,7 +1143,12 @@ HELD_PAGES_PER_PART = 50000
 # (push, export, submit; 1000 (29 Nov) was set at about 2 s a page). 2000 pages make a tick of
 # about 15 minutes: under tick_trend's 22-minute median and well inside controller_tick's hour
 # for a running tick. A tick's fixed cost is then a fifth of it, not a third.
-MAX_TICK_PAGES = 2000
+# 6000 (25 Dec 2026): a tick now also waits for the admission lock and archive runs, and collects
+# up to its --collect-budget-secs. One 2000-page tick took 69 minutes and published 848 jobs,
+# about what the hosts returned in that time, so the queue stayed empty. A larger refill spreads
+# the fixed part over more pages. Such a tick can run past tick_trend's median and
+# controller_tick's hour; an empty queue is worse.
+MAX_TICK_PAGES = 6000
 # The journal soft cap sits 1000 journals under the default MAX_JOBS, which holds one refill of
 # this many pages. A larger refill needs the margin its own marks leave (main()).
 MARGIN_TICK_PAGES = 1000
