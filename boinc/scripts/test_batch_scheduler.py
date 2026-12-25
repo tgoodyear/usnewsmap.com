@@ -687,6 +687,25 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual([row["stage"] for row in self.fake.rows].count("published"), 1)
                 self.assertIs(self.state["refilling"], came_in)
 
+    def test_a_collect_that_fails_part_way_after_the_refill_keeps_the_refilling(self):
+        # The same high mark, but the collect publishes one result and then fails. The next tick
+        # finds itself between the marks, and a saved False would stop its refill there.
+        run = self.waiting()
+        for came_in in (True, False):
+            def prepare(fake, came_in=came_in):
+                self.state["refilling"] = came_in
+
+                def collect_batch(pairs, budget_seconds=None):
+                    if pairs:
+                        fake.collect(*pairs[0])
+                        raise RuntimeError("collect failed")
+                fake.collect_batch = collect_batch
+            with self.subTest(came_in=came_in):
+                with self.assertRaisesRegex(RuntimeError, "collect failed"):
+                    run(refill_first_under=6, low_watermark=0, high_watermark=2, prepare=prepare)
+                self.assertEqual(self.kinds(), ["collect"])
+                self.assertIs(self.saved[-1]["refilling"], came_in)
+
     def test_a_budgeted_collect_starts_after_the_last_job_tried(self):
         # Or a first group that fails on every tick keeps the ones after it uncollected.
         run = self.waiting()
