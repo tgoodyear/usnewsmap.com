@@ -1416,8 +1416,13 @@ pub struct Stores<'a> {
     pub gate: Option<&'a ScanGate>,
 }
 
+/// How long a seeding run waits for another holder of the `ocr-sync` lock.
+/// Its unit stops it 30 minutes after the start, so this leaves half of that
+/// for the seeding itself.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// `usnm-ingest ocr-seed`: one seeding run, under the `ocr-sync` lock
-/// unless it is a dry run.
+/// unless it is a dry run. Waits up to `LOCK_WAIT` for the lock.
 pub async fn run(
     state: &State,
     owner: &str,
@@ -1431,7 +1436,10 @@ pub async fn run(
     if opts.dry_run {
         return seed(state, stores, opts, None).await;
     }
-    let lease = Lease::take(state, owner).await?;
+    // Not cut short by `opts.deadline`: that only ends the ranking of units, and what is ranked or
+    // fetched already is still seeded after it.
+    let wait_until = Instant::now() + LOCK_WAIT;
+    let lease = Lease::take_waiting(state, owner, Some(wait_until)).await?;
     let result = seed(state, stores, opts, Some(&lease)).await;
     drop(lease);
     let unlocked = state.unlock(super::LOCK, owner).await;
