@@ -1713,11 +1713,11 @@ class SlicedBridgeTests(BridgeTests):
 
     # What these two find after a stop depends on the jobs going one after another.
     def test_a_record_changed_since_the_plan_leaves_no_page_out(self):
-        with mock.patch.object(archive, "SLICE_ITEMS", 1):
+        with mock.patch.object(archive, "FILE_WORKERS", 1):
             super().test_a_record_changed_since_the_plan_leaves_no_page_out()
 
     def test_a_step_stopped_after_leaving_pages_out_resumes(self):
-        with mock.patch.object(archive, "SLICE_ITEMS", 1):
+        with mock.patch.object(archive, "FILE_WORKERS", 1):
             super().test_a_step_stopped_after_leaving_pages_out_resumes()
 
     def test_the_locks_are_let_go_between_slices(self):
@@ -1736,9 +1736,9 @@ class SlicedBridgeTests(BridgeTests):
         try:
             # A slice for each job and each output.
             with mock.patch.object(archive, "LOCK_RETRY_SECS", 0.01), \
-                    mock.patch.object(archive, "SLICE_ITEMS", 1), \
-                    mock.patch.object(archive, "in_slices", lambda hold, function, items, secs, gap:
-                                      real(hold, function, items, 0, 0.2)):
+                    mock.patch.object(archive, "FILE_WORKERS", 1), \
+                    mock.patch.object(archive, "in_slices", lambda hold, check, function, items, secs, gap:
+                                      real(hold, check, function, items, 0, 0.2)):
                 self.finish()
         finally:
             done.set()
@@ -1864,6 +1864,160 @@ class SlicedBridgeTests(BridgeTests):
             self.assertEqual(code, 1)
             self.assertIn("--dispatch-root", errors[-1]["error"])
         self.assertEqual(before, self.snapshot())
+
+    def between_slices(self, change, before):
+        """Runs `change` with the locks let go, before the lock hold of that number (1 checks the
+        plan, 2 moves the journals, 3 the outputs)."""
+        real, holds = archive.flocked, []
+
+        def flocked(paths, *args, **kwargs):
+            if kwargs.get("step") == "bridge":
+                holds.append(paths)
+                if len(holds) == before:
+                    change()
+            return real(paths, *args, **kwargs)
+
+        return mock.patch.object(archive, "flocked", flocked)
+
+    def write_journal(self, number, **more):
+        directory = self.handoff / "jobs" / job_id(number)
+        directory.mkdir(exist_ok=True)
+        (directory / "record.json").write_text(json.dumps({**journal(number, page_key(number), "submitted"), **more}))
+
+    def export_again(self, number):
+        again = self.dispatch / "dispatch/jobs" / job_id(number)
+        again.mkdir()
+        (again / "record.json").write_text("{}")
+
+    def refused(self, *said, argv=None):
+        code, _, errors = run(argv or self.argv(*self.APPLY))
+        self.assertEqual(code, 1)
+        for text in said:
+            self.assertIn(text, errors[-1]["error"])
+        self.assertFalse((self.batch / "receipts/bridge.json").exists())
+
+    def test_a_journal_written_in_an_old_directory_moves_nothing(self):
+        # The directory was there before the plan was made; its journal came after.
+        (self.handoff / "jobs" / job_id(7)).mkdir()
+        before = tree(self.results)
+        with self.while_planning(lambda: self.write_journal(7, bundle=self.bundle_x)):
+            self.refused("bundles in use", job_id(7))
+        self.assertEqual(before, tree(self.results))
+        self.assertFalse((self.batch / "bridge-plan.json").exists())
+
+    def test_a_journal_that_joins_a_drained_bundle_while_planning_moves_nothing(self):
+        # Job 6's journal named no bundle when it was read.
+        with self.while_planning(lambda: self.write_journal(6, left_bundle=self.bundle_x)):
+            self.refused("bundles in use", job_id(6))
+
+    def test_each_slice_looks_at_the_jobs_and_the_bundles_again(self):
+        changes = {"new journal": ("in use again", lambda: self.write_journal(7, bundle=self.bundle_x)),
+                   "old journal": ("in use again", lambda: self.write_journal(6, unbundled=self.bundle_x)),
+                   "export": ("exported again", lambda: self.export_again(1))}
+        for hold in (2, 3):
+            for name, (said, change) in changes.items():
+                with self.subTest(hold=hold, change=name):
+                    spool = tree(self.results)
+                    with self.between_slices(change, hold):
+                        self.refused(said, "stop and reconcile")
+                    self.assertEqual((self.handoff / "jobs" / job_id(1)).exists(), hold == 2)
+                    # A resume finds the same, sliced or (for a bundle, as it has no dispatch
+                    # root to look at) whole.
+                    self.refused(said, "stop and reconcile")
+                    if name != "export":
+                        self.refused(said, "stop and reconcile", argv=super().argv(*self.APPLY))
+                    self.assertEqual(spool, tree(self.results))
+                self.tearDown()
+                self.setUp()
+
+    def test_a_journal_that_came_back_stops_the_run(self):
+        with self.between_slices(lambda: self.write_journal(1), 3):
+            self.refused("has a journal again", "stop and reconcile")
+
+    def test_a_file_rewritten_with_the_same_size_while_planning_moves_nothing(self):
+        for path in (self.handoff / "jobs" / job_id(1) / "page", self.handoff / "jobs" / job_id(2) / "record.json",
+                     self.results / "0" / f"usnm_ocrb_{self.bundle_x}__file_texts"):
+            with self.subTest(path=path.name):
+                data = path.read_bytes()
+
+                def rewrite():
+                    path.write_bytes(data[::-1])
+                    os.utime(path, ns=(1, 1))
+                    if path.name == "record.json":  # still a journal
+                        path.write_bytes(data)
+                        os.utime(path, ns=(1, 1))
+
+                with self.while_planning(rewrite):
+                    self.refused("nothing was moved")
+                self.assertFalse((self.batch / "bridge-plan.json").exists())
+                path.write_bytes(data)
+        self.finish()  # planned again
+
+    def test_a_slice_starts_no_item_after_its_deadline(self):
+        clock, holds, done = [0.0], [], []
+
+        @contextlib.contextmanager
+        def hold():
+            started = clock[0]
+            yield
+            holds.append(clock[0] - started)
+
+        def item(name, _turn):
+            clock[0] += 5
+            done.append(name)
+
+        with mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(archive.time, "sleep"), mock.patch.object(archive, "FILE_WORKERS", 1):
+            archive.in_slices(hold, lambda: None, item, list(range(16)), 20, 5)
+        self.assertEqual((holds, done), ([20.0] * 4, list(range(16))))
+
+    def test_a_check_as_long_as_the_slice_still_lets_one_item_go(self):
+        clock, seen = [0.0], []
+
+        def check():
+            clock[0] += 100
+
+        with mock.patch.object(archive.time, "monotonic", lambda: clock[0]), mock.patch.object(archive.time, "sleep"):
+            archive.in_slices(contextlib.nullcontext, check, lambda item, turn: seen.append(item), [1, 2], 20, 5)
+        self.assertEqual((seen, clock[0]), ([1, 2], 200.0))
+
+    def test_an_item_put_off_is_done_in_a_later_slice(self):
+        seen, checks = [], []
+
+        def item(name, _turn):
+            seen.append(name)
+            return len(seen) > 1
+
+        with mock.patch.object(archive, "FILE_WORKERS", 1):
+            archive.in_slices(contextlib.nullcontext, lambda: checks.append(1), item, ["a", "b"], 20, 0)
+        self.assertEqual((seen, len(checks)), (["a", "a", "b"], 2))
+
+    def test_kept_reads_end_by_the_slices_deadline(self):
+        # Four reads of 8 seconds each, one after another: a third in the same slice would end after it.
+        clock, reads, holds = [1000.0], [], []
+        real = archive.flocked
+
+        @contextlib.contextmanager
+        def flocked(paths, *args, **kwargs):
+            with real(paths, *args, **kwargs):
+                started = clock[0]
+                yield
+                if kwargs.get("step") == "bridge":
+                    holds.append(clock[0] - started)
+
+        def leave(source, target, entry, record, store, left_out):
+            reads.append(store.read_secs)
+            clock[0] += 8
+            return False
+
+        with mock.patch.object(archive, "flocked", flocked), mock.patch.object(archive, "leave_kept", leave), \
+                mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(archive.time, "sleep"):
+            code, _, errors = run(self.leave("--slice-secs", "20", *self.APPLY))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(reads, [10] * 4)
+        self.assertLessEqual(max(holds), 20)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
     def test_the_slice_is_bounded(self):
         for bad in ("0", str(archive.MAX_SLICE_SECS + 1)):
@@ -2000,6 +2154,65 @@ class LockWaitTests(unittest.TestCase):
             with archive.flocked(self.locks, wait_secs=0.3):
                 self.fail("took a held lock")
         self.assertGreaterEqual(time.monotonic() - started, 0.3)
+
+    def test_waits_for_the_hand_off_lock_at_its_gate(self):
+        # Shared steps that overlap for ever, each taking the locks as onprem-step.sh does (gate,
+        # hand-off lock, gate let go), must not starve the exclusive taker.
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        gate = lock.with_name(lock.name + ".gate")
+        done = threading.Event()
+
+        def shared():
+            while not done.is_set():
+                with open(gate, "a") as turnstile:
+                    fcntl.flock(turnstile, fcntl.LOCK_EX)
+                    handle = open(lock, "a")
+                    fcntl.flock(handle, fcntl.LOCK_SH)
+                time.sleep(0.3)
+                handle.close()
+
+        threads = [threading.Thread(target=shared) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+            time.sleep(0.1)
+        try:
+            with archive.flocked([self.locks[0], lock], wait_secs=5, gated=True):
+                probe = self.hold(self.locks[1])  # another lock is free
+                probe.close()
+        finally:
+            done.set()
+            for thread in threads:
+                thread.join()
+        phases = [(event["phase"], event["lock"]) for event in self.lock_events()]
+        # The gate first, let go once the locks behind it are held.
+        self.assertEqual(phases[-5:], [("acquired", "step.lock"), ("acquired", lock.name), ("released", gate.name),
+                                       ("released", "step.lock"), ("released", lock.name)])
+        self.assertLess(phases.index(("acquired", gate.name)), phases.index(("acquired", lock.name)))
+
+    def test_the_gate_is_free_while_another_lock_is_waited_for(self):
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        held = self.hold(self.locks[0])
+        self.addCleanup(held.close)
+        real, waits = time.sleep, []
+
+        def sleep(secs):
+            self.hold(lock.with_name(lock.name + ".gate")).close()
+            waits.append(secs)
+            real(secs)
+
+        with mock.patch.object(archive.time, "sleep", sleep), \
+                self.assertRaisesRegex(archive.Refused, "step.lock is locked"):
+            with archive.flocked([self.locks[0], lock], wait_secs=0.2, gated=True):
+                self.fail("took a held lock")
+        self.assertTrue(waits)
+
+    def test_a_held_gate_is_waited_for_within_the_deadline(self):
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        held = self.hold(lock.with_name(lock.name + ".gate"))
+        self.addCleanup(held.close)
+        with self.assertRaisesRegex(archive.Refused, "handoff.lock.gate is locked"):
+            with archive.flocked([lock], wait_secs=0.2, gated=True):
+                self.fail("passed a held gate")
 
     def bridge_locks(self, *extra):
         handoff = self.locks[0].parent / "handoff"

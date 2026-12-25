@@ -215,6 +215,7 @@ class HeldArchive(unittest.TestCase):
         (root / "state/state.json").write_text(json.dumps({"claims": {"a": 1}, "archived_held": {"b": 1, "c": 2}}))
         (root / "config.json").write_text(json.dumps(
             {"env": "prod", "step_command": ["python3", str(root / "step.py"), "--"]}))
+        (root / "config.flags").write_text("--ssh-reads\n--local-lock\n")
         (root / "timer").write_text("active\n")
         (root / "left").write_text("2")
 
@@ -375,6 +376,81 @@ class HeldArchive(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("--bridge-lock-wait-mins", done.stderr)
         self.assertFalse((self.root / "log").exists())
+
+    def test_alongside_refuses_a_plan_whose_handoff_is_on_azure(self):
+        # Its dispatch takes and its ticks renew a blob lease; only the on-prem path was made for this.
+        for flags in (None, "--ssh-reads\n", "--local-lock\n"):
+            with self.subTest(flags=flags):
+                path = self.root / "config.flags"
+                path.unlink(missing_ok=True)
+                if flags:
+                    path.write_text(flags)
+                done = self.run_archive("--alongside")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("--alongside needs the on-prem hand-off", done.stderr)
+                self.assertFalse((self.root / "log").exists())
+        self.assertEqual(self.run_archive().returncode, 0)
+
+    def assert_ended_on_budget(self, done, order):
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), order)
+        summary = self.summary(done)
+        self.assertTrue(summary.get("budget_ended"), summary)
+        # No closing dry run: it would read with the timer stopped for nothing.
+        self.assertEqual([line for line in self.log() if line.startswith("tool ") and "--apply" not in line], [])
+
+    def test_alongside_a_tick_that_spends_the_budget_is_followed_by_no_pause(self):
+        done = self.run_archive("--alongside", "--max-minutes", "2", "--batch-mins", "1", "--pre-batch-tick",
+                                SECONDS="50", FAKE_TICK_SLEEP="12")
+        self.assert_ended_on_budget(done, ["resume"])
+
+    def test_alongside_a_pause_that_spends_the_budget_ends_at_once(self):
+        ticks = {"FAKE_OWN_TICK": "2", "FAKE_OWN_TICK_N": str(self.root / "own")}
+        # The plan's own tick outlasts the timer by 10 s: the 1-minute estimate no longer fits.
+        done = self.run_archive("--alongside", "--max-minutes", "2", "--batch-mins", "1", SECONDS="52", **ticks)
+        self.assert_ended_on_budget(done, ["pause", "resume"])
+
+    def test_alongside_a_later_pause_that_spends_the_budget_ends_at_once(self):
+        ticks = {"FAKE_OWN_TICK": "2", "FAKE_OWN_TICK_N": str(self.root / "own"), "FAKE_OWN_TICK_AFTER_APPLY": "1"}
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", SECONDS="30",
+                                FAKE_BRIDGE_SLEEP="12", **ticks)
+        self.assert_ended_on_budget(done, ["pause", "dispatch", "resume", "bridge", "pause", "resume"])
+
+    INVOCATION = "0123456789abcdef0123456789abcdef"
+
+    def pauses(self):
+        """What monitoring (feed_collect.archive_runs) reads of this run's latest pause."""
+        path = Path(f"{self.root / 'lock'}.pauses.d") / self.INVOCATION
+        return [int(word) for word in path.read_text().split()]
+
+    def test_alongside_records_its_pause_and_not_its_bridge_step(self):
+        old = Path(f"{self.root / 'lock'}.pauses.d") / ("f" * 32)
+        old.parent.mkdir()
+        old.touch()
+        os.utime(old, (1, 1))
+        before = int(time.time())
+        # One batch, 4 s of bridge step, and no closing dry run worth a second.
+        done = self.run_archive("--alongside", "--max-batches", "1", FAKE_BRIDGE_SLEEP="4", INVOCATION_ID=self.INVOCATION)
+        after = int(time.time())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        start, end = self.pauses()
+        self.assertTrue(before <= start <= end <= after - 4, (before, start, end, after))
+        self.assertEqual([path.name for path in old.parent.iterdir()], [self.INVOCATION])
+
+    def test_alongside_a_run_that_paused_nothing_records_no_pause(self):
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "2", INVOCATION_ID=self.INVOCATION)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.pauses(), [])
+
+    def test_alongside_a_controller_left_stopped_leaves_its_pause_open(self):
+        done = self.run_archive("--alongside", FAKE_START_FAILS="1", INVOCATION_ID=self.INVOCATION)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(len(self.pauses()), 1)
+
+    def test_without_alongside_no_pause_is_recorded(self):
+        done = self.run_archive(INVOCATION_ID=self.INVOCATION)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(Path(f"{self.root / 'lock'}.pauses.d").exists())
 
     def hold_tick_lock(self, tick, seconds):
         """A tick queued on the lock: it holds it for `seconds`, logs its release, and has the

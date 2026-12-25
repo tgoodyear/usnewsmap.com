@@ -741,7 +741,12 @@ class OnpremStep(unittest.TestCase):
                 ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 "
                  "--var ARCHIVE_SLICE_SECS=200 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
                 ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 "
-                 "--var ARCHIVE_SLICE_SECS=20 --var ARCHIVE_LOCK_WAIT_MINS=5 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>")):
+                 "--var ARCHIVE_SLICE_SECS=20 --var ARCHIVE_LOCK_WAIT_MINS=5 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
+                # One --var that holds two settings is not two.
+                ("--env prod --target archive --step bridge "
+                 "--var 'ARCHIVE_BATCH=0016 ARCHIVE_SLICE_SECS=20' --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
+                ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 "
+                 "--var 'ARCHIVE_LOCK_WAIT_MINS=5 ARCHIVE_SLICE_SECS=20' --wait-mins 5", "ARCHIVE_BATCH=<NNNN>")):
             with self.subTest(command=command):
                 done = self.run_step(ssh=command)
                 self.assertNotEqual(done.returncode, 0)

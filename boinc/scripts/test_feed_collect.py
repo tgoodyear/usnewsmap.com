@@ -1311,6 +1311,43 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(C.time, "clock_gettime", return_value=5000):
             self.assertEqual(C.archive_runs(), [[NOW - 600, None]])
 
+    def test_archive_runs_report_an_alongside_runs_pause_not_its_bridge_step(self):
+        # held-archive.sh --alongside pauses the controller for the dispatch only. Counting the
+        # whole run would excuse usnm_ocr_no_work while the controller ticks.
+        cases = {  # invocation: (systemd's state, start and end, result, the file, the entry)
+            "a" * 32: ("start", 4000, 0, "success", f"{NOW - 900} {NOW - 700}\n", [NOW - 900, NOW - 700]),
+            "b" * 32: ("start", 4100, 0, "success", f"{NOW - 100}\n", [NOW - 100, None]),
+            "c" * 32: ("start", 4200, 0, "success", "", None),  # nothing paused yet
+            "d" * 32: ("dead", 1000, 4000, "success", f"{NOW - 3500} {NOW - 3300}\n", [NOW - 3500, NOW - 3300]),
+            "e" * 32: ("dead", 1100, 4001, "exit-code", f"{NOW - 3400}\n", [NOW - 3400, NOW - 999, True]),
+            # A file it can't make sense of counts the whole run, as no file does.
+            "f" * 32: ("dead", 1200, 4002, "success", "soon\n", [NOW - 3800, NOW - 998]),
+            "1" * 32: ("dead", 1300, 4003, "success", f"{NOW - 1010} {NOW - 1020}\n", [NOW - 3700, NOW - 997]),
+            "2" * 32: ("dead", 1400, 4004, "success", None, [NOW - 3600, NOW - 996]),
+            # A second's rounding never puts a pause in the future.
+            "3" * 32: ("start", 4300, 0, "success", f"{NOW - 200} {NOW + 1}\n", [NOW - 200, NOW])}
+        units = {f"usnm-boinc-held-archive-native-feed-{n}.service": invocation for n, invocation in enumerate(cases)}
+
+        def run(argv, **_):
+            if argv[1] == "list-units":
+                return "".join(f"{unit} loaded inactive dead Archive\n" for unit in units).encode()
+            invocation = units[argv[2]]
+            sub, start, end, result = cases[invocation][:4]
+            return (f"LoadState=loaded\nSubState={sub}\nExecMainStartTimestampMonotonic={start * 10**6}\n"
+                    f"ExecMainExitTimestampMonotonic={end * 10**6}\nResult={result}\n"
+                    f"InvocationID={invocation}\n").encode()
+        with tempfile.TemporaryDirectory() as folder, patch.object(C, "run", side_effect=run), \
+                patch.object(C, "MAX_ARCHIVE_RUNS", len(cases)), \
+                patch.object(C, "ARCHIVE_PAUSES_DIR", Path(folder)), \
+                patch.object(C.time, "time", return_value=NOW), \
+                patch.object(C.time, "clock_gettime", return_value=5000):
+            for invocation, case in cases.items():
+                if case[4] is not None:
+                    (Path(folder) / invocation).write_text(case[4])
+            runs = C.archive_runs()
+            C.validate_archive_runs(runs, NOW)
+        self.assertCountEqual(runs, [case[5] for case in cases.values() if case[5]])
+
     def test_archive_runs_leave_out_a_run_that_paused_nothing(self):
         # #2131: a --skip-if-idle dry run can take minutes, and the run then ends with nothing to
         # archive. It paused nothing, so it must not excuse usnm_ocr_no_work; nor does a queued run.

@@ -58,6 +58,7 @@ handoff_ssh.py beside it there; the bridge step, on the BOINC host, never does.
 
 import argparse
 import base64
+import collections
 import concurrent.futures
 import contextlib
 import email.utils
@@ -114,6 +115,10 @@ DEFAULT_BRIDGE_LOCKS = ("/run/usnm-boinc-step.lock", "/run/usnm-boinc-handoff.lo
 # for minutes; the bridge step waits this long for them (#835), well inside its 60-minute step.
 DEFAULT_BRIDGE_LOCK_WAIT_MINS = 30
 LOCK_RETRY_SECS = 5
+# Steps that share the hand-off lock can overlap for ever, so onprem-step.sh's takers pass a gate
+# (<lock>.gate) first. A taker at the gate looks again after this many seconds.
+HANDOFF_LOCK = "usnm-boinc-handoff.lock"
+GATE_RETRY_SECS = 0.5
 # How long a sliced bridge step (--slice-secs) lets the locks go between two slices, and the
 # longest slice: the host's other steps wait a few minutes at most for them.
 DEFAULT_SLICE_GAP_SECS = 5
@@ -122,8 +127,6 @@ MAX_SLICE_SECS = 60
 BRIDGE_RUN_LOCK = ".bridge.lock"
 # Files hashed, copied or moved at a time, each with its own fsyncs.
 FILE_WORKERS = 8
-# The most jobs (or outputs) a sliced run starts before it looks at the time again.
-SLICE_ITEMS = 2 * FILE_WORKERS
 # The dispatch step's jobs copied and then deleted together (job_groups).
 GROUP_BLOBS = 6000
 GROUP_BYTES = 256 << 20
@@ -270,13 +273,35 @@ def lock_event(phase, path, secs, step="archive", plan=""):
         pass
 
 
+def try_lock(path):
+    """An open handle with the exclusive flock on `path`, or None when another holds it."""
+    handle = open(path, "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException as error:
+        handle.close()
+        if isinstance(error, BlockingIOError):
+            return None
+        raise
+    return handle
+
+
+def unlock(handle):
+    fcntl.flock(handle, fcntl.LOCK_UN)
+    handle.close()
+
+
 @contextlib.contextmanager
-def flocked(paths, existing=(), wait_secs=0, step="archive", plan=""):
+def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=False):
     """Holds a non-blocking exclusive flock on every path: a running holder makes this refuse.
     With wait_secs, a held lock is tried again every few seconds until then. A try that finds a
     lock held lets go of the ones it took, so between tries a waiting step holds none of them.
     Every holder creates its lock file as it takes it, so a missing one is created, except one
     in `existing`: its absence means the path isn't the one its holder uses.
+
+    With `gated`, the hand-off lock is taken as onprem-step.sh takes it: its gate first, kept while
+    this waits for the hand-off lock itself, so that no new shared step gets in ahead. The gate is
+    let go when another lock is the one held, and once every lock is taken.
 
     Telemetry (lock_event, named by `step` and `plan`): each lock taken, with the time since it
     was first found held (0 for one that was free), and each let go, after its unlock, with how
@@ -286,42 +311,70 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan=""):
     deadline = started + wait_secs
     waited_before = False
     first_busy = {}
-    while True:
-        stack = contextlib.ExitStack()
-        taken = []
-        busy = None
-        try:
-            for path in paths:
-                require(path.parent.is_dir(), f"{path.parent} is missing: is {path} the right lock?")
-                require(path not in existing or path.is_file(),
-                        f"{path} is missing: its holder would have created it; is the path right?")
-                handle = stack.enter_context(open(path, "a"))
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    busy = path
-                    first_busy.setdefault(path, time.monotonic())
-                    break
-                stack.callback(fcntl.flock, handle, fcntl.LOCK_UN)
+    gate = None  # (path, handle, when it was taken) while held
+
+    def take(path):
+        handle = try_lock(path)
+        now = time.monotonic()
+        if handle is None:
+            first_busy.setdefault(path, now)
+        else:
+            lock_event("acquired", path, now - first_busy.get(path, now), step, plan)
+        return handle
+
+    def open_gate():
+        nonlocal gate
+        if gate:
+            path, handle, at = gate
+            gate = None
+            unlock(handle)
+            lock_event("released", path, time.monotonic() - at, step, plan)
+
+    try:
+        while True:
+            stack = contextlib.ExitStack()
+            taken = []
+            busy = None
+            try:
+                for path in paths:
+                    require(path.parent.is_dir(), f"{path.parent} is missing: is {path} the right lock?")
+                    require(path not in existing or path.is_file(),
+                            f"{path} is missing: its holder would have created it; is the path right?")
+                    if gated and path.name == HANDOFF_LOCK and gate is None:
+                        turnstile = path.with_name(path.name + ".gate")
+                        handle = take(turnstile)
+                        if handle is None:
+                            busy = turnstile
+                            break
+                        gate = (turnstile, handle, time.monotonic())
+                    handle = take(path)
+                    if handle is None:
+                        busy = path
+                        break
+                    stack.callback(unlock, handle)
+                    taken.append((path, time.monotonic()))
+                if busy is None:
+                    open_gate()
+                    yield
+                    return
+            finally:
+                # Unlocked first, so the events' own time is not held under the locks.
+                stack.close()
                 now = time.monotonic()
-                taken.append((path, now))
-                lock_event("acquired", path, now - first_busy.get(path, now), step, plan)
-            if busy is None:
-                yield
-                return
-        finally:
-            # Unlocked first, so the events' own time is not held under the locks.
-            stack.close()
-            now = time.monotonic()
-            for path, at in taken:
-                lock_event("released", path, now - at, step, plan)
-        if time.monotonic() >= deadline:
-            lock_event("refused", busy, time.monotonic() - first_busy[busy], step, plan)
-            raise Refused(f"{busy} is locked: a controller tick or bridge step is running")
-        if not waited_before:
-            progress(f"{busy} is locked; waiting up to {wait_secs / 60:g} minutes")
-            waited_before = True
-        time.sleep(min(LOCK_RETRY_SECS, max(0.0, deadline - time.monotonic())))
+                for path, at in taken:
+                    lock_event("released", path, now - at, step, plan)
+            at_gate = gated and busy.name in (HANDOFF_LOCK, HANDOFF_LOCK + ".gate")
+            if not at_gate:
+                open_gate()
+            if time.monotonic() >= deadline:
+                lock_event("refused", busy, time.monotonic() - first_busy[busy], step, plan)
+                raise Refused(f"{busy} is locked: a controller tick or bridge step is running")
+            if not waited_before:
+                progress(f"{busy} is locked; waiting up to {wait_secs / 60:g} minutes")
+                waited_before = True
+            time.sleep(min(GATE_RETRY_SECS if at_gate else LOCK_RETRY_SECS, max(0.0, deadline - time.monotonic())))
+    finally:
+        open_gate()
 
 
 def minutes(text):
@@ -1949,12 +2002,21 @@ def server_record(path):
     return json.loads(path.read_text())
 
 
-def job_entries(jobs_root, job, digest=True):
-    """The job's files under jobs_root, sorted by path, each with its size (and its sha256)."""
+def mark_of(path):
+    """What tells a rewritten file from the one read before, without reading it again."""
+    found = path.lstat()
+    return found.st_ino, found.st_size, found.st_mtime_ns
+
+
+def job_entries(jobs_root, job, digest=True, marks=None):
+    """The job's files under jobs_root, sorted by path, each with its size (and its sha256). Each
+    file's mark_of goes into `marks`, taken before the file is read."""
     files = []
     for path, is_file in walk(jobs_root / job):
         require(is_file or (path.is_dir() and not path.is_symlink()), f"{path} is not a regular file")
         if is_file:
+            if marks is not None:
+                marks.setdefault(path, mark_of(path))  # record.json has one, from before it was parsed
             files.append({"path": str(path.relative_to(jobs_root)), "size": path.stat().st_size,
                           **({"sha256": sha256_file(path)} if digest else {})})
     return sorted(files, key=lambda entry: entry["path"])
@@ -1965,11 +2027,60 @@ def bundle_refs(record):
             if isinstance(value, str)}
 
 
-def bridge_plan(manifest, handoff_dir, results, unlocked=False):
-    """The batch's files to archive. With `unlocked` the bridge's other steps run meanwhile: a job
-    or a results directory that is not the batch's may go while it is read, and confirm_plan()
-    checks the batch's own files again."""
-    jobs = set(manifest["jobs"])
+class BatchGuard:
+    """What has to stay true of a batch while its files are moved, looked at again under every
+    lock hold of a sliced bridge step (check): between two holds the controller and the bridge's
+    other steps run, and any of them can write a journal or export a job again. Only journals
+    that changed since the last look are read again.
+
+    `marks` is what the files of the batch looked like when the plan was made (confirm_plan)."""
+
+    def __init__(self, manifest, handoff_dir, exported=None):
+        self.jobs, self.jobs_root, self.exported = set(manifest["jobs"]), handoff_dir / "jobs", exported
+        self.seen, self.marks = {}, {}
+        self.gone = set()  # jobs of the batch with no journal in place any more
+
+    def note(self, job, mark, record):
+        self.seen[job] = (mark, bundle_refs(record))
+
+    def look(self):
+        """Reads the journals of the jobs outside the batch that are new or changed."""
+        now = {}
+        with os.scandir(self.jobs_root) as found:
+            others = [entry.name for entry in found if entry.name not in self.jobs]
+        for job in others:
+            path = self.jobs_root / job / "record.json"
+            try:
+                mark = mark_of(path)
+                known = self.seen.get(job)
+                now[job] = known if known and known[0] == mark else (mark, bundle_refs(server_record(path)))
+            except (FileNotFoundError, NotADirectoryError):
+                pass  # no journal there (or, without the locks, no more)
+        self.seen = now
+
+    def check(self, plan, said="in use again since the batch was planned; stop and reconcile"):
+        """Refuses, with the bridge's locks held, unless the batch's jobs are still not exported,
+        nothing outside the batch uses a bundle the plan took for drained, and no journal that was
+        gone is back. The hand-off lock is held, so no export is under way."""
+        if self.exported is not None:
+            for job in sorted(self.jobs):
+                require(not os.path.lexists(self.exported / job / "record.json"),
+                        f"job {job} has been exported again since the batch was dispatched; stop and reconcile")
+        self.look()
+        drained = set(plan["drained_bundles"])
+        for job, (_, refs) in sorted(self.seen.items()):
+            require(not refs & drained, f"the bundles in use {said} (job {job})")
+        for job in sorted(self.gone.union(plan["absent_jobs"])):
+            require(not os.path.lexists(self.jobs_root / job), f"job {job} has a journal again; stop and reconcile")
+
+
+def bridge_plan(manifest, handoff_dir, results, guard=None):
+    """The batch's files to archive. With `guard` (a sliced run) no lock is held and the bridge's
+    other steps run meanwhile: a job or a results directory that is not the batch's may go while it
+    is read, and confirm_plan() checks what was read again."""
+    unlocked = guard is not None
+    guard = guard or BatchGuard(manifest, handoff_dir)
+    jobs = guard.jobs
     jobs_root = handoff_dir / "jobs"
     require(jobs_root.is_dir() and not jobs_root.is_symlink() and results.is_dir(),
             "--handoff-dir must hold jobs/ and --results must be a directory")
@@ -1978,6 +2089,7 @@ def bridge_plan(manifest, handoff_dir, results, unlocked=False):
         total += 1
         job = record_path.parent.name
         try:
+            mark = mark_of(record_path)
             record = server_record(record_path)
         except FileNotFoundError:
             require(unlocked and job not in jobs, f"{record_path} went while it was read; stop and reconcile")
@@ -1985,13 +2097,16 @@ def bridge_plan(manifest, handoff_dir, results, unlocked=False):
         refs = bundle_refs(record)
         if job not in jobs:
             live_bundles |= refs
+            guard.note(job, mark, record)
             continue
+        guard.marks[record_path] = mark
         require(record.get("job", {}).get("id") == job, f"{record_path} names another job")
         require(record.get("stage") in DRAINED_SERVER_STAGES,
                 f"job {job} is {record.get('stage')} on the server, not drained; stop and reconcile")
         bundles |= refs
         planned[job] = None
-    planned = dict(zip(planned, in_parallel(lambda job: job_entries(jobs_root, job), list(planned), FILE_WORKERS)))
+    planned = dict(zip(planned, in_parallel(lambda job: job_entries(jobs_root, job, marks=guard.marks), list(planned),
+                                            FILE_WORKERS)))
     for job in sorted(jobs - set(planned)):
         require(not (jobs_root / job).exists(), f"{jobs_root / job} has no record.json; stop and reconcile")
         absent.append(job)
@@ -2005,6 +2120,7 @@ def bridge_plan(manifest, handoff_dir, results, unlocked=False):
         owner = match and match[1] in jobs
         bundle = BUNDLE_SPOOL_FILE.fullmatch(path.name)
         if owner or (bundle and bundle[1] in drained):
+            guard.marks[path] = mark_of(path)
             spool.append({"path": str(path.relative_to(results)), "size": path.stat().st_size,
                           "sha256": sha256_file(path)})
     workunits = sorted([f"usnm_{job}" for job in jobs] + [f"usnm_ocrb_{bundle}" for bundle in drained])
@@ -2018,50 +2134,88 @@ def bridge_plan(manifest, handoff_dir, results, unlocked=False):
     }
 
 
-def confirm_plan(plan, handoff_dir, results, before):
+def confirm_plan(plan, guard, results):
     """Called with the bridge's locks held, on a plan made without them, before it is written: the
-    batch's files are still the ones planned (by size: move() compares the bytes), and no job that
-    came since (not in `before`, the names listed before the plan was made) uses a bundle the plan
-    took for drained. Once it is written nothing frees a planned `page`: handoff_retention.py
-    prune-job-pages passes over the jobs of an unfinished bridge-plan.json."""
-    jobs_root = handoff_dir / "jobs"
+    batch's files are still the ones that were read, by inode, size and modification time (move()
+    compares the bytes), and the guard's checks hold. Once it is written nothing frees a planned
+    `page`: handoff_retention.py prune-job-pages passes over the jobs of an unfinished
+    bridge-plan.json."""
+    jobs_root = guard.jobs_root
     again = "changed while the batch was planned; nothing was moved, run the step again"
 
     def same(job):
-        found = job_entries(jobs_root, job, digest=False) if (jobs_root / job).is_dir() else []
-        require(found == [{"path": entry["path"], "size": entry["size"]} for entry in plan["jobs"][job]],
-                f"job {job} {again}")
+        marks = {}
+        found = job_entries(jobs_root, job, digest=False, marks=marks) if (jobs_root / job).is_dir() else []
+        require([entry["path"] for entry in found] == [entry["path"] for entry in plan["jobs"][job]]
+                and all(mark == guard.marks[path] for path, mark in marks.items()), f"job {job} {again}")
 
     in_parallel(same, list(plan["jobs"]), FILE_WORKERS)
     for job in plan["absent_jobs"]:
-        require(not (jobs_root / job).exists(), f"job {job} {again}")
+        require(not os.path.lexists(jobs_root / job), f"job {job} {again}")
     for entry in plan["spool"]:
         path = results / entry["path"]
-        require(path.is_file() and not path.is_symlink() and path.stat().st_size == entry["size"], f"{path} {again}")
-    drained = set(plan["drained_bundles"])
-    for job in sorted(set(os.listdir(jobs_root)) - before):
-        path = jobs_root / job / "record.json"
-        if path.is_file():
-            require(not bundle_refs(server_record(path)) & drained, f"the bundles in use {again} (new job {job})")
+        require(path.is_file() and not path.is_symlink() and mark_of(path) == guard.marks[path], f"{path} {again}")
+    guard.check(plan, again)
 
 
-def in_slices(hold, function, items, slice_secs, gap_secs):
-    """function on every item, FILE_WORKERS at a time, holding `hold()` (the bridge's locks) for
-    about slice_secs at a stretch, with gap_secs between two stretches in which a waiting step takes
-    them. An item is never split between two stretches. The first failure ends it, after the items
-    beside it have ended, with the locks let go."""
-    at = 0
-    while at < len(items):
-        if at:
+class Turn:
+    """One stretch under the locks, as in_slices counts it."""
+
+    def __init__(self, secs):
+        self.deadline = time.monotonic() + secs
+        self.started = self.finished = self.reads = 0
+        self.ended = False
+
+    def left(self):
+        return self.deadline - time.monotonic()
+
+    def may_read(self, secs):
+        """Whether a read of the kept store of up to `secs` fits in what is left. The first one
+        always does, when no item has finished: a turn gets something done."""
+        if self.left() < secs and (self.reads or self.finished):
+            return False
+        self.reads += 1
+        return True
+
+
+def in_slices(hold, check, function, items, slice_secs, gap_secs):
+    """function(item, turn) on every item, FILE_WORKERS at a time, holding `hold()` (the bridge's
+    locks) for about slice_secs at a stretch, with gap_secs between two stretches in which a
+    waiting step takes them. Each stretch starts with check(), whose time counts. No item starts
+    after the stretch's time is up, except the first of a stretch, and none is split between two:
+    one under way is finished. A function that returns False has left its item untouched for the
+    next stretch, and ends this one. The first failure ends it all, after the items under way have
+    ended, with the locks let go."""
+    waiting, guard = collections.deque(items), threading.Lock()
+
+    def work(turn):
+        while True:
+            with guard:
+                if turn.ended or not waiting or (turn.started and turn.left() <= 0):
+                    return
+                turn.started += 1
+                item = waiting.popleft()
+            try:
+                done = function(item, turn)
+            except BaseException:
+                turn.ended = True
+                raise
+            with guard:
+                if done is False:
+                    waiting.appendleft(item)
+                    turn.ended = True
+                else:
+                    turn.finished += 1
+
+    first = True
+    while waiting:
+        if not first:
             time.sleep(gap_secs)
+        first = False
         with hold():
-            deadline = time.monotonic() + slice_secs
-            while at < len(items):
-                some = items[at:at + SLICE_ITEMS]
-                in_parallel(function, some, FILE_WORKERS)
-                at += len(some)
-                if time.monotonic() >= deadline:
-                    break
+            turn = Turn(slice_secs)
+            check()
+            in_parallel(work, [turn] * FILE_WORKERS, FILE_WORKERS)
 
 
 def move(source, target, entry):
@@ -2241,9 +2395,10 @@ class KeptStore:
     The child does not inherit the locks. Once it has not answered in time, or the run's total
     is spent, every later answer is None and those pages are archived."""
 
-    def __init__(self, roots, own, stage, total_secs=None):
+    def __init__(self, roots, own, stage, total_secs=None, read_secs=KEPT_READ_SECS):
         self.roots, self.own, self.stage = roots, [str(path) for path in own], str(stage)
         self.total = KEPT_TOTAL_SECS if total_secs is None else min(KEPT_TOTAL_SECS, total_secs)
+        self.read_secs = read_secs
         self.child, self.stopped, self.spent = None, None, 0.0
 
     def __enter__(self):
@@ -2300,7 +2455,7 @@ class KeptStore:
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=subprocess.DEVNULL, bufsize=0)
         self.child.stdin.write((json.dumps(question) + "\n").encode())
-        deadline, line = time.monotonic() + min(KEPT_READ_SECS, self.total - self.spent), b""
+        deadline, line = time.monotonic() + min(KEPT_READ_SECS, self.read_secs, self.total - self.spent), b""
         while not line.endswith(b"\n"):
             ready, _, _ = select.select([self.child.stdout], [], [], max(0, deadline - time.monotonic()))
             if not ready:
@@ -2476,19 +2631,22 @@ def bridge(args):
     def hold():
         # /run is emptied at boot, but the bridge has created its state directory's lock.
         return flocked(bridge_lock_paths(args, handoff_dir), existing=[handoff_dir / ".lock"],
-                       wait_secs=args.lock_wait_mins * 60, step="bridge", plan=manifest.get("plan", ""))
+                       wait_secs=args.lock_wait_mins * 60, step="bridge", plan=manifest.get("plan", ""),
+                       gated=True)
 
     # One apply at a time in this archive, first of all: a sliced one lets the host's locks go
     # between its slices, and of two batches that share a bundle each would see the other's jobs
     # as live and leave the bundle's outputs behind.
     with flocked([batch.parent / BRIDGE_RUN_LOCK], wait_secs=args.lock_wait_mins * 60, step="bridge-run",
                  plan=manifest.get("plan", "")), contextlib.nullcontext() if sliced else hold():
-        if plan_path.is_file():
+        guard = BatchGuard(manifest, handoff_dir, exported if sliced else None)
+        resumed = plan_path.is_file()
+        if resumed:
             plan = planned()
             progress(f"resuming bridge step of batch {batch.name}")
         else:
-            names = set(os.listdir(handoff_dir / "jobs")) if sliced else set()
-            plan = {**bridge_plan(manifest, handoff_dir, results, unlocked=sliced), "manifest_sha256": manifest_sha256}
+            plan = {**bridge_plan(manifest, handoff_dir, results, guard=guard if sliced else None),
+                    "manifest_sha256": manifest_sha256}
             need = sum(entry["size"] for files in plan["jobs"].values() for entry in files) \
                 + sum(entry["size"] for entry in plan["spool"])
             batch.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2496,7 +2654,7 @@ def bridge(args):
                     "not enough free space in --batch-dir for the batch")
             with hold() if sliced else contextlib.nullcontext():
                 if sliced:
-                    confirm_plan(plan, handoff_dir, results, names)
+                    confirm_plan(plan, guard, results)
                 write_json(plan_path, plan)
         if plan_path.is_file() and receipt_path.is_file():
             # The step finished: the receipt was written after every planned file was checked in
@@ -2513,13 +2671,12 @@ def bridge(args):
             left_out = LeftOut(batch / "bridge-left-out.jsonl")
             one_at_a_time = threading.Lock()  # the kept store's child and the left-out list
 
-            def archive_job(job):
+            # A sliced run gives one read of the kept store no more than half a slice.
+            read_secs = min(KEPT_READ_SECS, args.slice_secs / 2) if sliced else KEPT_READ_SECS
+
+            def archive_job(job, turn=None):
+                """False when the job is left as it is for the next slice."""
                 files = plan["jobs"][job]
-                # In a sliced run the controller ticks: a job it exported again since the dispatch
-                # step is live work, and this journal is what the bridge would know it by. The
-                # hand-off lock is held here, so no export is under way.
-                require(not sliced or not os.path.lexists(exported / job / "record.json"),
-                        f"job {job} has been exported again since the batch was dispatched; stop and reconcile")
                 record = record_of(job, files)
                 # The page first: where its kept copy is comes from the record beside it.
                 for entry in sorted(files, key=lambda entry: not is_page(job, entry)):
@@ -2527,24 +2684,35 @@ def bridge(args):
                     left = False
                     if is_page(job, entry) and (roots or left_out.entries):
                         with one_at_a_time:
+                            if turn and roots and not store.stopped and not turn.may_read(read_secs):
+                                return False
                             left = leave_kept(source, target, entry, record, store, left_out)
                     if not left:
                         move(source, target, entry)
                 remove_empty(handoff_dir / "jobs" / job)
+                guard.gone.add(job)
+                return True
 
-            def archive_spool(entry):
+            def archive_spool(entry, _turn=None):
                 move(results / entry["path"], batch / "spool" / entry["path"], entry)
 
-            with KeptStore(roots, own, args.scan_stage, kept_secs()) as store:
+            with KeptStore(roots, own, args.scan_stage, kept_secs(), read_secs) as store:
                 if sliced:
+                    def check():
+                        guard.check(plan)
+
+                    if resumed:
+                        guard.look()  # most of the reading, before the locks
                     # What an earlier run moved needs no lock: it is checked against the plan below.
-                    in_slices(hold, archive_job,
-                              [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()],
-                              args.slice_secs, args.slice_gap_secs)
-                    in_slices(hold, archive_spool,
+                    there = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
+                    guard.gone = set(plan["jobs"]) - set(there)
+                    in_slices(hold, check, archive_job, there, args.slice_secs, args.slice_gap_secs)
+                    in_slices(hold, check, archive_spool,
                               [entry for entry in plan["spool"] if (results / entry["path"]).exists()],
                               args.slice_secs, args.slice_gap_secs)
                 else:
+                    if resumed:  # the locks were let go since the plan was made
+                        guard.check(plan)
                     for job in plan["jobs"]:
                         archive_job(job)
                     for entry in plan["spool"]:

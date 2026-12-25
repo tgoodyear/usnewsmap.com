@@ -1875,12 +1875,36 @@ def paused_by(maintenance, unit=None):
 # second once that dry run ended it with "nothing to archive" (#2131).
 ARCHIVE_QUEUED_DIR = Path("/run/usnm-boinc-held-archive.lock.queued.d")
 ARCHIVE_NO_PAUSE_DIR = Path("/run/usnm-boinc-held-archive.lock.no-pause.d")
+# A held-archive.sh --alongside run pauses the controller only while it dispatches a batch. It keeps
+# its latest pause here, under its invocation: "<start> <end>" in Unix seconds, "<start>" while the
+# pause lasts, and empty before the first.
+ARCHIVE_PAUSES_DIR = Path("/run/usnm-boinc-held-archive.lock.pauses.d")
 INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 
 
 def _archive_run_paused_nothing(invocation):
     return bool(INVOCATION_ID.fullmatch(invocation)) and any(
         (folder / invocation).exists() for folder in (ARCHIVE_QUEUED_DIR, ARCHIVE_NO_PAUSE_DIR))
+
+
+def _archive_pause(invocation, entry, now):
+    """`entry`, a run as archive_runs reports it, cut to the pause the run recorded: None when it has
+    paused nothing yet, and the entry unchanged when it recorded nothing that can be read."""
+    try:
+        if not INVOCATION_ID.fullmatch(invocation):
+            return entry
+        times = [int(word) for word in (ARCHIVE_PAUSES_DIR / invocation).read_text().split()]
+    except (OSError, ValueError):
+        return entry
+    if not times:
+        return None
+    # A run that ended in a pause (it failed, or was killed) ended the pause with it at the latest.
+    start, end = times[0], times[1] if len(times) == 2 else entry[1]
+    if end is not None:
+        end = min(end, int(now))
+    if len(times) > 2 or not 0 <= start <= (int(now) if end is None else end):
+        return entry
+    return [start, end, *entry[2:]]
 
 
 def archive_runs(maintenance=()):
@@ -1890,7 +1914,8 @@ def archive_runs(maintenance=()):
     evaluator remembers the earlier ones (feed_status.archive_runs). A unit that never ran is left out,
     and so is a run that is only queued or that ended with nothing to archive (ARCHIVE_QUEUED_DIR,
     ARCHIVE_NO_PAUSE_DIR): it paused nothing, so it must not excuse usnm_ocr_no_work, however long it
-    took."""
+    took. A run that recorded its pauses (--alongside, ARCHIVE_PAUSES_DIR) is reported as its latest
+    pause, not as the whole run, for the same reason: the controller ticks beside its bridge steps."""
     raw = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--no-pager",
                *ARCHIVE_UNIT_GLOBS]).decode()
     units = set(maintenance)
@@ -1913,14 +1938,16 @@ def archive_runs(maintenance=()):
             continue
         # Monotonic times to wall-clock ones, as of now.
         now, mono = time.time(), time.clock_gettime(time.CLOCK_MONOTONIC)
-        started = int(now - (mono - start))
+        started, entry = int(now - (mono - start)), None
         if status.get("SubState") in ("start", "running") and start > end:
-            runs.append([started, None])
+            entry = [started, None]
         elif end >= start:
-            run_ended = [started, max(started, int(now - (mono - end)))]
+            entry = [started, max(started, int(now - (mono - end)))]
             if status.get("Result", "success") != "success":
-                run_ended.append(True)  # failed: it excuses no gap (feed_status.archive_excuse)
-            runs.append(run_ended)
+                entry.append(True)  # failed: it excuses no gap (feed_status.archive_excuse)
+        entry = entry and _archive_pause(status.get("InvocationID", ""), entry, now)
+        if entry:
+            runs.append(entry)
     # One run is one entry: two units that report the same start and end (a parent and its child
     # pass) are the same run.
     runs = [list(r) for r in dict.fromkeys(tuple(r) for r in runs)]

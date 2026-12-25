@@ -204,10 +204,17 @@ case $TARGET in
     ARCHIVE_LOCK_WAIT="" ARCHIVE_SLICE=""
     case $STEP in
       bridge)
-        # The optional two in this order, each once.
-        [[ ${VARS[*]-} =~ ^ARCHIVE_BATCH=[0-9]{4}(\ ARCHIVE_LOCK_WAIT_MINS=([0-9]{1,4}))?(\ ARCHIVE_SLICE_SECS=([0-9]{1,2}))?$ ]] ||
-          die "--target archive --step bridge takes --var ARCHIVE_BATCH=<NNNN>, then at most --var ARCHIVE_LOCK_WAIT_MINS=<N> and --var ARCHIVE_SLICE_SECS=<N>, and nothing else"
-        ARCHIVE_LOCK_WAIT=${BASH_REMATCH[2]} ARCHIVE_SLICE=${BASH_REMATCH[4]} ;;
+        # The optional two in this order, each once and each its own --var: every element is
+        # matched whole, as one that holds two settings must not pass.
+        next=1
+        if [[ ${VARS[next]-} =~ ^ARCHIVE_LOCK_WAIT_MINS=([0-9]{1,4})$ ]]; then
+          ARCHIVE_LOCK_WAIT=${BASH_REMATCH[1]} next=$((next + 1))
+        fi
+        if [[ ${VARS[next]-} =~ ^ARCHIVE_SLICE_SECS=([0-9]{1,2})$ ]]; then
+          ARCHIVE_SLICE=${BASH_REMATCH[1]} next=$((next + 1))
+        fi
+        [[ ${VARS[0]-} =~ ^ARCHIVE_BATCH=[0-9]{4}$ ]] && [ ${#VARS[@]} -eq "$next" ] ||
+          die "--target archive --step bridge takes --var ARCHIVE_BATCH=<NNNN>, then at most --var ARCHIVE_LOCK_WAIT_MINS=<N> and --var ARCHIVE_SLICE_SECS=<N>, and nothing else" ;;
       lock-wait)
         [ ${#VARS[@]} -eq 0 ] ||
           { [ ${#VARS[@]} -eq 1 ] && [[ ${VARS[0]} =~ ^ARCHIVE_LOCK_WAIT_MINS=[0-9]{1,4}$ ]]; } ||
