@@ -1046,6 +1046,33 @@ class JobGroupsTests(unittest.TestCase):
         self.assertEqual(list(archive.job_groups([], {})), [])
 
 
+class MoveTests(unittest.TestCase):
+    """move() reads a hard-linked file once, and a copy back from the archive."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.source, self.target = Path(folder.name) / "source", Path(folder.name) / "archive/target"
+        self.source.write_bytes(b"page")
+        self.entry = {"size": 4, "sha256": hashlib.sha256(b"page").hexdigest()}
+
+    def test_a_hard_link_is_hashed_once(self):
+        with mock.patch.object(archive, "sha256_file", side_effect=archive.sha256_file) as hashed:
+            archive.move(self.source, self.target, self.entry)
+        self.assertEqual(hashed.call_count, 1)
+        self.assertEqual(self.target.read_bytes(), b"page")
+        self.assertFalse(self.source.exists())
+
+    def test_a_damaged_copy_keeps_the_source(self):
+        def damaged(source, target):
+            target.write_bytes(b"pag3")
+
+        with mock.patch.object(archive.os, "link", side_effect=OSError(18, "cross-device")), \
+                mock.patch.object(archive, "copy_atomic", damaged), self.assertRaises(archive.Refused):
+            archive.move(self.source, self.target, self.entry)
+        self.assertEqual(self.source.read_bytes(), b"page")
+
+
 class OnpremScopedDispatchTests(OnpremMixin, DispatchTests):
     """The same with the plan's own lock record, as plans that tick side by side have."""
 

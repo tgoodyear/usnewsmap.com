@@ -1055,6 +1055,8 @@ ExecStart=/usr/bin/bash /opt/usnm/boinc/scripts/onprem/held-archive.sh --skip-if
 
 **A longer pause (22 Dec 2026).** With a 10-minute pause the main plan's run archived about 1,000 pages an hour (two batches of 398 and 592 pages, about one page a second), close to what the fleet returns. Journals stayed between the soft cap's two marks, so refill was 0 on every tick while unsent sat at 3,585. `usnm-boinc-held-archive.service` now runs with `--pages 2000 --max-pause-mins 30`: one batch an hour of about 1,700 pages, with the controller ticking for the rest of the hour. The batch size grows toward that over a few runs (at most double per batch). The trade-off is the one above: a longer pause collects and refills nothing while it runs, so watch unsent across the pause.
 
+**Fewer requests and hashes in the pause.** Against the on-prem hand-off the dispatch step takes whole jobs in groups (up to 6,000 objects or 256 MB). It reads a group's objects up to 1,000 to a request, checks every copy on disk, and only then deletes the group, each job's `record.json` last. It used one or two ssh sessions a job before. The bridge step hashes the batch's files eight at a time while it plans, and does not read a file again after moving it by hard link, since that is the file it has just hashed. A copy onto another filesystem is still read back. Neither change has been timed in production yet; `boinc_held_archive_batch_size` lines show the seconds of each batch.
+
 **Bridging while the controller ticks (`--alongside`).** About two thirds of a batch's time was its bridge step (0.6 of 0.9 s a page, 29 Nov 2026), and the main plan's timer was stopped for all of it. `held-archive.sh --alongside` (default off) pauses the controller only for the dispatch step:
 
 1. Bridge any batch an earlier run left, with the controller running.
@@ -1066,8 +1068,6 @@ In step 3 `archive_history.py bridge --slice-secs 20 --dispatch-root <hand-off r
 
 - A job that has a record in `dispatch/jobs/` again (exported since its batch was dispatched) stops the step for reconciliation. Its journal is not moved.
 - Only one bridge step runs at a time in an archive (`batches/.bridge.lock`).
-
-Dispatch itself should take less time, with or without the flag (not yet measured in production). It reads, checks and deletes many jobs' objects in one request, where it used one or two ssh sessions a job.
 
 `--max-pause-mins` then sizes a batch by its dispatch alone, and `--gap-mins` adds nothing. `--bridge-lock-wait-mins` is refused. To turn it on:
 
