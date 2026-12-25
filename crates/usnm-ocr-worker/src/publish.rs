@@ -36,6 +36,8 @@
 //! inventory with no held scan, fails the publish rather than writing an
 //! empty or partial list. `--scans-root` still filters the result when set.
 
+pub mod behind;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -238,10 +240,20 @@ const HELD_IN_POOL: &str = "SELECT batch, doc_id FROM usnm_fetch.scans \
      AND sha256 IS NOT NULL \
      AND (relpath LIKE 'keep/%' OR relpath LIKE 'buffer/%')";
 
-/// The held scans in the inventory at `location`, read in one read-only
-/// transaction. Fails on any database error and when no scan is held, so a
-/// wrong or empty database never publishes an empty list.
+/// The held scans in the inventory at `location`. Fails on any database error
+/// and when no scan is held, so a wrong or empty database never publishes an
+/// empty list.
 pub async fn read_scans_db(location: &str) -> anyhow::Result<(HashSet<Fetched>, u64, u64)> {
+    let (pages, rows, skipped) = read_held(location).await?;
+    if pages.is_empty() {
+        bail!("the scan inventory has no held scan it can list ({rows} rows read)");
+    }
+    Ok((pages, rows, skipped))
+}
+
+/// The held scans in the inventory at `location`, read in one read-only
+/// transaction. There may be none.
+async fn read_held(location: &str) -> anyhow::Result<(HashSet<Fetched>, u64, u64)> {
     let (mut config, tls, what) = usnm_store::pgmq::connection_options(location)?;
     config
         .application_name("usnm-publish-fetched")
@@ -299,11 +311,7 @@ pub async fn read_scans_db(location: &str) -> anyhow::Result<(HashSet<Fetched>, 
     .with_context(|| format!("reading the held scans from the scan inventory ({what})"));
     drop(client);
     conn.abort();
-    let (pages, rows, skipped) = read?;
-    if pages.is_empty() {
-        bail!("the scan inventory ({what}) has no held scan it can list ({rows} rows read)");
-    }
-    Ok((pages, rows, skipped))
+    read
 }
 
 /// How many threads list the issue directories.
@@ -543,13 +551,13 @@ pub async fn every(
 mod tests {
     use super::*;
 
-    fn line(doc: &str, batch: &str, res: &str) -> String {
+    pub(super) fn line(doc: &str, batch: &str, res: &str) -> String {
         format!(
             "{{\"doc_id\":\"{doc}\",\"batch\":\"{batch}\",\"batch_version\":1,\"loc_url\":\"u\",\"iiif_base\":\"b\",\"resolution\":\"{res}\",\"fetched_at\":\"2026-10-11T23:00:00Z\",\"bytes\":1,\"sha256\":\"x\",\"download_ms\":1,\"user_agent\":\"a\"}}\n"
         )
     }
 
-    async fn server(body: String) -> String {
+    pub(super) async fn server(body: String) -> String {
         use axum::routing::get;
         let app = axum::Router::new().route("/index/full.jsonl", get(move || async move { body }));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -752,7 +760,7 @@ mod tests {
         assert!(f.chunk(&long).is_err());
     }
 
-    fn touch(root: &Path, rel: &str) {
+    pub(super) fn touch(root: &Path, rel: &str) {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b"x").unwrap();

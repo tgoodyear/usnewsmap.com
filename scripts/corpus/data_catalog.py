@@ -108,8 +108,8 @@ MAX_BOINC_FAILURE_GROUPS = 1000
 # crates/usnm-ocr-contract/src/boinc.rs). Stage is the bridge's, not a release or validation state.
 BOINC_STAGES = ("prepared", "reserved", "submitting", "submitted", "published", "failed")
 BOINC_RECORD_FIELDS = {"job", "plan", "stage", "stamp", "error", "terminal", "retry", "ledger",
-                       "bundle", "unbundled", "held", "origin", "engine_failure", "result_exit_status",
-                       "reread"}
+                       "bundle", "unbundled", "left_bundle", "held", "origin", "engine_failure",
+                       "result_exit_status", "reread"}
 # How the engine ended a page that failed for good (#1869, EngineFailure in
 # crates/usnm-ocr-worker/src/engine.rs). The projection keeps the class, exit status and signal;
 # the stderr tail may name local paths and is never kept.

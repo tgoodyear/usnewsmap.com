@@ -53,8 +53,8 @@
 # of the dashboard crate, the API's site presentation (src/site.rs and
 # src/site/), and web/ but for web/public/, web/src/examples.json and shell
 # scripts, which scripts read.
-# queue: the live PostgreSQL + pgmq job: the crates usnm-store, usnm-state and usnm-ocr-worker
-# depend on, and the schemas and fixtures of the queue and quality databases.
+# queue: the live PostgreSQL + pgmq job: the crates usnm-store, usnm-state, usnm-ocr-worker and
+# usnm-controller depend on, and the schemas and fixtures of the queue and quality databases.
 # images: the image job's matrix, a JSON list. A pull request builds only the
 # images whose own inputs changed (image_api, image_ingest, image_ja_ocr below);
 # main and a dispatch build all three whenever `image`, as `publish` pushes all three.
@@ -212,7 +212,7 @@ files=$(grep -Ev '^\.github/' <<< "$files" || true)
 # reconstructed index history), the fixtures the tests read, and the Python
 # metric the damage port is checked against (its tables, its word lists and
 # their sha256).
-rust_files='^(ocr/engines/engines\.toml$|ocr/engines/xiaomi-languages\.toml$|ocr/engines/tesseract/models\.lock$|ocr/models/chr-phoenix/SHA256SUMS$|ocr/qe/resources\.lock\.json$|rust-toolchain\.toml$|fixtures/|ocr/contract/|infra/quickwit/|catalog/|web/src/examples\.json$|ops/index-history\.json$|ocr/ja-ocr/damage_v2\.py$|ocr/ja-ocr/wordlists/|scripts/dev/quickwit-fixtures\.sh)'
+rust_files='^(ocr/engines/engines\.toml$|ocr/engines/(xiaomi|claude)-languages\.toml$|ocr/engines/tesseract/models\.lock$|ocr/models/chr-phoenix/SHA256SUMS$|ocr/qe/resources\.lock\.json$|rust-toolchain\.toml$|fixtures/|ocr/contract/|infra/quickwit/|catalog/|web/src/examples\.json$|ops/index-history\.json$|ocr/ja-ocr/damage_v2\.py$|ocr/ja-ocr/wordlists/|scripts/dev/quickwit-fixtures\.sh)'
 rust="^(crates/|Cargo\.(toml|lock)$|ocr/engines/engines\.toml$|ocr/routing/)|$rust_files"
 # The Quickwit job (parity against a real searcher, a release into a real
 # writer) runs `cargo test -p usnm-search --test quickwit_parity` and
@@ -253,12 +253,13 @@ image_ingest="$rust_files|^(docker/Dockerfile\.ingest$|\.dockerignore$|infra/qui
 # shellcheck disable=SC2034 # read by name through ${!part}
 image_ja_ocr='^(docker/Dockerfile\.ja-ocr$|\.dockerignore$|ocr/ja-ocr/|scripts/ci/check-ja-ocr-image\.sh$|scripts/data/build-page-language-words\.py$|crates/usnm-core/(data/page-language-words\.txt|tests/data/(damage|page-language)-parity\.jsonl\.zst)$)'
 # The BOINC integration tests execute this wrapper at run time. Its changes
-# need the Rust tests, but it is not an input to the serving/ingest images above.
-rust="$rust|^boinc/images/server/bridge-job\.sh$|^scripts/ci/rust-test-times\.py$|^\.config/nextest\.toml$"
+# need the Rust tests, but it is not an input to the serving/ingest images above. So do changes
+# to the released workers' list and the script that runs the tests' jobs in them.
+rust="$rust|^boinc/images/server/bridge-job\.sh$|^boinc/project/served-ocr-workers\.json$|^scripts/ci/(rust-test-times|released-workers)\.py$|^\.config/nextest\.toml$"
 # The queue job: usnm-store and usnm-state (by closure, below) against PostgreSQL + pgmq, with
 # the queue's schema and fixture (#967) and the OCR-quality results database's schema and
-# loader (#962), and usnm-ocr-worker's fetch queue against its schema (#1413). No crate reads
-# these scripts, so they are not the rust job's.
+# loader (#962), usnm-ocr-worker's fetch queue against its schema (#1413) and usnm-controller's
+# job table against its own. No crate reads these scripts, so they are not the rust job's.
 # shellcheck disable=SC2034 # read by name through ${!part}
 queue='^(rust-toolchain\.toml$|scripts/onprem/(queue|quality|fetch)/)'
 # The profile lock and the NDLOCR-Lite pins it hashes: `routes check`'s
@@ -525,7 +526,7 @@ narrow quickwit_pipeline usnm-ingest
 narrow image usnm-api usnm-ingest
 narrow_release image_api usnm-api
 narrow_release image_ingest usnm-ingest
-narrow queue usnm-store usnm-state usnm-ocr-worker
+narrow queue usnm-store usnm-state usnm-ocr-worker usnm-controller
 narrow e2e usnm-api
 narrow_release ocr_worker usnm-ocr-worker
 narrow_release ocr_dash usnm-ocr-dash

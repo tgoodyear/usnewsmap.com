@@ -10,6 +10,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::Row;
 
 use super::layout::Sidecar;
+use super::Set;
 use crate::fetcher::Db;
 use crate::loc::ScanFormat;
 
@@ -189,6 +190,44 @@ impl Inventory {
         .map(|_| ())
     }
 
+    /// Move the page's scan from the path `from` to `to`, where `side` is its
+    /// sidecar. `old_copy` is the size of a separate file still at `from`,
+    /// which stays on record as a copy. A scan that isn't the one recorded at
+    /// `from` is only logged.
+    async fn try_move(
+        &self,
+        from: &str,
+        to: &str,
+        old_copy: Option<i64>,
+        side: &Sidecar,
+    ) -> Result<(), CallError> {
+        let size = i64::try_from(side.bytes).unwrap_or(i64::MAX);
+        let (row, _) = self
+            .call(
+                "SELECT usnm_fetch.move_scan($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &side.doc_id,
+                    &self.store,
+                    &from,
+                    &to,
+                    &size,
+                    &side.sha256,
+                    &old_copy,
+                    &WHO,
+                ],
+            )
+            .await?;
+        if !row.get::<_, bool>(0) {
+            tracing::warn!(
+                doc_id = side.doc_id,
+                from,
+                to,
+                "a promoted scan isn't the one the inventory holds; its path wasn't moved"
+            );
+        }
+        Ok(())
+    }
+
     /// Record a scan just written.
     pub(super) async fn record(
         &self,
@@ -202,23 +241,32 @@ impl Inventory {
 
     /// Record a scan found on disk that the inventory doesn't hold: one from
     /// before the inventory was used, or written just before a run stopped.
-    /// A page held at any path is left as it is. Returns whether it recorded
-    /// one. A scan whose row breaks the inventory's rules is only logged:
-    /// nothing is asked of anyone for it. Any other refusal is an error.
+    /// A page held at the buffer path of a scan now in the keep set is moved to
+    /// the keep path, also when a run stopped between the two; one held at any
+    /// other path is left as it is. Returns whether it recorded one. A scan
+    /// whose row breaks the inventory's rules is only logged: nothing is asked
+    /// of anyone for it. Any other refusal is an error.
     pub(super) async fn record_found(
         &self,
         out: &Path,
         path: PathBuf,
         doc_id: &str,
     ) -> anyhow::Result<bool> {
-        let held: bool = self
+        let row = self
             .row(
-                "SELECT EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = $1 AND state = 'held')",
+                "SELECT s.store, s.relpath FROM (SELECT) one LEFT JOIN usnm_fetch.scans s \
+                 ON s.doc_id = $1 AND s.state = 'held'",
                 &[&doc_id],
             )
-            .await?
-            .get(0);
-        if held {
+            .await?;
+        let held: Option<(String, String)> = row
+            .get::<_, Option<String>>(0)
+            .zip(row.get::<_, Option<String>>(1));
+        let promoted = match &held {
+            Some((store, at)) if *store == self.store => promotion(out, &path, at),
+            _ => None,
+        };
+        if held.is_some() && promoted.is_none() {
             return Ok(false);
         }
         let side = tokio::fs::read(super::sidecar_path(&path))
@@ -226,8 +274,20 @@ impl Inventory {
             .with_context(|| format!("reading the sidecar of {}", path.display()))?;
         let side: Sidecar = serde_json::from_slice(&side)
             .with_context(|| format!("the sidecar of {}", path.display()))?;
-        match self.try_record(out, &path, &side, &side.loc_url).await {
-            Ok(()) => Ok(true),
+        let done = match &promoted {
+            Some((from, to)) => {
+                let old_copy = copy_left_at(&out.join(from), &path).await?;
+                self.try_move(from, to, old_copy, &side)
+                    .await
+                    .map(|()| false)
+            }
+            None => self
+                .try_record(out, &path, &side, &side.loc_url)
+                .await
+                .map(|()| true),
+        };
+        match done {
+            Ok(recorded) => Ok(recorded),
             Err(CallError::Refused(e)) if breaks_a_rule(&e) => {
                 tracing::error!(
                     doc_id,
@@ -315,6 +375,49 @@ impl Inventory {
             }
         })
     }
+}
+
+/// The paths, under `out`, that a promotion moved a scan between: `at`, where
+/// the inventory holds it in the buffer, and `path`, the same name in the keep
+/// set. `None` when `path` isn't that.
+fn promotion(out: &Path, path: &Path, at: &str) -> Option<(String, String)> {
+    let to = path.strip_prefix(out).ok()?.to_str()?;
+    let name = to.strip_prefix(Set::Keep.dir())?;
+    let from = at.strip_prefix(Set::Buffer.dir())?;
+    (name == from).then(|| (at.to_owned(), to.to_owned()))
+}
+
+/// The size of the file at `old` when it isn't the file at `new`: a promotion
+/// that couldn't make a hard link copied the scan, so there are two files. An
+/// empty file is no copy of a scan.
+async fn copy_left_at(old: &Path, new: &Path) -> anyhow::Result<Option<i64>> {
+    let old = match tokio::fs::metadata(old).await {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("looking at {}", old.display())),
+    };
+    let new = tokio::fs::metadata(new)
+        .await
+        .with_context(|| format!("looking at {}", new.display()))?;
+    if old.len() == 0 || same_file(&old, &new)? {
+        return Ok(None);
+    }
+    Ok(Some(i64::try_from(old.len()).unwrap_or(i64::MAX)))
+}
+
+/// Whether two names are hard links to one file.
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "hard links aren't told from copies on this platform",
+    ))
 }
 
 /// Whether the database refused a row for what it says (classes 22 and 23, and

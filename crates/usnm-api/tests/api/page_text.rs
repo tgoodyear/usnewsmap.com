@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use serde_json::json;
 use tower::ServiceExt;
 use usnm_api::{app, AppState};
-use usnm_state::ocr_local::{doc_hash, Engine, Entry, OcrLocalPages};
+use usnm_state::ocr_local::{doc_hash, read_hash, Engine, Entry, OcrLocalPages};
 use usnm_store::LocalStore;
 
 use crate::common::{
@@ -66,6 +66,7 @@ async fn state_holding(engine: &str) -> Arc<AppState> {
             hash: doc_hash(LAYOUT_DOC),
             engine: 0,
             batch: 0,
+            read: None,
         }],
     };
     Arc::new(
@@ -103,7 +104,7 @@ async fn our_reading_is_served_as_words_with_boxes_in_image_pixels() {
     );
     assert_eq!(
         header_str(&headers, header::ETAG),
-        format!("\"w2.node1.{STAMP}.{VERSION}\"")
+        format!("\"w3.node1.{STAMP}.{VERSION}\"")
     );
     assert_eq!(header_of(&headers, "x-usnm-release"), VERSION);
     assert_eq!(header_of(&headers, "x-usnm-source"), "ours");
@@ -192,6 +193,83 @@ async fn current_is_served_only_where_the_release_holds_our_whole_reading() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// A page read again after the release was built has two stored files.
+/// `current` is the one the release's text came from, `ours` the newer one,
+/// which the release's engine and batch don't describe.
+#[tokio::test]
+async fn current_is_the_reading_the_release_took_and_ours_the_newest() {
+    const LATER: &str = "20261201T120000Z";
+    let later = String::from_utf8(fixture_xml())
+        .unwrap()
+        .replace("Gazette", "Later");
+    let dir = tempfile::tempdir().unwrap();
+    let alto = dir.path().join("ocr-local/alto");
+    std::fs::create_dir_all(&alto).unwrap();
+    let file = |node: &str, stamp: &str| alto.join(format!("{LAYOUT_DOC}.{node}.{stamp}.xml"));
+    std::fs::write(file("node1", STAMP), fixture_xml()).unwrap();
+    std::fs::write(file("node2", LATER), &later).unwrap();
+    let state = |read| {
+        let dir = dir.path().to_owned();
+        async move {
+            let mut rd = refdata().await;
+            rd.batches = vec!["batch_fixture_ver01".into()];
+            rd.ocr_local = OcrLocalPages {
+                engines: vec![Engine {
+                    source: "usnm-tesseract".into(),
+                    engine: "tesseract/5.5.0 eng".into(),
+                }],
+                entries: vec![Entry {
+                    hash: doc_hash(LAYOUT_DOC),
+                    engine: 0,
+                    batch: 0,
+                    read,
+                }],
+            };
+            Arc::new(
+                AppState::new(config(), Arc::new(fixture_backend()), rd)
+                    .with_alto_store(Arc::new(LocalStore::new(dir))),
+            )
+        }
+    };
+    let of_release = json!({"kind": "ours", "engine": "tesseract/5.5.0 eng",
+        "batch": "batch_fixture_ver01", "stamp": STAMP, "node": "node1"});
+
+    let s = state(Some(read_hash("node1", STAMP))).await;
+    let (status, headers, body) = get(&s, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], of_release);
+    assert_eq!(body["lines"][0]["words"][1]["t"], "Gazette");
+    assert_eq!(header_of(&headers, "x-usnm-engine"), "tesseract/5.5.0 eng");
+    let (_, headers, body) = bytes(&s, &uri(LAYOUT_DOC, "alto"), None).await;
+    assert_eq!(body, fixture_xml());
+    assert_eq!(header_of(&headers, "x-usnm-engine"), "tesseract/5.5.0 eng");
+    let (status, headers, body) = get(&s, &uri(LAYOUT_DOC, "words?source=ours")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["source"],
+        json!({"kind": "ours", "engine": null, "batch": null, "stamp": LATER, "node": "node2"})
+    );
+    assert_eq!(body["lines"][0]["words"][1]["t"], "Later");
+    assert!(!headers.contains_key("x-usnm-engine"));
+    let (_, _, body) = bytes(&s, &uri(LAYOUT_DOC, "alto?source=ours"), None).await;
+    assert_eq!(body, later.as_bytes());
+
+    // A release that doesn't say which file it read: the newest, as before.
+    let s = state(None).await;
+    let (_, _, body) = get(&s, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(body["source"]["stamp"], LATER);
+    assert_eq!(body["source"]["engine"], "tesseract/5.5.0 eng");
+
+    // The file it read isn't there: a 404, never the other reading.
+    std::fs::remove_file(file("node1", STAMP)).unwrap();
+    let s = state(Some(read_hash("node1", STAMP))).await;
+    for route in ["alto", "words"] {
+        let (status, _, body) = get(&s, &uri(LAYOUT_DOC, route)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {body}");
+        assert!(body["detail"].as_str().unwrap().contains("source=ours"));
+    }
+}
+
 /// A curated store in a temp directory whose only file is `xml`, stored as
 /// the fixture page's reading, served with the fixture reference data.
 async fn state_storing(name: &str, xml: &[u8]) -> Arc<AppState> {
@@ -239,6 +317,46 @@ async fn a_page_over_the_word_cap_is_a_422_on_both_routes() {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}");
         }
     }
+}
+
+/// A reading of ours that keeps LoC's words for a block labels that block's
+/// lines `loc` and the rest `ours`.
+#[tokio::test]
+async fn the_blocks_a_reading_keeps_from_locs_are_labelled_loc() {
+    let block = |refs: &str, y: u32, word: &str| {
+        format!(
+            "<TextBlock {refs}><TextLine>\
+             <String HPOS=\"100\" VPOS=\"{y}\" WIDTH=\"300\" HEIGHT=\"60\" CONTENT=\"{word}\"/>\
+             </TextLine></TextBlock>"
+        )
+    };
+    let xml = format!(
+        "<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v4#\"><Description>\
+         <MeasurementUnit>pixel</MeasurementUnit></Description><Layout>\
+         <Page WIDTH=\"1000\" HEIGHT=\"1400\"><PrintSpace>{}{}</PrintSpace></Page></Layout></alto>",
+        block("", 100, "ecole"),
+        block(
+            &format!("PROCESSINGREFS=\"{}\"", usnm_alto::PROC_LOC),
+            300,
+            "batie"
+        ),
+    );
+    let s = state_storing("loc-blocks", xml.as_bytes()).await;
+    let (status, _, body) = bytes(&s, &uri(LAYOUT_DOC, "words?source=ours"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let lines: Vec<(&str, &str)> = body["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["words"][0]["t"].as_str().unwrap(),
+                l["source"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(lines, [("ecole", "ours"), ("batie", "loc")]);
 }
 
 #[tokio::test]
@@ -359,7 +477,7 @@ async fn the_etag_answers_a_conditional_request_with_a_304() {
     let file = format!("\"node1.{STAMP}.{VERSION}\"");
     // The words response's validator carries its format revision, so a copy
     // from before a format change is stale though the file is the same.
-    let words = format!("\"w2.node1.{STAMP}.{VERSION}\"");
+    let words = format!("\"w3.node1.{STAMP}.{VERSION}\"");
     for (route, etag, old) in [
         ("alto?source=ours", &file, None),
         ("words?source=ours", &words, Some(&file)),
@@ -473,6 +591,7 @@ pub(crate) async fn state_with_packs(engine: Option<&str>) -> (Arc<AppState>, te
                 hash: doc_hash(LAYOUT_DOC),
                 engine: 0,
                 batch: 0,
+                read: None,
             }],
         };
     }
@@ -500,7 +619,7 @@ async fn locs_alto_is_served_from_the_packs_byte_for_byte_and_labelled() {
         let etag = header_str(&headers, header::ETAG).to_owned();
         assert!(etag.starts_with("\"loc.batch_fixture_ver01."), "{etag}");
         assert!(etag.ends_with(&format!(".{VERSION}\"")), "{etag}");
-        let words_etag = format!("\"w2.{}", &etag[1..]);
+        let words_etag = format!("\"w3.{}", &etag[1..]);
         for (route, etag) in [
             ("alto?source=loc", &etag),
             ("words?source=loc", &words_etag),

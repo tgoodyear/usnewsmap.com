@@ -160,6 +160,8 @@ struct OpenBlock {
     lines: Vec<RawLine>,
     /// The TextBlock's `LANGUAGE` (or `LANG`), for [`parse_with_languages`].
     lang: Option<String>,
+    /// The TextBlock's `PROCESSINGREFS`, for [`parse_with_processing`].
+    processing: Option<String>,
 }
 
 /// Reads ALTO into a page in pixels, in document order (the engine's
@@ -170,14 +172,36 @@ struct OpenBlock {
 /// element had its own, or the `granularity` its `processingStepSettings`
 /// declare if that is coarser (stored ALTO writes a box on every String).
 pub fn parse(xml: &[u8], opts: &ParseOptions) -> Result<Page, ParseError> {
-    parse_inner(xml, opts, false, false).map(|(page, _)| page)
+    parse_inner(xml, opts, false, false).map(|(page, _, _)| page)
+}
+
+/// The `Processing` id of a block that keeps LoC's words in ALTO we store,
+/// because our reader gave nothing usable for it.
+pub const PROC_LOC: &str = "PROC_LOC";
+
+/// [`parse`], and whether each of the page's blocks keeps LoC's words: its
+/// `PROCESSINGREFS` name [`PROC_LOC`]. For stored ALTO of ours, never an
+/// engine's.
+pub fn parse_with_loc_blocks(
+    xml: &[u8],
+    opts: &ParseOptions,
+) -> Result<(Page, Vec<bool>), ParseError> {
+    let (page, _, processing) = parse_inner(xml, opts, false, false)?;
+    let loc = processing
+        .iter()
+        .map(|refs| {
+            refs.as_deref()
+                .is_some_and(|r| r.split_whitespace().any(|id| id == PROC_LOC))
+        })
+        .collect();
+    Ok((page, loc))
 }
 
 /// [`parse`], keeping each TextBlock's `LANGUAGE` (or `LANG`) attribute, lowercased, as its
 /// block's `lang`: for reading LoC's own ALTO, whose blocks say which are Cherokee (#1621),
 /// never for an engine's.
 pub fn parse_with_languages(xml: &[u8], opts: &ParseOptions) -> Result<Page, ParseError> {
-    parse_inner(xml, opts, true, false).map(|(page, _)| page)
+    parse_inner(xml, opts, true, false).map(|(page, _, _)| page)
 }
 
 /// [`parse`], leaving every box in the file's own unit, and that unit
@@ -185,15 +209,18 @@ pub fn parse_with_languages(xml: &[u8], opts: &ParseOptions) -> Result<Page, Par
 /// LoC's. `opts.dpi` isn't used. The unit is the one [`parse`] would have
 /// converted from, so the two can't disagree about a file.
 pub fn parse_in_file_units(xml: &[u8], opts: &ParseOptions) -> Result<(Page, String), ParseError> {
-    parse_inner(xml, opts, false, true)
+    parse_inner(xml, opts, false, true).map(|(page, unit, _)| (page, unit))
 }
+
+/// The page, the file's unit, and each block's `PROCESSINGREFS`.
+type Parsed = (Page, String, Vec<Option<String>>);
 
 fn parse_inner(
     xml: &[u8],
     opts: &ParseOptions,
     languages: bool,
     file_units: bool,
-) -> Result<(Page, String), ParseError> {
+) -> Result<Parsed, ParseError> {
     let version = check(xml, &opts.limits)?.version;
     // Only elements in the document's own ALTO namespace count: ALTO
     // allows foreign XML (under `Tags/XmlData`), whose `Page` or
@@ -258,6 +285,7 @@ fn parse_inner(
                             rect: rect(e)?,
                             lines: Vec::new(),
                             lang,
+                            processing: attr(e, "PROCESSINGREFS")?,
                         };
                         // A TextBlock inside another (not valid ALTO) ends
                         // the outer one, so no line goes to the wrong block.
@@ -365,7 +393,9 @@ fn parse_inner(
     // Whether every element at a level had its own box.
     let (mut all_words, mut all_lines, mut all_blocks) = (true, true, true);
     let mut blocks = Vec::new();
+    let mut processing = Vec::new();
     for (kind, r, open) in raw {
+        processing.push(open.as_ref().and_then(|b| b.processing.clone()));
         let lang = open.as_ref().and_then(|b| b.lang.clone());
         all_blocks &= r.is_some()
             || open
@@ -444,6 +474,7 @@ fn parse_inner(
             blocks,
         },
         unit,
+        processing,
     ))
 }
 
@@ -451,6 +482,28 @@ fn parse_inner(
 mod tests {
     use super::*;
     use crate::model::text;
+
+    #[test]
+    fn blocks_that_keep_locs_words_are_told_by_their_processing() {
+        let block = |refs: &str| {
+            format!(
+                "<TextBlock {refs}><TextLine>\
+                 <String HPOS=\"1\" VPOS=\"1\" WIDTH=\"2\" HEIGHT=\"2\" CONTENT=\"w\"/>\
+                 </TextLine></TextBlock>"
+            )
+        };
+        let xml = format!(
+            "<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v4#\"><Layout>\
+             <Page WIDTH=\"10\" HEIGHT=\"10\"><PrintSpace>{}{}{}{}</PrintSpace></Page></Layout></alto>",
+            block(""),
+            block("PROCESSINGREFS=\"PROC_LOC\""),
+            block("PROCESSINGREFS=\"PROC_X PROC_LOC\""),
+            block("PROCESSINGREFS=\"PROC_LOCAL\""),
+        );
+        let (page, loc) = parse_with_loc_blocks(xml.as_bytes(), &ParseOptions::default()).unwrap();
+        assert_eq!(page.blocks.len(), 4);
+        assert_eq!(loc, [false, true, true, false]);
+    }
 
     const KRAKEN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <alto xmlns="http://www.loc.gov/standards/alto/ns-v4#">

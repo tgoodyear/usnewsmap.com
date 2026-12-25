@@ -10,6 +10,7 @@ DO $$
 DECLARE r record; a1 uuid; a2 uuid;
   d constant text := 'sn00000001_1900-01-01_ed-1_seq-1';
   e constant text := 'sn00000001_1900-01-01_ed-1_seq-2';
+  e9 constant text := 'sn00000001_1900-01-01_ed-1_seq-9';
   sha constant text := repeat('a', 64);
 BEGIN
   -- The tables are read-only to the service; it writes through the functions.
@@ -63,6 +64,49 @@ BEGIN
     RAISE EXCEPTION 'a second scan was recorded';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE '%already held%' THEN RAISE; END IF;
+  END;
+  -- A promoted scan's path moves, from the path it was held at and for the same bytes only.
+  IF usnm_fetch.move_scan(d, 'ocr-scans', 'buffer/xx_test/other.jp2', 'keep/xx_test/1.jp2', 100, sha, NULL, 'test')
+     OR usnm_fetch.move_scan(d, 'handoff-scans', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 'keep/xx_test/1.jp2', 100, sha, NULL, 'test')
+     OR usnm_fetch.move_scan(d, 'ocr-scans', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 'keep/xx_test/1.jp2', 101, sha, NULL, 'test')
+     OR usnm_fetch.move_scan(d, 'ocr-scans', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 'keep/xx_test/1.jp2', 100, repeat('b', 64), NULL, 'test')
+     OR usnm_fetch.move_scan(e, 'ocr-scans', 'buffer/xx_test/2.jp2', 'keep/xx_test/2.jp2', 100, sha, NULL, 'test') THEN
+    RAISE EXCEPTION 'a scan moved from a path, store or bytes it was not held with';
+  END IF;
+  FOR i IN 1..2 LOOP -- the second call finds it moved
+    IF NOT usnm_fetch.move_scan(d, 'ocr-scans', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 'keep/xx_test/1.jp2', 100, sha, NULL, 'test') THEN
+      RAISE EXCEPTION 'a promoted scan did not move (call %)', i;
+    END IF;
+  END LOOP;
+  IF (SELECT array_agg(relpath) FROM usnm_fetch.scan_files WHERE doc_id = d) <> ARRAY['keep/xx_test/1.jp2'] THEN
+    RAISE EXCEPTION 'a moved scan''s files are wrong';
+  END IF;
+  IF NOT usnm_fetch.move_scan(d, 'ocr-scans', 'keep/xx_test/1.jp2', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 100, sha, NULL, 'test') THEN
+    RAISE EXCEPTION 'a scan did not move back';
+  END IF;
+  -- Where the promotion copied the bytes, the old file stays on record as a copy.
+  PERFORM usnm_fetch.record_scan(e9, 'xx_test', 'ocr-scans', 'buffer/xx_test/9.jp2', 100, sha, 'jp2', NULL, NULL, 'b');
+  IF NOT usnm_fetch.move_scan(e9, 'ocr-scans', 'buffer/xx_test/9.jp2', 'keep/xx_test/9.jp2', 100, sha, 100, 'test')
+     OR NOT usnm_fetch.move_scan(e9, 'ocr-scans', 'buffer/xx_test/9.jp2', 'keep/xx_test/9.jp2', 100, sha, 100, 'test') THEN
+    RAISE EXCEPTION 'a copied scan did not move';
+  END IF;
+  IF (SELECT array_agg(role || ' ' || relpath ORDER BY relpath) FROM usnm_fetch.scan_files WHERE doc_id = e9)
+     IS DISTINCT FROM ARRAY['copy buffer/xx_test/9.jp2', 'scan keep/xx_test/9.jp2'] THEN
+    RAISE EXCEPTION 'a copied scan''s files are wrong';
+  END IF;
+  -- A scan moves onto a file recorded as its duplicate, which is then a scan and no copy. The
+  -- file left behind here has another size, so the scan can't move onto that one.
+  IF NOT usnm_fetch.move_scan(e9, 'ocr-scans', 'keep/xx_test/9.jp2', 'buffer/xx_test/9.jp2', 100, sha, 99, 'test') THEN
+    RAISE EXCEPTION 'a scan did not move onto its duplicate';
+  END IF;
+  IF (SELECT array_agg(role || ' ' || relpath ORDER BY relpath) FROM usnm_fetch.scan_files WHERE doc_id = e9)
+     IS DISTINCT FROM ARRAY['scan buffer/xx_test/9.jp2', 'copy keep/xx_test/9.jp2'] THEN
+    RAISE EXCEPTION 'the files of a scan moved onto its duplicate are wrong';
+  END IF;
+  BEGIN
+    PERFORM usnm_fetch.move_scan(e9, 'ocr-scans', 'buffer/xx_test/9.jp2', 'keep/xx_test/9.jp2', 100, sha, NULL, 'test');
+    RAISE EXCEPTION 'a scan moved onto a copy of another size';
+  EXCEPTION WHEN unique_violation THEN NULL;
   END;
   -- Nor can one file be the scan of two pages.
   BEGIN

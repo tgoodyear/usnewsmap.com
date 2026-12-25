@@ -351,10 +351,12 @@ async fn pull_locked(
     );
     let mut record = incoming;
     record.error = None;
-    // A page taken out of an OCR bundle (#1059) stays marked, so it is only submitted alone.
+    // A page taken out of an OCR bundle (#1059) stays marked: alone for good (`unbundled`),
+    // or allowed one more bundle (`left_bundle`).
     if target.join("record.json").exists() {
         let old = load(root, id)?;
         record.unbundled = old.unbundled;
+        record.left_bundle = old.left_bundle;
         record.error = old.error;
     }
     crate::atomic(&target.join("page"), &page)?;
@@ -383,9 +385,9 @@ pub const REQUEUED: &str = "requeued";
 pub enum Spooled {
     /// It wrote this many spool files.
     Files(usize),
-    /// The page failed in its bundle and was put back to `reserved` on the server, to be
-    /// submitted alone; it wrote the `requeued` marker.
-    Requeued(String),
+    /// The page failed in its bundle for the reason `why` and was put back to `reserved` on the
+    /// server, to be submitted `alone` or in one more bundle; it wrote the `requeued` marker.
+    Requeued { why: String, alone: bool },
 }
 
 /// Server side: writes job `id`'s spool files from `spool` to `spool/<id>/`, the canonical
@@ -412,8 +414,14 @@ pub async fn put_spool(
     };
     let mut n = 0;
     if let (true, Some(root)) = (bundled, root) {
+        use crate::bundle::spool::{Failure, Share};
         use usnm_ocr_contract::boinc::bundle::PageOutput;
-        match crate::bundle::spool::split(root, spool, id)? {
+        // A page that failed by itself is the suspect; a page whose whole bundle failed is not.
+        let (output, failure) = match crate::bundle::spool::split(root, spool, id)? {
+            Share::Page(output) => (output, Failure::Page),
+            Share::Bundle(why) => (PageOutput::Failed(why), Failure::Bundle),
+        };
+        match output {
             PageOutput::Ok { result, text, alto } => {
                 let wu = format!("usnm_{id}");
                 for (name, bytes) in [
@@ -449,7 +457,8 @@ pub async fn put_spool(
                 n += 1;
             }
             PageOutput::Failed(why) => {
-                let bundle = crate::bundle::spool::requeue(root, id, &why)?;
+                let crate::bundle::spool::Requeued { bundle, alone } =
+                    crate::bundle::spool::requeue(root, id, &why, failure)?;
                 let note = format!("{bundle}\n{why}\n");
                 store
                     .put(
@@ -458,7 +467,7 @@ pub async fn put_spool(
                         "text/plain",
                     )
                     .await?;
-                return Ok(Spooled::Requeued(why));
+                return Ok(Spooled::Requeued { why, alone });
             }
         }
     } else {
@@ -505,8 +514,8 @@ pub async fn put_spool(
 pub enum Spool {
     /// Its spool files (now in `spool`) and the host id the server recorded, if any.
     Files(Option<u64>),
-    /// Only the `requeued` marker: the page failed in its OCR bundle and goes to BOINC again
-    /// alone, so there is nothing to collect yet.
+    /// Only the `requeued` marker: the page failed in its OCR bundle and goes to BOINC again,
+    /// so there is nothing to collect yet.
     Requeued,
 }
 

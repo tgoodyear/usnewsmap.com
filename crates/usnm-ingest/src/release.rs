@@ -220,9 +220,16 @@ struct LocalFiles {
     summary: Option<Value>,
 }
 
-/// The pages this release's main index gave our text: (doc_id, engine,
-/// the batch of the copy that holds it).
-type LocalReplaced = Vec<(String, usnm_state::ocr_local::Engine, String)>;
+/// A page this release's main index gave our text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalPage {
+    doc_id: String,
+    engine: usnm_state::ocr_local::Engine,
+    /// The batch of the copy that holds it.
+    batch: String,
+    /// The stored ALTO the text came from (`usnm_state::ocr_local::read_hash`).
+    read: Option<std::num::NonZeroU64>,
+}
 
 /// A full release refused to start because titles-sync left titles unfetched
 /// (`Release::titles_left`): nothing was published, and the next execution
@@ -1788,7 +1795,7 @@ impl Release {
         u64,
         Option<american_stories::Record>,
         Vec<(String, JaLatinPage)>,
-        (ocr_local::replace::Tally, LocalReplaced),
+        (ocr_local::replace::Tally, Vec<LocalPage>),
     )> {
         // A finish replays the build: every document is made as the release
         // makes it, and none is sent; the stopped release's index takes
@@ -1870,7 +1877,7 @@ impl Release {
         let mut replaced: Vec<(String, JaLatinPage)> = Vec::new();
         // Our OCR from `ocr-local` weighed and given in place of LoC's (Step 9).
         let mut local_tally = ocr_local::replace::Tally::default();
-        let mut local_replaced: LocalReplaced = Vec::new();
+        let mut local_replaced: Vec<LocalPage> = Vec::new();
         // The model set of each engine short key among the rows given in
         // place of LoC's text: one per key since the rule (13 §13.7.2).
         let mut model_sets = usnm_core::ocr_engine::ModelSets::default();
@@ -2037,7 +2044,7 @@ impl Release {
                 } = part;
                 replaced.extend(part_replaced);
                 local_tally.merge(tally)?;
-                for (doc_id, _, _) in &part_local {
+                for LocalPage { doc_id, .. } in &part_local {
                     let row = &mine.pages.get(doc_id).context("replaced page")?.row;
                     model_sets
                         .add(&row.ocr_engine, row.ocred_at)
@@ -2917,7 +2924,7 @@ impl Release {
         previous: Option<&IndexRun>,
         batches: &[RunBatch],
         hidden: &[dedup::Hidden],
-        replaced: &LocalReplaced,
+        replaced: &[LocalPage],
         run: Option<(&LocalRun, &ocr_local::replace::Tally)>,
         completeness: &ocr_local::rule::Completeness,
     ) -> anyhow::Result<LocalFiles> {
@@ -2966,12 +2973,12 @@ impl Release {
                 dropped += 1;
             }
         }
-        for (doc_id, engine, batch) in replaced {
+        for p in replaced {
             let i = *index
-                .get(batch.as_str())
-                .with_context(|| format!("`{batch}` isn't in the version"))?;
+                .get(p.batch.as_str())
+                .with_context(|| format!("`{}` isn't in the version", p.batch))?;
             pages
-                .add(doc_id, engine.clone(), i)
+                .add(&p.doc_id, p.engine.clone(), i, p.read)
                 .map_err(|e| anyhow::anyhow!(e))?;
         }
         if dropped > 0 {

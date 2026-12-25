@@ -360,6 +360,34 @@ pub(crate) struct OcrSeedArgs {
     max_runtime_secs: Option<u64>,
 }
 
+/// Import page readings made outside the OCR queue: checks each page of a
+/// package as `ocr-sync` will and, with `--apply`, writes its ledger row and
+/// puts its ALTO and part in `ocr-out` for the next `ocr-sync`. A page with
+/// earlier OCR work is left out. Prints the counts.
+#[derive(Args)]
+pub(crate) struct OcrReadingsImportArgs {
+    /// The package: JSONL, one page per line.
+    #[arg(long)]
+    package: std::path::PathBuf,
+    /// A set of the scan archive (`<archive>/keep`), or a copy of its
+    /// `.jp2.json` sidecars; repeat it for more. A page is refused unless a
+    /// sidecar there names the scan the page was read from.
+    #[arg(long, required = true)]
+    scans: Vec<std::path::PathBuf>,
+    #[arg(long, env = "USNM_OCR_OUT_URL")]
+    out_url: String,
+    /// The BOINC controller's hand-off state, read only for its held-pages
+    /// lists: a page the controller has settled is left out.
+    #[arg(long, env = "USNM_OCR_HANDOFF_URL")]
+    handoff_url: String,
+    /// The plan name recorded in the ledger. Repeat it to resume a run.
+    #[arg(long)]
+    plan: String,
+    /// Write. Without it the pages are only checked and counted.
+    #[arg(long)]
+    apply: bool,
+}
+
 /// Queue chosen pages for OCR (12 §12.5 Step 8): finds each page in the
 /// published version, writes a ledger row for it and puts its message
 /// on `ocr-priority` (`--reason user`) or `ocr-bulk` (`bulk`). Run as
@@ -899,6 +927,39 @@ pub(crate) async fn ocr_enqueue_command(
     )
     .await
     .map(|_| None)
+}
+
+pub(crate) async fn ocr_readings_import_command(
+    cli: &Cli,
+    state: State,
+    args: &OcrReadingsImportArgs,
+) -> anyhow::Result<Option<Published>> {
+    let OcrReadingsImportArgs {
+        package,
+        scans,
+        out_url,
+        handoff_url,
+        plan,
+        apply,
+    } = args;
+    let text = std::fs::read_to_string(package).context("read the package")?;
+    let report = usnm_ocr_local::readings::import(
+        &state,
+        usnm_store::open(&cli.stores.curated)?.as_ref(),
+        usnm_store::open(&cli.stores.reference)?.as_ref(),
+        usnm_store::open(out_url)?.as_ref(),
+        usnm_store::open(handoff_url)?.as_ref(),
+        &usnm_ocr_local::readings::parse(&text)?,
+        &usnm_ocr_local::readings::Options {
+            plan: plan.clone(),
+            scans: scans.clone(),
+            apply: *apply,
+            now: chrono::Utc::now(),
+        },
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(None)
 }
 
 pub(crate) async fn ocr_requeue_command(

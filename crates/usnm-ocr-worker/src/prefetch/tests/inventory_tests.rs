@@ -270,3 +270,83 @@ async fn pg_fetch_prefetch_asks_again_for_a_page_however_often_it_failed() {
     let (state, attempts, _) = request(&db, &rows[0].doc_id).await.unwrap();
     assert_eq!((state.as_str(), attempts), ("fetched", 7));
 }
+
+/// A page promoted to the keep set is held at its keep path, also when the run
+/// that linked it stopped before the inventory heard of it.
+#[tokio::test]
+async fn pg_fetch_prefetch_moves_a_promoted_scan_to_its_keep_path() {
+    let Some((inventory, db)) = live() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let s = StandIn::start().await;
+    let kept = issue(&s, &unique_lccn(), 3);
+    assert!(kept.iter().all(|r| set_of(r) == Set::Keep));
+    // The first manifest has the pages in the buffer set.
+    let rows: Vec<ManifestRow> = kept
+        .iter()
+        .map(|r| ManifestRow {
+            lang: Some("eng".into()),
+            ..r.clone()
+        })
+        .collect();
+    let opts = options(dir.path(), &rows, Some(inventory));
+    let st = go(&s, dir.path(), opts.clone()).await.unwrap();
+    assert_eq!(st.fetched, 3);
+    let rel = |r: &ManifestRow| {
+        let scan = scan_path(&opts.out, r, ImageSize::Full, ScanFormat::Jp2);
+        let rel = scan.strip_prefix(&opts.out).unwrap().to_str().unwrap();
+        rel.to_owned()
+    };
+    for r in &rows {
+        assert_eq!(set_of(r), Set::Buffer);
+        assert_eq!(held(&db, &r.doc_id).await.unwrap().1, rel(r));
+    }
+    // The next one keeps them. Page 2 was linked by a run that got no further, and
+    // page 3 was copied by one, as where no hard link can be made.
+    let (from, to) = (opts.out.join(rel(&rows[1])), opts.out.join(rel(&kept[1])));
+    assert!(layout::link_into(&from, &to).await.unwrap());
+    let (from, to) = (opts.out.join(rel(&rows[2])), opts.out.join(rel(&kept[2])));
+    std::fs::copy(sidecar_path(&from), sidecar_path(&to)).unwrap();
+    std::fs::copy(&from, &to).unwrap();
+    let promoted = dir.path().join("promoted");
+    std::fs::create_dir_all(&promoted).unwrap();
+    let promoting = Options {
+        manifest: write_manifest(&promoted, kept.clone()),
+        ..opts.clone()
+    };
+    for _ in 0..2 {
+        let st = go(&s, dir.path(), promoting.clone()).await.unwrap();
+        assert_eq!(
+            (st.already_there, st.fetched, st.inventory_recorded),
+            (3, 0, 0),
+            "{st:?}"
+        );
+        for r in &kept {
+            let (store, relpath, _) = held(&db, &r.doc_id).await.unwrap();
+            assert_eq!((store, relpath), ("ocr-scans".into(), rel(r)));
+        }
+    }
+    // Only the copied page's buffer file is a second copy.
+    let mut copies = Vec::new();
+    for r in &kept {
+        let found = db
+            .client()
+            .await
+            .unwrap()
+            .query(
+                "SELECT relpath, purpose FROM usnm_fetch.scan_copies \
+                 WHERE doc_id = $1 AND removed_at IS NULL",
+                &[&r.doc_id],
+            )
+            .await
+            .unwrap();
+        copies.extend(found.iter().map(|c| (c.get(0), c.get(1))));
+    }
+    let copy: (String, String) = (rel(&rows[2]), "duplicate".into());
+    assert_eq!(copies, [copy]);
+    // Back in the buffer set, a page stays held at its keep path.
+    go(&s, dir.path(), opts.clone()).await.unwrap();
+    assert_eq!(held(&db, &rows[0].doc_id).await.unwrap().1, rel(&kept[0]));
+    assert_eq!(s.hits(".jp2"), 3);
+}

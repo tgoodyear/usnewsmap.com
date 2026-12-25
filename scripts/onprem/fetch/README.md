@@ -14,12 +14,12 @@ database owner in the database the fetch service uses. It's safe to run again.
 psql -v ON_ERROR_STOP=1 -d <database> -f setup.sql
 ```
 
-| Role              | May                                                                             |
-| ----------------- | ------------------------------------------------------------------------------- |
-| `fetch_service`   | Claim and settle jobs; keep budgets, byte counts, held-back files, run status   |
-| `fetch_producer`  | Add jobs, read their state, put an exhausted job back with `requeue`            |
-| `dash_reader`     | Read everything                                                                 |
-| `fetch_publisher` | Read `scans` and nothing else, for `usnm-ocr-worker publish-fetched --scans-db` |
+| Role              | May                                                                                                  |
+| ----------------- | ---------------------------------------------------------------------------------------------------- |
+| `fetch_service`   | Claim and settle jobs; keep budgets, byte counts, held-back files, run status                        |
+| `fetch_producer`  | Add jobs, read their state, put an exhausted job back with `requeue`                                 |
+| `dash_reader`     | Read everything                                                                                      |
+| `fetch_publisher` | Read `scans` and nothing else, for `usnm-ocr-worker publish-fetched --scans-db` and `check-scans-db` |
 
 Each role logs in only with a client certificate whose CN is the role, as the
 [queue database's](../queue/README.md) roles do, and none has a password.
@@ -250,7 +250,7 @@ second copy exists only while a BOINC job uses it.
 | `scan_files`     | Every live file once, scan or copy; kept by triggers, so no file is both       |
 | `refetch_grants` | An operator's leave to ask again for a lost page, kept after it is used        |
 
-No role writes these tables directly. `fetch_service` uses three functions:
+No role writes these tables directly. `fetch_service` uses four functions:
 
 - `begin_request(doc, batch, source, asker[, lease, max_attempts])` before
   sending anything. It returns `(status, attempt)`: `go` with an attempt id
@@ -258,6 +258,12 @@ No role writes these tables directly. `fetch_service` uses three functions:
   `in_flight`, `fetched`, `lost` or `exhausted`.
 - `record_scan(...)` after a verified write. A page with a scan elsewhere is
   refused: the second file is a copy, not a scan.
+- `move_scan(doc, store, from, to, size, sha256, old_copy_size, who)` when a scan
+  gets another path in its store, as one promoted from `buffer/` to `keep/`
+  does. It moves only a scan held at `from` with that size and SHA-256. A
+  `duplicate` recorded at `to` with that size and SHA-256 is closed. With
+  `old_copy_size`, the file still at `from` is recorded as a `duplicate`. A hard
+  link to the same file isn't one.
 - `finish_request(doc, attempt, ok[, error])` to settle. Only the latest
   attempt can: one whose lease ran out and was taken over gets `false`.
   Settling `ok` needs the scan recorded first.
@@ -270,7 +276,8 @@ the source `loc`, covers the bucket, the mirrors and LoC. It can't be used with
 the fetch queue options yet. It sets no limit on attempts: a page only LoC has
 fails in every no-LoC run. A page the inventory holds in another store isn't
 fetched. A scan already in the output directory is recorded if the inventory has
-none for its page.
+none for its page, and one held at its `buffer/` path is moved to its `keep/`
+path once it is there.
 
 `allow_refetch(doc, operator, reason)` is the owner's alone: it grants one more
 request for a page recorded as `lost`. The next `begin_request` spends the grant
@@ -281,7 +288,9 @@ why.
 The first rows come from an inventory of the stores. `scan_backfill.py` reads a
 list of `doc_id`, batch and path plus each file's sidecar, picks one scan per
 page (the scan pool's `keep/`, then its `buffer/`, then the other stores) and
-writes the rest as `duplicate` copies. It changes nothing on disk.
+writes the rest as `duplicate` copies. A hard link to the page's scan, which
+prefetch leaves in `buffer/` when it promotes a scan, is the same file and not a
+copy: it is counted as `hard_link` and left out. The script changes nothing on disk.
 
 ```sh
 scan_backfill.py --list local-scans.tsv --out /tmp/backfill
@@ -289,6 +298,15 @@ psql -v ON_ERROR_STOP=1 -v dir=/tmp/backfill -d <database> -f backfill-load.sql
 ```
 
 The load is safe to run again and keeps any scan already recorded.
+
+`usnm-ocr-worker check-scans-db` tells whether the inventory has fallen behind.
+It reads the scan server's index (`USNM_OCR_SCAN_CACHE_URL`), leaves out scans
+no longer under `USNM_OCR_SCANS_ROOT`, and counts the pages the inventory can't
+list (`USNM_OCR_CHECK_SCANS_DB`, a location for `fetch_publisher`). It prints
+one JSON object and exits 2 when more than `--max-behind` (100) are missing, so
+a timer's unit fails. It exits 1 if the check itself failed. Run it before
+`publish-fetched` is switched to `--scans-db`, and on a timer afterwards: a list
+read from an inventory that nobody adds to stops growing without an error.
 
 ## Tests
 

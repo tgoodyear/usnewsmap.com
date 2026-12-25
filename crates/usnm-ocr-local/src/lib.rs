@@ -1,6 +1,7 @@
 //! Our own OCR of pages LoC read badly, from the on-prem nodes into the
 //! lake (#296, 12 §12.5 Steps 8 and 10): `usnm-ingest ocr-sync`,
-//! `ocr-enqueue`, `ocr-requeue` and the seeder ([`seed`], `ocr-seed`).
+//! `ocr-enqueue`, `ocr-requeue` and the seeder ([`seed`], `ocr-seed`), and
+//! `ocr-readings-import` ([`readings`]).
 //!
 //! The crate also holds what the seeder, `ocr-sync` and `ocr-enqueue` read
 //! first: the damage tables of Step 6 ([`ocr_damage`], `usnm-ingest
@@ -65,6 +66,7 @@ pub mod ocr_prefetch;
 pub mod pages;
 pub mod quality_db;
 pub mod quarantine;
+pub mod readings;
 pub mod replace;
 pub mod report;
 pub mod requests;

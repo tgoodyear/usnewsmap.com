@@ -176,6 +176,7 @@ async fn hits_on_our_ocr_in_place_of_locs_are_marked_as_our_ocr() {
                 engine: "tesseract/5.5.1 eng".into(),
             },
             1,
+            None,
         )
         .unwrap();
     let body = pages.finish().encode().unwrap();

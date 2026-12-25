@@ -357,9 +357,17 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<String>,
     /// The bundle this page failed in and was taken out of, to be submitted alone. Such a page
-    /// never goes into another bundle.
+    /// never goes into another bundle. It is set when the page failed by itself in a bundle
+    /// whose result was otherwise readable (the page is the suspect), or when a bundle failed
+    /// as a whole for a page that had already left one that way (`left_bundle`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unbundled: Option<String>,
+    /// The bundle this page was taken out of when that bundle failed as a whole (its workunit
+    /// failed or returned nothing, or its result was unreadable or rejected), so the page is
+    /// not a suspect: it may join one more bundle. If a bundle fails as a whole for it again,
+    /// it is marked `unbundled` and goes alone from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_bundle: Option<String>,
     /// Why the result was kept but not published: its trust scope is held (#835). The feed
     /// treats such a job as settled; collecting it again once the hold is lifted publishes it
     /// and clears this.
@@ -1406,6 +1414,7 @@ pub async fn export(
                 ledger: ledger_row,
                 bundle: None,
                 unbundled: None,
+                left_bundle: None,
                 held: None,
                 origin: None,
                 engine_failure: None,
@@ -1572,6 +1581,13 @@ struct Rounds {
     /// numbered at or below it listed before those reads ended, so a file written while they ran
     /// (a dead letter's requeue, say) may be missing from its listing, and it is not used.
     stale: u64,
+    /// The highest-numbered round that merged all it found, or found nothing new. It is the
+    /// latest to begin of those rounds, not always the last to end.
+    whole: u64,
+    /// `begun` when a round last failed after its listing. It may have merged some of its files
+    /// and not others, so until a round numbered above it is `whole` the copy may show part of a
+    /// change (an outcome without the requeue that followed it, say).
+    partial: u64,
     /// Lookups waiting for a running round to end, each told which round ended and how.
     waiting: Vec<futures::channel::oneshot::Sender<Ended>>,
 }
@@ -1615,8 +1631,14 @@ impl Drop for Running<'_> {
         match self.clean {
             Some(true) => rounds.clean = rounds.clean.max(self.number),
             Some(false) => rounds.stale = rounds.begun,
-            None if self.listed => rounds.stale = rounds.begun,
+            None if self.listed => {
+                rounds.stale = rounds.begun;
+                rounds.partial = rounds.begun;
+            }
             None => {}
+        }
+        if self.clean.is_some() {
+            rounds.whole = rounds.whole.max(self.number);
         }
         let ended = Ended {
             number: self.number,
@@ -1657,7 +1679,10 @@ impl CollectLedger {
         // read files had ended (`stale`): the page is then answered from a listing made after
         // this lookup began and after every read. A lookup still without one after `LISTINGS`
         // whole rounds begun after it began is answered from the copy as it is; `ocr-sync`
-        // checks each part against the ledger again before it imports it. Only whole rounds
+        // checks each part against the ledger again before it imports it. If a round failed part
+        // way and no round begun after that failure has been whole, the copy may hold only some of
+        // the failed round's files, and the lookup fails instead: the job stays uncollected and a
+        // later collect takes it. Only whole rounds
         // count, each once as it ends: a wait, or a round that failed, is not a listing the
         // copy was brought up to date from, so another job's failure is retried, not counted.
         const LISTINGS: u32 = 5;
@@ -1676,6 +1701,11 @@ impl CollectLedger {
                     }
                     Step::Answer
                 } else if used >= LISTINGS {
+                    ensure!(
+                        rounds.whole > rounds.partial,
+                        "{LISTINGS} complete refreshes of the ledger gave no usable listing, and one \
+                         has failed part way since; collect the job again"
+                    );
                     Step::Answer
                 } else if rounds.running.range(floor + 1..).next().is_some()
                     || rounds.running.len() >= OVERLAP
@@ -1931,12 +1961,19 @@ pub(crate) async fn import_with(
         save(root, &record)?;
         return Ok(());
     }
-    if record.ledger.is_some()
+    // `ocr-readings-import` answers any waiting page, an explicit cohort's too.
+    let answered_by_readings = ledger
+        .outcomes
+        .get(&key.doc_id())
+        .is_some_and(|o| usnm_ocr_local::readings::is_part(&o.source));
+    if (record.ledger.is_some() || answered_by_readings)
         && ledger.outstanding(&key.doc_id()).is_none()
         && ledger.imported_for(&expected)
     {
-        // A queue-fed job shares its reservation with the nodes: its claim lapsed, and a
-        // node imported the page first. That answer stands; this one is not published.
+        // Another producer imported the page first: that command, or a node, as a queue-fed
+        // job shares its reservation with the nodes and its claim lapsed. That answer stands;
+        // this one is not published. No node shares an explicit cohort's reservation, so a
+        // node's import of its page is an error below.
         record.stage = Stage::Published;
         record.error = Some("superseded: another producer imported this page".into());
         record.held = None;
@@ -2525,6 +2562,8 @@ mod collect_ledger_tests {
         fail_read: std::sync::Mutex<Option<String>>,
         /// How many held listings still fail once released.
         fail_held: std::sync::atomic::AtomicUsize,
+        /// Once armed, the next read of a file whose path holds the text says so and never ends.
+        stick_read: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>)>>,
     }
 
     impl Gated {
@@ -2537,6 +2576,7 @@ mod collect_ledger_tests {
                 on_read: Default::default(),
                 fail_read: Default::default(),
                 fail_held: Default::default(),
+                stick_read: Default::default(),
             }
         }
 
@@ -2565,6 +2605,15 @@ mod collect_ledger_tests {
             let fail = self.fail_read.lock().unwrap().clone();
             if fail.is_some_and(|f| path.contains(&f)) {
                 return Err(StoreError::Credential("read refused".into()));
+            }
+            let stuck = self
+                .stick_read
+                .lock()
+                .unwrap()
+                .take_if(|(part, _)| path.contains(part.as_str()));
+            if let Some((_, reading)) = stuck {
+                reading.notify_one();
+                std::future::pending::<()>().await;
             }
             self.inner.get(path).await
         }
@@ -3079,6 +3128,185 @@ mod collect_ledger_tests {
         let page = ledgers.page(&store, "a", &mut timing).await.unwrap();
         assert_eq!(page.outstanding("a"), Some(&a));
         assert_eq!((timing.ledger_listed, timing.ledger_shared), (2, 0));
+    }
+
+    /// Begins a round by hand, for tests that end rounds in a set order.
+    fn begin(ledgers: &CollectLedger) -> Running<'_> {
+        let mut rounds = ledgers.rounds();
+        rounds.begun += 1;
+        let number = rounds.begun;
+        rounds.running.insert(number);
+        Running {
+            ledger: ledgers,
+            number,
+            listed: false,
+            clean: None,
+            merging: None,
+        }
+    }
+
+    /// A lookup at its listing cap does not answer from a copy that a failed round left part
+    /// merged: it fails, unless a whole round has begun and ended since.
+    #[tokio::test]
+    async fn a_lookup_at_the_cap_fails_after_a_partial_merge_until_a_whole_round() {
+        for refreshed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Gated::new(dir.path());
+            let a = queued("a", t0());
+            write(&store, &a, "first").await;
+            let ledgers = CollectLedger::default();
+            ledgers
+                .page(&store, "a", &mut CollectTiming::default())
+                .await
+                .unwrap();
+            let lists = store.lists();
+            let after = ledgers.rounds().begun;
+            let mut timing = CollectTiming::default();
+            // As many rounds as may run are always running, so the lookup only ever waits.
+            let mut running: std::collections::VecDeque<_> =
+                (0..super::OVERLAP).map(|_| begin(&ledgers)).collect();
+            let mut lookup = Box::pin(ledgers.page_after(&store, "a", after, &mut timing));
+            assert!(futures::poll!(lookup.as_mut()).is_pending());
+            // Five whole rounds, each of which found something new.
+            for _ in 0..5 {
+                assert_eq!(ledgers.rounds().waiting.len(), 1);
+                running.push_back(begin(&ledgers));
+                let mut round = running.pop_front().unwrap();
+                round.listed = true;
+                round.clean = Some(false);
+                drop(round);
+                if ledgers.rounds().whole < after + 5 {
+                    assert!(futures::poll!(lookup.as_mut()).is_pending());
+                }
+            }
+            // Before the lookup looks again, another round fails after its listing.
+            let mut failed = running.pop_front().unwrap();
+            failed.merging = Some(ledgers.merging.try_lock().unwrap());
+            failed.listed = true;
+            drop(failed);
+            // One that listed before the failure does not make the copy whole.
+            let mut older = running.pop_front().unwrap();
+            older.listed = true;
+            older.clean = Some(true);
+            drop(older);
+            if refreshed {
+                let mut round = begin(&ledgers);
+                round.listed = true;
+                round.clean = Some(false);
+                drop(round);
+            }
+            let page = tokio::time::timeout(std::time::Duration::from_secs(10), lookup)
+                .await
+                .expect("the lookup ended");
+            if refreshed {
+                assert_eq!(page.unwrap().outstanding("a"), Some(&a));
+            } else {
+                let error = page.unwrap_err().to_string();
+                assert!(error.contains("failed part way"), "{error}");
+            }
+            assert_eq!(store.lists(), lists, "the lookup only shared rounds");
+        }
+    }
+
+    /// A lookup dropped while its round lists ends that round: a lookup waiting for it wakes
+    /// and runs a round of its own.
+    #[tokio::test]
+    async fn a_lookup_cancelled_while_it_lists_wakes_the_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let (after, stale) = {
+            let rounds = ledgers.rounds();
+            (rounds.begun, rounds.stale)
+        };
+        let (listed, _release) = store.hold();
+        let (mut tc, mut tw) = (CollectTiming::default(), CollectTiming::default());
+        let mut cancelled = Box::pin(ledgers.page(&store, "a", &mut tc));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                _ = &mut cancelled => panic!("the listing is held"),
+                () = listed.notified() => {}
+            }
+        })
+        .await
+        .expect("the round listed");
+        // Not in the held listing.
+        let b = queued("b", a.queued_at + chrono::Duration::seconds(1));
+        write(&store, &b, "second").await;
+        let mut waiter = Box::pin(ledgers.page_after(&store, "b", after, &mut tw));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        assert_eq!(ledgers.rounds().waiting.len(), 1);
+        drop(cancelled);
+        {
+            let rounds = ledgers.rounds();
+            assert!(rounds.running.is_empty());
+            assert!(rounds.waiting.is_empty());
+            assert_eq!(rounds.stale, stale, "nothing was merged");
+        }
+        let page = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("the waiting lookup woke")
+            .unwrap();
+        assert_eq!(page.outstanding("b"), Some(&b));
+        assert_eq!((tw.ledger_listed, tw.ledger_shared), (2, 0));
+    }
+
+    /// A lookup dropped after its round merged one of two new files leaves the copy marked
+    /// stale: the lookup waiting for it answers only after rounds of its own.
+    #[tokio::test]
+    async fn a_lookup_cancelled_part_way_through_its_merges_forces_a_fresh_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let clean = ledgers.rounds().clean;
+        let b = queued("b", a.queued_at + chrono::Duration::seconds(1));
+        write(&store, &b, "merged").await;
+        let c = queued("c", a.queued_at + chrono::Duration::seconds(2));
+        write(&store, &c, "stuck").await;
+        let reading = Arc::new(tokio::sync::Notify::new());
+        *store.stick_read.lock().unwrap() = Some(("stuck".into(), reading.clone()));
+        let (mut tc, mut tw) = (CollectTiming::default(), CollectTiming::default());
+        let mut cancelled = Box::pin(ledgers.page(&store, "b", &mut tc));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                _ = &mut cancelled => panic!("the read is stuck"),
+                () = reading.notified() => {}
+            }
+        })
+        .await
+        .expect("the round read");
+        assert_eq!(
+            ledgers.tracked().ledger.for_page("b").outstanding("b"),
+            Some(&b)
+        );
+        // Begun before the last clean round, so only the stale mark keeps it from that one.
+        let mut waiter = Box::pin(ledgers.page_after(&store, "c", clean - 1, &mut tw));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        drop(cancelled);
+        {
+            let rounds = ledgers.rounds();
+            assert!(rounds.running.is_empty());
+            assert_eq!(rounds.stale, rounds.begun);
+            assert_eq!(rounds.partial, rounds.begun);
+        }
+        let page = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("the waiting lookup woke")
+            .unwrap();
+        assert_eq!(page.outstanding("c"), Some(&c));
+        assert_eq!((tw.ledger_listed, tw.ledger_shared), (2, 0));
     }
 }
 
