@@ -735,3 +735,9 @@ test("a card with its own question replaces the page's rules, on every task kind
   els.guidance.children = [];
   assert.deepEqual(shown(page), [false, false, true], "no notes, no empty list");
 });
+
+test("a whole line keeps every space it has, and still wraps", () => {
+  assert.match(appJs, /if \(cfg\.unit === "lines"\) span\.classList\.add\("spaces"\);/);
+  assert.match(css, /\.script\.spaces \{ white-space: break-spaces; \}/);
+  assert.equal(JSON.parse(readFileSync(new URL("./languages/en-lines.json", import.meta.url), "utf8")).unit, "lines");
+});

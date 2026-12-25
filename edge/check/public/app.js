@@ -184,6 +184,7 @@ const hasNames = () => !!cfg && !!cfg.labels && Object.keys(cfg.labels).length >
 // The highlight is still the letter's own box, with no padding, so it sits on the letter alone.
 function scriptText(text, diff, named = false) {
   const span = document.createElement("span"); span.className = "script"; span.lang = lang;
+  if (cfg.unit === "lines") span.classList.add("spaces"); // a whole line is judged on its spaces too
   if (cfg.dir) span.dir = cfg.dir;
   const marked = new Set(diff), ls = letters(text), tight = tightAfter(ls);
   if (!ls.length) { const g = document.createElement("span"); g.className = "gap"; g.title = "nothing printed here"; span.appendChild(g); return span; }
