@@ -1,6 +1,8 @@
 # BOINC controller: from one tick to separate workers
 
-Status: design only, 24 Dec 2026. No code or production change goes with this document.
+Status, 25 Dec 2026: stage 1 is built. Stage 2 is built as the crate [`usnm-controller`](../../../crates/README.md); the last section says how to install it. The later stages are design only.
+
+The scheduler and the workers are written in Rust. The Python tick gets no new duties: each stage moves one from it to the Rust controller, and the tick is deleted when it has none left.
 
 Today a timer starts one process per plan, and that process does everything in order: read the inventory, collect, claim, export, submit, report. This document proposes separate long-running workers that take work from a queue in PostgreSQL, and checks that keep a job no worker can complete from ever being sent. It builds on [host-locking-design.md](host-locking-design.md), which covers how to shorten the locks. Of that design, only stage 0 (lock telemetry) is built.
 
@@ -134,7 +136,7 @@ Each stage has a flag, a rollback and 24 hours of measurement before the next.
 
 0. **Bad-job checks.** Section 4, starting with the CI set (1), then the pattern stop (4), then the worker's acceptance program with the next worker release (2, 5) and the first batch (3). The exporter build is recorded on each job from the start: the stop and the recall command (6) both need it, though it checks nothing itself. These work with today's tick and wait for none of the stages below. No worker takes over submitting (stage 4) before checks 1 to 4 are live.
 1. **Refill first, inside today's tick.** When BOINC has fewer unsent jobs than a set number (at least 1, so an empty queue always qualifies), run the refill before collection, and give collection a time budget. This sets only the order: whether the refill claims anything is still decided at the inclusive low mark (section 3). No new process, table or lock. The backlog is still counted against the cap. Container plans only: a native plan's collect can find a result that must pause the plan, so its refill stays after it, in the later refill worker too, until an equal check runs before the refill. Rollback: drop the flag.
-2. **Job table in shadow.** The tick writes rows and a worker logs what it would have done. Nothing acts on them. Rollback: stop the worker.
+2. **Job table in shadow.** A Rust scheduler reads BOINC's counts and writes a row when a plan is low. A Refill worker takes the row, reads the counts again and records what it would have done. The tick knows nothing of either, and nothing acts on the rows. The worker does not yet check the refill's other limits (the hard caps, the journal cap, a paused or draining plan), so "would refill" means only that the plan was low. Rollback: stop both services.
 3. **Reservation ledger.** Stages 1 and 2 of the locking design, with the ledger in PostgreSQL.
 4. **Refill worker,** for the main plan first, then a native plan once it has the pause check from stage 1. Needs separate state, the lease holder and the ledger from section 5. The tick stops refilling a plan that has the flag. Rollback: clear the flag once the worker's reservations are settled.
 5. **Archive in slices.** Section 4 of the locking design, after its split of the host locks (L2). Only the plan being archived pauses.
@@ -158,7 +160,26 @@ For the workers: the concurrency harness in the locking design, with workers kil
 
 ## 8. Open questions
 
-- One controller process with several workers inside it, or one service per worker? Separate services restart and deploy on their own. One process is simpler to fence. This document leans to separate services.
 - What time budget should collection have in stage 1? It should come from a replay of recent ticks, not a guess.
 - How many jobs in a first batch, and how many successes open it? It should be small enough to waste little and large enough to include each kind of job.
 - May the pattern stop also cancel the unsent jobs of a pairing by itself? This document has it stop new submits, and leaves the cancel to an operator.
+
+## 9. Running stage 2
+
+One binary, `usnm-controller`, with one service per worker: separate services restart and deploy on their own. Each needs the job table's location and the plans to watch.
+
+1. As the database's owner, run [`scripts/onprem/queue/controller.sql`](../../../scripts/onprem/queue/controller.sql) in the queue database. It adds the role `controller_service` and the schema `usnm_controller`, and is safe to run again. Issue a client certificate for the role ([queue setup](../../../scripts/onprem/queue/README.md)).
+2. On the controller host, write `/etc/usnm/controller-service/location` (root only): `postgres://<queue-host>/usnm_queue?user=controller_service&sslcert=<client.crt>&sslkey=<client.key>&sslrootcert=<ca.pem>`.
+3. Write `/etc/usnm/boinc-controller.json`. `low_unsent` is the plan's `--refill-first-under`:
+
+   ```json
+   {
+     "server_status_url": "https://boinc.usnewsmap.com/server_status.php?xml=1",
+     "plans": [{ "plan": "<the main plan's name>", "app": "usnm_ocr", "low_unsent": 3000 }]
+   }
+   ```
+
+4. Run the `controller-build` workflow on the commit to deploy, check its `SHA256SUMS`, and install the binary as `/usr/local/bin/usnm-controller`.
+5. Run `boinc/scripts/onprem/controller/install.sh`, then `systemctl enable --now usnm-controller-schedule.service usnm-controller-refill.service`.
+
+`usnm-controller report --database-file /etc/usnm/controller-service/location --days 1` prints one line per plan: how many times it ran low, how long the shadow worker took to decide, and how long the periods that ended lasted. A plan that is low now is counted apart (`still_low`, `still_low_secs`), and so is one that was taken out of the configuration while low (`retired`). To remove stage 2, disable both services and drop the schema.

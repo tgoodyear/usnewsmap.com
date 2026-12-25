@@ -3840,6 +3840,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "usnm-controller"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "quick-xml",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "usnm-store",
+]
+
+[[package]]
 name = "usnm-core"
 version = "0.1.0"
 dependencies = [
