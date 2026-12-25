@@ -337,6 +337,12 @@ const COVER_BADCROP_HELP = "Pick Bad crop if the picture is broken, or the box c
 
 // A task drawn with another language's configuration than the page's (README.md, "One entry per language") asks a question the
 // page's rules don't cover, so its card carries its own: the rules under the question, and its notes for edge cases behind a fold.
+const asksOwn = () => !!cfg && cfg !== pageCfg && typeof cfg.question === "string" && !!cfg.question;
+// The page's rules and notes are hidden while such a card is shown, so a volunteer never reads two sets that disagree.
+function pageHelp(show) {
+  $("rules").hidden = !show;
+  $("guidance").hidden = !show || !$("guidance").children.length;
+}
 function ownHelp(card) {
   if (!cfg || cfg === pageCfg) return;
   if (typeof cfg.rules === "string" && cfg.rules) { const p = document.createElement("p"); p.className = "how card-rules"; p.textContent = cfg.rules; card.appendChild(p); }
@@ -755,6 +761,7 @@ function render(prev) {
   shownPrev = prev;
   const card = $("card"); card.textContent = "";
   showProgress();
+  pageHelp(!task || !asksOwn());
   $("back").disabled = history.length === 0 || busy;
   const live = !!task && !busy && !fontFailed && !stale;
   $("neither").disabled = $("unsure").disabled = $("notext").disabled = $("badcrop").disabled = $("skip").disabled = !live;
@@ -820,6 +827,12 @@ function render(prev) {
       card.appendChild(src);
     }
     return;
+  }
+  // A reading pick from an included language that asks its own question (whole lines, say) carries that and its help; the others
+  // follow the page's rules.
+  if (asksOwn()) {
+    const q = document.createElement("p"); q.className = "question"; q.textContent = cfg.question; card.appendChild(q);
+    ownHelp(card);
   }
   if (t.label) { const top = document.createElement("div"); top.className = "label"; top.textContent = t.label; card.appendChild(top); }
   const lv = document.createElement("div"); lv.className = "lineview";

@@ -721,3 +721,17 @@ test("r rotunda (ꝛ) has a font: borrowed from the bundled Fraktur font for tha
   assert.match(css, /--font-script:[^;]*"Rotunda", system-ui, sans-serif;/);
   assert.match(css, /--font-ui:[^;]*"Rotunda", sans-serif;/);
 });
+
+test("a card with its own question replaces the page's rules, on every task kind", () => {
+  // pageHelp, asksOwn and ownHelp as the page has them, with a minimal document.
+  const from = appJs.indexOf("const asksOwn"), to = appJs.indexOf("function ownHelp(");
+  assert.ok(from > 0 && to > from, "app.js has asksOwn and pageHelp before ownHelp");
+  const els = { rules: { hidden: false }, guidance: { hidden: false, children: [1] } };
+  const run = new Function("$", "cfg", "pageCfg", appJs.slice(from, to) + "pageHelp(!asksOwn()); return asksOwn();");
+  const page = { rules: "words" }, shown = (cfg) => [run((id) => els[id], cfg, page), els.rules.hidden, els.guidance.hidden];
+  assert.deepEqual(shown({ question: "Which reading matches the whole printed line?" }), [true, true, true]);
+  assert.deepEqual(shown({ rules: "no question" }), [false, false, false], "an included word pick keeps the page's rules");
+  assert.deepEqual(shown(page), [false, false, false]);
+  els.guidance.children = [];
+  assert.deepEqual(shown(page), [false, false, true], "no notes, no empty list");
+});

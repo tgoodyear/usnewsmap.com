@@ -1,0 +1,12 @@
+{
+  "guidance": [
+    "Keep the printer's own spelling mistakes.",
+    "The style of a quote mark or dash doesn't matter. A missing or extra space does."
+  ],
+  "intro": "Each task is one printed line from an American newspaper. Programs read the line, and we want to know if their reading can be used to teach other programs.",
+  "name": "English: whole lines",
+  "question": "Which reading matches the whole printed line?",
+  "rules": "The box marks one printed line. Pick a reading only if every letter, space and punctuation mark in it matches the print. Capitals and punctuation count here. Highlighted letters show where the two readings differ, but check the rest too: some lines have a mistake in both readings that isn't highlighted. If neither matches, pick Neither matches, then type the line as printed, or copy in the closer reading and fix it. If you can't make out the letters, pick Can't tell. If the box holds no letters, pick Not text.",
+  "title": "English newspapers: whole lines",
+  "unit": "lines"
+}
