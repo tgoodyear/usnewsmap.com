@@ -604,9 +604,9 @@ impl View<'_> {
     fn settled(&self, journal: &Journal) -> bool {
         journal.over()
             || journal.kept()
-            || (self.own(journal)
-                && (self.state.archived_runs.contains_key(&journal.job.id)
-                    || self.state.elsewhere.contains(&journal.job.id)))
+            // The tick notes every plan's archived runs.
+            || self.state.archived_runs.contains_key(&journal.job.id)
+            || self.state.elsewhere.contains(&journal.job.id)
     }
 
     /// When the BOINC host's checks last refused the job.
@@ -1270,6 +1270,34 @@ mod tests {
                 state: &own,
             };
             assert_eq!(view.consistent(&journals).is_ok(), settled);
+        }
+    }
+
+    /// Every plan counts against the same caps, and the tick notes every plan's archived runs.
+    #[test]
+    fn an_archived_run_of_any_plan_takes_no_room() {
+        let s = settings(&config(), "").unwrap();
+        let i = inventory(json!({"existing_jobs": [id(1), id(2)]}));
+        let journals: Journals = [
+            journal(1, "plan-1", "reserved", json!({})),
+            journal(2, "plan-2", "reserved", json!({})),
+        ]
+        .into();
+        for (archived, room) in [
+            (json!({}), 0),
+            (json!({id(2): "batch"}), 1),
+            (json!({id(1): "batch", id(2): "batch"}), 2),
+        ] {
+            let state = json!({"plan": "plan-1", "archived_runs": archived});
+            let state = State::parse(&state.to_string()).unwrap();
+            let view = View {
+                settings: &s,
+                inventory: &i,
+                state: &state,
+            };
+            let none = view.limits(&Journals::default(), None, false).global_room;
+            let found = view.limits(&journals, None, false).global_room;
+            assert_eq!(none - found, 2 - room);
         }
     }
 
