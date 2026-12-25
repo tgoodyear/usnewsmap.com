@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 # The first app version that reads each request version (qwen-auto-cohort.py keeps the same table
@@ -1274,6 +1275,26 @@ def stage_roots_lock(share, wait_secs=None):
         yield
 
 
+def chunk_jobs(a, quality):
+    """The quality.json of each page this run may stage: with --sample the chunk's own, none with
+    --held-only, otherwise the whole campaign's. A campaign grows to tens of thousands of pages on
+    the share, and reading them all kept the staging lock from every other root. A page with no
+    quality.json (LoC had no scan of it) is left out here; publication checks each page's outcome."""
+    if getattr(a, "held_only", False):
+        return []
+    if getattr(a, "sample", None) is None:
+        return [*quality.glob("pages/*/quality.json"), *quality.glob("units/*/quality.json")]
+    # qwen stage reads units/ only when the campaign has no pages/.
+    source = quality / ("pages" if (quality / "pages").is_dir() else "units")
+    paths = []
+    for doc in dict.fromkeys(json.loads(line)["doc_id"] for line in a.sample.read_text().splitlines()):
+        if not re.fullmatch(r"[a-z0-9]+_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+", doc):
+            raise RuntimeError("Invalid source document identity")
+        if (source / doc / "quality.json").exists():
+            paths.append(source / doc / "quality.json")
+    return paths
+
+
 def stage_root(a, root, quality, new_pages):
     """The pages this run stages into `root`, after the checks that no page is English, unclassified
     or already in another root. The checks and the staging hold one lock for every root: the bridge
@@ -1285,22 +1306,31 @@ def stage_root(a, root, quality, new_pages):
 
 def _stage_root(a, root, quality, new_pages):
     elsewhere = held_elsewhere(a.share, root, getattr(a, "reread_half", False))
-    for path in [*quality.glob("pages/*/quality.json"), *quality.glob("units/*/quality.json")]:
+    paths = chunk_jobs(a, quality)
+    for path in paths:
         job = json.loads(path.read_text())
         if (job["language"] in ("", "und") or (job["language"] == "eng" and not getattr(a, "allow_english", False))
                 or job["doc_id"] in elsewhere):
             raise RuntimeError(f"Refusing English, unclassified or duplicate page: {path}")
         assert_request_cohort(job, a.prompt_version)
+    # A chunk with no page to stage names none, and stages none: only held pages can be packed.
+    sampled = getattr(a, "sample", None) is not None
+    chunked = [path.parent.name for path in paths] if sampled else []
     engine = json.loads(a.engine_plan.read_text())["engine"]
     stage = [a.stage_binary, "qwen", "stage", "--quality-root", str(quality), "--root", str(root),
              "--engine-image", engine["image"], "--engine-llama", engine["llama"],
-             "--engine-weights", engine["weights"], "--max-pages", str(new_pages),
+             "--engine-weights", engine["weights"], "--max-pages", str(new_pages if chunked or not sampled else 0),
              "--gpu-timeout-secs", "14400", "--cpu-timeout-secs", "7200", "--bundle-size", str(a.bundle_size),
              "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version), *crop_args(a)]
     if a.page_records is not None:
         stage += ["--page-records", str(a.page_records)]
-    with held_run(root):
-        subprocess.run(stage, check=True)
+    with tempfile.NamedTemporaryFile("w", prefix="qwen-members-", suffix=".json") as members:
+        if chunked:
+            json.dump(chunked, members)
+            members.flush()
+            stage += ["--members", members.name]
+        with held_run(root):
+            subprocess.run(stage, check=True)
 
 
 def crop_args(a):

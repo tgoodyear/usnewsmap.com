@@ -65,7 +65,8 @@ pub enum QwenCommands {
         /// The usnm_quality staging root whose units to cut crops from.
         #[arg(long)]
         quality_root: PathBuf,
-        /// Ordered JSON array of source doc_ids; never scan unrelated quality pages.
+        /// Ordered JSON array of source doc_ids; never scan unrelated quality pages. With
+        /// --bundle-size above 1, packing also takes the root's staged pages in no bundle yet.
         #[arg(long)]
         members: Option<PathBuf>,
         #[arg(long)]

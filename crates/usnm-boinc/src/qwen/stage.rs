@@ -475,10 +475,6 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
         (1..=MAX_BUNDLE_PAGES).contains(&bundle_size),
         "--bundle-size must be 1 to {MAX_BUNDLE_PAGES}"
     );
-    ensure!(
-        members.is_none() || bundle_size == 1,
-        "explicit membership requires --bundle-size 1"
-    );
     // Without bundles a unit is the staged page itself, which later bundling reads.
     ensure!(
         opts.precut.is_none() || bundle_size > 1,
@@ -868,6 +864,14 @@ fn pack_bundles(
     candidates.sort();
     let mut unbundled: Vec<(String, PathBuf, Job)> = Vec::new();
     for p in candidates {
+        // A page's directory is named after it, so a bundled page's job needs no read.
+        let bundled = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|doc| bundled_docs.contains(doc) && !retry.contains(doc));
+        if bundled {
+            continue;
+        }
         let pj: Job = serde_json::from_slice(&read(&p.join(JOB_FILE), MAX_JOB_JSON)?)
             .with_context(|| format!("reading {}/qwen.json", p.display()))?;
         if !bundled_docs.contains(&pj.doc_id) || retry.contains(&pj.doc_id) {
@@ -2229,6 +2233,51 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string()
             .contains("exceeds"));
+    }
+
+    #[tokio::test]
+    async fn a_bundled_membership_reads_and_packs_its_own_pages_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let qroot = tmp.path().join("quality");
+        let doc = |n: usize| format!("sn83045462_1890-05-03_ed-1_seq-{n}");
+        for n in 1..=3 {
+            let unit = crate::quality::units(&qroot).join(doc(n));
+            crate::quality::work::tests::unit(&unit);
+            bind_source(&qroot, &unit);
+        }
+        let opts = Options {
+            quality_root: qroot.clone(),
+            root: tmp.path().join("qwen"),
+            engine: engine(),
+            gpu_timeout_secs: 1800,
+            cpu_timeout_secs: 7200,
+            max_tokens_per_1000px2: 4,
+            prompt_version: PROMPT_VERSION,
+            model: None,
+            max_pages: 2,
+            bundle_size: 2,
+            page_records: None,
+            max_hold_secs: 0,
+            crop_rule: Default::default(),
+            crop_res: Default::default(),
+            precut: None,
+        };
+        let members = tmp.path().join("members.json");
+        let choose =
+            |docs: &[String]| atomic(&members, &serde_json::to_vec(docs).unwrap()).unwrap();
+        choose(&[doc(1)]);
+        let s = run_selected(&opts, Some(&members)).await.unwrap();
+        assert_eq!((s.staged, s.already, s.bundles), (1, 0, 1));
+        // Neither the bundled page's own job nor another chunk's quality job is read.
+        std::fs::write(opts.root.join("pages").join(doc(1)).join(JOB_FILE), b"{").unwrap();
+        let other = crate::quality::units(&qroot).join(doc(3));
+        std::fs::write(other.join("quality.json"), b"{").unwrap();
+        choose(&[doc(2)]);
+        let s = run_selected(&opts, Some(&members)).await.unwrap();
+        assert_eq!((s.staged, s.already, s.bundles), (1, 0, 1));
+        assert!(!opts.root.join("pages").join(doc(3)).exists());
+        let s = run_selected(&opts, Some(&members)).await.unwrap();
+        assert_eq!((s.staged, s.already, s.bundles), (0, 1, 0));
     }
 
     #[tokio::test]

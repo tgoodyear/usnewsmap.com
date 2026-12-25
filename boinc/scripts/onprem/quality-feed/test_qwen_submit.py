@@ -194,6 +194,51 @@ class PhaseTest(unittest.TestCase):
                 page_records=None), self.share / "qwen/camp", self.share / "quality/camp", 1)
         self.assertEqual(seen, [("stage", "held")])
 
+    def stage_chunk(self, chunk, quality="pages", **more):
+        """stage_root for `chunk`'s page numbers: the stage command and the pages it names, if any."""
+        for n in range(1, 4):
+            page = self.share / "quality/camp" / quality / f"sn1_1900-01-01_ed-1_seq-{n}"
+            page.mkdir(parents=True, exist_ok=True)
+            (page / "quality.json").write_text(json.dumps({"doc_id": page.name, "language": "rus"}))
+        # Another chunk's page: reading it would fail.
+        (self.share / "quality/camp" / quality / "sn1_1900-01-01_ed-1_seq-3/quality.json").write_text("{")
+        path = self.share / "sample.jsonl"
+        path.write_text("".join(json.dumps({"doc_id": f"sn1_1900-01-01_ed-1_seq-{n}"}) + "\n" for n in chunk))
+        seen = []
+
+        def staged(cmd, **kw):
+            named = json.loads(Path(cmd[cmd.index("--members") + 1]).read_text()) if "--members" in cmd else None
+            seen.append((cmd, named))
+
+        with mock.patch.object(qwen_submit.subprocess, "run", staged):
+            qwen_submit.stage_root(types.SimpleNamespace(**{
+                "share": self.share, "engine_plan": self.plan, "stage_binary": "/ops/s", "bundle_size": 32,
+                "prompt_version": 3, "page_records": None, "sample": path, **more}),
+                self.share / "qwen/camp", self.share / "quality/camp", 2)
+        ((cmd, named),) = seen
+        return cmd[cmd.index("--max-pages") + 1], named
+
+    def test_a_chunk_reads_and_stages_its_own_pages_only(self):
+        docs = ["sn1_1900-01-01_ed-1_seq-1", "sn1_1900-01-01_ed-1_seq-2"]
+        self.assertEqual(self.stage_chunk([1, 2]), ("2", docs))
+        # Page 9 has no quality.json: LoC had no scan of it.
+        self.assertEqual(self.stage_chunk([2, 9]), ("2", docs[1:]))
+
+    def test_a_campaign_without_pages_stages_its_units(self):
+        (self.share / "quality/camp/pages").rmdir()
+        self.assertEqual(self.stage_chunk([1], quality="units"), ("2", ["sn1_1900-01-01_ed-1_seq-1"]))
+
+    def test_a_run_with_no_page_of_its_own_stages_none(self):
+        self.assertEqual(self.stage_chunk([9]), ("0", None))
+
+    def test_held_pages_alone_read_no_quality_page(self):
+        self.assertIsNone(self.stage_chunk([], held_only=True, sample=None)[1])
+
+    def test_a_chunk_page_another_root_holds_is_refused(self):
+        self.put_job("other", "u1", "sn1_1900-01-01_ed-1_seq-1")
+        with self.assertRaisesRegex(RuntimeError, "duplicate page"):
+            self.stage_chunk([1])
+
     def test_a_transaction_defers_rather_than_wait_for_a_long_staging(self):
         import fcntl
         (self.share / "qwen").mkdir(exist_ok=True)
