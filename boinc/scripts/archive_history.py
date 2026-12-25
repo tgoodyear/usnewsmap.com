@@ -2086,6 +2086,7 @@ class BatchGuard:
         self.jobs, self.jobs_root = set(manifest["jobs"]), handoff_dir / "jobs"
         self.results, self.root = results, root  # the hand-off root, when known
         self.seen, self.marks = {}, {}
+        self.roots = None  # root_ids(), from before the plan was made or a resume's first check
         self.gone = set()  # jobs of the batch with no journal in place any more
 
     def note(self, job, mark, record):
@@ -2111,15 +2112,17 @@ class BatchGuard:
         one of them, so no export or restore is writing an object just now. The assimilator takes no
         lock (unplanned_outputs).
 
-        - The journals, the results and the hand-off's dispatch/jobs/ are there, before and after the
-          rest was looked at: in a root that has gone nothing is found, which is no proof.
+        - The journals, the results and the hand-off's directories are the ones the plan was made
+          with, before and after the rest was looked at (roots_in_place), and dispatch/jobs/ is not
+          empty while journals of other jobs are left: in a root that has gone nothing is found,
+          which is no proof.
         - The hand-off has no object of any job of the batch. An export writes record.json first;
           restore-held writes it last, one object at a time with the lock let go between them.
         - No journal outside the batch uses a bundle the plan took for drained.
         - No journal that was gone is back.
         - Every file in place is as planned (as_planned), and there is no other output of the batch
           (unplanned_outputs)."""
-        self.roots_in_place()
+        self.roots_in_place(plan, said)
         if self.root is not None:
             for job in sorted(self.jobs):
                 for root in JOB_ROOTS:
@@ -2127,6 +2130,10 @@ class BatchGuard:
                     require(found is None, f"job {job} has been exported again, or is being restored, since the "
                                            f"batch was dispatched ({found} is there); stop and reconcile")
         self.look()
+        if self.root is not None and self.seen:
+            jobs = self.root / "dispatch/jobs"
+            require(not is_empty(jobs), f"{jobs} is empty, but {len(self.seen)} jobs outside the batch have journals; "
+                                        "if no mount is missing, put an empty file .empty in it and run the step again")
         drained = set(plan["drained_bundles"])
         for job, (_, refs) in sorted(self.seen.items()):
             require(not refs & drained, f"the bundles in use again {said} (job {job})")
@@ -2134,12 +2141,34 @@ class BatchGuard:
             require(not present(self.jobs_root / job), f"job {job} has a journal again {said}")
         self.as_planned(plan, said)
         self.unplanned_outputs(plan, said)
-        self.roots_in_place()
+        self.roots_in_place(plan, said)
 
-    def roots_in_place(self):
-        for path in [self.jobs_root, self.results] + ([self.root / "dispatch/jobs"] if self.root else []):
-            require(path.is_dir(), f"{path} is gone, so what it holds of the batch can't be told; "
-                                   "put it back and run the step again")
+    def root_paths(self):
+        return [self.jobs_root, self.results] + [self.root / root for root in JOB_ROOTS if self.root]
+
+    def root_ids(self):
+        """The device and inode of each directory the batch's files are looked for in, by path."""
+        ids = {}
+        for path in self.root_paths():
+            if path.is_dir():
+                found = path.stat()
+                ids[str(path)] = [found.st_dev, found.st_ino]
+            else:
+                require(path.name != "jobs" and path != self.results, f"{path} is gone, so what it holds of the "
+                        "batch can't be told; put it back and run the step again")
+        return ids
+
+    def roots_in_place(self, plan, said):
+        """Refuses when a root is gone, or is another directory than before: a mount that is lost
+        leaves the empty directory it was mounted on. The plan keeps the inodes only, for a reboot
+        can change the device number."""
+        now = self.root_ids()
+        self.roots = self.roots or now
+        for path in map(str, self.root_paths()):
+            found, planned = now.get(path), plan.get("roots", {}).get(path)
+            require((path not in self.roots or found == self.roots[path])
+                    and (planned is None or found and found[1] == planned),
+                    f"{path} is another directory {said} (is a mount missing?)")
 
     def unplanned_outputs(self, plan, said):
         """Refuses an output of a job or a drained bundle of the batch that the plan doesn't have.
@@ -2184,11 +2213,15 @@ class BatchGuard:
                 + [self.results / entry["path"] for entry in plan["spool"]] if present(path)]
 
 
-def bridge_plan(manifest, handoff_dir, results, guard=None):
-    """The batch's files to archive. With `guard` (a sliced run) no lock is held and the bridge's
+def is_empty(directory):
+    with os.scandir(directory) as entries:
+        return next(entries, None) is None
+
+
+def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
+    """The batch's files to archive. With `unlocked` (a sliced run) no lock is held and the bridge's
     other steps run meanwhile: a job or a results directory that is not the batch's may go while it
-    is read, and confirm_plan() checks what was read again."""
-    unlocked = guard is not None
+    is read. confirm_plan() checks what was read again."""
     guard = guard or BatchGuard(manifest, handoff_dir)
     jobs = guard.jobs
     jobs_root = handoff_dir / "jobs"
@@ -2233,6 +2266,10 @@ def bridge_plan(manifest, handoff_dir, results, guard=None):
         elif (SPOOL_FILE.fullmatch(path.name) or BUNDLE_SPOOL_FILE.fullmatch(path.name)) \
                 and not is_output_of(path.name, guard.seen, bundles | live_bundles):
             unowned.append(path)
+    # A lost mount leaves an empty directory. Journals and outputs each say that the other was there.
+    require(entries or not planned, f"{results} is empty, but the batch has journals; is a mount missing?")
+    require(not (spool or unowned) or not is_empty(jobs_root),
+            f"{jobs_root} is empty, but the results have outputs of its jobs; is a mount missing?")
     if unowned:
         # Jobs can have come since the journals were read.
         guard.look()
@@ -2295,15 +2332,17 @@ def adopt_marks(plan, guard, batch, left_out):
 
 
 def confirm_plan(plan, guard):
-    """Called with the bridge's locks held, on a plan made without them, before it is written: the
-    batch's files are all there and still the ones that were read, by inode, size and modification
-    time (move() compares the bytes), and the guard's other checks hold. Once it is written nothing
+    """Called with the bridge's locks held, before a new plan is written: the batch's files are all
+    there and still the ones that were read, by device, inode, size and modification time (move()
+    compares the bytes), and the guard's other checks hold. An output that came while the batch was
+    planned is refused here, with nothing written, so the next run plans it. Once it is written nothing
     frees a planned `page`: handoff_retention.py prune-job-pages passes over the jobs of an unfinished
     bridge-plan.json."""
     again = "while the batch was planned; nothing was moved, run the step again"
     for path in [guard.jobs_root / entry["path"] for files in plan["jobs"].values() for entry in files] \
             + [guard.results / entry["path"] for entry in plan["spool"]]:
         require(present(path), f"{path} went {again}")
+        require(mark_of(path) == guard.marks[path], f"{path} changed {again}")
     guard.check(plan, again)
 
 
@@ -2369,15 +2408,19 @@ def in_slices(hold, check, function, items, slice_secs, gap_secs):
             in_parallel(work, [turn] * FILE_WORKERS, FILE_WORKERS, on_stop=lambda: setattr(turn, "ended", True))
 
 
-def move(source, target, entry):
+def move(source, target, entry, mark=None):
     """Moves one file into the archive, resumably: the archived copy is checked against the
-    planned hash before the source goes."""
+    planned hash before the source goes. With `mark` (plan_mark) the source must also still be the
+    file that was planned, looked at last just before it goes: the assimilator takes no lock and can
+    write the same bytes again."""
     if present(source):
         def drop_source():
             """Removes the source once the archived file has been read back. A hard link is the
             file just read; a separate source is read again, for it may have been rewritten."""
             require(os.path.samefile(source, target) or sha256_file(source) == entry["sha256"],
                     f"{source} changed while it was moved; stop and reconcile")
+            require(mark is None or plan_mark(source) == mark,
+                    f"{source} was written again after the batch was planned; stop and reconcile")
             source.unlink()
 
         require(source.is_file() and not source.is_symlink() and sha256_file(source) == entry["sha256"],
@@ -2810,7 +2853,9 @@ def bridge(args):
                         f"{guard.root}/dispatch/jobs is gone, which bridge-plan.json names to look for jobs exported "
                         "again; name the hand-off root with --dispatch-root")
         else:
-            plan = {**bridge_plan(manifest, handoff_dir, results, guard=guard if sliced else None),
+            guard.roots = guard.root_ids()
+            plan = {**bridge_plan(manifest, handoff_dir, results, guard=guard, unlocked=sliced),
+                    "roots": {path: found[1] for path, found in guard.roots.items()},
                     "manifest_sha256": manifest_sha256}
             if dispatch_root:
                 plan["dispatch_root"] = str(dispatch_root)
@@ -2820,8 +2865,7 @@ def bridge(args):
             require(shutil.disk_usage(batch).free > need * 1.1 + (64 << 20),
                     "not enough free space in --batch-dir for the batch")
             with hold() if sliced else contextlib.nullcontext():
-                if sliced:
-                    confirm_plan(plan, guard)
+                confirm_plan(plan, guard)
                 write_json(plan_path, plan)
         if plan_path.is_file() and receipt_path.is_file():
             # The step finished: the receipt was written after every planned file was checked in
@@ -2863,7 +2907,7 @@ def bridge(args):
                                 return False
                             left = leave_kept(source, target, entry, record, store, left_out)
                     if not left:
-                        move(source, target, entry)
+                        move(source, target, entry, plan["marks"]["jobs"][entry["path"]])
                 remove_empty(handoff_dir / "jobs" / job)
                 guard.gone.add(job)
                 return True
@@ -2871,7 +2915,7 @@ def bridge(args):
             def archive_spool(entry, _turn=None):
                 source = results / entry["path"]
                 if present(source):
-                    move(source, batch / "spool" / entry["path"], entry)
+                    move(source, batch / "spool" / entry["path"], entry, plan["marks"]["spool"][entry["path"]])
 
             def check():
                 guard.check(plan)
@@ -2884,6 +2928,11 @@ def bridge(args):
                 if adopt_marks(plan, guard, batch, left_out):
                     write_json(plan_path, plan)
                     guard.as_planned(plan)
+                # A plan of an older tool, or a hand-off root it was given just now.
+                roots_now = {path: found[1] for path, found in guard.roots.items()}
+                if plan.get("roots", {}) != (known := {**roots_now, **plan.get("roots", {})}):
+                    plan["roots"] = known
+                    write_json(plan_path, plan)
 
             with KeptStore(roots, own, args.scan_stage, kept_secs(), read_secs) as store:
                 if sliced:
@@ -2897,11 +2946,9 @@ def bridge(args):
                     in_slices(hold, check, archive_job, plan["jobs"], args.slice_secs, args.slice_gap_secs)
                     in_slices(hold, check, archive_spool, plan["spool"], args.slice_secs, args.slice_gap_secs)
                 else:
-                    # The locks were let go since the plan was made, or since the dispatch.
+                    # The locks were let go since the plan was made. A new one was just confirmed.
                     if resumed:
                         check_and_adopt()
-                    else:
-                        check()
                     for job in plan["jobs"]:
                         archive_job(job)
                     for entry in plan["spool"]:

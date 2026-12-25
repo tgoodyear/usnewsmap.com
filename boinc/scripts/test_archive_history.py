@@ -1382,6 +1382,13 @@ class BridgeTests(unittest.TestCase):
     def snapshot(self):
         return tree(self.handoff), tree(self.results), tree(self.batch)
 
+    def refused(self, *said, argv=None):
+        code, _, errors = run(argv or self.argv(*self.APPLY))
+        self.assertEqual(code, 1)
+        for text in said:
+            self.assertIn(text, errors[-1]["error"])
+        self.assertFalse((self.batch / "receipts/bridge.json").exists())
+
     def test_dry_run_reads_only(self):
         before = self.snapshot()
         code, summary, _ = run(self.argv())
@@ -1448,6 +1455,63 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((code, summary["before"]["unowned_outputs"], summary["spool_files"]), (0, 2, 6))
         self.assertTrue(any("2 outputs" in line.get("message", "") and late.name in line["message"]
                             for line in errors), errors)
+
+    def test_an_empty_mount_point_at_plan_time_stops_the_step(self):
+        for name in ("jobs", "results"):
+            with self.subTest(root=name):
+                root = self.results if name == "results" else self.handoff / "jobs"
+                away = root.with_name("away")
+                root.rename(away)
+                root.mkdir()
+                self.refused(f"{root} is empty")
+                self.assertFalse((self.batch / "bridge-plan.json").exists())
+                root.rmdir()
+                away.rename(root)
+        self.assertEqual(run(self.argv(*self.APPLY))[0], 0)
+
+    def test_an_output_written_while_the_batch_was_planned_is_planned_by_the_next_run(self):
+        real, late = archive.bridge_plan, self.results / "0" / f"usnm_{job_id(5)}_no_output_files"
+
+        def planned(*args, **kwargs):
+            plan = real(*args, **kwargs)
+            late.write_text("")
+            return plan
+
+        with mock.patch.object(archive, "bridge_plan", planned):
+            self.refused(late.name, "nothing was moved, run the step again")
+        self.assertFalse((self.batch / "bridge-plan.json").exists())
+        code, receipt, errors = run(self.argv(*self.APPLY))
+        self.assertEqual((code, receipt["spool"]["files"]), (0, 7), errors)
+
+    def test_an_output_rewritten_after_the_check_is_not_deleted(self):
+        # The same bytes, so only the file itself tells: before it is archived, and while it is.
+        real, real_hash = archive.move, archive.sha256_file
+
+        def again():
+            written = output.with_name("new")
+            written.write_text("")
+            os.replace(written, output)
+
+        def before(source, *args):
+            if source == output:
+                again()
+            return real(source, *args)
+
+        def during(path):
+            digest = real_hash(path)
+            if path == self.batch / "spool/0" / output.name:
+                again()
+            return digest
+
+        for name, patch in (("move", before), ("sha256_file", during)):
+            with self.subTest(patched=name):
+                output = self.results / "0" / f"usnm_{job_id(5)}_no_output_files"
+                output.write_text("")
+                with mock.patch.object(archive, name, patch):
+                    self.refused(output.name, "stop and reconcile")
+                self.assertTrue(output.exists())
+            self.tearDown()
+            self.setUp()
 
     def test_a_file_that_cannot_be_looked_up_is_not_taken_for_one_that_is_gone(self):
         path = self.handoff / "jobs" / job_id(1) / "page"
@@ -1940,7 +2004,7 @@ class SlicedBridgeTests(BridgeTests):
     def setUp(self):
         super().setUp()
         self.dispatch = Path(self.tmp.name) / "handoff-root"
-        (self.dispatch / "dispatch/jobs").mkdir(parents=True)
+        self.in_hand_off(f"dispatch/jobs/{job_id(6)}/record.json")  # it stays
         no_gap = mock.patch.object(archive, "DEFAULT_SLICE_GAP_SECS", 0)
         no_gap.start()
         self.addCleanup(no_gap.stop)
@@ -2137,13 +2201,6 @@ class SlicedBridgeTests(BridgeTests):
         again.mkdir()
         (again / "record.json").write_text("{}")
 
-    def refused(self, *said, argv=None):
-        code, _, errors = run(argv or self.argv(*self.APPLY))
-        self.assertEqual(code, 1)
-        for text in said:
-            self.assertIn(text, errors[-1]["error"])
-        self.assertFalse((self.batch / "receipts/bridge.json").exists())
-
     def test_a_journal_written_in_an_old_directory_moves_nothing(self):
         # The directory was there before the plan was made; its journal came after.
         (self.handoff / "jobs" / job_id(7)).mkdir()
@@ -2312,6 +2369,68 @@ class SlicedBridgeTests(BridgeTests):
                     self.finish()
                 self.tearDown()
                 self.setUp()
+
+    def test_a_root_replaced_by_an_empty_directory_stops_the_run(self):
+        # What a mount that is lost leaves: the directory it was mounted on.
+        for hold in (1, 2, 3, 4, "resume"):
+            for name in ("dispatch/jobs", "jobs", "results"):
+                with self.subTest(hold=hold, root=name):
+                    root = {"dispatch/jobs": self.dispatch / "dispatch/jobs", "jobs": self.handoff / "jobs",
+                            "results": self.results}[name]
+                    away = root.with_name("away")
+
+                    def lose():
+                        root.rename(away)
+                        root.mkdir()
+
+                    if hold == "resume":
+                        with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):
+                            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+                        lose()
+                        self.refused(str(root), "another directory")
+                        self.refused(str(root), "another directory", argv=BridgeTests.argv(self, *self.APPLY))
+                    else:
+                        with self.between_slices(lose, hold):
+                            self.refused(str(root), *(() if hold == 1 else ("another directory",)))
+                    root.rmdir()
+                    away.rename(root)
+                    self.finish()
+                self.tearDown()
+                self.setUp()
+
+    def test_a_hand_off_that_was_empty_from_the_start_is_not_believed(self):
+        # Job 6 stays, so the hand-off has its objects.
+        shutil.rmtree(self.dispatch / "dispatch/jobs" / job_id(6))
+        self.refused("dispatch/jobs is empty")
+        self.assertFalse((self.batch / "bridge-plan.json").exists())
+        (self.dispatch / "dispatch/jobs/.empty").touch()  # someone looked
+        self.finish()
+
+    def test_a_plan_without_its_roots_gets_them_when_it_is_resumed(self):
+        with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+            path = self.batch / "bridge-plan.json"
+            plan = json.loads(path.read_text())
+            roots = plan.pop("roots")
+            self.assertEqual(set(roots), {str(self.handoff / "jobs"), str(self.results),
+                                          str(self.dispatch / "dispatch/jobs")})
+            path.write_text(json.dumps(plan))
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        self.assertEqual(json.loads(path.read_text())["roots"], roots)
+        self.finish()
+
+    def test_a_file_on_another_device_is_not_the_one_that_was_read(self):
+        # Another file system can have a file with the same inode, size and time.
+        real, page = archive.mark_of, self.handoff / "jobs" / job_id(1) / "page"
+        planned = []
+
+        def mark(path):
+            found = real(path)
+            return (found[0] + 1, *found[1:]) if planned and path == page else found
+
+        with mock.patch.object(archive, "mark_of", mark), self.between_slices(lambda: planned.append(1), 1):
+            self.refused("nothing was moved, run the step again", str(page))
+        self.assertFalse((self.batch / "bridge-plan.json").exists())
 
     def test_an_output_that_was_not_planned_stops_every_slice(self):
         for hold in (1, 2, 3, 4):
