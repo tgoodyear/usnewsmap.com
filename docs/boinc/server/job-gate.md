@@ -123,9 +123,9 @@ usnm-boinc-step --env prod --target bridge --step recall --wait-mins 15 \
 
 With `RECALL_IN_PROGRESS=1` a computer that has the task may still finish it, and nothing uses the result: BOINC tells it to stop only with `send_result_abort` in the project's `config.xml`, which this project does not set. What the option saves is the further attempts on other computers.
 
-A unit with a good result is always left, and so is one a computer took after the list was read, unless `RECALL_IN_PROGRESS=1`. The version is checked again as the unit is cancelled. These lines say `"action":"left"`. If the run stops part way, run it again: cancelled units are no longer open.
+A unit with a good result is always left, and so is one a computer took after the list was read, unless `RECALL_IN_PROGRESS=1`. The version, and that the unit is still open, are checked again as it is cancelled. These lines say `"action":"left"`. If the run stops part way, run it again: cancelled units are no longer open.
 
-BOINC can send a unit assigned to one host at the moment it is cancelled. Five seconds after the last cancel the command looks at the cancelled units again, names any that were sent under `sent_as_cancelled` in the summary, and fails. They stay cancelled.
+BOINC can send a unit assigned to one host at the moment it is cancelled. Five seconds after the last cancel the command looks at the cancelled units again, names any with a result made since its cancel, even one already back, under `sent_as_cancelled` in the summary, and fails. They stay cancelled.
 
 Afterwards the collect step finds the cancelled units as it finds any other:
 
