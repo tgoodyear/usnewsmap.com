@@ -180,7 +180,8 @@ case "$1" in
     if [ "$n" -gt 0 ]; then
       echo $((n - 1)) > "$FAKE_LOG.job"
       [ "$n" -gt 1 ] || echo "started tick ended" >> "$FAKE_LOG"
-      echo 77
+      # With FAKE_JOB_CHANGES every look finds another tick's job, as when they run back to back.
+      if [ -n "$FAKE_JOB_CHANGES" ]; then echo $((77 + n)); else echo 77; fi
     else echo; fi ;;
   start)
     [ -z "$FAKE_START_FAILS" ] || exit 1
@@ -397,6 +398,12 @@ class HeldArchive(unittest.TestCase):
         done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", SECONDS="52",
                                 FAKE_JOB_LOOKS="1000")
         self.assert_ended_on_budget(done, ["pause", "dispatch", "resume", "bridge"])
+
+    def test_alongside_a_later_tick_is_not_waited_out_as_the_started_one(self):
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", "--max-batches", "2",
+                                SECONDS="30", FAKE_JOB_LOOKS="1000", FAKE_JOB_CHANGES="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"] * 2)
 
     def test_alongside_the_controller_ticks_through_the_closing_dry_run(self):
         batch = ["pause", "dispatch", "resume", "bridge"]

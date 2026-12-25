@@ -671,12 +671,14 @@ pre_batch_tick() {
 # Its systemd job is there from the moment it is queued, also before the unit shows as activating.
 # Returns early once the budget can't cover another batch (the caller then ends the run).
 join_started_tick() {
-  local allowed until job
+  local allowed until job first=""
   allowed=$(wait_secs)
   until=$((SECONDS + allowed))
   while :; do
     job=$(systemctl show -p Job --value "$UNIT.service") || die "could not ask systemd about the $UNIT tick"
     if [ -z "$job" ] || [ "$job" = 0 ]; then break; fi
+    # Another job is a later tick, so the one first seen has ended.
+    [ "$job" = "${first:=$job}" ] || break
     if over_budget; then return 0; fi
     [ $SECONDS -lt $until ] || die "the tick started after the last batch is still running after $allowed seconds"
     sleep 1
