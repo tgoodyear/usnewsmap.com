@@ -158,6 +158,14 @@ pub async fn step_with<R: Runner>(
     };
     let (decision, unsent, done) = match work.await {
         Ok(decided) => decided,
+        Err(error) if error.is::<live::Stopping>() => {
+            jobs::put_back(db, &job).await?;
+            tracing::info!(
+                plan = job.plan,
+                "stopping: refill job left to the next worker"
+            );
+            return Ok(Step::PutBack);
+        }
         Err(error) => {
             tracing::warn!(
                 plan = job.plan,

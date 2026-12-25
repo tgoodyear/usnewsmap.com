@@ -1160,7 +1160,10 @@ async fn pg_controller_a_stop_ends_the_wait_for_a_lock() {
         return;
     };
     let refill = bench.config.plans[0].refill.as_ref().unwrap();
-    for path in [&refill.tick_lock, &refill.admission_lock] {
+    for (path, column) in [
+        (&refill.tick_lock, "tick_lock_secs"),
+        (&refill.admission_lock, "admission_secs"),
+    ] {
         let open = || {
             let mut open = std::fs::OpenOptions::new();
             open.append(true).create(true).open(path).unwrap()
@@ -1179,8 +1182,22 @@ async fn pg_controller_a_stop_ends_the_wait_for_a_lock() {
         drop(held);
         // The ended wait keeps nothing.
         open().try_lock().unwrap();
+        // How long it lasted is kept, and the job has not failed and may be taken at once.
+        let waited: f64 = bench
+            .one(&format!(
+                "SELECT {column}::float8 FROM usnm_controller.refill_holds WHERE plan=$1
+                 ORDER BY id DESC LIMIT 1"
+            ))
+            .await;
+        assert!(waited >= 0.2, "{column}: {waited}");
+        let left: bool = bench
+            .one(
+                "SELECT state = 'queued' AND failures = 0 AND not_before <= now()
+                 FROM usnm_controller.jobs WHERE plan=$1",
+            )
+            .await;
+        assert!(left);
         bench.stopping.set(false);
-        bench.expire().await;
     }
     assert_eq!(bench.step("w2").await, Step::Decided(Decision::Refilled));
     bench.all_done(1..=5, "").await;

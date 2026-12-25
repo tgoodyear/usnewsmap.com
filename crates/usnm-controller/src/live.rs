@@ -525,18 +525,19 @@ impl<'a, R: Runner> Worker<'a, R> {
         let from = Instant::now();
         let ticks = self
             .while_going(tick_lock(&refill.tick_lock, TICK_LOCK_WAIT))
-            .await?;
+            .await;
+        // Also when the wait was ended.
         waits.tick_lock = Some(from.elapsed().as_secs_f64());
         // Another holder at work is no failure, and nothing was begun: the next job tries again.
-        let Some(ticks) = ticks else {
+        let Some(ticks) = ticks? else {
             return Ok(Hold::Nothing("tick_lock_busy"));
         };
         self.go()?;
         let from = Instant::now();
         let wait = Admission::acquire(&refill.admission_lock, refill.priority, ADMISSION_WAIT);
-        let admission = self.while_going(wait).await?;
+        let admission = self.while_going(wait).await;
         waits.admission = Some(from.elapsed().as_secs_f64());
-        let Some(admission) = admission else {
+        let Some(admission) = admission? else {
             return Ok(Hold::Nothing("admission_busy"));
         };
         self.runner
