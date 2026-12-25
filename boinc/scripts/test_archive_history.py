@@ -980,6 +980,98 @@ class OnpremDispatchTests(OnpremMixin, DispatchTests):
     """Every dispatch test of the Azure container, on the root over the step runner."""
 
 
+class OnpremBulkDispatchTests(OnpremMixin, DispatchTests):
+    """The dispatch step takes many jobs to a request: what a stop or a changed object leaves."""
+
+    def record_jobs(self):
+        return {name.split("/")[2] for name in self.disk.files()
+                if name.startswith("dispatch/jobs/") and name.endswith("/record.json")}
+
+    def manifest(self):
+        return json.loads((self.archive_dir / "batches/0001/manifest.json").read_text())
+
+    def test_a_stop_in_the_bulk_delete_leaves_each_job_its_record_and_resumes(self):
+        self.disk.fail_deletes_after = 1
+        while self.apply(pages=3)[0] != 0:
+            here = self.disk.files()
+            archived = self.archive_dir / "batches/0001/handoff"
+            for blob in self.manifest()["blobs"]:
+                # Nothing is gone that the archive does not hold, and a job that lost a blob but
+                # not all of them still has its record.
+                if blob["name"] in here:
+                    continue
+                self.assertEqual((archived / blob["name"]).stat().st_size, blob["size"])
+                job = archive.JOB_BLOB.fullmatch(blob["name"])[1]
+                left = [name for name in here if archive.JOB_BLOB.fullmatch(name)
+                        and archive.JOB_BLOB.fullmatch(name)[1] == job]
+                self.assertTrue(not left or job in self.record_jobs(), left)
+            self.disk.fail_deletes_after += 1
+            self.assertLess(self.disk.fail_deletes_after, 200)
+        self.assertGreater(self.disk.fail_deletes_after, 3)
+        self.assertFalse(set(self.manifest()["jobs"]) & self.record_jobs())
+
+    def test_an_object_changed_before_it_is_read_deletes_nothing_of_the_group(self):
+        real = self.disk.box.get_many
+
+        def changed(items):
+            path = self.disk.root / sorted(name for name, _ in items)[-1]
+            data = path.read_bytes()
+            path.unlink()
+            path.write_bytes(data)
+            return real(items)
+
+        before = set(self.disk.files())
+        with mock.patch.object(self.disk.box, "get_many", changed):
+            code, _, errors = self.apply(pages=3)
+        self.assertEqual(code, 1, errors)
+        self.assertEqual(set(self.disk.files()), before)
+
+    def test_the_groups_do_not_change_the_result(self):
+        with mock.patch.object(archive, "GROUP_BLOBS", 1):
+            code, receipt, _ = self.apply(pages=3)
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse(set(self.manifest()["jobs"]) & self.record_jobs())
+
+
+class JobGroupsTests(unittest.TestCase):
+    def test_whole_jobs_within_both_bounds(self):
+        jobs = [["a1", "a2"], ["b1"], ["c1", "c2", "c3", "c4"], ["d1"]]
+        planned = {name: {"size": 10} for names in jobs for name in names}
+        self.assertEqual(list(archive.job_groups(jobs, planned)), [jobs])
+        with mock.patch.object(archive, "GROUP_BLOBS", 3):
+            self.assertEqual(list(archive.job_groups(jobs, planned)), [jobs[:2], jobs[2:3], jobs[3:]])
+        with mock.patch.object(archive, "GROUP_BYTES", 30):
+            self.assertEqual(list(archive.job_groups(jobs, planned)), [jobs[:2], jobs[2:3], jobs[3:]])
+        self.assertEqual(list(archive.job_groups([], {})), [])
+
+
+class MoveTests(unittest.TestCase):
+    """move() reads a hard-linked file once, and a copy back from the archive."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.source, self.target = Path(folder.name) / "source", Path(folder.name) / "archive/target"
+        self.source.write_bytes(b"page")
+        self.entry = {"size": 4, "sha256": hashlib.sha256(b"page").hexdigest()}
+
+    def test_a_hard_link_is_hashed_once(self):
+        with mock.patch.object(archive, "sha256_file", side_effect=archive.sha256_file) as hashed:
+            archive.move(self.source, self.target, self.entry)
+        self.assertEqual(hashed.call_count, 1)
+        self.assertEqual(self.target.read_bytes(), b"page")
+        self.assertFalse(self.source.exists())
+
+    def test_a_damaged_copy_keeps_the_source(self):
+        def damaged(source, target):
+            target.write_bytes(b"pag3")
+
+        with mock.patch.object(archive.os, "link", side_effect=OSError(18, "cross-device")), \
+                mock.patch.object(archive, "copy_atomic", damaged), self.assertRaises(archive.Refused):
+            archive.move(self.source, self.target, self.entry)
+        self.assertEqual(self.source.read_bytes(), b"page")
+
+
 class OnpremScopedDispatchTests(OnpremMixin, DispatchTests):
     """The same with the plan's own lock record, as plans that tick side by side have."""
 
