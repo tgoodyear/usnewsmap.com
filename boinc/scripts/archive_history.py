@@ -510,12 +510,16 @@ def in_parallel(function, items, workers=REQUESTS):
     errors = []
     results = [None] * len(items)
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        index = {pool.submit(function, item): i for i, item in enumerate(items)}
-        for future in concurrent.futures.as_completed(index):
-            try:
-                results[index[future]] = future.result()
-            except Exception as error:  # every worker finishes; the first failure is raised
-                errors.append(error)
+        try:
+            index = {pool.submit(function, item): i for i, item in enumerate(items)}
+            for future in concurrent.futures.as_completed(index):
+                try:
+                    results[index[future]] = future.result()
+                except Exception as error:  # every worker finishes; the first failure is raised
+                    errors.append(error)
+        except BaseException:  # a stop: finish what has started, drop the rest, let the locks go
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
     if errors:
         raise errors[0]
     return results

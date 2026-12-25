@@ -1088,6 +1088,37 @@ class JobGroupsTests(unittest.TestCase):
         self.assertEqual(list(archive.job_groups([], {})), [])
 
 
+class InParallelTests(unittest.TestCase):
+    def test_a_stop_drops_the_queued_work(self):
+        started, release = [], threading.Event()
+
+        def work(item):
+            started.append(item)
+            release.wait(10)
+
+        def stop(_futures):
+            # The stop reaches the main thread; the running workers end a moment later.
+            threading.Timer(0.2, release.set).start()
+            raise KeyboardInterrupt
+
+        with mock.patch.object(archive.concurrent.futures, "as_completed", stop):
+            with self.assertRaises(KeyboardInterrupt):
+                archive.in_parallel(work, list(range(500)), 2)
+        self.assertLessEqual(len(started), 2)
+
+    def test_a_failure_still_lets_every_item_finish(self):
+        done = []
+
+        def work(item):
+            if item == 0:
+                raise ValueError("first")
+            done.append(item)
+
+        with self.assertRaisesRegex(ValueError, "first"):
+            archive.in_parallel(work, list(range(20)), 2)
+        self.assertEqual(sorted(done), list(range(1, 20)))
+
+
 class MoveTests(unittest.TestCase):
     """move() reads the archived file back, linked or copied, before the source goes."""
 
