@@ -615,7 +615,7 @@ test("the letter key marks the letters in question, with their equivalents, and 
   assert.match(appJs, /e\.key === "k" \|\| e\.key === "K"\) toggleKey\(\)/);
   assert.match(appJs, /setAttribute\("aria-expanded"/);
   assert.match(appJs, /JSON\.stringify\(\{ task: task\.id, choice, display: DISPLAY, font: fontState\(task\), names_shown: namesState\(task\) \}\)/);
-  assert.match(appJs, /const DISPLAY = 3;/);
+  assert.match(appJs, /const DISPLAY = 4;/);
   // a ligature's entry ("ct") is marked when any of its letters is in question
   assert.match(appJs, /hot\.has\(el\.dataset\.g\) \|\| letters\(el\.dataset\.g\)\.some\(\(l\) => hot\.has\(l\)\)/);
   // a key may only name a bundled typeface, its map's or else the language's glyph_font

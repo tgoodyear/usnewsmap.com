@@ -49,7 +49,9 @@ const counted = new Set(); // words answered on this page, so a changed answer i
 // Sent with every answer. The Worker refuses answers to a word marked confusable_display from a page older than this: an
 // already-open tab has the old stylesheet and font, and would send answers about letters it draws alike (worker.mjs, DISPLAY_REVISION).
 // Revision 2 draws a gutter task's leaning line (line.x1); the Worker refuses answers to such a task from an older page.
-const DISPLAY = 3;
+// Revision 4 shows an included reading pick's own question and rules (asksOwn). It is also sent with each request for a task,
+// so an older page is not served a whole-line check on the English page.
+const DISPLAY = 4;
 const SUGGEST_MAX = 200;
 const NOTE_MAX = 1000;
 
@@ -1137,7 +1139,7 @@ async function fetchNext(also = []) {
     if (stale) throw new Error("This page is out of date.");
     await new Promise((ok) => drained.push(ok));
   }
-  const q = new URLSearchParams({ lang });
+  const q = new URLSearchParams({ lang, display: DISPLAY });
   if (mixing()) q.set("mix", "1");
   if (paper) q.set("paper", paper);
   const skip = [...new Set([...also, ...pending.map((p) => p.id), ...skipped.slice().reverse()])].slice(0, SKIP_MAX);
