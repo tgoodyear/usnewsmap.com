@@ -314,8 +314,10 @@ pub fn cuts_from_profile(profile: &[f64]) -> Vec<(usize, usize)> {
         }
         i = j;
     }
-    // Gutters nearer to each other than about 0.4% of the width are one (a
-    // broken rule's two sides, say), cut midway between the outer two.
+    // Gutters whose centres are within about 0.4% of the width are one, cut
+    // midway between the outer two. The ink between them is narrower than a
+    // letter over most of the page height, so it is what is left of a printed
+    // rule, not text. On the 80 test scans it was 1 to 11 px wide.
     let near = 2 * ((MIN_GUTTER * w as f64) as usize / 2 + 1);
     let mut edges = vec![0];
     edges.extend(

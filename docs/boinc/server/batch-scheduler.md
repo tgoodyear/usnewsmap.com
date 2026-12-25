@@ -480,7 +480,7 @@ Deploy order. A bridge record is `deny_unknown_fields`, so every `usnm-boinc` th
 
 Before a config sets the key:
 
-- the plan's image carries a worker that knows `engine.column_cut`, released as in [app release](../apps/app-release.md), and `column_cut_app_version` names that release. An older worker refuses the job's `request.json`, so every result fails;
+- the plan's image carries a worker that knows `engine.column_cut`, released as in [app release](../apps/app-release.md), and `column_cut_app_version` names that release. An older worker refuses the job's `request.json`, so every result fails. Name the first release whose worker has the tilt step ([on-prem OCR](../../operations/onprem-ocr.md#column-cut-before-the-read)), not the first that knows the field: an earlier cutter accepts the same job and cuts tilted pages worse. If a plan has already run with the earlier cutter, let its outstanding jobs finish or cancel them before the change, and pin replays and bundles to the new release's image. A cut result with a gutter list or `none` but no `column_cut_slope` came from the earlier cutter;
 - the bridge image on the BOINC host accepts `HANDOFF_COLUMN_CUT`. An older one passes no `--column-cut`, so its jobs would be read whole; check one exported record for `"column_cut": true` before letting the plan run;
 - the plan's hosts have gold evidence for the image's scope ("Gold onboarding" above), as for any new image.
 
