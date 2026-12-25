@@ -309,13 +309,26 @@ async fn count_results(
 /// check and the insert, as this commits. That needs the host to have regained a runtime
 /// within the same moment, after its row said it had none. The caller looks again afterwards.
 async fn cancel_workunit(c: &Config, workunit: &str) -> anyhow::Result<bool> {
-    cancelled(&query(c, &cancel_sql(workunit, false)?).await?)
+    cancelled(&query(c, &cancel_sql(workunit, false, None)?).await?)
 }
 
-/// The transaction of `cancel_workunit`. With `held` it also takes a unit a client holds, whose
-/// result the scheduler then tells the client to abort; one that has succeeded it never takes.
-pub(crate) fn cancel_sql(workunit: &str, held: bool) -> anyhow::Result<String> {
+/// The transaction of `cancel_workunit`. With `held` it also takes a unit a client holds; one
+/// that has succeeded it never takes. With `version` it takes only a unit pinned to that app
+/// version, or an unpinned one no client holds with another.
+pub(crate) fn cancel_sql(
+    workunit: &str,
+    held: bool,
+    version: Option<u32>,
+) -> anyhow::Result<String> {
     checked_workunit(workunit)?;
+    let of_version = version.map_or(String::new(), |v| {
+        format!(
+            " AND (w.app_version_num={v} OR (w.app_version_num=0 AND NOT EXISTS \
+             (SELECT 1 FROM result h LEFT JOIN app_version v ON v.id=h.app_version_id \
+              WHERE h.workunitid=w.id AND h.server_state={SERVER_STATE_IN_PROGRESS} \
+              AND (v.version_num IS NULL OR v.version_num<>{v}))))"
+        )
+    });
     let in_progress = if held {
         String::new()
     } else {
@@ -328,7 +341,7 @@ pub(crate) fn cancel_sql(workunit: &str, held: bool) -> anyhow::Result<String> {
          UPDATE workunit w SET w.error_mask=w.error_mask|{WU_ERROR_CANCELLED}, \
            w.transition_time=UNIX_TIMESTAMP() WHERE w.name='{workunit}' AND NOT EXISTS \
            (SELECT 1 FROM result q WHERE q.workunitid=w.id AND ({in_progress}\
-            (q.server_state={SERVER_STATE_OVER} AND q.outcome={OUTCOME_SUCCESS}))); \
+            (q.server_state={SERVER_STATE_OVER} AND q.outcome={OUTCOME_SUCCESS}))){of_version}; \
          SELECT ROW_COUNT(); \
          UPDATE result r JOIN workunit w ON w.id=r.workunitid \
            SET r.server_state={SERVER_STATE_OVER}, r.outcome={OUTCOME_DIDNT_NEED} \

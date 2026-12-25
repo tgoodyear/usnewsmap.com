@@ -775,6 +775,31 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(len(self.fake.jobs), 4)
         self.assertEqual(len({row["job"]["id"] for row in self.fake.rows}), 4)
 
+    def test_jobs_the_server_refused_are_submitted_last_and_the_oldest_refusal_first(self):
+        # docs/boinc/server/job-gate.md: a refused job stays reserved. Four of them at the front of
+        # the plan must not take every place of every tick.
+        self.config["pages"] = self.config["pages"][:5]
+        self.config.update(batch_size=1, max_pending=1)
+        self.fake.rows = [record(page["page"], n) for n, page in enumerate(self.config["pages"], 1)]
+        jobs = [row["job"]["id"] for row in self.fake.rows]
+        clock = iter(range(10, 60))
+
+        def submit(job_id):
+            self.fake.actions.append(("submit", job_id))
+            if job_id in jobs[:4]:
+                self.fake.jobs[job_id] = {"stage": "reserved", "spool": None,
+                                          "refused_at": f"2026-12-21T10:00:{next(clock)}+00:00"}
+            else:
+                self.fake.jobs[job_id] = {"stage": "published", "spool": None}
+                self.fake.rows[4]["stage"] = "published"
+
+        with patch.object(self.fake, "submit", submit):
+            for _ in range(7):
+                self.tick()
+        sent = [job for action, job in self.fake.actions if action == "submit"]
+        self.assertEqual(sent[:5], jobs)
+        self.assertEqual(sent[5:], jobs[:2])
+
     def test_uncertain_submission_never_resubmits_or_allocates(self):
         self.fake.crash_submit = True
         with self.assertRaises(RuntimeError):

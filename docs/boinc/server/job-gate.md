@@ -32,7 +32,7 @@ To turn it off, remove the lines. Records written in the meantime keep the field
 
 ## Kinds CI does not cover
 
-CI gives each released worker a new job of each kind it is sent ([New jobs in released workers](../apps/app-release.md#new-jobs-in-released-workers-2600)), from the list in `boinc/project/served-ocr-workers.json`. With `USNM_REFUSE_UNTESTED_KINDS=1` a submit works out the job's kind and refuses it when the list does not have that kind for the job's worker version. A job with no pinned version could go to any page worker, so every page worker listed must have its kind.
+CI gives each released worker a new job of each kind it is sent ([New jobs in released workers](../apps/app-release.md#new-jobs-in-released-workers-2600)), from the list in `boinc/project/served-ocr-workers.json`. With `USNM_REFUSE_UNTESTED_KINDS=1` a submit works out the job's kind and refuses it when the list does not have that kind for the job's worker version. A job with no pinned version could go to any page worker, so every page worker listed must have its kind. The check knows only the list, not what is registered in BOINC: a version must be on the list before it is released, and stay on it until it can no longer be sent.
 
 The kinds are `page`, `page-score` (a score whose exact and legacy readings give two ids), `retry`, `bundle`, `page-column-cut`, `retry-column-cut`, `bundle-column-cut`, `lines`, `lines-ghn`, `lines-words` and `lines-retry`. The language, model profile and time limit of a job are not part of its kind.
 
@@ -41,7 +41,7 @@ A refused job:
 - has no workunit, and stays `reserved`, so nothing is lost and the page keeps its place;
 - is written to `gate/refused/<job id>.json` under the hand-off root, with its build, worker version, kind and reason;
 - is reported on the submit's stderr with the reason, and as `refused <job id>` on its stdout. The step still succeeds, so the rest of the plan's jobs go on;
-- is tried again by the plan's next submit. Once the list covers its kind, or the setting is off, it is sent and its file is removed.
+- is tried again by a later submit of its plan: the inventory reports when it was refused (`refused_at`), and a tick takes such jobs after all others, the one refused longest ago first, so they do not hold up the rest. Once the list covers its kind, or the setting is off, it is sent and its file is removed.
 
 A refused job still counts as pending for its plan, so many of them slow the plan's refill. List them with:
 
@@ -63,7 +63,7 @@ A pairing is one exporter build, one worker version and one kind of job. With `U
 | `open`    | Sends them all                                                               |
 | `stopped` | Sends none, until an operator sets the pairing again                         |
 
-A trial pairing opens by itself when 3 of its first workunits have a valid result, from at least two computers. If 24 have gone out and it has not opened, it waits for an operator. A bundle counts as one workunit.
+A trial pairing opens by itself when 3 of its first workunits have a valid result, from at least two computers. If 24 have gone out and it has not opened, it waits for an operator. A bundle counts as one workunit, and one in which any page failed does not count as a success: BOINC calls its result valid all the same.
 
 A job that is not sent is refused as an untested kind is: it stays `reserved`, its reason is in `gate/refused/`, and the plan's next submit tries it again. No page is lost when a pairing closes. With the setting on, a bundle holds pages of one build only. A job with no pinned version must pass for every page worker listed.
 
@@ -74,6 +74,8 @@ A job that is not sent is refused as an untested kind is: it stays `reserved`, i
 The first thing a submit step does, with the setting at `1` or `preview`, is read the results that came back. When the worker refused three different workunits of one pairing on two or more computers, the pairing is stopped at once, whether it was open or a trial. The same step then sends no more of its jobs. The stop never cancels anything: the jobs already out are cancelled with a [recall](#recall).
 
 BOINC stores a refusal as a client error (`outcome` 3) whose stderr ends with the worker's error, for example `Error: job identity mismatch`. Version 106 has no exit code of its own for it, so it is told apart by that text: the messages of the job file's own checks, listed as `REFUSALS` in `pairings.rs`. A crash, a timeout, a damaged download, a missing model file and an engine failure do not count. Nor do any number of refusals from one computer.
+
+Version 106 checks every page of a bundle before it starts, so one page it refuses fails the whole bundle and counts. A page that fails later, in the run, is only an error inside a valid result. That keeps a trial from opening, but does not stop a pairing that is already open.
 
 It reads the newest 300 refused results of the last two days. If the database can't be read, the step logs that and submits with the pairings as they were. A stop shows in the submit log, in `GATE_ACTION=list` and as refused jobs; nothing sends an alert yet.
 
@@ -113,13 +115,17 @@ usnm-boinc-step --env prod --target bridge --step recall --wait-mins 15 \
   --var RECALL_BUILD=<commit> --var RECALL_KIND=page --var RECALL_APP_VERSION=106
 # Cancel what no computer holds. All three filters are needed:
 … --var RECALL_APPLY=1
-# Cancel what computers hold as well; each is told to stop on its next request:
+# Cancel what computers hold as well:
 … --var RECALL_APPLY=1 --var RECALL_IN_PROGRESS=1
 ```
 
-`RECALL_BUILD=unrecorded` takes the jobs whose record has no build. A bundle is listed when any of its pages matches, and is cancelled whole. A unit that is not pinned to a version matches the versions computers hold it with, or any version while none does.
+`RECALL_BUILD=unrecorded` takes the jobs whose record has no build. A bundle is listed when any of its pages matches, and is cancelled whole. A unit that is not pinned to a version matches the version a computer holds it with. While none does it matches every version on the list that takes pages, since BOINC could send it to any of them.
 
-A unit with a good result is always left, and so is one a computer took after the list was read, unless `RECALL_IN_PROGRESS=1`. These lines say `"action":"left"`. If the run stops part way, run it again: cancelled units are no longer open.
+With `RECALL_IN_PROGRESS=1` a computer that has the task may still finish it, and nothing uses the result: BOINC tells it to stop only with `send_result_abort` in the project's `config.xml`, which this project does not set. What the option saves is the further attempts on other computers.
+
+A unit with a good result is always left, and so is one a computer took after the list was read, unless `RECALL_IN_PROGRESS=1`. The version is checked again as the unit is cancelled. These lines say `"action":"left"`. If the run stops part way, run it again: cancelled units are no longer open.
+
+BOINC can send a unit assigned to one host at the moment it is cancelled. Five seconds after the last cancel the command looks at the cancelled units again, names any that were sent under `sent_as_cancelled` in the summary, and fails. They stay cancelled.
 
 Afterwards the collect step finds the cancelled units as it finds any other:
 

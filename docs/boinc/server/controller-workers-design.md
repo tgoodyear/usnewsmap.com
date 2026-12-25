@@ -1,6 +1,6 @@
 # BOINC controller: from one tick to separate workers
 
-Status, 25 Dec 2026: stage 1 is built. Stage 2 is built as the crate [`usnm-controller`](../../../crates/README.md); the last section says how to install it. Of stage 0, the CI set (check 1), the exporter build on each job, the refusal of untested kinds of job for version 106 (part of check 2) the first batch (3), the pattern stop (4) and the recall command (6) are built: [job-gate.md](job-gate.md). All but the CI set and the recall are behind settings that are off by default, and a recall only lists until told to cancel. The rest is design only.
+Status, 25 Dec 2026: stage 1 is built. Stage 2 is built as the crate [`usnm-controller`](../../../crates/README.md); the last section says how to install it. Of stage 0, the CI set (check 1), the exporter build on each job, the refusal of untested kinds of job for version 106 (part of check 2), the first batch (3), the pattern stop (4) and the recall command (6) are built: [job-gate.md](job-gate.md). All but the CI set and the recall are behind settings that are off by default, and a recall only lists until told to cancel. The rest is design only.
 
 The scheduler and the workers are written in Rust. The Python tick gets no new duties: each stage moves one from it to the Rust controller, and the tick is deleted when it has none left.
 

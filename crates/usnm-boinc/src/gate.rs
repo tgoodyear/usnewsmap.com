@@ -31,16 +31,14 @@ struct Worker {
     app_version_num: u32,
     kinds: Vec<String>,
 }
+impl Worker {
+    fn takes_pages(&self) -> bool {
+        self.kinds.iter().any(|k| !k.starts_with("lines"))
+    }
+}
 #[derive(Debug, Deserialize)]
 struct Workers {
     workers: Vec<Worker>,
-}
-
-impl Worker {
-    /// Whether an unpinned page job could be sent to it.
-    fn reads_pages(&self) -> bool {
-        self.kinds.iter().any(|k| !k.starts_with("lines"))
-    }
 }
 
 fn workers() -> anyhow::Result<Vec<Worker>> {
@@ -76,8 +74,8 @@ pub fn kind(job: &Job, bundled: bool) -> anyhow::Result<&'static str> {
         let ghn = usnm_core::page_id::ghn_wire_lccn(&job.message.key()?.lccn).is_some();
         return Ok(match (retry, ghn) {
             (true, _) => "lines-retry",
-            (false, _) if job.engine.profile == LINE_WORDS_PROFILE => "lines-words",
             (false, true) => "lines-ghn",
+            (false, _) if job.engine.profile == LINE_WORDS_PROFILE => "lines-words",
             (false, false) => "lines",
         });
     }
@@ -97,13 +95,21 @@ pub fn kind(job: &Job, bundled: bool) -> anyhow::Result<&'static str> {
     })
 }
 
+/// Whether a job with no pinned version can go to worker `version`: a listed one that takes
+/// pages. Line jobs are always pinned.
+pub(crate) fn takes_unpinned(version: u32) -> anyhow::Result<bool> {
+    Ok(workers()?
+        .iter()
+        .any(|w| w.app_version_num == version && w.takes_pages()))
+}
+
 /// Why CI does not cover jobs of `kind` on worker `version`, or `None` when it does. A job
 /// without a pinned version goes to any page worker, so every one listed must cover it.
 pub fn untested(kind: &str, version: Option<u32>) -> anyhow::Result<Option<String>> {
     let workers = workers()?;
     let has = |w: &Worker| w.kinds.iter().any(|k| k == kind);
     let Some(version) = version else {
-        let mut pages = workers.iter().filter(|w| w.reads_pages()).peekable();
+        let mut pages = workers.iter().filter(|w| w.takes_pages()).peekable();
         ensure!(pages.peek().is_some(), "no released page worker is listed");
         return Ok(pages.find(|w| !has(w)).map(|w| {
             format!(
@@ -231,7 +237,7 @@ pub(crate) fn refuse(
 /// [`refuse`] for the pairing of a whole bundle, `workunit`: its pages are refused together.
 pub(crate) fn refuse_bundle(
     root: &Path,
-    records: &[&Record],
+    records: &[Record],
     workunit: &str,
     version: u32,
     settings: Settings,
@@ -241,7 +247,8 @@ pub(crate) fn refuse_bundle(
     }
     let preview = settings.pairings == Mode::Preview;
     let version = Some(version);
-    let Some(reason) = pairings::closed(root, records, workunit, version, true, preview)? else {
+    let pages: Vec<&Record> = records.iter().collect();
+    let Some(reason) = pairings::closed(root, &pages, workunit, version, true, preview)? else {
         return Ok(false);
     };
     if preview {
@@ -422,6 +429,8 @@ mod tests {
             assert_eq!(untested(kind, None).unwrap(), None, "{kind}");
         }
         assert_eq!(untested("lines", Some(108)).unwrap(), None);
+        assert!(takes_unpinned(106).unwrap());
+        assert!(!takes_unpinned(108).unwrap() && !takes_unpinned(999).unwrap());
         for (kind, version) in [
             ("page", Some(108)),
             ("lines", Some(106)),

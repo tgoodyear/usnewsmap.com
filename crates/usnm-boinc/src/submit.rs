@@ -515,13 +515,6 @@ async fn submit_unit(
     if let Some(retry) = &record.retry {
         check_retry_app(retry, native_unit, target_host, pin)?;
     }
-    if !native_unit {
-        let version = record.retry.as_ref().map(|r| r.app_version_num).or(pin);
-        let settings = crate::gate::Settings::from_env()?;
-        if crate::gate::refuse(root, &record, version, false, settings)? {
-            return Ok(());
-        }
-    }
     ensure!(
         record.job.lines.is_none() || is_retry || pin.is_some(),
         "a line job needs --app-version-num, the usnm_ocr version whose worker reads line jobs"
@@ -553,11 +546,18 @@ async fn submit_unit(
             "targeted work requires an explicitly enabled <enable_assignment>1</enable_assignment>"
         );
     }
-    let expected = record.queued()?;
     ensure!(
         !is_retry || native.is_some(),
         "retry submission requires native state and curated store for lease-bound revalidation"
     );
+    if !native_unit {
+        let version = record.retry.as_ref().map(|r| r.app_version_num).or(pin);
+        let settings = crate::gate::Settings::from_env()?;
+        if crate::gate::refuse(root, &record, version, false, settings)? {
+            return Ok(());
+        }
+    }
+    let expected = record.queued()?;
     let input = dir(root, id)?;
     let job: usnm_ocr_contract::boinc::Job = serde_json::from_slice(&read(
         &input.join("request.json"),

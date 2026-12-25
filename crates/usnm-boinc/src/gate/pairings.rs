@@ -140,7 +140,7 @@ pub enum State {
 pub struct Sent {
     /// Unix seconds.
     pub at: i64,
-    /// BOINC failed or cancelled it for good.
+    /// BOINC failed or cancelled it for good, or pages of the bundle failed.
     #[serde(default)]
     pub failed: bool,
     /// Computers whose result of it was accepted.
@@ -158,7 +158,7 @@ impl Sent {
 pub struct Entry {
     pub pairing: Pairing,
     pub state: State,
-    /// A refusal from before this (Unix seconds) does not count: when an operator set the
+    /// A refusal from this second (Unix time) or before does not count: when an operator set the
     /// pairing, or when it was first seen.
     pub since: i64,
     pub why: String,
@@ -262,7 +262,7 @@ fn of_unit(
         Some(version) => vec![version],
         None => workers()?
             .iter()
-            .filter(|w| w.reads_pages())
+            .filter(|w| w.takes_pages())
             .map(|w| w.app_version_num)
             .collect(),
     };
@@ -397,13 +397,15 @@ fn refused_sql(from: i64) -> String {
          FROM result r JOIN app a ON a.id=r.appid JOIN workunit w ON w.id=r.workunitid \
          JOIN app_version v ON v.id=r.app_version_id \
          WHERE a.name='usnm_ocr' AND r.server_state=5 AND r.outcome=3 \
-         AND r.received_time>={from} AND ({}) ORDER BY r.id DESC LIMIT {MAX_ROWS}",
+         AND r.received_time>={from} AND ({}) ORDER BY r.received_time DESC, r.id DESC LIMIT {MAX_ROWS}",
         says.join(" OR ")
     )
 }
 
-/// Whether each first-batch workunit failed for good, and `host:version` of its good results.
-fn first_batch_sql(names: &BTreeSet<&String>) -> anyhow::Result<String> {
+/// Whether each first-batch workunit is of no use as a proof, and `host:version` of its good
+/// results. A bundle returns a valid result even when its pages failed, and its stderr has a
+/// `page <id> failed: <why>` line for each (`bundle::work`): one with such a line is no proof.
+fn first_batch_sql(names: &[&String]) -> anyhow::Result<String> {
     ensure!(
         names
             .iter()
@@ -411,9 +413,13 @@ fn first_batch_sql(names: &BTreeSet<&String>) -> anyhow::Result<String> {
         "invalid workunit name in the pairings"
     );
     let names: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+    let good = "r.server_state=5 AND r.outcome=1 AND r.validate_state=1";
+    let pages_failed = "LEFT(w.name,10)='usnm_ocrb_' \
+         AND COALESCE(r.stderr_out LIKE '%page % failed: %',0)";
     Ok(format!(
-        "SELECT w.name, w.error_mask<>0, COALESCE(GROUP_CONCAT(DISTINCT CASE \
-         WHEN r.server_state=5 AND r.outcome=1 AND r.validate_state=1 \
+        "SELECT w.name, w.error_mask<>0 OR MAX(CASE WHEN {good} AND {pages_failed} \
+         THEN 1 ELSE 0 END)=1, COALESCE(GROUP_CONCAT(DISTINCT CASE \
+         WHEN {good} AND NOT ({pages_failed}) \
          THEN CONCAT(r.hostid,':',v.version_num) END),'') \
          FROM workunit w LEFT JOIN result r ON r.workunitid=w.id \
          LEFT JOIN app_version v ON v.id=r.app_version_id \
@@ -498,8 +504,9 @@ where
         .flat_map(|e| e.first_batch.keys())
         .collect();
     let mut known: BTreeMap<String, Back> = BTreeMap::new();
-    if !names.is_empty() {
-        for line in query(first_batch_sql(&names)?).await?.lines() {
+    let names: Vec<&String> = names.into_iter().collect();
+    for names in names.chunks(crate::recall::NAMES_PER_QUERY) {
+        for line in query(first_batch_sql(names)?).await?.lines() {
             known.extend([back(line)?]);
         }
     }
@@ -514,7 +521,7 @@ where
     for refusal in refusals {
         let at = place(&mut entries, refusal.pairing, now - WINDOW_SECS);
         let entry = &mut entries[at];
-        if entry.state != State::Stopped && refusal.at >= entry.since {
+        if entry.state != State::Stopped && refusal.at > entry.since {
             let hosts = entry.refused.entry(refusal.workunit).or_default();
             hosts.insert(refusal.host);
         }
@@ -549,7 +556,7 @@ mod tests {
     use super::super::{refused as refused_jobs, Mode, Settings};
     use super::*;
     use crate::{
-        bundle::submit::{submit, tests::Server},
+        bundle::submit::{submit, submit_units_with, tests::Server},
         Stage,
     };
 
@@ -586,17 +593,22 @@ mod tests {
         entry.map(|e| e.state)
     }
 
-    /// A row of [`refused_sql`].
-    fn failed(workunit: &str, host: u64, stderr: &str) -> String {
+    /// A row of [`refused_sql`], received at `at`.
+    fn failed_at(at: i64, workunit: &str, host: u64, stderr: &str) -> String {
         let hex: String = stderr.bytes().map(|b| format!("{b:02X}")).collect();
-        format!("{workunit}\t{host}\t106\t{}\t{hex}\n", now())
+        format!("{workunit}\t{host}\t106\t{at}\t{hex}\n")
+    }
+
+    /// [`failed_at`] after everything the test did before.
+    fn failed(workunit: &str, host: u64, stderr: &str) -> String {
+        failed_at(now() + 1, workunit, host, stderr)
     }
 
     async fn see(s: &Server, first_batch: &str, refused: &str) -> Vec<Entry> {
         observe(&s.root, async |sql: String| {
-            Ok(match sql.contains("stderr_out") {
-                true => refused.to_owned(),
-                false => first_batch.to_owned(),
+            Ok(match sql.contains("w.error_mask") {
+                true => first_batch.to_owned(),
+                false => refused.to_owned(),
             })
         })
         .await
@@ -771,11 +783,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pairing_stopped_after_the_plan_makes_no_bundle() {
+        let (s, ids) = Server::new(&[1, 2]);
+        set(&s.root, pairing(UNRECORDED, "bundle"), State::Open).unwrap();
+        let _on = Settings::for_test(on());
+        let stopped_first = |root: &Path| {
+            set(root, pairing(UNRECORDED, "bundle"), State::Stopped)?;
+            Lock::take(root)
+        };
+        let out = submit_units_with(
+            &s.root,
+            &s.project,
+            std::slice::from_ref(&ids),
+            Some(106),
+            1,
+            stopped_first,
+        )
+        .await
+        .unwrap();
+        assert!(out.error.is_none() && out.units[0].bundles.is_empty());
+        assert!(s.calls().is_empty());
+        assert_eq!(refused_jobs(&s.root).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_bundle_with_failed_pages_is_no_proof() {
+        let name = "usnm_ocrb_x".to_owned();
+        let sql = first_batch_sql(&[&name]).unwrap();
+        assert!(sql.contains("LIKE '%page % failed: %'"));
+        // What the worker writes for a page that failed, which the query looks for.
+        let work = include_str!("../bundle/work.rs");
+        assert!(work.contains("\"page {} failed: {}\""));
+        let (_, back) = back("usnm_ocrb_x\t1\t").unwrap();
+        assert!(back.failed && back.good.is_empty());
+    }
+
+    #[tokio::test]
     async fn one_bad_computer_or_one_bad_job_stops_nothing() {
         let (s, ids) = Server::new(&[1, 2, 3]);
         let page = pairing(UNRECORDED, "page");
-        set(&s.root, page.clone(), State::Open).unwrap();
+        let mut opened = set(&s.root, page.clone(), State::Open).unwrap();
+        opened.since -= 60;
+        store(&s.root, &[opened]).unwrap();
         let wu = |n: usize| format!("usnm_{}", ids[n]);
+        let failed = |wu: &str, host, stderr: &str| failed_at(now(), wu, host, stderr);
         let one_computer: String = (0..3).map(|n| failed(&wu(n), 7, IDENTITY)).collect();
         assert!(see(&s, "", &one_computer).await.is_empty());
         // An engine that fails for the same jobs elsewhere is not a refusal.
@@ -786,12 +837,12 @@ mod tests {
         assert_eq!(state(&s, &page), Some(State::Open));
         // The same refusal on a second computer is what stops it, and an operator's order to
         // open it again forgets the refusals before it.
-        let changed = see(&s, "", &failed(&wu(0), 8, IDENTITY)).await;
+        let second = failed(&wu(0), 8, IDENTITY);
+        let changed = see(&s, "", &second).await;
         assert_eq!(changed[0].state, State::Stopped);
-        let mut opened = set(&s.root, page.clone(), State::Open).unwrap();
-        opened.since += 60;
-        store(&s.root, &[opened]).unwrap();
-        let all = one_computer + &failed(&wu(0), 8, IDENTITY);
+        // At once, so a refusal may be from the very second of the order.
+        set(&s.root, page.clone(), State::Open).unwrap();
+        let all = one_computer + &second;
         assert!(see(&s, "", &all).await.is_empty());
         assert_eq!(state(&s, &page), Some(State::Open));
     }

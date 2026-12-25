@@ -65,6 +65,17 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual((job["stage"], job["spool"], job.get("spool_failed")),
                          ("reserved", str(spool), True))
 
+    def test_a_reserved_job_the_server_refused_says_when(self):
+        at = "2026-12-21T10:00:00+00:00"
+        (self.root / "gate/refused").mkdir(parents=True)
+        (self.root / "gate/refused" / f"{self.job}.json").write_text(json.dumps({"at": at}))
+        self.assertNotIn("refused_at", self.payload()["jobs"][self.job])
+        (self.root / "jobs" / self.job / "record.json").write_text(json.dumps({
+            "job": {"id": self.job}, "stage": "reserved",
+        }))
+        self.assertEqual(self.payload()["jobs"][self.job],
+                         {"stage": "reserved", "spool": None, "refused_at": at})
+
     def test_a_terminal_marker_is_reported_and_whole_outputs_alone_are_not(self):
         # #2340: the controller may collect a job whose bridge journal is at failed only when
         # the spool is a terminal failure's.
