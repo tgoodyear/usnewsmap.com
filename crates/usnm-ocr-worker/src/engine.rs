@@ -1000,7 +1000,9 @@ EOF
         assert_eq!(cut.engine, whole.engine);
         assert_eq!(
             options(&cut),
-            serde_json::json!({"column_cut": "501", "dpi": 300, "psm": 3})
+            serde_json::json!({
+                "column_cut": "501", "column_cut_slope": 0.0, "dpi": 300, "psm": 3
+            })
         );
         let merged = usnm_alto::parse(&cut.alto, &usnm_alto::ParseOptions::default()).unwrap();
         assert_eq!((merged.width, merged.height), (1000.0, 1000.0));

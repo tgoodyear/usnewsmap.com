@@ -246,9 +246,14 @@ pub enum ClaimCommands {
         handoff_url: String,
         #[arg(long)]
         queue_url: String,
-        /// A doc id (`sn83045462_1890-05-03_ed-1_seq-7`); repeat for more.
-        #[arg(long = "doc-id", required = true)]
+        /// A doc id (`sn83045462_1890-05-03_ed-1_seq-7`), whichever claim of the page the
+        /// container holds; repeat for more.
+        #[arg(long = "doc-id", required_unless_present = "claims")]
         doc_ids: Vec<String>,
+        /// A held claim, as `claim renew --claim` takes it. A claim file that is another claim
+        /// is left alone (#2667). Repeat for more.
+        #[arg(long = "claim", value_name = "DOC_ID:MESSAGE_SHA256[:CLAIMED_AT]")]
+        claims: Vec<String>,
     },
 }
 
@@ -692,30 +697,33 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
             handoff_url,
             queue_url,
             doc_ids,
+            claims,
         } => {
-            let handoff = usnm_store::open(&handoff_url)?;
-            let queue = usnm_store::queue::open(&queue_url)?;
-            for doc_id in doc_ids {
+            let mut pages = Vec::new();
+            for doc_id in &doc_ids {
                 anyhow::ensure!(
-                    usnm_core::ids::PageKey::from_doc_id(&doc_id).is_ok(),
+                    usnm_core::ids::PageKey::from_doc_id(doc_id).is_ok(),
                     "invalid doc id"
                 );
-                let released = x::release(handoff.as_ref(), queue.as_ref(), &doc_id).await?;
-                println!(
-                    "{doc_id} {}",
-                    if released {
-                        "released"
-                    } else {
-                        "already ended"
-                    }
-                );
+                pages.push((doc_id.as_str(), None));
+            }
+            for claim in &claims {
+                let (doc_id, sha, claimed_at) = parse_renew_claim(claim)?;
+                pages.push((doc_id, Some((sha, claimed_at))));
+            }
+            let handoff = usnm_store::open(&handoff_url)?;
+            let queue = usnm_store::queue::open(&queue_url)?;
+            for (doc_id, held) in pages {
+                let released = x::release(handoff.as_ref(), queue.as_ref(), doc_id, held).await?;
+                println!("{doc_id} {}", released.word());
             }
         }
     }
     Ok(())
 }
 
-/// `<doc id>:<message sha256>[:<claimed_at>]`, as `claim renew --claim` takes it.
+/// `<doc id>:<message sha256>[:<claimed_at>]`, as `--claim` of `claim renew` and `claim release`
+/// takes it.
 pub(crate) fn parse_renew_claim(entry: &str) -> anyhow::Result<(&str, &str, Option<&str>)> {
     let mut parts = entry.splitn(3, ':');
     let (Some(doc_id), Some(sha), claimed_at) = (parts.next(), parts.next(), parts.next()) else {

@@ -1876,6 +1876,21 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         r = self.handoff("release", QUEUE_URL="https://usnmst.queue.core.windows.net", HANDOFF_DOCS="a b")
         self.assertNotEqual(r.returncode, 0)
 
+    def test_handoff_release_of_named_claims(self):
+        # #2667: a page named with its claim isn't released from another plan's.
+        queue = "https://usnmst.queue.core.windows.net"
+        first = "sn83045462_1890-05-03_ed-1_seq-1:" + "d" * 64
+        second = "sn83045462_1890-05-03_ed-1_seq-2:" + "e" * 64 + ":2026-12-25T01:02:03.456789Z"
+        r = self.handoff("release", QUEUE_URL=queue, HANDOFF_DOCS=f"{first},{second},a_b")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (call,) = self.calls()
+        self.assertIn(f"--claim {first} --claim {second} --doc-id a_b", call)
+        for bad in ("a:" + "D" * 64, "a:" + "d" * 63, "a:" + "d" * 64 + ":yesterday", "a:", "a,,b", "",
+                    "a\n:" + "d" * 64, "a:" + "d" * 64 + "\nb",
+                    ",".join(["a:" + "d" * 64] * 101)):
+            self.assertNotEqual(self.handoff("release", QUEUE_URL=queue, HANDOFF_DOCS=bad).returncode, 0, bad)
+        self.assertEqual(len(self.calls()), 1)
+
     def test_handoff_dead_letter(self):
         r = self.handoff("dead-letter", QUEUE_URL="https://usnmst.queue.core.windows.net",
                          JOB_IDS="a" * 64 + "," + "b" * 64)

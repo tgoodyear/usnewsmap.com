@@ -2326,8 +2326,11 @@ class Transport:
         (checked as the first push is, with --skip-truncated-scans, #1457): they are not exported,
         and the caller settles them like a first push's. `job_ids` may be a {job id: page} map:
         each execution then reads only its own pages' journals, and a multi-batch one names each
-        journal's page (HANDOFF_JOB_PAGES) so each base batch's run reads only its own."""
+        journal's page (HANDOFF_JOB_PAGES) so each base batch's run reads only its own. A
+        `restage` page whose scan the push no longer finds is not exported either: it is in
+        `export_gone` after the call, for the caller to give back."""
         queue = self.config.get("source") == "queue"
+        self.export_gone = set()
         truncated_pages = {}
         if queue:
             # A page whose scan went to another destination (the export moved on-prem, or back,
@@ -2336,15 +2339,23 @@ class Transport:
             # A deadline retry's page (#1417) was pushed for its failed job, days or weeks ago:
             # neither the BOINC host's staged scans (4 days) nor the hand-off container's
             # scans/ (30 days) are kept that long for sure, so it goes again, wherever export
-            # reads it. Only an operator's recorded retry names `supersedes`.
+            # reads it. Only an operator's recorded retry names `supersedes`. A page whose job
+            # vanished under a submission pause (`restage`) may be as old.
             stale = sorted({page["scan_base"] for page in pages
                             if page.get("scan_base") and (page.get("pushed_to", "container") != dest
-                                                          or page.get("supersedes"))})
+                                                          or page.get("supersedes") or page.get("restage"))})
             if stale:
                 # Checked as a first push is (#1457): a scan that was cut short, or became so
                 # after its first push, is not sent again.
                 found, missing, truncated = self.push_pages(stale)
-                require(not missing, "a claimed page's scan is gone from the scan server; release it")
+                # Only a page that is claimed anew in effect, as a first push's: one with a job on
+                # record (`supersedes`), or whose export moved, still waits for an operator.
+                gone = {page["page"]: page["scan_base"] for page in pages if page.get("restage")
+                        and not page.get("supersedes") and page.get("scan_base") in missing}
+                require(not set(missing) - set(gone.values()),
+                        "a claimed page's scan is gone from the scan server; release it")
+                self.export_gone = set(gone)
+                pages = [page for page in pages if page["page"] not in gone]
                 truncated_pages = {page["page"]: truncated[page["scan_base"]] for page in pages
                                    if page.get("scan_base") in truncated}
                 pages = [page for page in pages if page["page"] not in truncated_pages]
@@ -2612,8 +2623,13 @@ class Transport:
         return found, missing, truncated
 
     @timed("release")
-    def release(self, doc_ids):
-        for group in chunks(doc_ids):
+    def release(self, claims):
+        """Give held claims' pages back to the queue: `claims` are (doc id, message sha256 or None,
+        claimed_at or None), as `renew` takes them. The step leaves a page alone whose claim is
+        another one by now (#2667); without a message it can't tell."""
+        entries = [":".join(part for part in (doc_id, message, claimed_at if message else None) if part)
+                   for doc_id, message, claimed_at in claims]
+        for group in chunks(entries):
             self.step("handoff", "release", HANDOFF_DOCS=",".join(group))
 
     @timed("renew")
@@ -3312,6 +3328,7 @@ class QueueFeed:
             {"page": page, "batch": claim["batch"], "scan": claim["scan"],
              "scan_base": claim["scan_base"], "pushed_to": claim.get("pushed_to", "container"),
              **({"supersedes": claim["supersedes"]} if claim.get("supersedes") else {}),
+             **({"restage": True} if claim.get("restage") else {}),
              **({"cut_short": True} if "export_truncated" in claim else {})}
             for page, claim in sorted(self.claims.items()) if claim.get("scan")]
 
@@ -3873,10 +3890,32 @@ class QueueFeed:
     def retry_releases(self):
         pages = sorted(page for page, claim in self.claims.items() if claim.get("release"))
         if pages:
-            self.transport.release([self.claims[page]["doc_id"] for page in pages])
+            # Named by claim: after a failed release the lease can run out, and the page be
+            # another plan's by the time this one tries again (#2667).
+            # One its renewal found lost has nothing to give back, and may carry the `claimed_at`
+            # of the plan that holds the page now (`claimed_elsewhere`): it is only dropped.
+            held = [(claim["doc_id"], claim.get("message"), claim.get("claimed_at"))
+                    for claim in map(self.claims.get, pages) if "lease_lost" not in claim]
+            if held:
+                self.transport.release(held)
             for page in pages:
                 del self.claims[page]
             self.persist()
+
+    def settle_export_gone(self, gone, selected, journaled=None):
+        """Pages staged again after a submission pause cleared (`restage`) whose scan the push no
+        longer finds: given back as a first push's are (fill), and dropped from `selected` so
+        they aren't waited for. A page with a journal keeps its claim: stop for an operator."""
+        live = sorted(page for page in gone if page in (journaled or {}))
+        require(not live, f"the scan of {', '.join(live)} is gone from the scan server, but the plan holds a "
+                "journal for it; reconcile the journal before the next tick")
+        for page in gone:
+            self.claims[page]["release"] = True
+            self.claims[page]["scan"] = None
+            selected.pop(page, None)
+        self.persist()
+        self.retry_releases()
+        self.restore()
 
     def settle_export_truncated(self, truncated, selected, now, journaled=None):
         """Pages whose scan export found cut short when it pushed them again (#1457), `truncated`
@@ -4525,6 +4564,26 @@ def native_pause_from_collect(paused):
     if "cause" in paused:
         return paused["cause"] == "collect"
     return str(paused.get("reason", "")).startswith(NATIVE_COLLECT_PAUSE)
+
+
+def native_submit_pause_jobs(paused, submitted, existing_jobs, existing_workunits, pending_jobs, server,
+                             existing_limit):
+    """Every job of a failed submission, if the server holds none of them (no BOINC workunit, no
+    pending result, no bridge journal), else an empty set. Once no hand-off journal is there for
+    them either, the pause has nothing left to reconcile, and --resume-native would only lift it.
+    `submitted` is the state's native_pause_submitted, every job of the submission: the pause
+    itself names the first five. A pause recorded without that list counts only if it names fewer
+    than five. A pause with no jobs named, or a workunit inventory at its limit (counting archived
+    bundles that have no journal), is never proof."""
+    jobs = paused.get("jobs")
+    if isinstance(submitted, dict) and submitted.get("at") == paused.get("at"):
+        jobs = submitted.get("jobs")
+    elif isinstance(jobs, list) and len(jobs) >= 5:
+        return set()
+    if not isinstance(jobs, list) or max(len(existing_jobs), existing_workunits) >= existing_limit:
+        return set()
+    jobs = set(jobs)
+    return set() if jobs & (set(existing_jobs) | set(pending_jobs) | set(server)) else jobs
 
 
 def owed_native_pause_clears(state):
@@ -6172,6 +6231,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     validate_refill_first(config, refill_first_under, collect_budget_secs)
     if resume_native:
         state.pop("native_paused", None)
+        state.pop("native_pause_submitted", None)
         state.pop("native_lock_retry", None)
         # The operator has looked: results kept under a hold are collected once more below, so
         # one whose hold was released since is published rather than pausing the plan again
@@ -6836,10 +6896,41 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 # that tried it must say so: it fails with the collect's error, the pause above
                 # on record, even when another result of the same collect is unpublished too.
                 raise collect_error
-        elif paused and not native_pause_from_collect(paused) and "collect" in paused:
+        elif paused and not native_pause_from_collect(paused):
             # Nothing unpublished or kept any more: the submission pause goes on without it.
-            del paused["collect"]
-            persist()
+            changed = paused.pop("collect", None) is not None
+            # A server image that does not report the row count can't show the inventory is whole.
+            rows = existing_workunits if "existing_workunits" in snapshot else existing_limit
+            gone = native_submit_pause_jobs(paused, state.get("native_pause_submitted"), existing_jobs,
+                                            rows, pending_jobs, server, existing_limit)
+            if gone and not count and not gone & {record["job"]["id"] for record in records}:
+                # Read again only when the pause could clear: every journal is read over ssh.
+                records = read_records()
+                owned = own(records)
+            if gone and not gone & {record["job"]["id"] for record in records}:
+                # The failed submission's jobs have since left the hand-off container and the
+                # server holds nothing for them: they can never be submitted, and no workunit is
+                # there to reconcile. The pause clears by itself, alerted and kept on record like
+                # a collect pause's (#1961).
+                native_pause_cleared = {"at": int(now), "paused_at": paused.get("at"),
+                                        "reason": paused.get("reason"), "jobs": paused.get("jobs", []),
+                                        "count": paused.get("count"), "collected": count, "gone": True}
+                del state["native_paused"]
+                state.pop("native_pause_submitted", None)
+                state.pop("native_lock_retry", None)
+                state["native_pause_clears"] = (state.get("native_pause_clears", [])
+                                                + [native_pause_cleared])[-NATIVE_PAUSE_CLEARS:]
+                state["native_pause_clear_pending"] = owed_native_pause_clears(state) + [native_pause_cleared]
+                if feed:
+                    # The claims left without a journal are exported again. Their scans were pushed
+                    # before the pause, and the staged copies may have expired since.
+                    for page, claim in feed.claims.items():
+                        if page not in owned and claim.get("scan"):
+                            claim["restage"] = True
+                    feed.restore()
+                changed = True
+            if changed:
+                persist()
         elif paused and native_pause_from_collect(paused) and collect_error is None and not collect_truncated:
             # The collect pause clears by itself (#1961), and fails closed: only in a tick whose
             # collect step ran without an error and took every result waiting (none left past
@@ -7131,6 +7222,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
                 truncated = transport.export(group, journals)
+                gone = getattr(transport, "export_gone", None)
+                if gone and feed:
+                    feed.settle_export_gone(gone, selected, owned)
+                    export = [page for page in export if page["page"] not in gone]
                 if truncated and feed:
                     feed.settle_export_truncated(truncated, selected, now, owned)
                     export = [page for page in export if page["page"] not in truncated]
@@ -7283,7 +7378,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                                        else "; could not prove that no workunit was created")
                     if not lock_retry:
                         state["native_paused"] = {"at": int(now), "reason": reason, "cause": "submit",
-                                                  "jobs": to_submit[:5]}
+                                                  "jobs": to_submit[:5], "count": len(to_submit)}
+                        # All of them, for the check that they are gone (native_submit_pause_gone).
+                        state["native_pause_submitted"] = {"at": int(now), "jobs": list(to_submit)}
                         persist()
                         native_paused = state["native_paused"]
                     to_submit = []
@@ -7508,8 +7605,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                        "message": "native OCR paused; inspect the held results, then --resume-native"})
     for clear in native_pause_clears_owed:
         alerts.append({"code": "native_pause_cleared", "app": NATIVE_APP_NAME, **clear,
-                       "message": "native OCR pause cleared by the tick: its collect ran clean and "
-                                  "left nothing unpublished or kept"})
+                       "message": ("native OCR submission pause cleared by the tick: no job of the failed "
+                                   "submission is left on the server or in the hand-off container"
+                                   if clear.get("gone") else
+                                   "native OCR pause cleared by the tick: its collect ran clean and "
+                                   "left nothing unpublished or kept")})
     alerts += native_spot_alerts(config, state)
     alerts += container_spot_alerts(config, state, now)
     for run in gold_runs:

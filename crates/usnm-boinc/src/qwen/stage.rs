@@ -462,10 +462,17 @@ pub(super) fn check_retained_source(root: &Path, page: &Path, unit: &Path) -> an
 /// no unit. The quality unit's `sample.json`, when there, is copied along
 /// for `collect`.
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
-    run_selected(opts, None).await
+    run_selected(opts, None, false).await
 }
 
-pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Result<Summary> {
+/// Stages the pages `members` names, or every one. Packing takes all of the root's unbundled
+/// pages, so bundling a named list must be allowed with `pack_whole_root`: a bundle that mixes
+/// pages in and out of the list can't be submitted by the list.
+pub async fn run_selected(
+    opts: &Options,
+    members: Option<&Path>,
+    pack_whole_root: bool,
+) -> anyhow::Result<Summary> {
     let bundle_size = if opts.bundle_size == 0 {
         1
     } else {
@@ -476,8 +483,8 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
         "--bundle-size must be 1 to {MAX_BUNDLE_PAGES}"
     );
     ensure!(
-        members.is_none() || bundle_size == 1,
-        "explicit membership requires --bundle-size 1"
+        members.is_none() || bundle_size == 1 || pack_whole_root,
+        "--members with --bundle-size above 1 requires --pack-whole-root"
     );
     // Without bundles a unit is the staged page itself, which later bundling reads.
     ensure!(
@@ -531,20 +538,10 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
     } else {
         crate::quality::units(&opts.quality_root)
     };
-    let mut pages: Vec<PathBuf> = std::fs::read_dir(&src)
-        .with_context(|| format!("reading {}", src.display()))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.join(crate::quality::JOB_FILE).exists())
-        .collect();
-    pages.sort();
-    if let Some(members) = members {
-        let docs = crate::selection::members(members)?;
-        ensure!(
-            docs.len() <= opts.max_pages,
-            "membership exceeds --max-pages"
-        );
-        pages = docs
+    // Named members are looked up one by one: listing a large campaign's pages takes long on a
+    // shared filesystem, and the caller may hold a lock meanwhile. So may a run that stages none.
+    let pages: Vec<PathBuf> = if let Some(members) = members {
+        crate::selection::members(members)?
             .into_iter()
             .map(|doc| {
                 let mut page = src.join(&doc);
@@ -557,11 +554,24 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
                 );
                 Ok(page)
             })
-            .collect::<anyhow::Result<_>>()?;
-    }
+            .collect::<anyhow::Result<_>>()?
+    } else if opts.max_pages == 0 {
+        Vec::new()
+    } else {
+        let mut pages: Vec<PathBuf> = std::fs::read_dir(&src)
+            .with_context(|| format!("reading {}", src.display()))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.join(crate::quality::JOB_FILE).exists())
+            .collect();
+        pages.sort();
+        pages
+    };
     let mut summary = Summary::default();
     for page in pages {
-        if summary.staged + summary.no_crops + summary.too_large >= opts.max_pages {
+        let full = summary.staged + summary.no_crops + summary.too_large >= opts.max_pages;
+        // Of a named list, the pages staged before are still checked.
+        if full && members.is_none() {
             break;
         }
         let name = page
@@ -594,6 +604,9 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
             check_retained_source(&opts.quality_root, &page, existing)?;
             check_same_reader(existing, opts)?;
             summary.already += 1;
+            continue;
+        }
+        if full {
             continue;
         }
         let quality_bytes = read(&page.join(crate::quality::JOB_FILE), MAX_QUALITY_JOB)?;
@@ -863,6 +876,12 @@ fn pack_bundles(
     let mut candidates: Vec<PathBuf> = std::fs::read_dir(page_dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
+        // A page's directory is named after it, so a bundled page needs no file checks or read.
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|doc| !bundled_docs.contains(doc) || retry.contains(doc))
+        })
         .filter(|p| p.join(JOB_FILE).exists() && !p.join(TOO_LARGE).exists())
         .collect();
     candidates.sort();
@@ -2192,7 +2211,7 @@ pub(crate) mod tests {
             crate::quality::work::tests::unit(&unit);
             bind_source(&qroot, &unit);
         }
-        let opts = Options {
+        let mut opts = Options {
             quality_root: qroot,
             root: tmp.path().join("qwen"),
             engine: engine(),
@@ -2211,11 +2230,20 @@ pub(crate) mod tests {
         };
         let members = tmp.path().join("members.json");
         atomic(&members, &serde_json::to_vec(&[selected]).unwrap()).unwrap();
-        assert_eq!(run_selected(&opts, Some(&members)).await.unwrap().staged, 1);
+        assert_eq!(
+            run_selected(&opts, Some(&members), false)
+                .await
+                .unwrap()
+                .staged,
+            1
+        );
         assert!(units(&opts.root).join(selected).join(JOB_FILE).exists());
         assert!(!units(&opts.root).join(unrelated).exists());
         assert_eq!(
-            run_selected(&opts, Some(&members)).await.unwrap().already,
+            run_selected(&opts, Some(&members), false)
+                .await
+                .unwrap()
+                .already,
             1
         );
         assert!(!units(&opts.root).join(unrelated).exists());
@@ -2224,11 +2252,75 @@ pub(crate) mod tests {
             &serde_json::to_vec(&[selected, unrelated]).unwrap(),
         )
         .unwrap();
-        assert!(run_selected(&opts, Some(&members))
+        // --max-pages bounds the new pages, not the list: a staged one takes none of it.
+        let s = run_selected(&opts, Some(&members), false).await.unwrap();
+        assert_eq!((s.staged, s.already), (1, 1));
+        assert!(units(&opts.root).join(unrelated).exists());
+        // With the budget spent, a page not staged yet is left, and a staged one after it is
+        // still checked.
+        std::fs::remove_dir_all(units(&opts.root).join(unrelated)).unwrap();
+        atomic(
+            &members,
+            &serde_json::to_vec(&[unrelated, selected]).unwrap(),
+        )
+        .unwrap();
+        opts.max_pages = 0;
+        let s = run_selected(&opts, Some(&members), false).await.unwrap();
+        assert_eq!((s.staged, s.already), (0, 1));
+        assert!(!units(&opts.root).join(unrelated).exists());
+        let source = crate::quality::units(&opts.quality_root).join(selected);
+        std::fs::write(source.join("quality.json"), b"{").unwrap();
+        assert!(run_selected(&opts, Some(&members), false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_bundled_membership_reads_and_packs_its_own_pages_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let qroot = tmp.path().join("quality");
+        let doc = |n: usize| format!("sn83045462_1890-05-03_ed-1_seq-{n}");
+        for n in 1..=3 {
+            let unit = crate::quality::units(&qroot).join(doc(n));
+            crate::quality::work::tests::unit(&unit);
+            bind_source(&qroot, &unit);
+        }
+        let opts = Options {
+            quality_root: qroot.clone(),
+            root: tmp.path().join("qwen"),
+            engine: engine(),
+            gpu_timeout_secs: 1800,
+            cpu_timeout_secs: 7200,
+            max_tokens_per_1000px2: 4,
+            prompt_version: PROMPT_VERSION,
+            model: None,
+            max_pages: 2,
+            bundle_size: 2,
+            page_records: None,
+            max_hold_secs: 0,
+            crop_rule: Default::default(),
+            crop_res: Default::default(),
+            precut: None,
+        };
+        let members = tmp.path().join("members.json");
+        let choose =
+            |docs: &[String]| atomic(&members, &serde_json::to_vec(docs).unwrap()).unwrap();
+        choose(&[doc(1)]);
+        assert!(run_selected(&opts, Some(&members), false)
             .await
             .unwrap_err()
             .to_string()
-            .contains("exceeds"));
+            .contains("--pack-whole-root"));
+        let s = run_selected(&opts, Some(&members), true).await.unwrap();
+        assert_eq!((s.staged, s.already, s.bundles), (1, 0, 1));
+        // Neither the bundled page's own job nor another chunk's quality job is read.
+        std::fs::write(opts.root.join("pages").join(doc(1)).join(JOB_FILE), b"{").unwrap();
+        let other = crate::quality::units(&qroot).join(doc(3));
+        std::fs::write(other.join("quality.json"), b"{").unwrap();
+        choose(&[doc(2)]);
+        let s = run_selected(&opts, Some(&members), true).await.unwrap();
+        assert_eq!((s.staged, s.already, s.bundles), (1, 0, 1));
+        assert!(!opts.root.join("pages").join(doc(3)).exists());
+        let s = run_selected(&opts, Some(&members), true).await.unwrap();
+        assert_eq!((s.staged, s.already, s.bundles), (0, 1, 0));
     }
 
     #[tokio::test]

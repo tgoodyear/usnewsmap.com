@@ -138,7 +138,8 @@ record (`USNM-HANDOFF-RECORD` lines), since a lost reservation's record can't be
 
 For pages taken off the Azure work queues, the controller runs two more steps, `claim`
 (`CLAIM_NONCE`, `HANDOFF_MANIFEST`, optionally `CLAIM_MAX`, `CLAIM_QUEUES`,
-`CLAIM_LEASE_HOURS`) and `release` (`HANDOFF_DOCS`), and pushes with
+`CLAIM_LEASE_HOURS`) and `release` (`HANDOFF_DOCS`, each page as
+`<doc_id>[:<message sha256>[:<claimed_at>]]`), and pushes with
 `push-boinc-scan.sh --keep-page <batch>/<lccn>/<date>/<edition>/<seq>` instead of `--scan`.
 `export` takes `HANDOFF_CLAIMS=1` for those pages, and `collect` then deletes the queue
 message once the page is published. All of it is in [Queue-fed
