@@ -209,7 +209,11 @@ jobs:
         with:
           name: released-worker-jobs
           path: released-worker-jobs
-      - run: scripts/ci/released-workers.py --jobs released-worker-jobs
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: released-workers
+      - run: cargo build -p usnm-ocr-contract --example check_job_outputs --locked
+      - run: scripts/ci/released-workers.py --jobs released-worker-jobs --checker target/debug/examples/check_job_outputs
 
   # The OCR work queues in PostgreSQL + pgmq (#967): usnm-store's PgmqQueue against a real
   # database set up like the queue container (TLS 1.3, client certificates, setup.sql, the

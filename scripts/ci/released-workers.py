@@ -4,12 +4,11 @@
 The pilot test `every_kind_of_job_is_built_for_each_released_worker` writes the jobs with this
 commit's exporter, as <set>/<app version>/<kind>/. This runs them in the worker images volunteers
 have now (boinc/project/served-ocr-workers.json). A job that a released worker refuses would fail
-on every computer it was sent to, so it fails here first. Each worker is also given the jobs it is
-known to refuse, which shows that a refusal is seen.
+on every computer it was sent to, so it fails here first. The outputs go through collection's own
+checks (--checker). Each worker is also given the jobs it is known to refuse, which shows that a
+refusal is seen.
 """
 import argparse
-from datetime import datetime
-import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -25,62 +24,19 @@ def call(runtime, *args):
     return subprocess.run([runtime, *map(str, args)], capture_output=True, text=True)
 
 
-def page_problem(job, result, text, alto):
-    """Why collection would reject one page's outputs, or None: the checks of
-    `ResultManifest::matches`, and the words on the page job's scan."""
-    datetime.fromisoformat(result["completed_at"].replace("Z", "+00:00"))
-    sent = {"v": job["v"], "job_id": job["id"], "scan_sha256": job["scan"]["sha256"],
-            "engine": job["engine"]}
-    other = [name for name, value in sent.items() if result[name] != value]
-    if other:
-        return f"the result is for another job: {', '.join(other)}"
-    for name, data, field in (("text", text, "text_sha256"), ("ALTO", alto, "alto_sha256")):
-        if hashlib.sha256(data).hexdigest() != result[field]:
-            return f"{name} is not the one in the result"
-    text = text.decode()
-    if job.get("lines"):
-        # The fixture is read with another language's model, so only the shape is checked.
-        boxes = len(job["lines"]["lines"])
-        if not text.endswith("\n") or "\r" in text or text.count("\n") != boxes:
-            return f"line text {text!r} is not one line for each of {boxes} boxes"
-    elif text.strip() != "HELLO WORLD":
-        return f"read {text!r}"
-    return None
-
-
-def cut(data, part):
-    """The bytes of one page in a bundle's `texts` or `layouts`."""
-    start, end = part["offset"], part["offset"] + part["bytes"]
-    if not 0 <= start <= end <= len(data):
-        raise ValueError(f"range {start} to {end} is outside {len(data)} bytes")
-    return data[start:end]
-
-
-def finished(kind, work):
+def finished(checker, work):
     """Why the worker's outputs are not those of a finished job, or None."""
-    if kind != "bundle":
-        return page_problem(json.loads((work / "request.json").read_text()),
-                            json.loads((work / "result.json").read_text()),
-                            (work / "text.txt").read_bytes(), (work / "layout.xml").read_bytes())
-    bundle = json.loads((work / "ocr_bundle.json").read_text())
-    results = json.loads((work / "results.json").read_text())
-    if (results["v"], results["bundle_id"]) != (bundle["v"], bundle["id"]):
-        return "the result is for another bundle"
-    jobs = [page["job"] for page in bundle["pages"]]
-    if [page["job_id"] for page in results["pages"]] != [job["id"] for job in jobs]:
-        return f"{len(results['pages'])} of {len(jobs)} pages, or not the pages sent"
-    texts, layouts = (work / "texts").read_bytes(), (work / "layouts").read_bytes()
-    for number, (job, page) in enumerate(zip(jobs, results["pages"]), 1):
-        # A page that fails does not fail the bundle's process.
-        if page["outcome"] != "ok":
-            return f"page {number} failed: {page.get('error')}"
-        why = page_problem(job, page["result"], cut(texts, page["text"]), cut(layouts, page["alto"]))
-        if why:
-            return f"page {number}: {why}"
-    return None
+    done = call(checker, work)
+    if done.returncode:
+        return f"collection would not take its outputs: {done.stderr.strip()[-1000:]}"
+    request = work / "request.json"
+    if request.exists() and json.loads(request.read_text()).get("lines"):
+        return None  # The fixture is read with another language's model.
+    texts = [text.strip() for text in json.loads(done.stdout)]
+    return None if texts and set(texts) == {"HELLO WORLD"} else f"read {texts}"
 
 
-def run(runtime, image, job, refusal):
+def run(runtime, checker, image, job, refusal):
     """Run one job. Why it did not end as expected, or None."""
     with tempfile.TemporaryDirectory(prefix="released-worker-") as tmp:
         work = Path(tmp) / "job"
@@ -98,10 +54,7 @@ def run(runtime, image, job, refusal):
             return None if refusal in done.stderr else f"failed without {refusal!r}: {said}"
         if done.returncode:
             return f"refused (exit {done.returncode}): {said}"
-        try:
-            return finished(job.name, work)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            return f"unreadable outputs: {error!r}"
+        return finished(checker, work)
 
 
 def main():
@@ -109,6 +62,8 @@ def main():
     p.add_argument("--runtime", default="docker")
     p.add_argument("--workers", type=Path, default=WORKERS)
     p.add_argument("--jobs", type=Path, required=True, help="the job set the pilot test wrote")
+    p.add_argument("--checker", type=Path, required=True,
+                   help="usnm-ocr-contract's check_job_outputs example, built from this commit")
     a = p.parse_args()
     workers = json.loads(a.workers.read_text())["workers"]
     if not workers:
@@ -124,7 +79,7 @@ def main():
             continue
         for kind, refusal in [*dict.fromkeys(worker["kinds"]).items(), *worker["refuses"].items()]:
             job = a.jobs / str(version) / kind
-            why = run(a.runtime, image, job, refusal) if job.is_dir() else "no job was built"
+            why = run(a.runtime, a.checker, image, job, refusal) if job.is_dir() else "no job was built"
             print(f"worker {version}, {kind}: {why or ('refused' if refusal else 'finished')}", flush=True)
             if why:
                 one_line = " ".join(why.split())
