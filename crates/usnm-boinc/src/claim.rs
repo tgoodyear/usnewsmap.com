@@ -88,6 +88,13 @@ impl Claim {
         Ok(message::decode(&self.text)?.0)
     }
 
+    /// Whether this is the claim its holder names: the same message and, when known, the same
+    /// `claimed_at`, since a page can be claimed again under the same message.
+    fn is_held_as(&self, message_sha256: &str, claimed_at: Option<&str>) -> bool {
+        usnm_ocr_contract::boinc::sha256(self.text.as_bytes()) == message_sha256
+            && claimed_at.is_none_or(|at| at == self.claimed_at)
+    }
+
     fn received(&self) -> Received {
         Received {
             queue: self.queue.clone(),
@@ -547,23 +554,79 @@ pub async fn finish(
     Ok(ended)
 }
 
+/// What [`release`] did with one claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Released {
+    /// The message is back in its queue.
+    Released,
+    /// The claim was ended already.
+    Already,
+    /// The claim file is another claim of the page's, as [`Renewed::ClaimedAgain`]. It is left
+    /// as it is.
+    ClaimedAgain,
+    /// The claim's receipt no longer holds its message (deleted, or taken again after the lease
+    /// ran out). The claim file is left as it is. Nothing was sent, unless the queue can't extend
+    /// a lease: then a copy went in before the receipt was checked.
+    LeaseLost,
+}
+
+impl Released {
+    /// As `claim release` prints it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Released::Released => "released",
+            Released::Already => "already ended",
+            Released::ClaimedAgain => "claimed again",
+            Released::LeaseLost => "lease lost",
+        }
+    }
+}
+
+/// How long [`release`] holds the message while it gives it back. If it stops half-way, the
+/// message comes back by itself after this.
+const RELEASE_HOLD: Duration = Duration::from_secs(60);
+
 /// Give a claimed page back to the queue, for the nodes: its scan turned
 /// out not to be on the scan server after all, or the cohort was abandoned.
+/// `held` is the claim the caller holds, as [`renew`] takes it (its message's sha256 and, when
+/// known, its `claimed_at`): a release tried again after the lease ran out must not give back
+/// the claim another plan has made of the page since (#2667). Without it, whichever claim the
+/// file holds is released.
 pub async fn release(
     handoff: &dyn ObjectStore,
     queue: &dyn Queue,
     doc_id: &str,
-) -> anyhow::Result<bool> {
+    held: Option<(&str, Option<&str>)>,
+) -> anyhow::Result<Released> {
     let Some(mut claim) = load(handoff, doc_id).await? else {
         bail!("no claim for {doc_id}");
     };
-    if claim.ended.is_some() {
-        return Ok(false);
+    if held.is_some_and(|(sha, at)| !claim.is_held_as(sha, at)) {
+        return Ok(Released::ClaimedAgain);
     }
-    send_back(queue, &claim.received()).await?;
+    if claim.ended.is_some() {
+        return Ok(Released::Already);
+    }
+    // [`Queue::release`] may send its copy before it looks at the receipt, and another plan can
+    // hold the message before its claim file is written: so prove the receipt first.
+    let received = match queue.extend(&claim.received(), RELEASE_HOLD).await {
+        Ok(received) => received,
+        Err(e) if e.downcast_ref::<LeaseLost>().is_some() => return Ok(Released::LeaseLost),
+        // This queue can't move a lease (on Azure, for want of the permission). Its delete
+        // below still checks the receipt, after the copy is sent.
+        Err(e) if e.downcast_ref::<ExtendRefused>().is_some() => claim.received(),
+        Err(e) => return Err(e),
+    };
+    match queue.release(&received).await {
+        Ok(()) => {}
+        // Another holds or deleted the message. The copy stands, and is at worst a repeat read;
+        // the claim file may be the other's by now, so it is not marked.
+        Err(e) if e.downcast_ref::<LeaseLost>().is_some() => return Ok(Released::LeaseLost),
+        Err(e) => return Err(e),
+    }
     claim.ended = Some("released".into());
     save(handoff, doc_id, &claim).await?;
-    Ok(true)
+    Ok(Released::Released)
 }
 
 /// What [`renew`] did with one claim.
@@ -617,9 +680,7 @@ pub async fn renew(
     let Some(mut claim) = load(handoff, doc_id).await? else {
         return Ok(Renewed::NoClaim);
     };
-    if usnm_ocr_contract::boinc::sha256(claim.text.as_bytes()) != message_sha256
-        || claimed_at.is_some_and(|at| at != claim.claimed_at)
-    {
+    if !claim.is_held_as(message_sha256, claimed_at) {
         return Ok(Renewed::ClaimedAgain);
     }
     if let Some(ended) = &claim.ended {

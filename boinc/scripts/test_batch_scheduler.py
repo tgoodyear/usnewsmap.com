@@ -2627,6 +2627,7 @@ class QueueFake(Fake):
         self.uncached = set()
         self.truncated = {}
         self.claimed = []
+        self.release_claims = []
         self.released = []
         self.pushes = []
 
@@ -2642,7 +2643,9 @@ class QueueFake(Fake):
         return (found, [base for base in bases if base in self.uncached],
                 {base: self.truncated[base] for base in bases if base in self.truncated})
 
-    def release(self, doc_ids):
+    def release(self, claims):
+        self.release_claims += claims
+        doc_ids = [doc_id for doc_id, _, _ in claims]
         self.actions.append(("release", sorted(doc_ids)))
         self.released += doc_ids
 
@@ -5160,9 +5163,30 @@ class QueueModeTests(unittest.TestCase):
         self.assertTrue(self.state["claims"]["sn12345678/1900-01-01/ed-1/seq-1"]["release"])
         self.fake.release = original
         self.fake.uncached = set()
+        claim = self.state["claims"]["sn12345678/1900-01-01/ed-1/seq-1"]
+        claim["claimed_at"] = "2026-10-20T00:00:00Z"
         self.tick()
         self.assertEqual(self.fake.released, ["sn12345678_1900-01-01_ed-1_seq-1"])
+        # Named by claim, so another plan's claim of the page since is left alone (#2667).
+        self.assertEqual(self.fake.release_claims,
+                         [("sn12345678_1900-01-01_ed-1_seq-1", f"{1:064x}", "2026-10-20T00:00:00Z")])
         self.assertNotIn("sn12345678/1900-01-01/ed-1/seq-1", self.state["claims"])
+
+    def test_a_lost_claim_is_dropped_without_a_release(self):
+        # #2667: it may carry the `claimed_at` of the plan that holds the page now.
+        lost, kept = (f"sn12345678/1900-01-01/ed-1/seq-{n}" for n in (1, 2))
+        self.fake.uncached = {f"keep/test_batch/sn12345678/1900-01-01/1/{n}" for n in (1, 2)}
+        original = self.fake.release
+        self.fake.release = lambda ids: (_ for _ in ()).throw(RuntimeError("release failed"))
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            self.tick()
+        self.fake.release = original
+        self.fake.uncached = set()
+        self.state["claims"][lost]["lease_lost"] = {"at": int(NOW), "why": "claimed_elsewhere"}
+        self.tick()
+        self.assertEqual(self.fake.released, [kept.replace("/", "_")])
+        self.assertNotIn(lost, self.state["claims"])
+        self.assertNotIn(kept, self.state["claims"])
 
     def test_a_page_whose_jp2_loc_holds_cut_short_is_dead_lettered_never_exported(self):
         # #1457: the push names it (--skip-truncated); it is listed for LoC and another page
@@ -8175,7 +8199,7 @@ class QueueTransportTests(unittest.TestCase):
         transport = batch.Transport(cfg, Path("."))
         with patch.object(transport, "run", return_value="") as run:
             transport.step("handoff", "collect", JOB_IDS="a" * 64)
-            transport.release(["a_b"])
+            transport.release([("a_b", None, None)])
         for call in run.call_args_list:
             argv = call.args[0]
             self.assertEqual(argv[:2], ["bash", str(batch.REPO / "boinc/scripts/start-boinc-bridge.sh")])
@@ -8781,10 +8805,12 @@ class QueueTransportTests(unittest.TestCase):
 
     def test_release_step(self):
         with patch.object(self.transport, "run", return_value="") as run:
-            self.transport.release(["a_b", "c_d"])
+            # A claim recorded without its message, or without `claimed_at`, is still released.
+            self.transport.release([("a_b", None, "2026-12-25T01:02:03Z"), ("c_d", "d" * 64, None),
+                                    ("e_f", "e" * 64, "2026-12-25T01:02:03Z")])
         argv = run.call_args.args[0]
         self.assertIn("release", argv)
-        self.assertIn("HANDOFF_DOCS=a_b,c_d", argv)
+        self.assertIn(f"HANDOFF_DOCS=a_b,c_d:{'d' * 64},e_f:{'e' * 64}:2026-12-25T01:02:03Z", argv)
 
 
 def status_xml(ocr_unsent=0, ocr_in_progress=0, qwen_unsent=456, quality_unsent=24,
@@ -10121,7 +10147,7 @@ class StepChunkingTests(unittest.TestCase):
 
     def test_release_and_push_split_into_steps_of_100(self):
         t = batch.Transport(queue_config(), Path("."))
-        sent = self.steps(t, lambda: t.release([f"doc{i}" for i in range(230)]))
+        sent = self.steps(t, lambda: t.release([(f"doc{i}", "a" * 64, None) for i in range(230)]))
         self.assertEqual([len(v["HANDOFF_DOCS"].split(",")) for _, _, v in sent], [100, 100, 30])
         bases = [f"keep/b/sn{i:08d}/1900-01-01/1/{i}" for i in range(210)]
         calls = []
