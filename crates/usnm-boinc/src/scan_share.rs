@@ -9,8 +9,9 @@
 //! The download file is always a file of its own, never a link. Once it is published nothing
 //! about the job depends on the staged file or the original: either can be pruned, replaced or
 //! evicted, and deleting the download file cannot reach them. Only the time between pull and
-//! submit needs the staged file, and the kept copy (`crate::kept`) stands in for it there, so a
-//! scan is shared only when the kept store holds one.
+//! submit needs the staged file, and the kept copy (`crate::kept`) stands in for it there. A
+//! later retry or spot-check replay reads the kept copy too, as for a page that was pruned, so a
+//! scan is shared only when the kept store holds the same bytes.
 //!
 //! Whatever cannot be shared is copied as before, and the command says on stderr how many pages
 //! took each way and why ([`report`]).
@@ -92,8 +93,9 @@ pub(crate) fn staged_paths(scans: &Path, job: &Job) -> anyhow::Result<[PathBuf; 
 }
 
 /// Puts a reference to the staged scan in `job`'s folder `dir`, when sharing is on and the job
-/// can share. False means the caller copies the page. Nothing is read here but file sizes:
-/// submit checks the bytes.
+/// can share. False means the caller copies the page. Of the staged file only the size is looked
+/// at, since submit checks its bytes. The kept copy is read and checked: it stands in for the
+/// job's own copy from here on.
 pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool> {
     if !scans.share {
         return Ok(false);
@@ -110,14 +112,20 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
     }
     let mut staged = None;
     if let Some(root) = &scans.staged {
-        staged = staged_paths(root, job)?.into_iter().find(|path| {
-            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == job.scan.bytes)
-        });
+        // Submit may run in another directory.
+        let root = std::path::absolute(root)?;
+        staged = staged_paths(&root, job)?
+            .into_iter()
+            .find(|path| {
+                std::fs::symlink_metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.len() == job.scan.bytes)
+            })
+            .map(|path| (root, path));
     }
-    let Some(path) = staged else {
+    let Some((root, path)) = staged else {
         return copied("no staged scan");
     };
-    if !kept::holds(job, &scans.kept) {
+    if !kept::holds(job, &scans.kept, &root) {
         return copied("no kept copy to fall back to");
     }
     Reference {
@@ -155,37 +163,32 @@ pub(crate) fn open(dir: &Path, job: &Job) -> anyhow::Result<Input> {
     open_from(dir, job, &kept::roots())
 }
 
-fn open_from(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Input> {
-    let page = dir.join("page");
-    let reference = match page.try_exists()? {
-        true => None,
-        false => Reference::load(dir)?.filter(|r| r.refused.is_none()),
-    };
-    let Some(mut reference) = reference else {
-        let bytes = read(&page, boinc::MAX_SCAN)?;
-        ensure!(is_scan(&bytes, job), "staged scan changed");
-        return Ok(Input {
-            bytes,
-            path: page,
-            source: None,
-        });
-    };
-    ensure!(
-        reference.bytes == job.scan.bytes && reference.sha256 == job.scan.sha256,
-        "{REFERENCE} names another scan than the job's request"
-    );
-    let staged = match read_staged(&reference.path, job) {
-        Ok((bytes, source)) => {
-            return Ok(Input {
-                bytes,
-                path: reference.path,
-                source: Some(source),
-            })
+/// As [`open`], but the job folder is only read. The path is the job's own `page`, when the bytes
+/// came from it: a shared or kept file may be gone by the time a caller opens it again.
+pub(crate) fn peek(dir: &Path, job: &Job) -> anyhow::Result<(Vec<u8>, Option<PathBuf>)> {
+    peek_from(dir, job, &kept::roots())
+}
+
+fn peek_from(
+    dir: &Path,
+    job: &Job,
+    roots: &[PathBuf],
+) -> anyhow::Result<(Vec<u8>, Option<PathBuf>)> {
+    Ok(match look(dir, job, roots)? {
+        Look::Found(input) => {
+            let own = input.source.is_none().then_some(input.path);
+            (input.bytes, own)
         }
-        Err(e) => e,
-    };
-    match kept::kept_scan(job, roots) {
-        Ok(bytes) => {
+        Look::Kept(bytes) => (bytes, None),
+        Look::Lost(_, why) => anyhow::bail!("the job's shared scan cannot be used ({why})"),
+    })
+}
+
+fn open_from(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Input> {
+    match look(dir, job, roots)? {
+        Look::Found(input) => Ok(input),
+        Look::Kept(bytes) => {
+            let page = dir.join("page");
             atomic(&page, &bytes)?;
             note(
                 "submit: copied from the kept scan, the staged one was gone or changed".into(),
@@ -197,14 +200,61 @@ fn open_from(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Input> 
                 source: None,
             })
         }
-        Err(e) => {
-            let why = format!("staged scan: {staged:#}; kept scan: {e:#}");
+        Look::Lost(mut reference, why) => {
             reference.refused = Some(why.clone());
             reference.save(dir)?;
             note("submit: refused, no copy left".into(), job.scan.bytes);
             anyhow::bail!("the job's shared scan cannot be used, the next pull copies it ({why})")
         }
     }
+}
+
+/// Where a job's scan was found.
+enum Look {
+    /// In the job folder, or in the staged file.
+    Found(Input),
+    /// In the kept store only.
+    Kept(Vec<u8>),
+    /// Nowhere, and why.
+    Lost(Reference, String),
+}
+
+fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
+    let page = dir.join("page");
+    let reference = match page.try_exists()? {
+        true => None,
+        false => Reference::load(dir)?.filter(|r| r.refused.is_none()),
+    };
+    let Some(reference) = reference else {
+        let bytes = read(&page, boinc::MAX_SCAN)?;
+        ensure!(is_scan(&bytes, job), "staged scan changed");
+        return Ok(Look::Found(Input {
+            bytes,
+            path: page,
+            source: None,
+        }));
+    };
+    ensure!(
+        reference.bytes == job.scan.bytes && reference.sha256 == job.scan.sha256,
+        "{REFERENCE} names another scan than the job's request"
+    );
+    let staged = match read_staged(&reference.path, job) {
+        Ok((bytes, source)) => {
+            return Ok(Look::Found(Input {
+                bytes,
+                path: reference.path,
+                source: Some(source),
+            }))
+        }
+        Err(e) => e,
+    };
+    Ok(match kept::kept_scan(job, roots) {
+        Ok(bytes) => Look::Kept(bytes),
+        Err(e) => {
+            let why = format!("staged scan: {staged:#}; kept scan: {e:#}");
+            Look::Lost(reference, why)
+        }
+    })
 }
 
 fn is_scan(bytes: &[u8], job: &Job) -> bool {
@@ -392,11 +442,13 @@ mod tests {
         // The job's own copy is kept.
         std::fs::write(f.dir.join("page"), scan(1)).unwrap();
         assert!(!f.refer());
-        // No kept copy, or one of another size.
+        // No kept copy, one with other bytes, or a link into the staging tree.
         let f = fixture();
-        std::fs::write(&f.kept, b"short").unwrap();
+        std::fs::write(&f.kept, vec![9; scan(1).len()]).unwrap();
         assert!(!f.refer());
         std::fs::remove_file(&f.kept).unwrap();
+        assert!(!f.refer());
+        std::os::unix::fs::symlink(&f.staged, &f.kept).unwrap();
         assert!(!f.refer());
         // No staged scan, or a link in its place.
         let f = fixture();
@@ -472,6 +524,37 @@ mod tests {
             assert_eq!(std::fs::read(f.dir.join("page")).unwrap(), scan(1));
             assert_eq!(f.open().unwrap().path, f.dir.join("page"));
         }
+    }
+
+    #[test]
+    fn a_relative_staging_tree_is_recorded_as_an_absolute_path() {
+        let mut f = fixture();
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count() - 1);
+        let full = f.scans.staged.take().unwrap();
+        f.scans.staged = Some(Path::new(&up).join(full.strip_prefix("/").unwrap()));
+        assert!(f.refer());
+        let reference = Reference::load(&f.dir).unwrap().unwrap();
+        assert!(reference.path.is_absolute());
+        assert!(f.open().unwrap().shared());
+    }
+
+    #[test]
+    fn peeking_never_writes_to_the_job_folder() {
+        let f = fixture();
+        assert!(f.refer());
+        let before = std::fs::read(f.dir.join(REFERENCE)).unwrap();
+        let peek = || peek_from(&f.dir, &f.job, &f.scans.kept);
+        assert_eq!(peek().unwrap(), (scan(1), None));
+        std::fs::remove_file(&f.staged).unwrap();
+        assert_eq!(peek().unwrap(), (scan(1), None));
+        std::fs::remove_file(&f.kept).unwrap();
+        assert!(peek().is_err());
+        assert_eq!(std::fs::read(f.dir.join(REFERENCE)).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&f.dir).unwrap().count(), 1);
+        // A job with its own copy names it.
+        let page = f.dir.join("page");
+        std::fs::write(&page, scan(1)).unwrap();
+        assert_eq!(peek().unwrap(), (scan(1), Some(page)));
     }
 
     #[test]

@@ -60,6 +60,11 @@ pub fn job_page_from(dir: &Path, job: &boinc::Job, roots: &[PathBuf]) -> anyhow:
 
 /// The kept copy of `job`'s scan: bytes whose length and sha256 are the ones its request names.
 pub fn kept_scan(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>> {
+    Ok(find(job, roots)?.1)
+}
+
+/// The kept copy's path and its checked bytes.
+fn find(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     ensure!(
         !roots.is_empty(),
         "no kept-scans store is configured ({KEPT_SCANS_ENV} is not set)"
@@ -75,7 +80,9 @@ pub fn kept_scan(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>>
             for extension in EXTENSIONS {
                 let path = root.join(set).join(&relative).with_extension(extension);
                 match read_kept(&path, job.scan.bytes) {
-                    Ok(Some(scan)) if boinc::sha256(&scan) == job.scan.sha256 => return Ok(scan),
+                    Ok(Some(scan)) if boinc::sha256(&scan) == job.scan.sha256 => {
+                        return Ok((path, scan))
+                    }
                     Ok(Some(_)) | Err(_) => differs = Some(path),
                     Ok(None) => {}
                 }
@@ -101,20 +108,14 @@ pub fn kept_scan(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>>
     )
 }
 
-/// Whether the kept store has a file of the scan's size under the job's name. Nothing is read:
-/// [`kept_scan`] checks the bytes when they are needed.
-pub(crate) fn holds(job: &boinc::Job, roots: &[PathBuf]) -> bool {
-    let Ok(relative) = relative(job) else {
-        return false;
+/// Whether the kept store holds the job's scan, read and checked as [`kept_scan`] does, in a
+/// file that isn't inside the staging tree `staged`: a link into it goes when it is pruned.
+pub(crate) fn holds(job: &boinc::Job, roots: &[PathBuf], staged: &Path) -> bool {
+    let outside = |path: &Path| match (path.canonicalize(), staged.canonicalize()) {
+        (Ok(path), Ok(staged)) => !path.starts_with(staged),
+        _ => false,
     };
-    roots.iter().any(|root| {
-        SETS.iter().any(|set| {
-            EXTENSIONS.iter().any(|extension| {
-                std::fs::metadata(root.join(set).join(&relative).with_extension(extension))
-                    .is_ok_and(|m| m.is_file() && m.len() == job.scan.bytes)
-            })
-        })
-    })
+    find(job, roots).is_ok_and(|(path, _)| outside(&path))
 }
 
 /// `<batch>/<lccn>/<date>/<ed>/<seq>` for the job's page, from its queue message. Each part is
