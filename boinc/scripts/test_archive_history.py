@@ -1122,7 +1122,7 @@ class InParallelTests(unittest.TestCase):
 
 
 class MoveTests(unittest.TestCase):
-    """move() reads the archived file back, linked or copied, before the source goes."""
+    """move() reads the archived copy back, and the source again, before the source goes."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -1134,25 +1134,39 @@ class MoveTests(unittest.TestCase):
     def move(self):
         archive.move(self.source, self.target, self.entry, archive.plan_mark(self.source))
 
-    def test_a_hard_link_is_read_back(self):
+    def test_the_copy_is_read_back(self):
         with mock.patch.object(archive, "sha256_file", side_effect=archive.sha256_file) as hashed:
             self.move()
-        self.assertEqual([call.args[0] for call in hashed.call_args_list], [self.source, self.target])
+        self.assertEqual([call.args[0] for call in hashed.call_args_list],
+                         [self.source, self.target, self.source])
         self.assertEqual(self.target.read_bytes(), b"page")
         self.assertFalse(self.source.exists())
 
-    def move_when(self, when, change):
-        """move(), with the source changed just before or just after it is linked."""
-        real = os.link
+    def test_a_writer_that_still_has_the_source_open_cannot_change_the_archive(self):
+        for linked in (False, True):  # True: what an older tool that was stopped left behind
+            with self.subTest(linked=linked):
+                self.source.write_bytes(b"page")
+                self.target.unlink(missing_ok=True)
+                if linked:
+                    self.target.hardlink_to(self.source)
+                with open(self.source, "ab") as writer:
+                    self.move()
+                    writer.write(b"late")
+                self.assertFalse(self.source.exists())
+                self.assertEqual(self.target.read_bytes(), b"page")
 
-        def link(source, target):
+    def move_when(self, when, change):
+        """move(), with the source changed just before or just after it is copied."""
+        real = archive.copy_atomic
+
+        def copy(source, target):
             if when == "before":
                 change()
             real(source, target)
             if when == "after":
                 change()
 
-        with mock.patch.object(archive.os, "link", link):
+        with mock.patch.object(archive, "copy_atomic", copy):
             self.move()
 
     def rewrite(self, data):
@@ -1165,7 +1179,7 @@ class MoveTests(unittest.TestCase):
         other.write_bytes(data)
         os.replace(other, self.source)
 
-    def test_a_source_changed_between_the_hash_and_the_link_is_kept(self):
+    def test_a_source_changed_while_it_is_copied_is_kept(self):
         for change in (self.rewrite, self.replace):
             for when in ("before", "after"):
                 with self.subTest(change=change.__name__, when=when):
@@ -1197,8 +1211,7 @@ class MoveTests(unittest.TestCase):
             real_copy(source, target)
             self.rewrite(b"pag3")
 
-        with mock.patch.object(archive.os, "link", side_effect=OSError(18, "cross-device")), \
-                mock.patch.object(archive, "copy_atomic", copied), self.assertRaises(archive.Refused):
+        with mock.patch.object(archive, "copy_atomic", copied), self.assertRaises(archive.Refused):
             self.move()
         self.assertEqual(self.source.read_bytes(), b"pag3")
 
@@ -1239,8 +1252,7 @@ class MoveTests(unittest.TestCase):
         def damaged(source, target):
             target.write_bytes(b"pag3")
 
-        with mock.patch.object(archive.os, "link", side_effect=OSError(18, "cross-device")), \
-                mock.patch.object(archive, "copy_atomic", damaged), self.assertRaises(archive.Refused):
+        with mock.patch.object(archive, "copy_atomic", damaged), self.assertRaises(archive.Refused):
             self.move()
         self.assertEqual(self.source.read_bytes(), b"page")
 
@@ -1551,14 +1563,13 @@ class BridgeTests(unittest.TestCase):
         source = self.handoff / "jobs" / job_id(1) / "page"
         target = self.batch / "bridge/jobs" / job_id(1) / "page"
         target.parent.mkdir(parents=True)
-        # What a crash between os.link and os.replace leaves behind.
+        # What a crash of an older tool, which made hard links, leaves behind.
         target.with_name("page.partial").hardlink_to(source)
         archive.write_atomic(target, b"other bytes")
         self.assertEqual(source.read_bytes(), b"synthetic page")
         target.unlink()
         target.with_name("page.partial").hardlink_to(source)
-        with mock.patch.object(archive.os, "link", side_effect=OSError("cross-device")):
-            code, receipt, _ = run(self.argv("--apply", "--confirm-controller-paused"))
+        code, receipt, _ = run(self.argv("--apply", "--confirm-controller-paused"))
         self.assertEqual(code, 0, receipt)
         self.assertEqual(target.read_bytes(), b"synthetic page")
 

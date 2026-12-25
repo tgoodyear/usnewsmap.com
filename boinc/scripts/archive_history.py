@@ -192,8 +192,8 @@ def write_atomic(path, data):
     final name is always complete."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     partial = path.with_name(path.name + ".partial")
-    # A .partial left by a crash may be a hard link to the file being archived (move): opening
-    # it for writing would truncate the source too.
+    # A .partial left by a crash of an older tool may be a hard link to the file being archived:
+    # opening it for writing would truncate the source too.
     partial.unlink(missing_ok=True)
     with open(partial, "wb") as out:
         out.write(data)
@@ -2433,39 +2433,27 @@ def in_slices(hold, check, function, items, slice_secs, gap_secs):
 
 def move(source, target, entry, mark):
     """Moves one file into the archive, resumably: the archived copy is checked against the
-    planned hash before the source goes. The source must also still be the file with `mark`
+    planned hash before the source goes. It is always a copy, never a hard link: a process that still
+    has the source open could write through a link after the hashes were taken. The source must also still be the file with `mark`
     (plan_mark) that was planned, looked at last just before it goes: the assimilator takes no lock
     and can write the same bytes again. A `mark` of None is a file that an earlier run had moved
     before the marks were taken (adopt_marks), so one in place now was written since."""
     if present(source):
         require(mark is not None, f"{source} was written again after it was archived; stop and reconcile")
 
-        def drop_source():
-            """Removes the source once the archived file has been read back. A hard link is the
-            file just read; a separate source is read again, for it may have been rewritten."""
-            require(os.path.samefile(source, target) or sha256_file(source) == entry["sha256"],
-                    f"{source} changed while it was moved; stop and reconcile")
-            require(plan_mark(source) == mark,
-                    f"{source} was written again after the batch was planned; stop and reconcile")
-            source.unlink()
-
         require(source.is_file() and not source.is_symlink() and sha256_file(source) == entry["sha256"],
                 f"{source} changed since the batch was planned; stop and reconcile")
-        if target.is_file() and sha256_file(target) == entry["sha256"]:
-            drop_source()
-            return
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        partial = target.with_name(target.name + ".partial")
-        partial.unlink(missing_ok=True)
-        try:
-            os.link(source, partial)
-            os.replace(partial, target)
-        except OSError:
+        # An older tool that was stopped can have left a hard link to the source, so that is copied too.
+        if not (target.is_file() and not os.path.samefile(source, target)
+                and sha256_file(target) == entry["sha256"]):
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             copy_atomic(source, target)
-        # Read again even when it is a hard link: the file may have been rewritten in place.
-        require(sha256_file(target) == entry["sha256"], f"the archived copy of {source} does not match")
-        fsync_dir(target.parent)
-        drop_source()
+            require(sha256_file(target) == entry["sha256"], f"the archived copy of {source} does not match")
+        # Read again, for it may have been rewritten while it was copied.
+        require(sha256_file(source) == entry["sha256"], f"{source} changed while it was moved; stop and reconcile")
+        require(plan_mark(source) == mark,
+                f"{source} was written again after the batch was planned; stop and reconcile")
+        source.unlink()
         return
     require(target.is_file() and sha256_file(target) == entry["sha256"],
             f"{source} is gone but its archived copy is missing or wrong")
