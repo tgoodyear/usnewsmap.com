@@ -8,6 +8,7 @@ on every computer it was sent to, so it fails here first. Each worker is also gi
 known to refuse, which shows that a refusal is seen.
 """
 import argparse
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -24,24 +25,58 @@ def call(runtime, *args):
     return subprocess.run([runtime, *map(str, args)], capture_output=True, text=True)
 
 
+def page_problem(job, result, text, alto):
+    """Why collection would reject one page's outputs, or None: the checks of
+    `ResultManifest::matches`, and the words on the page job's scan."""
+    datetime.fromisoformat(result["completed_at"].replace("Z", "+00:00"))
+    sent = {"v": job["v"], "job_id": job["id"], "scan_sha256": job["scan"]["sha256"],
+            "engine": job["engine"]}
+    other = [name for name, value in sent.items() if result[name] != value]
+    if other:
+        return f"the result is for another job: {', '.join(other)}"
+    for name, data, field in (("text", text, "text_sha256"), ("ALTO", alto, "alto_sha256")):
+        if hashlib.sha256(data).hexdigest() != result[field]:
+            return f"{name} is not the one in the result"
+    text = text.decode()
+    if job.get("lines"):
+        # The fixture is read with another language's model, so only the shape is checked.
+        boxes = len(job["lines"]["lines"])
+        if not text.endswith("\n") or "\r" in text or text.count("\n") != boxes:
+            return f"line text {text!r} is not one line for each of {boxes} boxes"
+    elif text.strip() != "HELLO WORLD":
+        return f"read {text!r}"
+    return None
+
+
+def cut(data, part):
+    """The bytes of one page in a bundle's `texts` or `layouts`."""
+    start, end = part["offset"], part["offset"] + part["bytes"]
+    if not 0 <= start <= end <= len(data):
+        raise ValueError(f"range {start} to {end} is outside {len(data)} bytes")
+    return data[start:end]
+
+
 def finished(kind, work):
     """Why the worker's outputs are not those of a finished job, or None."""
-    if kind == "bundle":
-        pages = json.loads((work / "results.json").read_text())["pages"]
-        sent = len(json.loads((work / "ocr_bundle.json").read_text())["pages"])
+    if kind != "bundle":
+        return page_problem(json.loads((work / "request.json").read_text()),
+                            json.loads((work / "result.json").read_text()),
+                            (work / "text.txt").read_bytes(), (work / "layout.xml").read_bytes())
+    bundle = json.loads((work / "ocr_bundle.json").read_text())
+    results = json.loads((work / "results.json").read_text())
+    if (results["v"], results["bundle_id"]) != (bundle["v"], bundle["id"]):
+        return "the result is for another bundle"
+    jobs = [page["job"] for page in bundle["pages"]]
+    if [page["job_id"] for page in results["pages"]] != [job["id"] for job in jobs]:
+        return f"{len(results['pages'])} of {len(jobs)} pages, or not the pages sent"
+    texts, layouts = (work / "texts").read_bytes(), (work / "layouts").read_bytes()
+    for number, (job, page) in enumerate(zip(jobs, results["pages"]), 1):
         # A page that fails does not fail the bundle's process.
-        failed = [page.get("error") or page["outcome"] for page in pages if page["outcome"] != "ok"]
-        if failed or len(pages) != sent:
-            return f"{len(pages)} of {sent} pages, failed: {failed}"
-        return None
-    result = json.loads((work / "result.json").read_text())
-    for name, field in (("text.txt", "text_sha256"), ("layout.xml", "alto_sha256")):
-        if hashlib.sha256((work / name).read_bytes()).hexdigest() != result[field]:
-            return f"{name} is not the file in result.json"
-    text = (work / "text.txt").read_text().strip()
-    # The line job's fixture is read in another language's model, so its text isn't checked.
-    if kind != "lines" and text != "HELLO WORLD":
-        return f"read {text!r}"
+        if page["outcome"] != "ok":
+            return f"page {number} failed: {page.get('error')}"
+        why = page_problem(job, page["result"], cut(texts, page["text"]), cut(layouts, page["alto"]))
+        if why:
+            return f"page {number}: {why}"
     return None
 
 
@@ -65,7 +100,7 @@ def run(runtime, image, job, refusal):
             return f"refused (exit {done.returncode}): {said}"
         try:
             return finished(job.name, work)
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError, TypeError) as error:
             return f"unreadable outputs: {error!r}"
 
 
