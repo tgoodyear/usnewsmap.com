@@ -2038,6 +2038,35 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(output.exists())
         self.assertFalse((self.batch / "receipts/bridge.json").exists())
 
+    def test_an_older_tools_hard_linked_output_gets_a_file_of_its_own(self):
+        with mock.patch.object(archive, "archived_entries", side_effect=OSError("injected")):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        path = self.batch / "bridge-plan.json"
+        plan = json.loads(path.read_text())
+        plan.pop("marks")
+        path.write_text(json.dumps(plan))
+        name = plan["spool"][0]["path"]
+        # A writer that still has the moved file open.
+        with open(self.batch / "spool" / name, "ab") as writer:
+            code, receipt, errors = run(self.argv(*self.APPLY))
+            self.assertEqual(code, 0, errors)
+            writer.write(b"late")
+        self.assertEqual(archive.sha256_file(self.batch / "spool" / name), plan["spool"][0]["sha256"])
+        self.assertEqual(receipt["spool"]["files"], 6)
+
+    def test_a_copy_left_by_a_stopped_run_is_synced_before_its_source_goes(self):
+        source, target = self.batch.parent / "source", self.batch.parent / "target"
+        for path in (source, target):
+            path.write_bytes(b"same")
+        entry, calls = {"sha256": archive.sha256_file(source)}, []
+        with mock.patch.object(archive, "fsync_file", side_effect=lambda p: calls.append((p, source.exists()))), \
+                mock.patch.object(archive, "fsync_dir", side_effect=lambda p: calls.append((p, source.exists()))), \
+                mock.patch.object(archive, "copy_atomic") as copy:
+            archive.move(source, target, entry, archive.plan_mark(source))
+        copy.assert_not_called()
+        self.assertEqual(calls, [(target, True), (target.parent, True)])
+        self.assertFalse(source.exists())
+
     def older_unfinished_plan(self):
         """A plan of a tool that did not keep what the files looked like, with nothing moved yet."""
         with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):

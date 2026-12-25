@@ -179,6 +179,14 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def fsync_file(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def fsync_dir(path):
     fd = os.open(path, os.O_RDONLY)
     try:
@@ -2444,8 +2452,12 @@ def move(source, target, entry, mark):
         require(source.is_file() and not source.is_symlink() and sha256_file(source) == entry["sha256"],
                 f"{source} changed since the batch was planned; stop and reconcile")
         # An older tool that was stopped can have left a hard link to the source, so that is copied too.
-        if not (target.is_file() and not os.path.samefile(source, target)
+        if (target.is_file() and not os.path.samefile(source, target)
                 and sha256_file(target) == entry["sha256"]):
+            # The run that wrote it can have stopped before it was on disk, name and all.
+            fsync_file(target)
+            fsync_dir(target.parent)
+        else:
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             copy_atomic(source, target)
             require(sha256_file(target) == entry["sha256"], f"the archived copy of {source} does not match")
@@ -2928,8 +2940,13 @@ def bridge(args):
 
             def archive_spool(entry, _turn=None):
                 source = results / entry["path"]
+                target, mark = batch / "spool" / entry["path"], plan["marks"]["spool"][entry["path"]]
                 if present(source):
-                    move(source, batch / "spool" / entry["path"], entry, plan["marks"]["spool"][entry["path"]])
+                    move(source, target, entry, mark)
+                elif mark is None and target.is_file():
+                    # An older tool moved it, maybe as a hard link, and a writer can still have that
+                    # file open. A copy of its own can't change after it is hashed below.
+                    copy_atomic(target, target)
 
             read = {}  # for adopt_marks
 
