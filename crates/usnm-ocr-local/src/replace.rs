@@ -1178,6 +1178,7 @@ mod tests {
             ocr_engine: "tesseract/5.5.1 profile=eng".into(),
             ocr_reason: "bulk".into(),
             node: "node1".into(),
+            read: None,
             metric_version: usnm_core::damage::VERSION,
             ocred_at: at,
             ours: Scores {

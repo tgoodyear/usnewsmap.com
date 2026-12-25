@@ -18,6 +18,10 @@ pub enum ApiError {
     Unsupported(String),
     BadRequest(String),
     NotFound(String),
+    /// The stored reading a release's text came from isn't in the curated
+    /// store, which should hold it. The API answers `NotFound`'s 404; the
+    /// site's page view answers a 503, since the file may come back.
+    ReadingMissing(String),
     TooBroad(String),
     /// A search ran past its computation limit (`USNM_COMPUTE_CAP_SECS`),
     /// or the backend gave up on it.
@@ -103,6 +107,7 @@ impl IntoResponse for ApiError {
                 Some("bad_beacon")
             }
             ApiError::NotFound(_)
+            | ApiError::ReadingMissing(_)
             | ApiError::PageTooLarge(_)
             | ApiError::Unavailable(_)
             | ApiError::Timeout
@@ -151,7 +156,7 @@ impl IntoResponse for ApiError {
                 Some("Narrow the date range, add filters, or choose a coarser time bucket."),
                 None,
             ),
-            ApiError::NotFound(msg) => (
+            ApiError::NotFound(msg) | ApiError::ReadingMissing(msg) => (
                 StatusCode::NOT_FOUND,
                 "/errors/not-found",
                 "Not found",
