@@ -1,6 +1,6 @@
 # Checks before a job is sent
 
-Stage 0 of the [controller design](controller-workers-design.md) (its sections 4 and 6): what keeps a job that a released worker would refuse from reaching volunteers, and how to find and cancel such jobs if they got out. The code is `gate.rs` and `recall.rs` in `crates/usnm-boinc/src`.
+Stage 0 of the [controller design](controller-workers-design.md) (its sections 4 and 6): what keeps a job that a released worker would refuse from reaching volunteers, and how to find and cancel such jobs if they got out. The code is `gate.rs`, `gate/pairings.rs` and `recall.rs` in `crates/usnm-boinc/src`.
 
 Everything here is off until its setting is there. With no setting, submits do what they did before.
 
@@ -9,6 +9,8 @@ Everything here is off until its setting is there. With no setting, submits do w
 | `USNM_RECORD_EXPORTER_BUILD=1`       | `handoff.env`, `bridge.env` | `export` and the retries write the commit they were built from on each new record |
 | `USNM_REFUSE_UNTESTED_KINDS=preview` | `bridge.env`                | A submit says in its log which jobs the next setting would refuse, and sends them |
 | `USNM_REFUSE_UNTESTED_KINDS=1`       | `bridge.env`                | A submit makes no workunit for a job of a kind CI does not cover for its worker   |
+| `USNM_PAIRING_GATE=preview`          | `bridge.env`                | A submit says in its log which jobs the next setting would refuse, and sends them |
+| `USNM_PAIRING_GATE=1`                | `bridge.env`                | A new pairing sends a first batch only, and one the worker refuses is stopped     |
 
 The refusal of exact-identity jobs ([onprem.md](onprem.md#exact-identity-retries-2600)) is separate and always on.
 
@@ -51,6 +53,56 @@ usnm-boinc-step --env prod --target bridge --step gate --wait-mins 15
 
 To roll back, remove the setting. No record changes.
 
+## New pairings start with a first batch
+
+A pairing is one exporter build, one worker version and one kind of job. With `USNM_PAIRING_GATE=1` each has a state, kept in `gate/pairings.json` under the hand-off root:
+
+| State     | What a submit does with its jobs                                             |
+| --------- | ---------------------------------------------------------------------------- |
+| `trial`   | Sends up to 6 workunits at once and 24 in all. Every new pairing starts here |
+| `open`    | Sends them all                                                               |
+| `stopped` | Sends none, until an operator sets the pairing again                         |
+
+A trial pairing opens by itself when 3 of its first workunits have a valid result, from at least two computers. If 24 have gone out and it has not opened, it waits for an operator. A bundle counts as one workunit, and one in which any page failed does not count as a success: BOINC calls its result valid all the same. Nor does a workunit that BOINC failed or cancelled for good, even with a good result.
+
+A job that is not sent is refused as an untested kind is: it stays `reserved`, its reason is in `gate/refused/`, and the plan's next submit tries it again. No page is lost when a pairing closes. With the setting on, a bundle holds pages of one build only. A job with no pinned version must pass for every page worker listed.
+
+**A new exporter binary is a new build**, for exports and for retries, so after a deploy that recompiles one its pairings start as trials. (A server image that uses the last binary again keeps its build: [The exporter build](#the-exporter-build).) The jobs of the earlier build are still sent. To skip the first batch for a build that is known to be good, set its pairings open before the deploy.
+
+## A stop on a pattern
+
+The first thing a submit step does, with the setting at `1` or `preview`, is read the results that came back. When the worker refused three different workunits of one pairing on two or more computers, the pairing is stopped at once, whether it was open or a trial. The same step then sends no more of its jobs. The stop never cancels anything: the jobs already out are cancelled with a [recall](#recall).
+
+BOINC stores a refusal as a client error (`outcome` 3) whose stderr ends with the worker's error, for example `Error: job identity mismatch`. Version 106 has no exit code of its own for it, so it is told apart by that text: the messages of the job file's own checks, listed as `REFUSALS` in `pairings.rs`. A crash, a timeout, a damaged download, a missing model file and an engine failure do not count. Nor do any number of refusals from one computer.
+
+Version 106 checks every page of a bundle before it starts, so one page it refuses fails the whole bundle and counts. A page that fails later, in the run, is only an error inside a valid result. That keeps a trial from opening, but does not stop a pairing that is already open.
+
+It reads the newest 300 refused results of the last two days. If the database can't be read, the step logs that and submits with the pairings as they were. A stop shows in the submit log, in `GATE_ACTION=list` and as refused jobs; nothing sends an alert yet.
+
+## Turning the pairing gate on
+
+Without the seeding in step 4, every pairing would start as a trial and the queue would run low. Do these in order:
+
+1. Turn on `USNM_RECORD_EXPORTER_BUILD` ([above](#the-exporter-build)). Without it every job is of build `unrecorded`, a new exporter looks the same as the old one, and the gate only guards new kinds and versions.
+2. Add `USNM_PAIRING_GATE=preview` to `bridge.env`. A submit now says which jobs would be refused, and `observe` may already write a stop to `gate/pairings.json`, which preview does not enforce.
+3. List the builds that have jobs on the host: `jq -r '.exporter_build // "unrecorded"' <hand-off root>/jobs/*/record.json | sort | uniq -c`. Do this once the running images have made jobs with step 1 on, for exports and for retries: a build can be older than its image's tag, so the records are the only list to go by.
+4. Set the known good pairings open: each of those builds, with `page`, `page-score`, `retry` and `bundle` for version 106 and `lines` for 108.
+
+   ```sh
+   usnm-boinc-step --env prod --target bridge --step gate --wait-mins 15 \
+     --var GATE_ACTION=set --var GATE_BUILD=unrecorded --var GATE_KIND=bundle \
+     --var GATE_APP_VERSION=106 --var GATE_STATE=open
+   usnm-boinc-step --env prod --target bridge --step gate --wait-mins 15 --var GATE_ACTION=list
+   ```
+
+   Do not open a build whose jobs were refused, such as those of 21 Dec: recall its jobs first.
+
+5. When the submit logs of a day say nothing would be refused but what you expect, change the setting to `1`.
+
+To reopen a stopped pairing, fix the cause, recall its open jobs and set it to `trial`, or to `open`. Setting a pairing forgets what was seen of it, so an earlier refusal does not stop it again. A refusal that arrives later does. Jobs from before the fix count too, so an old `unrecorded` job refused late can stop `unrecorded`.
+
+To roll back, remove the setting. The next submit sends what was refused. `gate/pairings.json` is then ignored and may stay. An image older than the gate ignores it too.
+
 ## Recall
 
 `usnm-boinc recall` lists the open `usnm_ocr` workunits made by jobs of one exporter build, kind and worker version. Open means not cancelled, not failed for good and with no accepted result. It reads the jobs from the hand-off root and the workunits from the BOINC database, and prints one JSON line for each and a summary last. It cancels nothing unless told to.
@@ -83,5 +135,5 @@ Afterwards the collect step finds the cancelled units as it finds any other:
 ## What is not here
 
 - **The worker's own acceptance check** (the rest of check 2) and **ending a job on its second refusal** (check 5) both need a new worker release. Until version 106 is retired, the refusals above cover the known mismatch and untested kinds, and do not prove that a worker accepts a given job.
-- **The first batch of a new pairing** (check 3) and **the stop on a pattern** (check 4) follow in a separate change.
+- **An alert** on the first refused job or a stopped pairing. Both are in the submit log and the `gate` step only.
 - Native units (`usnm_ocr_native`), the cloud submit path, and the gold and spot-check replays are not checked: the CI set does not cover their workers.

@@ -13,7 +13,7 @@ use std::{
 use usnm_ocr_contract::boinc;
 
 /// Workunit names in one inventory query.
-const NAMES_PER_QUERY: usize = 500;
+pub(crate) const NAMES_PER_QUERY: usize = 500;
 
 /// The BOINC database, as the other steps reach it.
 #[derive(Debug, clap::Args)]

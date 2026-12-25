@@ -3,18 +3,23 @@
 //! of its kinds (`scripts/ci/released-workers.py`). With `USNM_REFUSE_UNTESTED_KINDS=1` a job of
 //! a kind CI does not cover for its worker version gets no workunit: it stays reserved, so the
 //! same submit takes it once the worker list covers it, and its reason is kept under
-//! `gate/refused/` for `usnm-boinc gate refused`.
+//! `gate/refused/` for `usnm-boinc gate refused`. [`pairings`] adds the gate on a new exporter
+//! build, with `USNM_PAIRING_GATE=1`.
 use crate::{atomic, load, Record, Stage};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use usnm_ocr_contract::boinc::{self, Job, LINE_WORDS_PROFILE};
 
+pub mod pairings;
+
 /// The setting that has `export` and `retry` write [`Record::exporter_build`]. It goes on only
 /// once every reader of the journal record knows the field (docs/boinc/server/job-gate.md).
 pub const RECORD_BUILD: &str = "USNM_RECORD_EXPORTER_BUILD";
 /// The setting of the kind check: `1` refuses, `preview` only says what it would refuse.
 pub const REFUSE_UNTESTED: &str = "USNM_REFUSE_UNTESTED_KINDS";
+/// The setting of the pairing gate ([`pairings`]): `1` closes, `preview` only says so.
+pub const PAIRING_GATE: &str = "USNM_PAIRING_GATE";
 /// The build of a record that carries none.
 pub const UNRECORDED: &str = "unrecorded";
 
@@ -126,7 +131,7 @@ pub fn untested(kind: &str, version: Option<u32>) -> anyhow::Result<Option<Strin
     )
 }
 
-/// How the kind check is set.
+/// How a check is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Off,
@@ -150,14 +155,21 @@ impl Mode {
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
     pub untested: Mode,
+    pub pairings: Mode,
 }
 
 impl Settings {
     pub const OFF: Self = Self {
         untested: Mode::Off,
+        pairings: Mode::Off,
     };
     pub fn from_env() -> anyhow::Result<Self> {
+        #[cfg(all(test, unix))]
+        if let Some(settings) = tests::SETTINGS.get() {
+            return Ok(settings);
+        }
         Ok(Self {
+            pairings: Mode::parse(PAIRING_GATE, std::env::var(PAIRING_GATE).ok().as_deref())?,
             untested: Mode::parse(
                 REFUSE_UNTESTED,
                 std::env::var(REFUSE_UNTESTED).ok().as_deref(),
@@ -190,7 +202,8 @@ pub(crate) fn is_refused(root: &Path, id: &str) -> anyhow::Result<bool> {
 
 /// Whether the checks refuse a workunit for `record`, for a caller that holds the root's lock.
 /// A refused job stays reserved, its reason is written down, stderr has it and stdout says
-/// `refused <id>`. A job that passes drops an earlier refusal.
+/// `refused <id>`. A job that passes drops an earlier refusal. A page that is to go in a
+/// bundle (`bundled`) has its pairing checked with the whole bundle's ([`refuse_bundle`]).
 pub(crate) fn refuse(
     root: &Path,
     record: &Record,
@@ -199,24 +212,70 @@ pub(crate) fn refuse(
     settings: Settings,
 ) -> anyhow::Result<bool> {
     let id = &record.job.id;
-    if settings.untested == Mode::Off {
-        return allow(root, id);
+    if settings.untested != Mode::Off {
+        let kind = kind(&record.job, bundled)?;
+        if let Some(reason) = untested(kind, version)? {
+            if settings.untested == Mode::On {
+                return set_aside(root, record, version, bundled, &reason);
+            }
+            eprintln!("job {id} would be refused (preview): {reason}");
+        }
     }
-    let kind = kind(&record.job, bundled)?;
-    let Some(reason) = untested(kind, version)? else {
-        return allow(root, id);
+    if settings.pairings != Mode::Off && !bundled {
+        let preview = settings.pairings == Mode::Preview;
+        let name = format!("usnm_{id}");
+        if let Some(reason) = pairings::closed(root, &[record], &name, version, false, preview)? {
+            if !preview {
+                return set_aside(root, record, version, false, &reason);
+            }
+            eprintln!("job {id} would be refused (preview): {reason}");
+        }
+    }
+    allow(root, id)
+}
+
+/// [`refuse`] for the pairing of a whole bundle, `workunit`: its pages are refused together.
+pub(crate) fn refuse_bundle(
+    root: &Path,
+    records: &[Record],
+    workunit: &str,
+    version: u32,
+    settings: Settings,
+) -> anyhow::Result<bool> {
+    if settings.pairings == Mode::Off {
+        return Ok(false);
+    }
+    let preview = settings.pairings == Mode::Preview;
+    let version = Some(version);
+    let pages: Vec<&Record> = records.iter().collect();
+    let Some(reason) = pairings::closed(root, &pages, workunit, version, true, preview)? else {
+        return Ok(false);
     };
-    if settings.untested == Mode::Preview {
-        eprintln!("job {id} would be refused (preview): {reason}");
-        return allow(root, id);
+    if preview {
+        eprintln!("{workunit} would be refused (preview): {reason}");
+        return Ok(false);
     }
+    for record in records {
+        set_aside(root, record, version, true, &reason)?;
+    }
+    Ok(true)
+}
+
+fn set_aside(
+    root: &Path,
+    record: &Record,
+    version: Option<u32>,
+    bundled: bool,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    let id = &record.job.id;
     let refused = Refused {
         job: id.clone(),
         plan: record.plan.clone(),
         exporter_build: build_of(record).to_owned(),
         app_version_num: version,
-        kind: kind.to_owned(),
-        reason,
+        kind: kind(&record.job, bundled)?.to_owned(),
+        reason: reason.to_owned(),
         at: chrono::Utc::now().to_rfc3339(),
     };
     atomic(
@@ -224,8 +283,8 @@ pub(crate) fn refuse(
         &serde_json::to_vec_pretty(&refused)?,
     )?;
     eprintln!(
-        "job {id} refused, no workunit made and still reserved: {} (build {})",
-        refused.reason, refused.exporter_build
+        "job {id} refused, no workunit made and still reserved: {reason} (build {})",
+        refused.exporter_build
     );
     println!("refused {id}");
     Ok(true)
@@ -268,13 +327,56 @@ pub enum GateCommands {
         #[arg(long)]
         root: PathBuf,
     },
+    /// Print each pairing that has a state, as one JSON line.
+    List {
+        #[arg(long)]
+        root: PathBuf,
+    },
+    /// Set a pairing: open for one known to be good, stopped to close it, trial for a new
+    /// first batch.
+    Set {
+        #[arg(long)]
+        root: PathBuf,
+        #[command(flatten)]
+        pairing: pairings::Pairing,
+        #[arg(long, value_enum)]
+        state: pairings::State,
+    },
+    /// Read the results that came back, then open or stop pairings by them. Prints each pairing
+    /// that changed as one JSON line. It never cancels a workunit.
+    Observe {
+        #[arg(long)]
+        root: PathBuf,
+        #[command(flatten)]
+        database: crate::recall::Database,
+    },
 }
 
-pub fn run(command: GateCommands) -> anyhow::Result<()> {
+pub async fn run(command: GateCommands) -> anyhow::Result<()> {
     match command {
         GateCommands::Refused { root } => {
             for refused in refused(&root)? {
                 println!("{}", serde_json::to_string(&refused)?);
+            }
+        }
+        GateCommands::List { root } => {
+            for entry in pairings::list(&root)? {
+                println!("{}", serde_json::to_string(&entry)?);
+            }
+        }
+        GateCommands::Set {
+            root,
+            pairing,
+            state,
+        } => {
+            let entry = pairings::set(&root, pairing, state)?;
+            println!("{}", serde_json::to_string(&entry)?);
+        }
+        GateCommands::Observe { root, database } => {
+            let query = async |sql: String| database.query(&sql).await;
+            for entry in pairings::observe(&root, query).await? {
+                eprintln!("{} is now {:?}: {}", entry.pairing, entry.state, entry.why);
+                println!("{}", serde_json::to_string(&entry)?);
             }
         }
     }
@@ -285,6 +387,26 @@ pub fn run(command: GateCommands) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::bundle::submit::tests::Server;
+
+    thread_local! {
+        /// The settings a test gives its thread in place of the environment's, which every
+        /// test shares.
+        pub(super) static SETTINGS: std::cell::Cell<Option<Settings>> =
+            const { std::cell::Cell::new(None) };
+    }
+    pub(super) struct Given;
+    impl Drop for Given {
+        fn drop(&mut self) {
+            SETTINGS.set(None);
+        }
+    }
+    impl Settings {
+        /// Gives this thread `self` until the guard is dropped.
+        pub(super) fn for_test(self) -> Given {
+            SETTINGS.set(Some(self));
+            Given
+        }
+    }
 
     #[test]
     fn kinds_are_told_apart_and_only_the_ci_set_is_covered() {
@@ -335,9 +457,13 @@ mod tests {
     fn a_refused_job_stays_reserved_with_its_reason_until_it_passes() {
         let (s, ids) = Server::new(&[1]);
         let record = load(&s.root, &ids[0]).unwrap();
-        let on = Settings { untested: Mode::On };
+        let on = Settings {
+            untested: Mode::On,
+            ..Settings::OFF
+        };
         let preview = Settings {
             untested: Mode::Preview,
+            ..Settings::OFF
         };
         assert!(!refuse(&s.root, &record, Some(999), false, Settings::OFF).unwrap());
         assert!(!refuse(&s.root, &record, Some(999), false, preview).unwrap());

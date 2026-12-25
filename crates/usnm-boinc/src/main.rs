@@ -177,7 +177,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Handoff(command) => handoff::cli::run(command).await,
         Commands::Cloud(command) => cloud::cli::run(command).await,
         Commands::Recall(args) => recall::recall(args).await,
-        Commands::Gate(command) => gate::run(command),
+        Commands::Gate(command) => gate::run(command).await,
         Commands::Status(args) => job::status(args),
         Commands::DocsMigrate(args) => migrate::docs_migrate(args).await,
         Commands::QueueMove(args) => migrate::queue_move(args).await,
