@@ -31,7 +31,7 @@ pub const COMPUTERS: usize = 2;
 const WINDOW_SECS: i64 = 2 * 24 * 3600;
 /// A first-batch workunit BOINC does not have after this long was never made.
 const NEVER_MADE_SECS: i64 = 3600;
-/// Refused results one [`observe`] reads, newest first.
+/// Refused results one query of [`observe`] reads. It asks again until it has them all.
 const MAX_ROWS: usize = 300;
 /// Bytes read from the end of a result's stderr: with [`MAX_ROWS`], under `query_db`'s limit.
 const STDERR_TAIL: usize = 8192;
@@ -175,8 +175,9 @@ impl Sent {
 pub struct Entry {
     pub pairing: Pairing,
     pub state: State,
-    /// A refusal from this second (Unix time) or before does not count: when an operator set the
-    /// pairing, or when it was first seen.
+    /// When an operator set the pairing, or when it was first seen (Unix time). A refusal from
+    /// this second or before does not count, nor does one of a workunit made before it: a job
+    /// from before a fix can come back days after it.
     pub since: i64,
     pub why: String,
     /// The first batch, by workunit.
@@ -402,19 +403,23 @@ fn made_by(root: &Path, workunit: &str) -> anyhow::Result<Option<(String, String
     Ok(first.filter(|_| made.is_empty()))
 }
 
-/// The failed results since `from` whose stderr has one of [`REFUSALS`], newest first.
-fn refused_sql(from: i64) -> String {
+/// The next [`MAX_ROWS`] results after `after` (their time and id), oldest first, that failed with
+/// one of [`REFUSALS`] in their stderr and whose workunit was made at `made_from` or later.
+fn refused_sql(after: (i64, u64), made_from: i64) -> String {
+    let (at, id) = after;
     let says: Vec<String> = REFUSALS
         .iter()
         .map(|r| format!("r.stderr_out LIKE '%{r}%'"))
         .collect();
     format!(
-        "SELECT w.name, r.hostid, v.version_num, r.received_time, \
+        "SELECT r.id, w.name, r.hostid, v.version_num, w.create_time, r.received_time, \
          HEX(RIGHT(r.stderr_out,{STDERR_TAIL})) \
          FROM result r JOIN app a ON a.id=r.appid JOIN workunit w ON w.id=r.workunitid \
          JOIN app_version v ON v.id=r.app_version_id \
          WHERE a.name='usnm_ocr' AND r.server_state=5 AND r.outcome=3 \
-         AND r.received_time>={from} AND ({}) ORDER BY r.received_time DESC, r.id DESC LIMIT {MAX_ROWS}",
+         AND r.received_time>={at} AND (r.received_time>{at} OR r.id>{id}) \
+         AND w.create_time>={made_from} AND ({}) \
+         ORDER BY r.received_time, r.id LIMIT {MAX_ROWS}",
         says.join(" OR ")
     )
 }
@@ -474,17 +479,21 @@ struct Refusal {
     pairing: Pairing,
     workunit: String,
     host: u64,
+    /// When its workunit was made.
+    made: i64,
     at: i64,
 }
 
-/// The refusal in a row of [`refused_sql`], when it is one and the journal knows its pairing.
-fn refused(root: &Path, line: &str) -> anyhow::Result<Option<Refusal>> {
+/// Where a row of [`refused_sql`] stands in its order, and the refusal in it, when it is one and
+/// the journal knows its pairing.
+fn refused(root: &Path, line: &str) -> anyhow::Result<((i64, u64), Option<Refusal>)> {
     let columns: Vec<&str> = line.split('\t').collect();
-    let [workunit, host, version, at, stderr] = columns[..] else {
+    let [id, workunit, host, version, made_at, at, stderr] = columns[..] else {
         anyhow::bail!("unexpected refused-result row");
     };
+    let place = (at.parse()?, id.parse()?);
     if failed_result::unhex(stderr).is_none_or(|s| refusal(&s).is_none()) {
-        return Ok(None);
+        return Ok((place, None));
     }
     // One unreadable journal record must not keep the others from being counted.
     let made = made_by(root, workunit).unwrap_or_else(|error| {
@@ -492,9 +501,9 @@ fn refused(root: &Path, line: &str) -> anyhow::Result<Option<Refusal>> {
         None
     });
     let Some((exporter_build, kind)) = made else {
-        return Ok(None);
+        return Ok((place, None));
     };
-    Ok(Some(Refusal {
+    let refusal = Refusal {
         pairing: Pairing {
             exporter_build,
             app_version_num: version.parse()?,
@@ -502,8 +511,10 @@ fn refused(root: &Path, line: &str) -> anyhow::Result<Option<Refusal>> {
         },
         workunit: workunit.to_owned(),
         host: host.parse()?,
-        at: at.parse()?,
-    }))
+        made: made_at.parse()?,
+        at: place.0,
+    };
+    Ok((place, Some(refusal)))
 }
 
 /// Reads what came back, opens each pairing whose first batch worked and stops each whose jobs
@@ -527,9 +538,29 @@ where
             known.extend([back(line)?]);
         }
     }
+    // Refusals of workunits made before every pairing here was set count for none, and there can be
+    // thousands. Nor can one count for a pairing not here yet: that one starts when it is first used.
+    let made_from = before
+        .iter()
+        .filter(|e| e.state != State::Stopped)
+        .map(|e| e.since)
+        .min()
+        .unwrap_or(now - WINDOW_SECS);
     let mut refusals = vec![];
-    for line in query(refused_sql(now - WINDOW_SECS)).await?.lines() {
-        refusals.extend(refused(root, line)?);
+    let mut after = (now - WINDOW_SECS, 0);
+    loop {
+        let rows = query(refused_sql(after, made_from)).await?;
+        let mut read = 0;
+        for line in rows.lines() {
+            let (place, refusal) = refused(root, line)?;
+            ensure!(place > after, "the refused results are out of order");
+            after = place;
+            refusals.extend(refusal);
+            read += 1;
+        }
+        if read < MAX_ROWS {
+            break;
+        }
     }
 
     let _lock = Lock::take(root)?;
@@ -538,7 +569,9 @@ where
     for refusal in refusals {
         let at = place(&mut entries, refusal.pairing, now - WINDOW_SECS);
         let entry = &mut entries[at];
-        if entry.state != State::Stopped && refusal.at > entry.since {
+        // A new pairing's first workunits may be made in the very second it is first seen.
+        let counts = refusal.at > entry.since && refusal.made >= entry.since;
+        if entry.state != State::Stopped && counts {
             let hosts = entry.refused.entry(refusal.workunit).or_default();
             hosts.insert(refusal.host);
         }
@@ -610,10 +643,17 @@ mod tests {
         entry.map(|e| e.state)
     }
 
-    /// A row of [`refused_sql`], received at `at`.
-    fn failed_at(at: i64, workunit: &str, host: u64, stderr: &str) -> String {
+    /// A row of [`refused_sql`]: a workunit made at `made` whose result was received at `at`.
+    fn made_and_failed_at(made: i64, at: i64, workunit: &str, host: u64, stderr: &str) -> String {
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let hex: String = stderr.bytes().map(|b| format!("{b:02X}")).collect();
-        format!("{workunit}\t{host}\t106\t{at}\t{hex}\n")
+        format!("{id}\t{workunit}\t{host}\t106\t{made}\t{at}\t{hex}\n")
+    }
+
+    /// One made in the second it was received.
+    fn failed_at(at: i64, workunit: &str, host: u64, stderr: &str) -> String {
+        made_and_failed_at(at, at, workunit, host, stderr)
     }
 
     /// [`failed_at`] after everything the test did before.
@@ -670,7 +710,7 @@ mod tests {
             assert!(!said.contains(['\'', '"', '\\', '%', '_']), "{said}");
         }
         assert_eq!(
-            refused_sql(0).matches('\'').count(),
+            refused_sql((0, 0), 0).matches('\'').count(),
             2 * (REFUSALS.len() + 1)
         );
     }
@@ -899,6 +939,69 @@ mod tests {
         let all = one_computer + &second;
         assert!(see(&s, "", &all).await.is_empty());
         assert_eq!(state(&s, &page), Some(State::Open));
+    }
+
+    /// After the #2600 fix, volunteers still held bad jobs that share a pairing with good ones.
+    #[tokio::test]
+    async fn a_job_made_before_the_order_does_not_stop_a_pairing_when_it_comes_back() {
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let page = pairing(UNRECORDED, "page");
+        let since = set(&s.root, page.clone(), State::Open).unwrap().since;
+        let rows = |made: i64| -> String {
+            (0..3)
+                .map(|n| {
+                    let name = format!("usnm_{}", ids[n]);
+                    made_and_failed_at(made, since + 60, &name, 7 + n as u64, IDENTITY)
+                })
+                .collect()
+        };
+        assert!(see(&s, "", &rows(since - 1)).await.is_empty());
+        assert!(list(&s.root).unwrap()[0].refused.is_empty());
+        // Those made since then do, from its first second.
+        see(&s, "", &rows(since)).await;
+        assert_eq!(state(&s, &page), Some(State::Stopped));
+    }
+
+    /// Refusals that count for nothing fill the first answer: those that count come in the next.
+    #[tokio::test]
+    async fn every_refusal_is_read_and_none_made_before_all_pairings_were_set() {
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let page = pairing(UNRECORDED, "page");
+        let stopped = pairing(&build('e'), "page");
+        set(&s.root, stopped, State::Stopped).unwrap();
+        let since = set(&s.root, page.clone(), State::Open).unwrap().since;
+        let unknown = format!("usnm_{}", build('0'));
+        let first: Vec<String> = (0..MAX_ROWS)
+            .map(|_| failed_at(since + 1, &unknown, 7, IDENTITY))
+            .collect();
+        let last: Vec<&str> = first[MAX_ROWS - 1].split('\t').collect();
+        let next = format!("r.received_time>{} OR r.id>{}", since + 1, last[0]);
+        let second: String = (0..3)
+            .map(|n| {
+                failed_at(
+                    since + 2,
+                    &format!("usnm_{}", ids[n]),
+                    7 + n as u64,
+                    IDENTITY,
+                )
+            })
+            .collect();
+        let asked = std::cell::Cell::new(0);
+        observe(&s.root, async |sql: String| {
+            assert!(sql.contains(&format!("w.create_time>={since} ")), "{sql}");
+            asked.set(asked.get() + 1);
+            Ok(match asked.get() {
+                1 => first.concat(),
+                _ => {
+                    assert!(sql.contains(&next), "{sql}");
+                    second.clone()
+                }
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(asked.get(), 2);
+        assert_eq!(state(&s, &page), Some(State::Stopped));
     }
 
     /// The 21 Dec 2026 fault (#2600): a new exporter build gave jobs an id that the released
