@@ -65,7 +65,7 @@ pub enum ClaimCommands {
         #[arg(long, default_value_t = 10)]
         max: usize,
         /// Most messages received from each queue, usable or not (default: ten times
-        /// --max). Each queue has its own budget (#1057).
+        /// --max, and at least 5,000). Each queue has its own budget (#1057).
         #[arg(long)]
         max_receives: Option<usize>,
         /// The hand-off container: the plans' lists under `scheduler/held-pages/` name the
@@ -341,7 +341,9 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                     &x::Options {
                         queues,
                         max,
-                        max_receives: max_receives.unwrap_or(max * 10).max(max),
+                        max_receives: max_receives
+                            .unwrap_or_else(|| x::receive_budget(max))
+                            .max(max),
                         lease: std::time::Duration::from_secs(lease_hours * 3600),
                     },
                     &out,
