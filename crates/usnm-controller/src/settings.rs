@@ -421,8 +421,8 @@ impl Settings {
         );
         let refill_cap = whole(&flags, "--refill-cap")?.unwrap_or(c.batch_size);
         ensure!(
-            (1..=MAX_TICK_PAGES).contains(&refill_cap),
-            "--refill-cap is out of range"
+            (2..=MAX_TICK_PAGES).contains(&refill_cap),
+            "--refill-cap is out of range: the worker needs room for two pages, one of them for a refused job"
         );
         let explicit_global = whole(&flags, "--max-global-pending")?.or(c.max_global_pending);
         let explicit_high = whole(&flags, "--high-watermark")?.or(c.high_watermark);
@@ -767,6 +767,7 @@ pub(crate) mod tests {
             "--new-limit 3",
             "--refill-cap",
             "--refill-cap 0",
+            "--refill-cap 1",
             "--global-hard-cap 5000",
             "--other-app-budget 5000",
             "--journal-high-mark 10 --journal-low-mark 10",

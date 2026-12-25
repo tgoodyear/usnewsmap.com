@@ -22,7 +22,7 @@ use crate::pgtests::{page_of, ONE_AT_A_TIME};
 use crate::refill::{settle_plans, step_with, Decision, Live, Step};
 use crate::report;
 use crate::scheduler::observe;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, Status};
 use crate::status::{AppCounts, Apps, StatusPage};
 use crate::store;
 
@@ -71,6 +71,10 @@ struct World {
     ran: BTreeMap<String, usize>,
     log: Vec<(String, bool)>,
     hang: Option<At>,
+    /// How long an export takes.
+    slow_export: Duration,
+    /// The status page's count, which goes away when the worker takes its lock on the host.
+    page_fails: Option<Arc<StdMutex<Option<u64>>>>,
     /// The export that fails after its first pages.
     fail_export: Option<usize>,
     /// Journals that an export left unfinished.
@@ -312,6 +316,15 @@ impl Runner for Fake {
         };
         self.at(&step, nth, false).await;
         tokio::time::sleep(Duration::from_millis(2)).await;
+        if step == "lock-acquire" {
+            if let Some(unsent) = &self.world.borrow().page_fails {
+                *unsent.lock().unwrap() = None;
+            }
+        }
+        let slow = self.world.borrow().slow_export;
+        if step == "export" {
+            tokio::time::sleep(slow).await;
+        }
         if self.world.borrow().overlap && (step.as_str(), nth) == ("claim", 2) {
             while !self.world.borrow().ran.contains_key("export") {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -942,6 +955,78 @@ async fn pg_controller_a_lease_about_to_end_is_left_to_the_tick() {
     std::fs::write(path, state.to_string()).unwrap();
     bench.step("w1").await;
     bench.all_done([1, 3].into_iter(), "").await;
+}
+
+/// A claim may come too near its end while its page is exported. Its job waits for the tick to
+/// renew the claim, and that is no refusal.
+#[tokio::test]
+async fn pg_controller_a_lease_that_runs_down_in_the_export_holds_its_job_back() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    // The first three pages make a unit of their own.
+    for others in [vec![1, 2, 3], vec![]] {
+        let Some(bench) = Bench::new(0, Mode::Live, "").await else {
+            return;
+        };
+        let pages: Vec<usize> = others.iter().copied().chain([4]).collect();
+        claimed_by_the_tick(&bench, &pages);
+        bench.fake.world.borrow_mut().slow_export = Duration::from_millis(3200);
+        let path = bench.dir.join("state.json");
+        let lease = |until: f64| {
+            let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            state["claims"][page(4)]["lease_until"] = json!(until);
+            std::fs::write(&path, state.to_string()).unwrap();
+        };
+        lease(host::now() + 3603.0);
+        bench.step("w1").await;
+        assert!(bench.fake.world.borrow().journals.contains(&4));
+        let sent: BTreeMap<String, usize> = others.iter().map(|n| (id(*n), 1)).collect();
+        assert_eq!(bench.submitted(), sent);
+        let result = bench.result().await;
+        assert_eq!(result["refill"]["submitted"], others.len());
+        assert_ne!(result["refill"]["ended"], "jobs_refused");
+        lease(host::now() + 7200.0);
+        bench.job().await;
+        bench.step("w1").await;
+        bench.all_done(pages.into_iter(), "").await;
+    }
+}
+
+/// A tick without a status page counts nothing there, so the page may fail
+/// once the hold has begun.
+#[tokio::test]
+async fn pg_controller_a_plan_without_a_status_page_does_not_need_one() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    let path = bench.dir.join("tick.json");
+    let mut tick: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    tick.as_object_mut().unwrap().remove("server_status_url");
+    std::fs::write(&path, tick.to_string()).unwrap();
+    let flags = std::fs::read_to_string(bench.dir.join("tick.flags")).unwrap();
+    let settings = Settings::parse(bench.plan(), APP, &tick.to_string(), &flags).unwrap();
+    assert_eq!(settings.status, Status::Unread);
+    bench.digest = settings.digest;
+    bench.tick(0);
+    bench.fake.world.borrow_mut().page_fails = Some(bench.unsent.clone());
+    bench.step("w1").await;
+    assert!(bench.unsent.lock().unwrap().is_none());
+    bench.all_done(1..=PAGES, "").await;
+}
+
+/// The smallest hold still has room for a refused job and for another.
+#[tokio::test]
+async fn pg_controller_the_smallest_hold_tries_a_refused_job_again() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(3, Mode::Live, "--refill-cap 2").await else {
+        return;
+    };
+    bench.fake.world.borrow_mut().refuse = [1].into();
+    bench.step("w1").await;
+    bench.fake.world.borrow_mut().refuse.clear();
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done(1..=3, "").await;
 }
 
 #[tokio::test]

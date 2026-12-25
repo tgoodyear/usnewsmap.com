@@ -257,7 +257,7 @@ While every tick and worker refills under the admission lock, the lists may be e
 
 ### How it works
 
-A refill job runs as a series of _holds_. In a hold, the worker takes the tick lock (shared), the admission lock and its own lock records on the BOINC host, in that order. It reads the inventory and the journals, looks up how earlier uncertain submits ended, and then works through up to `hold_slices` slices of up to `slice_pages` pages. After each export it reads the journals again, all of them, because only they say which jobs the export made. Pages with an unfinished journal come before new claims: the limits count them already, so they go on at a full cap. When a hold has lasted 50 minutes, it sends the slice that is ready and prepares no other. After 58 minutes the next hold sends that slice, because the ledger takes a ticket for an hour. While one slice is exported and submitted, the next one is claimed and its scans are put in place. It gives all locks back between holds. The job ends with the first hold that finds nothing to do.
+A refill job runs as a series of _holds_. In a hold, the worker takes the tick lock (shared), the admission lock and its own lock records on the BOINC host, in that order. It reads the inventory and the journals, looks up how earlier uncertain submits ended, and then works through up to `hold_slices` slices of up to `slice_pages` pages. After each export it reads the journals again, all of them, because only they say which jobs the export made. Before each submit step it checks the claims again. A job, or a whole bundle, with a claim too near its end waits until the tick has renewed the claim. Pages with an unfinished journal come before new claims: the limits count them already, so they go on at a full cap. When a hold has lasted 50 minutes, it sends the slice that is ready and prepares no other. After 58 minutes the next hold sends that slice, because the ledger takes a ticket for an hour. While one slice is exported and submitted, the next one is claimed and its scans are put in place. It gives all locks back between holds. The job ends with the first hold that finds nothing to do.
 
 When no refill job waits, the service looks for plans whose last hold left something open: a submit whose end was not seen, a charge against the ledger's room, or a claim step without its summary. Such a plan gets a hold that only settles, at most every ten minutes. It claims and submits nothing.
 
@@ -297,7 +297,7 @@ In `/etc/usnm/boinc-controller.json`, for the plan:
 | `bad_job_gate_live` | `false` | Section 4's checks 1 to 4 run on the BOINC host. Without it the worker claims and submits nothing. |
 | `handover`          |         | The file the plan's tick reads with `--refill-worker`. The paths must be the same.                 |
 | `slice_pages`       | 500     | Pages in one export, at most 500. The first job is submitted sooner with less.                     |
-| `hold_slices`       | 4       | Slices before the locks are given back, at most 20.                                                |
+| `hold_slices`       | 4       | Slices before the locks are given back, at most 20. Times `slice_pages`, at least two pages.       |
 | `priority`          | `false` | Take the admission lock before other plans' ticks do, as the main plan's tick does.                |
 
 `repo`, `admission_lock`, `tick_lock`, `side_by_side` and `paused` have the paths of the installed units as defaults.

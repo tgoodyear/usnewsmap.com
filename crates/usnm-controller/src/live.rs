@@ -258,6 +258,8 @@ struct Sent {
     pages: usize,
     /// Jobs that its host settled as failed, without a workunit.
     settled: usize,
+    /// Jobs left out, as their claims came too near their end.
+    left: usize,
     /// Why the hold ends with this slice.
     ends: Option<&'static str>,
 }
@@ -557,8 +559,8 @@ impl<'a, R: Runner> Worker<'a, R> {
         let (inventory, journals, apps) =
             tokio::join!(host.inventory(), host.journals(), self.page.read());
         let (inventory, journals) = (inventory?, journals?);
-        // Settling adds nothing, so it does not need the counts.
-        let counts = if self.job.is_none() {
+        // Settling adds nothing, and a tick without a status page has no counts either.
+        let counts = if self.job.is_none() || settings.status == Status::Unread {
             apps.unwrap_or_default()
         } else {
             apps?
@@ -1149,7 +1151,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             return stop("an export made no job");
         }
         // More of the same would only fill the journals.
-        sent.ends = if sent.pages == 0 && sent.settled == 0 {
+        sent.ends = if sent.pages + sent.settled + sent.left == 0 {
             Some(JOBS_REFUSED)
         } else {
             ends
@@ -1168,12 +1170,30 @@ impl<'a, R: Runner> Worker<'a, R> {
     ) -> anyhow::Result<Sent> {
         let mut refused = BTreeSet::new();
         let mut settled = BTreeSet::new();
+        let mut left = BTreeSet::new();
         let units = work.view.units(jobs)?;
         if !units.is_empty() {
             self.go()?;
             store::submitting(self.db, work.fence, slice, &units.concat()).await?;
-            for step in rules::steps(&units) {
+            let pages: BTreeMap<&str, &str> =
+                jobs.iter().map(|j| (j.job.id.as_str(), j.page())).collect();
+            for mut step in rules::steps(&units) {
                 self.go()?;
+                // The export and the steps before took their time. The tick renews these claims,
+                // and a later hold submits the jobs.
+                let now = host::now();
+                step.retain(|unit| {
+                    let usable = unit
+                        .iter()
+                        .all(|id| Self::usable(work, pages[id.as_str()], now));
+                    if !usable {
+                        left.extend(unit.iter().cloned());
+                    }
+                    usable
+                });
+                if step.is_empty() {
+                    continue;
+                }
                 let not_sent = work.host.submit(&step).await?;
                 refused.extend(not_sent.refused);
                 settled.extend(not_sent.settled);
@@ -1187,10 +1207,13 @@ impl<'a, R: Runner> Worker<'a, R> {
                 "the BOINC host submitted not every job"
             );
         }
+        if !left.is_empty() {
+            tracing::info!(slice, jobs = left.len(), "left to a later hold");
+        }
         let among =
             |ids: &BTreeSet<String>| jobs.iter().filter(|j| ids.contains(&j.job.id)).count();
         let settled_now = among(&settled);
-        let taken = jobs.len() - among(&refused.union(&settled).cloned().collect());
+        let taken = jobs.len() - left.len() - among(&refused.union(&settled).cloned().collect());
         let pages: Vec<String> = jobs.iter().map(|j| j.page().to_owned()).collect();
         self.db
             .transaction(async |t| {
@@ -1201,6 +1224,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         Ok(Sent {
             pages: taken,
             settled: settled_now,
+            left: left.len(),
             ends: None,
         })
     }

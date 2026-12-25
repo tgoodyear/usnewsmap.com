@@ -116,6 +116,10 @@ impl Refill {
             (1..=20).contains(&self.hold_slices),
             "hold_slices is 1 to 20"
         );
+        ensure!(
+            self.slice_pages * self.hold_slices > 1,
+            "a hold needs room for two pages, one of them for a refused job"
+        );
         for path in [
             &self.controller_config,
             &self.flags,
@@ -224,6 +228,7 @@ mod tests {
             ("\"/c.json\"", "\"c.json\""),
             ("queue-1", "Queue-1"),
             ("\"flags\"", "\"slice_pages\":501,\"flags\""),
+            ("\"flags\"", "\"slice_pages\":1,\"hold_slices\":1,\"flags\""),
             ("\"flags\"", "\"hold_slices\":0,\"flags\""),
             ("\"flags\"", "\"alive\":true,\"flags\""),
         ] {
