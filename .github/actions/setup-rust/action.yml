@@ -22,24 +22,27 @@ runs:
     - name: Read the Rust version from rust-toolchain.toml
       id: rust-toolchain
       shell: bash
-      run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-    # The on-prem runners keep the pinned toolchain between jobs. When it and the components are
-    # already there, use them instead of asking the Rust release server again, so a slow or
-    # unreachable server can't fail a job that has nothing to download. GitHub-hosted runners
-    # always install.
+      run: |
+        echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+        echo "components=$(sed -n 's/^components *= *\[\(.*\)\]/\1/p' rust-toolchain.toml | tr -d '"')" >> "$GITHUB_OUTPUT"
+    # The on-prem runners keep the pinned toolchain between jobs. When it and its components (the
+    # ones rust-toolchain.toml names as well as the job's own) are already there, use them instead
+    # of asking the Rust release server again, so a slow or unreachable server can't fail a job
+    # that has nothing to download. GitHub-hosted runners always install.
     - name: Use the pinned toolchain if this runner already has it
       id: installed
       if: runner.environment != 'github-hosted'
       shell: bash
       env:
         CHANNEL: ${{ steps.rust-toolchain.outputs.channel }}
-        COMPONENTS: ${{ inputs.components }}
+        COMPONENTS: ${{ steps.rust-toolchain.outputs.components }},${{ inputs.components }}
       run: |
         ready=false
         if command -v rustup >/dev/null && rustup toolchain list | grep -q "^${CHANNEL}-"; then
           ready=true
           installed=$(rustup +"$CHANNEL" component list --installed)
           for component in ${COMPONENTS//,/ }; do
+            [ -n "$component" ] || continue
             grep -q "^${component}-" <<<"$installed" || ready=false
           done
         fi
