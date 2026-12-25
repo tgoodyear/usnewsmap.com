@@ -1,20 +1,23 @@
-//! `usnm-controller schedule | refill --shadow | hold | restore | report`: one service per worker.
+//! `usnm-controller schedule | refill | hold | restore | report`: one service per worker.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use usnm_controller::config::Config;
+use usnm_controller::config::{Config, Refill};
 use usnm_controller::db::Db;
+use usnm_controller::host::Commands;
 use usnm_controller::lease::{self, Taken};
 use usnm_controller::ledger::{self, Mode};
-use usnm_controller::refill::{self, Step};
+use usnm_controller::refill::{self, Live, Step};
 use usnm_controller::report;
 use usnm_controller::restore::{self, Input};
 use usnm_controller::scheduler;
 use usnm_controller::status::StatusPage;
+use usnm_controller::store;
 
 #[derive(Parser)]
 #[command(about = "The BOINC controller's scheduler and workers", version)]
@@ -56,11 +59,12 @@ enum Command {
         #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(30..=86_400))]
         again_secs: u64,
     },
-    /// Take refill jobs.
+    /// Take refill jobs. A plan whose configuration has `refill.live` is refilled: its pages are
+    /// claimed, exported and submitted. For any other plan it only records what would be done.
     Refill {
         #[command(flatten)]
         worker: Worker,
-        /// Only record what would be done. Required: nothing else is built yet.
+        /// Only record what would be done, for every plan.
         #[arg(long)]
         shadow: bool,
     },
@@ -99,8 +103,8 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// The low periods of the last days, as one JSON line per plan: how long the shadow worker
-    /// took to decide, and how long the plan stayed low.
+    /// The last days as one JSON line per plan: how long the worker took to decide and until
+    /// the first submit, how long the plan stayed low, and the refill's speed and lock waits.
     Report {
         #[command(flatten)]
         database: Database,
@@ -151,6 +155,7 @@ async fn schedule(worker: &Worker, again_after: Duration) -> anyhow::Result<()> 
             scheduler::observe(&db, &config, &apps, again_after).await?;
             if pruned.is_none_or(|at| at.elapsed() > Duration::from_secs(86_400)) {
                 scheduler::prune(&db).await?;
+                store::prune(&db).await?;
                 pruned = Some(Instant::now());
             }
             anyhow::Ok(())
@@ -166,29 +171,54 @@ async fn schedule(worker: &Worker, again_after: Duration) -> anyhow::Result<()> 
     }
 }
 
-async fn refill(worker: &Worker) -> anyhow::Result<()> {
+/// Refills until a signal. A step that runs on the BOINC host then is not cut off: the worker
+/// ends after it, and the next one goes on from there.
+async fn refill(worker: &Worker, shadow: bool) -> anyhow::Result<()> {
     let config = Config::read(&worker.config)?;
     let page = StatusPage::new(&config.server_status_url)?;
     let db = open(&worker.database)?;
     let who = format!("refill-{}", std::process::id());
-    loop {
-        let step = refill::step(&db, &config, &page, &who).await;
-        if worker.once {
-            return step?.settled();
-        }
-        match step {
-            // Another job may be waiting.
-            Ok(Step::Decided(_) | Step::PutBack | Step::Lost) => continue,
-            Ok(Step::Idle) => {}
-            Err(error) => {
-                tracing::warn!(
-                    error = format!("{error:#}"),
-                    "refill step failed; trying again"
-                )
+    let stopping = Cell::new(false);
+    let bell = tokio::sync::Notify::new();
+    let runner = |refill: &Refill| Commands::new(refill.repo.clone());
+    let live = Live {
+        runner: &runner,
+        stopping: &stopping,
+    };
+    let work = async {
+        while !stopping.get() {
+            let step = refill::step_with(&db, &config, &page, &who, (!shadow).then_some(&live));
+            let step = step.await;
+            if worker.once {
+                return step?.settled();
+            }
+            match step {
+                // Another job may be waiting.
+                Ok(Step::Decided(_) | Step::PutBack | Step::Lost) => continue,
+                Ok(Step::Idle) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "refill step failed; trying again"
+                    )
+                }
+            }
+            tokio::select! {
+                () = db.wait(Duration::from_secs(worker.poll_secs)) => {}
+                () = bell.notified() => {}
             }
         }
-        db.wait(Duration::from_secs(worker.poll_secs)).await;
+        Ok(())
+    };
+    tokio::pin!(work);
+    tokio::select! {
+        done = &mut work => return done,
+        signal = stopped() => signal?,
     }
+    tracing::info!("stopping after the running steps");
+    stopping.set(true);
+    bell.notify_one();
+    work.await
 }
 
 /// Renews every lease three times in its length, until a signal; then gives back those that no
@@ -334,7 +364,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let command = Cli::parse().command;
-    // It has something to do after the signal.
+    // Hold and refill have something to do after the signal.
     if let Command::Hold {
         database,
         config,
@@ -346,9 +376,12 @@ async fn main() -> anyhow::Result<()> {
         let ttl = Duration::from_secs(*lease_secs);
         return hold(database, config, holder, ttl, seen_file).await;
     }
+    if let Command::Refill { worker, shadow } = &command {
+        return refill(worker, *shadow).await;
+    }
     let work = async {
         match &command {
-            Command::Hold { .. } => unreachable!("handled above"),
+            Command::Hold { .. } | Command::Refill { .. } => unreachable!("handled above"),
             Command::Restore {
                 database,
                 begin: _,
@@ -358,13 +391,6 @@ async fn main() -> anyhow::Result<()> {
             } => restore(database, *mode, input.as_deref(), *apply).await,
             Command::Schedule { worker, again_secs } => {
                 schedule(worker, Duration::from_secs(*again_secs)).await
-            }
-            Command::Refill { worker, shadow } => {
-                ensure!(
-                    *shadow,
-                    "only --shadow is built: this worker cannot refill yet"
-                );
-                refill(worker).await
             }
             Command::Report { database, days } => {
                 for line in report::lines(&open(database)?, *days).await? {

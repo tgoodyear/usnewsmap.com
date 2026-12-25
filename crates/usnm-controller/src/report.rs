@@ -1,9 +1,51 @@
-//! What the low periods say: how long the shadow worker took to decide, and how long plans stayed
-//! low.
+//! What the low periods say: how long the worker took to decide, and how long plans stayed low.
+//! And what the holds say: how soon and how fast a live plan was refilled.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value};
 
 use crate::db::Db;
 
-/// One JSON object per plan with a low period in the last `days`.
+/// By plan, over the holds and slices of the last `days`.
+///
+/// `submit_secs` is the time from the start of a low period to the first submit for it, over the
+/// periods that began in that time. `pages_per_hour` is over the time spent in holds, their waits
+/// included, and `lock_wait_secs` is a hold's waits for its three locks together. `open_slices`
+/// have a submit whose end is not recorded.
+const REFILLS: &str = "
+    WITH h AS (
+      SELECT *, extract(epoch FROM ended_at - started_at)::float8 AS secs,
+        coalesce(tick_lock_secs, 0) + coalesce(admission_secs, 0) + coalesce(host_lock_secs, 0)
+          AS waited
+      FROM usnm_controller.refill_holds
+      WHERE started_at > now() - make_interval(days => $1)
+    ), s AS (
+      SELECT h.plan, sum(s.submitted) AS pages,
+        count(*) FILTER (WHERE s.reconciled_at IS NULL) AS open
+      FROM usnm_controller.refill_slices s JOIN h ON h.id = s.hold GROUP BY h.plan
+    ), first AS (
+      SELECT p.plan, extract(epoch FROM
+        min(coalesce(s.submitted_at, s.reconciled_at)) - p.started_at)::float8 AS secs
+      FROM usnm_controller.low_periods p
+      JOIN usnm_controller.refill_holds r ON r.low_period = p.id
+      JOIN usnm_controller.refill_slices s ON s.hold = r.id AND s.submitted > 0
+      WHERE p.started_at > now() - make_interval(days => $1) GROUP BY p.id
+    )
+    SELECT h.plan, json_build_object('holds', count(*),
+      'refilled_pages', coalesce((SELECT pages FROM s WHERE s.plan = h.plan), 0),
+      'open_slices', coalesce((SELECT open FROM s WHERE s.plan = h.plan), 0),
+      'pages_per_hour', (SELECT pages FROM s WHERE s.plan = h.plan) * 3600
+        / nullif(sum(h.secs), 0),
+      'lock_wait_secs_p50', percentile_cont(0.5) WITHIN GROUP (ORDER BY waited),
+      'lock_wait_secs_p90', percentile_cont(0.9) WITHIN GROUP (ORDER BY waited),
+      'submit_secs_p50', (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY secs)
+        FROM first WHERE first.plan = h.plan),
+      'submit_secs_p90', (SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY secs)
+        FROM first WHERE first.plan = h.plan))
+    FROM h GROUP BY h.plan";
+
+/// One JSON object per plan with a low period or a hold in the last `days`.
 ///
 /// `low_periods` counts the periods that began in that time, `still_low` those open now whenever
 /// they began. `decide_secs` covers decisions made in that time, and `low_secs` periods that ended
@@ -13,7 +55,7 @@ pub async fn lines(db: &Db, days: u16) -> anyhow::Result<Vec<String>> {
     db.transaction(async |t| {
         let rows = t
             .query(
-                "SELECT json_build_object('plan', plan,
+                "SELECT plan, json_build_object('plan', plan,
                    'low_periods', count(*) FILTER (WHERE started_at > since),
                    'still_low', count(*) FILTER (WHERE ended_at IS NULL),
                    'still_low_secs', max(extract(epoch FROM now() - started_at))
@@ -29,7 +71,7 @@ pub async fn lines(db: &Db, days: u16) -> anyhow::Result<Vec<String>> {
                    'low_secs_p50', percentile_cont(0.5) WITHIN GROUP (ORDER BY low)
                      FILTER (WHERE ended_at IS NOT NULL AND NOT retired),
                    'low_secs_p90', percentile_cont(0.9) WITHIN GROUP (ORDER BY low)
-                     FILTER (WHERE ended_at IS NOT NULL AND NOT retired))::text
+                     FILTER (WHERE ended_at IS NOT NULL AND NOT retired))
                  FROM (SELECT *, now() - make_interval(days => $1) AS since,
                      extract(epoch FROM decided_at - started_at)::float8 AS decide,
                      extract(epoch FROM ended_at - started_at)::float8 AS low
@@ -39,7 +81,23 @@ pub async fn lines(db: &Db, days: u16) -> anyhow::Result<Vec<String>> {
                 &[&i32::from(days)],
             )
             .await?;
-        Ok(rows.iter().map(|row| row.get(0)).collect())
+        let mut plans: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+        for row in rows
+            .iter()
+            .chain(&t.query(REFILLS, &[&i32::from(days)]).await?)
+        {
+            let Value::Object(found) = row.get(1) else {
+                continue;
+            };
+            let plan: String = row.get(0);
+            let line = plans.entry(plan.clone()).or_default();
+            line.insert("plan".into(), plan.into());
+            line.extend(found);
+        }
+        Ok(plans
+            .into_values()
+            .map(|line| Value::Object(line).to_string())
+            .collect())
     })
     .await
 }

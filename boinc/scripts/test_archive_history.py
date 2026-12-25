@@ -418,6 +418,34 @@ class DispatchTests(DispatchFixture):
         self.assertEqual(summary["pages"]["skipped"]["claimed_by_another_plan"], 1)
         self.assertEqual(summary["batch"]["other_plan_pages"], 0)
 
+    def test_a_refill_workers_claims_count_before_a_tick_took_them_in(self):
+        # Pages 4 and 5 wait on BOINC. Their claims are only in the worker's hand-over file.
+        def without(pages, **more):
+            state = {**self.state, "plan": "batch-test", **more,
+                     "claims": {page: claim for page, claim in self.state["claims"].items() if page not in pages}}
+            (self.state_dir / "state.json").write_text(json.dumps(state))
+
+        expected = run(self.argv())[1]
+        pages = {page_key(n) for n in (4, 5, 6)}
+        handover = self.state_dir.parent / "handover.json"
+        entries = []
+        for made in map(claim, (4, 5, 6)):
+            base = {"page": made["page"], "message": made["message"], "item": None, "scan": None,
+                    "release": False, "source_truncated": None}
+            item = {**{key: made[key] for key in ("page", "doc_id", "batch")}, "scan": made["scan_base"],
+                    "message_sha256": made["message"]}
+            entries += [{**base, "item": item}, {**base, "scan": made["scan"]}]
+        entries = [{"seq": seq, "entry": entry} for seq, entry in enumerate(entries, 1)]
+        handover.write_text(json.dumps({"schema_version": 1, "plan": "batch-test", "entries": entries}))
+        without(pages)
+        lost = run(self.argv())[1]
+        without(pages, refill_worker_file=str(handover), refill_worker_seq=0)
+        code, summary, _ = run(self.argv())
+        self.assertEqual(code, 0)
+        self.assertNotEqual(lost, expected)
+        self.assertEqual(summary["outstanding_pages"], expected["outstanding_pages"])
+        self.assertEqual(summary["after_batch"]["state_claims"], expected["after_batch"]["state_claims"])
+
     def test_a_resume_refuses_a_page_a_checked_plan_claimed_since(self):
         self.container.fail_deletes_after = 4
         code, _, _ = self.apply()

@@ -10464,6 +10464,191 @@ class SideBySidePlanTests(unittest.TestCase):
 
 
 
+class RefillWorkerTests(unittest.TestCase):
+    """--refill-worker: usnm-controller claims, exports and submits for the plan, and the tick does
+    the rest."""
+
+    class Admitted:
+        waited = 0.0
+
+        def acquire(self):
+            return True
+
+        def release(self):
+            pass
+
+    def setUp(self):
+        self.config = queue_config()
+        self.state = {"plan": "batch-test"}
+        self.saved = []
+        self.fake = QueueFake([message(number) for number in range(5, 8)])
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory)
+        self.directory = directory
+        self.file = directory / "batch-test.json"
+        self.entries = []
+
+    def add(self, **entry):
+        self.entries.append({"seq": len(self.entries) + 1, "entry": {
+            "message": None, "item": None, "scan": None, "release": False, "source_truncated": None, **entry}})
+        self.write()
+
+    def write(self, **changed):
+        self.file.write_text(json.dumps({"schema_version": 1, "plan": "batch-test", "entries": self.entries,
+                                         **changed}))
+
+    def claim(self, item, **scan):
+        self.add(page=item["page"], message=item["message_sha256"], item=item)
+        if scan:
+            self.add(page=item["page"], message=item["message_sha256"], **scan)
+
+    def worker_job(self, number, stage="submitted"):
+        """The worker claims a page, exports it and has got as far as `stage` with its submit."""
+        item = message(number)
+        self.claim(item, scan=f"/tank/ocr/scans/{item['scan']}.jp2")
+        self.fake.rows.append(record(item["page"], number))
+        if stage is not None:
+            self.fake.jobs[f"{number:064x}"] = {"stage": stage, "spool": None}
+        return item["page"]
+
+    def tick(self, worker=True, **kwargs):
+        return batch.tick(self.config, self.state, self.fake,
+                          lambda: self.saved.append(copy.deepcopy(self.state)), NOW, admission=self.Admitted(),
+                          **({"refill_worker": self.file} if worker else {}), **kwargs)
+
+    def did(self, *names):
+        return [action for action in self.fake.actions if action[0] in names]
+
+    def test_the_tick_takes_the_claims_over_and_refills_nothing(self):
+        page = self.worker_job(1)
+        waiting = message(2)
+        self.claim(waiting)
+        self.tick()
+        self.assertEqual(self.did("claim", "export", "submit"), [])
+        self.assertEqual(sorted(self.state["claims"]), sorted([page, waiting["page"]]))
+        claim = self.state["claims"][page]
+        self.assertEqual((claim["scan"], claim["message"]),
+                         (f"/tank/ocr/scans/{message(1)['scan']}.jp2", message(1)["message_sha256"]))
+        self.assertIsNone(self.state["claims"][waiting["page"]].get("scan"))
+        self.assertEqual((self.state["refill_worker_seq"], self.state["refill_worker_file"]), (3, str(self.file)))
+        # The rest stays the tick's.
+        self.fake.jobs[f"{1:064x}"]["spool"] = "/project/usnmocr/results/batch1"
+        self.tick()
+        self.assertTrue(self.did("collect"))
+
+    def test_no_file_yet_and_a_dry_queue_are_an_empty_hand_over(self):
+        self.tick()
+        self.assertEqual(self.did("claim", "export", "submit"), [])
+        self.assertEqual(self.state["refill_worker_seq"], 0)
+
+    def test_the_scans_the_worker_did_not_get_are_settled(self):
+        gone, short = message(1), message(2)
+        self.claim(gone, release=True)
+        self.claim(short, source_truncated="ends early")
+        self.tick()
+        self.assertEqual(self.fake.released, [gone["doc_id"]])
+        self.assertTrue(self.did("dead-letter-truncated"))
+        self.assertEqual(self.state["claims"], {})
+        self.assertIn(short["page"], self.state["source_truncated"])
+        # The entries stay in the file until the worker sees the number: they are not taken again.
+        self.tick()
+        self.assertEqual((self.state["claims"], len(self.fake.released)), ({}, 1))
+
+    def test_a_tick_killed_before_it_saved_the_number_takes_the_same_entries_again(self):
+        page = self.worker_job(1)
+        self.tick()
+        before = copy.deepcopy(self.state)
+        self.state["refill_worker_seq"] = 0
+        self.tick()
+        self.assertEqual(self.state["claims"], before["claims"])
+        self.assertEqual(list(self.state["claims"]), [page])
+
+    def test_another_message_for_a_claimed_page_stops_one_tick_and_loses_nothing(self):
+        page = self.worker_job(1)
+        self.tick()
+        self.claim({**message(1), "message_sha256": f"{99:064x}"})
+        other = self.worker_job(2)
+        with self.assertRaisesRegex(ValueError, "different message"):
+            self.tick()
+        self.assertEqual(self.saved[-1]["refill_worker_seq"], len(self.entries))
+        self.assertEqual(self.state["claims"][page]["message"], message(1)["message_sha256"])
+        self.assertTrue(self.state["claims"][other]["scan"])
+        self.tick()
+
+    def test_the_workers_submit_in_flight_is_no_uncertainty_of_the_tick(self):
+        self.worker_job(1, "submitting")
+        self.tick()
+        self.assertEqual(self.did("submit"), [])
+        with self.assertRaisesRegex(ValueError, "uncertain"):
+            self.tick(worker=False)
+
+    def test_the_refill_goes_back_to_the_tick_and_to_the_worker_again(self):
+        page = self.worker_job(1)
+        self.tick()
+        late = self.worker_job(2)
+        # The worker is stopped and the flag gone: this tick takes the last claims and refills.
+        self.tick(worker=False)
+        self.assertLessEqual({page, late}, set(self.state["claims"]))
+        self.assertNotIn("refill_worker_file", self.state)
+        self.assertTrue(self.did("claim"))
+        self.assertEqual(self.state["refill_worker_seq"], len(self.entries))
+        # The file is as the worker left it. Its old claims are not taken in a second time.
+        claims = set(self.state["claims"])
+        del self.state["claims"][late]
+        self.fake.rows = [row for row in self.fake.rows if row["job"]["message"]["page"] != late]
+        self.fake.jobs.pop(f"{2:064x}")
+        self.tick()
+        self.assertEqual(set(self.state["claims"]), claims - {late})
+
+    def test_a_file_that_is_not_the_plans_is_refused(self):
+        self.worker_job(1)
+        for changed in ({"plan": "other"}, {"schema_version": 2},
+                        {"entries": [self.entries[1], self.entries[0]]}):
+            with self.subTest(changed=changed):
+                self.write(**changed)
+                with self.assertRaises(ValueError):
+                    self.tick()
+        self.file.write_text("{")
+        with self.assertRaises(ValueError):
+            self.tick()
+        self.assertFalse(self.state.get("claims"))
+
+    def test_other_plans_and_the_archive_see_the_claims_at_once(self):
+        self.tick()
+        page = self.worker_job(1)
+        (self.directory / "state.json").write_text(json.dumps(self.state))
+        own = self.directory / "own"
+        sha = message(1)["message_sha256"]
+        self.assertEqual(batch.sibling_claim_messages(own, [self.directory]), {page: {sha}})
+        merged = batch.with_refill_worker(self.state)
+        self.assertEqual(self.state["claims"], {})
+        self.assertTrue(merged["claims"][page]["scan"])
+        plain = {"claims": {}}
+        self.assertIs(batch.with_refill_worker(plain), plain)
+
+    def test_where_it_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "refill.worker"):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_worker=self.file)
+        path = self.directory / "config.json"
+        path.write_text(json.dumps({key: value for key, value in self.config.items() if key != "pages"}))
+        for extra in (["--refill-worker", str(self.file)],
+                      ["--plan-scope", "--admission-lock", str(self.directory / "admission.lock"),
+                       "--refill-worker", "batch-test.json"]):
+            errors = io.StringIO()
+            with self.subTest(extra=extra), contextlib.redirect_stderr(errors), \
+                    contextlib.redirect_stdout(errors):
+                self.assertEqual(batch.main(["--config", str(path), "--state-dir", str(self.directory), *extra]), 1)
+            self.assertIn("--refill-worker", errors.getvalue())
+
+    def test_the_host_reads_the_journals_while_the_worker_writes_them(self):
+        for worker, scope in ((True, "native-feed-9-refill"), (False, "native-feed-9")):
+            transport = batch.Transport(scoped_config(), self.directory, plan_scope=True, refill_worker=worker,
+                                        onprem_handoff=("claim", "collect", "export"))
+            for step, expected in (("read-journals", scope), ("collect", "native-feed-9")):
+                argv = transport._step_argv("handoff", step, {})[0]
+                self.assertIn(f"PLAN_SCOPE={expected}", argv)
+
+
 class JournalSettleTests(unittest.TestCase):
     """#1836: journals another plan changes while a scoped plan downloads them are fetched again."""
 

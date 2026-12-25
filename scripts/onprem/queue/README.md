@@ -36,7 +36,8 @@ else in the database
 ([design](../../../docs/boinc/server/controller-workers-design.md)). It is run
 by hand in the same way and is not part of `setup.sql`. After this database is
 restored from a backup, the ledger has to be rebuilt before any controller
-worker starts: `usnm-controller restore`, in the design's last section.
+worker starts: `usnm-controller restore`, in the design's section 10.
+`refill.sql` adds the tables of the Refill worker and is run after it.
 
 Each role logs in only with a certificate whose CN is the role
 (`queue-ct.sh --issue-client --role <name>`), and none has a password. Tested
