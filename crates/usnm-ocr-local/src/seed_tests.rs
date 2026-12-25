@@ -2530,3 +2530,36 @@ async fn withdraw_keeps_pages_the_controller_has_settled() {
     assert!(docs[..2].iter().all(|d| l.outstanding(d).is_some()));
     assert!(docs[2..].iter().all(|d| l.withdrawn_from(d).is_some()));
 }
+
+#[tokio::test]
+async fn a_run_waits_for_another_holder_of_the_sync_lock() {
+    let fx = fixture().await;
+    fx.state
+        .lock(crate::LOCK, "other", chrono::Duration::milliseconds(300))
+        .await
+        .unwrap();
+    let r = fx.seed(&plan(5)).await.unwrap();
+    assert!(r.queued > 0);
+    // Released again at the end.
+    fx.state
+        .lock(crate::LOCK, "next", chrono::Duration::hours(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_run_gives_up_on_the_lock_with_time_left_and_queues_nothing() {
+    let fx = fixture().await;
+    fx.state
+        .lock(crate::LOCK, "other", chrono::Duration::days(1))
+        .await
+        .unwrap();
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let err = fx.seed(&plan(5)).await.unwrap_err();
+    let waited = started.elapsed();
+    assert!(err.to_string().contains("still held"), "{err:#}");
+    let minute = Duration::from_secs(60);
+    assert!(waited > 14 * minute && waited <= 15 * minute, "{waited:?}");
+    assert_eq!(fx.queue.approximate_count(BULK).await.unwrap(), 0);
+}
