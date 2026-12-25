@@ -547,8 +547,8 @@ class Throttle:
 
 def unproven(a, tree, pools, throttle, bundle, st, scans):
     """Why a scan has no proven original on another pool, or None. Both copies are read."""
-    own = [path for path in (tree.path, a.root, os.path.join(a.root, "jobs"), os.path.join(a.root, "bundles"))
-           if os.path.lexists(path)]
+    # A kept copy that leads into any of these is a copy that a cleanup step can remove.
+    own = [tree.path, *hr.own_trees(a), a.dispatch_jobs, *a.archive]
     for sha, n, offset, job in scans:
         page, copies = hr.scan_digests(a, tree.file(bundle), list(hr.kept_paths({"job": job}, a.kept_root)),
                                        n, own=own, offset=offset)

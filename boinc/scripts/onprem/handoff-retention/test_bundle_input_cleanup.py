@@ -368,6 +368,16 @@ class DryRun(Case):
         self.kept("a scan has no matching original in the kept store")
         original.symlink_to(self.w.pages(bundle))
         self.kept("a scan has no matching original in the kept store")
+        # Nor does a link into a tree that a cleanup step can prune.
+        for tree in (self.w.root / "jobs", self.w.dispatch, self.w.archive / "batches"):
+            page = tree / "linked" / "page"
+            page.parent.mkdir()
+            page.write_bytes(good)
+            original.unlink()
+            original.symlink_to(page)
+            self.kept("a scan has no matching original in the kept store")
+            page.unlink()
+            page.parent.rmdir()
         original.unlink()
         original.write_bytes(good)
         self.w.other_pool = None
