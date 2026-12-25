@@ -1055,6 +1055,35 @@ ExecStart=/usr/bin/bash /opt/usnm/boinc/scripts/onprem/held-archive.sh --skip-if
 
 **A longer pause (22 Dec 2026).** With a 10-minute pause the main plan's run archived about 1,000 pages an hour (two batches of 398 and 592 pages, about one page a second), close to what the fleet returns. Journals stayed between the soft cap's two marks, so refill was 0 on every tick while unsent sat at 3,585. `usnm-boinc-held-archive.service` now runs with `--pages 2000 --max-pause-mins 30`: one batch an hour of about 1,700 pages, with the controller ticking for the rest of the hour. The batch size grows toward that over a few runs (at most double per batch). The trade-off is the one above: a longer pause collects and refills nothing while it runs, so watch unsent across the pause.
 
+**Bridging while the controller ticks (`--alongside`).** About two thirds of a batch's time was its bridge step (0.6 of 0.9 s a page, 29 Nov 2026), and the main plan's timer was stopped for all of it. `held-archive.sh --alongside` (default off) pauses the controller only for the dispatch step:
+
+1. Bridge any batch an earlier run left, with the controller running.
+2. Stop the timer, wait for the running tick, take the tick lock, dispatch one batch.
+3. Let the locks go, start the timer and a tick, and bridge the batch meanwhile (`--var ARCHIVE_SLICE_SECS=20`).
+4. Repeat from step 2 until nothing is left, or `--max-batches` or `--max-minutes` ends the run.
+
+In step 3 `archive_history.py bridge --slice-secs 20 --dispatch-root <hand-off root>` reads and hashes the batch's files without the BOINC host's locks. It takes them to check that nothing changed and to write `bridge-plan.json`, then again for about 20 seconds at a time to move whole jobs, with 5 seconds between. The guarantees are those of the unsliced step: a file leaves its place only once the archive holds the same bytes, and a run stopped anywhere resumes from the plan, sliced or not. Two checks are new:
+
+- A job that has a record in `dispatch/jobs/` again (exported since its batch was dispatched) stops the step for reconciliation. Its journal is not moved.
+- Only one bridge step runs at a time in an archive (`batches/.bridge.lock`).
+
+Dispatch itself should take less time, with or without the flag (not yet measured in production). It reads, checks and deletes many jobs' objects in one request, where it used one or two ssh sessions a job.
+
+`--max-pause-mins` then sizes a batch by its dispatch alone, and `--gap-mins` adds nothing. `--bridge-lock-wait-mins` is refused. To turn it on:
+
+1. Update the BOINC host's step script and `archive_history.py`, then the controller's checkout.
+2. Check that the host's steps wait for a held lock for longer than a slice: `USNM_BOINC_STEP_LOCK_WAIT_SECS` is 0 by default, and with 0 a tick's step fails whenever it meets a slice. Use 60 or more.
+3. Add a drop-in whose name sorts after any other of the unit (the last `ExecStart` wins), and read the first runs' `boinc_held_archive_batch_size` lines (`seconds` is now the pause) and the ticks' lock waits:
+
+```sh
+# /etc/systemd/system/usnm-boinc-held-archive.service.d/zzz-alongside.conf
+[Service]
+ExecStart=
+ExecStart=/usr/bin/bash /opt/usnm/boinc/scripts/onprem/held-archive.sh --alongside --skip-if-busy --pages 5000 --max-batches 10 --max-pause-mins 10 --max-minutes 55 --lock-wait-mins 30
+```
+
+To turn it off, remove the drop-in and run `systemctl daemon-reload`. A batch that was half bridged is finished by the next run.
+
 **Nothing to archive (#2131).** A run used to find out that it had no work only inside the pause. On 24 Nov 2026 three native plans' runs each held it for most of an hour (one from 1:31 to 2:15 AM ET) and archived nothing, and the other native plans skipped their ticks meanwhile. `held-archive.sh --skip-if-idle` (default off) asks first: with only the run lock held, and the controller still ticking, it runs the dispatch step's dry run, the read-only one `archive-report.sh` runs daily. While it reads, the run counts as queued, so no plan's tick skips for it. If no batch waits for its bridge step and the dry run reports 0 eligible pages, no planned batch to resume, and journals and state that agree (`outstanding_pages` unchanged, with no error, which is what `dispatch --apply` requires), the run logs `boinc_held_archive` with `"skipped": "nothing to archive"` and exits 0 without stopping a timer or taking the archive lock. It also names its systemd invocation in `/run/usnm-boinc-held-archive.lock.no-pause.d`, and the monitoring collector leaves such a run out of `archive_runs`, as it does a run that is still queued, so a dry run that took a minute or more is not counted as a pause and does not hold back `usnm_ocr_no_work`. Markers over a day old are removed by the next idle run. In every other case it goes on as without the flag, including a dry run that fails, prints no result or takes over 10 minutes (it logs a warning). A dry run beside a running tick can read the state and the journals a moment apart, which is why only "nothing" is trusted and a batch is still planned inside the pause. A run that does have work pays for one more dry run before it pauses. Add the flag to a plan's archive drop-in; the repo's unit file for `main` does not set it.
 
 **Waiting for the locks (#2052).** Every archive unit (the main plan's and each native plan's) shares `/run/usnm-boinc-held-archive.lock.run` and `/run/usnm-boinc-held-archive.lock`, so one that starts while another runs used to fail with "another held-page archive is running" and lose its slot (the main plan's 7:30 PM ET run on 18 Nov 2026, while native-feed-4's ran; `dispatch_journals` then sat near 90% of its cap). `held-archive.sh --lock-wait-mins N` (default 30, 0 fails at once) makes `take_lock` wait for them instead: it logs `boinc_held_archive_lock_wait` (`"waiting": true`, then `"waiting": false` with `waited_seconds` once it has them) and fails with the old message only when N minutes pass. `--max-minutes` counts from the moment the locks are held, so a run that queued keeps its whole budget. Nothing is paused or stopped while it waits. On a busy host give the units that run longest a larger N than the default.

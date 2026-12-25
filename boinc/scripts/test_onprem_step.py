@@ -532,7 +532,7 @@ class OnpremStep(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("no --image or --var", done.stderr)
 
-    def archive(self, root, members, batch="0016", wait="5", lock_wait=None):
+    def archive(self, root, members, batch="0016", wait="5", lock_wait=None, slice_secs=None):
         """Run --target archive over ssh with a tar of `members` ((name, bytes) pairs) on stdin."""
         import io
         import tarfile
@@ -546,9 +546,11 @@ class OnpremStep(unittest.TestCase):
                "USNM_BOINC_ARCHIVE_ROOT": str(root / "archive"), "USNM_BOINC_STEP_RUN": str(root),
                "USNM_BOINC_ARCHIVE_HANDOFF_DIR": str(root / "handoff"),
                "USNM_BOINC_ARCHIVE_RESULTS": str(root / "results"),
+               "USNM_BOINC_HANDOFF_ROOT": str(root / "handoff-root"),
                "SSH_ORIGINAL_COMMAND": "--env prod --target archive --step bridge "
                                        f"--var ARCHIVE_BATCH={batch} "
                                        + (f"--var ARCHIVE_LOCK_WAIT_MINS={lock_wait} " if lock_wait else "")
+                                       + (f"--var ARCHIVE_SLICE_SECS={slice_secs} " if slice_secs else "")
                                        + f"--wait-mins {wait}"}
         return subprocess.run(["bash", str(SCRIPT), "--from-ssh"], env=env, input=buf.getvalue(),
                               capture_output=True, timeout=60)
@@ -608,6 +610,18 @@ class OnpremStep(unittest.TestCase):
             calls = (root / "archive/archive_history.py.log").read_text().splitlines()
             common = f"bridge --batch-dir {batch} --handoff-dir {root / 'handoff'} --results {root / 'results'}"
             self.assertEqual(calls, [common, common + " --apply --confirm-controller-paused --lock-wait-mins 5"])
+
+    def test_archive_bridge_in_slices_applies_without_a_dry_run(self):
+        for lock_wait in (None, "5"):
+            with self.subTest(lock_wait=lock_wait), tempfile.TemporaryDirectory() as d:
+                root = self.archive_root(d)
+                done = self.archive(root, self.batch_files(), lock_wait=lock_wait, slice_secs="20")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual((root / "archive/archive_history.py.log").read_text().splitlines(), [
+                    f"bridge --batch-dir {root / 'archive/batches/0016'} --handoff-dir {root / 'handoff'} "
+                    f"--results {root / 'results'} --apply --confirm-controller-paused "
+                    + ("--lock-wait-mins 5 " if lock_wait else "")
+                    + f"--slice-secs 20 --dispatch-root {root / 'handoff-root'}"])
 
     def test_archive_bridge_leaves_kept_pages_out_only_when_the_host_says_so(self):
         # #2508: kept-scans alone, which other steps use, changes nothing here.
@@ -723,7 +737,11 @@ class OnpremStep(unittest.TestCase):
                 ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 "
                  "--var ARCHIVE_LOCK_WAIT_MINS=5 --var ARCHIVE_LOCK_WAIT_MINS=6 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
                 ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 "
-                 "--var ARCHIVE_LOCK_WAIT_MINS=-1 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>")):
+                 "--var ARCHIVE_LOCK_WAIT_MINS=-1 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
+                ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 "
+                 "--var ARCHIVE_SLICE_SECS=200 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
+                ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 "
+                 "--var ARCHIVE_SLICE_SECS=20 --var ARCHIVE_LOCK_WAIT_MINS=5 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>")):
             with self.subTest(command=command):
                 done = self.run_step(ssh=command)
                 self.assertNotEqual(done.returncode, 0)

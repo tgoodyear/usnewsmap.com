@@ -21,7 +21,9 @@ Three steps, each on the host that holds its stores, in this order for every bat
   bridge    On the BOINC host. Archives the batch's bridge journals ($HANDOFF_DIR/jobs/<id>)
             and their spool outputs under the project's results/. With --leave-kept-pages, a
             job's `page` (its copy of the scan) is removed and not archived when the kept store
-            holds the same bytes, compared at that moment (#2508).
+            holds the same bytes, compared at that moment (#2508). With --slice-secs the
+            controller may tick meanwhile: the batch is read without the locks, checked again
+            under them, and moved a few seconds' worth at a time with the locks let go between.
             `bridge-locks`, also there, only waits until the locks this step's apply takes
             are free, so the controller host can wait for them before it pauses (#2118).
   db        Where the mysql client reaches the BOINC database. Exports, then deletes, the
@@ -70,6 +72,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -111,6 +114,19 @@ DEFAULT_BRIDGE_LOCKS = ("/run/usnm-boinc-step.lock", "/run/usnm-boinc-handoff.lo
 # for minutes; the bridge step waits this long for them (#835), well inside its 60-minute step.
 DEFAULT_BRIDGE_LOCK_WAIT_MINS = 30
 LOCK_RETRY_SECS = 5
+# How long a sliced bridge step (--slice-secs) lets the locks go between two slices, and the
+# longest slice: the host's other steps wait a few minutes at most for them.
+DEFAULT_SLICE_GAP_SECS = 5
+MAX_SLICE_SECS = 60
+# In the directory of the batches: one bridge step at a time, held for the whole step.
+BRIDGE_RUN_LOCK = ".bridge.lock"
+# Files hashed, copied or moved at a time, each with its own fsyncs.
+FILE_WORKERS = 8
+# The most jobs (or outputs) a sliced run starts before it looks at the time again.
+SLICE_ITEMS = 2 * FILE_WORKERS
+# The dispatch step's jobs copied and then deleted together (job_groups).
+GROUP_BLOBS = 6000
+GROUP_BYTES = 256 << 20
 # bridge --leave-kept-pages (#2508). The kept store's layout is scan_confirm.py's, and the rules
 # for a kept copy are handoff_retention.py's (kept_paths, kept_digest, primary_confirmed).
 PAGE = "page"
@@ -219,8 +235,9 @@ def tree_digest(entries):
 def archived_entries(root):
     if not root.is_dir():
         return []
-    return [{"path": str(path.relative_to(root)), "size": path.stat().st_size, "sha256": sha256_file(path)}
-            for path in sorted(root.rglob("*")) if path.is_file() and not path.name.endswith(".partial")]
+    paths = [path for path in sorted(root.rglob("*")) if path.is_file() and not path.name.endswith(".partial")]
+    return in_parallel(lambda path: {"path": str(path.relative_to(root)), "size": path.stat().st_size,
+                                     "sha256": sha256_file(path)}, paths, FILE_WORKERS)
 
 
 def emit(payload, stream=None):
@@ -312,6 +329,14 @@ def minutes(text):
     value = int(text)
     if value < 0:
         raise argparse.ArgumentTypeError(f"{text} is negative")
+    return value
+
+
+def slice_length(text):
+    """argparse type: a few seconds, well under the time other bridge steps wait for the locks."""
+    value = int(text)
+    if not 1 <= value <= MAX_SLICE_SECS:
+        raise argparse.ArgumentTypeError(f"{text} is not 1 to {MAX_SLICE_SECS}")
     return value
 
 
@@ -960,6 +985,21 @@ def delete_blobs(container, doomed):
     return sum(container.delete(name, etag) for name, etag in doomed)
 
 
+def job_groups(jobs, planned):
+    """The jobs' name lists in groups of whole jobs, each of at most GROUP_BLOBS blobs and
+    GROUP_BYTES bytes (a job over either is a group of its own): what is held in memory at once."""
+    group, count, size = [], 0, 0
+    for names in jobs:
+        job_bytes = sum(planned[name]["size"] for name in names)
+        if group and (count + len(names) > GROUP_BLOBS or size + job_bytes > GROUP_BYTES):
+            yield group
+            group, count, size = [], 0, 0
+        group.append(names)
+        count, size = count + len(names), size + job_bytes
+    if group:
+        yield group
+
+
 def handoff_step(manifest, container, batch):
     """Copies each of the batch's blobs into the archive, checks the copy, then deletes the
     blob only while it is still the version copied (If-Match). A job's record.json goes last,
@@ -978,37 +1018,51 @@ def handoff_step(manifest, container, batch):
     for name in planned:
         by_job.setdefault(JOB_BLOB.fullmatch(name)[1], []).append(name)
 
-    def archive_job(names):
-        doomed = []
-        ordered = sorted(names, key=lambda name: (bool(RECORD_BLOB.fullmatch(name)), name))
-        # The blobs still to copy, read together where the store allows.
-        # Each copy is hashed once: a resume re-reads what is already archived only to check it.
-        copied = {name: verified_copy(root / name, digests / (name + ".sha256"), planned[name])
-                  for name in ordered if name in live}
-        todo = [name for name in ordered if name in live and not copied[name]]
-        got = fetch_blobs(container, [(name, planned[name]["size"]) for name in todo]) \
-            if hasattr(container, "get_many") and todo else {}
-        for name in ordered:
-            blob, path = planned[name], root / name
-            digest_path = digests / (name + ".sha256")
-            if name in live:
-                if not copied[name]:
-                    data, etag = got[name] if name in got else container.get(name)
-                    require(etag == blob["etag"], f"{name} changed while it was copied; stop and reconcile")
-                    require(len(data) == blob["size"], f"{name} copy is incomplete")
-                    if blob.get("md5"):
-                        require(base64.b64encode(hashlib.md5(data).digest()).decode() == blob["md5"],
-                                f"{name} copy does not match its Content-MD5")
-                    write_atomic(path, data)
-                    write_atomic(digest_path, (sha256_bytes(data) + "\n").encode())
-                doomed.append((name, blob["etag"]))
-            else:
-                require(verified_copy(path, digest_path, blob),
-                        f"{name} is gone from the container but its archived copy is missing or wrong")
-        # The record is last in the list, so a job is counted until all its blobs are archived.
-        return delete_blobs(container, doomed)
+    def copied(name):
+        """Whether the archive holds the blob already: a resume re-reads what is there to check it.
+        One that is gone from the store must be there."""
+        done = verified_copy(root / name, digests / (name + ".sha256"), planned[name])
+        require(done or name in live, f"{name} is gone from the container but its archived copy is missing or wrong")
+        return done
 
-    deleted = sum(in_parallel(archive_job, list(by_job.values()), workers_for(container)))
+    def keep(name, data, etag):
+        blob = planned[name]
+        require(etag == blob["etag"], f"{name} changed while it was copied; stop and reconcile")
+        require(len(data) == blob["size"], f"{name} copy is incomplete")
+        if blob.get("md5"):
+            require(base64.b64encode(hashlib.md5(data).digest()).decode() == blob["md5"],
+                    f"{name} copy does not match its Content-MD5")
+        write_atomic(root / name, data)
+        write_atomic(digests / (name + ".sha256"), (sha256_bytes(data) + "\n").encode())
+
+    def doomed(names):
+        """The job's live blobs to delete, its record last, so a job is counted until all its
+        blobs are archived."""
+        return [(name, planned[name]["etag"]) for name in
+                sorted(names, key=lambda name: (bool(RECORD_BLOB.fullmatch(name)), name)) if name in live]
+
+    def archive_job(names):
+        for name in names:
+            if not copied(name):
+                data, etag = container.get(name)
+                keep(name, data, etag)
+        return delete_blobs(container, doomed(names))
+
+    def archive_group(group):
+        """Several whole jobs at once, for a store that takes many objects to a request, so that a
+        batch does not pay an ssh session or two for each job while the controller is paused.
+        Every copy of the group is on disk and checked before its first delete."""
+        names = [name for job in group for name in job]
+        done = in_parallel(copied, names, FILE_WORKERS)
+        todo = [name for name, there in zip(names, done) if not there]
+        got = container.get_many([(name, planned[name]["size"]) for name in todo]) if todo else {}
+        in_parallel(lambda name: keep(name, *got[name]), todo, FILE_WORKERS)
+        return delete_blobs(container, [pair for job in group for pair in doomed(job)])
+
+    if hasattr(container, "get_many") and hasattr(container, "delete_many"):
+        deleted = sum(archive_group(group) for group in job_groups(list(by_job.values()), planned))
+    else:
+        deleted = sum(in_parallel(archive_job, list(by_job.values()), workers_for(container)))
     left = sorted(name for name, blob in list_job_blobs(container).items() if blob["job"] in jobs)
     require(not left, f"{len(left)} of the batch's blobs are still in the container")
     entries = archived_entries(root)
@@ -1869,11 +1923,19 @@ def dispatched(batch):
     return manifest
 
 
-def walk(root):
-    """Every entry under root as (path, is_file), without following symlinks."""
+def walk(root, vanishing=False):
+    """Every entry under root as (path, is_file), without following symlinks. With `vanishing`, a
+    directory below root that has gone since it was listed is passed over."""
     stack = [root]
     while stack:
-        with os.scandir(stack.pop()) as entries:
+        directory = stack.pop()
+        try:
+            listing = os.scandir(directory)
+        except FileNotFoundError:
+            if vanishing and directory != root:
+                continue
+            raise
+        with listing as entries:
             for entry in entries:
                 if entry.is_dir(follow_symlinks=False):
                     stack.append(entry.path)
@@ -1887,7 +1949,26 @@ def server_record(path):
     return json.loads(path.read_text())
 
 
-def bridge_plan(manifest, handoff_dir, results):
+def job_entries(jobs_root, job, digest=True):
+    """The job's files under jobs_root, sorted by path, each with its size (and its sha256)."""
+    files = []
+    for path, is_file in walk(jobs_root / job):
+        require(is_file or (path.is_dir() and not path.is_symlink()), f"{path} is not a regular file")
+        if is_file:
+            files.append({"path": str(path.relative_to(jobs_root)), "size": path.stat().st_size,
+                          **({"sha256": sha256_file(path)} if digest else {})})
+    return sorted(files, key=lambda entry: entry["path"])
+
+
+def bundle_refs(record):
+    return {value for value in (record.get(key) for key in ("bundle", "unbundled", "left_bundle"))
+            if isinstance(value, str)}
+
+
+def bridge_plan(manifest, handoff_dir, results, unlocked=False):
+    """The batch's files to archive. With `unlocked` the bridge's other steps run meanwhile: a job
+    or a results directory that is not the batch's may go while it is read, and confirm_plan()
+    checks the batch's own files again."""
     jobs = set(manifest["jobs"])
     jobs_root = handoff_dir / "jobs"
     require(jobs_root.is_dir() and not jobs_root.is_symlink() and results.is_dir(),
@@ -1896,9 +1977,12 @@ def bridge_plan(manifest, handoff_dir, results):
     for record_path in sorted(jobs_root.glob("*/record.json")):
         total += 1
         job = record_path.parent.name
-        record = server_record(record_path)
-        refs = {value for value in (record.get(key) for key in ("bundle", "unbundled", "left_bundle"))
-                if isinstance(value, str)}
+        try:
+            record = server_record(record_path)
+        except FileNotFoundError:
+            require(unlocked and job not in jobs, f"{record_path} went while it was read; stop and reconcile")
+            continue
+        refs = bundle_refs(record)
         if job not in jobs:
             live_bundles |= refs
             continue
@@ -1906,19 +1990,14 @@ def bridge_plan(manifest, handoff_dir, results):
         require(record.get("stage") in DRAINED_SERVER_STAGES,
                 f"job {job} is {record.get('stage')} on the server, not drained; stop and reconcile")
         bundles |= refs
-        files = []
-        for path, is_file in walk(record_path.parent):
-            require(is_file or (path.is_dir() and not path.is_symlink()), f"{path} is not a regular file")
-            if is_file:
-                files.append({"path": str(path.relative_to(jobs_root)), "size": path.stat().st_size,
-                              "sha256": sha256_file(path)})
-        planned[job] = sorted(files, key=lambda entry: entry["path"])
+        planned[job] = None
+    planned = dict(zip(planned, in_parallel(lambda job: job_entries(jobs_root, job), list(planned), FILE_WORKERS)))
     for job in sorted(jobs - set(planned)):
         require(not (jobs_root / job).exists(), f"{jobs_root / job} has no record.json; stop and reconcile")
         absent.append(job)
     drained = bundles - live_bundles
     spool, entries = [], 0
-    for path, is_file in walk(results):
+    for path, is_file in walk(results, vanishing=unlocked):
         entries += 1
         if not is_file:
             continue
@@ -1939,6 +2018,52 @@ def bridge_plan(manifest, handoff_dir, results):
     }
 
 
+def confirm_plan(plan, handoff_dir, results, before):
+    """Called with the bridge's locks held, on a plan made without them, before it is written: the
+    batch's files are still the ones planned (by size: move() compares the bytes), and no job that
+    came since (not in `before`, the names listed before the plan was made) uses a bundle the plan
+    took for drained. Once it is written nothing frees a planned `page`: handoff_retention.py
+    prune-job-pages passes over the jobs of an unfinished bridge-plan.json."""
+    jobs_root = handoff_dir / "jobs"
+    again = "changed while the batch was planned; nothing was moved, run the step again"
+
+    def same(job):
+        found = job_entries(jobs_root, job, digest=False) if (jobs_root / job).is_dir() else []
+        require(found == [{"path": entry["path"], "size": entry["size"]} for entry in plan["jobs"][job]],
+                f"job {job} {again}")
+
+    in_parallel(same, list(plan["jobs"]), FILE_WORKERS)
+    for job in plan["absent_jobs"]:
+        require(not (jobs_root / job).exists(), f"job {job} {again}")
+    for entry in plan["spool"]:
+        path = results / entry["path"]
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size == entry["size"], f"{path} {again}")
+    drained = set(plan["drained_bundles"])
+    for job in sorted(set(os.listdir(jobs_root)) - before):
+        path = jobs_root / job / "record.json"
+        if path.is_file():
+            require(not bundle_refs(server_record(path)) & drained, f"the bundles in use {again} (new job {job})")
+
+
+def in_slices(hold, function, items, slice_secs, gap_secs):
+    """function on every item, FILE_WORKERS at a time, holding `hold()` (the bridge's locks) for
+    about slice_secs at a stretch, with gap_secs between two stretches in which a waiting step takes
+    them. An item is never split between two stretches. The first failure ends it, after the items
+    beside it have ended, with the locks let go."""
+    at = 0
+    while at < len(items):
+        if at:
+            time.sleep(gap_secs)
+        with hold():
+            deadline = time.monotonic() + slice_secs
+            while at < len(items):
+                some = items[at:at + SLICE_ITEMS]
+                in_parallel(function, some, FILE_WORKERS)
+                at += len(some)
+                if time.monotonic() >= deadline:
+                    break
+
+
 def move(source, target, entry):
     """Moves one file into the archive, resumably: the archived copy is checked against the
     planned hash before the source goes."""
@@ -1956,7 +2081,9 @@ def move(source, target, entry):
             os.replace(partial, target)
         except OSError:
             copy_atomic(source, target)
-        require(sha256_file(target) == entry["sha256"], f"the archived copy of {source} does not match")
+        # A hard link is the file just hashed; a copy is read back.
+        require(os.path.samestat(source.lstat(), target.lstat()) or sha256_file(target) == entry["sha256"],
+                f"the archived copy of {source} does not match")
         fsync_dir(target.parent)
         source.unlink()
         return
@@ -2219,6 +2346,14 @@ class LeftOut:
         self.entries[entry["path"]] = line
 
 
+def archive_gaps(wanted, entries, left_out=None):
+    """The planned files the archive does not hold with their planned sha256, other than pages
+    recorded as left out."""
+    have = {entry["path"]: entry["sha256"] for entry in entries}
+    return [entry["path"] for entry in wanted if have.get(entry["path"]) != entry["sha256"]
+            and not (left_out and entry["path"] not in have and left_out.has(entry))]
+
+
 def leave_kept(source, target, entry, record, store, left_out):
     """Removes a job's `page` without archiving it when the kept store has the same bytes. True
     when that is done, now or before a stop; False when the page has to be archived."""
@@ -2333,21 +2468,36 @@ def bridge(args):
               "before": plan["before"]})
         return 0
     require_apply(args)
-    locks = bridge_lock_paths(args, handoff_dir)
-    # /run is emptied at boot, but the bridge has created its state directory's lock.
-    with flocked(locks, existing=[handoff_dir / ".lock"], wait_secs=args.lock_wait_mins * 60,
-                 step="bridge", plan=manifest.get("plan", "")):
+    sliced = args.slice_secs is not None
+    exported = args.dispatch_root.resolve() / "dispatch/jobs" if args.dispatch_root else None
+    require(not sliced or (exported is not None and exported.is_dir()),
+            "--slice-secs needs --dispatch-root, the hand-off root that holds dispatch/jobs/")
+
+    def hold():
+        # /run is emptied at boot, but the bridge has created its state directory's lock.
+        return flocked(bridge_lock_paths(args, handoff_dir), existing=[handoff_dir / ".lock"],
+                       wait_secs=args.lock_wait_mins * 60, step="bridge", plan=manifest.get("plan", ""))
+
+    # One apply at a time in this archive, first of all: a sliced one lets the host's locks go
+    # between its slices, and of two batches that share a bundle each would see the other's jobs
+    # as live and leave the bundle's outputs behind.
+    with flocked([batch.parent / BRIDGE_RUN_LOCK], wait_secs=args.lock_wait_mins * 60, step="bridge-run",
+                 plan=manifest.get("plan", "")), contextlib.nullcontext() if sliced else hold():
         if plan_path.is_file():
             plan = planned()
             progress(f"resuming bridge step of batch {batch.name}")
         else:
-            plan = {**bridge_plan(manifest, handoff_dir, results), "manifest_sha256": manifest_sha256}
+            names = set(os.listdir(handoff_dir / "jobs")) if sliced else set()
+            plan = {**bridge_plan(manifest, handoff_dir, results, unlocked=sliced), "manifest_sha256": manifest_sha256}
             need = sum(entry["size"] for files in plan["jobs"].values() for entry in files) \
                 + sum(entry["size"] for entry in plan["spool"])
             batch.mkdir(parents=True, exist_ok=True, mode=0o700)
             require(shutil.disk_usage(batch).free > need * 1.1 + (64 << 20),
                     "not enough free space in --batch-dir for the batch")
-            write_json(plan_path, plan)
+            with hold() if sliced else contextlib.nullcontext():
+                if sliced:
+                    confirm_plan(plan, handoff_dir, results, names)
+                write_json(plan_path, plan)
         if plan_path.is_file() and receipt_path.is_file():
             # The step finished: the receipt was written after every planned file was checked in
             # the archive. A retry (the caller never saw the receipt) gives it again, and does
@@ -2361,26 +2511,58 @@ def bridge(args):
                     "receipts/bridge.json is not the receipt of this batch's bridge plan")
         else:
             left_out = LeftOut(batch / "bridge-left-out.jsonl")
-            with KeptStore(roots, own, args.scan_stage, kept_secs()) as store:
-                for job, files in plan["jobs"].items():
-                    record = record_of(job, files)
-                    # The page first: where its kept copy is comes from the record beside it.
-                    for entry in sorted(files, key=lambda entry: not is_page(job, entry)):
-                        source, target = handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"]
-                        if not (is_page(job, entry) and leave_kept(source, target, entry, record, store, left_out)):
-                            move(source, target, entry)
-                    remove_empty(handoff_dir / "jobs" / job)
-            for entry in plan["spool"]:
+            one_at_a_time = threading.Lock()  # the kept store's child and the left-out list
+
+            def archive_job(job):
+                files = plan["jobs"][job]
+                # In a sliced run the controller ticks: a job it exported again since the dispatch
+                # step is live work, and this journal is what the bridge would know it by. The
+                # hand-off lock is held here, so no export is under way.
+                require(not sliced or not os.path.lexists(exported / job / "record.json"),
+                        f"job {job} has been exported again since the batch was dispatched; stop and reconcile")
+                record = record_of(job, files)
+                # The page first: where its kept copy is comes from the record beside it.
+                for entry in sorted(files, key=lambda entry: not is_page(job, entry)):
+                    source, target = handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"]
+                    left = False
+                    if is_page(job, entry) and (roots or left_out.entries):
+                        with one_at_a_time:
+                            left = leave_kept(source, target, entry, record, store, left_out)
+                    if not left:
+                        move(source, target, entry)
+                remove_empty(handoff_dir / "jobs" / job)
+
+            def archive_spool(entry):
                 move(results / entry["path"], batch / "spool" / entry["path"], entry)
-            left = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
-            require(not left, f"{len(left)} of the batch's bridge journals are still in place")
+
+            with KeptStore(roots, own, args.scan_stage, kept_secs()) as store:
+                if sliced:
+                    # What an earlier run moved needs no lock: it is checked against the plan below.
+                    in_slices(hold, archive_job,
+                              [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()],
+                              args.slice_secs, args.slice_gap_secs)
+                    in_slices(hold, archive_spool,
+                              [entry for entry in plan["spool"] if (results / entry["path"]).exists()],
+                              args.slice_secs, args.slice_gap_secs)
+                else:
+                    for job in plan["jobs"]:
+                        archive_job(job)
+                    for entry in plan["spool"]:
+                        archive_spool(entry)
+            if not sliced:  # a sliced run emptied each under the locks; a later export may be there now
+                left = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
+                require(not left, f"{len(left)} of the batch's bridge journals are still in place")
             journals = archived_entries(batch / "bridge/jobs")
             spool = archived_entries(batch / "spool")
+            missing = archive_gaps([entry for files in plan["jobs"].values() for entry in files], journals, left_out) \
+                + archive_gaps(plan["spool"], spool)
+            require(not missing, f"{len(missing)} planned files are missing or wrong in the archive "
+                                 f"(first: {missing[:1]}); stop and reconcile")
             # A page recorded as left out before a stop can have been archived by the resumed run.
             archived = {entry["path"] for entry in journals}
             absent = [entry for path, entry in left_out.entries.items() if path not in archived]
             after_jobs = sum(1 for _ in (handoff_dir / "jobs").glob("*/record.json"))
-            after_entries = sum(1 for _ in walk(results))
+            after_entries = sum(1 for _ in walk(results, vanishing=sliced))
             receipt = {
                 "schema_version": SCHEMA_VERSION, "step": "bridge", "batch": batch.name, "complete": True,
                 "finished_at": int(time.time()), "manifest_sha256": sha256_file(batch / "manifest.json"),
@@ -2707,7 +2889,8 @@ def main(argv=None):
     def common(step):
         step.add_argument("--apply", action="store_true", help="change the stores (default: a read-only dry run)")
         step.add_argument("--confirm-controller-paused", action="store_true",
-                          help=f"the operator stopped {UNIT}.timer and no tick is running")
+                          help=f"the operator stopped {UNIT}.timer and no tick is running "
+                               "(bridge --slice-secs: that was so until the batch's dispatch step was complete)")
 
     def handoff_options(step):
         step.add_argument("--handoff", choices=("auto", "azure", "onprem"), default="auto",
@@ -2745,6 +2928,15 @@ def main(argv=None):
     two.add_argument("--lock-wait-mins", type=minutes, default=DEFAULT_BRIDGE_LOCK_WAIT_MINS,
                      help="how long to wait for a held bridge lock before refusing "
                           f"(default: {DEFAULT_BRIDGE_LOCK_WAIT_MINS})")
+    two.add_argument("--slice-secs", type=slice_length,
+                     help=f"hold the locks for about this many seconds at a time (1 to {MAX_SLICE_SECS}) and let them "
+                          "go between, so the bridge's other steps and the controller's ticks run while the batch "
+                          "is archived. Needs --dispatch-root")
+    two.add_argument("--slice-gap-secs", type=slice_length, default=DEFAULT_SLICE_GAP_SECS,
+                     help=f"how long the locks are let go between two slices (default: {DEFAULT_SLICE_GAP_SECS})")
+    two.add_argument("--dispatch-root", type=Path,
+                     help="the controller's hand-off root on this host, which holds dispatch/jobs/: a sliced run "
+                          "stops at a job exported again since the dispatch step")
     two.add_argument("--leave-kept-pages", action="store_true",
                      help="remove a job's `page` without archiving it when a --kept-root holds the same bytes, "
                           "read and compared just before (#2508); any other page is archived")

@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import shutil
 import sys
 import tempfile
 import threading
@@ -980,6 +981,71 @@ class OnpremDispatchTests(OnpremMixin, DispatchTests):
     """Every dispatch test of the Azure container, on the root over the step runner."""
 
 
+class OnpremBulkDispatchTests(OnpremMixin, DispatchTests):
+    """The dispatch step takes many jobs to a request: what a stop or a changed object leaves."""
+
+    def record_jobs(self):
+        return {name.split("/")[2] for name in self.disk.files()
+                if name.startswith("dispatch/jobs/") and name.endswith("/record.json")}
+
+    def manifest(self):
+        return json.loads((self.archive_dir / "batches/0001/manifest.json").read_text())
+
+    def test_a_stop_in_the_bulk_delete_leaves_each_job_its_record_and_resumes(self):
+        self.disk.fail_deletes_after = 1
+        while self.apply(pages=3)[0] != 0:
+            here = self.disk.files()
+            archived = self.archive_dir / "batches/0001/handoff"
+            for blob in self.manifest()["blobs"]:
+                # Nothing is gone that the archive does not hold, and a job that lost a blob but
+                # not all of them still has its record.
+                if blob["name"] in here:
+                    continue
+                self.assertEqual((archived / blob["name"]).stat().st_size, blob["size"])
+                job = archive.JOB_BLOB.fullmatch(blob["name"])[1]
+                left = [name for name in here if archive.JOB_BLOB.fullmatch(name)
+                        and archive.JOB_BLOB.fullmatch(name)[1] == job]
+                self.assertTrue(not left or job in self.record_jobs(), left)
+            self.disk.fail_deletes_after += 1
+            self.assertLess(self.disk.fail_deletes_after, 200)
+        self.assertGreater(self.disk.fail_deletes_after, 3)
+        self.assertFalse(set(self.manifest()["jobs"]) & self.record_jobs())
+
+    def test_an_object_changed_before_it_is_read_deletes_nothing_of_the_group(self):
+        real = self.disk.box.get_many
+
+        def changed(items):
+            path = self.disk.root / sorted(name for name, _ in items)[-1]
+            data = path.read_bytes()
+            path.unlink()
+            path.write_bytes(data)
+            return real(items)
+
+        before = set(self.disk.files())
+        with mock.patch.object(self.disk.box, "get_many", changed):
+            code, _, errors = self.apply(pages=3)
+        self.assertEqual(code, 1, errors)
+        self.assertEqual(set(self.disk.files()), before)
+
+    def test_the_groups_do_not_change_the_result(self):
+        with mock.patch.object(archive, "GROUP_BLOBS", 1):
+            code, receipt, _ = self.apply(pages=3)
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse(set(self.manifest()["jobs"]) & self.record_jobs())
+
+
+class JobGroupsTests(unittest.TestCase):
+    def test_whole_jobs_within_both_bounds(self):
+        jobs = [["a1", "a2"], ["b1"], ["c1", "c2", "c3", "c4"], ["d1"]]
+        planned = {name: {"size": 10} for names in jobs for name in names}
+        self.assertEqual(list(archive.job_groups(jobs, planned)), [jobs])
+        with mock.patch.object(archive, "GROUP_BLOBS", 3):
+            self.assertEqual(list(archive.job_groups(jobs, planned)), [jobs[:2], jobs[2:3], jobs[3:]])
+        with mock.patch.object(archive, "GROUP_BYTES", 30):
+            self.assertEqual(list(archive.job_groups(jobs, planned)), [jobs[:2], jobs[2:3], jobs[3:]])
+        self.assertEqual(list(archive.job_groups([], {})), [])
+
+
 class OnpremScopedDispatchTests(OnpremMixin, DispatchTests):
     """The same with the plan's own lock record, as plans that tick side by side have."""
 
@@ -1594,6 +1660,188 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("belongs to another batch", errors[-1]["error"])
         self.assertEqual(before, self.snapshot())
+
+
+class SlicedBridgeTests(BridgeTests):
+    """Every bridge test with --slice-secs, and what the controller's ticks can do meanwhile."""
+
+    def setUp(self):
+        super().setUp()
+        self.dispatch = Path(self.tmp.name) / "handoff-root"
+        (self.dispatch / "dispatch/jobs").mkdir(parents=True)
+
+    def argv(self, *extra):
+        return super().argv("--slice-secs", "5", "--dispatch-root", str(self.dispatch), *extra)
+
+    def finish(self):
+        code, receipt, errors = run(self.argv(*self.APPLY))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((receipt["journals"]["files"], receipt["spool"]["files"]), (12, 6))
+        stored = json.loads((self.batch / "receipts/bridge.json").read_text())
+        self.assertEqual(stored["workunits"], sorted(
+            [f"usnm_{job_id(n)}" for n in (1, 2, 3, 5)] + [f"usnm_ocrb_{self.bundle_x}"]))
+        self.assertEqual(sorted(path.name for path in (self.handoff / "jobs").iterdir() if path.name != job_id(6)),
+                         [job_id(4)])
+        return receipt
+
+    # What these two find after a stop depends on the jobs going one after another.
+    def test_a_record_changed_since_the_plan_leaves_no_page_out(self):
+        with mock.patch.object(archive, "SLICE_ITEMS", 1):
+            super().test_a_record_changed_since_the_plan_leaves_no_page_out()
+
+    def test_a_step_stopped_after_leaving_pages_out_resumes(self):
+        with mock.patch.object(archive, "SLICE_ITEMS", 1):
+            super().test_a_step_stopped_after_leaving_pages_out_resumes()
+
+    def test_the_locks_are_let_go_between_slices(self):
+        real, seen, done = archive.in_slices, [], threading.Event()
+
+        def step():
+            """A tick's host step, waiting for the lock again and again."""
+            while not done.is_set():
+                with open(self.locks[0], "a") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                    seen.append(sum(1 for n in (1, 2, 3, 5) if (self.handoff / "jobs" / job_id(n)).exists()))
+                time.sleep(0.02)
+
+        thread = threading.Thread(target=step)
+        thread.start()
+        try:
+            # A slice for each job and each output.
+            with mock.patch.object(archive, "LOCK_RETRY_SECS", 0.01), \
+                    mock.patch.object(archive, "SLICE_ITEMS", 1), \
+                    mock.patch.object(archive, "in_slices", lambda hold, function, items, secs, gap:
+                                      real(hold, function, items, 0, 0.2)):
+                self.finish()
+        finally:
+            done.set()
+            thread.join()
+        # It ran with some of the batch's jobs moved and others not.
+        self.assertTrue(set(seen) & {1, 2, 3}, seen)
+
+    def test_a_stop_at_any_unlink_resumes_to_the_same_archive(self):
+        real, stop_at, stopped = Path.unlink, 1, 0
+        while True:
+            calls = []
+
+            def unlink(path, *args, **kwargs):
+                calls.append(path)
+                if len(calls) == stop_at:
+                    raise OSError("injected")
+                return real(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", unlink), mock.patch.object(archive, "FILE_WORKERS", 1):
+                code = run(self.argv(*self.APPLY))[0]
+            if code == 0:
+                break
+            stopped += 1
+            stop_at = 3 if stop_at == 2 else 2
+            self.assertLess(stopped, 100)
+            for n in (1, 2, 3, 5):
+                # Each file is in its place, in the archive, or in both.
+                for name in ("record.json", "request.json", "page"):
+                    self.assertTrue((self.handoff / "jobs" / job_id(n) / name).is_file()
+                                    or (self.batch / "bridge/jobs" / job_id(n) / name).is_file(), (n, name))
+        self.assertGreater(stopped, 3)
+        self.finish()
+
+    def test_a_whole_run_finishes_a_stopped_sliced_one(self):
+        real, calls = Path.unlink, []
+
+        def unlink(path, *args, **kwargs):
+            calls.append(path)
+            if len(calls) == 4:
+                raise OSError("injected")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", unlink):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        code, receipt, errors = run(super().argv(*self.APPLY))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(receipt["journals"]["files"], 12)
+
+    def test_a_job_exported_again_stops_the_run_and_stays(self):
+        again = self.dispatch / "dispatch/jobs" / job_id(3)
+        again.mkdir()
+        (again / "record.json").write_text("{}")
+        code, _, errors = run(self.argv(*self.APPLY))
+        self.assertEqual(code, 1)
+        self.assertIn("exported again", errors[-1]["error"])
+        self.assertTrue((self.handoff / "jobs" / job_id(3) / "record.json").is_file())
+        self.assertFalse((self.batch / "receipts/bridge.json").exists())
+
+    def while_planning(self, change):
+        real = archive.bridge_plan
+
+        def plan(*args, **kwargs):
+            planned = real(*args, **kwargs)
+            change()
+            return planned
+
+        return mock.patch.object(archive, "bridge_plan", plan)
+
+    def test_a_page_freed_after_the_plan_was_read_moves_nothing(self):
+        with self.while_planning(lambda: (self.handoff / "jobs" / job_id(1) / "page").unlink()):
+            code, _, errors = run(self.argv(*self.APPLY))
+        self.assertEqual(code, 1)
+        self.assertIn("nothing was moved", errors[-1]["error"])
+        self.assertFalse((self.batch / "bridge-plan.json").exists())
+        code, receipt, errors = run(self.argv(*self.APPLY))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(receipt["journals"]["files"], 11)
+
+    def test_a_new_job_in_a_drained_bundle_moves_nothing(self):
+        def arrive():
+            directory = self.handoff / "jobs" / job_id(7)
+            directory.mkdir()
+            (directory / "record.json").write_text(
+                json.dumps({**journal(7, page_key(7), "submitted"), "bundle": self.bundle_x}))
+
+        before = tree(self.results)
+        with self.while_planning(arrive):
+            code, _, errors = run(self.argv(*self.APPLY))
+        self.assertEqual(code, 1)
+        self.assertIn("bundles in use", errors[-1]["error"])
+        self.assertEqual(before, tree(self.results))
+        # Planned again, the bundle is a live one and its outputs stay.
+        code, receipt, _ = run(self.argv(*self.APPLY))
+        self.assertEqual((code, receipt["spool"]["files"]), (0, 3))
+
+    def test_another_job_that_goes_while_the_plan_is_read_is_passed_over(self):
+        real = archive.server_record
+
+        def record(path):
+            if path.parent.name == job_id(6):
+                shutil.rmtree(path.parent)
+            return real(path)
+
+        with mock.patch.object(archive, "server_record", record):
+            self.finish()
+
+    def test_the_plan_is_read_without_the_locks_and_one_run_goes_at_a_time(self):
+        def lock_is_free():
+            with open(self.locks[0], "a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(archive, "bridge_plan", side_effect=AssertionError("planned")):
+                code, _, errors = run(self.argv(*self.APPLY, "--lock-wait-mins", "0"))
+            self.assertEqual(code, 1)
+            self.assertIn(archive.BRIDGE_RUN_LOCK, errors[-1]["error"])
+
+        with self.while_planning(lock_is_free):
+            self.finish()
+
+    def test_needs_the_hand_off_root(self):
+        before = self.snapshot()
+        for extra in (["--slice-secs", "5"], ["--slice-secs", "5", "--dispatch-root", self.tmp.name]):
+            code, _, errors = run(super().argv(*extra, *self.APPLY))
+            self.assertEqual(code, 1)
+            self.assertIn("--dispatch-root", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_the_slice_is_bounded(self):
+        for bad in ("0", str(archive.MAX_SLICE_SECS + 1)):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                archive.slice_length(bad)
 
 
 def setUpModule():
