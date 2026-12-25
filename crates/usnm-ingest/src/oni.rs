@@ -26,7 +26,9 @@
 //! `catalog/psu_pst_bonadea_ver03.jsonl`, separate from the LoC scan index.
 //!
 //! Stored files are kept, so a run that stops resumes where it stopped, and
-//! a batch with a manifest is done.
+//! a batch with a manifest is done. A scan whose sidecar matches the bag's MD5
+//! and the file's size was verified before and isn't read again unless
+//! [`Options::rehash_scans`] is set.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Seek, SeekFrom, Write};
@@ -69,6 +71,9 @@ pub struct Options {
     /// receive a source-specific catalog; they are not duplicated in the
     /// batch store.
     pub scans_root: Option<PathBuf>,
+    /// Read and hash every stored scan again, instead of taking a scan whose
+    /// sidecar matches the bag as verified.
+    pub rehash_scans: bool,
 }
 
 /// An issue `BATCH.xml` lists.
@@ -101,6 +106,8 @@ pub struct Fetched {
     pub fetched_bytes: u64,
     /// Files a previous run stored.
     pub stored_before: usize,
+    /// Scans a previous run verified, not read again.
+    pub scans_verified_before: usize,
 }
 
 /// Our name for the site's batch: `psu_` and the site's name lowercased,
@@ -385,6 +392,33 @@ fn scan_sidecar_path(scan: &Path) -> PathBuf {
     PathBuf::from(format!("{}.psu.json", scan.display()))
 }
 
+/// The sidecar of the scan at `path`, if it shows the file was verified as
+/// this page of this batch version with the bag's `md5`, and the file still
+/// has the size recorded then. A sidecar is written only after its scan's
+/// hashes pass.
+fn verified_scan(
+    path: &Path,
+    batch_version: u16,
+    key: &PageKey,
+    md5: &str,
+) -> anyhow::Result<Option<PsuScanRecord>> {
+    let sidecar = scan_sidecar_path(path);
+    if !path.exists() || !sidecar.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&sidecar).with_context(|| sidecar.display().to_string())?;
+    let record: PsuScanRecord = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid sidecar {}", sidecar.display()))?;
+    let len = std::fs::metadata(path)
+        .with_context(|| path.display().to_string())?
+        .len();
+    Ok((record.batch_version == batch_version
+        && record.page_key == key.to_string()
+        && record.md5 == md5
+        && record.bytes == len)
+        .then_some(record))
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let parent = path.parent().context("output path has no parent")?;
     std::fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
@@ -474,6 +508,7 @@ pub async fn fetch_batch(
         bag: format!("{}/data/batches/{site_batch}", opts.site),
         name: name.clone(),
         scans_root: opts.scans_root.as_deref(),
+        rehash_scans: opts.rehash_scans,
         done: Fetched::default(),
     };
     if let Some(m) = raw::find(store, &name, None).await? {
@@ -676,6 +711,7 @@ struct Run<'a> {
     bag: String,
     name: String,
     scans_root: Option<&'a Path>,
+    rehash_scans: bool,
     done: Fetched,
 }
 
@@ -827,24 +863,34 @@ impl Run<'_> {
         let path = root.join(&rel);
         let sidecar = scan_sidecar_path(&path);
         let store_key = self.key(bag_path)?;
-        let bytes = if path.exists() {
-            std::fs::read(&path).with_context(|| path.display().to_string())?
-        } else if let Some(bytes) = self.store.get(&store_key).await? {
-            self.done.stored_before += 1;
-            bytes
+        let verified = if self.rehash_scans {
+            None
         } else {
-            self.fetch_checked(bag_path, Some(want_md5)).await?
+            verified_scan(&path, batch_version, key, want_md5)?
         };
-        let got_md5 = hex(&Md5::digest(&bytes));
-        ensure!(
-            got_md5 == want_md5,
-            "{}: MD5 {got_md5}, but the bag lists {want_md5}",
-            path.display()
-        );
-        let sha256 = hex(&Sha256::digest(&bytes));
-        if !path.exists() {
-            write_atomic(&path, &bytes)?;
-        }
+        let (bytes, sha256) = if let Some(old) = verified {
+            self.done.scans_verified_before += 1;
+            (old.bytes, old.sha256)
+        } else {
+            let body = if path.exists() {
+                std::fs::read(&path).with_context(|| path.display().to_string())?
+            } else if let Some(body) = self.store.get(&store_key).await? {
+                self.done.stored_before += 1;
+                body
+            } else {
+                self.fetch_checked(bag_path, Some(want_md5)).await?
+            };
+            let got_md5 = hex(&Md5::digest(&body));
+            ensure!(
+                got_md5 == want_md5,
+                "{}: MD5 {got_md5}, but the bag lists {want_md5}",
+                path.display()
+            );
+            if !path.exists() {
+                write_atomic(&path, &body)?;
+            }
+            (body.len() as u64, hex(&Sha256::digest(&body)))
+        };
         let image_path = rel;
         let source_url = format!("{}/{bag_path}", self.bag);
         let alto_store_path = alto_file
@@ -865,8 +911,8 @@ impl Run<'_> {
             viewer_url: format!("{}/lccn/{key}/", self.site),
             alto_store_path,
             ocr_store_path: has_text.then(|| format!("{}/ocr/{key}/ocr.txt", self.name)),
-            bytes: bytes.len() as u64,
-            md5: got_md5,
+            bytes,
+            md5: want_md5.to_owned(),
             sha256,
             fetched_at: Utc::now(),
         };
@@ -1269,6 +1315,7 @@ mod tests {
             exts: vec!["jp2".into(), "xml".into()],
             issued_before: NaiveDate::from_ymd_opt(1931, 1, 1).unwrap(),
             scans_root: None,
+            rehash_scans: false,
         }
     }
 
@@ -1466,6 +1513,7 @@ mod tests {
             bag: format!("{SITE}/data/batches/batch_pst_test_ver01"),
             name: "psu_pst_test_ver01".into(),
             scans_root: Some(&scans_root),
+            rehash_scans: false,
             done: Fetched::default(),
         };
         run.copy_scan(
@@ -1771,6 +1819,46 @@ mod tests {
             .unwrap()
             .iter()
             .any(|url| url.contains("/000002003/1861100801/")));
+    }
+
+    #[tokio::test]
+    async fn a_verified_scan_is_read_again_only_when_asked_or_when_it_changed_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("store");
+        let to = to.to_str().unwrap();
+        let store = usnm_store::open(to).unwrap();
+        let site = site();
+        let tmp = dir.path().join("tmp");
+        let scans_root = dir.path().join("scans");
+        let mut options = opts();
+        options.exts = vec!["xml".into()];
+        options.scans_root = Some(scans_root.clone());
+        let mut rehash = options.clone();
+        rehash.rehash_scans = true;
+        let run = |options: Options| {
+            let (site, store, tmp) = (&site, store.as_ref(), &tmp);
+            async move {
+                fetch_batch(site, store, to, &options, "batch_pst_test_ver01", tmp)
+                    .await
+                    .map(|done| done.unwrap().1.scans_verified_before)
+            }
+        };
+        assert_eq!(run(options.clone()).await.unwrap(), 0);
+        assert_eq!(run(options.clone()).await.unwrap(), 2);
+        assert_eq!(run(rehash.clone()).await.unwrap(), 0);
+
+        // Same size, other bytes: only a rehash reads the file and sees it.
+        let image = scans_root.join("keep/psu_pst_test_ver01/sn84035968/1861-10-08/1/1.jp2");
+        std::fs::write(&image, b"page 0ne image").unwrap();
+        assert_eq!(run(options.clone()).await.unwrap(), 2);
+        assert!(run(rehash).await.is_err());
+        // Another size is seen on any run.
+        std::fs::write(&image, b"page one").unwrap();
+        assert!(run(options.clone()).await.is_err());
+        // A missing scan is fetched again.
+        std::fs::remove_file(&image).unwrap();
+        assert_eq!(run(options).await.unwrap(), 1);
+        assert_eq!(std::fs::read(&image).unwrap(), b"page one image");
     }
 
     #[tokio::test]
