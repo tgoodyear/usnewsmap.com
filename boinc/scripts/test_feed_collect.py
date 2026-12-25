@@ -1370,6 +1370,29 @@ class MaintenanceTests(unittest.TestCase):
             (Path(folder) / ("a" * 32)).write_text("".join(f"{start} {end}\n" for start, end in pauses))
             self.assertEqual(C.archive_runs(), pauses[3:])
 
+    def test_archive_runs_keep_an_open_pause_beside_a_full_list_of_whole_runs(self):
+        invocations = {f"usnm-boinc-held-archive-native-feed-{n}.service": f"{n:032x}"
+                       for n in range(C.MAX_ARCHIVE_RUNS + 1)}
+
+        def run(argv, **_):
+            if argv[1] == "list-units":
+                return "".join(f"{unit} loaded inactive dead Archive\n" for unit in invocations).encode()
+            n = int(invocations[argv[2]], 16)
+            state = ("start", 1005, 0) if n == 0 else ("dead", 1000 + 100 * n, 1050 + 100 * n)
+            return ("LoadState=loaded\nSubState=%s\nExecMainStartTimestampMonotonic=%d000000\n"
+                    "ExecMainExitTimestampMonotonic=%d000000\nResult=success\n" % state
+                    + f"InvocationID={invocations[argv[2]]}\n").encode()
+        with tempfile.TemporaryDirectory() as folder, patch.object(C, "run", side_effect=run), \
+                patch.object(C, "ARCHIVE_PAUSES_DIR", Path(folder)), \
+                patch.object(C.time, "time", return_value=NOW), \
+                patch.object(C.time, "clock_gettime", return_value=5000):
+            # One pause that has ended and one still open, both older than any of the 16 whole runs.
+            (Path(folder) / f"{0:032x}").write_text(f"{NOW - 3990} {NOW - 3980}\n{NOW - 3970}\n")
+            runs = C.archive_runs()
+            C.validate_archive_runs(runs, NOW)
+        whole = [[NOW - 4000 + 100 * n, NOW - 3950 + 100 * n] for n in range(1, C.MAX_ARCHIVE_RUNS + 1)]
+        self.assertEqual(runs, [[NOW - 3970, None]] + whole[1:])
+
     def test_archive_runs_leave_out_a_run_that_paused_nothing(self):
         # #2131: a --skip-if-idle dry run can take minutes, and the run then ends with nothing to
         # archive. It paused nothing, so it must not excuse usnm_ocr_no_work; nor does a queued run.

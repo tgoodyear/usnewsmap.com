@@ -578,7 +578,9 @@ def workers_for(container):
     return getattr(container, "parallel", REQUESTS)
 
 
-def in_parallel(function, items, workers=REQUESTS):
+def in_parallel(function, items, workers=REQUESTS, on_stop=lambda: None):
+    """[function(item) for each item], `workers` at a time. A stop waits for the calls under way;
+    on_stop() is called before that wait, for a function that would take more work meanwhile."""
     errors = []
     results = [None] * len(items)
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
@@ -590,6 +592,7 @@ def in_parallel(function, items, workers=REQUESTS):
                 except Exception as error:  # every worker finishes; the first failure is raised
                     errors.append(error)
         except BaseException:  # a stop: finish what has started, drop the rest, let the locks go
+            on_stop()
             pool.shutdown(wait=True, cancel_futures=True)
             raise
     if errors:
@@ -2016,6 +2019,11 @@ def mark_of(path):
     return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
 
 
+def plan_mark(path):
+    """mark_of as bridge-plan.json keeps it. Without the device, whose number a reboot can change."""
+    return list(mark_of(path)[1:])
+
+
 def job_entries(jobs_root, job, digest=True, marks=None):
     """The job's files under jobs_root, sorted by path, each with its size (and its sha256). Each
     file's mark_of goes into `marks`, taken before the file is read."""
@@ -2136,10 +2144,50 @@ def bridge_plan(manifest, handoff_dir, results, guard=None):
         "schema_version": SCHEMA_VERSION, "step": "bridge",
         "jobs": planned, "absent_jobs": absent,
         "spool": sorted(spool, key=lambda entry: entry["path"]),
+        # What each file looked like (plan_mark): a later run tells by it a file still to be moved
+        # from one written anew where the archive already holds the planned one.
+        "marks": {"jobs": {entry["path"]: list(guard.marks[jobs_root / entry["path"]][1:])
+                           for files in planned.values() for entry in files},
+                  "spool": {entry["path"]: list(guard.marks[results / entry["path"]][1:]) for entry in spool}},
         "drained_bundles": sorted(drained), "kept_bundles": sorted(bundles & live_bundles),
         "workunits": workunits,
         "before": {"server_jobs": total, "results_entries": entries},
     }
+
+
+def adopt_plan(plan, guard, batch, results, left_out, root=None):
+    """Called with the bridge's locks held on an unfinished plan of an earlier run, before anything
+    moves: puts into it what this run knows and the plan lacks, so that the run after this one looks
+    for the same. True when that changed the plan.
+
+    `root` is the --dispatch-root this run was given. The marks are missing from a plan of an older
+    tool: the files in place then are taken for the planned ones, except where the archive (or the
+    list of left-out pages) already has the file, since that can be a file written anew."""
+    changed = False
+    if root:
+        recorded = plan.get("dispatch_root")
+        if recorded and (Path(recorded) / "dispatch/jobs").is_dir():
+            require(os.path.samefile(recorded, root), f"bridge-plan.json was made with another --dispatch-root "
+                                                      f"({recorded}), which is still there; name that one")
+        elif recorded != str(root):
+            plan["dispatch_root"], changed = str(root), True
+    if "marks" not in plan:
+        marks = {}
+        for kind, entries, source_root, target_root in (
+                ("jobs", [entry for files in plan["jobs"].values() for entry in files], guard.jobs_root,
+                 batch / "bridge/jobs"),
+                ("spool", plan["spool"], results, batch / "spool")):
+            marks[kind] = {}
+            for entry in entries:
+                source, target = source_root / entry["path"], target_root / entry["path"]
+                there = os.path.lexists(source)
+                require(not there or (os.path.samefile(source, target) if os.path.lexists(target)
+                                      else not (kind == "jobs" and left_out.has(entry))),
+                        f"{source} is in place and already archived, and bridge-plan.json does not say whether it "
+                        "was written again since; stop and reconcile")
+                marks[kind][entry["path"]] = plan_mark(source) if there else None
+        plan["marks"], changed = marks, True
+    return changed
 
 
 def confirm_plan(plan, guard, results):
@@ -2220,7 +2268,7 @@ def in_slices(hold, check, function, items, slice_secs, gap_secs):
         with hold():
             turn = Turn(slice_secs)
             check()
-            in_parallel(work, [turn] * FILE_WORKERS, FILE_WORKERS)
+            in_parallel(work, [turn] * FILE_WORKERS, FILE_WORKERS, on_stop=lambda: setattr(turn, "ended", True))
 
 
 def move(source, target, entry):
@@ -2580,7 +2628,8 @@ def bridge(args):
         require(not path.is_symlink(), f"{option} {path} is a symlink: name the directory it points to")
     batch = args.batch_dir.resolve()
     handoff_dir, results = args.handoff_dir.resolve(), args.results.resolve()
-    for root in (handoff_dir / "jobs", results):
+    jobs_root = handoff_dir / "jobs"
+    for root in (jobs_root, results):
         require(not batch.is_relative_to(root), "--batch-dir must be outside the bridge journals and results")
     manifest = dispatched(batch)
     manifest_sha256 = sha256_file(batch / "manifest.json")
@@ -2693,9 +2742,24 @@ def bridge(args):
             # A sliced run gives one read of the kept store no more than half a slice.
             read_secs = min(KEPT_READ_SECS, args.slice_secs / 2) if sliced else KEPT_READ_SECS
 
+            def as_planned(source, kind, path):
+                require(plan_mark(source) == plan["marks"][kind].get(path),
+                        f"{source} changed since the batch was planned (another file is there now); "
+                        "stop and reconcile")
+
             def archive_job(job, turn=None):
                 """False when the job is left as it is for the next slice."""
                 files = plan["jobs"][job]
+                # All of what is in place first, so a job that was written to again keeps every file.
+                # An empty directory is what a stop between the last move and remove_empty leaves.
+                paths = {entry["path"] for entry in files}
+                there = [entry["path"] for entry in job_entries(jobs_root, job, digest=False)] \
+                    if (jobs_root / job).exists() else []
+                strays = [path for path in there if path not in paths]
+                require(not strays, f"{jobs_root / job} holds files the batch didn't plan (first: {strays[:1]}); "
+                                    "stop and reconcile")
+                for path in there:
+                    as_planned(jobs_root / path, "jobs", path)
                 record = record_of(job, files)
                 # The page first: where its kept copy is comes from the record beside it.
                 for entry in sorted(files, key=lambda entry: not is_page(job, entry)):
@@ -2713,28 +2777,40 @@ def bridge(args):
                 return True
 
             def archive_spool(entry, _turn=None):
-                move(results / entry["path"], batch / "spool" / entry["path"], entry)
+                source = results / entry["path"]
+                if os.path.lexists(source):
+                    as_planned(source, "spool", entry["path"])
+                move(source, batch / "spool" / entry["path"], entry)
+
+            def check():
+                guard.check(plan)
+
+            def check_and_adopt():
+                check()
+                if adopt_plan(plan, guard, batch, results, left_out,
+                              args.dispatch_root.resolve() if args.dispatch_root else None):
+                    write_json(plan_path, plan)
 
             with KeptStore(roots, own, args.scan_stage, kept_secs(), read_secs) as store:
                 if sliced:
-                    def check():
-                        guard.check(plan)
-
                     if resumed:
                         guard.look()  # most of the reading, before the locks
                     # What an earlier run moved needs no lock: it is checked against the plan below.
                     there = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
                     guard.gone = set(plan["jobs"]) - set(there)
                     outputs = [entry for entry in plan["spool"] if (results / entry["path"]).exists()]
-                    if resumed and not there and not outputs:
-                        # No slice follows to look at the batch again, and the receipt says it is drained.
+                    if resumed:
+                        # Also when no slice follows to look at the batch again: the receipt says it is
+                        # drained.
                         with hold():
-                            check()
+                            check_and_adopt()
                     in_slices(hold, check, archive_job, there, args.slice_secs, args.slice_gap_secs)
                     in_slices(hold, check, archive_spool, outputs, args.slice_secs, args.slice_gap_secs)
                 else:
-                    if resumed or exported:  # the locks were let go since the plan was made, or the dispatch
-                        guard.check(plan)
+                    if resumed:  # the locks were let go since the plan was made
+                        check_and_adopt()
+                    elif exported:  # or since the dispatch
+                        check()
                     for job in plan["jobs"]:
                         archive_job(job)
                     for entry in plan["spool"]:

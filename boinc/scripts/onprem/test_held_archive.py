@@ -179,6 +179,8 @@ case "$1" in
     n=$(cat "$FAKE_LOG.job" 2> /dev/null || echo 0)
     if [ "$n" -gt 0 ]; then
       echo $((n - 1)) > "$FAKE_LOG.job"
+      # An operator stops the timer while the tick runs.
+      [ "$n" != "$FAKE_JOB_STOP" ] || echo inactive > "$FAKE_TIMER"
       [ "$n" -gt 1 ] || echo "started tick ended" >> "$FAKE_LOG"
       # With FAKE_JOB_CHANGES every look finds another tick's job, as when they run back to back.
       if [ -n "$FAKE_JOB_CHANGES" ]; then echo $((77 + n)); else echo 77; fi
@@ -188,6 +190,7 @@ case "$1" in
     if [ -n "$FAKE_JOB_LOOKS" ] && [ "$2" = --no-block ]; then echo "$FAKE_JOB_LOOKS" > "$FAKE_LOG.job"; fi
     # The tick before a batch (--pre-batch-tick) starts the plan's service and waits for it.
     case "$2" in *.service)
+      [ -z "$FAKE_TICK_STOP" ] || echo inactive > "$FAKE_TIMER"  # by an operator, while the tick runs
       if [ -n "$FAKE_TICK_SLEEP" ]; then
         trap 'kill $p 2> /dev/null; exit 143' TERM
         sleep "$FAKE_TICK_SLEEP" & p=$!
@@ -436,6 +439,22 @@ class HeldArchive(unittest.TestCase):
                 self.assertEqual(done.returncode, 1 if fails else 0, done.stderr)
                 self.assertEqual((self.root / "timer").read_text().strip(), "inactive")
 
+    def test_alongside_an_operators_stop_ends_the_wait_for_the_started_tick(self):
+        done = self.run_archive("--alongside", "--max-batches", "2", FAKE_JOB_LOOKS="12", FAKE_JOB_STOP="11")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.summary(done)["operator_paused"])
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
+        self.assertEqual((self.root / "timer").read_text().strip(), "inactive")
+        self.assertNotIn("started tick ended", self.log())
+
+    def test_alongside_an_operators_stop_ends_the_wait_for_the_tick_before_the_batch(self):
+        started = time.monotonic()
+        done = self.run_archive("--alongside", "--pre-batch-tick", FAKE_TICK_STOP="1", FAKE_TICK_SLEEP="20")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertTrue(self.summary(done)["operator_paused"])
+        self.assertEqual(self.order(), [])
+
     def test_alongside_refuses_a_lock_wait_under_the_pause(self):
         done = self.run_archive("--alongside", "--bridge-lock-wait-mins", "5")
         self.assertNotEqual(done.returncode, 0)
@@ -512,6 +531,29 @@ class HeldArchive(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         [pause] = self.pauses()
         self.assertEqual(len(pause), 1)
+
+    def test_alongside_a_pause_record_that_cannot_be_updated_goes(self):
+        # Without a record monitoring counts the whole run; an old one would say that nothing paused.
+        mv = self.root / "bin/mv"
+        mv.write_text(f"""#!/bin/sh
+case "$*" in *pauses.d*)
+  n=$(cat "$FAKE_LOG.mv" 2> /dev/null || echo 0); echo $((n + 1)) > "$FAKE_LOG.mv"
+  case " $FAKE_MV_FAILS " in *" $n "*) exit 1 ;; esac ;;
+esac
+exec {shutil.which("mv")} "$@"
+""")
+        mv.chmod(0o755)
+        for fails, left in (("1 2", []), ("1", [self.INVOCATION])):
+            with self.subTest(fails=fails):
+                (self.root / "log.mv").unlink(missing_ok=True)
+                (self.root / "left").write_text("1")
+                done = self.run_archive("--alongside", "--max-batches", "1", FAKE_MV_FAILS=fails,
+                                        INVOCATION_ID=self.INVOCATION)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("could not record this run's pauses", done.stderr)
+                self.assertEqual(os.listdir(f"{self.root / 'lock'}.pauses.d"), left)
+        [[start, end]] = self.pauses()  # written again by the next update, whole
+        self.assertLessEqual(start, end)
 
     def test_alongside_records_every_pause_of_the_run(self):
         done = self.run_archive("--alongside", "--max-batches", "2", FAKE_BRIDGE_SLEEP="2",

@@ -310,7 +310,9 @@ def archive_runs(reported, remembered, now):
             run[1] = run[2]
     kept = [run for run in runs if (now - run[0] <= ARCHIVE_PAUSE_MAX_S if run[1] is None else
                                     now - run[1] < NO_WORK_HOLD_S and run[1] - run[0] <= ARCHIVE_PAUSE_MAX_S)]
-    return sorted(kept, key=lambda run: run[0])[-MAX_ARCHIVE_RUNS:]  # an end may be None
+    # Past the limit the ones that ended first go, never one still under way (its end is None).
+    kept.sort(key=lambda run: (run[1] is None, run[1] or 0, run[0]))
+    return sorted(kept[-MAX_ARCHIVE_RUNS:], key=lambda run: run[0])
 
 
 def archive_excuse(runs, latest, now):

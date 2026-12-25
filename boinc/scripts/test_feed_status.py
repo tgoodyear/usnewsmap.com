@@ -679,6 +679,11 @@ class DurationTest(unittest.TestCase):
         self.assertEqual(F.archive_excuse([[NOW + 600, NOW + 1200, NOW + 1300, True]], NOW - 10, NOW + 1300), None)
         self.assertIsNotNone(F.archive_excuse([[NOW + 600, NOW + 1200, NOW + 1300]], NOW - 10, NOW + 1300))
 
+    def test_a_run_still_going_is_kept_past_the_limit(self):
+        ended = [[NOW + 10 * n, NOW + 10 * n + 5] for n in range(1, F.MAX_ARCHIVE_RUNS + 1)]
+        runs = F.archive_runs([[NOW, None], *ended], [], NOW + 700)
+        self.assertEqual([run[:2] for run in runs], [[NOW, None], *ended[1:]])
+
     def test_a_failed_flag_survives_remembering_and_a_run_before_the_gap_excuses_nothing(self):
         runs = F.archive_runs([[NOW, NOW + 600, True]], [], NOW + 700)
         self.assertEqual(runs, [[NOW, NOW + 600, NOW + 700, True]])

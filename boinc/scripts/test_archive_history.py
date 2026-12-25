@@ -1748,7 +1748,7 @@ class BridgeTests(unittest.TestCase):
         code, _, errors = run(self.leave(*self.APPLY))
         self.assertEqual(code, 1)
         self.assertIn("changed since the batch was planned", errors[-1]["error"])
-        self.assertTrue((self.batch / "bridge/jobs" / job_id(1) / "page").exists())
+        self.assertTrue((path.parent / "page").exists())
         self.assertFalse((self.batch / "bridge-left-out.jsonl").exists())
 
     def test_a_record_that_became_a_pipe_does_not_hold_the_step(self):
@@ -1762,7 +1762,7 @@ class BridgeTests(unittest.TestCase):
         done = subprocess.run([sys.executable, "-B", archive.__file__, *self.leave(*self.APPLY)],
                               capture_output=True, timeout=30)
         self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertTrue((self.batch / "bridge/jobs" / job_id(1) / "page").exists())
+        self.assertTrue((path.parent / "page").exists())  # refused before any file of the job moved
 
     def test_a_step_stopped_after_leaving_pages_out_resumes(self):
         for number in (1, 2, 3, 5):
@@ -1831,6 +1831,75 @@ class BridgeTests(unittest.TestCase):
         code, _, errors = run(argv)
         self.assertEqual(code, 1)
         self.assertIn("not the receipt of this batch's bridge plan", errors[-1]["error"])
+
+    def retries(self):
+        """A retry as this class runs the step, and one without its options."""
+        return {"same": self.argv(*self.APPLY), "whole": BridgeTests.argv(self, *self.APPLY)}
+
+    def put_back(self, path):
+        """The same bytes at `path` again, in another file, as a step that writes it anew leaves them."""
+        kind, root = ("spool", self.results) if path.is_relative_to(self.results) \
+            else ("bridge/jobs", self.handoff / "jobs")
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes((self.batch / kind / path.relative_to(root)).read_bytes())
+
+    def test_a_file_that_came_back_after_a_stopped_run_moved_it_stops_the_retry(self):
+        for older in (False, True):  # a plan of a tool that did not keep what the files looked like
+            for name in ("journal", "record", "output"):
+                with self.subTest(older=older, back=name):
+                    job = self.handoff / "jobs" / job_id(1)
+                    paths = {"journal": [job / each for each in ("page", "record.json", "request.json")],
+                             "record": [job / "record.json"],
+                             "output": [self.results / "0" / f"usnm_ocrb_{self.bundle_x}__file_texts"]}[name]
+                    with mock.patch.object(archive, "archived_entries", side_effect=OSError("injected")):
+                        self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+                    if older:
+                        plan = json.loads((self.batch / "bridge-plan.json").read_text())
+                        plan.pop("marks", None)
+                        (self.batch / "bridge-plan.json").write_text(json.dumps(plan))
+                    for path in paths:
+                        self.assertFalse(path.exists())
+                        self.put_back(path)
+                    for retry, argv in self.retries().items():
+                        code, _, errors = run(argv)
+                        self.assertEqual(code, 1, retry)
+                        self.assertIn("stop and reconcile", errors[-1]["error"])
+                        self.assertEqual([path for path in paths if not path.exists()], [], retry)
+                        self.assertFalse((self.batch / "receipts/bridge.json").exists())
+                self.tearDown()
+                self.setUp()
+
+    def test_a_job_with_a_file_that_was_not_planned_keeps_all_its_files(self):
+        with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        job = self.handoff / "jobs" / job_id(1)
+        (job / "error").write_text("new")
+        for argv in self.retries().values():
+            code, _, errors = run(argv)
+            self.assertEqual(code, 1)
+            self.assertIn("didn't plan", errors[-1]["error"])
+            self.assertEqual(sorted(path.name for path in job.iterdir()),
+                             ["error", "page", "record.json", "request.json"])
+
+    def test_an_older_tools_unfinished_plan_is_finished(self):
+        real, calls = Path.unlink, []
+
+        def unlink(path, *args, **kwargs):
+            calls.append(path)
+            if len(calls) == 4:  # a file both in place and in the archive
+                raise OSError("injected")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", unlink), mock.patch.object(archive, "FILE_WORKERS", 1):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        path = self.batch / "bridge-plan.json"
+        plan = json.loads(path.read_text())
+        plan.pop("marks", None)
+        plan.pop("dispatch_root", None)
+        path.write_text(json.dumps(plan))
+        code, receipt, errors = run(self.argv(*self.APPLY))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((receipt["journals"]["files"], receipt["spool"]["files"]), (12, 6))
 
     def test_a_bridge_plan_resumes_only_with_its_own_manifest(self):
         argv = self.argv("--apply", "--confirm-controller-paused")
@@ -2120,6 +2189,48 @@ class SlicedBridgeTests(BridgeTests):
         shutil.rmtree(self.dispatch)
         self.refused("dispatch/jobs", argv=super().argv(*self.APPLY))
         self.assertTrue((self.handoff / "jobs" / job_id(1) / "record.json").is_file())
+
+    def test_a_plan_without_a_dispatch_root_gets_the_one_a_resume_names(self):
+        whole = super().argv(*self.APPLY)
+        with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(whole)[0], 1)
+        self.assertNotIn("dispatch_root", json.loads((self.batch / "bridge-plan.json").read_text()))
+        with self.between_slices(lambda: self.export_again(1), 2):
+            self.refused("exported again")
+        # The next run is not told where to look, and looks there.
+        self.refused("exported again", argv=whole)
+        self.assertTrue((self.handoff / "jobs" / job_id(1)).exists())
+
+    def test_another_dispatch_root_than_the_plans_is_refused_while_that_is_there(self):
+        with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        other = Path(self.tmp.name) / "other-root"
+        (other / "dispatch/jobs").mkdir(parents=True)
+        self.export_again(1)
+        argv = super().argv("--slice-secs", "5", "--dispatch-root", str(other), *self.APPLY)
+        self.refused("another --dispatch-root", argv=argv)
+        # A root that was moved is named again.
+        shutil.rmtree(other)
+        self.dispatch.rename(other)
+        self.refused("exported again", argv=argv)
+
+    def test_a_stop_ends_the_slice_after_the_items_under_way(self):
+        seen, begun = [], threading.Event()
+
+        def item(name, _turn):
+            seen.append(name)
+            begun.set()
+            time.sleep(0.2)
+
+        def stopped(_futures):
+            begun.wait(5)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(archive, "FILE_WORKERS", 1), \
+                mock.patch.object(archive.concurrent.futures, "as_completed", stopped):
+            self.assertRaises(KeyboardInterrupt, archive.in_slices, contextlib.nullcontext, lambda: None, item,
+                              list(range(20)), 20, 0)
+        self.assertEqual(seen, [0])
 
     def test_the_locks_are_let_go_before_every_slice(self):
         events, real = [], archive.flocked

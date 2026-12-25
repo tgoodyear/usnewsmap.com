@@ -349,14 +349,18 @@ mark_no_pause() {
 # <lock>.pauses.d/<invocation ID>, one a line: "<start> <end>" in Unix seconds, "<start>" while the
 # last one lasts, and an empty file until the first. The rest of the run (its bridge steps) pauses
 # nothing. PAUSES holds the lines of the ended ones, PAUSE_START the start of the one under way.
+# A record that can't be brought up to date is removed: the reader then counts the whole run, where
+# an old one would say that a pause under way isn't one. The next update writes all lines again.
 PAUSES_DIR=$LOCK.pauses.d
 PAUSES="" PAUSE_START=""
 record_pauses() {
   $ALONGSIDE && [[ ${INVOCATION_ID:-} =~ ^[0-9a-f]{32}$ ]] || return 0
   # Renamed into place, so a reader never sees half a line.
   { mkdir -p "$PAUSES_DIR" && printf '%s' "$PAUSES${PAUSE_START:+$PAUSE_START$'\n'}" > "$PAUSES_DIR/.$INVOCATION_ID.tmp" &&
-    mv -f "$PAUSES_DIR/.$INVOCATION_ID.tmp" "$PAUSES_DIR/$INVOCATION_ID"; } ||
-    echo "warning: could not record this run's pauses in $PAUSES_DIR; monitoring may count the whole run as one" >&2
+    mv -f "$PAUSES_DIR/.$INVOCATION_ID.tmp" "$PAUSES_DIR/$INVOCATION_ID"; } && return 0
+  rm -f "$PAUSES_DIR/.$INVOCATION_ID.tmp" "$PAUSES_DIR/$INVOCATION_ID" ||
+    echo "warning: could not remove the old record of this run's pauses in $PAUSES_DIR either" >&2
+  echo "warning: could not record this run's pauses in $PAUSES_DIR; monitoring counts the whole run as one" >&2
 }
 record_pauses
 ! $ALONGSIDE || find "$PAUSES_DIR" -maxdepth 1 -type f -mmin +1440 -delete 2> /dev/null || true
@@ -540,8 +544,8 @@ start_controller() {
   if $failed; then return 1; fi
   # The end of a pause, once: resume() and gap() start a controller that already runs again too.
   if [ -n "$PAUSE_START" ]; then
-    PAUSES+="$PAUSE_START $(date +%s)"$'\n'
-    PAUSE_START=""
+    # In one command, so a stop between two can't end the same pause twice.
+    PAUSES+="$PAUSE_START $(date +%s)"$'\n' PAUSE_START=""
     record_pauses
   fi
 }
@@ -645,6 +649,8 @@ gap_secs() {
 # A tick that fails is logged and the batch goes on. One that is still running when the wait ends
 # (the unit has no start timeout) fails the run instead: it would only get a second wait in
 # pause_controller, and the exit trap starts the timer again at once without killing the tick.
+# With --alongside the wait also ends when an operator stops the timer, which ends the run (the
+# caller asks operator_paused); the tick itself goes on.
 pre_batch_tick() {
   local status=0 allowed
   allowed=$(wait_secs)
@@ -654,6 +660,15 @@ pre_batch_tick() {
   fi
   timeout "$allowed" systemctl start "$UNIT.service" &
   child=$!
+  while $ALONGSIDE && kill -0 "$child" 2> /dev/null; do
+    if operator_paused; then
+      kill -TERM "$child" 2> /dev/null || true
+      wait "$child" || true
+      child=""
+      return 0
+    fi
+    sleep 1
+  done
   wait "$child" || status=$?
   child=""
   if [ "$status" -eq 0 ]; then
@@ -669,7 +684,8 @@ pre_batch_tick() {
 # --alongside: waits, with the controller running and its locks let go, until the tick that
 # start_controller queued after the last pause has ended, so the next pause can't cancel or outrun it.
 # Its systemd job is there from the moment it is queued, also before the unit shows as activating.
-# Returns early once the budget can't cover another batch (the caller then ends the run).
+# Returns early once the budget can't cover another batch, or once an operator has stopped the
+# timer (the caller then ends the run).
 join_started_tick() {
   local allowed until job first=""
   allowed=$(wait_secs)
@@ -679,7 +695,7 @@ join_started_tick() {
     if [ -z "$job" ] || [ "$job" = 0 ]; then break; fi
     # Another job is a later tick, so the one first seen has ended.
     [ "$job" = "${first:=$job}" ] || break
-    if over_budget; then return 0; fi
+    if over_budget || operator_paused; then return 0; fi
     [ $SECONDS -lt $until ] || die "the tick started after the last batch is still running after $allowed seconds"
     sleep 1
   done

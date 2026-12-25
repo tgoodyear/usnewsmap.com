@@ -1923,8 +1923,9 @@ def archive_runs(maintenance=()):
     and so is a run that is only queued or that ended with nothing to archive (ARCHIVE_QUEUED_DIR,
     ARCHIVE_NO_PAUSE_DIR): it paused nothing, so it must not excuse usnm_ocr_no_work, however long it
     took. A run that recorded its pauses (--alongside, ARCHIVE_PAUSES_DIR) is reported as those
-    pauses, not as the whole run, for the same reason: the controller ticks beside its bridge steps. Past
-    MAX_ARCHIVE_RUNS entries the oldest pauses are left out (the evaluator has seen them)."""
+    pauses, not as the whole run, for the same reason: the controller ticks beside its bridge steps. At
+    most MAX_ARCHIVE_RUNS entries in all: every one still open, then the ones that ended last (the
+    evaluator has seen the others)."""
     raw = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--no-pager",
                *ARCHIVE_UNIT_GLOBS]).decode()
     units = set(maintenance)
@@ -1961,13 +1962,12 @@ def archive_runs(maintenance=()):
             runs.append(entry)
     # One run is one entry: two units that report the same start and end (a parent and its child
     # pass) are the same run.
-    runs = [list(r) for r in dict.fromkeys(tuple(r) for r in runs)]
-    if len(runs) > MAX_ARCHIVE_RUNS:
+    runs = [list(r) for r in dict.fromkeys(tuple(r) for r in runs)] + pauses
+    under_way = [r for r in runs if r[1] is None]
+    if len(under_way) > MAX_ARCHIVE_RUNS:
         raise ValueError("too many archive units")
-    # The one under way last, so it is never the one left out.
-    pauses.sort(key=lambda r: (r[1] is None, r[0]))
-    runs += pauses[max(0, len(runs) + len(pauses) - MAX_ARCHIVE_RUNS):]
-    return sorted(runs, key=lambda r: r[0])
+    ended = sorted((r for r in runs if r[1] is not None), key=lambda r: (r[1], r[0]), reverse=True)
+    return sorted(under_way + ended[:MAX_ARCHIVE_RUNS - len(under_way)], key=lambda r: r[0])
 
 
 def validate_archive_runs(runs, now):
