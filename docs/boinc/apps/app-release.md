@@ -738,7 +738,9 @@ fails when a worker refuses a job, or finishes it with a wrong or incomplete res
 `boinc/project/served-ocr-workers.json` lists those workers by app version and image digest, with
 the job kinds each is sent. Edit it by hand in the change that releases a version, retires one or
 starts sending a new kind of job; nothing compares it with the server's own versions. A new kind
-also needs a job in `crates/usnm-boinc/tests/support/job_set.rs`. `refuses` names jobs a worker is
+also needs a job in `crates/usnm-boinc/tests/support/job_set.rs`. The server can refuse a job whose
+kind isn't listed for its worker ([job-gate.md](../server/job-gate.md)); it reads the copy of the
+list built into its image, so deploy the server image after a change to the list. `refuses` names jobs a worker is
 known to refuse, which shows that the check can fail.
 
 It covers one small synthetic page of each kind. `usnm_ocr_native` and the other applications

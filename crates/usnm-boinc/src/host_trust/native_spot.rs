@@ -1389,6 +1389,7 @@ mod tests {
             engine_failure: None,
             result_exit_status: None,
             reread: None,
+            exporter_build: None,
         };
         crate::save(&jobs, &record).unwrap();
         for d in ["results/0", "results/7", "host-trust"] {

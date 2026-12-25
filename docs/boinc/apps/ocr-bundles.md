@@ -229,7 +229,7 @@ production. Times are US Eastern.
    (`grep -l '"left_bundle"' <hand-off root>/jobs/*/record.json`, the server's own records), and
    move every listed job out with `archive_history.py bridge` once it is drained. Install the
    older image only when the list is empty. If a listed job can't be drained, stay on an image
-   that knows the field.
+   that knows the field. The same goes for `exporter_build` ([job-gate.md](../server/job-gate.md)).
 
 ## Line jobs: the `docker_lines` plan class
 

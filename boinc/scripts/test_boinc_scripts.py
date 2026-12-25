@@ -3086,6 +3086,12 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, f"exact-only {'1' * 64}\n")
         self.assertFalse(os.path.exists(self.log + ".sql"))
+        # Nor does one the server's checks refused.
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\nprintf "refused %s\\n" "$JOB_ID"\n')
+        r = run(RETRY_TARGET_HOST="9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.log + ".sql"))
         with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
             f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n')
         for extra in ({"RETRY_TARGET_HOST": "0"}, {"RETRY_TARGET_HOST": "x"},
@@ -3223,6 +3229,36 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env={**env, **extra},
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 1)
+
+    def test_bridge_recall_lists_unless_told_to_cancel(self):
+        with open(BRIDGE_JOB_SCRIPT) as f:
+            text = f.read()
+        block = text.split('  elif [ "$step" = recall ]; then\n', 1)[1].split("\n  else\n", 1)[0]
+        bindir = os.path.join(self.tmp, "recall-bin")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n')
+        os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
+        script = ('fail() { echo "error: $*" >&2; exit 1; }\nmycnf=/c\nDB_NAME=usnmocr\nHANDOFF_DIR=/h\n' + block + "\n")
+        base = ("recall --root /h --mysql-defaults-file /c "
+                "--mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database usnmocr")
+        env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log}
+        pairing = {"RECALL_BUILD": "a" * 40, "RECALL_KIND": "page-score", "RECALL_APP_VERSION": "106"}
+        named = f" --build {'a' * 40} --kind page-score --app-version-num 106"
+        for extra, expected in (
+            ({}, base), ({"RECALL_BUILD": "unrecorded"}, base + " --build unrecorded"),
+            (pairing, base + named),
+            ({**pairing, "RECALL_APPLY": "1", "RECALL_IN_PROGRESS": "1"}, base + named + " --in-progress --apply"),
+            ({"RECALL_BUILD": "abc"}, None), ({"RECALL_KIND": "page; x"}, None),
+            ({"RECALL_APP_VERSION": "0"}, None), ({"RECALL_APPLY": "yes"}, None), ({"RECALL_IN_PROGRESS": "2"}, None),
+        ):
+            with self.subTest(extra=extra):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env={**env, **extra},
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0 if expected else 1, r.stderr)
+                self.assertEqual(self.calls(), [expected] if expected else [])
 
     def test_bridge_spool_out_reads_a_failed_result_only_when_the_host_setting_is_on(self):
         # #1869: with USNM_RECORD_ENGINE_FAILURE=1, a failed unit's result row goes to put-spool in

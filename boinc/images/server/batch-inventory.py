@@ -315,6 +315,19 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
     return found, count
 
 
+def refused_at(root, job_id):
+    """When the server's checks last refused the job a workunit, or None. The mark goes away when
+    a submit takes the job, so it may be gone by the time it is read."""
+    path = root / "gate" / "refused" / f"{job_id}.json"
+    try:
+        at = json.loads(path.read_text())["at"]
+    except FileNotFoundError:
+        return None
+    if not isinstance(at, str):
+        raise ValueError("invalid refused job")
+    return at
+
+
 def _ids(values, message, limit=None):
     limit = MAX_JOBS if limit is None else limit
     if len(values) > limit or len(set(values)) != len(values) or \
@@ -380,6 +393,9 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
                 raise ValueError("invalid inventory record bundle")
             members.setdefault(bundle, []).append(job_id)
         jobs[job_id] = {"stage": record["stage"], "spool": None}
+        # When the server's checks last refused it a workunit (docs/boinc/server/job-gate.md).
+        if record["stage"] == "reserved" and (at := refused_at(root, job_id)):
+            jobs[job_id]["refused_at"] = at
     # A bundle workunit counts as its pages, so the controller sees every page as it does a
     # single-page unit's.
     pending = list(pending_ids) + [j for b in pending_bundles for j in sorted(members.get(b, ()))]

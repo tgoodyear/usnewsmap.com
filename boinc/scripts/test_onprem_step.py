@@ -1038,6 +1038,13 @@ class OnpremStep(unittest.TestCase):
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(message, done.stderr)
 
+    def test_handoff_env_may_record_the_exporter_build(self):
+        self.write_handoff_env(USNM_RECORD_EXPORTER_BUILD="1")
+        done, envfile = self.run_for_real("--env", "prod", "--target", "handoff", "--step", "collect",
+                                          "--var", "JOB_ID=" + "a" * 64, "--wait-mins", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("USNM_RECORD_EXPORTER_BUILD=1", envfile.splitlines())
+
     def run_for_real(self, *args, lock_wait=None, flock_script="exit 0\n", extra_env=None):
         # A fake podman copies the env file it is given; flock always gets the lock.
         bin_dir = Path(self.conf.name, "bin")

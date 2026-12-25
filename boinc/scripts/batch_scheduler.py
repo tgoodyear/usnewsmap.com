@@ -6339,7 +6339,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         require(ID.fullmatch(job_id) and isinstance(job, dict) and job.get("stage") in STAGES
                 and (job.get("spool") is None or isinstance(job["spool"], str))
                 and ("spool_failed" not in job
-                     or (job["spool_failed"] is True and isinstance(job.get("spool"), str))),
+                     or (job["spool_failed"] is True and isinstance(job.get("spool"), str)))
+                and isinstance(job.get("refused_at", ""), str),
                 "invalid server job record")
     warn_near_cap("bridge_journals", len(server), MAX_JOBS, now)
     # Bundles whose journals are gone count as rows but add no pages, so warn on the larger.
@@ -7258,7 +7259,14 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                                  - replay_reserve)
         submit_limit = min(refill, cohort_submit_room, global_submit_room)
         to_submit = []
-        for record in owned.values():
+
+        def last_refused(record):
+            # A job the server's checks refused stays reserved (docs/boinc/server/job-gate.md). It
+            # goes after the others, the one refused longest ago first, so a prefix of refused
+            # jobs can't use up submit_limit tick after tick.
+            return server.get(record["job"]["id"], {}).get("refused_at") or ""
+
+        for record in sorted(owned.values(), key=last_refused):
             job_id = record["job"]["id"]
             # A native plan scans every reserved job: one no admitted host has room for is passed
             # over, and submit_limit bounds the ones assigned (#1780), so a prefix of such jobs

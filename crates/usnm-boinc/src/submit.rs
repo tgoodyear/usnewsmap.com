@@ -546,11 +546,18 @@ async fn submit_unit(
             "targeted work requires an explicitly enabled <enable_assignment>1</enable_assignment>"
         );
     }
-    let expected = record.queued()?;
     ensure!(
         !is_retry || native.is_some(),
         "retry submission requires native state and curated store for lease-bound revalidation"
     );
+    if !native_unit {
+        let version = record.retry.as_ref().map(|r| r.app_version_num).or(pin);
+        let settings = crate::gate::Settings::from_env()?;
+        if crate::gate::refuse(root, &record, version, false, settings)? {
+            return Ok(());
+        }
+    }
+    let expected = record.queued()?;
     let input = dir(root, id)?;
     let job: usnm_ocr_contract::boinc::Job = serde_json::from_slice(&read(
         &input.join("request.json"),
@@ -847,6 +854,7 @@ mod native_tests {
             engine_failure: None,
             result_exit_status: None,
             reread: None,
+            exporter_build: None,
         }
     }
 

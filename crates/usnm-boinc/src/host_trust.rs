@@ -23,6 +23,7 @@ mod spot;
 pub use container_spot::{container_spot, family, parse_check, parse_submit, Family, Platforms};
 pub use native_spot::{native_spot, Canonical, Cpus, Outcome, Paths, Replay, Report, Status};
 pub use onboard::onboard;
+pub(crate) use onboard::{cancel_sql, cancelled};
 pub use promote::{promote, HostFailure, Promotion};
 pub use spot::{spot_compare, spot_submit};
 
@@ -166,7 +167,7 @@ async fn query(c: &Config, sql: &str) -> anyhow::Result<String> {
 }
 
 /// One read-only query against the BOINC database, its rows as text.
-async fn query_db(
+pub(crate) async fn query_db(
     mysql_defaults: &Path,
     mysql_ca: &Path,
     database: &str,
