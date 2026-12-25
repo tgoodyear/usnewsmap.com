@@ -164,6 +164,18 @@ pub fn priority_hide(why: &str) -> Option<Duration> {
     }
 }
 
+/// The fewest messages a claim step reads from each queue before giving up, however few pages
+/// it was asked for: what a full step of 500 pages reads.
+pub const MIN_RECEIVES: usize = 5000;
+
+/// The receive budget of a step asked for `max` pages: ten messages a page, and never under
+/// [`MIN_RECEIVES`]. Unusable messages stand together at the front of a queue when their lease
+/// runs out, thousands at a time. On 25 Dec 2026 a round that still wanted 24 pages read them
+/// 240 a step, and spent 61 steps and 20 minutes without reaching the usable pages behind them.
+pub fn receive_budget(max: usize) -> usize {
+    max.saturating_mul(10).max(MIN_RECEIVES)
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The queues to take from, in order. `ocr-bulk` alone by default:
@@ -1929,6 +1941,14 @@ pub fn read_local(dir: &Path, doc_id: &str) -> anyhow::Result<Claim> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_claim_still_reads_past_a_long_run_of_unusable_messages() {
+        assert_eq!(receive_budget(1), MIN_RECEIVES);
+        assert_eq!(receive_budget(24), MIN_RECEIVES);
+        // A full step reads what it always did.
+        assert_eq!(receive_budget(500), 5000);
+    }
 
     #[test]
     fn a_claim_lives_under_claims_by_doc_id() {

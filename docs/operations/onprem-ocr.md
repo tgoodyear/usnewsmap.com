@@ -366,7 +366,7 @@ Preview with `ocr-seed --dry-run` first; the report's `fetched` block has `selec
 
 **Superseding by verified third-party OCR** (#811). Off while `USNM_OCR_SEED_SUPERSESSION` is empty. Store a reviewed list with `usnm-ingest ocr-alternate-supersession --list list.json` (checks entries, prints its SHA-256), pin the hash in a settings PR and rewrite the on-prem settings file. Seeding then rechecks each listed page and skips it as `superseded_alternate`; a missing list or hash mismatch fails the run, and revoked, baseline or unverifiable selections queue normally. Manual enqueues and retries are unaffected ([note](../notes/2026-11-05-loc-alternate-supersession.md)). `usnm-ingest ocr-alternate-accounting --supersession <sha256>` reports read-only which listed pages are avoidable, imported, in flight, settled or unverified ([accounting note](../notes/2026-11-05-loc-supersession-accounting.md)).
 
-`ocr-seed` runs seeding alone; flags override settings and `--dry-run` prints the JSON plan. For a pilot, preview then set:
+`ocr-seed` runs seeding alone; flags override settings and `--dry-run` prints the JSON plan. It takes the same lock as `ocr-sync` and waits up to 15 minutes for another holder (a dry run takes no lock). For a pilot, preview then set:
 
 ```sh
 pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-seed -- --dry-run --seed-plan pilot-deu --seed-pilot \

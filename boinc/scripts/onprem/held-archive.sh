@@ -34,7 +34,29 @@
 #                   [--check-state-dir DIR]... [--check-state-family DIR] [--tick-lock FILE] [--gap-mins N]
 #                   [--max-minutes N] [--batch-mins N] [--pre-batch-tick] [--lock-wait-mins N]
 #                   [--max-pause-mins N] [--bridge-lock-wait-mins N]
-#                   [--skip-if-busy] [--skip-if-idle]
+#                   [--skip-if-busy] [--skip-if-idle] [--alongside]
+#
+# --alongside (default off) pauses the controller only while a batch is dispatched. The bridge step
+# was about two thirds of a batch's time (0.6 of 0.9 s a page, 29 Nov 2026), all of it with the
+# main plan's timer stopped, so the archive's pages per hour and the refill's came out of the same
+# hour. With the flag, once a batch has its dispatch receipt the run lets the tick lock and the
+# archive lock go (with the gap file, as --gap-mins does), starts the controller, and bridges the
+# batch while it ticks. The BOINC host's step then takes its locks for about 20 seconds at a time
+# (ARCHIVE_SLICE_SECS), so ticks' own host steps run between two slices. A batch left unbridged by
+# an earlier run is bridged first, before anything is paused. The next batch pauses the controller
+# again only once the tick started after the last pause has ended, so at least one tick runs between
+# two batches; --gap-mins adds nothing, and --max-pause-mins sizes a batch by its dispatch alone (kept
+# apart from the other runs' size, in held-archive.alongside.pages). The controller ticks through the
+# closing dry run too. If its timer is stopped while the run has nothing paused, an operator has done
+# that: the run bridges what it dispatched, pauses nothing more and leaves the timer as it is. The run
+# lock is held throughout. A tick or a pause that uses the --max-minutes budget up ends the run at once.
+# Only for a plan whose hand-off is on-prem (--ssh-reads and --local-lock in its flags file, below):
+# a plan on the Azure container is refused before anything is paused. The run writes each pause of
+# the controller to <lock>.pauses.d/<invocation ID>, so monitoring counts that and not the bridge
+# step as a pause. Before setting it: the BOINC host needs the step script and archive tool that
+# know ARCHIVE_SLICE_SECS, and its steps must wait for a held lock for longer than a slice
+# (USNM_BOINC_STEP_LOCK_WAIT_SECS, 0 by default). Not with --bridge-lock-wait-mins, whose wait
+# is for a bridge step under the pause.
 #
 # --bridge-lock-wait-mins N (#2118; default 0, off; 1 to 30) moves the wait for the BOINC host's
 # bridge step locks out of the pause. The bridge step takes the host's step lock, which a Qwen
@@ -145,7 +167,8 @@
 # controller tick it waited for has ended, the run takes that lock and holds it until its last
 # batch is bridged (the closing dry run lets it go), so another plan's tick that was already
 # queued on the lock can't take the controller's lease mid-run (the scan-fetch container, 11 Nov
-# 2026: "the controller lease is leased" at dispatch). Without it, nothing changes.
+# 2026: "the controller lease is leased" at dispatch). Without it, nothing changes, except that
+# --alongside is refused.
 #
 # Other plans' state directories are passed to the dispatch step as --check-state-dir, so a page
 # another plan has claimed or selected is never archived (#1713). Without --check-state-dir, every
@@ -172,7 +195,9 @@ STATE_DIR=/var/lib/usnm-priority-controller
 ARCHIVE=/srv/usnm-archive
 PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
-SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0
+SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false
+# --alongside: how long the BOINC host's bridge step holds its locks at a time.
+SLICE_SECS=20
 # The most a wait outside the pause for the BOINC host's bridge step locks may take, in minutes
 # (--bridge-lock-wait-mins): the archive tool's own default for the bridge step.
 HOST_LOCK_WAIT_MAX_MINS=30
@@ -205,6 +230,7 @@ while [ $# -gt 0 ]; do
     --batch-mins) [ $# -ge 2 ] || usage; BATCH_MINS=$2; shift 2 ;;
     --skip-if-busy) SKIP_IF_BUSY=true; shift ;;
     --skip-if-idle) SKIP_IF_IDLE=true; shift ;;
+    --alongside) ALONGSIDE=true; shift ;;
     --lock-wait-mins) [ $# -ge 2 ] || usage; LOCK_WAIT_MINS=$2; shift 2 ;;
     --max-pause-mins) [ $# -ge 2 ] || usage; MAX_PAUSE_MINS=$2; shift 2 ;;
     --bridge-lock-wait-mins) [ $# -ge 2 ] || usage; BRIDGE_LOCK_WAIT_MINS=$2; shift 2 ;;
@@ -249,7 +275,18 @@ done
 BRIDGE_LOCK_WAIT_MINS=$((10#$BRIDGE_LOCK_WAIT_MINS))
 [ "$BRIDGE_LOCK_WAIT_MINS" -le "$HOST_LOCK_WAIT_MAX_MINS" ] || die "--bridge-lock-wait-mins is at most $HOST_LOCK_WAIT_MAX_MINS"
 # Without a gap the controller stays paused from one batch to the next, so a shorter batch frees nothing.
-[ "$MAX_PAUSE_MINS" -eq 0 ] || [ "$GAP_MINS" -ge 1 ] || die "--max-pause-mins needs --gap-mins"
+[ "$MAX_PAUSE_MINS" -eq 0 ] || [ "$GAP_MINS" -ge 1 ] || $ALONGSIDE || die "--max-pause-mins needs --gap-mins"
+! $ALONGSIDE || [ "$BRIDGE_LOCK_WAIT_MINS" -eq 0 ] || die "--alongside does not go with --bridge-lock-wait-mins"
+# The archive lock is let go for the bridge step, so other plans tick then. Only the tick lock keeps the
+# next batch's dispatch from starting beside one of those ticks.
+! $ALONGSIDE || [ -n "$TICK_LOCK" ] || die "--alongside needs --tick-lock (or USNM_HELD_ARCHIVE_TICK_LOCK), the lock every plan's tick runs under"
+# The same test the archive tool makes (--handoff auto): a config with no such flags file is on Azure.
+! $ALONGSIDE || python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import handoff_ssh
+sys.exit(not handoff_ssh.detect(sys.argv[2])[0])
+' "$HERE" "$CONFIG" || die "--alongside needs the on-prem hand-off: --ssh-reads and --local-lock in the flags file beside $CONFIG"
 [ "$MAX_BATCHES" -ge 1 ] && [ "$WAIT_MINS" -ge 1 ] || die "--max-batches and --wait-mins are at least 1"
 [ -f "$TOOL" ] || die "no $TOOL"
 [ -d "$ARCHIVE/batches" ] || die "no $ARCHIVE/batches: the archive's own dataset isn't mounted"
@@ -312,6 +349,25 @@ mark_no_pause() {
     echo "warning: could not mark this run in $NO_PAUSE_DIR; monitoring counts it as a pause" >&2
   find "$NO_PAUSE_DIR" -maxdepth 1 -type f -mmin +1440 -delete 2> /dev/null || true
 }
+# --alongside: this run's pauses of the controller, for the same reader, in
+# <lock>.pauses.d/<invocation ID>, one a line: "<start> <end>" in Unix seconds, "<start>" while the
+# last one lasts, and an empty file until the first. The rest of the run (its bridge steps) pauses
+# nothing. PAUSES holds the lines of the ended ones, PAUSE_START the start of the one under way.
+# A record that can't be brought up to date is removed: the reader then counts the whole run, where
+# an old one would say that a pause under way isn't one. The next update writes all lines again.
+PAUSES_DIR=$LOCK.pauses.d
+PAUSES="" PAUSE_START=""
+record_pauses() {
+  $ALONGSIDE && [[ ${INVOCATION_ID:-} =~ ^[0-9a-f]{32}$ ]] || return 0
+  # Renamed into place, so a reader never sees half a line.
+  { mkdir -p "$PAUSES_DIR" && printf '%s' "$PAUSES${PAUSE_START:+$PAUSE_START$'\n'}" > "$PAUSES_DIR/.$INVOCATION_ID.tmp" &&
+    mv -f "$PAUSES_DIR/.$INVOCATION_ID.tmp" "$PAUSES_DIR/$INVOCATION_ID"; } && return 0
+  rm -f "$PAUSES_DIR/.$INVOCATION_ID.tmp" "$PAUSES_DIR/$INVOCATION_ID" ||
+    echo "warning: could not remove the old record of this run's pauses in $PAUSES_DIR either" >&2
+  echo "warning: could not record this run's pauses in $PAUSES_DIR; monitoring counts the whole run as one" >&2
+}
+record_pauses
+! $ALONGSIDE || find "$PAUSES_DIR" -maxdepth 1 -type f -mmin +1440 -delete 2> /dev/null || true
 take_lock() {
   flock -n "$1" && return 0
   local left=$((LOCK_WAIT_SECS - (SECONDS - LOCK_WAIT_START))) waiter
@@ -489,12 +545,21 @@ start_controller() {
   local failed=false
   systemctl start "$UNIT.timer" || { echo "error: could not start $UNIT.timer again; start it by hand" >&2; failed=true; }
   systemctl start --no-block "$UNIT.service" || { echo "error: could not start a $UNIT tick" >&2; failed=true; }
-  ! $failed
+  if $failed; then return 1; fi
+  # The end of a pause, once: resume() and gap() start a controller that already runs again too.
+  if [ -n "$PAUSE_START" ]; then
+    # In one command, so a stop between two can't end the same pause twice.
+    PAUSES+="$PAUSE_START $(date +%s)"$'\n' PAUSE_START=""
+    record_pauses
+  fi
 }
 # Either failing fails the run, whatever its status was, so the alert sees a controller left stopped.
+# An --alongside run that has nothing paused starts nothing: a timer that is stopped then was stopped
+# by an operator.
 resume() {
   local status=${1:-$?}
   rm -f "$GAP_FILE"
+  if $ALONGSIDE && [ -z "$PAUSE_START" ]; then exit "$status"; fi
   if ! start_controller; then
     echo '{"event": "boinc_held_archive_failure", "error": "the controller was not started again"}'
     exit 1
@@ -530,6 +595,8 @@ trap on_stop TERM INT
 # Without this, every plan other than main skipped for the whole wait, at each pause of each of
 # the archive units, which all share the archive lock.
 pause_controller() {
+  PAUSE_START=$(date +%s)
+  record_pauses
   systemctl stop "$UNIT.timer"
   local allowed
   allowed=$(wait_secs)
@@ -558,7 +625,14 @@ pause_controller() {
     child=""
   fi
 }
-pause_controller
+# Lets the archive lock and the tick lock go, with the gap file for the other plans' ticks.
+let_locks_go() {
+  : > "$GAP_FILE"
+  flock -u 9
+  if [ -n "$TICK_LOCK" ]; then { flock -u 8; } 2> /dev/null || true; exec 8>&-; fi
+}
+# --alongside pauses after the bridge steps an earlier run left (below).
+if $ALONGSIDE; then let_locks_go; else pause_controller; fi
 
 # Between two batches (--gap-mins): lets the controller tick, then pauses it again. The archive
 # lock and the tick lock are let go first, and the controller is started with its lock free, so
@@ -579,6 +653,8 @@ gap_secs() {
 # A tick that fails is logged and the batch goes on. One that is still running when the wait ends
 # (the unit has no start timeout) fails the run instead: it would only get a second wait in
 # pause_controller, and the exit trap starts the timer again at once without killing the tick.
+# With --alongside the wait also ends when an operator stops the timer, which ends the run (the
+# caller asks operator_paused); the tick itself goes on.
 pre_batch_tick() {
   local status=0 allowed
   allowed=$(wait_secs)
@@ -588,6 +664,15 @@ pre_batch_tick() {
   fi
   timeout "$allowed" systemctl start "$UNIT.service" &
   child=$!
+  while $ALONGSIDE && kill -0 "$child" 2> /dev/null; do
+    if operator_paused; then
+      kill -TERM "$child" 2> /dev/null || true
+      wait "$child" || true
+      child=""
+      return 0
+    fi
+    sleep 1
+  done
   wait "$child" || status=$?
   child=""
   if [ "$status" -eq 0 ]; then
@@ -600,6 +685,31 @@ pre_batch_tick() {
     echo "warning: the tick before the batch failed (status $status); the batch goes on" >&2
   fi
 }
+# --alongside: waits, with the controller running and its locks let go, until the tick that
+# start_controller queued after the last pause has ended, so the next pause can't cancel or outrun it.
+# Its systemd job is there from the moment it is queued, also before the unit shows as activating.
+# Returns early once the budget can't cover another batch, or once an operator has stopped the
+# timer (the caller then ends the run).
+join_started_tick() {
+  local allowed until job first=""
+  allowed=$(wait_secs)
+  until=$((SECONDS + allowed))
+  while :; do
+    job=$(systemctl show -p Job --value "$UNIT.service") || die "could not ask systemd about the $UNIT tick"
+    if [ -z "$job" ] || [ "$job" = 0 ]; then break; fi
+    # Another job is a later tick, so the one first seen has ended.
+    [ "$job" = "${first:=$job}" ] || break
+    if over_budget || operator_paused; then return 0; fi
+    [ $SECONDS -lt $until ] || die "the tick started after the last batch is still running after $allowed seconds"
+    sleep 1
+  done
+  if [ "$(systemctl is-active "$UNIT.service" || true)" = failed ]; then
+    echo '{"event": "boinc_held_archive_pre_batch_tick", "ok": false, "gap_tick": true}'
+    echo "warning: the tick beside the bridge step failed; the batch goes on" >&2
+  fi
+}
+# --alongside, with nothing paused: whether an operator has stopped the controller's timer meanwhile.
+operator_paused() { [ "$(systemctl is-active "$UNIT.timer" || true)" != active ]; }
 # Before a batch that does not follow a gap: lets the controller's locks go as gap() does, ticks,
 # and pauses again.
 tick_before_batch() {
@@ -678,6 +788,7 @@ bridge() {
   # tool's 30 minutes. Without it the step's arguments are what they always were.
   local lock_wait=()
   [ "$BRIDGE_LOCK_WAIT_MINS" -eq 0 ] || lock_wait=(--var "ARCHIVE_LOCK_WAIT_MINS=$BRIDGE_LOCK_WAIT_MINS")
+  ! $ALONGSIDE || lock_wait=(--var "ARCHIVE_SLICE_SECS=$SLICE_SECS")
   # In the background too, so a stop ends the ssh at once (the BOINC host's bridge step
   # resumes on the next run) and the controller is started again within the stop grace.
   {
@@ -706,7 +817,7 @@ done
 
 # True once no batch should start: the budget is spent, or what is left can't cover a typical batch.
 # --batch-mins is the estimate until a batch has run; then it is the longest measured one.
-LONGEST=$((BATCH_MINS * 60)) MEASURED=false BUDGET_ENDED=false
+LONGEST=$((BATCH_MINS * 60)) MEASURED=false BUDGET_ENDED=false OPERATOR_PAUSED=false
 over_budget() {
   [ "$MAX_MINUTES" -ne 0 ] || return 1
   # Spent whatever the estimate (even 0), or the rest cannot cover it.
@@ -715,7 +826,9 @@ over_budget() {
 }
 
 # --max-pause-mins: the pages the next batch asks for. Without it, always --pages.
+# An --alongside batch's pause is its dispatch alone, so its size is no estimate for the other mode.
 PAGES_FILE=$ARCHIVE/held-archive.pages
+if $ALONGSIDE; then PAGES_FILE=$ARCHIVE/held-archive.alongside.pages; fi
 # Seconds, for tests: USNM_HELD_ARCHIVE_MAX_PAUSE_SECS replaces --max-pause-mins' minutes.
 MAX_PAUSE_SECS=${USNM_HELD_ARCHIVE_MAX_PAUSE_SECS:-$((MAX_PAUSE_MINS * 60))}
 BATCH_PAGES=$PAGES
@@ -755,16 +868,38 @@ for i in $(seq 1 "$MAX_BATCHES"); do
   if [ "$i" -eq 1 ]; then
     # Held to the same test as the later batches: the pause, recovery bridges and the tick before
     # it can use the budget up.
+    if $ALONGSIDE; then
+      # Nothing is paused yet: a run whose recovery bridges used the budget up pauses nothing.
+      # So does one whose tick did, and one whose pause did (its wait for a running tick) ends at
+      # once, without the closing dry run: the controller starts again sooner.
+      if over_budget; then BUDGET_ENDED=true; break; fi
+      if operator_paused; then OPERATOR_PAUSED=true; break; fi
+      ! $PRE_TICK || pre_batch_tick
+      if over_budget; then BUDGET_ENDED=true; break; fi
+      if operator_paused; then OPERATOR_PAUSED=true; break; fi
+      pause_controller
+      if over_budget; then BUDGET_ENDED=true; break; fi
+    fi
     over_budget && break
-    if $PRE_TICK; then
+    if $PRE_TICK && ! $ALONGSIDE; then
       tick_before_batch
       over_budget && break
     fi
   else
     # A batch under way is never cut short; the budget only keeps another from starting. It is
     # read again after the gap, which can itself take its --gap-mins and a tick's end.
+    # --alongside: the controller runs, so the run ends without the closing dry run.
+    if $ALONGSIDE && over_budget; then BUDGET_ENDED=true; break; fi
     over_budget && break
-    if [ "$GAP_MINS" -ne 0 ]; then
+    if $ALONGSIDE; then
+      # The controller has ticked beside the bridge step: that was the gap. The tick started
+      # after the last pause is waited out with nothing paused; a later one, in pause_controller.
+      join_started_tick
+      if over_budget; then BUDGET_ENDED=true; break; fi
+      if operator_paused; then OPERATOR_PAUSED=true; break; fi
+      pause_controller
+      if over_budget; then BUDGET_ENDED=true; break; fi
+    elif [ "$GAP_MINS" -ne 0 ]; then
       gap
       over_budget && break
     elif $PRE_TICK; then
@@ -811,31 +946,44 @@ import json, sys
 print(sum(1 for p in json.load(open(sys.argv[1]))["pages"] if p.get("held")))
 ' "$ARCHIVE/batches/$n/manifest.json")))
   batches+=("$n")
+  paused_secs=$((SECONDS - batch_start))
+  if $ALONGSIDE; then
+    let_locks_go
+    start_controller || die "the controller did not start after batch $n's dispatch"
+  fi
   bridge "$n"
+  $ALONGSIDE || paused_secs=$((SECONDS - batch_start))
   # The longest batch so far is what the next one is expected to take.
   if ! $MEASURED || [ $((SECONDS - batch_start)) -gt "$LONGEST" ]; then LONGEST=$((SECONDS - batch_start)); fi
   MEASURED=true
   if $resumed; then
     printf '{"event": "boinc_held_archive_batch_size", "pages": %s, "resumed": true, "next_pages": %s}\n' "$batch_pages" "$BATCH_PAGES"
   else
-    size_next_batch "$batch_pages" $((SECONDS - batch_start))
+    size_next_batch "$batch_pages" "$paused_secs"
   fi
 done
-if $BUDGET_ENDED; then
-  printf '{"event": "boinc_held_archive", "batches": %s, "pages": %s, "held": %s, "budget_ended": true, "closing_dry_run": "skipped"}\n' \
-    "$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split()))' "${batches[*]:-}")" "$pages" "$held"
+# After the last batch too, and when the budget ended the loop: with no pause of this run's own open,
+# a stopped timer is an operator's.
+if $ALONGSIDE && [ -z "$PAUSE_START" ] && operator_paused; then OPERATOR_PAUSED=true; fi
+if $BUDGET_ENDED || $OPERATOR_PAUSED; then
+  ended=budget_ended
+  ! $OPERATOR_PAUSED || ended=operator_paused
+  printf '{"event": "boinc_held_archive", "batches": %s, "pages": %s, "held": %s, "%s": true, "closing_dry_run": "skipped"}\n' \
+    "$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split()))' "${batches[*]:-}")" "$pages" "$held" "$ended"
   exit 0
 fi
 # The counts after: a dry run for the journals and what is left, and the state file.
 # In the background as well, so a stop doesn't wait for it. It only reads, like the --skip-if-idle
 # dry run, which runs with nothing paused: the archive lock and the tick lock are let go first, so
 # the other plans tick while it reads (it can take minutes). This plan's timer stays stopped until
-# the run ends, and the run lock stays held, so no other archive starts. As a tick can change a
+# the run ends, but not with --alongside, which pauses only for a dispatch: a last one that found no
+# batch has its pause ended here. The run lock stays held, so no other archive starts. As a tick can change a
 # journal while the dry run reads it (which the tool refuses), a failed dry run only leaves the
 # counts out: every batch is already dispatched and bridged.
-: > "$GAP_FILE"
-flock -u 9
-if [ -n "$TICK_LOCK" ]; then flock -u 8; exec 8>&-; fi
+let_locks_go
+if $ALONGSIDE && [ -n "$PAUSE_START" ]; then
+  start_controller || die "the controller did not start before the closing dry run"
+fi
 python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
   --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
   ${CHECKS[@]+"${CHECKS[@]}"} > "$out" &
