@@ -15,11 +15,11 @@ use crate::report;
 use crate::scheduler::{observe, retire};
 use crate::status::{AppCounts, Apps, StatusPage};
 
-static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const AGAIN: Duration = Duration::from_secs(600);
 const LEASE: Duration = Duration::from_secs(60);
 
-fn location() -> Option<String> {
+pub(crate) fn location() -> Option<String> {
     match std::env::var("USNM_TEST_CONTROLLER") {
         Ok(location) => Some(location),
         Err(_) => {

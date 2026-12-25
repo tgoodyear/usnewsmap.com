@@ -25,7 +25,8 @@ SERVICE = HERE / "usnm-boinc-priority-controller@.service"
 TIMER = HERE / "usnm-boinc-priority-controller@.timer"
 LEASE_BREAK_UNIT = HERE / "usnm-boinc-controller-lease-break.service"
 LEASE_BREAK = HERE / "break-stale-lease.sh"
-RUST_UNITS = [HERE / "usnm-controller-schedule.service", HERE / "usnm-controller-refill.service"]
+RUST_UNITS = [HERE / "usnm-controller-schedule.service", HERE / "usnm-controller-refill.service",
+              HERE / "usnm-controller-hold.service"]
 LOCK = "/run/usnm-boinc-controller-tick.lock"
 sys.path.insert(0, str(ONPREM.parent))
 import feed_collect  # noqa: E402
