@@ -9,19 +9,28 @@
 //! This differs from [`usnm_alto::split_columns`] (#925), which repairs the
 //! geometry of a page already read; the cut changes what the engine sees.
 //!
-//! The cut ([`strips`]):
+//! The cut ([`cut`]):
 //!
 //! 1. Grey image, Otsu threshold: ink is grey below it.
 //! 2. Printed vertical rules leave the ink: the ink dilated by 3 px either side
 //!    horizontally, any vertical run of that mask at least 3% of the page height
 //!    is taken out of the ink.
-//! 3. The profile is the mean ink of each pixel column over rows 10% to 90% of
-//!    the height, smoothed with a 9 px box.
-//! 4. A column is low below half the profile's median. Each run of low columns
-//!    at least 0.4% of the page width wide that touches neither edge gives a
-//!    cut at its centre.
-//! 5. A strip narrower than 5% of the page width is merged into its narrower
+//! 3. The page's tilt: the slope (`dx/dy`, within 0.0415) that makes the ink
+//!    profile sharpest, searched on the ink reduced four times. It is used only
+//!    when the profile is at least 1.1 times as sharp as the upright one.
+//! 4. The profile is the mean ink of each pixel column over rows 10% to 90% of
+//!    the height, each row moved by the slope so a tilted gutter stands
+//!    upright, smoothed with a 9 px box.
+//! 5. A column is low below half the profile's median. A run of low columns
+//!    that touches neither edge is a gutter when it is at least 0.4% of the page
+//!    width wide, or at least 0.15% and somewhere at or below a quarter of the
+//!    median. It gives a cut at its centre.
+//! 6. A strip narrower than 5% of the page width is merged into its narrower
 //!    neighbour, until none is.
+//!
+//! On a tilted page a cut is a slanted line: the strip's picture ([`Cut::crop`])
+//! holds the whole slant, and what lies outside its own edges is painted the
+//! page's median grey.
 //!
 //! One strip means the page is read whole, as without the cut.
 
@@ -45,11 +54,35 @@ const SMOOTH: usize = 9;
 const LOW: f64 = 0.5;
 /// A gutter is at least this share of the page width.
 const MIN_GUTTER: f64 = 0.004;
+/// A narrower gutter, at least this share of the page width, counts when its
+/// lowest column is at or below `CLEAN` of the profile's median.
+const MIN_CLEAN_GUTTER: f64 = 0.0015;
+const CLEAN: f64 = 0.25;
+/// The slope search's unit, and its coarse range and step and fine reach and
+/// step in that unit.
+const SLOPE_UNIT: f64 = 10_000.0;
+const COARSE: (i32, usize) = (400, 20);
+const FINE: (i32, usize) = (15, 5);
+/// How many times sharper than the upright profile a tilted one must be.
+const TILT_GAIN: f64 = 1.1;
+/// How many times the ink is reduced each way for the slope search.
+const REDUCE: usize = 4;
 /// A strip is at least this share of the page width.
 const MIN_STRIP: f64 = 0.05;
 
-/// A strip, `[x0, x1)` in page pixels, the page's full height.
+/// A strip, `[x0, x1)` in page pixels at the page's mid height.
 pub type Strip = (u32, u32);
+
+/// Where a page is cut.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cut {
+    /// The strips left to right, covering the page.
+    pub strips: Vec<Strip>,
+    /// The slope of the cuts, `dx/dy`: 0 on an upright page.
+    pub slope: f64,
+    /// The page's median grey, painted outside a slanted strip's edges.
+    paper: u8,
+}
 
 /// The scan as 8-bit grey: a JP2 through `hayro-jpeg2000`, anything else
 /// through `image`.
@@ -114,41 +147,27 @@ pub fn otsu(hist: &[u64; 256]) -> u8 {
     best as u8
 }
 
-/// The ink profile of a grey image (`raw`, `width` x `height`, row major)
-/// with ink below `threshold`: for each pixel column, its share of ink over
-/// the profile band, printed rules left out (steps 2 and 3, before the
-/// smoothing). Streams the rows, so it holds no mask of the page.
-pub fn profile(raw: &[u8], width: usize, height: usize, threshold: u8) -> Vec<f64> {
-    let r0 = (BAND.0 * height as f64) as usize;
-    let r1 = (BAND.1 * height as f64) as usize;
+/// The ink of a grey image (`raw`, `width` x `height`, row major): 1 where it
+/// is below `threshold` and not on a printed vertical rule (step 2), else 0.
+fn ink(raw: &[u8], width: usize, height: usize, threshold: u8) -> Vec<u8> {
     let min_run = (RULE_RUN * height as f64) as usize;
-    let ink = |y: usize, x: usize| raw[y * width + x] < threshold;
-    let mut count = vec![0u64; width];
-    let mut removed = vec![0u64; width];
+    let mut mask: Vec<u8> = raw.iter().map(|&p| u8::from(p < threshold)).collect();
     // The row a run of dilated ink started at, per column.
     let mut start: Vec<Option<usize>> = vec![None; width];
-    let mut row = vec![false; width];
     let mut dilated = vec![false; width];
     for y in 0..=height {
         if y < height {
-            for (x, r) in row.iter_mut().enumerate() {
-                *r = ink(y, x);
-            }
+            let ink = |x: usize| raw[y * width + x] < threshold;
             // A sliding count of ink in [x - 3, x + 3].
-            let mut n = row.iter().take(RULE_DILATE).filter(|&&b| b).count();
-            for x in 0..width {
-                if x + RULE_DILATE < width && row[x + RULE_DILATE] {
+            let mut n = (0..RULE_DILATE.min(width)).filter(|&x| ink(x)).count();
+            for (x, d) in dilated.iter_mut().enumerate() {
+                if x + RULE_DILATE < width && ink(x + RULE_DILATE) {
                     n += 1;
                 }
-                if x > RULE_DILATE && row[x - RULE_DILATE - 1] {
+                if x > RULE_DILATE && ink(x - RULE_DILATE - 1) {
                     n -= 1;
                 }
-                dilated[x] = n > 0;
-            }
-            if (r0..r1).contains(&y) {
-                for (c, &r) in count.iter_mut().zip(&row) {
-                    *c += u64::from(r);
-                }
+                *d = n > 0;
             }
         } else {
             dilated.fill(false);
@@ -158,8 +177,9 @@ pub fn profile(raw: &[u8], width: usize, height: usize, threshold: u8) -> Vec<f6
                 (true, None) => start[x] = Some(y),
                 (false, Some(a)) => {
                     if y - a >= min_run {
-                        removed[x] +=
-                            (a.max(r0)..y.min(r1)).filter(|&yy| ink(yy, x)).count() as u64;
+                        for yy in a..y {
+                            mask[yy * width + x] = 0;
+                        }
                     }
                     start[x] = None;
                 }
@@ -167,12 +187,75 @@ pub fn profile(raw: &[u8], width: usize, height: usize, threshold: u8) -> Vec<f6
             }
         }
     }
+    mask
+}
+
+/// How far row `y` of a page `height` high lies to the right of its place at
+/// mid height, for a line of slope `slope`.
+fn lean(slope: f64, y: usize, height: usize) -> i64 {
+    (slope * (y as f64 - height as f64 / 2.0)).round_ties_even() as i64
+}
+
+/// The ink profile (step 4, before the smoothing): each column's mean of
+/// `mask` over the profile band, a row moved by [`lean`] first, so a gutter of
+/// slope `slope` stands upright at its mid-height place. What a move brings in
+/// from past an edge counts as no ink. `full` is the mask's value for all ink.
+fn profile(mask: &[u8], width: usize, height: usize, slope: f64, full: f64) -> Vec<f64> {
+    let r0 = (BAND.0 * height as f64) as usize;
+    let r1 = (BAND.1 * height as f64) as usize;
+    let mut sum = vec![0u32; width];
+    for y in r0..r1 {
+        let row = &mask[y * width..(y + 1) * width];
+        let by = lean(slope, y, height);
+        let n = (by.unsigned_abs() as usize).min(width);
+        let (to, from) = if by >= 0 {
+            (&mut sum[..width - n], &row[n..])
+        } else {
+            (&mut sum[n..], &row[..width - n])
+        };
+        for (s, &v) in to.iter_mut().zip(from) {
+            *s += u32::from(v);
+        }
+    }
     let rows = r1.saturating_sub(r0) as f64;
-    count
-        .iter()
-        .zip(&removed)
-        .map(|(&c, &r)| (c - r) as f64 / rows)
-        .collect()
+    sum.iter().map(|&s| f64::from(s) / full / rows).collect()
+}
+
+/// The page's slope (step 3), 0 for an upright page or one whose tilt is not
+/// clear.
+fn slope(mask: &[u8], width: usize, height: usize) -> f64 {
+    let (w, h) = (width / REDUCE, height / REDUCE);
+    // Ink pixels per cell of 4 x 4, 0 to 16.
+    let mut small = vec![0u8; w * h];
+    for y in 0..h * REDUCE {
+        let row = &mask[y * width..][..w * REDUCE];
+        let cells = &mut small[y / REDUCE * w..][..w];
+        for (c, px) in cells.iter_mut().zip(row.as_chunks::<REDUCE>().0) {
+            *c += px.iter().sum::<u8>();
+        }
+    }
+    // The sum of the squared steps of the profile, 5% of each side left out.
+    let sharpness = |s: i32| -> f64 {
+        let p = profile(&small, w, h, f64::from(s) / SLOPE_UNIT, 16.0);
+        let p = smooth(&p, 3);
+        let m = (0.05 * w as f64) as usize;
+        p[m..w - m].windows(2).map(|d| (d[1] - d[0]).powi(2)).sum()
+    };
+    // The first of the sharpest slopes, from `best` on.
+    let search = |from: i32, (reach, step): (i32, usize), best: (i32, f64)| {
+        (from - reach..=from + reach)
+            .step_by(step)
+            .map(|s| (s, sharpness(s)))
+            .fold(best, |b, c| if c.1 > b.1 { c } else { b })
+    };
+    let upright = sharpness(0);
+    let coarse = search(0, COARSE, (0, f64::NEG_INFINITY));
+    let (best, sharp) = search(coarse.0, FINE, coarse);
+    if sharp > 0.0 && sharp >= TILT_GAIN * upright {
+        f64::from(best) / SLOPE_UNIT
+    } else {
+        0.0
+    }
 }
 
 /// `profile` smoothed with a box `n` wide, centred, zero past the edges (as
@@ -201,15 +284,16 @@ fn median(v: &[f64]) -> f64 {
 }
 
 /// The strips of a page from its smoothed profile, one value per pixel
-/// column (steps 4 and 5): `[x0, x1)` left to right, covering the page.
+/// column (steps 5 and 6): `[x0, x1)` left to right, covering the page.
 pub fn cuts_from_profile(profile: &[f64]) -> Vec<(usize, usize)> {
     let w = profile.len();
     if w == 0 {
         return Vec::new();
     }
-    let threshold = LOW * median(profile);
+    let mid = median(profile);
+    let threshold = LOW * mid;
     let low: Vec<bool> = profile.iter().map(|&p| p < threshold).collect();
-    let mut edges = vec![0];
+    let mut gutters: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < w {
         if !low[i] {
@@ -220,11 +304,25 @@ pub fn cuts_from_profile(profile: &[f64]) -> Vec<(usize, usize)> {
         while j < w && low[j] {
             j += 1;
         }
-        if (j - i) as f64 >= MIN_GUTTER * w as f64 && i > 0 && j < w {
-            edges.push((i + j) / 2);
+        let wide = (j - i) as f64;
+        let clean = || profile[i..j].iter().any(|&p| p <= CLEAN * mid);
+        if i > 0
+            && j < w
+            && (wide >= MIN_GUTTER * w as f64 || (wide >= MIN_CLEAN_GUTTER * w as f64 && clean()))
+        {
+            gutters.push((i + j) / 2);
         }
         i = j;
     }
+    // Gutters nearer to each other than about 0.4% of the width are one (a
+    // broken rule's two sides, say), cut midway between the outer two.
+    let near = 2 * ((MIN_GUTTER * w as f64) as usize / 2 + 1);
+    let mut edges = vec![0];
+    edges.extend(
+        gutters
+            .chunk_by(|a, b| b - a <= near)
+            .map(|g| (g[0] + g[g.len() - 1]) / 2),
+    );
     edges.push(w);
     let mut strips: Vec<(usize, usize)> = edges.windows(2).map(|e| (e[0], e[1])).collect();
     let width = |s: (usize, usize)| s.1 - s.0;
@@ -248,36 +346,91 @@ pub fn cuts_from_profile(profile: &[f64]) -> Vec<(usize, usize)> {
     strips
 }
 
-/// The column strips of a grey page, left to right; one strip for a page
-/// with no gutter.
-pub fn strips(gray: &GrayImage) -> Vec<Strip> {
+/// Where to cut a grey page; one strip for a page with no gutter.
+pub fn cut(gray: &GrayImage) -> Cut {
     let (w, h) = (gray.width() as usize, gray.height() as usize);
-    // Too small for a band to take a profile over.
-    if (BAND.1 * h as f64) as usize <= (BAND.0 * h as f64) as usize || w == 0 {
-        return vec![(0, gray.width())];
-    }
     let mut hist = [0u64; 256];
     for &p in gray.as_raw() {
         hist[usize::from(p)] += 1;
     }
-    let profile = profile(gray.as_raw(), w, h, otsu(&hist));
-    cuts_from_profile(&smooth(&profile, SMOOTH))
+    let mut cut = Cut {
+        strips: vec![(0, gray.width())],
+        slope: 0.0,
+        paper: median_grey(&hist),
+    };
+    // Too small for a band to take a profile over.
+    if (BAND.1 * h as f64) as usize <= (BAND.0 * h as f64) as usize || w == 0 {
+        return cut;
+    }
+    let mask = ink(gray.as_raw(), w, h, otsu(&hist));
+    cut.slope = slope(&mask, w, h);
+    let profile = profile(&mask, w, h, cut.slope, 1.0);
+    cut.strips = cuts_from_profile(&smooth(&profile, SMOOTH))
         .into_iter()
         .map(|(a, b)| (a as u32, b as u32))
-        .collect()
+        .collect();
+    cut
 }
 
-/// The cut positions of `strips` (each strip's left edge but the first's),
-/// space-separated, for the read's options: `none` for one strip.
-pub fn describe(strips: &[Strip]) -> String {
-    if strips.len() < 2 {
-        return "none".into();
+/// The median of a grey histogram, rounded down.
+fn median_grey(hist: &[u64; 256]) -> u8 {
+    let total: u64 = hist.iter().sum();
+    let at = |rank: u64| {
+        let mut seen = 0;
+        hist.iter()
+            .position(|&n| {
+                seen += n;
+                seen > rank
+            })
+            .unwrap_or(0)
+    };
+    ((at(total.saturating_sub(1) / 2) + at(total / 2)) / 2) as u8
+}
+
+impl Cut {
+    /// Strip `k` of the page as a picture, and the page column its left edge
+    /// is at. On a tilted page it spans the strip's whole slant, with the
+    /// pixels outside the slanted edges painted the page's median grey.
+    pub fn crop(&self, gray: &GrayImage, k: usize) -> (u32, GrayImage) {
+        let (a, b) = self.strips[k];
+        let (w, h) = gray.dimensions();
+        // The strip's edges in row `y`; the page's own edges stay upright.
+        let edges = |y: u32| {
+            let by = lean(self.slope, y as usize, h as usize);
+            let at = |x: u32| (i64::from(x) + by).clamp(0, i64::from(w)) as u32;
+            (
+                if a == 0 { 0 } else { at(a) },
+                if b == w { w } else { at(b) },
+            )
+        };
+        // The slant is widest at the page's top and bottom.
+        let (top, bottom) = (edges(0), edges(h.saturating_sub(1)));
+        let (x0, x1) = (top.0.min(bottom.0), top.1.max(bottom.1));
+        let mut out = image::imageops::crop_imm(gray, x0, 0, x1 - x0, h).to_image();
+        for (y, row) in out
+            .as_mut()
+            .chunks_exact_mut((x1 - x0).max(1) as usize)
+            .enumerate()
+        {
+            let (lo, hi) = edges(y as u32);
+            row[..(lo - x0) as usize].fill(self.paper);
+            row[(hi - x0) as usize..].fill(self.paper);
+        }
+        (x0, out)
     }
-    strips[1..]
-        .iter()
-        .map(|s| s.0.to_string())
-        .collect::<Vec<_>>()
-        .join(" ")
+
+    /// The cut positions (each strip's left edge at mid height but the
+    /// first's), space-separated, for the read's options: `none` for one strip.
+    pub fn describe(&self) -> String {
+        if self.strips.len() < 2 {
+            return "none".into();
+        }
+        self.strips[1..]
+            .iter()
+            .map(|s| s.0.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 /// The strips' texts as one, in strip order: each strip's text without its
@@ -575,10 +728,25 @@ mod tests {
             cuts_from_profile(&p),
             vec![(0, 305), (305, 620), (620, 1000)]
         );
-        // A gap under 0.4% of the width (3 < 4 px) is no gutter.
+        // A gap under 0.4% of the width (3 < 4 px) is a gutter only when it is
+        // clean, at or below a quarter of the median, and 0.15% wide.
         let mut p = vec![0.2; 1000];
-        p[500..503].fill(0.0);
+        p[500..503].fill(0.06);
         assert_eq!(cuts_from_profile(&p), vec![(0, 1000)]);
+        p[501] = 0.04;
+        assert_eq!(cuts_from_profile(&p), vec![(0, 501), (501, 1000)]);
+        let mut p = vec![0.2; 1000];
+        p[500] = 0.0;
+        assert_eq!(cuts_from_profile(&p), vec![(0, 1000)]);
+        // Two gutters 6 px apart are one, cut midway; 7 px apart they are two,
+        // and the sliver between them joins its narrower neighbour.
+        let mut p = vec![0.2; 1000];
+        p[299..301].fill(0.0);
+        p[305..307].fill(0.0);
+        assert_eq!(cuts_from_profile(&p), vec![(0, 303), (303, 1000)]);
+        p[305] = 0.2;
+        p[307] = 0.0;
+        assert_eq!(cuts_from_profile(&p), vec![(0, 307), (307, 1000)]);
         // A low run touching an edge is a margin, not a gutter.
         let mut p = vec![0.2; 1000];
         p[..50].fill(0.0);
@@ -670,13 +838,73 @@ mod tests {
     fn a_rule_down_a_gutter_does_not_hide_it() {
         let g = page();
         // The prototype cuts this page at 501 too.
-        assert_eq!(strips(&g), vec![(0, 501), (501, 1000)]);
+        let c = cut(&g);
+        assert_eq!(c.strips, vec![(0, 501), (501, 1000)]);
+        assert_eq!((c.slope, c.paper), (0.0, 255));
+        // An upright strip is the page's own pixels.
+        let (x0, strip) = c.crop(&g, 1);
+        assert_eq!(x0, 501);
+        assert_eq!(
+            strip,
+            image::imageops::crop_imm(&g, 501, 0, 499, 1000).to_image()
+        );
         // Without the rule removal the rule's columns would read as ink.
-        let raw = g.as_raw();
-        let p = profile(raw, 1000, 1000, 128);
+        let mask = ink(g.as_raw(), 1000, 1000, 128);
+        let p = profile(&mask, 1000, 1000, 0.0, 1.0);
         assert!(p[499] == 0.0 && p[501] == 0.0);
         assert_eq!(p[500], 0.0);
         assert!(p[100] > 0.2);
+    }
+
+    /// Two columns of irregular ink with 24 px between them, on a page leaning
+    /// 0.02 either way.
+    #[test]
+    fn a_tilted_page_is_cut_along_its_gutter() {
+        // Lines of 4 px strokes, three in four of them ink, each line its own.
+        let upright = GrayImage::from_fn(1000, 1000, |x, y| {
+            let col = (60..488).contains(&x) || (512..940).contains(&x);
+            let mut n = (x / 4 * 200 + y / 8).wrapping_mul(0x9E37_79B1);
+            n = (n ^ (n >> 15)).wrapping_mul(0x85EB_CA77);
+            let ink = col && y % 8 < 4 && !(n ^ (n >> 13)).is_multiple_of(4);
+            image::Luma([if ink { 0 } else { 255 }])
+        });
+        for tilt in [0.02, -0.02] {
+            let from = |x: u32, y: u32| i64::from(x) - lean(tilt, y as usize, 1000);
+            let mut g = GrayImage::from_fn(1000, 1000, |x, y| {
+                u32::try_from(from(x, y))
+                    .ok()
+                    .and_then(|x| upright.get_pixel_checked(x, y).copied())
+                    .unwrap_or(image::Luma([255]))
+            });
+            // The threshold's grey pixel can lean off the page.
+            g.put_pixel(0, 0, image::Luma([1]));
+            let c = cut(&g);
+            assert!((c.slope - tilt).abs() <= 0.0025, "{tilt}: {}", c.slope);
+            assert_eq!(c.strips.len(), 2, "{tilt}: {c:?}");
+            assert!(c.strips[1].0.abs_diff(500) <= 3, "{tilt}: {c:?}");
+            assert_eq!(c.describe(), c.strips[1].0.to_string());
+            let crops: Vec<(u32, GrayImage)> = (0..2).map(|k| c.crop(&g, k)).collect();
+            assert_eq!(crops[0].0, 0);
+            // The slant: the strips' pictures overlap by the lean's 20 px.
+            let overlap = crops[0].1.width() - crops[1].0;
+            assert!((18..=22).contains(&overlap), "{tilt}: {overlap}");
+            // Every pixel of ink is in one strip only, at its page place.
+            for (x, y, p) in g.enumerate_pixels() {
+                let dark = |(x0, im): &(u32, GrayImage)| {
+                    x.checked_sub(*x0)
+                        .and_then(|x| im.get_pixel_checked(x, y))
+                        .is_some_and(|q| q.0[0] < 128)
+                };
+                let n = crops.iter().filter(|c| dark(c)).count();
+                assert_eq!(n, usize::from(p.0[0] < 128), "{tilt}: {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_of_one_grey_is_upright_and_whole() {
+        let c = cut(&GrayImage::from_pixel(400, 300, image::Luma([200])));
+        assert_eq!((c.strips, c.slope, c.paper), (vec![(0, 400)], 0.0, 200));
     }
 
     #[test]
@@ -684,10 +912,16 @@ mod tests {
         let g = GrayImage::from_fn(400, 300, |x, y| {
             image::Luma([if (y % 20) < 10 && (x % 7) < 4 { 0 } else { 255 }])
         });
-        assert_eq!(strips(&g), vec![(0, 400)]);
-        assert_eq!(describe(&strips(&g)), "none");
-        assert_eq!(strips(&GrayImage::new(5, 5)), vec![(0, 5)]);
-        assert_eq!(describe(&[(0, 500), (500, 820), (820, 1000)]), "500 820");
+        assert_eq!(cut(&g).strips, vec![(0, 400)]);
+        assert_eq!(cut(&g).describe(), "none");
+        assert_eq!(cut(&GrayImage::new(5, 5)).strips, vec![(0, 5)]);
+        assert_eq!(cut(&GrayImage::new(0, 0)).strips, vec![(0, 0)]);
+        let three = Cut {
+            strips: vec![(0, 500), (500, 820), (820, 1000)],
+            slope: 0.0,
+            paper: 255,
+        };
+        assert_eq!(three.describe(), "500 820");
     }
 
     #[test]
