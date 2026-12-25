@@ -2043,11 +2043,29 @@ def bundle_refs(record):
             if isinstance(value, str)}
 
 
+def present(path):
+    """Whether anything is at `path`, a dangling link too. An error other than it not being there
+    raises: a file that can't be looked up must not pass for one that is gone."""
+    try:
+        os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def is_output_of(name, jobs, bundles):
+    """Whether `name` is an output the assimilator writes for one of the jobs or bundles."""
+    if match := SPOOL_FILE.fullmatch(name):
+        return match[1] in jobs
+    match = BUNDLE_SPOOL_FILE.fullmatch(name)
+    return bool(match) and match[1] in bundles
+
+
 def first_object(directory):
     """The first object below a job's directory in the hand-off, or None. As the store's own listing
     (handoff_archive.py) sees it, which the dispatch step found empty: an empty directory a delete
     left, or a writer's temporary file (a leading dot), is none."""
-    if not os.path.lexists(directory):
+    if not present(directory):
         return None
     if directory.is_symlink() or not directory.is_dir():
         return directory
@@ -2090,13 +2108,18 @@ class BatchGuard:
 
     def check(self, plan, said="since the batch was planned; stop and reconcile"):
         """Refuses, with the bridge's locks held, unless all of this is so. The hand-off lock is
-        one of them, so no export or restore is writing an object just now.
+        one of them, so no export or restore is writing an object just now. The assimilator takes no
+        lock (unplanned_outputs).
 
+        - The journals, the results and the hand-off's dispatch/jobs/ are there, before and after the
+          rest was looked at: in a root that has gone nothing is found, which is no proof.
         - The hand-off has no object of any job of the batch. An export writes record.json first;
           restore-held writes it last, one object at a time with the lock let go between them.
         - No journal outside the batch uses a bundle the plan took for drained.
         - No journal that was gone is back.
-        - Every file in place is as planned (as_planned)."""
+        - Every file in place is as planned (as_planned), and there is no other output of the batch
+          (unplanned_outputs)."""
+        self.roots_in_place()
         if self.root is not None:
             for job in sorted(self.jobs):
                 for root in JOB_ROOTS:
@@ -2108,8 +2131,28 @@ class BatchGuard:
         for job, (_, refs) in sorted(self.seen.items()):
             require(not refs & drained, f"the bundles in use again {said} (job {job})")
         for job in sorted(self.gone.union(plan["absent_jobs"])):
-            require(not os.path.lexists(self.jobs_root / job), f"job {job} has a journal again {said}")
+            require(not present(self.jobs_root / job), f"job {job} has a journal again {said}")
         self.as_planned(plan, said)
+        self.unplanned_outputs(plan, said)
+        self.roots_in_place()
+
+    def roots_in_place(self):
+        for path in [self.jobs_root, self.results] + ([self.root / "dispatch/jobs"] if self.root else []):
+            require(path.is_dir(), f"{path} is gone, so what it holds of the batch can't be told; "
+                                   "put it back and run the step again")
+
+    def unplanned_outputs(self, plan, said):
+        """Refuses an output of a job or a drained bundle of the batch that the plan doesn't have.
+        The assimilator writes outputs without the bridge's locks, and it can write one for a unit it
+        has assimilated: it moves the files first and marks the unit in the database after that, so a
+        stop between the two makes it do the unit again, which leaves a _no_output_files marker or a
+        longer _error. One written after the last check stays in the results, and later plans name it
+        (bridge_plan's unowned outputs)."""
+        planned, bundles = {entry["path"] for entry in plan["spool"]}, set(plan["drained_bundles"])
+        for path, is_file in walk(self.results, vanishing=True):
+            if is_file and is_output_of(path.name, self.jobs, bundles):
+                require(str(path.relative_to(self.results)) in planned,
+                        f"{path} is an output of the batch that wasn't planned; it was written {said}")
 
     def as_planned(self, plan, said="since the batch was planned; stop and reconcile"):
         """Refuses unless each journal file and output of the batch that is in place is still the
@@ -2119,7 +2162,7 @@ class BatchGuard:
             return
         for job, files in plan["jobs"].items():
             directory = self.jobs_root / job
-            if not os.path.lexists(directory):
+            if not present(directory):
                 continue
             require(directory.is_dir() and not directory.is_symlink(), f"{directory} is not a directory")
             paths = {entry["path"] for entry in files}
@@ -2128,7 +2171,7 @@ class BatchGuard:
                 require(path in paths, f"{directory} holds files the batch didn't plan (first: {path}) {said}")
                 self.same(self.jobs_root / path, plan["marks"]["jobs"].get(path), said)
         for entry in plan["spool"]:
-            if os.path.lexists(self.results / entry["path"]):
+            if present(self.results / entry["path"]):
                 self.same(self.results / entry["path"], plan["marks"]["spool"].get(entry["path"]), said)
 
     @staticmethod
@@ -2138,7 +2181,7 @@ class BatchGuard:
     def in_place(self, plan):
         """What is left of the batch's journals and outputs."""
         return [path for path in [self.jobs_root / job for job in plan["jobs"]]
-                + [self.results / entry["path"] for entry in plan["spool"]] if os.path.lexists(path)]
+                + [self.results / entry["path"] for entry in plan["spool"]] if present(path)]
 
 
 def bridge_plan(manifest, handoff_dir, results, guard=None):
@@ -2175,21 +2218,29 @@ def bridge_plan(manifest, handoff_dir, results, guard=None):
     planned = dict(zip(planned, in_parallel(lambda job: job_entries(jobs_root, job, marks=guard.marks), list(planned),
                                             FILE_WORKERS)))
     for job in sorted(jobs - set(planned)):
-        require(not (jobs_root / job).exists(), f"{jobs_root / job} has no record.json; stop and reconcile")
+        require(not present(jobs_root / job), f"{jobs_root / job} has no record.json; stop and reconcile")
         absent.append(job)
     drained = bundles - live_bundles
-    spool, entries = [], 0
+    spool, unowned, entries = [], [], 0
     for path, is_file in walk(results, vanishing=unlocked):
         entries += 1
         if not is_file:
             continue
-        match = SPOOL_FILE.fullmatch(path.name)
-        owner = match and match[1] in jobs
-        bundle = BUNDLE_SPOOL_FILE.fullmatch(path.name)
-        if owner or (bundle and bundle[1] in drained):
+        if is_output_of(path.name, jobs, drained):
             guard.marks[path] = mark_of(path)
             spool.append({"path": str(path.relative_to(results)), "size": path.stat().st_size,
                           "sha256": sha256_file(path)})
+        elif (SPOOL_FILE.fullmatch(path.name) or BUNDLE_SPOOL_FILE.fullmatch(path.name)) \
+                and not is_output_of(path.name, guard.seen, bundles | live_bundles):
+            unowned.append(path)
+    if unowned:
+        # Jobs can have come since the journals were read.
+        guard.look()
+        used = bundles.union(*(refs for _, refs in guard.seen.values()))
+        unowned = sorted(path for path in unowned if not is_output_of(path.name, guard.seen, used))
+    if unowned:
+        progress(f"{len(unowned)} outputs in the results have no journal (first: {unowned[0]}): written after their "
+                 "batch was archived, or left by hand; no batch archives them")
     workunits = sorted([f"usnm_{job}" for job in jobs] + [f"usnm_ocrb_{bundle}" for bundle in drained])
     return {
         "schema_version": SCHEMA_VERSION, "step": "bridge",
@@ -2202,7 +2253,7 @@ def bridge_plan(manifest, handoff_dir, results, guard=None):
                   "spool": {entry["path"]: list(guard.marks[results / entry["path"]][1:]) for entry in spool}},
         "drained_bundles": sorted(drained), "kept_bundles": sorted(bundles & live_bundles),
         "workunits": workunits,
-        "before": {"server_jobs": total, "results_entries": entries},
+        "before": {"server_jobs": total, "results_entries": entries, "unowned_outputs": len(unowned)},
     }
 
 
@@ -2233,8 +2284,8 @@ def adopt_marks(plan, guard, batch, left_out):
         marks[kind] = {}
         for entry in entries:
             source, target = source_root / entry["path"], target_root / entry["path"]
-            there = os.path.lexists(source)
-            require(not there or (os.path.samefile(source, target) if os.path.lexists(target)
+            there = present(source)
+            require(not there or (os.path.samefile(source, target) if present(target)
                                   else not (kind == "jobs" and left_out.has(entry))),
                     f"{source} is in place and already archived, and bridge-plan.json does not say whether it "
                     "was written again since; stop and reconcile")
@@ -2252,7 +2303,7 @@ def confirm_plan(plan, guard):
     again = "while the batch was planned; nothing was moved, run the step again"
     for path in [guard.jobs_root / entry["path"] for files in plan["jobs"].values() for entry in files] \
             + [guard.results / entry["path"] for entry in plan["spool"]]:
-        require(os.path.lexists(path), f"{path} went {again}")
+        require(present(path), f"{path} went {again}")
     guard.check(plan, again)
 
 
@@ -2274,6 +2325,11 @@ class Turn:
             return False
         self.reads += 1
         return True
+
+    def may_go_on(self):
+        """Whether an item that had to wait may still do its work: not when the time ran out
+        meanwhile, unless the turn has done nothing yet."""
+        return self.left() > 0 or not (self.reads or self.finished)
 
 
 def in_slices(hold, check, function, items, slice_secs, gap_secs):
@@ -2316,7 +2372,7 @@ def in_slices(hold, check, function, items, slice_secs, gap_secs):
 def move(source, target, entry):
     """Moves one file into the archive, resumably: the archived copy is checked against the
     planned hash before the source goes."""
-    if source.exists():
+    if present(source):
         def drop_source():
             """Removes the source once the archived file has been read back. A hard link is the
             file just read; a separate source is read again, for it may have been rewritten."""
@@ -2348,7 +2404,7 @@ def move(source, target, entry):
 
 def remove_empty(directory):
     """Removes a job's emptied journal directory; a file that wasn't planned stops the step."""
-    if not directory.exists():
+    if not present(directory):
         return
     stray = [path for path in directory.rglob("*") if not path.is_dir() or path.is_symlink()]
     require(not stray, f"{directory} holds files the batch didn't plan (first: {stray[0].name if stray else ''}); "
@@ -2613,9 +2669,9 @@ def archive_gaps(wanted, entries, left_out=None):
 def leave_kept(source, target, entry, record, store, left_out):
     """Removes a job's `page` without archiving it when the kept store has the same bytes. True
     when that is done, now or before a stop; False when the page has to be archived."""
-    if not source.exists():
-        return left_out.has(entry) and not target.exists()
-    if target.exists():
+    if not present(source):
+        return left_out.has(entry) and not present(target)
+    if present(target):
         return False
     kept = store.find(source, entry, record)
     if not kept:
@@ -2791,7 +2847,7 @@ def bridge(args):
             def archive_job(job, turn=None):
                 """False when the job is left as it is for the next slice."""
                 files = plan["jobs"][job]
-                if not (jobs_root / job).exists():
+                if not present(jobs_root / job):
                     guard.gone.add(job)
                     return True  # moved by an earlier run; what the archive holds is checked below
                 record = record_of(job, files)
@@ -2801,7 +2857,9 @@ def bridge(args):
                     left = False
                     if is_page(job, entry) and (roots or left_out.entries):
                         with one_at_a_time:
-                            if turn and roots and not store.stopped and not turn.may_read(read_secs):
+                            # The wait for one_at_a_time counts, whether or not there is a read to come.
+                            if turn and not (turn.may_read(read_secs) if roots and not store.stopped
+                                             else turn.may_go_on()):
                                 return False
                             left = leave_kept(source, target, entry, record, store, left_out)
                     if not left:
@@ -2812,7 +2870,7 @@ def bridge(args):
 
             def archive_spool(entry, _turn=None):
                 source = results / entry["path"]
-                if source.exists():
+                if present(source):
                     move(source, batch / "spool" / entry["path"], entry)
 
             def check():

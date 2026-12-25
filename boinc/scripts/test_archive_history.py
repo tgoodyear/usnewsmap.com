@@ -5,6 +5,7 @@ import argparse
 import base64
 import contextlib
 import email.utils
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -1437,6 +1438,26 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((receipt_file["before"]["server_jobs"], receipt_file["after"]["server_jobs"]), (6, 2))
         self.assertEqual((receipt_file["journals"]["files"], receipt_file["spool"]["files"]), (12, 6))
 
+    def test_an_output_with_no_journal_is_named_by_the_next_plan(self):
+        # What the assimilator writes for a unit after its batch's receipt stays, and is not silent.
+        self.assertEqual(run(self.argv())[1]["before"]["unowned_outputs"], 0)
+        late = self.results / "0" / f"usnm_{job_id(8)}_no_output_files"
+        late.write_text("")
+        (self.results / "0" / f"usnm_ocrb_{'d' * 64}_error").write_text("0x1")
+        code, summary, errors = run(self.argv())
+        self.assertEqual((code, summary["before"]["unowned_outputs"], summary["spool_files"]), (0, 2, 6))
+        self.assertTrue(any("2 outputs" in line.get("message", "") and late.name in line["message"]
+                            for line in errors), errors)
+
+    def test_a_file_that_cannot_be_looked_up_is_not_taken_for_one_that_is_gone(self):
+        path = self.handoff / "jobs" / job_id(1) / "page"
+        self.assertTrue(archive.present(path))
+        self.assertFalse(archive.present(path.with_name("none")))
+        self.assertFalse(archive.present(path / "below-a-file"))
+        with mock.patch.object(archive.os, "lstat", side_effect=OSError(errno.EIO, "injected")), \
+                self.assertRaises(OSError):
+            archive.present(path)
+
     def test_a_job_the_server_has_not_finished_stops_the_step(self):
         path = self.handoff / "jobs" / job_id(5) / "record.json"
         path.write_text(json.dumps(journal(5, page_key(5), "submitting")))
@@ -2277,6 +2298,51 @@ class SlicedBridgeTests(BridgeTests):
             self.tearDown()
             self.setUp()
 
+    def test_a_root_that_goes_between_slices_stops_the_run(self):
+        # Nothing is found below a root that has gone, which must not pass for nothing being there.
+        for hold in (1, 2, 3, 4):
+            for name in ("dispatch/jobs", "jobs", "results"):
+                with self.subTest(hold=hold, root=name):
+                    root = {"dispatch/jobs": self.dispatch / "dispatch/jobs", "jobs": self.handoff / "jobs",
+                            "results": self.results}[name]
+                    away = root.with_name("away")
+                    with self.between_slices(lambda: root.rename(away), hold):
+                        self.refused(str(root), *(() if hold == 1 else ("is gone",)))
+                    away.rename(root)
+                    self.finish()
+                self.tearDown()
+                self.setUp()
+
+    def test_an_output_that_was_not_planned_stops_every_slice(self):
+        for hold in (1, 2, 3, 4):
+            for name in (f"usnm_{job_id(5)}_no_output_files", f"usnm_ocrb_{self.bundle_x}_error"):
+                with self.subTest(hold=hold, name=name):
+                    output, journals = self.results / "0" / name, tree(self.handoff)
+                    with self.between_slices(lambda: output.write_text("late"), hold):
+                        self.refused(name, "nothing was moved, run the step again" if hold == 1
+                                     else "stop and reconcile")
+                    self.assertEqual(output.read_text(), "late")
+                    if hold == 1:
+                        # Planned again, it is one of the batch's files.
+                        code, receipt, errors = run(self.argv(*self.APPLY))
+                        self.assertEqual((code, receipt["spool"]["files"]), (0, 7), errors)
+                        self.assertEqual((self.batch / "spool/0" / name).read_text(), "late")
+                    else:
+                        if hold == 2:
+                            self.assertEqual(journals, tree(self.handoff))
+                        self.refused(name, "stop and reconcile")
+                        self.refused(name, "stop and reconcile", argv=super().argv(*self.APPLY))
+                        output.rename(Path(self.tmp.name) / name)  # looked at, and kept elsewhere
+                        self.finish()
+                self.tearDown()
+                self.setUp()
+
+    def test_a_late_output_of_another_job_or_a_bundle_in_use_stops_nothing(self):
+        names = [f"usnm_{job_id(6)}_error", f"usnm_ocrb_{self.bundle_y}_error"]
+        with self.between_slices(lambda: [(self.results / "0" / name).write_text("late") for name in names], 2):
+            self.finish()
+        self.assertTrue(all((self.results / "0" / name).exists() for name in names))
+
     def test_a_file_written_again_while_the_archive_is_read_stops_the_receipt(self):
         real = archive.archived_entries
         for name in ("journal", "output", "export"):
@@ -2433,6 +2499,34 @@ class SlicedBridgeTests(BridgeTests):
         self.assertEqual(code, 0, errors)
         self.assertEqual(reads, [10] * 4)
         self.assertLessEqual(max(holds), 20)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_jobs_that_waited_for_a_read_past_the_deadline_wait_for_the_next_slice(self):
+        # The first read takes more than the slice and stops the kept store, with the other jobs waiting.
+        clock, started, late, calls = [1000.0], [0.0], [], []
+        real = archive.flocked
+
+        @contextlib.contextmanager
+        def flocked(paths, *args, **kwargs):
+            with real(paths, *args, **kwargs):
+                started[0] = clock[0]
+                yield
+
+        def leave(source, target, entry, record, store, left_out):
+            late.append(clock[0] - started[0] >= 20)
+            calls.append(entry["path"])
+            if len(calls) == 1:
+                threading.Event().wait(0.3)  # until the other workers wait too
+                clock[0] += 25
+                store.stopped = "injected"
+            return False
+
+        with mock.patch.object(archive, "flocked", flocked), mock.patch.object(archive, "leave_kept", leave), \
+                mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(archive.time, "sleep"):
+            code, _, errors = run(self.leave("--slice-secs", "20", *self.APPLY))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(late, [False] * 4)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
     def test_the_slice_is_bounded(self):

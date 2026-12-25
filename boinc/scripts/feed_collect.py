@@ -1760,19 +1760,16 @@ def _unit_status(unit):
     return dict(line.split("=", 1) for line in run([
         "systemctl", "show", unit, "-p", "LoadState", "-p", "SubState",
         "-p", "ExecMainStartTimestampMonotonic", "-p", "ExecMainExitTimestampMonotonic",
+        "-p", "Result", "-p", "InvocationID",
     ]).decode().splitlines() if "=" in line)
 
 
-def _running_or_just_ended(unit):
-    status = _unit_status(unit)
-    if status.get("LoadState") != "loaded":
-        return False
-    start = int(status.get("ExecMainStartTimestampMonotonic", "0")) / 1e6
-    end = int(status.get("ExecMainExitTimestampMonotonic", "0")) / 1e6
-    now = time.clock_gettime(time.CLOCK_MONOTONIC)
-    if status.get("SubState") in ("start", "running") and start > end:
-        return True
-    return bool(start and end >= start and 0 <= now - end <= 900)
+def _pausing_or_just_did(unit):
+    """Whether the unit's latest run pauses the controller now or stopped doing so under 15 minutes
+    ago, by the pauses it recorded or, without a valid record, by the whole run (_unit_runs)."""
+    runs, _ = _unit_runs(unit)
+    now = int(time.time())
+    return any(end is None or 0 <= now - end <= 900 for _, end, *_ in runs)
 
 
 def _controller_timers_stopped(unit):
@@ -1841,11 +1838,11 @@ def validate_archive_timers(record, now):
 
 def paused_by(maintenance, unit=None):
     """What pauses the controller on purpose, else None: the first maintenance unit that is running,
-    or ended under 15 minutes ago; a per-plan held-archive unit (usnm-boinc-held-archive@<plan>) in
-    the same state; a maintenance marker file (MAINTENANCE_MARKER); or every controller tick timer
+    or ended under 15 minutes ago (for a run that recorded its pauses, one of those: _unit_runs); a
+    per-plan held-archive unit (usnm-boinc-held-archive@<plan>) in the same state; a maintenance marker file (MAINTENANCE_MARKER); or every controller tick timer
     stopped (a deploy)."""
     for name in maintenance:
-        if _running_or_just_ended(name):
+        if _pausing_or_just_did(name):
             return name
     try:
         listed = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--no-pager",
@@ -1853,7 +1850,7 @@ def paused_by(maintenance, unit=None):
         for line in listed:
             fields = line.split()
             if (fields and ARCHIVE_UNIT.fullmatch(fields[0]) and fields[0] not in maintenance
-                    and _running_or_just_ended(fields[0])):
+                    and _pausing_or_just_did(fields[0])):
                 return fields[0]
     except Exception:
         pass
@@ -1880,6 +1877,9 @@ ARCHIVE_NO_PAUSE_DIR = Path("/run/usnm-boinc-held-archive.lock.no-pause.d")
 # "<start>" while the last one lasts, and an empty file before the first.
 ARCHIVE_PAUSES_DIR = Path("/run/usnm-boinc-held-archive.lock.pauses.d")
 INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
+# The third item of an archive_runs entry that is a pause the run recorded, not a whole run
+# (feed_status.ARCHIVE_PAUSE): however short, it stopped the controller.
+ARCHIVE_PAUSE = "pause"
 
 
 def _archive_run_paused_nothing(invocation):
@@ -1888,8 +1888,9 @@ def _archive_run_paused_nothing(invocation):
 
 
 def _archive_pauses(invocation, entry, now):
-    """The pauses the run recorded, each in the form of `entry`, the run as archive_runs reports it:
-    [] when it has paused nothing yet, and None when it recorded nothing that can be read."""
+    """The pauses the run recorded, each as [start, end, ARCHIVE_PAUSE], or [start, end, True] when
+    `entry`, the run as archive_runs reports it, failed: [] when it has paused nothing yet, and None
+    when it recorded nothing that can be read."""
     try:
         if not INVOCATION_ID.fullmatch(invocation):
             return None
@@ -1910,15 +1911,41 @@ def _archive_pauses(invocation, entry, now):
             end = min(end, int(now))
         if not after <= start <= (int(now) if end is None else end):
             return None
-        pauses.append([start, end, *entry[2:]])
+        pauses.append([start, end, *(entry[2:] or [ARCHIVE_PAUSE])])
         after = end
     return pauses
 
 
+def _unit_runs(unit):
+    """When the unit's latest run paused the controller, as archive_runs entries, and whether the run
+    recorded that itself. ([], False) for a unit that isn't loaded, never ran, or paused nothing."""
+    status = _unit_status(unit)
+    invocation = status.get("InvocationID", "")
+    if status.get("LoadState") != "loaded" or _archive_run_paused_nothing(invocation):
+        return [], False
+    start = int(status.get("ExecMainStartTimestampMonotonic", "0")) / 1e6
+    end = int(status.get("ExecMainExitTimestampMonotonic", "0")) / 1e6
+    if not start:
+        return [], False
+    # Monotonic times to wall-clock ones, as of now.
+    now, mono = time.time(), time.clock_gettime(time.CLOCK_MONOTONIC)
+    started = int(now - (mono - start))
+    if status.get("SubState") in ("start", "running") and start > end:
+        entry = [started, None]
+    elif end >= start:
+        entry = [started, max(started, int(now - (mono - end)))]
+        if status.get("Result", "success") != "success":
+            entry.append(True)  # failed: it excuses no gap (feed_status.archive_excuse)
+    else:
+        return [], False
+    recorded = _archive_pauses(invocation, entry, now)
+    return ([entry], False) if recorded is None else (recorded, True)
+
+
 def archive_runs(maintenance=()):
     """Each held-page archive unit's latest run as [started_at, ended_at], Unix seconds, oldest first;
-    ended_at is None while it runs; a run that failed has a third item, True. The units are the --maintenance-unit ones and every loaded unit
-    named like an archive (ARCHIVE_UNIT_GLOBS). systemd keeps only a unit's latest run, so the
+    ended_at is None while it runs. A third item is True for a run that failed, and ARCHIVE_PAUSE for
+    a pause the run recorded. The units are the --maintenance-unit ones and every loaded unit named like an archive (ARCHIVE_UNIT_GLOBS). systemd keeps only a unit's latest run, so the
     evaluator remembers the earlier ones (feed_status.archive_runs). A unit that never ran is left out,
     and so is a run that is only queued or that ended with nothing to archive (ARCHIVE_QUEUED_DIR,
     ARCHIVE_NO_PAUSE_DIR): it paused nothing, so it must not excuse usnm_ocr_no_work, however long it
@@ -1935,31 +1962,11 @@ def archive_runs(maintenance=()):
             units.add(fields[0])
     runs, pauses = [], []
     for unit in sorted(units):
-        status = dict(line.split("=", 1) for line in run([
-            "systemctl", "show", unit, "-p", "LoadState", "-p", "SubState",
-            "-p", "ExecMainStartTimestampMonotonic", "-p", "ExecMainExitTimestampMonotonic",
-            "-p", "Result", "-p", "InvocationID",
-        ]).decode().splitlines() if "=" in line)
-        if status.get("LoadState") != "loaded" or _archive_run_paused_nothing(status.get("InvocationID", "")):
-            continue
-        start = int(status.get("ExecMainStartTimestampMonotonic", "0")) / 1e6
-        end = int(status.get("ExecMainExitTimestampMonotonic", "0")) / 1e6
-        if not start:
-            continue
-        # Monotonic times to wall-clock ones, as of now.
-        now, mono = time.time(), time.clock_gettime(time.CLOCK_MONOTONIC)
-        started, entry = int(now - (mono - start)), None
-        if status.get("SubState") in ("start", "running") and start > end:
-            entry = [started, None]
-        elif end >= start:
-            entry = [started, max(started, int(now - (mono - end)))]
-            if status.get("Result", "success") != "success":
-                entry.append(True)  # failed: it excuses no gap (feed_status.archive_excuse)
-        recorded = entry and _archive_pauses(status.get("InvocationID", ""), entry, now)
-        if recorded is not None:
-            pauses += recorded
-        elif entry:
-            runs.append(entry)
+        entries, recorded = _unit_runs(unit)
+        if recorded:
+            pauses += entries
+        else:
+            runs += entries
     # One run is one entry: two units that report the same start and end (a parent and its child
     # pass) are the same run.
     runs = [list(r) for r in dict.fromkeys(tuple(r) for r in runs)] + pauses
@@ -1975,7 +1982,7 @@ def validate_archive_runs(runs, now):
         raise ValueError("invalid archive runs")
     for entry in runs:
         if (not isinstance(entry, list) or len(entry) not in (2, 3) or natural(entry[0]) > now
-                or (len(entry) == 3 and entry[2] is not True)
+                or (len(entry) == 3 and entry[2] is not True and entry[2] != ARCHIVE_PAUSE)
                 or entry[1] is not None and not entry[0] <= natural(entry[1]) <= now):
             raise ValueError("invalid archive run")
 
