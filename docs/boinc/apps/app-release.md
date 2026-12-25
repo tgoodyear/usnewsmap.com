@@ -728,6 +728,22 @@ flowchart LR
    to ACR, and `images.appver` isn't written: the on-prem host has no publish job to keep on
    it. `--prepare-only` builds the image and stops, printing the publish command to run there.
 
+### New jobs in released workers (#2600)
+
+A job that a released worker refuses fails on every computer it is sent to. CI's "new jobs in
+released BOINC workers" check builds one job of each kind with the commit's own exporter and runs
+it in the `usnm_ocr` container images volunteers have now, with the worker smoke test's options. It
+fails when a worker refuses a job, or finishes it with a wrong or incomplete result.
+
+`boinc/project/served-ocr-workers.json` lists those workers by app version and image digest, with
+the job kinds each is sent. Edit it by hand in the change that releases a version, retires one or
+starts sending a new kind of job; nothing compares it with the server's own versions. A new kind
+also needs a job in `crates/usnm-boinc/tests/support/job_set.rs`. `refuses` names jobs a worker is
+known to refuse, which shows that the check can fail.
+
+It covers one small synthetic page of each kind. `usnm_ocr_native` and the other applications
+aren't in it yet.
+
 ### The column cut (#2122)
 
 A job's engine may set `column_cut` (`usnm-boinc export --column-cut`, or a plan's `column_cut`). The engine is `deny_unknown_fields`, so a worker built before the field refuses every such job instead of reading the page whole. Release a `usnm_ocr` version whose worker has the field, and onboard its hosts with gold for the new image, before any plan sets the key; the plan's `column_cut_app_version` names that version, and its tick submits nothing while an older page version is loaded. `usnm_ocr_native` doesn't take the cut: its CPU limit is per Tesseract process, so the strips of one page would each get a full limit, and the native worker refuses the job. Jobs without the cut are unchanged: the field is not written when off, and their ids stay the same.

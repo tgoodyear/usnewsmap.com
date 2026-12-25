@@ -554,6 +554,11 @@ class BuildInputs(unittest.TestCase):
                 self.assertEqual(on & {"quickwit_parity", "quickwit_pipeline"},
                                  {f"quickwit_{s}" for s in suites})
 
+    def test_the_released_workers_list_and_script_run_the_rust_job(self):
+        for path in ("boinc/project/served-ocr-workers.json", "scripts/ci/released-workers.py"):
+            with self.subTest(path=path):
+                self.assertIn("rust", self.select(path))
+
     def test_the_nextest_settings_run_the_rust_job(self):
         self.assertIn("rust", self.select(".config/nextest.toml"))
 
@@ -1098,7 +1103,7 @@ class BuildInputs(unittest.TestCase):
         marker = "      - name: Every applicable worker and BOINC check must pass\n"
         self.assertEqual(
             self.select((path, ci.replace(marker, marker + "      # touched\n"))),
-            {"contrib", "boinc_pages", "ocr_worker", "ocr_dash"},
+            {"contrib", "boinc_pages", "ocr_worker", "ocr_dash", "rust"},
         )
 
     def test_an_edit_inside_the_boinc_pages_job_runs_php_check_only(self):
