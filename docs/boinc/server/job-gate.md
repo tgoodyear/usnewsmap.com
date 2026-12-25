@@ -77,7 +77,7 @@ BOINC stores a refusal as a client error (`outcome` 3) whose stderr ends with th
 
 Version 106 checks every page of a bundle before it starts, so one page it refuses fails the whole bundle and counts. A page that fails later, in the run, is only an error inside a valid result. That keeps a trial from opening, but does not stop a pairing that is already open.
 
-It reads the newest 300 refused results of the last two days. If the database can't be read, the step logs that and submits with the pairings as they were. A stop shows in the submit log, in `GATE_ACTION=list` and as refused jobs; nothing sends an alert yet.
+It reads every refused result of the last two days, 300 at a time, but for those of workunits made before all the pairings that are not stopped were set. If the database can't be read, the step logs that and submits with the pairings as they were. A stop shows in the submit log, in `GATE_ACTION=list` and as refused jobs; nothing sends an alert yet.
 
 ## Turning the pairing gate on
 
