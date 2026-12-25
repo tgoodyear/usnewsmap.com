@@ -363,10 +363,18 @@ class PublishReaders(ReleaseScript):
         p = self.publish("--app-url", self.url(spare), "--spare-url", self.url(self.serve(reads=2)))
         self.refused(p, "the Azure spare answered for the public API")
         self.assertIn("isn't known", p.stderr)
-        # On-prem's own answer through the edge counts, and so does the spare's as the spare.
+        # On-prem's own answer through the edge counts.
         public = self.serve(reads=2, origin="onprem")
-        p = self.publish("--app-url", self.url(public), "--spare-url", self.url(spare))
+        p = self.publish("--app-url", self.url(public), "--spare-url", self.url(self.serve(reads=2)))
         self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_the_public_address_given_as_the_spare_stops_it(self):
+        self.staged()
+        public = self.url(self.serve(reads=2, origin="onprem"))
+        for origin in ("onprem", "azure"):
+            alias = self.url(self.serve(reads=2, origin=origin))
+            p = self.publish("--app-url", public, "--spare-url", alias)
+            self.refused(p, "is an address of the public API")
 
     def test_it_needs_two_different_urls(self):
         self.staged()
@@ -374,6 +382,11 @@ class PublishReaders(ReleaseScript):
         for args in ([], ["--app-url", url], ["--spare-url", url]):
             self.refused(self.publish(*args), "give --app-url")
         self.refused(self.publish("--app-url", url, "--spare-url", url + "/"), "name the same API")
+        for a, b in (
+            ("https://api.example.org", "https://API.example.org:443/"),
+            ("http://localhost:80", "http://localhost"),
+        ):
+            self.refused(self.publish("--app-url", a, "--spare-url", b), "name the same API")
         self.refused(self.publish("--app-url", url, "--spare-url", "ftp://x"), "--spare-url: https")
 
     def test_an_unknown_file_stops_it(self):

@@ -225,18 +225,32 @@ staged_format() {
   [[ $head =~ ^55534e4d4f4c50([0-9a-f]{2})$ && ${BASH_REMATCH[1]} != 00 ]] || die "$file isn't a list of our OCR's pages"
   echo "$((16#${BASH_REMATCH[1]}))"
 }
+# The URL $1 in lower case and without its scheme's default port, to compare two of them.
+plain_url() {
+  local url=${1,,}
+  case $url in
+    https://*) url=${url%:443} ;;
+    http://*) url=${url%:80} ;;
+  esac
+  echo "$url"
+}
 # Waits until the API at $2 (named $1 in messages) answers /v1/meta, and dies unless it reads format
-# $3 of ocr_local_pages.bin. An API from before the field was added names none, and reads 1. With
-# "primary" as $4, an answer the edge took from the Azure spare (X-USNM-Origin: azure) doesn't count.
+# $3 of ocr_local_pages.bin. An API from before the field was added names none, and reads 1. $4 is
+# the API meant, "public" or "spare". The edge names the API that answered in X-USNM-Origin: for the
+# public API, an answer from the Azure spare doesn't count. The spare is asked directly, so an answer
+# with that header came from the public address, whatever URL was given.
 reads_format() {
-  local name=$1 url=$2 want=$3 primary=${4:-} seen try headers problem
+  local name=$1 url=$2 want=$3 role=$4 seen try headers problem
   headers=$(mktemp)
   for ((try = 1; try <= READY_TRIES; try++)); do
     problem="$name's /v1/meta doesn't answer"
     if ! seen=$(curl -fsS --max-time 10 -D "$headers" "$url/v1/meta" | jq -r 'if .index_version then .reads.ocr_local_pages // 1 else empty end') ||
       ! [[ $seen =~ ^[0-9]+$ ]]; then
       :
-    elif [ -n "$primary" ] && grep -Eiq '^x-usnm-origin:[[:space:]]*azure[[:space:]]*$' "$headers"; then
+    elif [ "$role" = spare ] && grep -iq '^x-usnm-origin:' "$headers"; then
+      rm -f "$headers"
+      die "--spare-url ($url) is an address of the public API: give the spare's own azurecontainerapps.io URL. Nothing was copied"
+    elif [ "$role" = public ] && grep -Eiq '^x-usnm-origin:[[:space:]]*azure[[:space:]]*$' "$headers"; then
       problem="the Azure spare answered for $name"
     else
       rm -f "$headers"
@@ -532,9 +546,9 @@ case "$STEP" in
       if [ "$format" -gt 1 ]; then
         [ -n "$APP_URL" ] && [ -n "$SPARE_URL" ] ||
           die "$V has format $format of ocr_local_pages.bin, which an older API can't load: give --app-url (the public API) and --spare-url (the Azure spare), and the step checks that both read it"
-        [ "$APP_URL" != "$SPARE_URL" ] || die "--app-url and --spare-url name the same API"
-        reads_format "the public API" "$APP_URL" "$format" primary
-        reads_format "the Azure spare" "$SPARE_URL" "$format"
+        [ "$(plain_url "$APP_URL")" != "$(plain_url "$SPARE_URL")" ] || die "--app-url and --spare-url name the same API"
+        reads_format "the public API" "$APP_URL" "$format" public
+        reads_format "the Azure spare" "$SPARE_URL" "$format" spare
       fi
     fi
     "$INGEST" --state-file "$RUN/state.json" --curated "$CURATED" --reference "$RUN/reference" \
