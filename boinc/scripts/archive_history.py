@@ -2431,18 +2431,21 @@ def in_slices(hold, check, function, items, slice_secs, gap_secs):
             in_parallel(work, [turn] * FILE_WORKERS, FILE_WORKERS, on_stop=lambda: setattr(turn, "ended", True))
 
 
-def move(source, target, entry, mark=None):
+def move(source, target, entry, mark):
     """Moves one file into the archive, resumably: the archived copy is checked against the
-    planned hash before the source goes. With `mark` (plan_mark) the source must also still be the
-    file that was planned, looked at last just before it goes: the assimilator takes no lock and can
-    write the same bytes again."""
+    planned hash before the source goes. The source must also still be the file with `mark`
+    (plan_mark) that was planned, looked at last just before it goes: the assimilator takes no lock
+    and can write the same bytes again. A `mark` of None is a file that an earlier run had moved
+    before the marks were taken (adopt_marks), so one in place now was written since."""
     if present(source):
+        require(mark is not None, f"{source} was written again after it was archived; stop and reconcile")
+
         def drop_source():
             """Removes the source once the archived file has been read back. A hard link is the
             file just read; a separate source is read again, for it may have been rewritten."""
             require(os.path.samefile(source, target) or sha256_file(source) == entry["sha256"],
                     f"{source} changed while it was moved; stop and reconcile")
-            require(mark is None or plan_mark(source) == mark,
+            require(plan_mark(source) == mark,
                     f"{source} was written again after the batch was planned; stop and reconcile")
             source.unlink()
 

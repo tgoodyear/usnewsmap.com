@@ -236,7 +236,10 @@ class HeldArchive(unittest.TestCase):
         root = self.root
         environment = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
                        "FAKE_LOG": str(root / "log"), "FAKE_TIMER": str(root / "timer"),
-                       "FAKE_LEFT": str(root / "left"), "USNM_HELD_ARCHIVE_LOCK": str(root / "lock"), **env}
+                       "FAKE_LEFT": str(root / "left"), "USNM_HELD_ARCHIVE_LOCK": str(root / "lock"),
+                       # As the shipped units set it; --alongside is refused without it.
+                       **({"USNM_HELD_ARCHIVE_TICK_LOCK": str(root / "tick")} if "--alongside" in extra else {}),
+                       **env}
         return subprocess.run(
             ["bash", str(SCRIPT), "--config", str(root / "config.json"), "--state-dir", str(root / "state"),
              "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--wait-mins", "1", *extra],
@@ -463,6 +466,14 @@ class HeldArchive(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("--bridge-lock-wait-mins", done.stderr)
         self.assertFalse((self.root / "log").exists())
+
+    def test_alongside_refuses_a_run_without_the_tick_lock(self):
+        # Another plan's tick could be running beside the dispatch: the archive lock was let go.
+        done = self.run_archive("--alongside", USNM_HELD_ARCHIVE_TICK_LOCK="")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--alongside needs --tick-lock", done.stderr)
+        self.assertFalse((self.root / "log").exists())
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
 
     def test_alongside_refuses_a_plan_whose_handoff_is_on_azure(self):
         # Its dispatch takes and its ticks renew a blob lease; only the on-prem path was made for this.

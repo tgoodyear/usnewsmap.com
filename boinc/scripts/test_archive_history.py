@@ -1131,9 +1131,12 @@ class MoveTests(unittest.TestCase):
         self.source.write_bytes(b"page")
         self.entry = {"size": 4, "sha256": hashlib.sha256(b"page").hexdigest()}
 
+    def move(self):
+        archive.move(self.source, self.target, self.entry, archive.plan_mark(self.source))
+
     def test_a_hard_link_is_read_back(self):
         with mock.patch.object(archive, "sha256_file", side_effect=archive.sha256_file) as hashed:
-            archive.move(self.source, self.target, self.entry)
+            self.move()
         self.assertEqual([call.args[0] for call in hashed.call_args_list], [self.source, self.target])
         self.assertEqual(self.target.read_bytes(), b"page")
         self.assertFalse(self.source.exists())
@@ -1150,7 +1153,7 @@ class MoveTests(unittest.TestCase):
                 change()
 
         with mock.patch.object(archive.os, "link", link):
-            archive.move(self.source, self.target, self.entry)
+            self.move()
 
     def rewrite(self, data):
         with open(self.source, "r+b") as f:
@@ -1196,7 +1199,7 @@ class MoveTests(unittest.TestCase):
 
         with mock.patch.object(archive.os, "link", side_effect=OSError(18, "cross-device")), \
                 mock.patch.object(archive, "copy_atomic", copied), self.assertRaises(archive.Refused):
-            archive.move(self.source, self.target, self.entry)
+            self.move()
         self.assertEqual(self.source.read_bytes(), b"pag3")
 
     def test_a_source_rewritten_beside_an_earlier_copy_is_kept(self):
@@ -1211,13 +1214,26 @@ class MoveTests(unittest.TestCase):
             return digest
 
         with mock.patch.object(archive, "sha256_file", hashed), self.assertRaises(archive.Refused):
-            archive.move(self.source, self.target, self.entry)
+            self.move()
         self.assertEqual(self.source.read_bytes(), b"pag3")
 
-    def test_a_source_replaced_by_the_same_bytes_is_read_again_and_moved(self):
-        self.move_when("before", lambda: self.replace(b"page"))
-        self.assertEqual(self.target.read_bytes(), b"page")
-        self.assertFalse(self.source.exists())
+    def test_a_source_replaced_by_the_same_bytes_is_kept(self):
+        for when in ("before", "after"):
+            with self.subTest(when=when):
+                self.source.write_bytes(b"page")
+                self.target.unlink(missing_ok=True)
+                with self.assertRaisesRegex(archive.Refused, "written again"):
+                    self.move_when(when, lambda: self.replace(b"page"))
+                self.assertEqual(self.source.read_bytes(), b"page")
+
+    def test_a_source_that_had_gone_when_the_marks_were_taken_is_kept(self):
+        self.target.parent.mkdir()
+        self.target.write_bytes(b"page")
+        with self.assertRaisesRegex(archive.Refused, "written again"):
+            archive.move(self.source, self.target, self.entry, None)
+        self.assertEqual(self.source.read_bytes(), b"page")
+        self.source.unlink()
+        archive.move(self.source, self.target, self.entry, None)  # moved by the earlier run
 
     def test_a_damaged_copy_keeps_the_source(self):
         def damaged(source, target):
@@ -1225,7 +1241,7 @@ class MoveTests(unittest.TestCase):
 
         with mock.patch.object(archive.os, "link", side_effect=OSError(18, "cross-device")), \
                 mock.patch.object(archive, "copy_atomic", damaged), self.assertRaises(archive.Refused):
-            archive.move(self.source, self.target, self.entry)
+            self.move()
         self.assertEqual(self.source.read_bytes(), b"page")
 
 
@@ -1985,6 +2001,31 @@ class BridgeTests(unittest.TestCase):
         code, receipt, errors = run(self.argv(*self.APPLY))
         self.assertEqual(code, 0, errors)
         self.assertEqual((receipt["journals"]["files"], receipt["spool"]["files"]), (12, 6))
+
+    def test_an_output_written_after_an_older_plan_was_checked_is_kept(self):
+        # The assimilator takes no lock, so it can write one between the check and the move.
+        with mock.patch.object(archive, "archived_entries", side_effect=OSError("injected")):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        path = self.batch / "bridge-plan.json"
+        plan = json.loads(path.read_text())
+        plan.pop("marks")
+        path.write_text(json.dumps(plan))
+        output = self.results / "0" / f"usnm_ocrb_{self.bundle_x}__file_texts"
+        self.assertFalse(output.exists())
+        real = archive.BatchGuard.as_planned
+
+        def as_planned(guard, plan, *args, **kwargs):
+            output.unlink(missing_ok=True)  # each check finds it gone
+            real(guard, plan, *args, **kwargs)
+            if "marks" in plan:
+                self.put_back(output)
+
+        with mock.patch.object(archive.BatchGuard, "as_planned", as_planned):
+            code, _, errors = run(self.argv(*self.APPLY))
+        self.assertEqual(code, 1)
+        self.assertIn("written again", errors[-1]["error"])
+        self.assertTrue(output.exists())
+        self.assertFalse((self.batch / "receipts/bridge.json").exists())
 
     def older_unfinished_plan(self):
         """A plan of a tool that did not keep what the files looked like, with nothing moved yet."""

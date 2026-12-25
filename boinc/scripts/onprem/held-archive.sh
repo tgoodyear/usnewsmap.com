@@ -167,7 +167,8 @@
 # controller tick it waited for has ended, the run takes that lock and holds it until its last
 # batch is bridged (the closing dry run lets it go), so another plan's tick that was already
 # queued on the lock can't take the controller's lease mid-run (the scan-fetch container, 11 Nov
-# 2026: "the controller lease is leased" at dispatch). Without it, nothing changes.
+# 2026: "the controller lease is leased" at dispatch). Without it, nothing changes, except that
+# --alongside is refused.
 #
 # Other plans' state directories are passed to the dispatch step as --check-state-dir, so a page
 # another plan has claimed or selected is never archived (#1713). Without --check-state-dir, every
@@ -276,6 +277,9 @@ BRIDGE_LOCK_WAIT_MINS=$((10#$BRIDGE_LOCK_WAIT_MINS))
 # Without a gap the controller stays paused from one batch to the next, so a shorter batch frees nothing.
 [ "$MAX_PAUSE_MINS" -eq 0 ] || [ "$GAP_MINS" -ge 1 ] || $ALONGSIDE || die "--max-pause-mins needs --gap-mins"
 ! $ALONGSIDE || [ "$BRIDGE_LOCK_WAIT_MINS" -eq 0 ] || die "--alongside does not go with --bridge-lock-wait-mins"
+# The archive lock is let go for the bridge step, so other plans tick then. Only the tick lock keeps the
+# next batch's dispatch from starting beside one of those ticks.
+! $ALONGSIDE || [ -n "$TICK_LOCK" ] || die "--alongside needs --tick-lock (or USNM_HELD_ARCHIVE_TICK_LOCK), the lock every plan's tick runs under"
 # The same test the archive tool makes (--handoff auto): a config with no such flags file is on Azure.
 ! $ALONGSIDE || python3 -c '
 import sys
