@@ -26,7 +26,7 @@ def call(runtime, *args):
 
 def finished(checker, work):
     """Why the worker's outputs are not those of a finished job, or None."""
-    done = call(checker, work)
+    done = call(checker, "--job", work)
     if done.returncode:
         return f"collection would not take its outputs: {done.stderr.strip()[-1000:]}"
     request = work / "request.json"

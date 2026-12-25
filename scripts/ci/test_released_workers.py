@@ -23,7 +23,9 @@ if do in ("job identity mismatch", "out of memory"):
 CHECKER = '''#!{python}
 import sys
 from pathlib import Path
-read = (Path(sys.argv[1]) / "read").read_text()
+if sys.argv[1] != "--job":
+    sys.exit("usage")
+read = (Path(sys.argv[2]) / "read").read_text()
 sys.exit("Error: returned output checksum mismatch") if read == "bad" else print(read)
 '''
 READ = json.dumps(["HELLO WORLD\n"])

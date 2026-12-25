@@ -64,10 +64,12 @@ fn texts(dir: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let Some(dir) = std::env::args_os().nth(1) else {
-        bail!("usage: check_job_outputs <job directory>");
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [flag, dir] = args.as_slice() else {
+        bail!("usage: check_job_outputs --job DIR");
     };
-    println!("{}", serde_json::to_string(&texts(Path::new(&dir))?)?);
+    ensure!(flag == "--job", "usage: check_job_outputs --job DIR");
+    println!("{}", serde_json::to_string(&texts(Path::new(dir))?)?);
     Ok(())
 }
 
