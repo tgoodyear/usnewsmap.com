@@ -309,26 +309,37 @@ async fn count_results(
 /// check and the insert, as this commits. That needs the host to have regained a runtime
 /// within the same moment, after its row said it had none. The caller looks again afterwards.
 async fn cancel_workunit(c: &Config, workunit: &str) -> anyhow::Result<bool> {
+    cancelled(&query(c, &cancel_sql(workunit, false)?).await?)
+}
+
+/// The transaction of `cancel_workunit`. With `held` it also takes a unit a client holds, whose
+/// result the scheduler then tells the client to abort; one that has succeeded it never takes.
+pub(crate) fn cancel_sql(workunit: &str, held: bool) -> anyhow::Result<String> {
     checked_workunit(workunit)?;
-    let out = query(
-        c,
-        &format!(
-            "START TRANSACTION; \
-             SELECT r.id FROM result r JOIN workunit w ON w.id=r.workunitid \
-               WHERE w.name='{workunit}' FOR UPDATE; \
-             UPDATE workunit w SET w.error_mask=w.error_mask|{WU_ERROR_CANCELLED}, \
-               w.transition_time=UNIX_TIMESTAMP() WHERE w.name='{workunit}' AND NOT EXISTS \
-               (SELECT 1 FROM result q WHERE q.workunitid=w.id AND (q.server_state={SERVER_STATE_IN_PROGRESS} \
-                OR (q.server_state={SERVER_STATE_OVER} AND q.outcome={OUTCOME_SUCCESS}))); \
-             SELECT ROW_COUNT(); \
-             UPDATE result r JOIN workunit w ON w.id=r.workunitid \
-               SET r.server_state={SERVER_STATE_OVER}, r.outcome={OUTCOME_DIDNT_NEED} \
-               WHERE w.name='{workunit}' AND r.server_state={SERVER_STATE_UNSENT} \
-               AND w.error_mask&{WU_ERROR_CANCELLED}<>0; \
-             COMMIT"
-        ),
-    )
-    .await?;
+    let in_progress = if held {
+        String::new()
+    } else {
+        format!("q.server_state={SERVER_STATE_IN_PROGRESS} OR ")
+    };
+    Ok(format!(
+        "START TRANSACTION; \
+         SELECT r.id FROM result r JOIN workunit w ON w.id=r.workunitid \
+           WHERE w.name='{workunit}' FOR UPDATE; \
+         UPDATE workunit w SET w.error_mask=w.error_mask|{WU_ERROR_CANCELLED}, \
+           w.transition_time=UNIX_TIMESTAMP() WHERE w.name='{workunit}' AND NOT EXISTS \
+           (SELECT 1 FROM result q WHERE q.workunitid=w.id AND ({in_progress}\
+            (q.server_state={SERVER_STATE_OVER} AND q.outcome={OUTCOME_SUCCESS}))); \
+         SELECT ROW_COUNT(); \
+         UPDATE result r JOIN workunit w ON w.id=r.workunitid \
+           SET r.server_state={SERVER_STATE_OVER}, r.outcome={OUTCOME_DIDNT_NEED} \
+           WHERE w.name='{workunit}' AND r.server_state={SERVER_STATE_UNSENT} \
+           AND w.error_mask&{WU_ERROR_CANCELLED}<>0; \
+         COMMIT"
+    ))
+}
+
+/// Whether a [`cancel_sql`] transaction that printed `out` cancelled its workunit.
+pub(crate) fn cancelled(out: &str) -> anyhow::Result<bool> {
     // The last line printed is the workunit update's row count.
     let changed: i64 = out
         .lines()

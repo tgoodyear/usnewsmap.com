@@ -25,7 +25,7 @@ pub struct Submitted {
     /// The bundles made: usually one, more when the pages' scans pass the bundle's byte limit.
     pub bundles: Vec<String>,
     /// Pages submitted as single-page units: those taken out of an earlier bundle, or a lone
-    /// page left over.
+    /// page left over. A page the server's checks refused (`crate::gate`) is in neither list.
     pub alone: Vec<String>,
 }
 
@@ -144,6 +144,7 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         "a unit holds 1 to {} pages",
         boinc::bundle::MAX_PAGES
     );
+    let settings = crate::gate::Settings::from_env()?;
     let mut alone = vec![];
     let mut together = vec![];
     let mut lines = std::collections::BTreeSet::new();
@@ -168,6 +169,14 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         // that failed as a whole (`left_bundle`) may join another.
         if record.unbundled.is_some() || record.job.lines.is_some() || record.job.exact_only()? {
             alone.push(id.clone());
+        } else if crate::gate::refuse(
+            root,
+            &record,
+            app_version.filter(|v| *v > 0),
+            true,
+            settings,
+        )? {
+            continue;
         } else {
             together.push((id.clone(), record.job.scan.bytes));
         }
@@ -308,7 +317,9 @@ async fn submit_units_with(
                 out.error = Some(named(error, at, units));
                 return Ok(out);
             }
-            out.units[at].alone.push(id.clone());
+            if !crate::gate::is_refused(root, id)? {
+                out.units[at].alone.push(id.clone());
+            }
         }
     }
     // Single pages are created by now. From here on a failure goes in `out.error`, never out
@@ -610,6 +621,7 @@ pub(crate) mod tests {
                         engine_failure: None,
                         result_exit_status: None,
                         reread: None,
+                        exporter_build: None,
                     },
                 )
                 .unwrap();

@@ -515,6 +515,13 @@ async fn submit_unit(
     if let Some(retry) = &record.retry {
         check_retry_app(retry, native_unit, target_host, pin)?;
     }
+    if !native_unit {
+        let version = record.retry.as_ref().map(|r| r.app_version_num).or(pin);
+        let settings = crate::gate::Settings::from_env()?;
+        if crate::gate::refuse(root, &record, version, false, settings)? {
+            return Ok(());
+        }
+    }
     ensure!(
         record.job.lines.is_none() || is_retry || pin.is_some(),
         "a line job needs --app-version-num, the usnm_ocr version whose worker reads line jobs"
@@ -847,6 +854,7 @@ mod native_tests {
             engine_failure: None,
             result_exit_status: None,
             reread: None,
+            exporter_build: None,
         }
     }
 
