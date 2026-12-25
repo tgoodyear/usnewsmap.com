@@ -10582,6 +10582,40 @@ class RefillWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uncertain"):
             self.tick(worker=False)
 
+    def test_the_tick_goes_on_with_gold_onboarding(self):
+        class Feed(GoldFake, QueueFake):
+            def __init__(self, waiting):
+                QueueFake.__init__(self, waiting)
+                self.steps, self.fail_steps, self.admits = [], set(), True
+
+        self.fake = Feed([message(number) for number in range(5, 8)])
+        self.config = {**queue_config(), "gold_onboarding": [dict(GOLD)], "max_global_pending": 1000}
+        self.worker_job(1)
+        self.fake.jobs[f"{1:064x}"]["spool"] = "/project/usnmocr/results/batch1"
+        # The host of the worker's result waits for gold-promote.
+        self.fake.hold = True
+        self.worker_job(2, "submitting")
+
+        def tick(minutes):
+            self.fake.now = NOW + minutes * 60
+            return batch.tick(self.config, self.state, self.fake, lambda: None, self.fake.now,
+                              admission=self.Admitted(), refill_worker=self.file, gold_refill_when_empty=True,
+                              server_status=status_xml(qwen_unsent=0, quality_unsent=0, quality_in_progress=0,
+                                                       train_unsent=0))
+
+        # The worker's submit that is under way leaves no room for gold, and stops nothing else.
+        event = tick(0)
+        self.assertEqual(event["gold_onboarding"][0]["steps"],
+                         {"gold-onboard": batch.GOLD_SKIPPED_AT_CAP, "gold-promote": "ok"})
+        self.assertEqual(self.did("step"), [("step", "gold-promote")])
+        self.assertTrue(self.did("collect"))
+        self.fake.jobs[f"{2:064x}"]["stage"] = "submitted"
+        event = tick(120)
+        self.assertEqual(event["gold_onboarding"][0]["steps"], {"gold-onboard": "ok", "gold-promote": "ok"})
+        # Neither the gold tick nor the next one refills, though BOINC is empty.
+        tick(125)
+        self.assertEqual(self.did("claim", "export", "submit"), [])
+
     def test_the_refill_goes_back_to_the_tick_and_to_the_worker_again(self):
         page = self.worker_job(1)
         self.tick()

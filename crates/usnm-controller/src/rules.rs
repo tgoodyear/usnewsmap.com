@@ -693,7 +693,7 @@ impl View<'_> {
         };
         let global_cap = s.global_cap(high);
         let soft = global_cap - counted;
-        let global_room = s.hard_cap.map_or(soft, |hard| soft.min(hard - all));
+        let global_room = s.hard_cap.map_or(soft, |hard| soft.min(hard - all)) - s.gold_room();
 
         // Results that wait for the tick to collect them.
         let backlog = journals
@@ -990,7 +990,7 @@ pub fn exports(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::tests::{config, settings};
+    use crate::settings::tests::{config, main_config, main_settings, settings};
     use serde_json::json;
 
     fn id(n: u32) -> String {
@@ -1128,6 +1128,53 @@ mod tests {
             view.limits(&Journals::new(), None, true).closed,
             Some("no_active_hosts")
         );
+    }
+
+    /// Main's own marks and caps, with gold units in flight and without.
+    #[test]
+    fn a_plan_with_gold_onboarding_is_refilled() {
+        let s = main_settings(&main_config()).unwrap();
+        let state = State::default();
+        let limits = |inventory: Value| {
+            let inventory = self::inventory(inventory);
+            let view = View {
+                settings: &s,
+                inventory: &inventory,
+                state: &state,
+            };
+            view.limits(&Journals::new(), None, false)
+        };
+        // Other apps' work takes room up to their budget only.
+        for (gold, room) in [(0, 23_990), (2500, 21_490), (2600, 21_490)] {
+            let limits = limits(
+                json!({"pending_workunits": gold, "pending_ocr_workunits": 0,
+                "pending_workunits_by_app": {"usnm_gold": gold}}),
+            );
+            assert_eq!((limits.closed, limits.refilling), (None, true), "{gold}");
+            assert_eq!(limits.global_room, room, "{gold}");
+            assert_eq!(limits.journal_room, 135_000);
+        }
+        // The worker stops while the cap still has room for the next gold run.
+        for (own, closed) in [(23_989, None), (23_990, Some("global_cap"))] {
+            let jobs: Vec<String> = (0..own).map(id).collect();
+            let limits = limits(
+                json!({"pending_workunits": own, "pending_ocr_workunits": own,
+                "pending_jobs": jobs, "existing_jobs": jobs,
+                "pending_workunits_by_app": {"usnm_ocr": own}}),
+            );
+            assert_eq!(limits.closed, closed);
+        }
+
+        let ready = |n: u32| Ready {
+            page: page(n),
+            batch: "dlc_a".into(),
+            scan: format!("keep/{n}.jp2"),
+            counted: false,
+        };
+        let pages: Vec<Ready> = (1..=64).map(ready).collect();
+        let steps = exports(&s, &Journals::new(), &pages);
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].contains(&("HANDOFF_PLAN", "plan-main".into())));
     }
 
     #[test]

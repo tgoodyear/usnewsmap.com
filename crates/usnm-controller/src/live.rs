@@ -40,7 +40,14 @@ use crate::store::{self, Numbered, Waits};
 /// How long the job and the place under the plan's lease last without a renewal.
 pub(crate) const STAY: Duration = Duration::from_secs(120);
 /// The longest wait for the tick lock, and then for the admission lock.
-const LOCK_WAIT: Duration = Duration::from_secs(900);
+const TICK_LOCK_WAIT: Duration = Duration::from_secs(900);
+/// A tick keeps the admission lock for a whole gold run or refill. Shorter than the service's
+/// stop time.
+const ADMISSION_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(1800)
+};
 /// Between two holds, for a tick that waits for the same locks.
 const BETWEEN: Duration = if cfg!(test) {
     Duration::from_millis(5)
@@ -73,6 +80,8 @@ const CLAIM_MOST: usize = 500;
 const CLAIM_SECS: Duration = Duration::from_secs(1200);
 /// A hold begins no further slice after this. The ledger takes a ticket for an hour.
 const HOLD_MOST: Duration = Duration::from_secs(50 * 60);
+/// After this even a slice that is ready waits for the next hold, and its own ticket.
+const TICKET_MOST: Duration = Duration::from_secs(58 * 60);
 
 /// The worker was told to stop, and stops between two steps.
 #[derive(Debug)]
@@ -488,15 +497,20 @@ impl<'a, R: Runner> Worker<'a, R> {
         waits: &mut Waits,
     ) -> anyhow::Result<Hold> {
         let from = Instant::now();
-        let ticks = tick_lock(&refill.tick_lock, LOCK_WAIT).await?;
+        let ticks = tick_lock(&refill.tick_lock, TICK_LOCK_WAIT).await?;
         waits.tick_lock = Some(from.elapsed().as_secs_f64());
-        let ticks = ticks.context("the tick lock stayed taken")?;
+        // Another holder at work is no failure, and nothing was begun: the next job tries again.
+        let Some(ticks) = ticks else {
+            return Ok(Hold::Nothing("tick_lock_busy"));
+        };
         self.go()?;
         let from = Instant::now();
         let admission =
-            Admission::acquire(&refill.admission_lock, refill.priority, LOCK_WAIT).await?;
+            Admission::acquire(&refill.admission_lock, refill.priority, ADMISSION_WAIT).await?;
         waits.admission = Some(from.elapsed().as_secs_f64());
-        let admission = admission.context("the admission lock stayed taken")?;
+        let Some(admission) = admission else {
+            return Ok(Hold::Nothing("admission_busy"));
+        };
         self.runner
             .keep(Some([admission.share()?, ticks.try_clone()?]));
         let _kept = Kept(self.runner);
@@ -781,10 +795,11 @@ impl<'a, R: Runner> Worker<'a, R> {
                 break;
             }
             // A room is only as good as its ticket, and the locks have others waiting. A slice
-            // that is ready still goes out.
-            if work.from.elapsed() >= HOLD_MOST {
+            // that is ready still goes out, if the ledger still takes the ticket.
+            let elapsed = work.from.elapsed();
+            if elapsed >= HOLD_MOST {
                 why = "too_slow";
-                if next.ready.is_empty() {
+                if next.ready.is_empty() || elapsed >= TICKET_MOST {
                     break;
                 }
                 last = true;

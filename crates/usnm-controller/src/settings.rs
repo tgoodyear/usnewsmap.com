@@ -24,9 +24,8 @@ const UNALLOCATED: [&str; 11] = [
     "unit_pages_now",
 ];
 /// Settings for work only the tick knows how to refill.
-const TICK_ONLY: [&str; 6] = [
+const TICK_ONLY: [&str; 5] = [
     "native_hosts",
-    "gold_onboarding",
     "cohort",
     "cohorts",
     "reread_list",
@@ -40,6 +39,10 @@ const FEEDER_SLOTS: i64 = 4096;
 const MAX_GLOBAL_PENDING: i64 = 100_000;
 const DEFAULT_MAX_GLOBAL_PENDING: i64 = 1000;
 const MAX_TICK_PAGES: i64 = 6000;
+/// The longest a host step waits for the step lock.
+const MAX_STEP_LOCK_WAIT_SECS: u64 = 1200;
+/// New hosts that one gold run takes units for, unless its scope says otherwise.
+const GOLD_MAX_HOSTS: i64 = 10;
 
 /// The plan's configuration, as far as a refill needs it. The tick checks the rest.
 #[derive(Clone, Debug, Deserialize)]
@@ -77,6 +80,13 @@ pub struct Controller {
     pub lease_hours: i64,
     claim_languages: Option<Vec<String>>,
     server_status_url: Option<String>,
+    gold_onboarding: Option<Vec<GoldScope>>,
+}
+
+/// One scope of the gold onboarding, which stays the tick's.
+#[derive(Clone, Debug, Deserialize)]
+struct GoldScope {
+    max_hosts: Option<i64>,
 }
 
 fn ocr_app() -> String {
@@ -348,6 +358,13 @@ impl Settings {
                 && (2..=168).contains(&c.lease_hours),
             "the plan's configuration has a limit out of range"
         );
+        ensure!(
+            c.gold_onboarding
+                .iter()
+                .flatten()
+                .all(|scope| scope.max_hosts.is_none_or(|n| (1..=100).contains(&n))),
+            "gold_onboarding max_hosts is 1 to 100"
+        );
         let units = c.pages_per_unit.values().chain(c.unit_pages_now.values());
         let largest = units.copied().max().unwrap_or(1);
         ensure!(
@@ -443,7 +460,7 @@ impl Settings {
         );
         let step_lock_wait_secs = whole(&flags, "--step-lock-wait-secs")?.map(i64::unsigned_abs);
         ensure!(
-            step_lock_wait_secs.is_none_or(|secs| secs <= 300),
+            step_lock_wait_secs.is_none_or(|secs| secs <= MAX_STEP_LOCK_WAIT_SECS),
             "--step-lock-wait-secs is out of range"
         );
         let mut siblings = Vec::new();
@@ -530,6 +547,17 @@ impl Settings {
         })
     }
 
+    /// Room under the global caps that the worker leaves free for the tick's gold units. The tick
+    /// issues none at a full cap, and a worker that refills all the time would keep it full.
+    pub fn gold_room(&self) -> i64 {
+        self.controller
+            .gold_onboarding
+            .iter()
+            .flatten()
+            .map(|scope| scope.max_hosts.unwrap_or(GOLD_MAX_HOSTS))
+            .sum()
+    }
+
     /// Pages in one unit from a queue. `unit_pages_now` goes before what the plan began with.
     pub fn unit_pages(&self, queue: &str) -> usize {
         let c = &self.controller;
@@ -570,6 +598,114 @@ pub(crate) mod tests {
             &config.to_string(),
             &format!("{FLAGS}{more}"),
         )
+    }
+
+    /// A plan as the main one is set up. The names and paths are invented.
+    pub(crate) fn main_config() -> Value {
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        serde_json::json!({
+            "schema_version": 1, "source": "queue", "plan": "plan-main", "env": "test",
+            "account": "acct", "image": digest("a"),
+            "manifest": "snapshots/1/manifest.parquet", "scans_root": "/scans",
+            "manifests_root": "/manifests", "batch_size": 500, "max_pending": 1000,
+            "pages_per_host": 100, "push_command": ["push"], "step_command": ["step"],
+            "scan_stage": "/stage", "claim_queues": ["ocr-priority", "ocr-bulk"],
+            "claim_languages": ["eng"], "lease_hours": 36, "retire_settled": "confirm",
+            "pages_per_unit": {"ocr-bulk": 10, "ocr-priority": 3},
+            "unit_pages_now": {"ocr-bulk": 32}, "bundle_app_version": 106,
+            "gold_onboarding": [{"campaign": "campaign-1", "engine_base": digest("b"),
+                "interval_minutes": 60, "language": "eng", "max_hosts": 10, "profile": "eng"}],
+        })
+    }
+
+    pub(crate) const MAIN_FLAGS: &str = "--global-hard-cap 25000 --max-global-pending 24000 \
+        --other-app-budget 2500 --low-watermark 90000 --high-watermark 100000 --refill-cap 6000 \
+        --rest-journals --batch-submit --batch-spool-out --batch-collect --collect-parallel 8 \
+        --onprem-handoff claim --onprem-handoff collect --onprem-handoff export \
+        --dead-letter-failed --check-state-dir /state/one --check-state-dir /state/two \
+        --check-state-dir /state/three --step-lock-wait-secs 1200 --local-lock --ssh-reads \
+        --gold-refill-when-empty --backlog-refill-when-empty --claim-language yid \
+        --claim-language ita --claim-language pol --claim-language spa --max-journals 150000 \
+        --backlog-refill-under 12000 --batch-export --export-together --admission-wait-secs 1800 \
+        --archive-dir /archive --skip-truncated-scans --collect-group-jobs 100 \
+        --refill-first-under 3000 --collect-budget-secs 1200\n\
+        --refill-worker /var/lib/handover/plan-main.json\n";
+
+    pub(crate) fn main_settings(config: &Value) -> anyhow::Result<Settings> {
+        Settings::parse("plan-main", "usnm_ocr", &config.to_string(), MAIN_FLAGS)
+    }
+
+    /// The digest of the configuration as the tick loads it.
+    fn ticks_digest(config: &Value) -> String {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        const LOAD: &str = "from pathlib import Path; import batch_scheduler as b; \
+            print(b.digest(b.load_config(Path('/dev/stdin'))))";
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/scripts");
+        let mut python = Command::new("python3")
+            .args(["-c", LOAD])
+            .env("PYTHONPATH", scripts)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = python.stdin.take().unwrap();
+        stdin.write_all(config.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = python.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// The tick loads the same configuration, and keeps the same digest of it.
+    #[test]
+    fn the_main_plan_is_followed() {
+        let config = main_config();
+        let s = main_settings(&config).unwrap();
+        assert_eq!(s.digest, ticks_digest(&config));
+        assert_eq!((s.high(5), s.low(100_000)), (100_000, 90_000));
+        assert_eq!((s.global_cap(100_000), s.hard_cap), (24_000, Some(25_000)));
+        assert_eq!((s.journal_high, s.journal_low), (135_000, 127_500));
+        assert_eq!((s.refill_cap, s.step_lock_wait_secs), (6000, Some(1200)));
+        assert_eq!(
+            (s.unit_pages("ocr-bulk"), s.unit_pages("ocr-priority")),
+            (32, 3)
+        );
+        assert_eq!(
+            s.languages.as_ref().unwrap(),
+            &["eng", "yid", "ita", "pol", "spa"]
+        );
+        assert_eq!(s.siblings.len(), 3);
+
+        // Gold onboarding may come and go within the plan's life.
+        for (gold, room) in [
+            (Value::Null, 0),
+            (serde_json::json!([]), 0),
+            (
+                serde_json::json!([{"language": "eng"}, {"max_hosts": 25}]),
+                35,
+            ),
+        ] {
+            let mut other = config.clone();
+            other["gold_onboarding"] = gold;
+            let other = main_settings(&other).unwrap();
+            assert_eq!((other.gold_room(), &other.digest), (room, &s.digest));
+        }
+        for gold in [
+            serde_json::json!({"max_hosts": 1}),
+            serde_json::json!([{"max_hosts": 0}]),
+            serde_json::json!([{"max_hosts": 101}]),
+        ] {
+            let mut other = config.clone();
+            other["gold_onboarding"] = gold.clone();
+            assert!(main_settings(&other).is_err(), "{gold}");
+        }
     }
 
     #[test]
@@ -639,6 +775,7 @@ pub(crate) mod tests {
             "--low-watermark 1001",
             "--low-watermark 6 --high-watermark 5",
             "--check-state-dir here",
+            "--step-lock-wait-secs 1201",
         ] {
             assert!(settings(&config(), more).is_err(), "{more}");
         }
