@@ -11,6 +11,8 @@
 #                       usnm-priority-controller.OTHER, so a page another plan has claimed or
 #                       selected is never archived (#1713). held-archive.sh's own default only
 #                       finds the siblings of main's directory, so a plan's unit names them.
+#   --check-state-family  main's directory, so held-archive.sh also checks a plan that writes
+#                       its first state.json while the run lets its lock go.
 #
 #   held-archive-plan.sh --plan PLAN [--config-dir DIR] [--state-parent DIR] [--script FILE]
 #                        [--print-command]
@@ -19,7 +21,7 @@
 # --skip-if-idle, so a plan with nothing to archive pauses nothing (#2131). A plan that needs
 # others has them in CONFIG_DIR/boinc-held-archive.PLAN.flags, which replaces the defaults: one
 # or more arguments a line, split on spaces, nothing expanded, blank lines and lines starting
-# with # skipped. --config, --state-dir, --check-state-dir and --tool are this script's and are
+# with # skipped. --config, --state-dir, --check-state-dir, --check-state-family and --tool are this script's and are
 # refused there.
 #
 # main is refused: its archive is usnm-boinc-held-archive.service, whose flags are in that unit
@@ -73,7 +75,7 @@ if [ -e "$FLAGS_FILE" ] || [ -L "$FLAGS_FILE" ]; then
     IFS=' ' read -ra words <<< "$line"
     for word in ${words[@]+"${words[@]}"}; do
       case $word in
-        --config | --config=* | --state-dir | --state-dir=* | --check-state-dir | --check-state-dir=* | --tool | --tool=*)
+        --config | --config=* | --state-dir | --state-dir=* | --check-state-dir | --check-state-dir=* | --check-state-family | --check-state-family=* | --tool | --tool=*)
           die "$FLAGS_FILE sets ${word%%=*}, which the plan's name decides" ;;
       esac
       FLAGS+=("$word")
@@ -87,7 +89,7 @@ for dir in "$STATE_MAIN" "$STATE_MAIN".*; do
   [ -f "$dir/state.json" ] && CHECKS+=(--check-state-dir "$dir")
 done
 COMMAND=(/usr/bin/env bash "$SCRIPT" --config "$CONFIG" --state-dir "$STATE_DIR"
-  ${CHECKS[@]+"${CHECKS[@]}"} ${FLAGS[@]+"${FLAGS[@]}"})
+  ${CHECKS[@]+"${CHECKS[@]}"} --check-state-family "$STATE_MAIN" ${FLAGS[@]+"${FLAGS[@]}"})
 if $PRINT; then
   printf '%s\n' "${COMMAND[@]}"
   exit 0

@@ -140,8 +140,19 @@ jobs:
           tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/cargo-nextest" nextest --version | grep -F "cargo-nextest $NEXTEST_VERSION"
+      # One of these tests also writes the jobs that released-workers runs.
       - name: Workspace tests
-        run: cargo nextest run --workspace --locked --profile ci
+        run: |
+          export USNM_JOB_SET_DIR="$RUNNER_TEMP/released-worker-jobs"
+          rm -rf "$USNM_JOB_SET_DIR"
+          mkdir "$USNM_JOB_SET_DIR"
+          cargo nextest run --workspace --locked --profile ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: released-worker-jobs
+          path: ${{ runner.temp }}/released-worker-jobs
+          if-no-files-found: error
+          retention-days: 7
       # nextest does not run doctests.
       - name: Workspace doctests
         run: cargo test --doc --workspace --locked
@@ -181,6 +192,29 @@ jobs:
             python3 scripts/ci/rust-test-times.py "${reports[@]}" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  # The BOINC jobs this commit's exporter builds, run in the worker images volunteers have now
+  # (#2600): a job kind that a released worker refuses must not reach the queue.
+  released-workers:
+    name: new jobs in released BOINC workers
+    needs: [changes, rust]
+    if: needs.changes.outputs.rust == 'true'
+    # GitHub-hosted: Docker: runs the released worker images.
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: released-worker-jobs
+          path: released-worker-jobs
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: released-workers
+      - run: cargo build -p usnm-ocr-contract --example check_job_outputs --locked
+      - run: scripts/ci/released-workers.py --jobs released-worker-jobs --checker target/debug/examples/check_job_outputs
+
   # The OCR work queues in PostgreSQL + pgmq (#967): usnm-store's PgmqQueue against a real
   # database set up like the queue container (TLS 1.3, client certificates, setup.sql, the
   # role checks in test_roles.sql). USNM_TEST_PGMQ_REQUIRED fails the test if the fixture is missing.
@@ -204,6 +238,7 @@ jobs:
           echo "USNM_TEST_FETCH_DB=$(cat "$RUNNER_TEMP/queue/fetch-service.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_PRODUCER=$(cat "$RUNNER_TEMP/queue/fetch-producer.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_PUBLISHER=$(cat "$RUNNER_TEMP/queue/fetch-publisher.location")" >> "$GITHUB_ENV"
+          echo "USNM_TEST_CONTROLLER=$(cat "$RUNNER_TEMP/queue/controller-service.location")" >> "$GITHUB_ENV"
       - name: usnm-store's live queue test
         env:
           USNM_TEST_PGMQ_REQUIRED: '1'
@@ -218,6 +253,10 @@ jobs:
         env:
           USNM_TEST_FETCH_DB_REQUIRED: '1'
         run: cargo test -p usnm-ocr-worker --locked pg_fetch
+      - name: The BOINC controller's job table with live PostgreSQL
+        env:
+          USNM_TEST_CONTROLLER_REQUIRED: '1'
+        run: cargo test -p usnm-controller --locked pg_controller
       # The OCR-quality results database (#962) on the same image: schema, roles, the
       # loader's upserts and the ranking queries.
       - name: usnm_quality schema and roles
@@ -951,17 +990,19 @@ jobs:
       - contrib-images
       - ocr-worker-el9
       - ocr-worker-check
+      - released-workers
     # Skipped, like the other aggregates, when `changes` fails or never gets a runner: that
     # required check already blocks the merge, and this one would only repeat it (#1585).
     # Also skipped when none of the checks it classifies was selected: every child's `if:` reads
-    # one of these four outputs, so they are all skipped too and the gate would only confirm
+    # one of these five outputs, so they are all skipped too and the gate would only confirm
     # that, in a runner slot of its own. A skipped job satisfies the required check. It is
-    # skipped only when all four read exactly 'false': a missing or malformed output still runs
+    # skipped only when all five read exactly 'false': a missing or malformed output still runs
     # the gate, which rejects it below.
     if: >-
       always() && needs.changes.result == 'success'
       && !(needs.changes.outputs.contrib == 'false' && needs.changes.outputs.boinc_pages == 'false'
-      && needs.changes.outputs.ocr_worker == 'false' && needs.changes.outputs.ocr_dash == 'false')
+      && needs.changes.outputs.ocr_worker == 'false' && needs.changes.outputs.ocr_dash == 'false'
+      && needs.changes.outputs.rust == 'false')
     timeout-minutes: 10
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
@@ -972,6 +1013,7 @@ jobs:
           PAGES_REQUIRED: ${{ needs.changes.outputs.boinc_pages }}
           WORKER_REQUIRED: ${{ needs.changes.outputs.ocr_worker }}
           DASH_REQUIRED: ${{ needs.changes.outputs.ocr_dash }}
+          RUST_REQUIRED: ${{ needs.changes.outputs.rust }}
         run: |
           python3 - <<'PY'
           import json
@@ -981,7 +1023,8 @@ jobs:
           if needs.get("changes", {}).get("result") != "success":
               raise SystemExit("::error::changes must succeed before classifying worker/BOINC checks")
           flags = {}
-          for name in ("CONTRIB_REQUIRED", "PAGES_REQUIRED", "WORKER_REQUIRED", "DASH_REQUIRED"):
+          for name in ("CONTRIB_REQUIRED", "PAGES_REQUIRED", "WORKER_REQUIRED", "DASH_REQUIRED",
+                       "RUST_REQUIRED"):
               value = os.environ.get(name)
               if value not in ("true", "false"):
                   raise SystemExit(f"::error::{name} must be true or false, got {value!r}")
@@ -994,6 +1037,7 @@ jobs:
               "boinc-node-client", "contrib-images",
           ), flags["CONTRIB_REQUIRED"])
           required["boinc-pages"] = flags["PAGES_REQUIRED"]
+          required["released-workers"] = flags["RUST_REQUIRED"]
           required["ocr-worker-el9"] = flags["WORKER_REQUIRED"] or flags["DASH_REQUIRED"]
           required["ocr-worker-check"] = flags["WORKER_REQUIRED"] or (
               flags["DASH_REQUIRED"] and event != "pull_request"

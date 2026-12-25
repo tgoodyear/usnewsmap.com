@@ -8,7 +8,7 @@ import { readFileSync, readdirSync } from "node:fs";
 
 const dir = new URL("./languages/", import.meta.url);
 const files = readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
-const KNOWN = new Set(["by_paper", "confusions", "dir", "drop_examples", "equivalents", "glyph_font", "glyph_ligatures", "glyphs", "guidance", "guide_skip", "includes", "insert_chars", "intro", "key_notes", "labels", "links", "marks", "min_examples", "name", "notes", "question", "rules", "serve_last", "title", "unit"]);
+const KNOWN = new Set(["by_paper", "confusions", "dir", "drop_examples", "equivalents", "glyph_font", "glyph_ligatures", "glyphs", "guidance", "guide_skip", "includes", "insert_chars", "intro", "key_notes", "labels", "links", "marks", "min_examples", "name", "notes", "question", "rules", "serve_last", "title", "unit", "unlisted"]);
 // The period typefaces public/style.css bundles for letter keys, and public/app.js accepts in a key (KEY_FONTS there).
 const KEY_FONTS = ["UnifrakturMaguntia", "IM Fell English", "Noto Sans Cherokee"];
 const strings = (obj) => obj && typeof obj === "object" && !Array.isArray(obj) && Object.values(obj).every((v) => typeof v === "string" && v);
@@ -26,6 +26,11 @@ for (const file of files) {
     assert.ok(!("examples" in cfg), "examples are built by from_tap_data.py, not written here");
     for (const key of ["name", "title", "intro"]) assert.ok(typeof cfg[key] === "string" && cfg[key].trim(), `${key} is required`);
     if ("dir" in cfg) assert.equal(cfg.dir, "rtl");
+    if ("unlisted" in cfg) {
+      assert.equal(cfg.unlisted, true, "unlisted is true or absent");
+      const by = files.filter((f) => (JSON.parse(readFileSync(new URL(f, dir), "utf8")).includes || []).includes(code));
+      assert.deepEqual(by, [], "no other language includes a link-only one");
+    }
     for (const key of ["notes", "key_notes", "equivalents", "labels", "marks"]) if (key in cfg) assert.ok(strings(cfg[key]), `${key} maps letters to text`);
     // a key note is a short caption under one letter of the letter key and guide: plain text, no em dash
     for (const [g, note] of Object.entries(cfg.key_notes || {})) {

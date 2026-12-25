@@ -24,6 +24,11 @@ name = "usnm-ocr-contract-schema"
 path = "src/bin/usnm-ocr-contract-schema.rs"
 required-features = ["pipeline"]
 
+[[example]]
+name = "check_job_outputs"
+required-features = ["pipeline"]
+test = true
+
 [dependencies]
 usnm-core = { workspace = true, optional = true }
 usnm-overlay = { workspace = true, optional = true }
@@ -41,6 +46,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

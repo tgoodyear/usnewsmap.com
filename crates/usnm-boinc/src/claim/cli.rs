@@ -8,6 +8,36 @@ use usnm_state::{
     state::State,
 };
 
+/// How long `claim pull` waits for the `ocr-sync` lock. The controller's claim step holds the
+/// shared hand-off lock meanwhile, and another plan's step that needs that lock alone gives up
+/// after 100 s by default. The claim itself then takes about a minute (64 s at the 90th
+/// percentile, docs/boinc/server/host-locking-design.md), so the wait leaves room for it. A pull
+/// that gives up took nothing, and the next tick claims again.
+const PULL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The summary `claim pull` writes for the controller.
+fn pull_summary(
+    nonce: &str,
+    report: &crate::claim::Report,
+    claims: &[serde_json::Value],
+    sync_lock_busy: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "nonce": nonce,
+        "created_at": chrono::Utc::now().timestamp(),
+        "received": report.received,
+        "released": report.released,
+        "stale": report.stale,
+        "held": report.held,
+        "hidden": report.hidden,
+        "skipped": report.skipped,
+        "budget_spent": report.budget_spent,
+        "sync_lock_busy": sync_lock_busy,
+        "claims": claims,
+    })
+}
+
 #[derive(Subcommand)]
 // Parsed once per run; boxing the arguments would only add noise.
 #[allow(clippy::large_enum_variant)]
@@ -272,8 +302,19 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                 None => None,
             };
             // The lock keeps the ledger as it is while messages are judged against it.
-            let lock = usnm_ocr_local::boinc::Held::take(&state).await?;
             let mut report = x::Report::default();
+            let Some(lock) =
+                usnm_ocr_local::boinc::Held::take_within(&state, PULL_LOCK_WAIT).await?
+            else {
+                // No message was received: a summary with no claims lets the tick go on.
+                let body = pull_summary(&nonce, &report, &[], true);
+                crate::atomic(&summary, &serde_json::to_vec_pretty(&body)?)?;
+                eprintln!(
+                    "claimed nothing: another run still held the ocr-sync lock after {} s",
+                    PULL_LOCK_WAIT.as_secs()
+                );
+                return Ok(());
+            };
             let pulled = async {
                 let snapshot =
                     usnm_ocr_local::boinc::Snapshot::load(&state, reference.as_ref()).await?;
@@ -320,19 +361,7 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                     "lease_until": claim.lease_until,
                 }));
             }
-            let body = serde_json::json!({
-                "schema_version": 1,
-                "nonce": nonce,
-                "created_at": chrono::Utc::now().timestamp(),
-                "received": report.received,
-                "released": report.released,
-                "stale": report.stale,
-                "held": report.held,
-                "hidden": report.hidden,
-                "skipped": report.skipped,
-                "budget_spent": report.budget_spent,
-                "claims": claims,
-            });
+            let body = pull_summary(&nonce, &report, &claims, false);
             crate::atomic(&summary, &serde_json::to_vec_pretty(&body)?)?;
             eprintln!(
                 "claimed {}, sent back {}, deleted {} answered, deleted {} held, left {} hidden, of {} received",
@@ -762,7 +791,66 @@ async fn failed_record(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_renew_claim, parse_reread, parse_retire_claim};
+    use super::{
+        parse_renew_claim, parse_reread, parse_retire_claim, run, ClaimCommands, PULL_LOCK_WAIT,
+    };
+    use std::sync::Arc;
+    use usnm_state::{docs::FileDocs, state::State};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_that_finds_the_sync_lock_held_takes_nothing_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let url = |name: &str| {
+            std::fs::create_dir_all(path(name)).unwrap();
+            path(name).to_str().unwrap().to_string()
+        };
+        let state = State::new(Arc::new(FileDocs::open(path("state.json")).unwrap()));
+        state
+            .lock(
+                usnm_ocr_local::LOCK,
+                "ocr-sync-run",
+                chrono::Duration::minutes(15),
+            )
+            .await
+            .unwrap();
+        let queue_url = url("queue");
+        let queue = usnm_store::queue::open(&queue_url).unwrap();
+        queue.send("ocr-bulk", "a message").await.unwrap();
+        let started = tokio::time::Instant::now();
+        run(ClaimCommands::Pull {
+            queue_url,
+            out_url: url("out"),
+            curated_url: url("curated"),
+            reference_url: url("reference"),
+            manifest_version: "v1".into(),
+            queues: vec!["ocr-bulk".into()],
+            max: 10,
+            max_receives: None,
+            handoff_url: None,
+            lease_hours: 96,
+            languages: vec![],
+            out: path("claims"),
+            summary: path("claims.json"),
+            nonce: "abcdefgh12".into(),
+            state_file: Some(path("state.json")),
+            cosmos: None,
+        })
+        .await
+        .unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= PULL_LOCK_WAIT, "{waited:?}");
+        assert!(waited < PULL_LOCK_WAIT * 3 / 2, "{waited:?}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path("claims.json")).unwrap()).unwrap();
+        assert_eq!(body["nonce"], "abcdefgh12");
+        assert_eq!(body["sync_lock_busy"], true);
+        assert_eq!(body["budget_spent"], false);
+        assert_eq!(body["received"], 0);
+        assert_eq!(body["claims"], serde_json::json!([]));
+        // The message is still there, and not hidden, for the next pull.
+        assert_eq!(queue.peek("ocr-bulk", 32).await.unwrap(), ["a message"]);
+    }
 
     #[test]
     fn a_reread_is_a_doc_id_a_message_sha256_a_claimed_at_and_a_job() {

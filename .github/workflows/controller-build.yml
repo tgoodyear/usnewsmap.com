@@ -1,0 +1,64 @@
+name: controller-build
+
+# The BOINC controller's static binary, built by hand from the commit about to be deployed. The
+# controller host has no Rust toolchain. ci.yml tests the crate on every change to it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: controller-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: controller (static Linux binary)
+    # The on-prem usnm-rust runners (see the note at the top of ci.yml's jobs).
+    runs-on: [self-hosted, usnm-rust]
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: -D warnings
+      USNM_GIT_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the Rust version from rust-toolchain.toml
+        id: rust-toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable branch
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          targets: x86_64-unknown-linux-musl
+      # The on-prem runners keep a persistent CARGO_TARGET_DIR; GitHub's cache would only re-download it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
+      - name: Install musl linker
+        run: |
+          for attempt in 1 2 3; do
+            sudo apt-get -o Acquire::Retries=3 update -q \
+              && sudo apt-get -o Acquire::Retries=3 install -y -q musl-tools && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep $((attempt * 10))
+          done
+      - name: Build the controller only
+        run: cargo build --locked --release -p usnm-controller --target x86_64-unknown-linux-musl
+      - name: Record artifact identity
+        run: |
+          mkdir controller-artifact
+          cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/usnm-controller" controller-artifact/
+          cd controller-artifact
+          # Static: the host's C library may be older than the runner's.
+          file usnm-controller | grep -E 'statically linked|static-pie linked'
+          sha256sum usnm-controller > SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
+          ./usnm-controller --help >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: usnm-controller-linux-x86_64
+          path: controller-artifact/
+          retention-days: 7
+          if-no-files-found: error

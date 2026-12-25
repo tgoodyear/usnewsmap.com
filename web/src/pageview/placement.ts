@@ -92,18 +92,19 @@ export function hasWordBoxes(layout: Pick<PageLayout, "granularity">): boolean {
 /**
  * Every word of the page in reading order (lines as given, words left to right), placed. When the
  * boxes are coarser than words, each line is placed once, its words joined with spaces, in the
- * line's rect: words that share a rect would otherwise be drawn on top of each other.
+ * line's rect: words that share a rect would otherwise be drawn on top of each other. Lines that
+ * all have their block's rect share its height equally, for the same reason.
  */
 export function placeWords(layout: PageLayout, measure: Measure = roughMeasure): PlacedWord[] {
   const out: PlacedWord[] = [];
   const { width, height } = layout;
   if (!(width > 0) || !(height > 0)) return out;
   if (!hasWordBoxes(layout)) {
-    for (const line of layout.lines) {
-      if (line.words.length === 0) continue;
+    const lines = layout.lines.filter((line) => line.words.length > 0);
+    for (const { line, rect } of ownStrips(lines)) {
       const text = line.words.map((w) => w.t).join(" ");
-      const box = percentBox(line.rect, width, height);
-      const font = fontCqw(line.rect[3], width);
+      const box = percentBox(rect, width, height);
+      const font = fontCqw(rect[3], width);
       const confs = line.words.map((w) => w.c).filter((c): c is number => typeof c === "number");
       out.push({
         index: out.length,
@@ -121,6 +122,25 @@ export function placeWords(layout: PageLayout, measure: Measure = roughMeasure):
     for (const word of line.words) {
       out.push(placeWord(layout, line, word, out.length, measure));
     }
+  }
+  return out;
+}
+
+/** Each line with its rect, or with its strip of the rect when a run of its block's lines share one. */
+function ownStrips(lines: LayoutLine[]): { line: LayoutLine; rect: LayoutRect }[] {
+  const out: { line: LayoutLine; rect: LayoutRect }[] = [];
+  for (let start = 0; start < lines.length;) {
+    const first = lines[start]!;
+    let end = start + 1;
+    while (end < lines.length && lines[end]!.b === first.b && lines[end]!.rect.every((v, i) => v === first.rect[i])) {
+      end += 1;
+    }
+    const [x, y, w, h] = first.rect;
+    const strip = h / (end - start);
+    for (let i = start; i < end; i += 1) {
+      out.push({ line: lines[i]!, rect: [x, y + (i - start) * strip, w, strip] });
+    }
+    start = end;
   }
   return out;
 }

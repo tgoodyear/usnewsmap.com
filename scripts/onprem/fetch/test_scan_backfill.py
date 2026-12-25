@@ -163,6 +163,19 @@ class BackfillTest(unittest.TestCase):
         _, copies, _ = self.run_backfill()
         self.assertEqual(copies, [])
 
+    def test_a_hard_link_to_the_scan_is_counted_and_not_a_copy(self):
+        meta = {"bytes": 10, "sha256": SHA}
+        buffer = self.put("cold/ocr-scans/buffer/b/1.jp2", meta=meta)
+        keep = self.put("cold/ocr-scans/keep/b/1.jp2", meta=meta)
+        os.remove(keep)
+        os.link(buffer, keep)
+        # The same bytes in a file of their own are still a copy.
+        self.put("tank/handoff-scans/keep/b/1.jp2", meta=meta)
+        scans, copies, report = self.run_backfill()
+        self.assertEqual([(r[2], r[3]) for r in scans], [("ocr-scans", "keep/b/1.jp2")])
+        self.assertEqual([(r[1], r[2]) for r in copies], [("handoff-scans", "keep/b/1.jp2")])
+        self.assertEqual((report["hard_link"], report["copies"]), (1, 1))
+
     def test_a_store_must_be_named_and_absolute(self):
         for bad in ["ocr-scans", "Bad=/x", "ocr-scans=relative"]:
             with self.subTest(bad=bad):

@@ -15,10 +15,10 @@ const CHECKS: [&str; 7] = [
     "controller_tick",
     "collection",
 ];
-/// Opt-in checks (#1462, #1698, #1715, #1898, #2118, #2508, and the BOINC database's backups and replica): each appears
+/// Opt-in checks (#1462, #1698, #1715, #1898, #2118, #2508, #2052, and the BOINC database's backups and replica): each appears
 /// at most once, and no other code is accepted. Deploy a dashboard that knows a code before an
 /// evaluator config turns it on.
-const OPTIONAL_CHECKS: [&str; 13] = [
+const OPTIONAL_CHECKS: [&str; 14] = [
     "feeder_allocation",
     "general_admission",
     "controller_cap",
@@ -32,6 +32,7 @@ const OPTIONAL_CHECKS: [&str; 13] = [
     "handoff_r2_copy",
     "main_timer_stopped",
     "server_root_disk",
+    "archive_timer_stopped",
 ];
 const MAX_BYTES: u64 = 65536;
 /// feed_collect's own-client limit: a shortage check can't exclude more hosts than that.
@@ -465,6 +466,24 @@ mod tests {
         let disk = view.checks.last().unwrap();
         assert_eq!(disk.reason.as_deref(), Some("root_disk_low"));
         assert_eq!((disk.free_gb, disk.threshold_gb), (Some(12.3), Some(50.0)));
+        value["checks"].as_array_mut().unwrap().push(check);
+        assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
+    }
+
+    #[test]
+    fn the_archive_timer_stopped_check_is_accepted_once() {
+        let now = Utc::now();
+        let mut value = document(now.timestamp());
+        let check = json!({
+            "code": "archive_timer_stopped", "state": "firing", "duration_s": 600, "threshold_s": 600,
+            "reason": "archive_timer_stopped", "seconds": 22200, "enabled": 5, "stopped": 2
+        });
+        value["checks"].as_array_mut().unwrap().push(check.clone());
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        assert_eq!(view.checks.len(), CHECKS.len() + 1);
+        let stopped = view.checks.last().unwrap();
+        assert_eq!(stopped.reason.as_deref(), Some("archive_timer_stopped"));
+        assert_eq!(stopped.seconds, Some(22200.0));
         value["checks"].as_array_mut().unwrap().push(check);
         assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
     }

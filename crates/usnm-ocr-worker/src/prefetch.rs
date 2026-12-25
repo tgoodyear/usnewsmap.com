@@ -40,6 +40,15 @@
 //! mirror's with source `queue` (`fetched_queue`), and removes the staged
 //! file once the scan and its sidecar are written.
 //!
+//! **The scan inventory** ([`Options::inventory`], off by default; #2351): a
+//! page with no scan on disk is asked for only after the inventory says so
+//! (`begin_request`), whichever source would serve it. One it holds in another
+//! store, knows as fetched or lost, or has a live request for is left alone and
+//! counted in the status's `inventory_refused`. Each scan written is recorded
+//! and its request settled; a scan found on disk that the inventory doesn't
+//! hold is recorded from its sidecar (`inventory_recorded`). A database that
+//! can't be reached stops the run, so nothing is fetched unrecorded.
+//!
 //! **LoC's bucket** ([`crate::loc::bucket`], off unless the client is given
 //! it): LoC's own S3 copy of the batches it holds, asked before
 //! `tile.loc.gov` for the bag manifest and the METS (inside the client) and
@@ -133,14 +142,17 @@ use crate::loc::{issue_id, FetchError, ImageSize, LocClient, Scan, ScanFormat, U
 
 mod cooling;
 mod estimate;
+mod inventory;
 mod layout;
 mod select;
 
 use cooling::{Check, Cooling};
+use inventory::Asked;
 use layout::{last_fetched, lock, there, write_atomic, Elsewhere, Lines};
 
 pub use cooling::ItemError;
 pub use estimate::{estimate, Estimate};
+pub use inventory::Inventory;
 pub use layout::{
     consumed_path, dir_scan_bytes, formats, matches_sidecar, page_path, read_index, scan_path,
     sidecar_path, tag, Sidecar,
@@ -211,6 +223,9 @@ pub struct Options {
     /// Hand full-size JP2s that only LoC has to the fetch queue (#1413)
     /// instead of asking LoC's storage service for them; none by default.
     pub queue: Option<QueueHandoff>,
+    /// Ask the scan inventory (#2351) before asking anyone for a page, and
+    /// record each scan in it; none by default. Full-size scans only.
+    pub inventory: Option<Arc<Inventory>>,
 }
 
 /// Handing JP2s to the fetch queue (#1413). A page the batch places, whose
@@ -419,6 +434,7 @@ impl Default for Options {
             awardees: Vec::new(),
             no_loc_prefixes: Vec::new(),
             queue: None,
+            inventory: None,
         }
     }
 }
@@ -503,6 +519,14 @@ pub struct Status {
     /// in `finished`, not as failures.
     #[serde(default)]
     pub kept_unverified: u64,
+    /// Pages the scan inventory said not to ask for ([`Options::inventory`]):
+    /// held in another store, fetched before, lost, or being fetched. Counted
+    /// in `finished`, not as failures.
+    #[serde(default)]
+    pub inventory_refused: u64,
+    /// Scans found on disk that the inventory didn't hold, recorded by this run.
+    #[serde(default)]
+    pub inventory_recorded: u64,
     pub bytes_fetched: u64,
     /// This run's pages on disk: already there plus fetched.
     pub bytes_on_disk: u64,
@@ -571,6 +595,8 @@ struct Counts {
     queued_for_fetch: AtomicU64,
     fetched_queue: AtomicU64,
     kept_unverified: AtomicU64,
+    inventory_refused: AtomicU64,
+    inventory_recorded: AtomicU64,
     source_truncated: AtomicU64,
 }
 
@@ -646,6 +672,8 @@ impl Run {
         s.fetched_queue = c.fetched_queue.load(Ordering::SeqCst);
         s.source_truncated = c.source_truncated.load(Ordering::SeqCst);
         s.kept_unverified = c.kept_unverified.load(Ordering::SeqCst);
+        s.inventory_refused = c.inventory_refused.load(Ordering::SeqCst);
+        s.inventory_recorded = c.inventory_recorded.load(Ordering::SeqCst);
         (s.issues_cooling, s.issues_item_permanent) = self.cooling.counts();
         s.bytes_fetched = c.bytes_fetched.load(Ordering::SeqCst);
         s.fetched_jp2 = c.fetched_jp2.load(Ordering::SeqCst);
@@ -722,6 +750,8 @@ impl Run {
             queued_for_fetch = s.queued_for_fetch,
             source_truncated = s.source_truncated,
             kept_unverified = s.kept_unverified,
+            inventory_refused = s.inventory_refused,
+            inventory_recorded = s.inventory_recorded,
             issues_cooling = s.issues_cooling,
             bytes_fetched = s.bytes_fetched,
             bytes_on_disk = s.bytes_on_disk,
@@ -1043,7 +1073,8 @@ impl Run {
             Set::Buffer => self.opts.buffer_size,
         };
         let c = &self.counts;
-        if let Some(n) = there(&self.opts.out, &row, size).await {
+        if let Some((n, scan)) = there(&self.opts.out, &row, size).await {
+            self.record_found(&row, scan).await?;
             c.already_there.fetch_add(1, Ordering::SeqCst);
             match set {
                 Set::Keep => c.keep_bytes.fetch_add(n, Ordering::SeqCst),
@@ -1057,6 +1088,7 @@ impl Run {
         match layout::elsewhere(&self.opts.out, &row, size).await {
             Elsewhere::Nothing => {}
             Elsewhere::OtherSet(n, from) => {
+                self.record_found(&row, from.clone()).await?;
                 // A buffer page the manifest now keeps: its keep copy, from
                 // the bytes on disk, so the keep set (and its archive) has it.
                 if set == Set::Keep {
@@ -1076,6 +1108,7 @@ impl Run {
                         );
                         return Ok(Outcome::Done);
                     }
+                    self.record_found(&row, to).await?;
                 }
                 c.already_there.fetch_add(1, Ordering::SeqCst);
                 match set {
@@ -1100,7 +1133,6 @@ impl Run {
                 return Ok(Outcome::Done);
             }
         }
-        let t = tag(size);
         // LoC's JP2 is cut short, as an earlier run found: the same bytes
         // again, so LoC isn't asked.
         let listed = (row.doc_id.clone(), row.batch.clone(), row.batch_version);
@@ -1125,21 +1157,102 @@ impl Run {
             );
             return Ok(Outcome::Done);
         }
+        // Nor does a page the inventory has or is waiting for need any room.
+        // Its request is taken only after the wait.
+        if let (Set::Buffer, Some(i)) = (set, &self.opts.inventory) {
+            if i.taken(&row.doc_id).await? {
+                return Ok(self.refused(&row.doc_id, "held or in_flight"));
+            }
+        }
         // Only a page that needs fetching waits for room in the buffer.
         if set == Set::Buffer && !self.wait_for_buffer().await {
             return Ok(Outcome::Left);
         }
-        match self.fetch(&row, &key, size).await {
+        let Some(inventory) = self.opts.inventory.clone() else {
+            return Ok(self.take(row, &key, size).await?.0);
+        };
+        let attempt = match inventory.begin(&row.doc_id, &row.batch).await? {
+            Asked::Go(attempt) => attempt,
+            Asked::No(why) => return Ok(self.refused(&row.doc_id, &why)),
+        };
+        let doc_id = row.doc_id.clone();
+        let (outcome, taken) = match self.take(row.clone(), &key, size).await {
+            Ok(t) => t,
+            Err(e) => {
+                // The run stops on this error. The scan may be written already
+                // (a full disk can fail the lines after it): then it is recorded.
+                let settled = async {
+                    if let Some((_, scan)) = there(&self.opts.out, &row, size).await {
+                        self.record_found(&row, scan).await?;
+                        return inventory.finish(&doc_id, &attempt, None).await;
+                    }
+                    let why = short(&format!("{e:#}"));
+                    inventory.finish(&doc_id, &attempt, Some(&why)).await
+                };
+                if let Err(e) = settled.await {
+                    tracing::warn!(doc_id, error = format!("{e:#}"), "request not settled");
+                }
+                return Err(e);
+            }
+        };
+        match taken {
+            Taken::Scan(path, side, source) => {
+                inventory
+                    .record(&self.opts.out, &path, &side, &source)
+                    .await?;
+                inventory.finish(&doc_id, &attempt, None).await?;
+            }
+            Taken::Nothing(why) => {
+                inventory
+                    .finish(&doc_id, &attempt, Some(&short(&why)))
+                    .await?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// A page left alone because the inventory said so.
+    fn refused(&self, doc_id: &str, why: &str) -> Outcome {
+        self.counts.inventory_refused.fetch_add(1, Ordering::SeqCst);
+        tracing::info!(doc_id, why, "not asked for: the scan inventory");
+        Outcome::Done
+    }
+
+    /// Have the inventory hold a scan found on disk, when there is one.
+    async fn record_found(&self, row: &ManifestRow, scan: PathBuf) -> anyhow::Result<()> {
+        if let Some(i) = &self.opts.inventory {
+            if i.record_found(&self.opts.out, scan, &row.doc_id).await? {
+                self.counts
+                    .inventory_recorded
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch one page with no scan on disk and write what comes: how the page
+    /// ended, and its scan or why there is none.
+    async fn take(
+        &self,
+        row: ManifestRow,
+        key: &PageKey,
+        size: ImageSize,
+    ) -> anyhow::Result<(Outcome, Taken)> {
+        let set = set_of(&row);
+        let c = &self.counts;
+        let t = tag(size);
+        let nothing = |why: &str| Taken::Nothing(why.to_owned());
+        match self.fetch(&row, key, size).await {
             // An issue cooling off says nothing new about loc.gov, so the
             // run of failures is left as is.
-            Fetched::Skip(check, why) => self.skip(row, &t, check, why),
+            Fetched::Skip(check, why) => Ok((self.skip(row, &t, check, why)?, nothing(why))),
             // Not a failure and nothing about LoC: no failure line, no
             // cool-off, and the run of failures is left as is. With no scan
             // on disk, a later run takes it again.
             Fetched::NeedsLoc(why) => {
                 c.deferred_needs_loc.fetch_add(1, Ordering::SeqCst);
                 tracing::info!(doc_id = row.doc_id, why, "deferred: needs LoC");
-                Ok(Outcome::Done)
+                Ok((Outcome::Done, nothing(why)))
             }
             // The same: the fetch queue asks LoC, inside its own budget.
             Fetched::Queued => {
@@ -1148,7 +1261,7 @@ impl Run {
                     doc_id = row.doc_id,
                     "left for a later run: its JP2 was asked of the fetch queue"
                 );
-                Ok(Outcome::Done)
+                Ok((Outcome::Done, nothing("asked of the fetch queue")))
             }
             Fetched::Scan(scan, route, via) => {
                 if scan.format == ScanFormat::Jp2 {
@@ -1159,7 +1272,7 @@ impl Run {
                             self.streak_ok();
                             self.cooling.clear(&route)?;
                         }
-                        return Ok(Outcome::Done);
+                        return Ok((Outcome::Done, Taken::Nothing(reason)));
                     }
                 }
                 let path = scan_path(&self.opts.out, &row, size, scan.format);
@@ -1239,14 +1352,18 @@ impl Run {
                     self.streak_ok();
                     self.cooling.clear(&route)?;
                 }
-                Ok(Outcome::Done)
+                let source = match via {
+                    Via::Mirror(hit) => hit.url,
+                    Via::Storage | Via::ItemApi => side.loc_url.clone(),
+                };
+                Ok((Outcome::Done, Taken::Scan(path, Box::new(side), source)))
             }
             // A no-LoC run asks LoC for nothing while the budget is slowed:
             // the page is left for a later run, as one only LoC has.
             Fetched::Failed(FetchError::Slowed(msg), _) => {
                 c.deferred_needs_loc.fetch_add(1, Ordering::SeqCst);
                 tracing::info!(doc_id = row.doc_id, why = msg, "deferred: needs LoC");
-                Ok(Outcome::Done)
+                Ok((Outcome::Done, Taken::Nothing(msg)))
             }
             Fetched::Failed(FetchError::Item(msg), route) => {
                 tracing::warn!(
@@ -1259,7 +1376,7 @@ impl Run {
                 let lccn = row.lccn.clone();
                 let outcome = self.skip(row, &t, check, &msg)?;
                 self.streak_fail(&lccn, &msg);
-                Ok(outcome)
+                Ok((outcome, Taken::Nothing(msg)))
             }
             Fetched::Failed(e, _) => {
                 let (kind, msg) = match &e {
@@ -1271,7 +1388,7 @@ impl Run {
                 self.failures[&t].push(&Failure {
                     doc_id: row.doc_id.clone(),
                     kind: kind.into(),
-                    error: msg.chars().take(MAX_FAILURE_CHARS).collect(),
+                    error: short(&msg),
                     at: now_rfc3339(),
                 })?;
                 if kind == "permanent" {
@@ -1280,10 +1397,23 @@ impl Run {
                     c.failed_transient.fetch_add(1, Ordering::SeqCst);
                 }
                 self.streak_fail(&row.lccn, &msg);
-                Ok(Outcome::Done)
+                Ok((Outcome::Done, Taken::Nothing(msg)))
             }
         }
     }
+}
+
+/// What [`Run::take`] left on disk for a page.
+enum Taken {
+    /// Its scan and sidecar, and the URL its bytes came from.
+    Scan(PathBuf, Box<Sidecar>, String),
+    /// Nothing, and why.
+    Nothing(String),
+}
+
+/// An error at the length a failure line keeps.
+fn short(error: &str) -> String {
+    error.chars().take(MAX_FAILURE_CHARS).collect()
 }
 
 /// What [`Run::fetch`] got for a page.
@@ -1465,6 +1595,21 @@ pub async fn run(
         .clone()
         .unwrap_or_else(|| opts.out.join(".prefetch.lock"));
     let _lock = lock(&lock_path)?;
+    if let Some(i) = &opts.inventory {
+        // The inventory has one scan a page, and a scaled one would stand in
+        // for the full scan for good.
+        anyhow::ensure!(
+            opts.size == ImageSize::Full && opts.buffer_size == ImageSize::Full,
+            "the scan inventory takes full-size scans only"
+        );
+        // A page handed to the fetch queue is still being fetched when the run
+        // is done with it, and nothing keeps its request until it lands.
+        anyhow::ensure!(
+            opts.queue.is_none(),
+            "the scan inventory can't be used with the fetch queue yet"
+        );
+        i.check().await?;
+    }
     let bytes = tokio::fs::read(&opts.manifest)
         .await
         .with_context(|| format!("reading {}", opts.manifest.display()))?;

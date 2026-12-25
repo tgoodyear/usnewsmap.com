@@ -1547,6 +1547,25 @@ test("includes are read safely, and a language is folded into one other only", a
   assert.deepEqual(units.map((r) => [r.code, r.unit, r.tasks]), [["aa", "lines", 0], ["bb", undefined, 0]]);
 });
 
+test("an unlisted language is off the home list, and its page still works", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
+  const lang = (code, cfg) => db.prepare("INSERT INTO languages (code, config) VALUES (?, ?)").run(code, JSON.stringify({ name: code, ...cfg }));
+  lang("yi", {});
+  lang("yi-expert", { unlisted: true });
+  lang("sr", { unlisted: "yes" }); // only true hides a language
+  const task = (id, l) => db.prepare("INSERT INTO tasks (id, lang, set_name, body) VALUES (?, ?, 's', ?)").run(id, l, JSON.stringify({ page: "sn1/1900-01-01/ed-1/seq-1" }));
+  task("yi/s/1", "yi");
+  task("yi-expert/s/1", "yi-expert");
+  const token = await signSession(env.SESSION_KEY, "c1");
+  const get = (path) => worker.fetch(new Request("https://check.usnewsmap.com" + path, { headers: { authorization: "Bearer " + token } }), { ...env, DB: d1(db) }, {});
+  assert.deepEqual((await (await get("/api/languages")).json()).map((r) => [r.code, r.tasks]), [["sr", 0], ["yi", 1]]);
+  assert.equal((await (await get("/api/languages/yi-expert")).json()).unlisted, true);
+  assert.equal((await (await get("/api/next?lang=yi-expert")).json()).task.id, "yi-expert/s/1");
+  assert.equal((await (await get("/api/next?mix=1&lang=yi&skip=yi/s/1")).json()).task, null, "its words are never served on another language's page");
+});
+
 test("PUT /admin/languages with create=only inserts a missing language and never replaces one that exists", async () => {
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(":memory:");

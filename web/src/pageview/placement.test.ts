@@ -95,6 +95,26 @@ describe("placeWords", () => {
     expect(placed[1]!.conf).toBeNull();
   });
 
+  it("gives lines that share their block's rect a strip of it each", () => {
+    const rect: [number, number, number, number] = [500, 700, 2000, 1400];
+    const line = (b: number, l: number, t: string) => ({
+      b,
+      l,
+      rect,
+      words: t ? [{ i: 0, t, rect, c: null }] : [],
+    });
+    const placed = placeWords({
+      ...layout,
+      granularity: "block",
+      // An empty line takes no strip, and another block with the same rect starts again.
+      lines: [line(1, 0, "one"), line(1, 1, ""), line(1, 2, "two"), line(2, 0, "three")],
+    });
+    expect(placed.map((w) => w.text)).toEqual(["one", "two", "three"]);
+    [10, 20, 10].forEach((top, i) => expect(placed[i]!.top).toBeCloseTo(top));
+    [10, 10, 20].forEach((height, i) => expect(placed[i]!.height).toBeCloseTo(height));
+    expect(placed[0]!.fontCqw).toBeCloseTo(fontCqw(700, 5000));
+  });
+
   it("returns nothing for a page without a size", () => {
     expect(placeWords({ ...layout, width: 0 })).toEqual([]);
   });

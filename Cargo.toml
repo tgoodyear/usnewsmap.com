@@ -4,6 +4,7 @@ members = [
     "crates/usnm-alto",
     "crates/usnm-boinc",
     "crates/usnm-congress",
+    "crates/usnm-controller",
     "crates/usnm-core",
     "crates/usnm-corpus-signals",
     "crates/usnm-glyphs",

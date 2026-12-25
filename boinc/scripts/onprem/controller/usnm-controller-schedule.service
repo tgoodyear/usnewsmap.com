@@ -1,0 +1,21 @@
+[Unit]
+Description=BOINC controller: the scheduler (reads BOINC's counts, writes the job table)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/usnm/controller-service/location
+
+[Service]
+# Reads the public status page and writes usnm_controller's rows. It holds no lease or lock, so it
+# may be stopped at any time.
+ExecStart=/usr/local/bin/usnm-controller schedule --database-file /etc/usnm/controller-service/location --config /etc/usnm/boinc-controller.json
+Restart=on-failure
+RestartSec=15
+Nice=10
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

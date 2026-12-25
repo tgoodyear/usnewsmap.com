@@ -54,6 +54,10 @@ pub enum Reason {
     /// on a host that is golded for it (`Provenance::parent_platform` names the original
     /// platform). The deadline is the parent's.
     PlatformReroute,
+    /// The job id hashes the exact score, which no deployed worker accepts (#2600): the child,
+    /// whose id hashes the legacy score as every retry's does, reads the page with the parent's
+    /// settings.
+    ExactIdentity,
 }
 
 impl Reason {
@@ -62,6 +66,7 @@ impl Reason {
             Reason::SlowClass => "slow-class",
             Reason::SegfaultOnce => "segfault-once",
             Reason::PlatformReroute => "platform-reroute",
+            Reason::ExactIdentity => "exact-identity",
         }
     }
 }
@@ -73,7 +78,10 @@ impl std::str::FromStr for Reason {
             "slow-class" => Ok(Reason::SlowClass),
             "segfault-once" => Ok(Reason::SegfaultOnce),
             "platform-reroute" => Ok(Reason::PlatformReroute),
-            _ => anyhow::bail!("a retry reason is slow-class, segfault-once or platform-reroute"),
+            "exact-identity" => Ok(Reason::ExactIdentity),
+            _ => anyhow::bail!(
+                "a retry reason is slow-class, segfault-once, platform-reroute or exact-identity"
+            ),
         }
     }
 }
@@ -573,6 +581,7 @@ pub async fn prepare(
             ledger: Some(LedgerRow::from_queued(&next)),
             bundle: None,
             unbundled: None,
+            left_bundle: None,
             held: None,
             origin: None,
             engine_failure: None,
@@ -784,6 +793,7 @@ mod tests {
             ledger: None,
             bundle: None,
             unbundled: None,
+            left_bundle: None,
             held: None,
             origin: None,
             engine_failure: None,
@@ -1500,6 +1510,7 @@ mod tests {
             ledger: None,
             bundle: None,
             unbundled: None,
+            left_bundle: None,
             held: None,
             origin: None,
             engine_failure: None,

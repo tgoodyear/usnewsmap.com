@@ -226,6 +226,12 @@ ARCHIVE_UNIT_GLOBS = ("usnm-boinc-held-archive*.service", "usnm-held-archive-*.s
 PAUSE_UNIT = re.compile(r"[A-Za-z0-9@_.:-]{1,200}\.service")
 ARCHIVE_UNIT = re.compile(r"usnm-(?:boinc-held-archive|held-archive-)[A-Za-z0-9@_.-]*\.service")
 MAX_ARCHIVE_RUNS = 16
+# The archive timers (#2052), reported with --archive-timer-state: the main plan's, each plan's
+# template instance and the older per-plan units. systemctl list-unit-files leaves out the enabled
+# instances of a template, so the enabled ones are read from the links `systemctl enable` makes.
+TIMER_WANTS = Path("/etc/systemd/system/timers.target.wants")
+ARCHIVE_TIMER = re.compile(r"usnm-boinc-held-archive[A-Za-z0-9@_.-]*\.timer")
+MAX_ARCHIVE_TIMERS = 64
 
 
 def failure_reason(error):
@@ -598,6 +604,20 @@ def error_timer_active(document, now):
     return None
 
 
+def error_archive_timers(document, now):
+    """The archive_timers of a fresh controller no_recent_controller_tick envelope (#2052), else None.
+    A pause that stops the archive timers stops the ticks too."""
+    try:
+        if (document.get("source") == "controller" and document.get("error") == NO_RECENT_TICK
+                and type(document.get("observed_at")) is int
+                and 0 <= now - document["observed_at"] <= MAX_AGE):
+            validate_archive_timers(document["archive_timers"], now)
+            return document["archive_timers"]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return None
+
+
 def valid(document, now, kind):
     if document.get("error"):
         if kind == "client" and document["error"] in SOURCE_UNKNOWN_REASONS:
@@ -617,6 +637,8 @@ def valid(document, now, kind):
             validate_archive_runs(document["archive_runs"], now)
         if "timer_active" in document and type(document["timer_active"]) is not bool:
             raise ValueError("invalid timer state")
+        if "archive_timers" in document:
+            validate_archive_timers(document["archive_timers"], now)
     if kind == "dbbackup":
         validate_dbbackup(document, now)
     if kind == "backlog":
@@ -1785,6 +1807,38 @@ def timer_active(unit):
     return status["ActiveState"] == "active"
 
 
+def archive_timers():
+    """The enabled held-page archive timers (#2052): how many there are, how many are not active, and
+    since when the one stopped longest has been, in Unix seconds (None when all are active). A timer
+    that has not been active since boot counts from boot. Counts and a time only: no unit name
+    leaves the host."""
+    names = sorted(link.name for link in TIMER_WANTS.iterdir() if ARCHIVE_TIMER.fullmatch(link.name))
+    if len(names) > MAX_ARCHIVE_TIMERS:
+        raise ValueError("too many archive timers")
+    stopped = []
+    for name in names:
+        status = dict(line.split("=", 1) for line in run(
+            ["systemctl", "show", name, "-p", "ActiveState", "-p", "InactiveEnterTimestampMonotonic"]
+        ).decode().splitlines() if "=" in line)
+        if not status.get("ActiveState"):
+            raise ValueError("no timer state")
+        if status["ActiveState"] != "active":
+            left = int(status.get("InactiveEnterTimestampMonotonic") or 0) / 1e6
+            stopped.append(int(time.time() - max(0, time.clock_gettime(time.CLOCK_MONOTONIC) - left)))
+    return {"enabled": len(names), "stopped": len(stopped), "stopped_since": min(stopped, default=None)}
+
+
+def validate_archive_timers(record, now):
+    if not isinstance(record, dict) or set(record) != {"enabled", "stopped", "stopped_since"}:
+        raise ValueError("invalid archive timers")
+    if not natural(record["stopped"]) <= natural(record["enabled"]) <= MAX_ARCHIVE_TIMERS:
+        raise ValueError("invalid archive timer count")
+    if (record["stopped"] == 0) != (record["stopped_since"] is None):
+        raise ValueError("invalid archive timer stop")
+    if record["stopped_since"] is not None and natural(record["stopped_since"]) > now:
+        raise ValueError("future archive timer stop")
+
+
 def paused_by(maintenance, unit=None):
     """What pauses the controller on purpose, else None: the first maintenance unit that is running,
     or ended under 15 minutes ago; a per-plan held-archive unit (usnm-boinc-held-archive@<plan>) in
@@ -2580,6 +2634,11 @@ def collect(config):
     timer_check = config.get("main_timer_stopped", False)
     if type(timer_check) is not bool:
         raise ValueError("main_timer_stopped must be true or false")
+    # Opt-in (#2052): an enabled archive timer left stopped, from the controller source's
+    # archive_timers (--archive-timer-state). Set it only once the dashboard accepts the check.
+    archive_timer_check = config.get("archive_timer_stopped", False)
+    if type(archive_timer_check) is not bool:
+        raise ValueError("archive_timer_stopped must be true or false")
     # Opt-in (#2508): free space on the server's root filesystem, from the server source's
     # root_disk record (--root-disk). Set it only once the dashboard accepts the check.
     disk_check = config.get("server_root_disk", False)
@@ -2763,6 +2822,11 @@ def collect(config):
             "timer_active": active,
             "unsent": sum(unit["unsent"] for unit in documents["server"]["units"] if unit["app"] == "usnm_ocr")
             if "server" in documents else None}
+    if archive_timer_check:
+        # None when the source does not report it, or is down for more than a missing tick.
+        facts["archive_timer_stopped"] = {
+            "timers": (documents["controller"].get("archive_timers") if "controller" in documents
+                       else error_archive_timers(paused, completed))}
     if journalled:
         reason = "not_reported" if "server" in documents else "server_unavailable"
         facts["general_admission"] = documents.get("server", {}).get(
@@ -2851,6 +2915,10 @@ def main(argv=None):
     p.add_argument("--timer-state", action="store_true",
                    help="Also report whether --unit's timer is active, as timer_active, for the "
                         "main_timer_stopped check (#2118). Without it the document is what it was")
+    p.add_argument("--archive-timer-state", action="store_true",
+                   help="Also report how many enabled held-page archive timers there are, how many are not "
+                        "active and since when, as archive_timers, for the archive_timer_stopped check "
+                        "(#2052). Without it the document is what it was")
     p = sub.add_parser("backlog")
     p.add_argument("--dashboard", required=True)
     p.add_argument("--requests", type=Path, required=True)
@@ -2912,6 +2980,13 @@ def main(argv=None):
                     active = timer_active(args.unit)
                     if active is not None:
                         result["timer_active"] = active
+                except Exception:
+                    pass
+            if args.archive_timer_state:
+                # Read before the tick too. Left out when it can't be read: archive_timer_stopped is
+                # then unknown.
+                try:
+                    result["archive_timers"] = archive_timers()
                 except Exception:
                     pass
             result["tick"] = controller(args.unit, tuple(args.maintenance_unit))

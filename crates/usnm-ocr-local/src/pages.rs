@@ -312,6 +312,11 @@ pub struct StoredRow {
     pub ocr_reason: String,
     /// The node that read it.
     pub node: String,
+    /// The stored ALTO the row was imported with
+    /// (`usnm_state::ocr_local::read_hash`), from its `source_part`, which
+    /// names the node and the stamp the ALTO is stored under. None when that
+    /// isn't a part's name.
+    pub read: Option<std::num::NonZeroU64>,
     /// The damage metric version `ocr-sync` scored the row with. Rows of
     /// another version than `usnm_core::damage::VERSION` are read with no
     /// scores (`ours` and `loc` empty): their rates don't compare with
@@ -375,6 +380,7 @@ pub fn read_scores(bytes: Bytes) -> anyhow::Result<Vec<StoredRow>> {
         let source = col!("ocr_source", StringArray);
         let engine = col!("ocr_engine", StringArray);
         let node = col!("node", StringArray);
+        let part = col!("source_part", StringArray);
         let metric = col!("metric_version", Int32Array);
         let at = col!("ocred_at", arrow_array::TimestampMicrosecondArray);
         let reread = if version >= 3 {
@@ -420,6 +426,8 @@ pub fn read_scores(bytes: Bytes) -> anyhow::Result<Vec<StoredRow>> {
                 ocr_engine: engine.value(i).to_owned(),
                 ocr_reason: reason.value(i).to_owned(),
                 node: node.value(i).to_owned(),
+                read: crate::checks::parse_part_name(part.value(i))
+                    .map(|n| usnm_state::ocr_local::read_hash(&n.node, &n.stamp)),
                 metric_version: u32::try_from(metric.value(i)).unwrap_or(0),
                 ocred_at: at.value(i),
                 ours: if current {

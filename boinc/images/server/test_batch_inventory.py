@@ -53,6 +53,18 @@ class InventoryTests(unittest.TestCase):
         self.write("_error")
         self.assertEqual(self.payload()["jobs"][self.job]["spool"], str(self.spool))
 
+    def test_an_exact_only_settle_marker_in_results_0_is_a_failed_spool(self):
+        # #2600: the server settles a reserved exact-only job with this marker in results/0.
+        (self.root / "jobs" / self.job / "record.json").write_text(json.dumps({
+            "job": {"id": self.job}, "stage": "reserved",
+        }))
+        spool = self.results / "0"
+        spool.mkdir()
+        (spool / ("usnm_" + self.job + "_no_output_files")).write_text("exact-only")
+        job = self.payload()["jobs"][self.job]
+        self.assertEqual((job["stage"], job["spool"], job.get("spool_failed")),
+                         ("reserved", str(spool), True))
+
     def test_a_terminal_marker_is_reported_and_whole_outputs_alone_are_not(self):
         # #2340: the controller may collect a job whose bridge journal is at failed only when
         # the spool is a terminal failure's.

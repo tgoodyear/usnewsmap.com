@@ -1,0 +1,10 @@
+# The title languages (MARC codes, as the catalog has them) in which a Claude Haiku block reading
+# (`usnm-claude-haiku`) may replace LoC's text. `ocr-sync` refuses a row whose title has a language
+# that is not listed here (`engine_language`).
+# Listed: the languages of the titles in the 100-block check against the scans on 24 Dec 2026, where
+# the reading was nearer the print than LoC's text in 98 blocks. Most of its blocks were from
+# English, French, Spanish, Finnish and Czech titles; the others had one to three each.
+# Left out: languages the check had no block of, and German, Japanese, Yiddish and Serbian, whose
+# readings are decided elsewhere.
+schema = 1
+languages = ["cho", "cze", "dan", "eng", "fin", "fre", "ita", "pol", "slo", "slv", "spa"]

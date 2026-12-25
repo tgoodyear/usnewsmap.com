@@ -417,7 +417,7 @@ async fn a_page_list_revocation_returns_only_the_listed_pages_to_locs_text() {
 #[tokio::test]
 async fn our_ocr_replaces_locs_text_where_rule_v1_prefers_it() {
     use usnm_ocr_local::{pages, pages_path};
-    use usnm_state::ocr_local::{OcrLocalPages, OCR_LOCAL_FILE, OCR_LOCAL_PAGES_FILE};
+    use usnm_state::ocr_local::{read_hash, OcrLocalPages, OCR_LOCAL_FILE, OCR_LOCAL_PAGES_FILE};
     let e = env().await;
     let split = NaiveDate::from_ymd_opt(1897, 7, 1).unwrap();
     let (mut early, mut late): (Vec<Page>, Vec<Page>) =
@@ -499,13 +499,22 @@ async fn our_ocr_replaces_locs_text_where_rule_v1_prefers_it() {
             20,
         ),
     ];
+    // The reading each run's rows came from, as the stored ALTO is named.
+    let (stamp1, stamp2) = ("20261010T000000000000Z", "20261011T000000000000Z");
     let mut part_bytes = 0;
     let mut expected_inputs = Vec::new();
-    for (run, rows) in [
-        ("20261011T000000Z-aaaa", &run1[..]),
-        ("20261012T000000Z-bbbb", &run2[..]),
+    for (run, stamp, mut rows) in [
+        ("20261011T000000Z-aaaa", stamp1, run1.to_vec()),
+        ("20261012T000000Z-bbbb", stamp2, run2.to_vec()),
     ] {
-        let body = pages::encode(rows).unwrap();
+        for r in &mut rows {
+            let k = &r.row.key;
+            r.source_part = format!(
+                "pages/{}_{}_ed-{}.{}.{stamp}.parquet",
+                k.lccn, k.date, k.edition, r.node
+            );
+        }
+        let body = pages::encode(&rows).unwrap();
         part_bytes += body.len();
         expected_inputs.push(serde_json::json!({
             "path": pages_path(lccn, run),
@@ -656,6 +665,8 @@ async fn our_ocr_replaces_locs_text_where_rule_v1_prefers_it() {
         let entry = pages1.get(&id(p)).expect("ours");
         assert_eq!(names1[usize::from(entry.batch)], fx);
         assert_eq!(pages1.engine(entry).unwrap().source, "usnm-tesseract");
+        // Page a has a later reading, which the rule passed over.
+        assert_eq!(entry.read, Some(read_hash("node1", stamp1)));
     }
     assert!(pages1.get(&id(&early[b])).is_none());
 
@@ -697,6 +708,9 @@ async fn our_ocr_replaces_locs_text_where_rule_v1_prefers_it() {
         names2[usize::from(pages2.get(&id(&late[g])).unwrap().batch)],
         "batch_fx_late"
     );
+    let read = |p: &Page| pages2.get(&id(p)).unwrap().read;
+    assert_eq!(read(&early[d]), Some(read_hash("node1", stamp1)), "carried");
+    assert_eq!(read(&late[g]), Some(read_hash("node1", stamp2)), "added");
     let record = e.reference_json(&format!("{v}/{OCR_LOCAL_FILE}")).await;
     assert_eq!(
         record["version"],

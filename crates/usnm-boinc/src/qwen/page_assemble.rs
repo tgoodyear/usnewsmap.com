@@ -28,7 +28,7 @@ use usnm_ocr_contract::qwen::Region;
 
 /// The ids of the `Processing` steps blocks refer to.
 pub const PROC_XIAOMI: &str = "PROC_XIAOMI";
-pub const PROC_LOC: &str = "PROC_LOC";
+pub use usnm_alto::PROC_LOC;
 pub const PROC_ASSEMBLY: &str = "PROC_ASSEMBLY";
 /// `blocks.json`'s version.
 pub const BLOCKS_VERSION: u32 = 1;

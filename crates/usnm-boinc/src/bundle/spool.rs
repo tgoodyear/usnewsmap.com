@@ -4,7 +4,8 @@
 //! `usnm_ocrb_<bundle>__file_{results.json,texts,layouts}` (or `_error`, `_no_output_files`).
 //! For one page, [`split`] gives either the page's standard `result.json`, `text.txt` and
 //! `layout.xml`, checked against its job, or why it has none. [`requeue`] then puts a page
-//! that has none back to `reserved`, out of the bundle, so the next tick submits it alone.
+//! that has none back to `reserved`, out of the bundle, so the next tick submits it again:
+//! alone if it failed by itself, or in one more bundle if the whole bundle failed.
 use super::submit::bundle_dir;
 use crate::{load, read, save, Lock, Stage};
 use anyhow::{ensure, Context};
@@ -26,9 +27,30 @@ pub fn spool_names(id: &str) -> [String; 5] {
     ]
 }
 
-/// Page `id`'s outputs from its bundle's spool in `spool`, or why it has none. Fails only
-/// when the page isn't bundled or the bundle hasn't been assimilated.
-pub fn split(root: &Path, spool: &Path, id: &str) -> anyhow::Result<PageOutput> {
+/// What a bundled page's share of its bundle's result is.
+#[derive(Debug)]
+pub enum Share {
+    /// The page's own entry in a readable result for its bundle: its outputs, or why it alone
+    /// failed. A page that failed this way is the suspect, and goes alone from then on.
+    Page(PageOutput),
+    /// Why the bundle failed as a whole: its workunit failed or returned nothing on BOINC, or
+    /// its result was unreadable or rejected. Every page fails with it, and none is a suspect.
+    Bundle(String),
+}
+
+/// How a bundled page failed, for [`requeue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The page failed by itself in a bundle whose result was otherwise good.
+    Page,
+    /// The whole bundle failed.
+    Bundle,
+}
+
+/// Page `id`'s share of its bundle's result in `spool`: its outputs, why it alone has none,
+/// or why the whole bundle failed. Fails only when the page isn't bundled or the bundle
+/// hasn't been assimilated.
+pub fn split(root: &Path, spool: &Path, id: &str) -> anyhow::Result<Share> {
     let record = load(root, id)?;
     let bundle_id = record.bundle.clone().context("job is not in a bundle")?;
     let bundle: Bundle = serde_json::from_slice(&read(
@@ -43,7 +65,7 @@ pub fn split(root: &Path, spool: &Path, id: &str) -> anyhow::Result<PageOutput> 
     let [results, texts, layouts, error, no_output] =
         spool_names(&bundle_id).map(|n| spool.join(n));
     if error.exists() || no_output.exists() {
-        return Ok(PageOutput::Failed(
+        return Ok(Share::Bundle(
             "the bundle's workunit failed on BOINC".into(),
         ));
     }
@@ -56,11 +78,26 @@ pub fn split(root: &Path, spool: &Path, id: &str) -> anyhow::Result<PageOutput> 
         match read(&results, MAX_JSON).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
             Ok(r) => r,
             Err(e) => {
-                return Ok(PageOutput::Failed(format!(
+                return Ok(Share::Bundle(format!(
                     "the bundle's result is unreadable: {e:#}"
                 )))
             }
         };
+    // A result that lists none of the bundle's pages says nothing about any one of them.
+    let listed = |id: &str| results.pages.iter().any(|p| p.job_id == id);
+    if !bundle.pages.iter().any(|p| listed(&p.job.id)) {
+        return Ok(Share::Bundle(
+            "the bundle's result lists none of its pages".into(),
+        ));
+    }
+    // Every page's outputs are in these two files, so a bad file is no page's own failure.
+    for (path, max) in [(&texts, MAX_TEXTS), (&layouts, MAX_LAYOUTS)] {
+        if let Err(e) = open_shared(path, max) {
+            return Ok(Share::Bundle(format!(
+                "the bundle's outputs are unreadable: {e:#}"
+            )));
+        }
+    }
     // Only this page's ranges are read: each page's spool-out runs on its own.
     let output = results.page_by(
         &bundle,
@@ -68,22 +105,30 @@ pub fn split(root: &Path, spool: &Path, id: &str) -> anyhow::Result<PageOutput> 
         |s| read_range(&texts, MAX_TEXTS, s),
         |s| read_range(&layouts, MAX_LAYOUTS, s),
     );
-    // A result for another bundle, another version or too many pages fails every page
-    // alone (and so requeues it), as an unreadable one does: the bundle won't get better.
-    Ok(output
-        .unwrap_or_else(|e| PageOutput::Failed(format!("the bundle's result is rejected: {e:#}"))))
+    // A result for another bundle, another version or too many pages fails every page (and
+    // so requeues it), as an unreadable one does: the bundle won't get better.
+    Ok(match output {
+        Ok(output) => Share::Page(output),
+        Err(e) => Share::Bundle(format!("the bundle's result is rejected: {e:#}")),
+    })
 }
 
-/// `slice` of the regular file at `path` (at most `max` bytes in all), without reading the rest.
-fn read_range(path: &Path, max: usize, slice: Slice) -> anyhow::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
+/// The regular file at `path` (at most `max` bytes) and its length.
+fn open_shared(path: &Path, max: usize) -> anyhow::Result<(std::fs::File, u64)> {
     ensure!(
         std::fs::symlink_metadata(path)?.file_type().is_file(),
         "not a regular file"
     );
-    let mut f = std::fs::File::open(path)?;
+    let f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     ensure!(len <= max as u64, "file over size limit");
+    Ok((f, len))
+}
+
+/// `slice` of the file at `path` (at most `max` bytes in all), without reading the rest.
+fn read_range(path: &Path, max: usize, slice: Slice) -> anyhow::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut f, len) = open_shared(path, max)?;
     let end = slice
         .offset
         .checked_add(slice.bytes)
@@ -95,9 +140,30 @@ fn read_range(path: &Path, max: usize, slice: Slice) -> anyhow::Result<Vec<u8>> 
     Ok(out)
 }
 
-/// Puts bundled page `id` back to `reserved`, out of its bundle and marked so it is only ever
-/// submitted alone. Returns the bundle it left.
-pub fn requeue(root: &Path, id: &str, why: &str) -> anyhow::Result<String> {
+/// What [`requeue`] did with a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requeued {
+    /// The bundle it left.
+    pub bundle: String,
+    /// Whether it goes alone from now on, rather than in one more bundle.
+    pub alone: bool,
+}
+
+/// Where a requeued page goes next, for messages.
+pub fn next_step(alone: bool) -> &'static str {
+    if alone {
+        "alone"
+    } else {
+        "for one more bundle"
+    }
+}
+
+/// Puts bundled page `id` back to `reserved`, out of its bundle. A page that failed by itself
+/// (`Failure::Page`) is marked `unbundled`, so it is only ever submitted alone. A page whose
+/// whole bundle failed (`Failure::Bundle`) is not a suspect: it is marked `left_bundle` and may
+/// join one more bundle; if it had left one that way before, it is marked `unbundled` too, so
+/// one bad page can't keep breaking bundles.
+pub fn requeue(root: &Path, id: &str, why: &str, failure: Failure) -> anyhow::Result<Requeued> {
     let _lock = Lock::take(root)?;
     let mut record = load(root, id)?;
     let bundle = record.bundle.clone().context("job is not in a bundle")?;
@@ -107,10 +173,18 @@ pub fn requeue(root: &Path, id: &str, why: &str) -> anyhow::Result<String> {
     );
     record.stage = Stage::Reserved;
     record.bundle = None;
-    record.unbundled = Some(bundle.clone());
-    record.error = Some(format!("failed in bundle {bundle}: {why}; requeued alone"));
+    let alone = failure == Failure::Page || record.left_bundle.is_some();
+    if alone {
+        record.unbundled = Some(bundle.clone());
+    } else {
+        record.left_bundle = Some(bundle.clone());
+    }
+    record.error = Some(format!(
+        "failed in bundle {bundle}: {why}; requeued {}",
+        next_step(alone)
+    ));
     save(root, &record)?;
-    Ok(bundle)
+    Ok(Requeued { bundle, alone })
 }
 
 /// What [`settle_missing_output`] did.
@@ -126,6 +200,46 @@ pub enum Settled {
 /// terminal proof (`TerminalFailure::from_marker`). The text says who wrote it, for audit.
 pub const SETTLED_NOTE: &str =
     "written by usnm-boinc handoff settle-missing-output: the workunit was assimilated without result.json or text.txt (#2518)\n";
+
+/// The text of the `_no_output_files` marker the server writes for an exact-only job (#2600),
+/// for audit. As for [`SETTLED_NOTE`], only the marker's name counts.
+pub const EXACT_ONLY_NOTE: &str =
+    "written by usnm-boinc on the server: the job id hashes the exact score, which workers built before #2574 read another way, so no worker can run it; settled as failed for an exact-identity retry (#2600)\n";
+
+/// Settles reserved exact-only job `id` (#2600) without a workunit, for a caller that holds
+/// the root's lock: writes `usnm_<id>_no_output_files` in the project's `results/0` spool
+/// directory (made if missing; the scheduler and `spool-out` take only a spool under
+/// `results/`), the marker BOINC leaves for a unit that returned no files. The inventory then
+/// reports that directory as the job's failed spool, and `spool-out` and the hand-off `collect` mark the
+/// job `failed`, as for a single-page unit that failed for good; `--dead-letter-failed` then
+/// dead-letters it and `controller-retry --reason exact-identity` can retry it under an id
+/// workers accept. The record stays `reserved`, so a later submit finds the marker and does
+/// nothing. Returns whether it wrote the marker.
+pub(crate) fn settle_exact_only(project: &Path, record: &crate::Record) -> anyhow::Result<bool> {
+    let id = &record.job.id;
+    ensure!(
+        record.settles_exact_only()?,
+        "job {id} is not an exact-only job off the work queues; it is not settled"
+    );
+    ensure!(
+        record.stage == Stage::Reserved && record.bundle.is_none(),
+        "job {id} is not a reserved page out of any bundle"
+    );
+    let results = project.join("results");
+    ensure!(
+        results.is_dir(),
+        "no results directory in {}",
+        project.display()
+    );
+    let spool = results.join("0");
+    std::fs::create_dir_all(&spool)?;
+    let marker = spool.join(format!("usnm_{id}_no_output_files"));
+    if marker.try_exists()? {
+        return Ok(false);
+    }
+    crate::atomic(&marker, EXACT_ONLY_NOTE.as_bytes())?;
+    Ok(true)
+}
 
 /// Settles submitted single-page job `id`, whose own workunit BOINC assimilated without all of
 /// its outputs (#2518), as a terminal failure: writes `usnm_<id>_no_output_files` in its
@@ -236,16 +350,24 @@ mod tests {
             .bundles
             .remove(0);
         let spool = returned(&s, &bundle_id, vec![2]).await;
-        let PageOutput::Ok { result, text, .. } = split(&s.root, &spool, &ids[0]).unwrap() else {
+        let Share::Page(PageOutput::Ok { result, text, .. }) =
+            split(&s.root, &spool, &ids[0]).unwrap()
+        else {
             panic!("page 1 should be ok")
         };
         let manifest: ResultManifest = serde_json::from_slice(&result).unwrap();
         assert_eq!(manifest.job_id, ids[0]);
         assert_eq!(text, b"page1");
-        let PageOutput::Failed(why) = split(&s.root, &spool, &ids[1]).unwrap() else {
+        let Share::Page(PageOutput::Failed(why)) = split(&s.root, &spool, &ids[1]).unwrap() else {
             panic!("page 2 failed")
         };
-        assert_eq!(requeue(&s.root, &ids[1], &why).unwrap(), bundle_id);
+        assert_eq!(
+            requeue(&s.root, &ids[1], &why, Failure::Page).unwrap(),
+            Requeued {
+                bundle: bundle_id.clone(),
+                alone: true
+            }
+        );
         let r = load(&s.root, &ids[1]).unwrap();
         assert_eq!(
             (r.stage, r.bundle, r.unbundled.as_deref()),
@@ -278,12 +400,18 @@ mod tests {
         let spool = returned_from(&s, &bundle_id, engine).await;
         assert!(matches!(
             split(&s.root, &spool, &ids[0]).unwrap(),
-            PageOutput::Ok { .. }
+            Share::Page(PageOutput::Ok { .. })
         ));
-        let PageOutput::Failed(why) = split(&s.root, &spool, &ids[1]).unwrap() else {
+        let Share::Page(PageOutput::Failed(why)) = split(&s.root, &spool, &ids[1]).unwrap() else {
             panic!("page 2 ran past the limit")
         };
-        assert_eq!(requeue(&s.root, &ids[1], &why).unwrap(), bundle_id);
+        assert_eq!(
+            requeue(&s.root, &ids[1], &why, Failure::Page).unwrap(),
+            Requeued {
+                bundle: bundle_id.clone(),
+                alone: true
+            }
+        );
         let r = load(&s.root, &ids[1]).unwrap();
         assert_eq!(
             (r.stage, r.unbundled.as_deref()),
@@ -314,11 +442,11 @@ mod tests {
         texts[0] = b'P';
         std::fs::write(spool.join(&t), &texts).unwrap();
         assert!(
-            matches!(split(&s.root, &spool, &ids[0]).unwrap(), PageOutput::Failed(w) if w.contains("rejected"))
+            matches!(split(&s.root, &spool, &ids[0]).unwrap(), Share::Page(PageOutput::Failed(w)) if w.contains("rejected"))
         );
         assert!(matches!(
             split(&s.root, &spool, &ids[1]).unwrap(),
-            PageOutput::Ok { .. }
+            Share::Page(PageOutput::Ok { .. })
         ));
         // A result for another bundle fails every page, rather than holding them.
         let [r, ..] = spool_names(&bundle_id);
@@ -328,18 +456,213 @@ mod tests {
         std::fs::write(spool.join(&r), serde_json::to_vec(&results).unwrap()).unwrap();
         for id in &ids {
             assert!(
-                matches!(split(&s.root, &spool, id).unwrap(), PageOutput::Failed(w) if w.contains("rejected"))
+                matches!(split(&s.root, &spool, id).unwrap(), Share::Bundle(w) if w.contains("rejected"))
             );
         }
         std::fs::write(spool.join(&r), good).unwrap();
+        // So does a shared output file that can't be used: here, one over its size limit.
+        let [_, t, l, ..] = spool_names(&bundle_id);
+        for (name, max) in [(t, MAX_TEXTS), (l, MAX_LAYOUTS)] {
+            let good = std::fs::read(spool.join(&name)).unwrap();
+            let file = std::fs::File::create(spool.join(&name)).unwrap();
+            file.set_len(max as u64 + 1).unwrap();
+            for id in &ids {
+                assert!(
+                    matches!(split(&s.root, &spool, id).unwrap(), Share::Bundle(w) if w.contains("size limit"))
+                );
+            }
+            std::fs::write(spool.join(&name), good).unwrap();
+        }
         // A terminal BOINC failure fails every page.
         std::fs::write(spool.join(e), b"").unwrap();
         for id in &ids {
             assert!(matches!(
                 split(&s.root, &spool, id).unwrap(),
-                PageOutput::Failed(_)
+                Share::Bundle(_)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_whole_bundle_failed_joins_one_more_bundle_then_goes_alone() {
+        use crate::handoff::{put_spool, Spooled};
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let container = usnm_store::open(s.project.join("container").to_str().unwrap()).unwrap();
+        let store = container.as_ref();
+        let spool = s.project.join("results/0");
+        std::fs::create_dir_all(&spool).unwrap();
+        // The bundle's workunit failed on BOINC (cancelled, or a client error): no page is a
+        // suspect, so each may join one more bundle.
+        let first = submit(&s.root, &s.project, &ids[..2], Some(106))
+            .await
+            .unwrap()
+            .bundles
+            .remove(0);
+        std::fs::write(spool.join(&spool_names(&first)[3]), b"").unwrap();
+        for id in &ids[..2] {
+            assert!(matches!(
+                put_spool(store, Some(&s.root), &spool, id, None, None)
+                    .await
+                    .unwrap(),
+                Spooled::Requeued { alone: false, .. }
+            ));
+            let r = load(&s.root, id).unwrap();
+            assert_eq!(
+                (r.stage, r.bundle, r.unbundled, r.left_bundle.as_deref()),
+                (Stage::Reserved, None, None, Some(first.as_str()))
+            );
+        }
+        let out = submit(
+            &s.root,
+            &s.project,
+            &[ids[0].clone(), ids[2].clone()],
+            Some(106),
+        )
+        .await
+        .unwrap();
+        assert_eq!((out.alone.len(), out.bundles.len()), (0, 1));
+        let second = out.bundles[0].clone();
+        assert_eq!(load(&s.root, &ids[0]).unwrap().bundle, Some(second.clone()));
+        // Its second bundle fails as a whole too (here, a result that names another bundle):
+        // the page goes alone from then on, while a page in its first bundle may still join one.
+        assert_eq!(returned(&s, &second, vec![]).await, spool);
+        let [r, ..] = spool_names(&second);
+        let mut results: Results =
+            serde_json::from_slice(&std::fs::read(spool.join(&r)).unwrap()).unwrap();
+        results.bundle_id = "0".repeat(64);
+        std::fs::write(spool.join(&r), serde_json::to_vec(&results).unwrap()).unwrap();
+        for id in [&ids[0], &ids[2]] {
+            assert!(matches!(
+                split(&s.root, &spool, id).unwrap(),
+                Share::Bundle(w) if w.contains("rejected")
+            ));
+        }
+        assert!(matches!(
+            put_spool(store, Some(&s.root), &spool, &ids[0], None, None)
+                .await
+                .unwrap(),
+            Spooled::Requeued { alone: true, .. }
+        ));
+        let r = load(&s.root, &ids[0]).unwrap();
+        assert_eq!(
+            (r.stage, r.unbundled.as_deref(), r.left_bundle.as_deref()),
+            (Stage::Reserved, Some(second.as_str()), Some(first.as_str()))
+        );
+        assert!(r.error.unwrap().ends_with("requeued alone"));
+        let again = submit(&s.root, &s.project, &ids[..1], Some(106))
+            .await
+            .unwrap();
+        assert_eq!((again.alone, again.bundles), (vec![ids[0].clone()], vec![]));
+    }
+
+    #[tokio::test]
+    async fn the_same_pages_never_make_the_bundle_they_left_again() {
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let first = submit(&s.root, &s.project, &ids, Some(106))
+            .await
+            .unwrap()
+            .bundles
+            .remove(0);
+        for id in &ids {
+            requeue(&s.root, id, "cancelled", Failure::Bundle).unwrap();
+        }
+        // The next tick claims the same three pages in the same order: the last goes alone,
+        // so the other two make a bundle with an id of its own.
+        let again = submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
+        assert_eq!(again.alone, vec![ids[2].clone()]);
+        assert_eq!(again.bundles.len(), 1);
+        assert_ne!(again.bundles[0], first);
+        for id in &ids[..2] {
+            let r = load(&s.root, id).unwrap();
+            assert_eq!(r.bundle.as_ref(), Some(&again.bundles[0]));
+        }
+        // Two pages that left a bundle of two have no other bundle to make: both go alone.
+        let (s, ids) = Server::new(&[1, 2]);
+        submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
+        for id in &ids {
+            requeue(&s.root, id, "cancelled", Failure::Bundle).unwrap();
+        }
+        let mut again = submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
+        again.alone.sort();
+        let mut both = ids.to_vec();
+        both.sort();
+        assert_eq!((again.alone, again.bundles), (both, vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_failed_by_itself_stays_alone_even_after_leaving_a_failed_bundle() {
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let mut r = load(&s.root, &ids[1]).unwrap();
+        r.left_bundle = Some("b".repeat(64));
+        save(&s.root, &r).unwrap();
+        let bundle_id = submit(&s.root, &s.project, &ids, Some(106))
+            .await
+            .unwrap()
+            .bundles
+            .remove(0);
+        let spool = returned(&s, &bundle_id, vec![2]).await;
+        let Share::Page(PageOutput::Failed(why)) = split(&s.root, &spool, &ids[1]).unwrap() else {
+            panic!("page 2 failed by itself")
+        };
+        requeue(&s.root, &ids[1], &why, Failure::Page).unwrap();
+        let r = load(&s.root, &ids[1]).unwrap();
+        assert_eq!(
+            (r.unbundled.as_deref(), r.left_bundle),
+            (Some(bundle_id.as_str()), Some("b".repeat(64)))
+        );
+        assert!(r.error.unwrap().ends_with("requeued alone"));
+    }
+
+    #[tokio::test]
+    async fn a_result_that_lists_none_of_its_pages_fails_the_bundle_and_a_missing_entry_its_page() {
+        let (s, ids) = Server::new(&[1, 2]);
+        let bundle_id = submit(&s.root, &s.project, &ids, Some(106))
+            .await
+            .unwrap()
+            .bundles
+            .remove(0);
+        let spool = returned(&s, &bundle_id, vec![]).await;
+        let path = spool.join(&spool_names(&bundle_id)[0]);
+        let mut results: Results = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        results.pages.retain(|p| p.job_id == ids[0]);
+        std::fs::write(&path, serde_json::to_vec(&results).unwrap()).unwrap();
+        assert!(matches!(
+            split(&s.root, &spool, &ids[0]).unwrap(),
+            Share::Page(PageOutput::Ok { .. })
+        ));
+        assert!(matches!(
+            split(&s.root, &spool, &ids[1]).unwrap(),
+            Share::Page(PageOutput::Failed(w)) if w.contains("no entry")
+        ));
+        // Only a page of some other bundle, then no page at all.
+        results.pages[0].job_id = "f".repeat(64);
+        for _ in 0..2 {
+            std::fs::write(&path, serde_json::to_vec(&results).unwrap()).unwrap();
+            for id in &ids {
+                assert!(matches!(
+                    split(&s.root, &spool, id).unwrap(),
+                    Share::Bundle(w) if w.contains("lists none of its pages")
+                ));
+            }
+            results.pages.clear();
+        }
+    }
+
+    #[test]
+    fn a_record_without_left_bundle_still_loads_and_none_is_not_written() {
+        // Records written before `left_bundle` existed have no such key.
+        let (s, ids) = Server::new(&[1]);
+        let path = crate::dir(&s.root, &ids[0]).unwrap().join("record.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(json.get("left_bundle").is_none());
+        json["unbundled"] = serde_json::Value::String("b".repeat(64));
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let r = load(&s.root, &ids[0]).unwrap();
+        assert_eq!(
+            (r.unbundled.as_deref(), r.left_bundle),
+            (Some("b".repeat(64).as_str()), None)
+        );
     }
 
     #[tokio::test]
@@ -364,7 +687,7 @@ mod tests {
             put_spool(store, Some(&s.root), &spool, &ids[1], Some(7), None)
                 .await
                 .unwrap(),
-            Spooled::Requeued(_)
+            Spooled::Requeued { alone: true, .. }
         ));
         // The hand-off side sees page 1 as an ordinary single-page spool, from the bundle's host.
         let down = s.project.join("down");
@@ -405,10 +728,10 @@ mod tests {
             .bundles
             .remove(0);
         let spool = returned(&s, &bundle_id, vec![2]).await;
-        let PageOutput::Failed(why) = split(&s.root, &spool, &ids[1]).unwrap() else {
+        let Share::Page(PageOutput::Failed(why)) = split(&s.root, &spool, &ids[1]).unwrap() else {
             panic!("page 2 failed")
         };
-        requeue(&s.root, &ids[1], &why).unwrap();
+        requeue(&s.root, &ids[1], &why, Failure::Page).unwrap();
         // Still reserved: nothing to settle yet.
         let own = s.project.join("results/2");
         std::fs::create_dir_all(&own).unwrap();
@@ -459,5 +782,174 @@ mod tests {
         // The hand-off collect then takes it as a unit that returned no files.
         let terminal = crate::TerminalFailure::from_marker(None);
         assert!(terminal.no_output_files);
+    }
+
+    /// The hand-off collect of job `id` from spool `spool`: the job is failed for good, with
+    /// no output files, as for a single-page unit BOINC assimilated without them.
+    async fn collected_as_no_output(s: &Server, spool: &Path, id: &str) {
+        let curated = usnm_store::open(s.project.join("curated").to_str().unwrap()).unwrap();
+        let out = usnm_store::open(s.project.join("out").to_str().unwrap()).unwrap();
+        let error = crate::collect(&s.root, spool, id, curated.as_ref(), out.as_ref())
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::TerminalRecorded>(), "{error:#}");
+        let r = load(&s.root, id).unwrap();
+        assert_eq!(r.stage, Stage::Failed);
+        assert_eq!(r.terminal, Some(crate::TerminalFailure::from_marker(None)));
+    }
+
+    #[tokio::test]
+    async fn an_exact_only_page_that_fails_in_its_bundle_is_settled_not_requeued() {
+        // #2600: bundled before the server knew, its page fails on every worker built before
+        // #2574. Requeued, it would fail alone too; it is settled as failed instead.
+        use crate::handoff::{get_spool, put_spool, Spool, Spooled};
+        let (s, ids) = Server::new(&[1]);
+        let exact = s.exact(2);
+        let bundle_id = {
+            let _lock = Lock::take(&s.root).unwrap();
+            let pages = [ids[0].clone(), exact.clone()];
+            crate::bundle::submit::submit_bundle_locked(&s.root, &s.project, &pages, 106)
+                .await
+                .unwrap()
+        };
+        let spool = returned(&s, &bundle_id, vec![2]).await;
+        let container = usnm_store::open(s.project.join("container").to_str().unwrap()).unwrap();
+        let store = container.as_ref();
+        assert_eq!(
+            put_spool(store, Some(&s.root), &spool, &exact, None, None)
+                .await
+                .unwrap(),
+            Spooled::Files(1)
+        );
+        // The server journal is not requeued: no single-page unit follows.
+        let r = load(&s.root, &exact).unwrap();
+        assert_eq!(
+            (r.stage, r.bundle.as_deref(), r.unbundled),
+            (Stage::Submitted, Some(bundle_id.as_str()), None)
+        );
+        assert!(!store
+            .exists(&format!("spool/{exact}/{}", crate::handoff::REQUEUED))
+            .await
+            .unwrap());
+        let down = s.project.join("down");
+        assert_eq!(
+            get_spool(store, &exact, &down).await.unwrap(),
+            Spool::Files(None)
+        );
+        let marker =
+            std::fs::read_to_string(down.join(format!("usnm_{exact}_no_output_files"))).unwrap();
+        assert!(marker.starts_with(EXACT_ONLY_NOTE), "{marker}");
+        collected_as_no_output(&s, &down, &exact).await;
+        // The bundle's other page publishes as before.
+        assert_eq!(
+            put_spool(store, Some(&s.root), &spool, &ids[0], None, None)
+                .await
+                .unwrap(),
+            Spooled::Files(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reserved_exact_only_page_is_settled_without_a_workunit() {
+        // #2600: reserved, alone or requeued out of a bundle before this change, it is never
+        // given to BOINC. The marker in `results/0` is what the inventory reports as its spool.
+        let (s, ids) = Server::new(&[1]);
+        let (alone, requeued) = (s.exact(2), s.exact(3));
+        let mut r = load(&s.root, &requeued).unwrap();
+        r.unbundled = Some("b".repeat(64));
+        save(&s.root, &r).unwrap();
+        // No results directory: nothing is written and the step fails, submitting nothing.
+        assert!(
+            submit(&s.root, &s.project, std::slice::from_ref(&alone), Some(106))
+                .await
+                .is_err()
+        );
+        assert!(s.calls().is_empty());
+        let results = s.project.join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        let spool = results.join("0");
+        for id in [&alone, &requeued] {
+            let out = submit(&s.root, &s.project, std::slice::from_ref(id), Some(106))
+                .await
+                .unwrap();
+            assert_eq!(out.alone, vec![id.clone()]);
+            let marker = spool.join(format!("usnm_{id}_no_output_files"));
+            assert_eq!(std::fs::read(&marker).unwrap(), EXACT_ONLY_NOTE.as_bytes());
+            assert_eq!(load(&s.root, id).unwrap().stage, Stage::Reserved);
+            // Again: the marker is there and nothing changes.
+            crate::submit::submit(&s.root, &s.project, id)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&marker).unwrap(), EXACT_ONLY_NOTE.as_bytes());
+        }
+        assert!(s.calls().is_empty());
+        // Beside other pages, it goes alone and the rest still make a bundle.
+        let (more, other) = (s.exact(4), s.plain(5));
+        let out = submit(
+            &s.root,
+            &s.project,
+            &[ids[0].clone(), more.clone(), other],
+            Some(106),
+        )
+        .await
+        .unwrap();
+        assert_eq!((out.alone, out.bundles.len()), (vec![more.clone()], 1));
+        let calls = s.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].contains(&more));
+        // The hand-off collect then fails it for good, as a unit with no output files.
+        for id in [&alone, &requeued, &more] {
+            collected_as_no_output(&s, &spool, id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exact_only_page_of_an_explicit_cohort_is_refused_not_settled() {
+        // #2600: no work queue, so its plan could not dead-letter it; a failed record would stop
+        // the plan's tick. Its submit fails instead and it is neither settled nor submitted.
+        let (s, _) = Server::new(&[1]);
+        let id = s.exact(2);
+        let mut r = load(&s.root, &id).unwrap();
+        r.ledger = None;
+        save(&s.root, &r).unwrap();
+        let results = s.project.join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        let error = crate::submit::submit(&s.root, &s.project, &id)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("came off no work queue"),
+            "{error:#}"
+        );
+        assert!(!results.join("0").exists());
+        assert!(s.calls().is_empty());
+        assert_eq!(load(&s.root, &id).unwrap().stage, Stage::Reserved);
+        assert!(
+            crate::bundle::spool::settle_exact_only(&s.project.canonicalize().unwrap(), &r)
+                .is_err()
+        );
+        // A retry has a ledger row even in a cohort's plan (#2626 review): it is refused too.
+        let mut r = load(&s.root, &id).unwrap();
+        let row = crate::LedgerRow::from_queued(&r.queued().unwrap());
+        r.ledger = Some(row.clone());
+        r.retry = Some(crate::retry::Retry {
+            previous_job: "d".repeat(64),
+            previous_attempt: 0,
+            previous_workunit: format!("usnm_{}", "d".repeat(64)),
+            previous_ledger: row,
+            terminal: crate::TerminalFailure::from_marker(None),
+            previous_error: "no output files".into(),
+            app_version_num: 106,
+            reviewed_reason: "test".into(),
+            native: None,
+            provenance: None,
+        });
+        // Submit and the bundle failure path ask the same question.
+        assert!(!r.settles_exact_only().unwrap());
+        assert!(
+            crate::bundle::spool::settle_exact_only(&s.project.canonicalize().unwrap(), &r)
+                .is_err()
+        );
+        assert!(!results.join("0").exists());
     }
 }

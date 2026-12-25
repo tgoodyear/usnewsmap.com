@@ -339,6 +339,49 @@ class ControllerTests(unittest.TestCase):
         collector.collect_controller(w, entries)
         self.assertEqual(w.series["ocr_collect_pages"][2], 2 + 5)
 
+    def test_archiving_after_a_failed_tick_does_not_count_its_pages_twice(self):
+        w = window()
+        at = THIS_HOUR + 100
+        # A collect of 522 whose tick failed; 400 pages are archived; the next tick collects 99
+        # and its summary carries both.
+        entries = [(at, "u", collected(at - 600, "live", 522, 72796, 72274)),
+                   (at + 10, "u", collected(at, "live", 99, 72495, 71874)),
+                   (at + 60, "u", tick(at, plan="live", published=621, total=72495))]
+        collector.collect_controller(w, entries)
+        self.assertEqual(w.series["ocr_collect_pages"][2], 621)
+
+    def test_archiving_after_a_collect_that_logged_nothing_still_counts_its_pages(self):
+        w = window()
+        at = THIS_HOUR + 100
+        # As above, and another failed tick published 50 pages without a collect line.
+        entries = [(at, "u", collected(at - 600, "live", 522, 72796, 72274)),
+                   (at + 10, "u", collected(at, "live", 99, 72545, 71874)),
+                   (at + 60, "u", tick(at, plan="live", published=671, total=72545))]
+        collector.collect_controller(w, entries)
+        self.assertEqual(w.series["ocr_collect_pages"][2], 671)
+
+    def test_a_lost_summary_then_archiving_and_a_collect_counts_both(self):
+        w = window()
+        at = THIS_HOUR + 100
+        # The first tick persisted its two pages and only its summary was lost, so the second
+        # collect carries nothing from before.
+        entries = [(at, "u", collected(at - 600, "live", 2, 100, 98)),
+                   (at + 10, "u", collected(at, "live", 5, 15, 10)),
+                   (at + 60, "u", tick(at, plan="live", published=5, total=15))]
+        collector.collect_controller(w, entries)
+        self.assertEqual(w.series["ocr_collect_pages"][2], 2 + 5)
+
+    def test_a_lost_summary_then_a_collect_that_logged_nothing_counts_all_three(self):
+        w = window()
+        at = THIS_HOUR + 100
+        # Two pages saved with their summary lost, three published by a tick that failed before
+        # its collect line, then a collect of five.
+        entries = [(at, "u", collected(at - 600, "live", 2, 100, 98)),
+                   (at + 10, "u", collected(at, "live", 5, 108, 100)),
+                   (at + 60, "u", tick(at, plan="live", published=8, total=108))]
+        collector.collect_controller(w, entries)
+        self.assertEqual(w.series["ocr_collect_pages"][2], 2 + 3 + 5)
+
     def test_a_failed_tick_that_persisted_nothing_is_still_credited_with_previous(self):
         w = window()
         at = THIS_HOUR + 100
@@ -641,6 +684,22 @@ class DocumentTests(unittest.TestCase):
         with patch.object(collector, "run", return_value="\n".join(lines)):
             entries = list(collector.journal(["x.service"], 1))
         self.assertEqual([entry[1] for entry in entries], ["x.service", "y.service"])
+
+    def test_a_long_tick_summary_is_read_whole(self):
+        # journalctl's JSON gives null for a field over 4096 bytes unless it is asked for all of it.
+        message = json.dumps({"event": "boinc_batch_tick", "at": THIS_HOUR, "plan": "p", "published": 5,
+                              "newly_published": 5, "selected": 10, "note": "x" * 5000})
+
+        def journalctl(command, stdin=None):
+            whole = "--all" in command or len(message) <= 4096
+            return json.dumps({"__REALTIME_TIMESTAMP": str(THIS_HOUR * 1_000_000), "_SYSTEMD_UNIT": "a.service",
+                               "MESSAGE": message if whole else None})
+
+        w = window()
+        with patch.object(collector, "run", side_effect=journalctl):
+            collector.collect_controller(w, collector.journal(["a.service"], THIS_HOUR))
+        self.assertEqual(sum(w.series["ticks_ok"]), 1)
+        self.assertEqual(sum(w.series["ocr_collect_pages"]), 5)
 
     def test_an_event_outside_the_window_is_ignored(self):
         w = window()

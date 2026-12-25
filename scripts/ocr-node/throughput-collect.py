@@ -217,7 +217,9 @@ def run(command, stdin=None):
 
 def journal(units, since):
     """The units' entries since `since`, oldest first, as (epoch seconds, unit, message)."""
-    command = ["journalctl", "--no-pager", "--quiet", "--output=json", f"--since=@{int(since)}"]
+    # Without --all, journalctl's JSON gives null for a field over 4096 bytes, and a tick's summary
+    # is longer than that (#1784).
+    command = ["journalctl", "--no-pager", "--quiet", "--all", "--output=json", f"--since=@{int(since)}"]
     for unit in units:
         command += ["--unit", unit]
     for line in run(command).splitlines():
@@ -290,6 +292,33 @@ def limits_now(event):
     return now
 
 
+def counted_already(lines, baseline):
+    """How many of a finished tick's newly published pages its plan's collect lines have counted.
+    `lines` are (pages, published, previous) since the plan's last finished tick, oldest first."""
+    def past(line):
+        _, published, previous = line
+        if baseline is None:
+            return True
+        if type(previous) is int:
+            return previous == baseline
+        return type(published) is not int or published > baseline
+    counted = sum(line[0] for line in lines if past(line))
+    # Archiving between a failed tick and the next one lowers `previous`, so the failed tick's
+    # line no longer matches. The newest line says how many pages before its own no summary
+    # holds yet, and the earlier lines account for up to that many. A line from below the
+    # baseline is already in it: only its summary was lost.
+    # Known limit: after archiving, a tick that saved its state but lost its summary leaves the
+    # same lines as a failed one, and is read as failed. If a collect that logged nothing falls
+    # in the same gap, its pages are left out, up to the size of the saved tick's collect.
+    if baseline is not None and lines and type(lines[-1][2]) is int and past(lines[-1]) \
+            and type(lines[-1][1]) is int:
+        carried = lines[-1][1] - lines[-1][2] - lines[-1][0]
+        matched = counted - lines[-1][0]
+        others = sum(line[0] for line in lines[:-1] if type(line[2]) is int and line[2] > baseline)
+        counted += min(max(0, carried - matched), others)
+    return counted
+
+
 def collect_controller(window, entries):
     """The controller units' journal. Pages collected are counted from each collect's own
     `boinc_batch_collected` line, logged as soon as collect ends, so a tick that fails or never
@@ -350,10 +379,7 @@ def collect_controller(window, entries):
                 # A collect line is still owed if the state its tick started from (`previous`) is
                 # the summary's baseline: no tick since then moved it. Archiving lowers the count
                 # but not that comparison; without `previous` (an older line) its total is compared.
-                counted = sum(pages for pages, seen, previous in owed.pop(plan, [])
-                              if baseline is None
-                              or (baseline == previous if type(previous) is int
-                                  else type(seen) is not int or seen > baseline))
+                counted = counted_already(owed.pop(plan, []), baseline)
                 window.add("ocr_collect_pages", at, max(0, newly - counted))
                 # A new plan starts its count again.
                 if plan in selected:

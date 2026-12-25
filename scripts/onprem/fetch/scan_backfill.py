@@ -9,7 +9,9 @@ from, when). Picks one file per page as its scan and writes two TSVs for backfil
   copies.tsv  doc_id, store, relpath, size, sha256
 
 Every other file of a page is a copy with the purpose `duplicate`, to be compared byte for byte
-with the scan before anything is removed. Nothing on disk is changed. Run it where the stores
+with the scan before anything is removed. A second name for the scan's own file (a hard link, as
+prefetch leaves in buffer/ when it promotes a scan to keep/) is not a copy: it is left out and
+counted as hard_link. Nothing on disk is changed. Run it where the stores
 are mounted at the paths the list names, then load the output as the database owner:
 
   scan_backfill.py --list local-scans.tsv --out DIR
@@ -104,14 +106,16 @@ def describe(item):
     """Size and sidecar facts for one file; None if the file is gone."""
     doc_id, batch, path, where = item
     try:
-        size = os.stat(path).st_size
+        st = os.stat(path)
     except OSError:
         return None
+    size = st.st_size
     meta = sidecar(path)
     if meta.get("size") not in (None, size):
         # The sidecar describes other bytes; trust only the file.
         meta = {k: v for k, v in meta.items() if k in ("source_url", "fetched_at", "format")}
     meta["size"] = size
+    meta["inode"] = (st.st_dev, st.st_ino)
     if "format" not in meta:
         ext = path.rsplit(".", 1)[-1].lower()
         if ext in FORMATS:
@@ -165,6 +169,10 @@ def plan(described, report):
         scans.append((doc_id, batch, store, rel, meta["size"], meta.get("sha256"), meta.get("format"),
                       meta.get("source_url"), meta.get("fetched_at")))
         for _, _, _, (cstore, crel, _), cmeta in files[1:]:
+            if cmeta["inode"] == meta["inode"]:
+                # The scan's own file under another name: nothing to compare or remove.
+                report["hard_link"] += 1
+                continue
             copies.append((doc_id, cstore, crel, cmeta["size"], cmeta.get("sha256")))
             if "sha256" not in cmeta:
                 report["copy_no_sidecar"] += 1
@@ -204,7 +212,7 @@ def main(argv=None):
     if args.threads < 1:
         ap.error("--threads must be at least 1")
     report = {k: 0 for k in ("bad_line", "no_store", "missing_file", "empty_file", "no_sidecar",
-                              "copy_no_sidecar", "sidecar_sha_differs")}
+                              "copy_no_sidecar", "sidecar_sha_differs", "hard_link")}
     with open(args.list, encoding="utf-8") as f:
         items = read_list(f, stores, report)
     described = []

@@ -5,7 +5,8 @@
 # usnm-store's live test (USNM_TEST_PGMQ). Also the fetch queue's database (#1413), usnm_fetch,
 # with ../fetch/setup.sql applied and checked; the locations for its roles are left in
 # <workdir>/fetch-service.location, fetch-producer.location, dash-reader.location and
-# fetch-publisher.location.
+# fetch-publisher.location. And the BOINC controller's job table, controller.sql, in usnm_queue;
+# its role's location is left in <workdir>/controller-service.location.
 #
 #   ci-fixture.sh --workdir <dir> [--role ingest_producer] [--port 54329] [--name usnm-queue-ci]
 #
@@ -45,7 +46,7 @@ openssl x509 -req -in "$C/client.csr" -CA "$C/ca.pem" -CAkey "$C/ca.key" -CAcrea
   -sha256 -extfile "$C/client.ext" -out "$WORK/client/client.crt" 2> /dev/null
 cp "$C/ca.pem" "$WORK/client/ca.pem"
 chmod 600 "$WORK/client/client.key"
-for r in fetch_service fetch_producer dash_reader fetch_publisher; do
+for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service; do
   d=$WORK/$r
   mkdir -p "$d"
   openssl genrsa -out "$d/client.key" 2048 2> /dev/null
@@ -93,6 +94,9 @@ psql_admin -d usnm_queue < "$here/setup.sql" > /dev/null # safe to run again
 psql_admin -d usnm_queue < "$here/documents.sql" > /dev/null
 psql_admin -d usnm_queue < "$here/test_documents.sql" >&2
 psql_admin -d usnm_queue < "$here/documents.sql" > /dev/null
+psql_admin -d usnm_queue < "$here/controller.sql" > /dev/null
+psql_admin -d usnm_queue < "$here/controller.sql" > /dev/null # safe to run again
+psql_admin -d usnm_queue < "$here/test_controller.sql" >&2
 psql_admin -c "CREATE DATABASE usnm_documents_ascii TEMPLATE template0 ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'"
 if docker exec -i "$NAME" psql -X -q -U postgres -d usnm_documents_ascii < "$here/documents.sql" >&2; then
   die "documents.sql accepted SQL_ASCII without an external ON_ERROR_STOP flag"
@@ -106,9 +110,11 @@ psql_admin -d usnm_fetch < "$here/../fetch/setup.sql" > /dev/null
 psql_admin -d usnm_fetch < "$here/../fetch/setup.sql" > /dev/null # safe to run again
 psql_admin -d usnm_fetch < "$here/../fetch/test_roles.sql" >&2
 psql_admin -d usnm_fetch < "$here/../fetch/test_inventory.sql" >&2
-for r in fetch_service fetch_producer dash_reader fetch_publisher; do
-  printf 'postgres://localhost:%s/usnm_fetch?user=%s&sslcert=%s&sslkey=%s&sslrootcert=%s\n' \
-    "$PORT" "$r" "$WORK/$r/client.crt" "$WORK/$r/client.key" "$WORK/$r/ca.pem" \
+for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service; do
+  db=usnm_fetch
+  [ "$r" != controller_service ] || db=usnm_queue
+  printf 'postgres://localhost:%s/%s?user=%s&sslcert=%s&sslkey=%s&sslrootcert=%s\n' \
+    "$PORT" "$db" "$r" "$WORK/$r/client.crt" "$WORK/$r/client.key" "$WORK/$r/ca.pem" \
     > "$WORK/${r//_/-}.location"
 done
 printf 'postgres://localhost:%s/usnm_queue?user=%s&sslcert=%s&sslkey=%s&sslrootcert=%s\n' \

@@ -108,8 +108,8 @@ MAX_BOINC_FAILURE_GROUPS = 1000
 # crates/usnm-ocr-contract/src/boinc.rs). Stage is the bridge's, not a release or validation state.
 BOINC_STAGES = ("prepared", "reserved", "submitting", "submitted", "published", "failed")
 BOINC_RECORD_FIELDS = {"job", "plan", "stage", "stamp", "error", "terminal", "retry", "ledger",
-                       "bundle", "unbundled", "held", "origin", "engine_failure", "result_exit_status",
-                       "reread"}
+                       "bundle", "unbundled", "left_bundle", "held", "origin", "engine_failure",
+                       "result_exit_status", "reread"}
 # How the engine ended a page that failed for good (#1869, EngineFailure in
 # crates/usnm-ocr-worker/src/engine.rs). The projection keeps the class, exit status and signal;
 # the stderr tail may name local paths and is never kept.
@@ -143,8 +143,9 @@ BOINC_NATIVE_RETRY_FIELDS = {"previous_image", "previous_timeout_secs", "target_
 # image it ran on, why it is read again and the hosts the child may go to (none: the pool).
 BOINC_PROVENANCE_FIELDS = {"retry_of", "parent_image", "reason", "target_hosts", "parent_platform"}
 # Mirrors usnm-boinc retry::Reason; platform-reroute is the native re-read of a page another
-# platform's build failed (#1919), and only it names the parent platform.
-BOINC_RETRY_REASONS = ("slow-class", "segfault-once", "platform-reroute")
+# platform's build failed (#1919), and only it names the parent platform; exact-identity is the
+# legacy-id re-read of a first attempt whose id no deployed worker accepted (#2600).
+BOINC_RETRY_REASONS = ("slow-class", "segfault-once", "platform-reroute", "exact-identity")
 BOINC_PAGE = re.compile(r"([A-Za-z0-9-]+)/(\d{4}-\d\d-\d\d)/(ed-[1-9]\d*)/(seq-[1-9]\d*)\Z")
 BOINC_JOB_ID = re.compile(r"[0-9a-f]{64}\Z")
 BOINC_RECORD_BYTES = 1024 * 1024  # The bridge reads record.json up to twice its 512 KiB request limit.

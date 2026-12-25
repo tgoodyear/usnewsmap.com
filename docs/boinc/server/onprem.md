@@ -422,7 +422,7 @@ Children already stranded that way are taken out of the live hand-off with
 **Reason and deadline.** `RETRY_REASON` is `slow-class` or `segfault-once`. A slow-class retry needs
 `RETRY_TIMEOUT_SECS` (`--timeout-secs`, up to 3600), longer than the parent's, since the same deadline
 runs out again. A segfault-once retry keeps the parent's settings, takes no deadline, and is for a
-first attempt only. The child uses the image and app version given (the current released worker's
+first attempt only. An `exact-identity` retry (#2600) is described below. The child uses the image and app version given (the current released worker's
 digest and its `usnm_ocr` version, as for `usnm-boinc retry`) and goes through normal validation: no
 trust shortcut, and the usual gold, spot-check and import checks apply to its result.
 
@@ -488,6 +488,54 @@ pass them publishes no `usnm_platform_family`. An import with no host id still p
 image and job id, and logs `boinc_import_no_host`. No worker release or parquet change is
 involved. Pages published before this carry none of it; the BOINC database has the host for them
 (workunit `usnm_<job id>`, canonical result's `hostid`).
+
+### Exact-identity retries (#2600)
+
+Between #2574 and #2601 the exporter and the retry named some jobs, first attempts and retries,
+by the job's exact identity, the hash of its exact score. Workers built before #2574 hash the
+legacy score, so every such job fails on them with "job identity mismatch". `Job::exact_only`
+finds these jobs: the id is the exact identity and not the legacy one. A retry prepared now hashes
+the legacy score, so a child of one of these jobs runs anywhere.
+
+The server never submits such a job. `usnm-boinc submit` settles a reserved first attempt that
+came off the work queues as failed with no output files (the server's own `usnm_<id>_no_output_files`
+marker in `results/0`), makes no workunit and prints `exact-only <id>`; for a native or targeted
+unit the bridge then skips setting its row's `max_error_results`, as there is no row. One of an
+explicit cohort has no claim to dead-letter, and a failed journal would stop its plan's tick, so
+its submit fails instead and the page must be prepared again. So does a reserved exact-only
+retry: every child has a ledger row, so the row does not say whether its plan is queue-fed. A bundle leaves them out, and a bundled one that fails in its bundle is settled
+the same way (the marker goes to the hand-off spool) instead of being requeued as a single. The
+controller then collects each as failed and dead-letters its claim, as it does for an errored or
+cancelled workunit. The cloud submit path skips them.
+
+Their pages are read again by one operator step, given an explicit list of job ids:
+
+```sh
+usnm-boinc-step --env prod --target handoff --step retry --wait-mins 15 \
+  --var RETRY_REASON=exact-identity --var RETRY_JOBS=<id>[,<id>...] \
+  --var RETRY_IMAGE=sha256:<released worker> --var RETRY_APP_VERSION=<n> \
+  --var RETRY_REVIEWED='<what was reviewed>'
+```
+
+Add `--var RETRY_DRY_RUN=1` first: it runs every check and reserves nothing.
+
+Each job must prove itself, or it is refused and the others go on: its id is exact-only; its
+journal is failed with terminal fields; its terminal marker (an error mask, for example 16 for an
+operator's cancel, or no output files) is still in the hand-off spool and gives those same fields;
+it has no output anywhere (as for any retry from here); and, for a first attempt, its claim ended
+`dead_lettered`. No wu-terminal proof or nonce is read, and the reason takes no deadline or target
+hosts: the child keeps the parent's settings. A repeat for a job already retried checks again that
+it is exact-only and that its child was made for this reason. The step prints `checked`,
+`retried` or `refused` with each id (and the child's id), then a count line, and fails if any was
+refused. A dry run reserves nothing.
+
+The batch scheduler does not submit retry children itself. Submit each child the step printed,
+as for any controller retry:
+
+```sh
+usnm-boinc-step --env prod --target bridge --step submit-remote --wait-mins 15 \
+  --var JOB_ID=<child job id> --var HANDOFF_URL=<hand-off container>
+```
 
 ## What runs on the host
 
@@ -746,9 +794,20 @@ and each loaded the whole ledger and opened its stores to look up one page; the 
 loads the ledger once. Before each job reads its page, the process lists the ledger again and
 reads only the files written since, so a page that was dead-lettered and queued again while
 the group ran is refused as it would be by a process of its own.
+Jobs collected at once share that listing. Up to two listings run at once, so two jobs list
+side by side as before. A job waits in two cases: a running listing began after the job needed
+one, or two listings are already running. When a listing ends, the job answers from the newest
+listing that began after the job needed one, found nothing new, and began after every listing
+that read new files had ended. That need not be the listing it waited for. If there is none,
+the job looks again, and the first waiting job to find no usable listing starts the next one.
+After five complete refreshes without a usable listing the job answers from what it has read,
+because `ocr-sync` checks every part again. If a listing's reads failed part way and none begun since
+has finished, the job fails instead and is collected again later. A job collected alone, or with
+`COLLECT_PARALLEL=1`, lists for itself as before, so the saving grows with `COLLECT_PARALLEL`.
 Each job still has its own dispatch root and its own status, so one failed job does not stop the
 rest. Every collect logs a `boinc_collect_timing` line: the seconds its ledger load, its two
-puts and the whole job took.
+puts and the whole job took, how many ledger listings the job started (`ledger_listed`), and
+whether its page came from a listing another job started (`ledger_shared`, 0 or 1).
 
 `COLLECT_GROUP_JOBS=<1 to 100>` is how many jobs are in a group, and so how many jobs' files
 are on disk at once: a group is copied down, collected and written back, and its files are

@@ -25,6 +25,7 @@ SERVICE = HERE / "usnm-boinc-priority-controller@.service"
 TIMER = HERE / "usnm-boinc-priority-controller@.timer"
 LEASE_BREAK_UNIT = HERE / "usnm-boinc-controller-lease-break.service"
 LEASE_BREAK = HERE / "break-stale-lease.sh"
+RUST_UNITS = [HERE / "usnm-controller-schedule.service", HERE / "usnm-controller-refill.service"]
 LOCK = "/run/usnm-boinc-controller-tick.lock"
 sys.path.insert(0, str(ONPREM.parent))
 import feed_collect  # noqa: E402
@@ -248,6 +249,17 @@ class UnitFiles(unittest.TestCase):
         service = parse_unit(ONPREM / "usnm-boinc-held-archive.service")["Service"]
         self.assertIn(f"USNM_HELD_ARCHIVE_TICK_LOCK={LOCK}", service["Environment"])
         self.assertIn(f"TICK_LOCK={LOCK}\n", TICK.read_text())
+
+    def test_the_rust_controllers_services_restart_and_the_refill_worker_only_watches(self):
+        for path in RUST_UNITS:
+            with self.subTest(unit=path.name):
+                unit = parse_unit(path)
+                service = unit["Service"]
+                self.assertEqual(service["Restart"], ["on-failure"])
+                self.assertEqual(unit["Install"]["WantedBy"], ["multi-user.target"])
+                [start] = service["ExecStart"]
+                self.assertTrue(start.startswith("/usr/local/bin/usnm-controller "), start)
+                self.assertEqual("refill" in path.name, " refill --shadow " in start)
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
     def test_systemd_analyze_verifies_an_instance(self):
@@ -803,7 +815,8 @@ class Install(unittest.TestCase):
                     ONPREM / "usnm-boinc-held-archive@.service": "usnm-boinc-held-archive@.service",
                     ONPREM / "usnm-boinc-held-archive@.timer": "usnm-boinc-held-archive@.timer",
                     ONPREM / "usnm-boinc-archive-report.service": "usnm-boinc-archive-report.service",
-                    ONPREM / "usnm-boinc-archive-report.timer": "usnm-boinc-archive-report.timer"}
+                    ONPREM / "usnm-boinc-archive-report.timer": "usnm-boinc-archive-report.timer",
+                    **{path: path.name for path in RUST_UNITS}}
         self.assertEqual(sorted(p.name for p in self.units.iterdir()), sorted(expected.values()))
         for source, name in expected.items():
             self.assertEqual((self.units / name).read_bytes(), source.read_bytes())

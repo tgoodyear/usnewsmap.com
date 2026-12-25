@@ -146,10 +146,13 @@ pub async fn collect_job(
     let mut timing = CollectTiming::default();
     let result = collect_timed(job, curated, out, ledgers, &mut timing).await;
     eprintln!(
-        "boinc_collect_timing job={} status={} ledger_secs={:.3} put_secs={:.3} total_secs={:.3}",
+        "boinc_collect_timing job={} status={} ledger_secs={:.3} ledger_listed={} ledger_shared={} \
+         put_secs={:.3} total_secs={:.3}",
         job.job,
         status(&result),
         timing.ledger.as_secs_f64(),
+        timing.ledger_listed,
+        timing.ledger_shared,
         timing.put.as_secs_f64(),
         started.elapsed().as_secs_f64()
     );
