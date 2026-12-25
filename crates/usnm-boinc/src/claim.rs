@@ -565,7 +565,8 @@ pub enum Released {
     /// as it is.
     ClaimedAgain,
     /// The claim's receipt no longer holds its message (deleted, or taken again after the lease
-    /// ran out). Nothing was sent, and the claim file is left as it is.
+    /// ran out). The claim file is left as it is. Nothing was sent, unless the queue can't extend
+    /// a lease: then a copy went in before the receipt was checked.
     LeaseLost,
 }
 
@@ -611,11 +612,18 @@ pub async fn release(
     let received = match queue.extend(&claim.received(), RELEASE_HOLD).await {
         Ok(received) => received,
         Err(e) if e.downcast_ref::<LeaseLost>().is_some() => return Ok(Released::LeaseLost),
-        // This queue can't tell; release it as it is.
+        // This queue can't move a lease (on Azure, for want of the permission). Its delete
+        // below still checks the receipt, after the copy is sent.
         Err(e) if e.downcast_ref::<ExtendRefused>().is_some() => claim.received(),
         Err(e) => return Err(e),
     };
-    send_back(queue, &received).await?;
+    match queue.release(&received).await {
+        Ok(()) => {}
+        // Another holds or deleted the message. The copy stands, and is at worst a repeat read;
+        // the claim file may be the other's by now, so it is not marked.
+        Err(e) if e.downcast_ref::<LeaseLost>().is_some() => return Ok(Released::LeaseLost),
+        Err(e) => return Err(e),
+    }
     claim.ended = Some("released".into());
     save(handoff, doc_id, &claim).await?;
     Ok(Released::Released)

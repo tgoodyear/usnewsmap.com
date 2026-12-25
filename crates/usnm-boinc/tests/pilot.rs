@@ -6342,6 +6342,44 @@ mod queue_feed {
             .is_some());
     }
 
+    /// #2667: a queue that can't extend a lease checks the receipt only when it deletes. A late
+    /// release there sends a copy, but doesn't mark the claim released.
+    #[tokio::test]
+    async fn a_late_release_on_a_queue_that_cannot_extend_marks_nothing() {
+        let f = fed(true).await;
+        let q = RecordingQueue {
+            inner: f.fx.stores.queue.clone(),
+            extends: Default::default(),
+            ends: ExtendEnds::Refused,
+        };
+        let first_dir = f.fx.tmp.path().join("first");
+        pull(&f, &first_dir, Duration::from_secs(1)).await;
+        publish_claim(&f, &first_dir).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let second_dir = f.fx.tmp.path().join("second");
+        let report = pull(&f, &second_dir, Duration::from_secs(3600)).await;
+        assert_eq!(report.claims.len(), 1, "{:?}", report.skipped);
+
+        let stale = handoff_claim(&f).await;
+        assert_eq!(
+            claim::release(f.handoff.as_ref(), &q, DOC, None)
+                .await
+                .unwrap(),
+            claim::Released::LeaseLost
+        );
+        assert_eq!(handoff_claim(&f).await, stale);
+
+        // The claim that holds the message is released as before.
+        publish_claim(&f, &second_dir).await;
+        assert_eq!(
+            claim::release(f.handoff.as_ref(), &q, DOC, None)
+                .await
+                .unwrap(),
+            claim::Released::Released
+        );
+        assert_eq!(handoff_claim(&f).await.ended.as_deref(), Some("released"));
+    }
+
     /// #2146: a plan that holds a claim past its lease renews it, so the message stays hidden
     /// and no other plan claims the page; a claim no longer held is reported and left alone.
     #[tokio::test]
