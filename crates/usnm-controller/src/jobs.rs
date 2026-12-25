@@ -160,6 +160,24 @@ pub async fn finish(
     Ok(n == 1)
 }
 
+/// Puts a claimed job back as it was, for the next worker at once: this one was told to stop, which
+/// is no failure of the job. False when the claim was lost.
+pub async fn put_back(db: &Db, job: &Claimed) -> anyhow::Result<bool> {
+    db.transaction(async |t| {
+        let n = t
+            .execute(
+                "UPDATE usnm_controller.jobs SET state='queued', claim_expires=NULL,
+                   not_before=now(), updated_at=now()
+                 WHERE id=$1 AND claim_no=$2 AND state='claimed'
+                   AND claim_expires > clock_timestamp()",
+                &[&job.id, &job.claim_no],
+            )
+            .await?;
+        Ok(n == 1)
+    })
+    .await
+}
+
 /// Puts a claimed job back for later, waiting longer each time, or leaves it for an operator
 /// after its last failure. False when the claim was lost.
 pub async fn fail(db: &Db, job: &Claimed, error: &str) -> anyhow::Result<bool> {

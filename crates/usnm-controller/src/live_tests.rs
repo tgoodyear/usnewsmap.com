@@ -1152,6 +1152,57 @@ async fn pg_controller_a_fetcher_that_never_ends_is_not_an_empty_queue() {
     bench.all_done(1..=5, "").await;
 }
 
+/// A stop does not wait until the held archive or a gold run gives its lock back.
+#[tokio::test]
+async fn pg_controller_a_stop_ends_the_wait_for_a_lock() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(5, Mode::Live, "").await else {
+        return;
+    };
+    let refill = bench.config.plans[0].refill.as_ref().unwrap();
+    for (path, column) in [
+        (&refill.tick_lock, "tick_lock_secs"),
+        (&refill.admission_lock, "admission_secs"),
+    ] {
+        let open = || {
+            let mut open = std::fs::OpenOptions::new();
+            open.append(true).create(true).open(path).unwrap()
+        };
+        let held = open();
+        held.try_lock().unwrap();
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            bench.stopping.set(true);
+        };
+        let from = std::time::Instant::now();
+        let (step, ()) = tokio::join!(bench.step("w1"), stop);
+        assert_eq!(step, Step::PutBack, "{}", path.display());
+        assert!(from.elapsed() < Duration::from_secs(5));
+        assert_eq!(bench.ran("batch-inventory"), 0);
+        drop(held);
+        // The ended wait keeps nothing.
+        open().try_lock().unwrap();
+        // How long it lasted is kept, and the job has not failed and may be taken at once.
+        let waited: f64 = bench
+            .one(&format!(
+                "SELECT {column}::float8 FROM usnm_controller.refill_holds WHERE plan=$1
+                 ORDER BY id DESC LIMIT 1"
+            ))
+            .await;
+        assert!(waited >= 0.2, "{column}: {waited}");
+        let left: bool = bench
+            .one(
+                "SELECT state = 'queued' AND failures = 0 AND not_before <= now()
+                 FROM usnm_controller.jobs WHERE plan=$1",
+            )
+            .await;
+        assert!(left);
+        bench.stopping.set(false);
+    }
+    assert_eq!(bench.step("w2").await, Step::Decided(Decision::Refilled));
+    bench.all_done(1..=5, "").await;
+}
+
 #[tokio::test]
 async fn pg_controller_a_stopped_worker_ends_after_its_step() {
     let _one = ONE_AT_A_TIME.lock().await;
