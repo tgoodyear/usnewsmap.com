@@ -2246,8 +2246,8 @@ def move(source, target, entry):
             os.replace(partial, target)
         except OSError:
             copy_atomic(source, target)
-        # A hard link is the file just hashed, unless that changed meanwhile; a copy is read back.
-        require(is_planned(target), f"the archived copy of {source} does not match")
+        # Read again even when it is a hard link: the file may have been rewritten in place.
+        require(sha256_file(target) == entry["sha256"], f"the archived copy of {source} does not match")
         fsync_dir(target.parent)
         require(is_planned(source), f"{source} changed while it was moved; stop and reconcile")
         source.unlink()
