@@ -223,6 +223,11 @@ transcodes. `quality_retention.py` deletes the download copies of finished
 also holds. It runs as its own step, so the flag stays global. See
 [Retention of derived bundle copies](../apps/quality.md#retention-of-derived-bundle-copies).
 
+The scans of an OCR bundle are in `download/` as one joined copy, `<id>_pages`. An operator
+can delete that copy, with a reviewed plan, once its workunit is finished and each scan in
+it has been read again and matched in the kept store on another storage pool. See
+[Bundle input cleanup](bundle-input-cleanup.md).
+
 ## Retiring an app
 
 To stop an app's work without losing anything, deprecate it rather than delete it.
