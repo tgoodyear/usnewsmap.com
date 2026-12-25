@@ -75,6 +75,8 @@ h2 { font-size: 1rem; margin: 8px 0 0; }
 /* Space between letters so similar shapes (Ꮅ, Ꮭ, Ꮑ) can be told apart one by one. Fine for Cherokee and Hebrew letters;
    a joined script (Arabic) would need it off. */
 .script { font-family: var(--font-script); font-size: 2rem; line-height: 1.2; letter-spacing: .18em; overflow-wrap: anywhere; }
+/* Every space in a whole line shows, doubled, at the ends or where the line wraps. */
+.script.spaces { white-space: break-spaces; }
 .script[dir="rtl"], .examples[dir="rtl"] { text-align: right; }
 /* A highlighted letter keeps the advance it has unmarked: its spacing moves inside the box as padding (half each side), so
    highlighting never changes the width of a word or where it wraps. No negative margins: in a right-to-left line a digit or

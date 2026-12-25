@@ -49,7 +49,9 @@ const counted = new Set(); // words answered on this page, so a changed answer i
 // Sent with every answer. The Worker refuses answers to a word marked confusable_display from a page older than this: an
 // already-open tab has the old stylesheet and font, and would send answers about letters it draws alike (worker.mjs, DISPLAY_REVISION).
 // Revision 2 draws a gutter task's leaning line (line.x1); the Worker refuses answers to such a task from an older page.
-const DISPLAY = 3;
+// Revision 4 shows an included reading pick's own question and rules (asksOwn). It is also sent with each request for a task,
+// so an older page is not served a whole-line check on the English page.
+const DISPLAY = 4;
 const SUGGEST_MAX = 200;
 const NOTE_MAX = 1000;
 
@@ -182,6 +184,7 @@ const hasNames = () => !!cfg && !!cfg.labels && Object.keys(cfg.labels).length >
 // The highlight is still the letter's own box, with no padding, so it sits on the letter alone.
 function scriptText(text, diff, named = false) {
   const span = document.createElement("span"); span.className = "script"; span.lang = lang;
+  if (cfg.unit === "lines") span.classList.add("spaces"); // a whole line is judged on its spaces too
   if (cfg.dir) span.dir = cfg.dir;
   const marked = new Set(diff), ls = letters(text), tight = tightAfter(ls);
   if (!ls.length) { const g = document.createElement("span"); g.className = "gap"; g.title = "nothing printed here"; span.appendChild(g); return span; }
@@ -337,6 +340,12 @@ const COVER_BADCROP_HELP = "Pick Bad crop if the picture is broken, or the box c
 
 // A task drawn with another language's configuration than the page's (README.md, "One entry per language") asks a question the
 // page's rules don't cover, so its card carries its own: the rules under the question, and its notes for edge cases behind a fold.
+const asksOwn = () => !!cfg && cfg !== pageCfg && typeof cfg.question === "string" && !!cfg.question;
+// The page's rules and notes are hidden while such a card is shown, so a volunteer never reads two sets that disagree.
+function pageHelp(show) {
+  $("rules").hidden = !show;
+  $("guidance").hidden = !show || !$("guidance").children.length;
+}
 function ownHelp(card) {
   if (!cfg || cfg === pageCfg) return;
   if (typeof cfg.rules === "string" && cfg.rules) { const p = document.createElement("p"); p.className = "how card-rules"; p.textContent = cfg.rules; card.appendChild(p); }
@@ -755,6 +764,7 @@ function render(prev) {
   shownPrev = prev;
   const card = $("card"); card.textContent = "";
   showProgress();
+  pageHelp(!task || !asksOwn());
   $("back").disabled = history.length === 0 || busy;
   const live = !!task && !busy && !fontFailed && !stale;
   $("neither").disabled = $("unsure").disabled = $("notext").disabled = $("badcrop").disabled = $("skip").disabled = !live;
@@ -820,6 +830,12 @@ function render(prev) {
       card.appendChild(src);
     }
     return;
+  }
+  // A reading pick from an included language that asks its own question (whole lines, say) carries that and its help; the others
+  // follow the page's rules.
+  if (asksOwn()) {
+    const q = document.createElement("p"); q.className = "question"; q.textContent = cfg.question; card.appendChild(q);
+    ownHelp(card);
   }
   if (t.label) { const top = document.createElement("div"); top.className = "label"; top.textContent = t.label; card.appendChild(top); }
   const lv = document.createElement("div"); lv.className = "lineview";
@@ -1124,7 +1140,7 @@ async function fetchNext(also = []) {
     if (stale) throw new Error("This page is out of date.");
     await new Promise((ok) => drained.push(ok));
   }
-  const q = new URLSearchParams({ lang });
+  const q = new URLSearchParams({ lang, display: DISPLAY });
   if (mixing()) q.set("mix", "1");
   if (paper) q.set("paper", paper);
   const skip = [...new Set([...also, ...pending.map((p) => p.id), ...skipped.slice().reverse()])].slice(0, SKIP_MAX);
