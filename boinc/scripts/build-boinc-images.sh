@@ -74,6 +74,9 @@ have() { baz acr repository show --name "$registry" --image "$1:$2" -o none 2> /
 # - usnm-boinc-bridge-bin: the usnm-boinc binary, keyed on the Rust sources, embedded BOINC
 #   templates, .dockerignore (the context is the repository) and its Containerfile.
 # Keys are git object hashes of the committed tree, so they name exactly what was built.
+# The binary's key leaves out the commit on purpose: a binary that is used again keeps the
+# USNM_GIT_SHA it was compiled with. That is the build its job records name (exporter_build),
+# and it stays the same until an input of the binary changes.
 base_inputs=(HEAD:boinc/images/base/Containerfile HEAD:boinc/scripts/patch-server-apple-gpu.py
   HEAD:boinc/scripts/patch-server-intel-proc-type.py
   HEAD:boinc/scripts/patch-server-gpu-ram-cap.py
