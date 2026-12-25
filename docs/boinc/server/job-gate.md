@@ -99,7 +99,7 @@ Without the seeding in step 4, every pairing would start as a trial and the queu
 
 5. When the submit logs of a day say nothing would be refused but what you expect, change the setting to `1`.
 
-To reopen a stopped pairing, fix the cause, recall its open jobs and set it to `trial`, or to `open`. Setting a pairing forgets what was seen of it, so an earlier refusal does not stop it again. A refusal that arrives later does. Jobs from before the fix count too, so an old `unrecorded` job refused late can stop `unrecorded`.
+To reopen a stopped pairing, fix the cause, recall its open jobs and set it to `trial`, or to `open`. Setting a pairing forgets what was seen of it, so an earlier refusal does not stop it again. A later refusal counts only if its workunit was made after the pairing was set, so a job from before the fix that comes back late does not stop it. If the fault is not fixed, it takes new jobs, refused in their turn, to stop the pairing again.
 
 To roll back, remove the setting. The next submit sends what was refused. `gate/pairings.json` is then ignored and may stay. An image older than the gate ignores it too.
 
