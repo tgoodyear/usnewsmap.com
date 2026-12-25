@@ -143,6 +143,12 @@ each job's `reason`) and splits each group into units of at most that size. Admi
 counted in pages. Both fields are part of the configuration's hash, so turning bundles on
 makes a new plan, with fresh state.
 
+To change the size of a plan that already bundles, set `unit_pages_now`, for example
+`"unit_pages_now": {"ocr-bulk": 32}`. It takes 1 to 32 for a queue whose `pages_per_unit` is over
+1, and replaces that number for the units made from the next submission on. It isn't part of the
+hash, so the plan keeps its state, and units already sent keep their size. A checkout from before
+this field refuses a config that has it: take it out before going back to one.
+
 Before it submits bundles, the tick checks `bundle_app_version` against the inventory's
 `ocr_app_versions` (#1687): the `usnm_ocr` versions not deprecated in the database, and the
 app's `min_version`. It refuses, after collection and before any submission, when the pinned

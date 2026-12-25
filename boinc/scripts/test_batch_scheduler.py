@@ -6502,6 +6502,30 @@ class BundleTests(unittest.TestCase):
             import shutil
             shutil.rmtree(directory)
 
+    def test_unit_pages_now_resizes_new_units_without_a_new_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            base = queue_config()
+            del base["pages"]
+            planned = dict(base, pages_per_unit={"ocr-bulk": 10, "ocr-priority": 1},
+                           bundle_app_version=106)
+            path.write_text(json.dumps(planned))
+            before = batch.digest(batch.load_config(path))
+            path.write_text(json.dumps(dict(planned, unit_pages_now={"ocr-bulk": 32})))
+            loaded = batch.load_config(path)
+            self.assertEqual(batch.digest(loaded), before)
+            records = self.records(["bulk"] * 33 + ["user"])
+            self.assertEqual([len(unit) for unit in batch.units_of(loaded, records)], [32, 1, 1])
+            # Only a queue the plan already bundles: its app version is pinned and checked.
+            for bad in ({"ocr-bulk": 33}, {"ocr-bulk": 0}, {"ocr-bulk": True}, {"ocr-priority": 2},
+                        {"elsewhere": 2}, {}, [32]):
+                path.write_text(json.dumps(dict(planned, unit_pages_now=bad)))
+                with self.assertRaisesRegex(ValueError, "unit_pages_now"):
+                    batch.load_config(path)
+            path.write_text(json.dumps(dict(base, unit_pages_now={"ocr-bulk": 32})))
+            with self.assertRaisesRegex(ValueError, "unit_pages_now"):
+                batch.load_config(path)
+
     def test_units_split_by_queue_into_groups_of_at_most_the_size(self):
         records = self.records(["bulk", "user", "bulk", "bulk", "user", "bulk"])
         ids = [r["job"]["id"] for r in records]

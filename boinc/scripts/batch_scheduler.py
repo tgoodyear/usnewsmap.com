@@ -211,7 +211,7 @@ SURYA_REQUIRED = {"campaign", "quality_campaign", "engine_image", "engine_llama"
 OPTIONAL_FIELDS = {
     "app", "platform", "resource", "cohort", "cohorts",
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
-    "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
+    "gold_onboarding", "pages_per_unit", "unit_pages_now", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
     "page_deadline_secs", "scan_stage", "column_cut", "column_cut_app_version",
     "reread_list", "reread_list_sha256",
@@ -678,6 +678,12 @@ def load_config(path):
         require(isinstance(units, dict) and units and set(units) <= set(QUEUES) and
                 all(type(n) is int and 1 <= n <= MAX_PAGES_PER_UNIT for n in units.values()),
                 f"pages_per_unit maps ocr-bulk and/or ocr-priority to 1 to {MAX_PAGES_PER_UNIT}")
+    if "unit_pages_now" in config:
+        now_sizes, planned = config["unit_pages_now"], config.get("pages_per_unit", {})
+        require(isinstance(now_sizes, dict) and now_sizes and
+                all(type(n) is int and 1 <= n <= MAX_PAGES_PER_UNIT for n in now_sizes.values()) and
+                all(planned.get(name, 1) > 1 for name in now_sizes),
+                f"unit_pages_now maps a queue the plan already bundles to 1 to {MAX_PAGES_PER_UNIT}")
     if "bundle_app_version" in config:
         require(type(config["bundle_app_version"]) is int and
                 1 <= config["bundle_app_version"] <= 999999999, "invalid bundle_app_version")
@@ -773,10 +779,11 @@ def load_reread_list(path, sha256):
 # the pages exported from now on: a page the plan journaled already keeps its own (#1159).
 # scan_stage is how a scan reaches the BOINC host's staging tree, which holds the same files
 # under the same names either way. reread_list is where the re-read list is: its sha256 pins
-# what it holds, and reread_pages is load_config's reading of it.
+# what it holds, and reread_pages is load_config's reading of it. unit_pages_now is the size of
+# the units made from now on: units already sent keep theirs, and admission counts pages.
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
                "pages_per_host_max", "page_deadline_secs", "scan_stage", "retire_settled",
-               "reread_list", "reread_pages")
+               "reread_list", "reread_pages", "unit_pages_now")
 
 
 def digest(config):
@@ -2928,8 +2935,8 @@ def column_cut_version_problem(snapshot, minimum):
 def units_of(config, records):
     """Split the records to submit into workunits (#1059): by queue and page deadline (a bundle's
     pages share one, #1159), in their order, into groups of at most that queue's pages_per_unit
-    (1, a page alone, by default)."""
-    sizes = config.get("pages_per_unit", {})
+    (1, a page alone, by default). unit_pages_now replaces that number for units made from now on."""
+    sizes = {**config.get("pages_per_unit", {}), **config.get("unit_pages_now", {})}
     groups = {}
     for record in records:
         queue = QUEUE_OF_REASON.get(record["job"]["message"].get("reason"), "ocr-bulk")
