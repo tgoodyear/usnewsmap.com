@@ -54,10 +54,11 @@ const KINDS: [&str; 12] = [
 
 /// What the worker says when it won't take a job, before it reads a page: the checks of
 /// `Job::validate` and `Bundle::validate`, the request's own parse, and what the worker's image
-/// has (engine version, routes, models and profile). A scan that arrived damaged, a missing
-/// model file and an engine's failure are left out: those are the computer's or the page's.
+/// has (engine version, routes, models and profile). A scan that arrived damaged, a missing or
+/// oversized model file ("file over size limit") and an engine's failure are left out: those are
+/// the computer's or the page's.
 /// They go into SQL as they are: no quotes, `%` or `_`.
-const REFUSALS: [&str; 45] = [
+const REFUSALS: [&str; 44] = [
     "job identity mismatch",
     "bundle identity mismatch",
     "unsupported BOINC job version or attempt",
@@ -91,7 +92,6 @@ const REFUSALS: [&str; 45] = [
     "invalid line id",
     "duplicate line id",
     "invalid box for line",
-    "file over size limit",
     "profile digest mismatch",
     "model not in lock",
     "engine version/route differs from job",
@@ -646,6 +646,8 @@ mod tests {
             ),
             ("Error: input scan checksum mismatch", None),
             ("Error: installed model checksum mismatch", None),
+            // A model file on that computer that is over the worker's read limit.
+            ("Error: file over size limit", None),
             ("process got signal 9", None),
             ("", None),
             // Said earlier in the log, but not what the worker ended on.
