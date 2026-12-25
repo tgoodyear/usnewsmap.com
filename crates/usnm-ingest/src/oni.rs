@@ -498,6 +498,7 @@ pub async fn fetch_batch(
         if lccns.is_empty() {
             return Ok(None);
         }
+        run.note_repeats(&issues, opts.issued_before);
         if run.scans_root.is_some() {
             run.materialize_stored_scans(&issues, opts.issued_before, &md5s)
                 .await?;
@@ -534,6 +535,7 @@ pub async fn fetch_batch(
     if !issues.iter().any(|i| i.date < opts.issued_before) {
         return Ok(None);
     }
+    run.note_repeats(&issues, opts.issued_before);
     // Payload files by issue folder; the rest (reel METS, copies of
     // BATCH.xml) now.
     let issue_dirs: HashSet<&str> = issues.iter().map(|i| dir_of(&i.mets)).collect();
@@ -558,7 +560,6 @@ pub async fn fetch_batch(
             continue;
         }
         if !served.contains(&i) {
-            run.leave_out_repeat(issue);
             continue;
         }
         let mets = utf8(run.read(&issue.mets, Some(md5(&issue.mets)?)).await?)?;
@@ -750,12 +751,19 @@ impl Run<'_> {
         Ok(Some(text))
     }
 
-    fn leave_out_repeat(&mut self, issue: &Issue) {
-        tracing::warn!(
-            batch = %self.name, lccn = %issue.lccn, date = %issue.date, edition = issue.edition,
-            mets = %issue.mets, "the batch lists this issue again; this copy left out"
-        );
-        self.done.issues_repeated += 1;
+    /// Log and count the copies [`served_copies`] leaves out.
+    fn note_repeats(&mut self, issues: &[Issue], issued_before: NaiveDate) {
+        let served = served_copies(issues);
+        for (i, issue) in issues.iter().enumerate() {
+            if issue.date < issued_before && !served.contains(&i) {
+                tracing::warn!(
+                    batch = %self.name, lccn = %issue.lccn, date = %issue.date,
+                    edition = issue.edition, mets = %issue.mets,
+                    "the batch lists this issue again; this copy left out"
+                );
+                self.done.issues_repeated += 1;
+            }
+        }
     }
 
     async fn materialize_stored_scans(
@@ -770,7 +778,6 @@ impl Run<'_> {
                 continue;
             }
             if !served.contains(&i) {
-                self.leave_out_repeat(issue);
                 continue;
             }
             let mets_md5 = md5s
@@ -1744,6 +1751,19 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(image).unwrap(), expected);
             }
         }
+        // A rerun that keeps no scans reports the repeat too.
+        let (_, fetched) = fetch_batch(
+            &site,
+            store.as_ref(),
+            to,
+            &opts(),
+            "batch_pst_test_ver01",
+            &dir.path().join("tmp"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fetched.issues_repeated, 1);
         // Nothing of the copy left out was asked for.
         assert!(!site
             .asked
