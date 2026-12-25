@@ -3426,6 +3426,62 @@ class NativePlanTests(unittest.TestCase):
         self.tick()
         self.assertNotIn("native_paused", self.state)
 
+    def failed_submission_with_its_journals_gone(self):
+        self.fake.refuse = {13}
+        self.tick()
+        self.fake.refuse = set()
+        named = self.state["native_pause_submitted"]["jobs"]
+        self.fake.rows[:] = [row for row in self.fake.rows if row["job"]["id"] not in named]
+        return named
+
+    def test_a_submit_pause_stays_while_the_server_holds_one_of_its_jobs(self):
+        named = self.failed_submission_with_its_journals_gone()
+        inventory = self.fake.inventory
+        for what, held in (("workunit", {"existing_jobs": [named[0]], "existing_workunits": 1}),
+                           ("bridge journal", {"jobs": {named[0]: {"stage": "reserved", "spool": None}}})):
+            with self.subTest(what):
+                self.fake.inventory = lambda held=held: {**inventory(), **held}
+                self.tick()
+                self.assertIn("native_paused", self.state)
+        self.fake.inventory = inventory
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_submit_pause_without_its_full_list_clears_only_if_it_names_fewer_than_five(self):
+        named = self.failed_submission_with_its_journals_gone()
+        paused = dict(self.state["native_paused"])
+        # The list is missing, or is an earlier pause's.
+        for submitted in (None, {"at": paused["at"] - 1, "jobs": named}):
+            for count, clears in ((5, False), (4, True), (0, False)):
+                with self.subTest(submitted=bool(submitted), count=count):
+                    state = {"native_paused": {**paused, "jobs": [f"{n:x}" * 64 for n in range(10, 10 + count)]}}
+                    if submitted:
+                        state["native_pause_submitted"] = submitted
+                    self.state = state
+                    self.fake.rows.clear()
+                    self.tick()
+                    self.assertEqual("native_paused" not in self.state, clears)
+
+    def test_a_submit_pause_rereads_the_journals_only_when_it_could_clear(self):
+        self.fake.refuse = {13}
+        self.tick()
+        self.fake.refuse = set()
+        reads, records = [], self.fake.records
+        self.fake.records = lambda: reads.append(1) or records()
+        self.tick()
+        self.assertIn("native_paused", self.state)
+        self.assertEqual(len(reads), 1)
+
+    def test_pages_left_by_a_cleared_submit_pause_have_their_scans_pushed_again(self):
+        self.failed_submission_with_its_journals_gone()
+        exported, export = [], self.fake.export
+        self.fake.export = lambda pages, job_ids=(): exported.extend(pages) or export(pages, job_ids)
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+        self.assertTrue(exported)
+        left = [page for page in exported if page.get("restage")]
+        self.assertEqual(len(left), 4)
+
     def lock_timeout_on_submit(self, created=()):
         """The next submission fails as onprem-step.sh does when the lock stays held; `created`
         says what the failed step nevertheless left on the server."""
@@ -8190,6 +8246,19 @@ class QueueTransportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "gone from the scan server"):
                 t.export(pages, [])
             step.assert_not_called()
+
+    def test_export_restages_a_page_left_by_a_cleared_submit_pause(self):
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "root@boinc.example", "--"]
+        cfg["scans_root"] = "/tank/ocr/scans"
+        t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+        base = "keep/dlc_aaa/sn1/1890-05-03/1/1"
+        page = {"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "pushed_to": "onprem",
+                "scan_base": base, "scan": f"/tank/ocr/scans/{base}.jp2", "restage": True}
+        with patch.object(t, "push_pages", return_value=({base: f"{base}.jp2"}, [], {})) as push, \
+                patch.object(t, "step"):
+            t.export([page], [])
+        push.assert_called_once_with([base])
 
     def stale_export_fixture(self, skip_truncated):
         cfg = queue_config()

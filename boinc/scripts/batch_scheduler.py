@@ -2336,10 +2336,11 @@ class Transport:
             # A deadline retry's page (#1417) was pushed for its failed job, days or weeks ago:
             # neither the BOINC host's staged scans (4 days) nor the hand-off container's
             # scans/ (30 days) are kept that long for sure, so it goes again, wherever export
-            # reads it. Only an operator's recorded retry names `supersedes`.
+            # reads it. Only an operator's recorded retry names `supersedes`. A page whose job
+            # vanished under a submission pause (`restage`) may be as old.
             stale = sorted({page["scan_base"] for page in pages
                             if page.get("scan_base") and (page.get("pushed_to", "container") != dest
-                                                          or page.get("supersedes"))})
+                                                          or page.get("supersedes") or page.get("restage"))})
             if stale:
                 # Checked as a first push is (#1457): a scan that was cut short, or became so
                 # after its first push, is not sent again.
@@ -3312,6 +3313,7 @@ class QueueFeed:
             {"page": page, "batch": claim["batch"], "scan": claim["scan"],
              "scan_base": claim["scan_base"], "pushed_to": claim.get("pushed_to", "container"),
              **({"supersedes": claim["supersedes"]} if claim.get("supersedes") else {}),
+             **({"restage": True} if claim.get("restage") else {}),
              **({"cut_short": True} if "export_truncated" in claim else {})}
             for page, claim in sorted(self.claims.items()) if claim.get("scan")]
 
@@ -4527,24 +4529,24 @@ def native_pause_from_collect(paused):
     return str(paused.get("reason", "")).startswith(NATIVE_COLLECT_PAUSE)
 
 
-def native_submit_pause_gone(paused, submitted, records, existing_jobs, existing_workunits, pending_jobs,
-                             server, existing_limit):
-    """Whether no job of a failed submission exists anywhere any more: no hand-off journal in
-    `records`, no BOINC workunit, no pending result and no bridge journal. Such a pause has
-    nothing left to reconcile, and --resume-native would only lift it. `submitted` is the state's
-    native_pause_submitted, every job of the submission: the pause itself names the first five. A
-    pause recorded without that list counts only if it names fewer than five. A pause with no
-    jobs named, or a workunit inventory at its limit (counting archived bundles that have no
-    journal), is never proof."""
+def native_submit_pause_jobs(paused, submitted, existing_jobs, existing_workunits, pending_jobs, server,
+                             existing_limit):
+    """Every job of a failed submission, if the server holds none of them (no BOINC workunit, no
+    pending result, no bridge journal), else an empty set. Once no hand-off journal is there for
+    them either, the pause has nothing left to reconcile, and --resume-native would only lift it.
+    `submitted` is the state's native_pause_submitted, every job of the submission: the pause
+    itself names the first five. A pause recorded without that list counts only if it names fewer
+    than five. A pause with no jobs named, or a workunit inventory at its limit (counting archived
+    bundles that have no journal), is never proof."""
     jobs = paused.get("jobs")
     if isinstance(submitted, dict) and submitted.get("at") == paused.get("at"):
         jobs = submitted.get("jobs")
     elif isinstance(jobs, list) and len(jobs) >= 5:
-        return False
-    if not isinstance(jobs, list) or not jobs or max(len(existing_jobs), existing_workunits) >= existing_limit:
-        return False
-    named = {record["job"]["id"] for record in records}
-    return not set(jobs) & (named | set(existing_jobs) | set(pending_jobs) | set(server))
+        return set()
+    if not isinstance(jobs, list) or max(len(existing_jobs), existing_workunits) >= existing_limit:
+        return set()
+    jobs = set(jobs)
+    return set() if jobs & (set(existing_jobs) | set(pending_jobs) | set(server)) else jobs
 
 
 def owed_native_pause_clears(state):
@@ -6859,9 +6861,13 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         elif paused and not native_pause_from_collect(paused):
             # Nothing unpublished or kept any more: the submission pause goes on without it.
             changed = paused.pop("collect", None) is not None
-            if native_submit_pause_gone(paused, state.get("native_pause_submitted"),
-                                        records if count else read_records(), existing_jobs,
-                                        existing_workunits, pending_jobs, server, existing_limit):
+            gone = native_submit_pause_jobs(paused, state.get("native_pause_submitted"), existing_jobs,
+                                            existing_workunits, pending_jobs, server, existing_limit)
+            if gone and not count and not gone & {record["job"]["id"] for record in records}:
+                # Read again only when the pause could clear: every journal is read over ssh.
+                records = read_records()
+                owned = own(records)
+            if gone and not gone & {record["job"]["id"] for record in records}:
                 # The failed submission's jobs have since left the hand-off container and the
                 # server holds nothing for them: they can never be submitted, and no workunit is
                 # there to reconcile. The pause clears by itself, alerted and kept on record like
@@ -6875,6 +6881,13 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 state["native_pause_clears"] = (state.get("native_pause_clears", [])
                                                 + [native_pause_cleared])[-NATIVE_PAUSE_CLEARS:]
                 state["native_pause_clear_pending"] = owed_native_pause_clears(state) + [native_pause_cleared]
+                if feed:
+                    # The claims left without a journal are exported again. Their scans were pushed
+                    # before the pause, and the staged copies may have expired since.
+                    for page, claim in feed.claims.items():
+                        if page not in owned and claim.get("scan"):
+                            claim["restage"] = True
+                    feed.restore()
                 changed = True
             if changed:
                 persist()
