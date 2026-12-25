@@ -2214,6 +2214,107 @@ class SlicedBridgeTests(BridgeTests):
         self.dispatch.rename(other)
         self.refused("exported again", argv=argv)
 
+    def in_hand_off(self, name):
+        path = self.dispatch / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+
+    def of_job_1(self):
+        """Job 1's journal and the outputs of its bundle that are still in place."""
+        return (tree(self.handoff / "jobs" / job_id(1)) if (self.handoff / "jobs" / job_id(1)).exists() else {},
+                {name: data for name, data in tree(self.results).items() if self.bundle_x in str(name)})
+
+    def test_a_job_partly_restored_keeps_its_journal_and_outputs(self):
+        # restore-held uploads a job's objects one by one, record.json last, and lets the hand-off
+        # lock go between them, so any one of these can be all that is there.
+        for name in ("dispatch/jobs/{}/page", "dispatch/jobs/{}/accepted/text.txt",
+                     "dispatch/quarantine/{}/record.json", "spool/{}/host_id"):
+            for hold in (1, 2, 3, "retry"):
+                with self.subTest(name=name, hold=hold):
+                    if hold == "retry":
+                        with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):
+                            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+                        before = self.of_job_1()
+                        self.in_hand_off(name.format(job_id(1)))
+                    else:
+                        before = self.of_job_1()
+                        with self.between_slices(lambda: self.in_hand_off(name.format(job_id(1))), hold):
+                            self.refused("exported again", job_id(1))
+                        if hold == 3:
+                            before = ({}, before[1])
+                    self.assertEqual(self.of_job_1(), before)
+                    self.refused("exported again", job_id(1))
+                    if hold != 1:  # without a plan a run that is given no root has none to look in
+                        self.refused("exported again", job_id(1), argv=super().argv(*self.APPLY))
+                    self.assertEqual(self.of_job_1(), before)
+                self.tearDown()
+                self.setUp()
+
+    def test_what_a_delete_or_a_dead_upload_leaves_is_no_object(self):
+        # As the hand-off's own listing, which the dispatch step ends with, sees it.
+        (self.dispatch / "dispatch/jobs" / job_id(1) / "accepted").mkdir(parents=True)
+        (self.dispatch / "spool" / job_id(2)).mkdir(parents=True)
+        self.in_hand_off(f"dispatch/quarantine/{job_id(3)}/.tmp-archive-1-ab")
+        self.finish()
+
+    def test_the_root_a_refused_resume_was_given_is_kept(self):
+        whole = super().argv(*self.APPLY)
+        with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(whole)[0], 1)
+        self.export_again(1)
+        self.refused("exported again")
+        self.refused("exported again", argv=whole)
+        self.assertTrue((self.handoff / "jobs" / job_id(1) / "record.json").is_file())
+
+    def test_an_output_written_again_after_a_resume_looked_for_the_files_stops_it(self):
+        for hold in (1, 2, 3, 4):
+            with self.subTest(hold=hold):
+                output = self.results / "0" / f"usnm_ocrb_{self.bundle_x}__file_texts"
+                self.stopped_after_the_last_move()
+                with self.between_slices(lambda: self.put_back(output), hold):
+                    self.refused(output.name, "stop and reconcile")
+                self.assertTrue(output.exists())
+            self.tearDown()
+            self.setUp()
+
+    def test_a_file_written_again_while_the_archive_is_read_stops_the_receipt(self):
+        real = archive.archived_entries
+        for name in ("journal", "output", "export"):
+            with self.subTest(back=name):
+                def back():
+                    if name == "journal":
+                        self.put_back(self.handoff / "jobs" / job_id(1) / "record.json")
+                    elif name == "output":
+                        self.put_back(self.results / "0" / f"usnm_ocrb_{self.bundle_x}__file_texts")
+                    else:
+                        self.export_again(1)
+
+                def entries(root):
+                    found = real(root)
+                    if root.name == "spool":
+                        back()
+                    return found
+
+                with mock.patch.object(archive, "archived_entries", entries):
+                    self.refused("stop and reconcile")
+                self.refused("stop and reconcile")
+            self.tearDown()
+            self.setUp()
+
+    def test_an_output_written_again_between_slices_keeps_the_journals_too(self):
+        output = self.results / "0" / f"usnm_ocrb_{self.bundle_x}__file_texts"
+
+        def again():
+            data = output.read_bytes()
+            output.unlink()
+            output.write_bytes(data)
+            os.utime(output, ns=(1, 1))
+
+        before = tree(self.handoff)
+        with self.between_slices(again, 2):
+            self.refused(output.name, "stop and reconcile")
+        self.assertEqual(before, tree(self.handoff))
+
     def test_a_stop_ends_the_slice_after_the_items_under_way(self):
         seen, begun = [], threading.Event()
 
@@ -2246,8 +2347,8 @@ class SlicedBridgeTests(BridgeTests):
                 mock.patch.object(archive.time, "sleep", events.append):
             code, _, errors = run(self.argv(*self.APPLY, "--slice-gap-secs", "7"))
         self.assertEqual(code, 0, errors)
-        # The plan's check, the journals, the outputs.
-        self.assertEqual(events, ["hold", 7, "hold", 7, "hold"])
+        # The plan's check, the journals, the outputs, the last check before the receipt.
+        self.assertEqual(events, ["hold", 7, "hold", 7, "hold", 7, "hold"])
 
     def test_a_file_rewritten_with_the_same_size_while_planning_moves_nothing(self):
         for path in (self.handoff / "jobs" / job_id(1) / "page", self.handoff / "jobs" / job_id(2) / "record.json",

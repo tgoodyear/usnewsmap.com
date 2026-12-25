@@ -958,6 +958,9 @@ print(sum(1 for p in json.load(open(sys.argv[1]))["pages"] if p.get("held")))
     size_next_batch "$batch_pages" "$paused_secs"
   fi
 done
+# After the last batch too, and when the budget ended the loop: with no pause of this run's own open,
+# a stopped timer is an operator's.
+if $ALONGSIDE && [ -z "$PAUSE_START" ] && operator_paused; then OPERATOR_PAUSED=true; fi
 if $BUDGET_ENDED || $OPERATOR_PAUSED; then
   ended=budget_ended
   ! $OPERATOR_PAUSED || ended=operator_paused

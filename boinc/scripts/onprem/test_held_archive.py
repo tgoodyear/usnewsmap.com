@@ -438,6 +438,9 @@ class HeldArchive(unittest.TestCase):
                 done = self.run_archive("--alongside", "--max-batches", "1", FAKE_BRIDGE_FAILS=fails)
                 self.assertEqual(done.returncode, 1 if fails else 0, done.stderr)
                 self.assertEqual((self.root / "timer").read_text().strip(), "inactive")
+                if not fails:
+                    self.assertTrue(self.summary(done)["operator_paused"])
+                    self.assertEqual(self.summary(done)["closing_dry_run"], "skipped")
 
     def test_alongside_an_operators_stop_ends_the_wait_for_the_started_tick(self):
         done = self.run_archive("--alongside", "--max-batches", "2", FAKE_JOB_LOOKS="12", FAKE_JOB_STOP="11")
