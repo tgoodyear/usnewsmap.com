@@ -79,6 +79,7 @@ class Fake:
                                             {job_id for job_id, job in self.jobs.items()
                                              if job["stage"] == "submitted"}),
                     "jobs": copy.deepcopy(self.jobs)}
+        snapshot["existing_workunits"] = len(snapshot["existing_jobs"])
         if self.other_app:
             by_app = snapshot["pending_workunits_by_app"] = {"usnm_ocr": len(pending)}
             by_app[self.other_app] = by_app.get(self.other_app, 0) + self.other
@@ -3347,6 +3348,169 @@ class NativePlanTests(unittest.TestCase):
         event = self.tick()
         self.assertEqual(self.native_submissions(), [])
         self.assertEqual(event["backpressure_reason"], "native_paused")
+
+    def test_a_submit_pause_clears_once_every_job_it_names_is_gone(self):
+        self.fake.refuse = {13}
+        self.tick()
+        paused = dict(self.state["native_paused"])
+        named = set(paused["jobs"])
+        self.assertTrue(named)
+        self.assertEqual(self.fake.jobs, {})
+        self.fake.refuse = set()
+        # One named job still has its hand-off journal: the pause stays.
+        rows = self.fake.rows
+        kept = [row for row in rows if row["job"]["id"] in named][:1]
+        self.assertTrue(kept)
+        rows[:] = [row for row in rows if row["job"]["id"] not in named] + kept
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        # The last one leaves too: nothing is left to reconcile, so the pause clears itself.
+        rows[:] = [row for row in rows if row["job"]["id"] not in named]
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(cleared["paused_at"], paused["at"])
+        self.assertIn("no job of the failed submission is left", cleared["message"])
+        self.assertTrue(self.state["native_pause_clears"][-1]["gone"])
+        self.assertNotIn("native_pause_submitted", self.state)
+
+    def test_a_submit_pause_waits_for_the_jobs_past_the_five_it_names(self):
+        self.config["pages_per_host"] = 24
+        self.fake.refuse = {13}
+        self.tick()
+        paused = self.state["native_paused"]
+        submitted = self.state["native_pause_submitted"]["jobs"]
+        self.assertEqual(paused["jobs"], submitted[:5])
+        self.assertEqual(paused["count"], len(submitted))
+        self.assertGreater(len(submitted), 5)
+        self.fake.refuse = set()
+        # The five are gone, a sixth still has its journal.
+        rows = self.fake.rows
+        rows[:] = [row for row in rows if row["job"]["id"] not in submitted[:5]]
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        # A pause recorded without the full list can't show that there was no sixth.
+        full = self.state.pop("native_pause_submitted")
+        rows[:] = [row for row in rows if row["job"]["id"] not in submitted]
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.state["native_pause_submitted"] = full
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_submit_pause_with_a_settled_collect_clears_in_the_same_tick(self):
+        self.fake.refuse = {13}
+        self.tick()
+        named = set(self.state["native_pause_submitted"]["jobs"])
+        self.fake.refuse = set()
+        # An earlier tick recorded a kept result beside the pause; it has since been settled.
+        self.state["native_paused"]["collect"] = {"at": 1, "cause": "collect", "jobs": ["x"]}
+        self.fake.rows[:] = [row for row in self.fake.rows if row["job"]["id"] not in named]
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        self.assertEqual(len([a for a in event["alerts"] if a["code"] == "native_pause_cleared"]), 1)
+
+    def test_a_submit_pause_stays_while_the_workunit_inventory_is_at_its_limit(self):
+        self.fake.refuse = {13}
+        self.tick()
+        named = set(self.state["native_paused"]["jobs"])
+        self.fake.refuse = set()
+        self.fake.rows[:] = [row for row in self.fake.rows if row["job"]["id"] not in named]
+        # Archived bundles with no journal fill the inventory: their ids are not listed, so the
+        # named jobs could be among them.
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "existing_jobs_limit": 10, "existing_workunits": 10}
+        event = self.tick()
+        self.assertIn("native_paused", self.state)
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.fake.inventory = inventory
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_submit_pause_stays_when_the_server_reports_no_workunit_count(self):
+        self.failed_submission_with_its_journals_gone()
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {k: v for k, v in inventory().items() if k != "existing_workunits"}
+        self.tick()
+        self.assertIn("native_paused", self.state)
+        self.fake.inventory = lambda: {**inventory(), "existing_workunits": 0}
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_page_whose_scan_is_gone_after_a_submit_pause_is_given_back(self):
+        self.failed_submission_with_its_journals_gone()
+        exported, gone, export = [], [], self.fake.export
+        def without_one_scan(pages, job_ids=()):
+            gone[:] = [page["page"] for page in pages if page.get("restage")][:1]
+            self.fake.export_gone = set(gone)
+            pages = [page for page in pages if page["page"] not in gone]
+            exported.extend(page["page"] for page in pages)
+            return export(pages, job_ids)
+        self.fake.export = without_one_scan
+        self.tick()
+        self.assertEqual(len(gone), 1)
+        # The others are exported in the same tick; this one's message goes back to the queue.
+        self.assertTrue(exported)
+        self.assertNotIn(gone[0], self.state["claims"])
+        self.assertNotIn(gone[0], self.state["selected"])
+        self.assertTrue([a for a in self.fake.actions if a[0] == "release"])
+
+    def failed_submission_with_its_journals_gone(self):
+        self.fake.refuse = {13}
+        self.tick()
+        self.fake.refuse = set()
+        named = self.state["native_pause_submitted"]["jobs"]
+        self.fake.rows[:] = [row for row in self.fake.rows if row["job"]["id"] not in named]
+        return named
+
+    def test_a_submit_pause_stays_while_the_server_holds_one_of_its_jobs(self):
+        named = self.failed_submission_with_its_journals_gone()
+        inventory = self.fake.inventory
+        for what, held in (("workunit", {"existing_jobs": [named[0]], "existing_workunits": 1}),
+                           ("bridge journal", {"jobs": {named[0]: {"stage": "reserved", "spool": None}}})):
+            with self.subTest(what):
+                self.fake.inventory = lambda held=held: {**inventory(), **held}
+                self.tick()
+                self.assertIn("native_paused", self.state)
+        self.fake.inventory = inventory
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_submit_pause_without_its_full_list_clears_only_if_it_names_fewer_than_five(self):
+        named = self.failed_submission_with_its_journals_gone()
+        paused = dict(self.state["native_paused"])
+        # The list is missing, or is an earlier pause's.
+        for submitted in (None, {"at": paused["at"] - 1, "jobs": named}):
+            for count, clears in ((5, False), (4, True), (0, False)):
+                with self.subTest(submitted=bool(submitted), count=count):
+                    state = {"native_paused": {**paused, "jobs": [f"{n:x}" * 64 for n in range(10, 10 + count)]}}
+                    if submitted:
+                        state["native_pause_submitted"] = submitted
+                    self.state = state
+                    self.fake.rows.clear()
+                    self.tick()
+                    self.assertEqual("native_paused" not in self.state, clears)
+
+    def test_a_submit_pause_rereads_the_journals_only_when_it_could_clear(self):
+        self.fake.refuse = {13}
+        self.tick()
+        self.fake.refuse = set()
+        reads, records = [], self.fake.records
+        self.fake.records = lambda: reads.append(1) or records()
+        self.tick()
+        self.assertIn("native_paused", self.state)
+        self.assertEqual(len(reads), 1)
+
+    def test_pages_left_by_a_cleared_submit_pause_have_their_scans_pushed_again(self):
+        self.failed_submission_with_its_journals_gone()
+        exported, export = [], self.fake.export
+        self.fake.export = lambda pages, job_ids=(): exported.extend(pages) or export(pages, job_ids)
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+        self.assertTrue(exported)
+        left = [page for page in exported if page.get("restage")]
+        self.assertEqual(len(left), 4)
 
     def lock_timeout_on_submit(self, created=()):
         """The next submission fails as onprem-step.sh does when the lock stays held; `created`
@@ -8111,6 +8275,32 @@ class QueueTransportTests(unittest.TestCase):
                 patch.object(t, "step") as step:
             with self.assertRaisesRegex(ValueError, "gone from the scan server"):
                 t.export(pages, [])
+            step.assert_not_called()
+
+    def test_export_restages_a_page_left_by_a_cleared_submit_pause(self):
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "root@boinc.example", "--"]
+        cfg["scans_root"] = "/tank/ocr/scans"
+        t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+        base = "keep/dlc_aaa/sn1/1890-05-03/1/1"
+        page = {"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "pushed_to": "onprem",
+                "scan_base": base, "scan": f"/tank/ocr/scans/{base}.jp2", "restage": True}
+        with patch.object(t, "push_pages", return_value=({base: f"{base}.jp2"}, [], {})) as push, \
+                patch.object(t, "step"):
+            t.export([page], [])
+        push.assert_called_once_with([base])
+        # Its scan is gone: it is left out for the caller to give back, and the rest is exported.
+        other = {**page, "page": "sn1/1890-05-03/ed-1/seq-2", "scan_base": base[:-1] + "2",
+                 "scan": f"/tank/ocr/scans/{base[:-1]}2.jp2"}
+        del other["restage"]
+        with patch.object(t, "push_pages", return_value=({}, [base], {})), patch.object(t, "step") as step:
+            t.export([page, other], [])
+            self.assertEqual(t.export_gone, {page["page"]})
+            self.assertEqual(step.call_args.kwargs["HANDOFF_SCANS"], f"{base[:-1]}2.jp2")
+            # One with a job on record still waits for an operator.
+            step.reset_mock()
+            with self.assertRaisesRegex(ValueError, "gone from the scan server"):
+                t.export([{**page, "supersedes": "a" * 64}, other], [])
             step.assert_not_called()
 
     def stale_export_fixture(self, skip_truncated):
