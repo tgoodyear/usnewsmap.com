@@ -7,11 +7,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 FONT = 'font-family="Helvetica Neue, Helvetica, Arial, sans-serif"'
 INK, MUTED, LINE = "#222", "#666", "#ccc"
-TESS, QWEN, HAIKU, OPUS = "#2a78d6", "#4f7a35", "#d9822b", "#6b4c94"
+TESS, XIAOMI, QWEN, HAIKU, OPUS = "#2a78d6", "#d6457f", "#4f7a35", "#d9822b", "#6b4c94"
 
-FIG1 = [("French", "fr-new", 13.85, 5.35, 5.29, 5.37), ("Finnish", "fi-new", 10.41, 3.27, 1.35, 0.58),
-        ("Swedish", "sv-new", 8.75, 2.08, 0.92, 0.54), ("German", "de-rz81", 4.65, 1.56, 1.19, 0.85),
-        ("English", "en-as", 3.40, 0.67, 0.53, 0.42)]
+FIG1 = [("French", "fr-new", 13.85, 5.52, 5.35, 5.29, 5.37), ("Finnish", "fi-new", 10.41, 5.40, 3.27, 1.35, 0.58),
+        ("Swedish", "sv-new", 8.75, 2.54, 2.08, 0.92, 0.54), ("German", "de-rz81", 4.65, 2.37, 1.56, 1.19, 0.85),
+        ("English", "en-as", 3.40, 0.48, 0.67, 0.53, 0.42)]
 FIG2 = [  # arm, passes the gate, then value, low, high for each panel
     ("Tesseract, column strips", None, (.715, .684, .747), (35.8, 30.4, 42.3), (6.3, 4.1, 9.3), (10.7, 6.5, 15.0)),
     ("Haiku, blocks, low", False, (.892, .871, .910), (16.9, 13.1, 21.2), (4.0, 2.3, 6.3), (16.9, 12.3, 21.2)),
@@ -45,9 +45,9 @@ def save(name, w, h, title, desc, o):
 def fig1():
     w, h, x0, x1, top, step = 760, 370, 170, 730, 96, 46
     X = lambda v: x0 + (math.log(v) - math.log(.35)) / (math.log(16) - math.log(.35)) * (x1 - x0)
-    names = [("Tesseract", TESS), ("Qwen3-VL 8B", QWEN), ("Haiku 5.5", HAIKU), ("Opus 5.6", OPUS)]
+    names = [("Tesseract", TESS), ("Xiaomi-OCR-0", XIAOMI), ("Qwen3-VL 8B", QWEN), ("Haiku 5.5", HAIKU), ("Opus 5.6", OPUS)]
     o = [text(20, 28, "Character error rate on human-transcribed crops", 16, weight="bold")]
-    for (n, c), x in zip(names, (170, 270, 392, 494)):
+    for (n, c), x in zip(names, (170, 262, 380, 494, 588)):
         o += [dot(x + 6, 53, c, n), text(x + 18, 57, n, 12)]
     bottom = top + step * len(FIG1) - 10
     for t in (.5, 1, 2, 5, 10):

@@ -29,7 +29,7 @@ Four Claude models, called through the Anthropic API, read the crops and pages f
 
 ![Character error rate by reader and language](figures/cer-by-reader.svg)
 
-On the French set, Qwen3-VL 8B, Haiku and Opus are within 0.1 points of each other and their dots overlap.
+On the French set, Xiaomi-OCR-0, Qwen3-VL 8B, Haiku and Opus are within 0.25 points of each other and their dots overlap.
 
 ### Decision
 
