@@ -58,7 +58,7 @@ const KINDS: [&str; 12] = [
 /// oversized model file ("file over size limit") and an engine's failure are left out: those are
 /// the computer's or the page's.
 /// They go into SQL as they are: no quotes, `%` or `_`.
-const REFUSALS: [&str; 44] = [
+const REFUSALS: [&str; 45] = [
     "job identity mismatch",
     "bundle identity mismatch",
     "unsupported BOINC job version or attempt",
@@ -66,6 +66,7 @@ const REFUSALS: [&str; 44] = [
     "a GHN page is read by line jobs only",
     "engine does not match language route",
     "invalid batch version",
+    "a GHN page is not in a Penn State batch",
     "invalid scan checksum",
     "invalid scan size",
     "invalid scan URL",
