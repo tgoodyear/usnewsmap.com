@@ -93,6 +93,54 @@ impl<'a, R: Runner> Worker<'a, R> {
         }
     }
 
+    /// Gives the plan one hold after another, with a wait between them.
+    async fn run(&self, poll: Duration, once: bool) -> anyhow::Result<()> {
+        let plan = &self.plan.plan;
+        // Why the last hold did nothing: said once and not at every look.
+        let mut said = "";
+        loop {
+            let held = self.hold().await;
+            let until = Instant::now() + self.wait(held.as_ref().ok().copied(), poll);
+            let mut failed = None;
+            match held {
+                Ok(Hold::Nothing(why)) => {
+                    if why != said {
+                        tracing::info!(plan, why, "nothing collected");
+                    }
+                    said = why;
+                }
+                Ok(Hold::Done(done)) => {
+                    said = "";
+                    if done.failed > 0 {
+                        failed = Some(anyhow::anyhow!("a step of {plan} failed"));
+                    }
+                }
+                Err(error) => {
+                    said = "";
+                    tracing::warn!(
+                        plan,
+                        error = format!("{error:#}"),
+                        "the hold failed; trying again"
+                    );
+                    failed = Some(error.context(format!("collecting {plan}")));
+                }
+            }
+            if once {
+                return failed.map_or(Ok(()), Err);
+            }
+            loop {
+                if self.stopping.get() {
+                    return Ok(());
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(LOOK.min(left)).await;
+            }
+        }
+    }
+
     /// How long the plan waits for its next hold.
     fn wait(&self, hold: Option<Hold>, poll: Duration) -> Duration {
         if hold.is_some_and(Hold::goes_on) {
@@ -276,70 +324,16 @@ fn state(dir: &Path) -> anyhow::Result<State> {
     State::parse(&read(&path)?).with_context(|| format!("in {}", path.display()))
 }
 
-/// Gives each plan its holds until the worker is told to stop. Each plan has its own waits: one
-/// whose steps fail does not slow the others down.
+/// Collects every plan until the worker is told to stop. The plans do not wait for each other: a
+/// long or failing step of one delays no other. With `once`, each has one hold, and the first
+/// failure is the result.
 pub async fn run<R: Runner>(
     workers: &[Worker<'_, R>],
-    stopping: &Cell<bool>,
     poll: Duration,
     once: bool,
 ) -> anyhow::Result<()> {
-    // Of each plan: when its next hold is due, and why it did nothing at its last one, which is
-    // said once and not at every look.
-    let mut plans = vec![(Instant::now(), ""); workers.len()];
-    loop {
-        let mut failed = None;
-        for (worker, (due, said)) in workers.iter().zip(&mut plans) {
-            if *due > Instant::now() {
-                continue;
-            }
-            let plan = &worker.plan.plan;
-            let held = worker.hold().await;
-            *due = Instant::now() + worker.wait(held.as_ref().ok().copied(), poll);
-            match held {
-                Ok(hold) => {
-                    let why = match hold {
-                        Hold::Nothing(why) => why,
-                        Hold::Done(_) => "",
-                    };
-                    if why != *said && !why.is_empty() {
-                        tracing::info!(plan, why, "nothing collected");
-                    }
-                    *said = why;
-                    if let Hold::Done(Collected { failed: 1.., .. }) = hold {
-                        failed = Some(anyhow::anyhow!("a step of {plan} failed"));
-                    }
-                }
-                Err(error) => {
-                    *said = "";
-                    tracing::warn!(
-                        plan,
-                        error = format!("{error:#}"),
-                        "the hold failed; trying again"
-                    );
-                    failed = Some(error.context(format!("collecting {plan}")));
-                }
-            }
-        }
-        if once {
-            return failed.map_or(Ok(()), Err);
-        }
-        // Always a moment without the locks, also when another plan's hold is due already.
-        let next = plans.iter().map(|(due, _)| *due).min();
-        let until = next.map_or(Instant::now() + poll, |due| {
-            due.max(Instant::now() + BETWEEN)
-        });
-        loop {
-            if stopping.get() {
-                return Ok(());
-            }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            tokio::time::sleep(LOOK.min(left)).await;
-        }
-    }
+    let all = futures::future::join_all(workers.iter().map(|w| w.run(poll, once))).await;
+    all.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -721,7 +715,7 @@ mod tests {
             bad.stopping.set(true);
         };
         let poll = Duration::from_millis(5);
-        let both = async { tokio::join!(run(&workers, &bad.stopping, poll, false), more) };
+        let both = async { tokio::join!(run(&workers, poll, false), more) };
         let (ran, ()) = tokio::time::timeout(Duration::from_secs(60), both)
             .await
             .unwrap();
@@ -730,11 +724,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_plan_that_waits_does_not_hold_another_one_up() {
+        let (slow, good) = (Bench::new([1]), Bench::new([1]));
+        let lock = std::fs::File::create(slow.dir.join("tick.lock")).unwrap();
+        lock.lock().unwrap();
+        let workers = [
+            slow.worker(),
+            Worker {
+                stopping: &slow.stopping,
+                ..good.worker()
+            },
+        ];
+        let more = async {
+            while good.fake.collected().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            slow.stopping.set(true);
+        };
+        let poll = Duration::from_millis(5);
+        let both = async { tokio::join!(run(&workers, poll, false), more) };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(60), both)
+            .await
+            .unwrap();
+        ran.unwrap();
+        assert!(slow.fake.collected().is_empty());
+    }
+
+    #[tokio::test]
     async fn one_turn_says_whether_it_failed() {
         let mut bench = Bench::new([1, 2]);
         let poll = Duration::from_millis(5);
         let workers = [bench.worker()];
-        run(&workers, &bench.stopping, poll, true).await.unwrap();
+        run(&workers, poll, true).await.unwrap();
         bench.fake.bad = [3].into();
         bench
             .fake
@@ -742,8 +763,8 @@ mod tests {
             .borrow_mut()
             .insert(3, ("plan-1", "reserved"));
         let workers = [bench.worker()];
-        assert!(run(&workers, &bench.stopping, poll, true).await.is_err());
+        assert!(run(&workers, poll, true).await.is_err());
         bench.stopping.set(true);
-        run(&workers, &bench.stopping, poll, false).await.unwrap();
+        run(&workers, poll, false).await.unwrap();
     }
 }

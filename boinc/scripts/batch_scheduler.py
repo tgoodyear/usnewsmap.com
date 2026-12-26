@@ -1337,6 +1337,9 @@ class Transport:
             and isinstance(config.get("plan"), str) and PLAN_SCOPE_NAME.fullmatch(config["plan"])),
             "--plan-scope needs a hand-off plan named in lower-case letters, digits and dashes, with "
             "step_command, every hand-off step on-prem and no local handoff_root")
+        require(not plan_scope or not config["plan"].endswith(WORKER_SCOPES),
+                f"--plan-scope: a plan's name does not end in {', '.join(WORKER_SCOPES)}, which are the "
+                "lock names of the controller's workers")
         self.plan_scope = plan_scope
         # --local-lock: the controller lock is a record on the BOINC host with a heartbeat, not
         # an Azure lease or a local flock. Off by default.
@@ -6289,6 +6292,11 @@ def container_spot_summary(config, state, step=None):
             "lock_busy": spot.get("lock_busy"), "step": step}
 
 
+# What the controller's workers add to a plan's name for their own locks on the BOINC host (SUFFIXES
+# in crates/usnm-controller/src/config.rs). The host takes names of up to 63 characters.
+WORKER_SCOPES = ("-refill", "-claim", "-collect")
+
+
 # What the collect worker does not follow (TICK_ONLY in crates/usnm-controller/src/settings.rs, and
 # the spot check): with one of these it would refuse a plan whose tick collects nothing.
 COLLECT_WORKER_REFUSES = (CONTAINER_SPOT_KEY, "native_hosts", "cohort", "cohorts", "reread_list",
@@ -8217,6 +8225,11 @@ def run_main(argv=None):
             and not collect_worker_refuses(config)),
             f"--collect-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope, --batch-spool-out, "
             f"--batch-collect and --ssh-reads, and with none of {', '.join(COLLECT_WORKER_REFUSES)}")
+        require(not args.collect_worker or len(config["plan"]) + len("-collect") <= 63,
+                "--collect-worker needs a plan name of at most 55 characters")
+        # The worker has the plan's flags and not the tick's environment.
+        require(not args.collect_worker or args.max_journals is not None or MAX_JOBS == DEFAULT_MAX_JOBS,
+                "--collect-worker needs --max-journals in the plan's flags in place of USNM_MAX_JOURNALS")
         if not args.apply and surya:
             # What-if: the steps a tick would run when the queue is empty, with the largest
             # SURYA_MAX the submit step can get. Nothing is read or run.

@@ -11030,6 +11030,37 @@ class CollectWorkerTests(unittest.TestCase):
                                              "--collect-worker", *extra]), 1)
             self.assertIn("--collect-worker", errors.getvalue())
 
+    def test_what_the_worker_could_not_follow_is_refused_before_the_handover(self):
+        config = {key: value for key, value in scoped_config().items() if key != "pages"}
+        path = self.directory / "config.json"
+        arguments = ["--config", str(path), "--state-dir", str(self.directory), "--collect-worker",
+                     "--plan-scope", "--admission-lock", str(self.directory / "admission.lock"),
+                     "--batch-spool-out", "--batch-collect", "--ssh-reads", "--local-lock"]
+        for step in batch.ONPREM_HANDOFF:
+            arguments += ["--onprem-handoff", step]
+
+        def refusal(plan, cap, *extra):
+            path.write_text(json.dumps({**config, "plan": plan}))
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(errors), \
+                    patch.object(batch, "MAX_JOBS", cap):
+                batch.main([*arguments, *extra])
+            return errors.getvalue()
+
+        normal = batch.DEFAULT_MAX_JOBS
+        taken = refusal("a" * 55, normal)
+        self.assertNotIn("error", taken)
+        self.assertIn("at most 55 characters", refusal("a" * 56, normal))
+        # USNM_MAX_JOURNALS, which only the tick has.
+        self.assertIn("--max-journals in the plan's flags", refusal("a", 20000))
+        self.assertNotIn("error", refusal("a", 20000, "--max-journals", "20000"))
+
+    def test_a_plan_is_not_named_as_a_workers_lock(self):
+        for suffix in batch.WORKER_SCOPES:
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "does not end in"):
+                batch.Transport(scoped_config("feed" + suffix), self.directory, plan_scope=True,
+                                onprem_handoff=("claim", "collect", "export"))
+
     def test_the_host_reads_the_journals_while_the_worker_writes_them(self):
         transport = batch.Transport(scoped_config(), self.directory, plan_scope=True, collect_worker=True,
                                     onprem_handoff=("claim", "collect", "export"))

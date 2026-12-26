@@ -129,10 +129,15 @@ fn paused() -> PathBuf {
     "/root/controller-timers.txt".into()
 }
 
+/// What the workers add to a plan's name; WORKER_SCOPES in boinc/scripts/batch_scheduler.py.
+const SUFFIXES: [&str; 3] = ["-refill", "-claim", "-collect"];
+
 /// The BOINC host's lock names are up to 63 of these characters, and the worker's own scopes
-/// are the plan's name and `suffix`: `-refill` and `-claim`, or `-collect`.
+/// are the plan's name and `suffix`: `-refill` and `-claim`, or `-collect`. A plan whose own name
+/// ends so could share a lock with another plan's worker.
 fn scope(plan: &str, suffix: &str) -> bool {
     plan.len() + suffix.len() <= 63
+        && !SUFFIXES.iter().any(|s| plan.ends_with(s))
         && !plan.starts_with('-')
         && plan
             .bytes()
@@ -328,15 +333,18 @@ mod tests {
         let refill = format!(r#""refill":{{{more},"handover":"/h/handover.json"}}"#);
         let collect = format!(r#""collect":{{{more}}}"#);
         for (worker, longest) in [(refill, 56), (collect, 55)] {
-            let text = |n: usize| {
+            let text = |plan: &str| {
                 format!(
                     r#"{{"server_status_url":"https://example.org/s","plans":[{{"plan":"{}",
                     "app":"usnm_ocr","low_unsent":3000,{worker}}}]}}"#,
-                    "a".repeat(n)
+                    plan
                 )
             };
-            assert!(Config::parse(&text(longest)).is_ok());
-            assert!(Config::parse(&text(longest + 1)).is_err());
+            assert!(Config::parse(&text(&"a".repeat(longest))).is_ok());
+            assert!(Config::parse(&text(&"a".repeat(longest + 1))).is_err());
+            for suffix in SUFFIXES {
+                assert!(Config::parse(&text(&format!("a{suffix}"))).is_err());
+            }
         }
     }
 }

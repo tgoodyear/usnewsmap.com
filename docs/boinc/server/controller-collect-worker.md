@@ -6,7 +6,7 @@ A plan's tick does everything in turn: refill, collect, archive, reports. While 
 
 ## How it works
 
-The worker looks for finished pages every 30 seconds (`--poll-secs`), and goes on after five seconds while more are waiting. Each look reads the inventory and every plan's journals. When a look leaves nothing to go on with, the worker therefore rests for at least ten times what the reading took, up to 15 minutes. It works in _holds_:
+The worker looks for finished pages every 30 seconds (`--poll-secs`), and goes on after five seconds while more are waiting. Each look reads the inventory and every plan's journals. When a look leaves nothing to go on with, the worker therefore rests for at least ten times what the reading took, up to 15 minutes. Several plans are collected side by side and do not wait for each other. The worker works in _holds_:
 
 1. It takes the tick lock (shared) and its own lock record on the BOINC host, `<plan>-collect`.
 2. It reads the inventory, the journals and the tick's state, and lists the plan's pages that have a result and no published journal. Pages kept back by a held scope, passed over by the plan or already archived are left out, as in the tick. So is a page whose journal does not match the allocation in the tick's state, until the tick or an operator has dealt with it.
@@ -48,6 +48,8 @@ In `/etc/usnm/boinc-controller.json`, for the plan:
 
 The worker is for container plans fed from the queue. It refuses a plan with `spot_check`, because the spot check draws from the pages the tick collected, and one with `native_hosts`, a cohort or a re-read list. The tick refuses `--collect-worker` for the same plans. The worker also refuses a flag that it does not know.
 
+The plan's name can have at most 55 characters, because the worker adds `-collect` to it for its lock. A raised journal cap must be in the plan's flags as `--max-journals`: the worker does not see the tick's `USNM_MAX_JOURNALS`, and the tick refuses `--collect-worker` with only that.
+
 The worker reads its configuration once, when it starts. After every change to it, run `systemctl restart usnm-controller-collect.service`, which waits for the running step.
 
 ## Taking a plan over
@@ -71,7 +73,7 @@ Nothing needs to be settled, since the journals hold everything.
 
 ## Pausing for maintenance
 
-`pause-timers.sh` stops the timers and waits for running archives and ticks. It does not know the worker, which goes on collecting. For maintenance that needs the hand-off store or the BOINC host quiet:
+`pause-timers.sh` stops the timers and waits for running archives and ticks. The worker begins no other group while its pause file is there, but `pause-timers.sh` does not wait for the group that is already running. For maintenance that needs the hand-off store or the BOINC host quiet:
 
 1. After the pause, run `systemctl stop usnm-controller-collect.service`. It returns when the running step has ended, which can take up to an hour.
 2. After the resume, run `systemctl start usnm-controller-collect.service`.

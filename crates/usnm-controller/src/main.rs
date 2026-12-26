@@ -268,7 +268,7 @@ async fn collect(config: &Path, poll: Duration, once: bool) -> anyhow::Result<()
         .iter()
         .map(|(plan, collect, runner)| collect::Worker::new(runner, plan, collect, &stopping))
         .collect();
-    let work = collect::run(&workers, &stopping, poll, once);
+    let work = collect::run(&workers, poll, once);
     tokio::pin!(work);
     tokio::select! {
         done = &mut work => return done,
