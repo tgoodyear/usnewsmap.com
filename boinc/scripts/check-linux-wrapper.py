@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Verify a Linux docker_wrapper artifact's checksum, upstream source pin and ELF64 e_machine."""
+"""Verify a Linux docker_wrapper's architecture and the glibc it needs, plus, for a separately
+built artifact, its checksum and upstream source pin.
+
+--server-built checks the wrapper the server image was built with: the image digest already pins its
+bytes and its source, so there's no separate checksum or pin to compare."""
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import struct
 
 EM_AARCH64 = 0xB7
@@ -12,6 +17,10 @@ CPU = {
     "x86_64-pc-linux-gnu": EM_X86_64,
 }
 MACHINE = CPU
+# The oldest glibc a volunteer's computer may have: Debian 11 and Ubuntu 20.04.
+OLDEST_GLIBC = (2, 31)
+PT_LOAD, PT_DYNAMIC = 1, 2
+DT_NULL, DT_STRTAB, DT_VERNEED, DT_VERNEEDNUM = 0, 5, 0x6FFFFFFE, 0x6FFFFFFF
 
 
 def machine(data: bytes) -> int:
@@ -29,12 +38,82 @@ def architectures(data: bytes) -> set[int]:
     return {machine(data)}
 
 
+def needed_versions(data: bytes) -> set[str]:
+    """The symbol versions the dynamic loader will demand (none for a static executable).
+
+    Read from the program headers, as the loader does, so stripped section headers hide nothing."""
+    try:
+        phoff = struct.unpack_from("<Q", data, 32)[0]
+        phentsize, phnum = struct.unpack_from("<HH", data, 54)
+        if phnum == 0:
+            raise ValueError("wrapper has no program headers")
+        loads, dynamic = [], None
+        for i in range(phnum):
+            p_type, _, offset, vaddr, _, filesz = struct.unpack_from("<IIQQQQ", data, phoff + i * phentsize)
+            if p_type == PT_LOAD:
+                loads.append((vaddr, offset, filesz))
+            elif p_type == PT_DYNAMIC:
+                dynamic = (offset, filesz)
+        if dynamic is None:
+            return set()
+
+        tags = {}
+        for at in range(dynamic[0], dynamic[0] + dynamic[1], 16):
+            tag, value = struct.unpack_from("<QQ", data, at)
+            if tag == DT_NULL:
+                break
+            tags[tag] = value
+        if DT_VERNEED not in tags:
+            return set()
+
+        def file_offset(address: int) -> int:
+            for vaddr, offset, filesz in loads:
+                if vaddr <= address < vaddr + filesz:
+                    return offset + address - vaddr
+            raise ValueError("wrapper has a malformed dynamic section")
+
+        strings = file_offset(tags[DT_STRTAB])
+        need = file_offset(tags[DT_VERNEED])
+        names = set()
+        for _ in range(tags[DT_VERNEEDNUM]):
+            _, count, _, aux, following = struct.unpack_from("<HHIII", data, need)
+            at = need + aux
+            for _ in range(count):
+                _, _, _, name, step = struct.unpack_from("<IHHII", data, at)
+                start = strings + name
+                names.add(data[start : data.index(b"\0", start)].decode("ascii"))
+                at += step
+            need += following
+        return names
+    except (struct.error, KeyError) as error:
+        raise ValueError("wrapper has a malformed dynamic section") from error
+
+
+def check_glibc(data: bytes) -> None:
+    too_new = []
+    for name in needed_versions(data):
+        if not name.startswith("GLIBC_"):
+            continue
+        version = re.fullmatch(r"GLIBC_(\d+)\.(\d+)(?:\.\d+)?", name)
+        # A name without a number (GLIBC_PRIVATE, GLIBC_ABI_DT_RELR) promises nothing about older hosts.
+        if not version or (int(version[1]), int(version[2])) > OLDEST_GLIBC:
+            too_new.append(name)
+    if too_new:
+        oldest = ".".join(map(str, OLDEST_GLIBC))
+        raise ValueError(f"wrapper needs {', '.join(sorted(too_new))}, but must run on glibc {oldest}")
+
+
+def check_binary(data: bytes, platform: str) -> None:
+    if CPU[platform] not in architectures(data):
+        raise ValueError("wrapper lacks the selected Linux architecture")
+    check_glibc(data)
+
+
 def check(wrapper: Path, platform: str, digest: str, source_pin: Path) -> None:
     data = wrapper.read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("wrapper SHA-256 mismatch")
-    if CPU[platform] not in architectures(data):
-        raise ValueError("wrapper lacks the selected Linux architecture")
+    check_binary(data, platform)
     root = Path(__file__).resolve().parents[2]
     pinned = [
         line.removeprefix("ARG BOINC_COMMIT=")
@@ -49,9 +128,17 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--wrapper", type=Path, required=True)
     p.add_argument("--platform", choices=sorted(CPU), default="aarch64-unknown-linux-gnu")
-    p.add_argument("--sha256", required=True)
-    p.add_argument("--source-pin", type=Path, required=True)
+    p.add_argument("--server-built", action="store_true")
+    p.add_argument("--sha256")
+    p.add_argument("--source-pin", type=Path)
     a = p.parse_args()
+    if a.server_built:
+        if a.sha256 or a.source_pin:
+            p.error("--server-built takes no --sha256 or --source-pin")
+        check_binary(a.wrapper.read_bytes(), a.platform)
+        return
+    if not a.sha256 or not a.source_pin:
+        p.error("--sha256 and --source-pin are required without --server-built")
     check(a.wrapper, a.platform, a.sha256, a.source_pin)
 
 

@@ -26,6 +26,13 @@ for f in tools/make_project tools/xadd tools/update_versions tools/upgrade; do
   [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
 [ -x /usr/local/lib/usnm-boinc/docker_wrapper ] || { echo "missing docker_wrapper" >&2; exit 1; }
+# Volunteers run the wrapper on any Linux, so it must start with no shared libraries at all. In an
+# empty root it finds no job.toml and exits 1, after writing its version to stderr.txt.
+bare=$(mktemp -d)
+cp /usr/local/lib/usnm-boinc/docker_wrapper "$bare/"
+chroot "$bare" /docker_wrapper || true
+grep -q "^docker_wrapper .* starting" "$bare/stderr.txt" || { echo "docker_wrapper does not start without shared libraries" >&2; exit 1; }
+echo "docker_wrapper starts without shared libraries"
 [ -x /usr/local/bin/bridge-job ] || { echo "missing bridge-job" >&2; exit 1; }
 for f in security.txt trust.txt gpc.json assetlinks.json dnt-policy.txt; do
   [ -s "/usr/local/lib/usnm-boinc/well-known/$f" ] || { echo "missing .well-known/$f" >&2; exit 1; }

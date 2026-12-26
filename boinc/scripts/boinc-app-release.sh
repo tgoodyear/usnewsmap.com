@@ -608,7 +608,7 @@ else
   ssh_host "podman pull -q --authfile $remote/auth.json $SERVER_IMAGE > /dev/null; rc=\$?; rm -f $remote/auth.json; exit \$rc" ||
     die "the signing host can't pull $SERVER_IMAGE"
 fi
-git archive --format=tar HEAD boinc/scripts/install.py boinc/apps boinc/project/project.xml | ssh_host "mkdir $remote/src && tar -x -C $remote/src" ||
+git archive --format=tar HEAD boinc/scripts/install.py boinc/scripts/check-linux-wrapper.py boinc/apps boinc/project/project.xml | ssh_host "mkdir $remote/src && tar -x -C $remote/src" ||
   die "can't copy the sources to the signing host"
 if [ "$KIND" = native ]; then
   ssh_host "cat > $remote/$binary_name" < "$work/$binary_name" || die "can't copy the native binary to the signing host"
@@ -630,6 +630,11 @@ else
     ssh_host "cat > $remote/wrapper" < "$work/wrapper" || die "can't copy the verified wrapper"
     wrapper_path=/wrapper
     wrapper_mount="-v $remote/wrapper:/wrapper:ro"
+  else
+    # Linux x86_64 uses the server image's own wrapper, which no artifact check has seen.
+    ssh_host "podman run --rm --network=none -v $remote/src:/src:ro --entrypoint python3 $SERVER_IMAGE \
+        /src/boinc/scripts/check-linux-wrapper.py --server-built --platform $PLATFORM --wrapper $wrapper_path" ||
+      die "the wrapper in $SERVER_IMAGE can't run on every supported Linux; rebuild the server image"
   fi
   ssh_host "mkdir -p $remote/proj && touch $remote/proj/config.xml &&
     podman run --rm --network=none $wrapper_mount -v $remote/src:/src:ro -v $remote/proj:/proj --entrypoint python3 $SERVER_IMAGE \
