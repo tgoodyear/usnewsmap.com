@@ -394,7 +394,7 @@ impl Settings {
                 && c.max_pending >= 0
                 && c.pages_per_host >= 0
                 // A claim that ends within the hour is not exported.
-                && (2..=168).contains(&c.lease_hours),
+                && (if duty == Duty::Refill { 2 } else { 1 }..=168).contains(&c.lease_hours),
             "the plan's configuration has a limit out of range"
         );
         ensure!(
@@ -464,8 +464,12 @@ impl Settings {
         );
         let refill_cap = whole(&flags, "--refill-cap")?.unwrap_or(c.batch_size);
         ensure!(
-            (2..=MAX_TICK_PAGES).contains(&refill_cap),
-            "--refill-cap is out of range: the worker needs room for two pages, one of them for a refused job"
+            (1..=MAX_TICK_PAGES).contains(&refill_cap),
+            "--refill-cap is out of range"
+        );
+        ensure!(
+            duty == Duty::Collect || refill_cap > 1,
+            "--refill-cap is too small: the worker needs room for two pages, one of them for a refused job"
         );
         let explicit_global = whole(&flags, "--max-global-pending")?.or(c.max_global_pending);
         let explicit_high = whole(&flags, "--high-watermark")?.or(c.high_watermark);
@@ -706,6 +710,22 @@ pub(crate) mod tests {
         let s = Settings::collecting("plan-main", "usnm_ocr", &main, &flags).unwrap();
         assert_eq!((s.collect_parallel, s.collect_group_jobs), (8, Some(100)));
         assert_eq!(s.digest, main_settings(&main_config()).unwrap().digest);
+    }
+
+    #[test]
+    fn the_collect_worker_has_no_use_for_the_refills_smallest_limits() {
+        let mut short = config();
+        short["lease_hours"] = serde_json::json!(1);
+        assert!(settings(&short, "").is_err());
+        assert!(collecting(&short, COLLECT_FLAGS).is_ok());
+        short["lease_hours"] = serde_json::json!(0);
+        assert!(collecting(&short, COLLECT_FLAGS).is_err());
+        for (cap, collects) in [(1, true), (0, false)] {
+            let flags = format!("--refill-cap {cap}");
+            assert!(settings(&config(), &flags).is_err());
+            let flags = format!("{COLLECT_FLAGS} {flags}");
+            assert_eq!(collecting(&config(), &flags).is_ok(), collects, "{cap}");
+        }
     }
 
     #[test]

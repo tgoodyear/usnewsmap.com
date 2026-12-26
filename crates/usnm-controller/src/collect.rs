@@ -22,12 +22,20 @@ use crate::live::{tick_lock, Kept, BETWEEN, LOOK, TICK_LOCK_WAIT};
 use crate::rules::{Claims, State, View, STEP_IDS};
 use crate::settings::Settings;
 
-/// A hold begins no further group after this. The next hold has a new inventory.
+/// A hold begins no further group after this, unless it has done none: a slow reading does not
+/// keep the worker from collecting. The next hold has a new inventory.
 const HOLD_MOST: Duration = Duration::from_secs(20 * 60);
 
 /// The wait after a hold with a failed step, unless other results wait: a job that fails every
 /// time is not tried at every look.
 const AFTER_FAILURE: Duration = Duration::from_secs(5 * 60);
+
+/// A look reads the inventory and every plan's journals. After one that leaves nothing to go on
+/// with, the plan rests for this many times what the reading took, so that the worker spends at
+/// most about a tenth of its time reading.
+const REST: u32 = 10;
+/// The longest such rest.
+const REST_MOST: Duration = Duration::from_secs(15 * 60);
 
 /// What a hold did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +72,8 @@ pub struct Worker<'a, R> {
     /// The last job tried. The next group begins after it, so jobs that fail every time do not
     /// keep the others waiting.
     after: RefCell<String>,
+    /// How long the last hold read for.
+    reading: Cell<Duration>,
 }
 
 impl<'a, R: Runner> Worker<'a, R> {
@@ -79,7 +89,27 @@ impl<'a, R: Runner> Worker<'a, R> {
             collect,
             stopping,
             after: RefCell::default(),
+            reading: Cell::default(),
         }
+    }
+
+    /// How long the plan waits for its next hold.
+    fn wait(&self, hold: Option<Hold>, poll: Duration) -> Duration {
+        if hold.is_some_and(Hold::goes_on) {
+            return BETWEEN;
+        }
+        let failed = match hold {
+            Some(Hold::Done(done)) => done.failed > 0,
+            Some(Hold::Nothing(_)) => false,
+            None => true,
+        };
+        let least = if failed {
+            AFTER_FAILURE
+        } else {
+            Duration::ZERO
+        };
+        let rest = (self.reading.get() * REST).min(REST_MOST);
+        poll.max(least).max(rest)
     }
 
     /// Why the worker may not work now.
@@ -103,6 +133,7 @@ impl<'a, R: Runner> Worker<'a, R> {
 
     /// Takes the locks, outermost first, collects, and gives them back in the other order.
     pub async fn hold(&self) -> anyhow::Result<Hold> {
+        self.reading.set(Duration::ZERO);
         if let Some(why) = self.idle()? {
             return Ok(Hold::Nothing(why));
         }
@@ -155,6 +186,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         }
         let from = Instant::now();
         let (inventory, journals) = tokio::join!(host.inventory(), host.journals());
+        self.reading.set(from.elapsed());
         let (inventory, journals) = (inventory?, journals?);
         // After the journals: a job whose journal is gone is in the state by then.
         let mut own = state(&self.collect.state_dir)?;
@@ -187,7 +219,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             ..Collected::default()
         };
         for group in jobs.chunks(STEP_IDS).take(self.collect.hold_groups) {
-            if from.elapsed() >= HOLD_MOST || self.idle()?.is_some() {
+            if (done.groups > 0 && from.elapsed() >= HOLD_MOST) || self.idle()?.is_some() {
                 break;
             }
             host.check()?;
@@ -195,6 +227,11 @@ impl<'a, R: Runner> Worker<'a, R> {
             // a failed group does not keep the next one waiting.
             let brought = host.spool_out(group).await;
             host.check()?;
+            // The service's stop time has room for one long step. The next hold brings the group
+            // again.
+            if self.stopping.get() {
+                break;
+            }
             let published = host.collect(group).await;
             for (step, said) in [("spool-out", &brought), ("collect", &published)] {
                 if let Err(error) = said {
@@ -239,23 +276,28 @@ fn state(dir: &Path) -> anyhow::Result<State> {
     State::parse(&read(&path)?).with_context(|| format!("in {}", path.display()))
 }
 
-/// Gives each plan a hold in turn until the worker is told to stop.
+/// Gives each plan its holds until the worker is told to stop. Each plan has its own waits: one
+/// whose steps fail does not slow the others down.
 pub async fn run<R: Runner>(
     workers: &[Worker<'_, R>],
     stopping: &Cell<bool>,
     poll: Duration,
     once: bool,
 ) -> anyhow::Result<()> {
-    // Why each plan did nothing at its last turn: said once, not at every look.
-    let mut said = vec![""; workers.len()];
+    // Of each plan: when its next hold is due, and why it did nothing at its last one, which is
+    // said once and not at every look.
+    let mut plans = vec![(Instant::now(), ""); workers.len()];
     loop {
-        let mut goes_on = false;
         let mut failed = None;
-        for (worker, said) in workers.iter().zip(&mut said) {
+        for (worker, (due, said)) in workers.iter().zip(&mut plans) {
+            if *due > Instant::now() {
+                continue;
+            }
             let plan = &worker.plan.plan;
-            match worker.hold().await {
+            let held = worker.hold().await;
+            *due = Instant::now() + worker.wait(held.as_ref().ok().copied(), poll);
+            match held {
                 Ok(hold) => {
-                    goes_on |= hold.goes_on();
                     let why = match hold {
                         Hold::Nothing(why) => why,
                         Hold::Done(_) => "",
@@ -282,20 +324,20 @@ pub async fn run<R: Runner>(
         if once {
             return failed.map_or(Ok(()), Err);
         }
-        let from = Instant::now();
-        let wait = match failed {
-            _ if goes_on => BETWEEN,
-            Some(_) => poll.max(AFTER_FAILURE),
-            None => poll,
-        };
-        while from.elapsed() < wait {
+        // Always a moment without the locks, also when another plan's hold is due already.
+        let next = plans.iter().map(|(due, _)| *due).min();
+        let until = next.map_or(Instant::now() + poll, |due| {
+            due.max(Instant::now() + BETWEEN)
+        });
+        loop {
             if stopping.get() {
                 return Ok(());
             }
-            tokio::time::sleep(LOOK.min(wait - from.elapsed().min(wait))).await;
-        }
-        if stopping.get() {
-            return Ok(());
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(LOOK.min(left)).await;
         }
     }
 }
@@ -331,6 +373,8 @@ mod tests {
         nonce: RefCell<String>,
         /// Done at the first collect.
         at_collect: RefCell<Option<Box<dyn Fn()>>>,
+        /// The worker is stopped while results are brought.
+        stop_at_spool_out: Option<std::rc::Rc<Cell<bool>>>,
     }
 
     impl Fake {
@@ -382,7 +426,7 @@ mod tests {
                 }
                 "read-journals" => {
                     let record = |(n, (plan, stage)): (&usize, &(&str, &str))| {
-                        let job = json!({"id": id(*n), "engine": {"image": "i", "timeout_secs": 60},
+                        let job = json!({"id": id(*n), "engine": {"image": config()["image"], "timeout_secs": 60},
                             "message": {"page": format!("sn1/1900-01-01/ed-1/seq-{n}"),
                                 "batch": "dlc_a", "reason": "bulk"}});
                         (
@@ -397,6 +441,9 @@ mod tests {
                 }
                 "spool-out" => {
                     jobs = numbers(vars["HANDOFF_SPOOLS"]);
+                    if let Some(stopping) = &self.stop_at_spool_out {
+                        stopping.set(true);
+                    }
                     match jobs.iter().any(|n| self.lost.contains(n)) {
                         true => Err("not all arrived".into()),
                         false => Ok(json!("")),
@@ -454,7 +501,7 @@ mod tests {
         dir: PathBuf,
         plan: Plan,
         fake: Fake,
-        stopping: Cell<bool>,
+        stopping: std::rc::Rc<Cell<bool>>,
     }
 
     impl Bench {
@@ -481,7 +528,7 @@ mod tests {
                 dir,
                 plan: serde_json::from_value(plan).unwrap(),
                 fake,
-                stopping: Cell::new(false),
+                stopping: std::rc::Rc::default(),
             };
             bench.state(json!({"collect_worker": true}));
             bench
@@ -489,7 +536,12 @@ mod tests {
 
         fn state(&self, more: Value) {
             let digest = collecting(&config(), COLLECT_FLAGS).unwrap().digest;
-            let mut state = json!({"plan": "plan-1", "config_sha256": digest, "claims": {}});
+            let claim = |n| {
+                let page = format!("sn1/1900-01-01/ed-1/seq-{n}");
+                (page, json!({"batch": "dlc_a", "scan_base": "keep/x"}))
+            };
+            let claims: serde_json::Map<String, Value> = (1..=300).map(claim).collect();
+            let mut state = json!({"plan": "plan-1", "config_sha256": digest, "claims": claims});
             let more = more.as_object().unwrap().clone();
             state.as_object_mut().unwrap().extend(more);
             std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
@@ -609,6 +661,72 @@ mod tests {
         // The hold gave it back.
         let lock = std::fs::File::create(bench.dir.join("tick.lock")).unwrap();
         lock.try_lock().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_results_are_brought_begins_no_other_step() {
+        let mut bench = Bench::new([1]);
+        bench.fake.stop_at_spool_out = Some(bench.stopping.clone());
+        assert_eq!(bench.worker().hold().await.unwrap(), done(0, 0, 0, 1));
+        assert!(bench.fake.collected().is_empty());
+        bench.fake.stop_at_spool_out = None;
+        bench.stopping.set(false);
+        assert_eq!(bench.worker().hold().await.unwrap(), done(1, 0, 1, 0));
+    }
+
+    #[test]
+    fn each_plan_waits_for_its_own_reasons() {
+        let bench = Bench::new([1]);
+        let worker = bench.worker();
+        let poll = Duration::from_secs(30);
+        let wait = |hold| worker.wait(hold, poll);
+        assert_eq!(wait(Some(done(2, 0, 200, 1))), BETWEEN);
+        assert_eq!(wait(Some(done(2, 1, 200, 1))), BETWEEN);
+        assert_eq!(wait(Some(done(2, 0, 200, 0))), poll);
+        assert_eq!(wait(Some(Hold::Nothing("nothing_finished"))), poll);
+        for failed in [Some(done(2, 2, 200, 1)), Some(done(2, 1, 200, 0)), None] {
+            assert_eq!(wait(failed), AFTER_FAILURE);
+        }
+        // A look that reads for long is not repeated soon.
+        worker.reading.set(Duration::from_secs(40));
+        assert_eq!(wait(Some(Hold::Nothing(""))), Duration::from_secs(400));
+        assert_eq!(wait(None), Duration::from_secs(400));
+        assert_eq!(wait(Some(done(2, 0, 200, 1))), BETWEEN);
+        worker.reading.set(Duration::from_secs(600));
+        assert_eq!(wait(None), REST_MOST);
+    }
+
+    #[tokio::test]
+    async fn a_plan_that_fails_does_not_slow_another_one() {
+        let (mut bad, good) = (Bench::new([1]), Bench::new([1]));
+        bad.fake.bad = [1].into();
+        let workers = [
+            bad.worker(),
+            Worker {
+                stopping: &bad.stopping,
+                ..good.worker()
+            },
+        ];
+        let more = async {
+            for n in 2..=3 {
+                while good.fake.collected().len() < n - 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let new = (n, ("plan-1", "reserved"));
+                good.fake.journals.borrow_mut().extend([new]);
+            }
+            while good.fake.collected().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            bad.stopping.set(true);
+        };
+        let poll = Duration::from_millis(5);
+        let both = async { tokio::join!(run(&workers, &bad.stopping, poll, false), more) };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(60), both)
+            .await
+            .unwrap();
+        ran.unwrap();
+        assert_eq!(bad.fake.collected().len(), 1);
     }
 
     #[tokio::test]

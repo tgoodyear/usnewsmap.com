@@ -130,9 +130,9 @@ fn paused() -> PathBuf {
 }
 
 /// The BOINC host's lock names are up to 63 of these characters, and the worker's own scopes
-/// are the plan's name and `-refill`, `-claim` or `-collect`.
-fn scope(plan: &str) -> bool {
-    plan.len() <= 55
+/// are the plan's name and `suffix`: `-refill` and `-claim`, or `-collect`.
+fn scope(plan: &str, suffix: &str) -> bool {
+    plan.len() + suffix.len() <= 63
         && !plan.starts_with('-')
         && plan
             .bytes()
@@ -142,7 +142,7 @@ fn scope(plan: &str) -> bool {
 impl Refill {
     fn check(&self, plan: &str) -> anyhow::Result<()> {
         ensure!(
-            scope(plan),
+            scope(plan, "-refill"),
             "the plan's name can't name a lock on the BOINC host"
         );
         ensure!(
@@ -177,7 +177,7 @@ impl Refill {
 impl Collect {
     fn check(&self, plan: &str) -> anyhow::Result<()> {
         ensure!(
-            scope(plan),
+            scope(plan, "-collect"),
             "the plan's name can't name a lock on the BOINC host"
         );
         ensure!(
@@ -319,6 +319,24 @@ mod tests {
             ("\"flags\"", "\"handover\":\"/h.json\",\"flags\""),
         ] {
             assert!(Config::parse(&text.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn a_plans_name_leaves_room_for_the_workers_scopes() {
+        let more = r#""controller_config":"/c.json","flags":"/c.flags","state_dir":"/state""#;
+        let refill = format!(r#""refill":{{{more},"handover":"/h/handover.json"}}"#);
+        let collect = format!(r#""collect":{{{more}}}"#);
+        for (worker, longest) in [(refill, 56), (collect, 55)] {
+            let text = |n: usize| {
+                format!(
+                    r#"{{"server_status_url":"https://example.org/s","plans":[{{"plan":"{}",
+                    "app":"usnm_ocr","low_unsent":3000,{worker}}}]}}"#,
+                    "a".repeat(n)
+                )
+            };
+            assert!(Config::parse(&text(longest)).is_ok());
+            assert!(Config::parse(&text(longest + 1)).is_err());
         }
     }
 }

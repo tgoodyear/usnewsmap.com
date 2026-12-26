@@ -305,6 +305,12 @@ fn result_path(path: &str) -> bool {
             .is_some_and(|at| at > 0 && !path.ends_with("/results/"))
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct Superseded {
+    plan: String,
+    job: String,
+}
+
 /// The tick's state file, as far as a worker reads it.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct State {
@@ -329,6 +335,10 @@ pub struct State {
     /// The tick's `--collect-worker`. Absent while the tick collects by itself.
     #[serde(default)]
     collect_worker: bool,
+    /// Other plans' journals that the tick passes over, by page: reservations that those plans
+    /// gave up before they reached BOINC. The tick notes them for the collect worker.
+    #[serde(default)]
+    superseded_reservations: BTreeMap<String, Vec<Superseded>>,
     /// See [`State::mark_elsewhere`].
     #[serde(skip)]
     elsewhere: BTreeSet<String>,
@@ -678,21 +688,54 @@ impl View<'_> {
         Ok(())
     }
 
+    /// Whether the tick's last look found this journal of another plan to be a reservation that
+    /// was given up, and it still looks like one.
+    fn superseded(&self, journal: &Journal) -> bool {
+        let noted = self.state.superseded_reservations.get(journal.page());
+        journal.stage == "reserved"
+            && !self.inventory.jobs.contains_key(&journal.job.id)
+            && noted.is_some_and(|all| {
+                all.iter().any(|s| {
+                    s.job == journal.job.id && Some(s.plan.as_str()) == journal.plan.as_deref()
+                })
+            })
+    }
+
+    /// Whether the journal is of the allocation that the tick's state has for its page. A page
+    /// that only the refill worker's hand-over names so far waits for the next tick.
+    fn allocated(&self, journal: &Journal) -> bool {
+        let claim = self.state.claims.get(journal.page());
+        let batch = claim.and_then(|c| c.get("batch")).and_then(Value::as_str);
+        let image = self.settings.controller.image.as_str();
+        batch.is_some()
+            && batch == journal.job.message.batch.as_deref()
+            && (journal.is_retry() || journal.job.engine.image.as_deref() == Some(image))
+    }
+
     /// The plan's jobs with a result on the BOINC host, and where it is there, in job id order.
     /// As the tick, this leaves a page alone that has another plan's journal too, and a job that
-    /// is still being submitted.
+    /// is still being submitted. Where the tick would stop, because a journal is not of the
+    /// page's allocation or the page has two jobs that did not fail, it leaves the page as well.
     pub fn to_collect(&self, journals: &Journals) -> anyhow::Result<Vec<(String, String)>> {
         let others: BTreeSet<&str> = journals
             .values()
-            .filter(|j| !self.own(j))
+            .filter(|j| !self.own(j) && !self.superseded(j))
             .map(Journal::page)
             .collect();
+        let mut jobs: BTreeMap<&str, usize> = BTreeMap::new();
+        for journal in journals.values() {
+            if self.own(journal) && journal.stage != "failed" {
+                *jobs.entry(journal.page()).or_default() += 1;
+            }
+        }
         let mut found = Vec::new();
         for journal in journals.values() {
             let id = &journal.job.id;
             if !self.own(journal)
                 || self.settled(journal)
                 || others.contains(journal.page())
+                || !self.allocated(journal)
+                || jobs.get(journal.page()) != Some(&1)
                 || !self.inventory.spooled(id)
                 || self.inventory.stage(id) == Some("submitting")
             {
@@ -1434,7 +1477,10 @@ mod tests {
         let (other, mut twin) = journal(10, "plan-2", "published", json!({}));
         twin.job.message.page = Some(page(6));
         journals.insert(other, twin);
-        let state = json!({"plan": "plan-1", "archived_runs": {id(11): "batch"}});
+        let claims: serde_json::Map<String, Value> = (1..=11)
+            .map(|n| (page(n), json!({"batch": "dlc_a", "scan_base": "keep/x"})))
+            .collect();
+        let state = json!({"plan": "plan-1", "claims": claims, "archived_runs": {id(11): "batch"}});
         let state = State::parse(&state.to_string()).unwrap();
         let found = |inventory: &Inventory| {
             let view = View {
@@ -1457,6 +1503,64 @@ mod tests {
             let i = inventory(json!({"jobs": {id(1): {"stage": "submitted", "spool": odd}}}));
             assert!(found(&i).is_err(), "{odd}");
         }
+    }
+
+    #[test]
+    fn a_page_is_collected_as_the_tick_allocated_it() {
+        let s = settings(&config(), "").unwrap();
+        let spool = "/project/usnmocr/results/batch1";
+        let done = json!({"stage": "submitted", "spool": spool});
+        let claim = json!({"batch": "dlc_a", "scan_base": "keep/x"});
+        let found = |journals: &Journals, more: Value, jobs: Value| {
+            let mut state = json!({"plan": "plan-1", "claims": {page(1): claim}});
+            let more = more.as_object().unwrap().clone();
+            state.as_object_mut().unwrap().extend(more);
+            let view = View {
+                settings: &s,
+                inventory: &inventory(json!({"jobs": jobs})),
+                state: &State::parse(&state.to_string()).unwrap(),
+            };
+            let found = view.to_collect(journals).unwrap();
+            found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        let of_page_1 = |n: u32, plan: &str, stage: &str, more: Value| {
+            let (id, mut journal) = journal(n, plan, stage, more);
+            journal.job.message.page = Some(page(1));
+            (id, journal)
+        };
+        let own = journal(1, "plan-1", "reserved", json!({}));
+        let jobs = json!({id(1): done, id(2): done});
+        let alone: Journals = [own.clone()].into();
+        assert_eq!(found(&alone, json!({}), jobs.clone()), [id(1)]);
+        // Not in the state yet, or of another batch or image.
+        assert!(found(&alone, json!({"claims": {}}), jobs.clone()).is_empty());
+        let other = json!({"claims": {page(1): {"batch": "dlc_b", "scan_base": "keep/x"}}});
+        assert!(found(&alone, other, jobs.clone()).is_empty());
+        let mut odd = own.clone();
+        odd.1.job.engine.image = Some("sha256:other".into());
+        assert!(found(&[odd].into(), json!({}), jobs.clone()).is_empty());
+        // Two jobs of one page are for an operator. After a failed one, the retry is the page's.
+        let two = [own.clone(), of_page_1(2, "plan-1", "reserved", json!({}))].into();
+        assert!(found(&two, json!({}), jobs.clone()).is_empty());
+        let mut failed = own.clone();
+        failed.1.stage = "failed".into();
+        let retry = of_page_1(2, "plan-1", "reserved", json!({"retry": {"n": 1}}));
+        assert_eq!(
+            found(&[failed, retry].into(), json!({}), jobs.clone()),
+            [id(2)]
+        );
+        // Another plan's reservation that the tick passes over, while it is still only that.
+        let both: Journals = [own.clone(), of_page_1(3, "plan-2", "reserved", json!({}))].into();
+        let noted = |plan: &str, n: u32| json!({"superseded_reservations": {page(1): [{"plan": plan, "job": id(n)}]}});
+        assert_eq!(found(&both, noted("plan-2", 3), jobs.clone()), [id(1)]);
+        for more in [json!({}), noted("plan-3", 3), noted("plan-2", 4)] {
+            assert!(found(&both, more, jobs.clone()).is_empty());
+        }
+        let sent = json!({id(1): done, id(3): {"stage": "submitted"}});
+        assert!(found(&both, noted("plan-2", 3), sent).is_empty());
+        let mut published = both.clone();
+        published.get_mut(&id(3)).unwrap().stage = "published".into();
+        assert!(found(&published, noted("plan-2", 3), jobs).is_empty());
     }
 
     #[test]

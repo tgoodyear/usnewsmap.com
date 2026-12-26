@@ -10975,6 +10975,35 @@ class CollectWorkerTests(unittest.TestCase):
         self.assertTrue(self.did("collect"))
         self.assertNotIn("collect_worker", self.state)
 
+    def test_a_short_queue_is_refilled_however_many_results_wait(self):
+        for unsent, reason in ((4, None), (5, "collection_backlog")):
+            with self.subTest(unsent=unsent):
+                state, fake = copy.deepcopy((self.state, self.fake))
+                report = batch.tick(self.config, state, fake, lambda: None, NOW, collect_worker=True,
+                                    refill_first_under=5, server_status=status_xml(ocr_unsent=unsent),
+                                    admission=RefillWorkerTests.Admitted())
+                self.assertEqual(report["collection_backlog"], 1)
+                self.assertEqual(any(action[0] == "submit" for action in fake.actions), reason is None)
+                (self.assertEqual if reason else self.assertNotEqual)(
+                    report["backpressure_reason"], "collection_backlog")
+
+    def test_the_worker_is_told_which_reservations_are_superseded(self):
+        # Another plan's reservation of the page, whose message this plan holds now.
+        row = record(message(1)["page"], 9)
+        row["plan"] = "other-plan"
+        row["job"]["engine"]["image"] = "sha256:" + "e" * 64
+        self.fake.rows.append(row)
+        held = batch.queue_message_sha256(row["job"]["message"])
+        self.state["claims"][message(1)["page"]]["message"] = held
+        self.tick(collect_worker=True, sibling_live={"other-plan": {}})
+        self.assertEqual(self.state["superseded_reservations"],
+                         {message(1)["page"]: [{"plan": "other-plan", "job": f"{9:064x}"}]})
+        # Only while that plan has let go of it.
+        self.tick(collect_worker=True, sibling_live={"other-plan": {message(1)["page"]: {held}}})
+        self.assertEqual(self.state["superseded_reservations"], {})
+        self.tick(sibling_live={"other-plan": {}})
+        self.assertNotIn("superseded_reservations", self.state)
+
     def test_the_tick_goes_on_from_what_the_worker_published(self):
         self.fake.rows[0]["stage"] = "published"
         report = self.tick(collect_worker=True)
@@ -10984,15 +11013,16 @@ class CollectWorkerTests(unittest.TestCase):
     def test_where_it_is_refused(self):
         with self.assertRaisesRegex(ValueError, "collect-worker"):
             batch.tick(self.config, self.state, self.fake, lambda: None, NOW, collect_worker=True)
-        self.config[batch.CONTAINER_SPOT_KEY] = {}
-        with self.assertRaisesRegex(ValueError, "collect-worker"):
-            self.tick(collect_worker=True)
-        del self.config[batch.CONTAINER_SPOT_KEY]
+        for key in batch.COLLECT_WORKER_REFUSES:
+            self.config[key] = {}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "--collect-worker"):
+                self.tick(collect_worker=True)
+            del self.config[key]
         path = self.directory / "config.json"
         path.write_text(json.dumps({key: value for key, value in self.config.items() if key != "pages"}))
         scope = ["--plan-scope", "--admission-lock", str(self.directory / "admission.lock")]
         for extra in (["--batch-spool-out", "--batch-collect"], [*scope, "--batch-spool-out"],
-                      [*scope, "--batch-collect"]):
+                      [*scope, "--batch-collect"], [*scope, "--batch-spool-out", "--batch-collect"]):
             errors = io.StringIO()
             with self.subTest(extra=extra), contextlib.redirect_stderr(errors), \
                     contextlib.redirect_stdout(errors):

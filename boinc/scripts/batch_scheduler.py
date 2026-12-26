@@ -6289,6 +6289,16 @@ def container_spot_summary(config, state, step=None):
             "lock_busy": spot.get("lock_busy"), "step": step}
 
 
+# What the collect worker does not follow (TICK_ONLY in crates/usnm-controller/src/settings.rs, and
+# the spot check): with one of these it would refuse a plan whose tick collects nothing.
+COLLECT_WORKER_REFUSES = (CONTAINER_SPOT_KEY, "native_hosts", "cohort", "cohorts", "reread_list",
+                          "reread_list_sha256")
+
+
+def collect_worker_refuses(config):
+    return any(config.get(key) is not None for key in COLLECT_WORKER_REFUSES)
+
+
 def validate_refill_first(config, refill_first_under, collect_budget_secs):
     """--refill-first-under and --collect-budget-secs, for container OCR plans only: a native
     plan's collect decides whether the plan is paused, so its refill must come after it."""
@@ -6326,8 +6336,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             f"--refill-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope")
     require(not collect_worker or (config.get("source") == "queue" and admission is not None
                                    and config.get("app", OCR_APP_NAME) == OCR_APP_NAME
-                                   and config.get(CONTAINER_SPOT_KEY) is None),
-            f"--collect-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope and no {CONTAINER_SPOT_KEY}")
+                                   and not collect_worker_refuses(config)),
+            f"--collect-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope and none of "
+            f"{', '.join(COLLECT_WORKER_REFUSES)}")
     if config.get("app") == SURYA_APP_NAME:
         require(admission is None, "--plan-scope is for hand-off plans")
         require(refill_cap is None, "--refill-cap is for OCR plans")
@@ -6391,6 +6402,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         state["collect_worker"] = True
     else:
         state.pop("collect_worker", None)
+        state.pop("superseded_reservations", None)
     snapshot = transport.inventory()
     now = time.time() if now is None else now
     tick_started = time.monotonic()
@@ -6595,6 +6607,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 pass
         superseded.clear()
         superseded.update(taken)
+        if collect_worker:
+            # Its results are collected all the same, and only the tick knows which these are.
+            state["superseded_reservations"] = dict(superseded)
         new = sorted(set(superseded) - superseded_reported)
         if new:
             superseded_reported.update(new)
@@ -7211,6 +7226,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         backlog_open = True
     if refill_first:
         backlog_open = True  # this tick's collect comes after the refill
+    # With --collect-worker this tick has no collect to put the refill before, but the limit's
+    # promise is the same: a queue below it is refilled however many results wait.
+    if (collect_worker and refill_first_under is not None and has_ocr_attribution
+            and ocr_unsent < refill_first_under):
+        backlog_open = True
 
     was_refilling = bool(state.get("refilling", False))
     if high_target == 0:
@@ -8096,8 +8116,8 @@ def run_main(argv=None):
                              "names its claims in FILE; the tick takes them into its state, refills nothing and "
                              "does the rest. To take the refill back, stop the worker and drop the flag")
     parser.add_argument("--collect-worker", action="store_true",
-                        help="with --plan-scope, --batch-spool-out and --batch-collect: usnm-controller collects "
-                             "this plan's results; the tick collects none and does the rest. To take the "
+                        help="with --plan-scope, --batch-spool-out, --batch-collect and --ssh-reads: usnm-controller "
+                             "collects this plan's results; the tick collects none and does the rest. To take the "
                              "collection back, stop the worker and drop the flag")
     parser.add_argument("--onprem-handoff", action="append", choices=sorted(ONPREM_HANDOFF), default=[],
                         help="run this hand-off step (claim, with its release, or collect) on the on-prem BOINC "
@@ -8192,10 +8212,11 @@ def run_main(argv=None):
             and config.get("app", OCR_APP_NAME) == OCR_APP_NAME),
             f"--refill-worker is an absolute path, for queue-fed {OCR_APP_NAME} plans with --plan-scope")
         require(not args.collect_worker or (
-            args.plan_scope and args.batch_spool_out and args.batch_collect and config.get("source") == "queue"
-            and config.get("app", OCR_APP_NAME) == OCR_APP_NAME and config.get(CONTAINER_SPOT_KEY) is None),
-            f"--collect-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope, --batch-spool-out and "
-            f"--batch-collect, and without {CONTAINER_SPOT_KEY}")
+            args.plan_scope and args.batch_spool_out and args.batch_collect and args.ssh_reads
+            and config.get("source") == "queue" and config.get("app", OCR_APP_NAME) == OCR_APP_NAME
+            and not collect_worker_refuses(config)),
+            f"--collect-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope, --batch-spool-out, "
+            f"--batch-collect and --ssh-reads, and with none of {', '.join(COLLECT_WORKER_REFUSES)}")
         if not args.apply and surya:
             # What-if: the steps a tick would run when the queue is empty, with the largest
             # SURYA_MAX the submit step can get. Nothing is read or run.

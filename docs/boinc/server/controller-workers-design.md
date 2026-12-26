@@ -90,7 +90,7 @@ Gold onboarding and promotion, and the native and container spot checks, stay in
 ### Limits that remain
 
 - **Backpressure stays.** The refill still stops at the journal cap and the global workunit cap. It also keeps the scheduler's `collection_backlog` rule: results waiting to be collected stop it, unless the backlog is within `--backlog-refill-under`, or BOINC has nothing unsent and `--backlog-refill-when-empty` is set, or stage 1's low-queue rule applies. The refill worker reads the waiting count for itself and applies the same rule.
-- **One plan's hand-off steps stay serial at first.** The per-plan hand-off lock is exclusive for a whole step. Until it is narrowed, a plan's refill can wait for one collect step, though not for a whole collect phase.
+- **One plan's hand-off steps stay serial at first.** The per-plan hand-off lock is exclusive for a whole step. Until it is narrowed, the steps of a plan's tick wait for each other. The Refill and [Collect](controller-collect-worker.md) workers have hand-off scopes of their own, so their steps do not wait for the tick's.
 - **PostgreSQL becomes needed for claims and refill.** If it is down, those workers finish the step they hold and wait. [Collecting](controller-collect-worker.md) goes by the journals alone and needs no database.
 
 ## 4. Jobs that cannot succeed

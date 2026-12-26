@@ -13,9 +13,10 @@ WorkingDirectory=/opt/usnm
 Environment=HOME=/root USNM_SETTINGS_HOME=/root/.config/usnewsmap
 Restart=on-failure
 RestartSec=15
-# A stop waits for the running step. If the worker is killed all the same, its step goes on to its
+# A stop waits for the running step, which has at most 56 minutes, and for the locks to be given
+# back. If the worker is killed all the same, its step goes on to its
 # end with the tick lock, so the archive does not start beside it.
-TimeoutStopSec=45min
+TimeoutStopSec=65min
 KillMode=process
 OOMPolicy=continue
 Nice=10
