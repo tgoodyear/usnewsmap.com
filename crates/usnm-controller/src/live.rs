@@ -155,7 +155,7 @@ struct HandoverEntry {
 }
 
 /// The hand-over file's entries; none when there is no file yet.
-fn read_handover(path: &Path, plan: &str) -> anyhow::Result<Vec<Numbered>> {
+pub(crate) fn read_handover(path: &Path, plan: &str) -> anyhow::Result<Vec<Numbered>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

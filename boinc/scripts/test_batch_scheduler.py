@@ -11054,6 +11054,12 @@ class CollectWorkerTests(unittest.TestCase):
         # USNM_MAX_JOURNALS, which only the tick has.
         self.assertIn("--max-journals in the plan's flags", refusal("a", 20000))
         self.assertNotIn("error", refusal("a", 20000, "--max-journals", "20000"))
+        # The worker would not know a shortened flag, and nobody would collect.
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+            batch.main([*arguments, "--dr"])
+        self.assertIn("unrecognized arguments: --dr", errors.getvalue())
+        self.assertNotIn("error", refusal("a", normal, "--drain"))
 
     def test_a_plan_is_not_named_as_a_workers_lock(self):
         for suffix in batch.WORKER_SCOPES:

@@ -8131,6 +8131,10 @@ def run_main(argv=None):
                         help="run this hand-off step (claim, with its release, or collect) on the on-prem BOINC "
                              "host through step_command instead of the Azure hand-off job; repeat for both (#967)")
     args = parser.parse_args(argv)
+    if args.collect_worker:
+        # The worker reads the same flags and knows only their full names.
+        parser.allow_abbrev = False
+        args = parser.parse_args(argv)
     timings = None
     state = None
     try:

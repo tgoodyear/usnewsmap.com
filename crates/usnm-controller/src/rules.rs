@@ -442,6 +442,57 @@ impl State {
             .collect();
     }
 
+    /// Forgets the reservations whose plan claimed the message again after the tick's look, and
+    /// those of plans whose state was not read. `handed_over` gives the claims that a plan's
+    /// refill worker made and its state lacks.
+    pub fn forget_reclaimed(
+        &mut self,
+        siblings: &[State],
+        handed_over: impl Fn(&State) -> anyhow::Result<Vec<Entry>>,
+    ) -> anyhow::Result<()> {
+        let plans: BTreeSet<&str> = self
+            .superseded_reservations
+            .values()
+            .flatten()
+            .map(|s| s.plan.as_str())
+            .collect();
+        let mut owners = BTreeMap::new();
+        for sibling in siblings {
+            if let Some(plan) = sibling.plan.as_deref().filter(|p| plans.contains(p)) {
+                owners.insert(plan.to_owned(), (sibling, handed_over(sibling)?));
+            }
+        }
+        for (page, all) in &mut self.superseded_reservations {
+            let message = self.claims.get(page).and_then(|c| c.get("message"));
+            let message = message.and_then(Value::as_str);
+            all.retain(|s| match (message, owners.get(&s.plan)) {
+                (Some(message), Some((owner, more))) => !owner.holds(page, message, more),
+                _ => false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether the plan has a live claim of the page's message (sibling_live_claims in the tick).
+    /// One that its refill worker made and released since still counts until the next tick.
+    fn holds(&self, page: &str, message: &str, handed_over: &[Entry]) -> bool {
+        let live = self.claims.get(page).is_some_and(|claim| {
+            claim.get("message").and_then(Value::as_str) == Some(message)
+                && claim.get("lease_lost").is_none()
+                && claim.get("release").and_then(Value::as_bool) != Some(true)
+        });
+        live || handed_over
+            .iter()
+            .any(|e| e.page == page && e.item.is_some() && e.message.as_deref() == Some(message))
+    }
+
+    /// The plan's refill hand-over file, the plan's name, and the last entry its tick took.
+    pub fn handover(&self) -> Option<(&Path, &str, i64)> {
+        let file = self.refill_worker_file.as_deref()?;
+        let plan = self.plan.as_deref()?;
+        Some((Path::new(file), plan, self.refill_worker_seq.unwrap_or(0)))
+    }
+
     pub fn archived(&self) -> impl Iterator<Item = &String> {
         self.archived_held.keys()
     }
@@ -1679,6 +1730,47 @@ mod tests {
         let mut published = both.clone();
         published.get_mut(&id(3)).unwrap().stage = "published".into();
         assert!(found(&published, noted("plan-2", 3), jobs).is_empty());
+    }
+
+    #[test]
+    fn a_reservation_claimed_again_is_not_passed_over() {
+        let (held, other) = ("a".repeat(64), "b".repeat(64));
+        let left = |sibling: Value, more: &[Entry]| {
+            let mut own = State::parse(
+                &json!({"plan": "plan-1", "claims": {page(1): {"message": held}},
+                    "superseded_reservations": {page(1): [{"plan": "plan-2", "job": id(3)}]}})
+                .to_string(),
+            )
+            .unwrap();
+            let sibling = State::parse(&sibling.to_string()).unwrap();
+            own.forget_reclaimed(&[sibling], |_| Ok(more.to_vec()))
+                .unwrap();
+            own.superseded_reservations[&page(1)].len()
+        };
+        let state = |claim: Value| json!({"plan": "plan-2", "claims": {page(1): claim}});
+        assert_eq!(left(json!({"plan": "plan-2"}), &[]), 1);
+        assert_eq!(left(state(json!({"message": other})), &[]), 1);
+        for gone in [json!({"lease_lost": "x"}), json!({"release": true})] {
+            let mut claim = gone;
+            claim["message"] = json!(held);
+            assert_eq!(left(state(claim), &[]), 1);
+        }
+        assert_eq!(left(state(json!({"message": held})), &[]), 0);
+        // Nothing is known of a plan whose state was not read.
+        assert_eq!(left(json!({"plan": "plan-3"}), &[]), 0);
+        // Its refill worker has it, and its tick has not run since.
+        let entry = |message: &String, item: Option<Value>| Entry {
+            page: page(1),
+            message: Some(message.clone()),
+            item,
+            scan: None,
+            release: false,
+            source_truncated: None,
+        };
+        let lost = state(json!({"message": held, "lease_lost": "x"}));
+        assert_eq!(left(lost.clone(), &[entry(&held, Some(json!({})))]), 0);
+        assert_eq!(left(lost.clone(), &[entry(&other, Some(json!({})))]), 1);
+        assert_eq!(left(lost, &[entry(&held, None)]), 1);
     }
 
     #[test]

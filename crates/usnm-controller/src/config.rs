@@ -203,6 +203,7 @@ impl Collect {
             &self.tick_lock,
             &self.side_by_side,
             &self.paused,
+            &self.archive_lock,
         ] {
             ensure!(path.is_absolute(), "{} is not absolute", path.display());
         }
@@ -328,6 +329,7 @@ mod tests {
             ("\"flags\"", "\"hold_groups\":0,\"flags\""),
             ("\"flags\"", "\"hold_groups\":51,\"flags\""),
             ("\"flags\"", "\"handover\":\"/h.json\",\"flags\""),
+            ("\"flags\"", "\"archive_lock\":\"a.lock\",\"flags\""),
         ] {
             assert!(Config::parse(&text.replace(from, to)).is_err(), "{to}");
         }

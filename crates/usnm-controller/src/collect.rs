@@ -18,8 +18,8 @@ use anyhow::Context;
 
 use crate::config::{Collect, Plan};
 use crate::host::{Host, Runner, RENEW};
-use crate::live::{tick_lock, Kept, BETWEEN, LOOK, TICK_LOCK_WAIT};
-use crate::rules::{Claims, State, View, STEP_IDS};
+use crate::live::{read_handover, tick_lock, Kept, BETWEEN, LOOK, TICK_LOCK_WAIT};
+use crate::rules::{Claims, Entry, State, View, STEP_IDS};
 use crate::settings::Settings;
 
 /// A hold begins no further group after this, unless it has done none: a slow reading does not
@@ -254,6 +254,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         archived.extend(siblings.iter().flat_map(|s| s.archived().cloned()));
         let claims = Claims::new(&own, archived);
         own.mark_elsewhere(&siblings, &journals, &claims);
+        own.forget_reclaimed(&siblings, handed_over)?;
         let view = View {
             settings,
             inventory: &inventory,
@@ -280,9 +281,9 @@ impl<'a, R: Runner> Worker<'a, R> {
             // a failed group does not keep the next one waiting.
             let brought = host.spool_out(group).await;
             host.check()?;
-            // The service's stop time has room for one long step. The next hold brings the group
-            // again.
-            if self.stopping.get() {
+            // The service's stop time and the archive's wait have room for one long step. The next
+            // hold brings the group again.
+            if self.idle()?.is_some() {
                 break;
             }
             let published = host.collect(group).await;
@@ -344,6 +345,18 @@ fn state(dir: &Path) -> anyhow::Result<State> {
     State::parse(&read(&path)?).with_context(|| format!("in {}", path.display()))
 }
 
+/// The claims that a plan's refill worker made and its tick has not taken yet.
+fn handed_over(state: &State) -> anyhow::Result<Vec<Entry>> {
+    let Some((path, plan, taken)) = state.handover() else {
+        return Ok(Vec::new());
+    };
+    let entries = read_handover(path, plan)?.into_iter();
+    Ok(entries
+        .filter(|(n, _)| *n > taken)
+        .map(|(_, e)| e)
+        .collect())
+}
+
 /// Collects every plan until the worker is told to stop. The plans do not wait for each other: a
 /// long or failing step of one delays no other. With `once`, each has one hold, and the first
 /// failure is the result.
@@ -387,8 +400,8 @@ mod tests {
         nonce: RefCell<String>,
         /// Done at the first collect.
         at_collect: RefCell<Option<Box<dyn Fn()>>>,
-        /// The worker is stopped while results are brought.
-        stop_at_spool_out: Option<std::rc::Rc<Cell<bool>>>,
+        /// Done at the first spool-out.
+        at_spool_out: RefCell<Option<Box<dyn Fn()>>>,
     }
 
     impl Fake {
@@ -455,8 +468,8 @@ mod tests {
                 }
                 "spool-out" => {
                     jobs = numbers(vars["HANDOFF_SPOOLS"]);
-                    if let Some(stopping) = &self.stop_at_spool_out {
-                        stopping.set(true);
+                    if let Some(then) = self.at_spool_out.borrow_mut().take() {
+                        then();
                     }
                     match jobs.iter().any(|n| self.lost.contains(n)) {
                         true => Err("not all arrived".into()),
@@ -609,6 +622,29 @@ mod tests {
         assert!(bench.fake.collected().is_empty());
     }
 
+    #[test]
+    fn a_plans_hand_over_is_read_from_where_its_tick_left_it() {
+        let bench = Bench::new([]);
+        let file = bench.dir.join("handover.json");
+        let state = |more: Value| State::parse(&more.to_string()).unwrap();
+        assert!(handed_over(&state(json!({"plan": "plan-2"})))
+            .unwrap()
+            .is_empty());
+        let taken = state(json!({"plan": "plan-2", "refill_worker_file": file,
+            "refill_worker_seq": 4}));
+        assert!(handed_over(&taken).unwrap().is_empty());
+        let entry = |n: i64| json!({"seq": n, "entry": {"page": format!("p{n}")}});
+        let all = json!({"schema_version": 1, "plan": "plan-2", "entries": [entry(4), entry(5)]});
+        std::fs::write(&file, all.to_string()).unwrap();
+        let left = handed_over(&taken).unwrap();
+        assert_eq!(
+            left.iter().map(|e| e.page.as_str()).collect::<Vec<_>>(),
+            ["p5"]
+        );
+        let of_another = state(json!({"plan": "plan-3", "refill_worker_file": file}));
+        assert!(handed_over(&of_another).is_err());
+    }
+
     #[tokio::test]
     async fn a_pause_keeps_the_worker_from_the_locks() {
         let bench = Bench::new([1]);
@@ -656,6 +692,12 @@ mod tests {
         *bench.fake.at_collect.borrow_mut() = Some(Box::new(then));
         assert_eq!(worker.hold().await.unwrap(), done(1, 0, 100, 150));
         assert_eq!(worker.hold().await.unwrap(), archive);
+        // One that comes while results are brought does not wait for their collection.
+        lock.unlock().unwrap();
+        let taken = lock.clone();
+        let then = move || taken.lock().unwrap();
+        *bench.fake.at_spool_out.borrow_mut() = Some(Box::new(then));
+        assert_eq!(worker.hold().await.unwrap(), done(0, 0, 0, 150));
         // The file stays between batches, with the lock free.
         lock.unlock().unwrap();
         assert_eq!(worker.hold().await.unwrap(), done(2, 0, 150, 0));
@@ -702,11 +744,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_while_results_are_brought_begins_no_other_step() {
-        let mut bench = Bench::new([1]);
-        bench.fake.stop_at_spool_out = Some(bench.stopping.clone());
+        let bench = Bench::new([1]);
+        let stopping = bench.stopping.clone();
+        *bench.fake.at_spool_out.borrow_mut() = Some(Box::new(move || stopping.set(true)));
         assert_eq!(bench.worker().hold().await.unwrap(), done(0, 0, 0, 1));
         assert!(bench.fake.collected().is_empty());
-        bench.fake.stop_at_spool_out = None;
         bench.stopping.set(false);
         assert_eq!(bench.worker().hold().await.unwrap(), done(1, 0, 1, 0));
     }
