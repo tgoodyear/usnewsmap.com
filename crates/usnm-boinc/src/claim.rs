@@ -369,6 +369,11 @@ async fn pull_read(
         opts.lease <= Duration::from_secs(7 * 24 * 3600),
         "a queue message can be hidden for seven days at most"
     );
+    // The queues count visibility in whole seconds, and would end a lease of 1.5 s after one.
+    ensure!(
+        opts.lease.subsec_nanos() == 0,
+        "a lease is a whole number of seconds"
+    );
     std::fs::create_dir_all(out)?;
     let mut claimed = HashSet::new();
     for queue in &opts.queues {
@@ -407,8 +412,11 @@ async fn pull_read(
             report.tally(Event::Received);
             if read_at.0.elapsed() >= opts.lease {
                 // This message, and those read with it, may be in line again already: a claim on
-                // one would hold nothing.
-                read.clear();
+                // one would hold nothing. Each was a delivery, and counts as one.
+                received += read.len();
+                for _ in read.drain(..) {
+                    report.tally(Event::Received);
+                }
                 continue;
             }
             if sent_back.contains(&msg.text) {

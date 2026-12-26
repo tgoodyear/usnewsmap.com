@@ -4252,12 +4252,14 @@ mod queue_feed {
         let f = fed(true).await;
         let opts = claim::Options {
             queues: vec![BULK.into()],
-            max: 1,
+            max: 3,
             max_receives: 3,
             lease: Duration::ZERO,
         };
         let report = pull_options(&f, &f.fx.tmp.path().join("claims"), None, &opts).await;
         assert!(report.claims.is_empty());
+        // Every message read counts against the limit, also those dropped with the first.
+        assert_eq!(report.received, 3);
     }
 
     #[tokio::test]

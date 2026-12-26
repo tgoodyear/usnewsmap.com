@@ -27,6 +27,7 @@
 //! stay at the front and stop a scan there each time (the copy goes to the back,
 //! as on Azure).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -312,6 +313,67 @@ fn text_of(value: serde_json::Value) -> String {
     }
 }
 
+/// How long, in seconds, a read of several messages hides them before their lease is set.
+const READ_HOLD: i32 = 300;
+
+/// The longest a failed read spends putting its messages back in line; well inside
+/// [`READ_HOLD`], after which another reader could hold them.
+const PUT_BACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl PgmqQueue {
+    /// Moves the visibility time of every message in `read` that still has its receipt to `vt`
+    /// seconds from now, and returns those with their new receipts, in the same order.
+    async fn hold_all(
+        &self,
+        name: &str,
+        read: &[Received],
+        vt: i32,
+    ) -> anyhow::Result<Vec<Received>> {
+        let ids = message_ids(read)?;
+        let receipts: Vec<&str> = read.iter().map(|m| m.pop_receipt.as_str()).collect();
+        let sql = format!(
+            "UPDATE pgmq.q_{name} q SET vt = clock_timestamp() + $3::integer * interval '1 second' \
+             FROM unnest($1::bigint[], $2::text[]) r(id, receipt) \
+             WHERE q.msg_id = r.id AND q.vt = r.receipt::timestamptz RETURNING q.msg_id, q.vt::text"
+        );
+        let client = self.client().await?;
+        let held: HashMap<String, String> = client
+            .query(&sql, &[&ids, &receipts, &vt])
+            .await
+            .with_context(|| format!("holding {} messages from {name}", read.len()))?
+            .into_iter()
+            .map(|row| (row.get::<_, i64>(0).to_string(), row.get(1)))
+            .collect();
+        Ok(read
+            .iter()
+            .filter_map(|m| {
+                Some(Received {
+                    pop_receipt: held.get(&m.id)?.clone(),
+                    ..m.clone()
+                })
+            })
+            .collect())
+    }
+
+    /// Makes the messages in `read` visible again, whichever receipt they have now: only for
+    /// messages that no other reader can have received since.
+    async fn put_back(&self, name: &str, read: &[Received]) -> anyhow::Result<()> {
+        let ids = message_ids(read)?;
+        let sql = format!(
+            "UPDATE pgmq.q_{name} SET vt = clock_timestamp() \
+             WHERE msg_id = ANY($1::bigint[]) AND vt > clock_timestamp()"
+        );
+        self.client().await?.execute(&sql, &[&ids]).await?;
+        Ok(())
+    }
+}
+
+fn message_ids(read: &[Received]) -> anyhow::Result<Vec<i64>> {
+    read.iter()
+        .map(|m| m.id.parse().context("message id"))
+        .collect()
+}
+
 #[async_trait]
 impl Queue for PgmqQueue {
     async fn receive(&self, queue: &str, visibility: Duration) -> anyhow::Result<Option<Received>> {
@@ -319,6 +381,11 @@ impl Queue for PgmqQueue {
     }
 
     /// One read, so one pass over the hidden messages at the front of the queue for all `n`.
+    ///
+    /// Several messages are read for [`READ_HOLD`] first and then moved to `visibility`
+    /// together. If the read's answer is lost, nobody knows which messages it hid, and they come
+    /// back after that rather than after a lease of days. If the move's answer is lost, the
+    /// messages are known, and are put back in line.
     async fn receive_many(
         &self,
         queue: &str,
@@ -330,17 +397,18 @@ impl Queue for PgmqQueue {
         ensure!(vt > 0, "a visibility timeout of at least a second");
         let n = i32::try_from(n).context("messages to receive")?;
         ensure!(n > 0, "receive at least one message");
+        let hold = if n > 1 { vt.min(READ_HOLD) } else { vt };
         let client = self.client().await?;
         let mut rows = client
             .query(
                 "SELECT msg_id, read_ct, vt::text, message FROM pgmq.read($1, $2, $3)",
-                &[&name, &vt, &n],
+                &[&name, &hold, &n],
             )
             .await
             .with_context(|| format!("reading {name}"))?;
         // The read returns the rows of an UPDATE, in no promised order.
         rows.sort_by_key(|row| row.get::<_, i64>(0));
-        Ok(rows
+        let read: Vec<Received> = rows
             .into_iter()
             .map(|row| Received {
                 queue: queue.to_owned(),
@@ -349,7 +417,27 @@ impl Queue for PgmqQueue {
                 dequeue_count: u32::try_from(row.get::<_, i32>(1)).unwrap_or(0),
                 text: text_of(row.get(3)),
             })
-            .collect())
+            .collect();
+        if hold == vt || read.is_empty() {
+            return Ok(read);
+        }
+        match self.hold_all(&name, &read, vt).await {
+            Ok(held) => Ok(held),
+            Err(e) => {
+                // At most the hold remains, or the whole visibility if the move was made. Nobody
+                // else can have read these since: they were hidden for longer than this takes.
+                let put_back = self.put_back(&name, &read);
+                let put_back = tokio::time::timeout(PUT_BACK_TIMEOUT, put_back).await;
+                if !matches!(put_back, Ok(Ok(()))) {
+                    tracing::warn!(
+                        queue = %name,
+                        messages = read.len(),
+                        "messages read but not held could not be put back in line"
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn delete(&self, msg: &Received) -> anyhow::Result<()> {
@@ -661,7 +749,7 @@ mod tests {
         let mut first = true;
         loop {
             let read = q
-                .receive_many("ocr-deadletter", Duration::from_secs(30), 3)
+                .receive_many("ocr-deadletter", Duration::from_secs(600), 3)
                 .await
                 .unwrap();
             assert!(read.len() <= 3);
@@ -677,7 +765,13 @@ mod tests {
             got.iter().map(|m| m.text.clone()).collect::<Vec<_>>(),
             texts
         );
+        // Each is hidden for the time asked for, longer than the read itself hides it, under the
+        // receipt it came with.
+        let client = q.client().await.unwrap();
         for m in &got {
+            let sql = "SELECT $1::text::timestamptz > clock_timestamp() + interval '400 seconds'";
+            let row = client.query_one(sql, &[&m.pop_receipt]).await.unwrap();
+            assert!(row.get::<_, bool>(0));
             q.delete(m).await.unwrap();
         }
         assert!(q
