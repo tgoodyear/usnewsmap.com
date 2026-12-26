@@ -4,8 +4,8 @@
 #
 #   scripts/ci/link-search-for-agents.sh --instance ID --zone-id ID --hostname HOST
 #
-# HOST is the zone's own name. Needs curl, jq, and CLOUDFLARE_API_TOKEN (AI Search Edit) and
-# TF_VAR_account_id in the environment.
+# HOST is the zone's own name. Needs curl and jq, and in the environment TF_VAR_account_id and the
+# Terraform token (infra/cloudflare/README.md).
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 usage() { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
@@ -19,7 +19,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$INSTANCE" ] && [ -n "$ZONE_ID" ] && [ -n "$HOST" ] || usage
-[ -n "${CLOUDFLARE_API_TOKEN:-}" ] || die "CLOUDFLARE_API_TOKEN is not set"
+token="${CLOUDFLARE_API_TOKEN:-}"
+[ -n "$token" ] || die "the Cloudflare token is not set"
 [ -n "${TF_VAR_account_id:-}" ] || die "TF_VAR_account_id is not set"
 
 url="https://api.cloudflare.com/client/v4/accounts/$TF_VAR_account_id/ai-search/namespaces/default/instances/$INSTANCE"
@@ -27,7 +28,7 @@ want=$(jq -cnS --arg id "$ZONE_ID" --arg h "$HOST" '{zone_id: $id, zone_name: $h
 
 # The token goes to curl in a header read from a pipe, never as an argument (ADR-0024).
 api() {
-  curl -sS --max-time 60 -H @<(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN") \
+  curl -sS --max-time 60 -H @<(printf 'Authorization: Bearer %s\n' "$token") \
     -H 'Content-Type: application/json' "$@" "$url"
 }
 link() { jq -cS '.result.search_for_agents | if . then {zone_id, zone_name, hostname} else null end' <<<"$1"; }

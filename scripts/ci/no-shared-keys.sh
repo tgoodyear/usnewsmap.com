@@ -41,6 +41,7 @@ scripts/azure/bootstrap.sh:    echo "deleted secret AZURE_STATIC_WEB_APPS_API_TO
 crates/usnm-store/src/blob.rs:            "https://acct.blob.core.windows.net/c?sv=2024&sig=x",
 .github/workflows/cloudflare.yml:            echo "CLOUDFLARE_API_TOKEN=$token"
 infra/cloudflare/versions.tf:# Reads CLOUDFLARE_API_TOKEN from the environment.
+scripts/ci/link-search-for-agents.sh:token="${CLOUDFLARE_API_TOKEN:-}"
 ALLOW
 )
 

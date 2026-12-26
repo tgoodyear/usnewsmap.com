@@ -75,7 +75,7 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
    job on main; pull requests run without them. A leaked token could change the site's cache and
    configuration rules until the next daily apply puts them back, and any zone setting, such as the
    TLS mode, which nothing puts back but Search for Agents' own. `scripts/ci/no-shared-keys.sh`
-   allows exactly the two lines that name it. The home network's address, which one Configuration Rule
+   allows exactly the three lines that name it. The home network's address, which one Configuration Rule
    names, is kept out of the public repository the same way: it is the secret `usnm-prod-home-egress-ip`
    in the same vault, read by the same identity, and Terraform takes it as a variable.
 
