@@ -1035,7 +1035,8 @@ pub fn line_stage_ghn(args: LineStageGhnArgs) -> anyhow::Result<()> {
 
 #[derive(Args)]
 pub struct PsuStageArgs {
-    /// The batch's scan catalog (`catalog/psu_<batch>.jsonl`, #1592).
+    /// The scan catalog of the batch's newest version (`catalog/psu_<batch>_ver<NN>.jsonl`,
+    /// #1592). There is one file per version, and the others are not looked at.
     #[arg(long)]
     catalog: PathBuf,
     /// The pages to stage, one `doc_id` per line: 1 to 100, of one batch.

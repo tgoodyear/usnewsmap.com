@@ -671,6 +671,21 @@ case "${HANDOFF_STEP:-}" in
       # The page is the pushed scan, which the bridge's submit reads on this host.
       for d in ${touched[@]+"${touched[@]}"}; do rm -f "$root/$d/page"; done
     fi
+    if $psu; then
+      # A Penn State export run again without HANDOFF_JOBS builds the same job ids with new
+      # times. Its first records may be submitted already, so they are never written over.
+      again=()
+      for d in ${touched[@]+"${touched[@]}"}; do
+        id=${d#jobs/}
+        [[ ,${HANDOFF_JOBS:-}, != *",$id,"* ]] || continue
+        usnm-boinc handoff get --from-url "$HANDOFF_URL" --prefix "dispatch/jobs/$id" \
+          --to "$work/earlier/$id" || fail "looking for an earlier record of job $id failed; nothing was written back"
+        [ ! -f "$work/earlier/$id/record.json" ] || again+=("$id")
+      done
+      if [ "${#again[@]}" -gt 0 ]; then
+        fail "exported already, so nothing was written back; to go on, add HANDOFF_JOBS=$(IFS=,; echo "${again[*]}")"
+      fi
+    fi
     put_back ${touched[@]+"${touched[@]}"}
     exit "$rc" ;;
   claim)

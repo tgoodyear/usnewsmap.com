@@ -1155,6 +1155,12 @@ pub async fn export(
             },
             |(_, _, cut, _)| *cut,
         );
+        // The plan may have journaled LoC's page of the same key with the cut.
+        ensure!(
+            !(psu && column_cut),
+            "a Penn State page is read whole, but this plan has a column-cut job of {page}: \
+             export it in a plan of its own"
+        );
         let (scan, side) = cached(&opts.scans, &row)?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
         let title_lccn = usnm_core::page_id::ghn_wire_lccn(&row.lccn).unwrap_or(&row.lccn);

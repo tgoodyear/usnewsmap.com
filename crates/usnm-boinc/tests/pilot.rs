@@ -7128,15 +7128,37 @@ async fn a_penn_state_page_is_only_a_pinned_whole_page_job() {
     // A LoC batch still needs its title published.
     let mut fx = Fixture::new("eng").await;
     fx.psu();
+    let psu_row = prefetch::decode(bytes::Bytes::from(
+        std::fs::read(&fx.options.manifest).unwrap(),
+    ))
+    .unwrap()
+    .remove(0);
+    let psu_scan = scan_path(
+        &fx.options.scans,
+        &psu_row,
+        ImageSize::Full,
+        ScanFormat::Jpeg,
+    );
     let mut row = prefetch::decode(bytes::Bytes::from(
         std::fs::read(&fx.options.manifest).unwrap(),
     ))
     .unwrap()
     .remove(0);
     row.batch = "test_pilot".into();
+    let scan = scan_path(&fx.options.scans, &row, ImageSize::Full, ScanFormat::Jpeg);
     std::fs::write(&fx.options.manifest, prefetch::encode(&[row]).unwrap()).unwrap();
+    std::fs::create_dir_all(scan.parent().unwrap()).unwrap();
+    std::fs::copy(&psu_scan, &scan).unwrap();
+    let mut side: Sidecar =
+        serde_json::from_slice(&std::fs::read(sidecar_path(&psu_scan)).unwrap()).unwrap();
+    side.batch = "test_pilot".into();
+    std::fs::write(sidecar_path(&scan), serde_json::to_vec(&side).unwrap()).unwrap();
     fx.options.batch = "test_pilot".into();
-    assert!(fx.try_export().await.is_err());
+    let err = fx.try_export().await.unwrap_err();
+    assert!(
+        err.to_string().contains("title is not published"),
+        "{err:#}"
+    );
 }
 
 #[tokio::test]

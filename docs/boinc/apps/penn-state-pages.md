@@ -15,17 +15,20 @@ The credit for these scans is in `catalog/sources.toml`.
 ## Stage
 
 `usnm-boinc psu-stage` takes up to 100 pages of one batch, which is what one export takes. It
-reads the batch's scan catalog, picks the highest batch version of each page, and checks the
+reads one scan catalog file, picks the highest batch version of each page in it, and checks the
 stored scan's size, MD5 and SHA-256 against the catalog. It fetches nothing. It writes the scans
 with their sidecars, and a prefetch manifest that gives the pages' language (`--language`,
 default `eng`), and prints the four `HANDOFF_` values:
 
 ```sh
-usnm-boinc psu-stage --catalog <scan store>/catalog/<psu_batch>.jsonl \
+usnm-boinc psu-stage --catalog <scan store>/catalog/<psu_batch>_ver<NN>.jsonl \
   --select <file of doc_ids> --scans <scan store> --manifest-name <name> --out <new dir>
 tar -C <new dir> -c keep manifests |
   <to the BOINC server container> usnm-boinc-step --env prod --target scans --step receive --wait-mins 10
 ```
+
+`usnm-ingest` writes one catalog file for each version of a batch, and `psu-stage` doesn't look
+at the others. Give it the newest version's file that lists the pages.
 
 ## Export and submit
 
@@ -40,6 +43,9 @@ usnm-boinc-step --env prod --target handoff --step export --wait-mins 30 \
   --var HANDOFF_PAGES=<from psu-stage> --var HANDOFF_SCANS=<from psu-stage> \
   --var EXPECTED_HANDOFF_URL=<HANDOFF_URL from handoff.env>
 ```
+
+An export run again in the same plan stops before it writes anything, and names the jobs that
+are there already. Add them as `HANDOFF_JOBS=<ids>` to keep their records and go on.
 
 Submit each job on its own with `LINE_APP_VERSION=<the worker's version_num>`: submission
 refuses a Penn State job without it. The version must be released (not on hold), or the
