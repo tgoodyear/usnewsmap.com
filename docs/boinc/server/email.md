@@ -22,6 +22,20 @@ missing or can't be read, the server starts anyway and every message is logged a
 There is no queue and no retry. An immediate email is sent while the sender's page loads, with a
 limit of 8 seconds on each network step. If it fails, the notification is still on the site.
 
+## Changes to BOINC's own pages
+
+`boinc/images/server/patch-site-email.py` changes three stock files when the image is built, and each
+server start copies them to the project:
+
+- `ops/notify.php`: the daily summary includes new threads in a subscribed forum. BOINC's script
+  deleted those notifications without sending them.
+- `inc/email.inc`: when an account's address changes, the old address gets its undo link even if the
+  message to the new address fails.
+- `user/info.php`: the privacy policy says that Cloudflare delivers the site's email, and what it
+  receives.
+
+If a new BOINC version changes one of these texts, the image build stops.
+
 ## The daily summary
 
 Accounts set to a daily summary get one email a day from the `usnm_notify.php` task in
