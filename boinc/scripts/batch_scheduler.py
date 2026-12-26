@@ -3613,6 +3613,8 @@ class QueueFeed:
         unnamed = False
         errors = []
         settled = []
+        # Pages whose newer message was taken or deleted: it can't come back to conflict again.
+        resolved = set()
         for item in fresh:
             page, claim = self.checked(item)
             archived = self.archived_held.get(page)
@@ -3655,6 +3657,9 @@ class QueueFeed:
                         continue
                     try:
                         if self.deadline_retry(page, claim, owned):
+                            # The held message is now this one, which the claim file names too.
+                            conflicts.discard(page)
+                            resolved.add(page)
                             continue
                     except (RuntimeError, ValueError, OSError) as error:
                         # Its record couldn't be read or isn't valid: stop too, once the others
@@ -3693,10 +3698,13 @@ class QueueFeed:
                     errors.append(error)
             # A newer message not settled (not retired, or its claim isn't that message any
             # more) is a conflict, as before.
-            conflicts.update(page for page, claim in settled
-                             if (page, claim["message"], claim.get("claimed_at")) not in done)
+            for page, claim in settled:
+                if (page, claim["message"], claim.get("claimed_at")) in done:
+                    resolved.add(page)
+                else:
+                    conflicts.add(page)
         seen = {page: entry for page, entry in self.state.get("claim_conflicts", {}).items()
-                if now - entry["last"] < CLAIM_CONFLICT_KEEP_SECS}
+                if now - entry["last"] < CLAIM_CONFLICT_KEEP_SECS and page not in resolved - conflicts}
         for page in conflicts:
             seen[page] = {"first": seen.get(page, {"first": int(now)})["first"], "last": int(now)}
             if page in self.claims:
@@ -7532,18 +7540,23 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                       and server.get(record["job"]["id"], {}).get("stage") in (None, "reserved")}
         backlog = sum(not settled(record) and
                       record["job"]["id"] not in pending_jobs | candidates for record in records)
-        backlog += sum(page not in owned and page not in conflicts for page in selected)
+        # Selected pages that still need a job. One that can't get it until its held message is
+        # back (`other_message`) takes no room from the jobs that can go now.
+        waiting = {page["page"] for page in config["pages"] if page.get("other_message")}
+        unjournaled = sum(page not in owned and page not in conflicts and page not in waiting
+                          for page in selected)
+        backlog += unjournaled
         cohort_backlog = backlog
         if native:
             cohort_backlog = sum(not settled(record) and
                                  record["job"]["id"] not in pending_jobs | candidates
                                  for record in owned.values())
-            cohort_backlog += sum(page not in owned and page not in conflicts for page in selected)
+            cohort_backlog += unjournaled
         cohort_submit_room = max(0, target - ocr_in_flight - cohort_backlog)
         # Every plan's unsettled journals not pending in the inventory the room is counted from.
         global_backlog = (sum(not settled(record) and record["job"]["id"] not in room_pending | candidates
                               for record in records)
-                          + sum(page not in owned and page not in conflicts for page in selected))
+                          + unjournaled)
         global_submit_room = max(0, global_room(cohort_info, room_in_flight + global_backlog, room_other)
                                  - replay_reserve)
         submit_limit = min(refill, cohort_submit_room, global_submit_room)

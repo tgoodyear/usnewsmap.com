@@ -3996,6 +3996,27 @@ class QueueModeTests(unittest.TestCase):
         return batch.tick(self.config, self.state, self.fake,
                           lambda: self.saved.append(copy.deepcopy(self.state)), NOW)
 
+    def test_a_selected_page_waiting_for_its_own_message_takes_no_submit_room(self):
+        for blocked, submitted in ((True, 1), (False, 0)):
+            with self.subTest(blocked=blocked):
+                self.setUp()
+                self.fake.waiting = []
+                # Page 1's export was interrupted, then a newer message was claimed for it.
+                ready, held = message(2), message(1)
+                feed = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+                feed.record([ready, held], 2, now=NOW)
+                for item in (ready, held):
+                    self.state["claims"][item["page"]]["scan"] = f"{item['scan']}.jp2"
+                if blocked:
+                    with skips_conflicts():
+                        feed.record([{**held, "message_sha256": "e" * 64}], 1, {}, now=NOW)
+                self.state["selected"] = {held["page"]: NOW}
+                self.fake.rows.append(record(ready["page"], 2))
+                # Without the message back, nothing can be exported for page 1 in this tick.
+                self.fake.export = lambda pages, job_ids=(): None
+                batch.tick(self.config, self.state, self.fake, lambda: None, NOW, max_global_pending=1)
+                self.assertEqual(len([a for a in self.fake.actions if a[0] == "submit"]), submitted)
+
     def test_a_page_that_failed_for_good_stops_the_tick_or_is_dead_lettered(self):
         # #1154: without --dead-letter-failed the tick stops and names the page.
         self.tick()
@@ -5694,6 +5715,27 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(self.fake.rows[self.fake.rows.index(retried[0])]["stage"], "published")
         self.assertNotIn(retried[0]["job"]["id"], self.state["dead_lettered"])
 
+    def test_a_deadline_retry_settles_the_pages_conflict(self):
+        for together in (False, True):
+            with self.subTest(together=together):
+                self.setUp()
+                failed, newer = self.dead_lettered_page()
+                page = newer["page"]
+                other = {**newer, "message_sha256": "d" * 64}
+                if not together:
+                    with skips_conflicts():
+                        self.tick()
+                    self.assertIn(page, self.state["claim_conflicts"])
+                self.fake.retries[(failed["job"]["id"], "e" * 64)] = self.retry_record(failed, newer)
+                feed = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+                owned = batch.owned_records(self.config, self.fake.records())
+                # An unapproved message for the page can come first in the same pull.
+                pull = [other, newer] if together else [newer]
+                feed.record(pull, len(pull), owned, now=NOW)
+                self.assertEqual(self.state["claims"][page]["message"], "e" * 64)
+                self.assertNotIn("other_message", self.state["claims"][page])
+                self.assertNotIn("claim_conflicts", self.state)
+
     def test_a_deadline_retry_of_a_page_kept_as_cut_short_is_exported_again_and_checked(self):
         # #1457: the old attempt's re-push found the scan cut short, and the page was kept. The
         # operator's retry takes the claim without that mark: whole now, it is exported; still
@@ -6336,6 +6378,15 @@ class RetireSettledTests(unittest.TestCase):
         with skips_conflicts():
             feed.record([first, second], 2, self.journals, now=NOW)
         self.assertEqual(len(self.fake.rereads[-1]), 2)
+
+    def test_a_settled_reread_ends_the_pages_conflict(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        with skips_conflicts():
+            feed.record([self.newer()], 1, {}, now=NOW)
+        self.assertIn(self.page, self.state["claim_conflicts"])
+        feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertNotIn("claim_conflicts", self.state)
 
     def test_a_reread_without_claimed_at_is_not_settled(self):
         feed = self.feed("confirm")
