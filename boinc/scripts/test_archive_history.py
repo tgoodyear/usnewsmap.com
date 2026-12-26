@@ -3074,21 +3074,26 @@ class LockWaitTests(unittest.TestCase):
         # Two steps that take the step lock in turn, each queued before the other lets go: the lock
         # is never free for a try that doesn't queue.
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
-        done, first = threading.Event(), threading.Event()
+        done = threading.Event()
+        held = self.hold(self.locks[0])  # until the bridge step queues, so that it always does
+        real = archive.queued_lock
+
+        def queued(path, secs):
+            held.close()
+            return real(path, secs)
 
         def step():
             while not done.is_set():
                 with open(self.locks[0], "a") as handle:
                     fcntl.flock(handle, fcntl.LOCK_EX)
-                    first.set()
                     time.sleep(0.1)
 
         threads = [threading.Thread(target=step) for _ in range(2)]
         for thread in threads:
             thread.start()
-        first.wait()
         try:
-            with archive.flocked([self.locks[0], lock], wait_secs=5, gated=True):
+            with mock.patch.object(archive, "queued_lock", queued), \
+                    archive.flocked([self.locks[0], lock], wait_secs=5, gated=True):
                 for path in (self.locks[0], lock):
                     with open(path, "a") as other, self.assertRaises(BlockingIOError):
                         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3125,6 +3130,11 @@ class LockWaitTests(unittest.TestCase):
             with archive.flocked([self.locks[0], lock], wait_secs=5, gated=True):
                 pass
         self.assertEqual(len(seen), 1)
+        # The second time it is free: the first wait isn't counted again.
+        waits = [event["secs"] for event in self.lock_events()
+                 if (event["phase"], event["lock"]) == ("acquired", "step.lock")]
+        self.assertEqual(len(waits), 2)
+        self.assertEqual(waits[1], 0)
 
     def test_no_other_lock_is_touched_while_the_hand_off_lock_or_its_gate_is_held(self):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"

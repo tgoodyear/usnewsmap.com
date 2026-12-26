@@ -305,11 +305,13 @@ def unlock(handle):
 def queued_lock(path, wait_secs):
     """An open handle with the exclusive flock on `path`, or None when it stays held for wait_secs.
     This queues in the kernel as onprem-step.sh's steps do. Python has no flock with a time limit,
-    so flock(1) takes it on this handle, whose lock stays when that process ends."""
+    so flock(1) takes it on this handle, whose lock stays when that process ends. It gets none of
+    this process's streams, which it would keep open if this process were stopped meanwhile."""
     handle = open(path, "a")
     try:
         code = subprocess.run(["flock", "-x", "-w", f"{max(0.0, wait_secs):.3f}", str(handle.fileno())],
-                              pass_fds=[handle.fileno()], stdin=subprocess.DEVNULL, check=False).returncode
+                              pass_fds=[handle.fileno()], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, check=False).returncode
         require(code in (0, 1), f"flock on {path} failed with exit code {code}")
     except BaseException:
         handle.close()
@@ -337,7 +339,8 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
     deadlock: a wait holds the gate or nothing, and a try that finds a lock held lets go of the rest.
 
     Telemetry (lock_event, named by `step` and `plan`): each lock taken, with the time since it
-    was first found held (0 for one that was free), and each let go, after its unlock, with how
+    was first found held since it was last taken (0 for one that was free), and each let go,
+    after its unlock, with how
     long it was held, so a try that lets go of the locks it took logs those too; a lock still
     held at the deadline is refused, with the time since it was first found held."""
     if gated:
@@ -355,7 +358,7 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
         if handle is None:
             first_busy.setdefault(path, now)
         else:
-            lock_event("acquired", path, now - first_busy.get(path, now), step, plan)
+            lock_event("acquired", path, now - first_busy.pop(path, now), step, plan)
         return handle
 
     def open_gate():
@@ -421,7 +424,7 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
                 if handle is not None:
                     now = time.monotonic()
                     ready = (busy, handle, now)
-                    lock_event("acquired", busy, now - first_busy[busy], step, plan)
+                    lock_event("acquired", busy, now - first_busy.pop(busy), step, plan)
                 continue
             time.sleep(min(GATE_RETRY_SECS if at_gate else LOCK_RETRY_SECS, max(0.0, deadline - time.monotonic())))
     finally:
