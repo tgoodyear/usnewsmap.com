@@ -16,8 +16,12 @@ resource "cloudflare_ai_search_instance" "site" {
     web_crawler = {
       parse_type = "sitemap"
       parse_options = {
-        specific_sitemaps     = ["https://usnewsmap.com/sitemap.xml"]
-        use_browser_rendering = false # the pages carry their text as plain HTML
+        specific_sitemaps = ["https://usnewsmap.com/sitemap.xml"]
+        # The information pages and blog posts have no text until their scripts run.
+        use_browser_rendering = true
+        # Rendering an example runs its search. The API leaves crawlers out of the search log and page views by
+        # their user agent (is_bot in crates/usnm-api/src/routes/beacon.rs); this says so a second way.
+        include_headers = { DNT = "1" }
       }
     }
   }

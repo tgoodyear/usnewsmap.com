@@ -67,6 +67,14 @@ run "rules_from_files" {
   }
 
   assert {
+    condition = (
+      cloudflare_ai_search_instance.site.source_params.web_crawler.parse_options.use_browser_rendering &&
+      cloudflare_ai_search_instance.site.source_params.web_crawler.parse_options.include_headers["DNT"] == "1"
+    )
+    error_message = "The crawler runs the pages' scripts, and asks to be left out of the search log."
+  }
+
+  assert {
     condition     = cloudflare_ai_search_instance.site.cache == false
     error_message = "AI Search doesn't cache visitors' questions."
   }
