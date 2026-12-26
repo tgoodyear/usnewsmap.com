@@ -43,6 +43,7 @@ pub const PSU_SCAN_ROOT: &str = "https://panewsarchive.psu.edu/data/batches/";
 
 /// Whether `url` names a JP2 under [`PSU_SCAN_ROOT`] and nothing that resolves elsewhere: plain
 /// path segments only, with no dot segment, escape, query or fragment.
+#[cfg(feature = "pipeline")]
 fn is_psu_scan(url: &str) -> bool {
     url.strip_prefix(PSU_SCAN_ROOT).is_some_and(|path| {
         path.ends_with(".jp2")
