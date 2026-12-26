@@ -35,6 +35,7 @@
 #                   [--max-minutes N] [--batch-mins N] [--pre-batch-tick] [--lock-wait-mins N]
 #                   [--max-pause-mins N] [--bridge-lock-wait-mins N]
 #                   [--skip-if-busy] [--skip-if-idle] [--alongside]
+#                   [--yield-backlog N --yield-journals-under N]
 #
 # --alongside (default off) pauses the controller only while a batch is dispatched. The bridge step
 # was about two thirds of a batch's time (0.6 of 0.9 s a page, 29 Nov 2026), all of it with the
@@ -57,6 +58,18 @@
 # know ARCHIVE_SLICE_SECS, and its steps must wait for a held lock for longer than a slice
 # (USNM_BOINC_STEP_LOCK_WAIT_SECS, 0 by default). Not with --bridge-lock-wait-mins, whose wait
 # is for a bridge step under the pause.
+#
+# --yield-backlog N with --yield-journals-under N (both or neither; default off; only with --alongside)
+# starts no batch while collection is behind and the journals have room. The bridge step and the
+# controller's collection take the same hand-off lock on the BOINC host: on 26 Dec 2026 100 pages took
+# about 150 s to collect beside a batch and 30 s without one, and the results waiting (24,127) filled
+# the plan's --max-global-pending, so nothing was submitted. A batch waits while the plan's state.json
+# has at least --yield-backlog results held and counts fewer than --yield-journals-under journals. The
+# run then ends with nothing paused, and the next scheduled run looks again. At or above
+# --yield-journals-under it archives whatever the backlog, so the journals never reach the soft cap for
+# this: set it below --journal-low-mark by at least what the plan can add in one batch and one timer
+# interval. A state file that is missing, unreadable, without a count or not written for three hours
+# never holds a batch back. A batch under way is not stopped.
 #
 # --bridge-lock-wait-mins N (#2118; default 0, off; 1 to 30) moves the wait for the BOINC host's
 # bridge step locks out of the pause. The bridge step takes the host's step lock, which a Qwen
@@ -196,6 +209,9 @@ ARCHIVE=/srv/usnm-archive
 PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
 SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false
+YIELD_BACKLOG=0 YIELD_JOURNALS=0
+# How old the state file's counts may be, in seconds, to hold a batch back.
+YIELD_STATE_SECS=10800
 # --alongside: how long the BOINC host's bridge step holds its locks at a time.
 SLICE_SECS=60
 # The most a wait outside the pause for the BOINC host's bridge step locks may take, in minutes
@@ -234,6 +250,8 @@ while [ $# -gt 0 ]; do
     --lock-wait-mins) [ $# -ge 2 ] || usage; LOCK_WAIT_MINS=$2; shift 2 ;;
     --max-pause-mins) [ $# -ge 2 ] || usage; MAX_PAUSE_MINS=$2; shift 2 ;;
     --bridge-lock-wait-mins) [ $# -ge 2 ] || usage; BRIDGE_LOCK_WAIT_MINS=$2; shift 2 ;;
+    --yield-backlog) [ $# -ge 2 ] || usage; YIELD_BACKLOG=$2; shift 2 ;;
+    --yield-journals-under) [ $# -ge 2 ] || usage; YIELD_JOURNALS=$2; shift 2 ;;
     -h | --help) usage ;;
     *) echo "error: unknown argument: $1" >&2; usage ;;
   esac
@@ -271,6 +289,11 @@ refresh_checks
 for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS"; do
   [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins and --bridge-lock-wait-mins are numbers"
 done
+for n in "$YIELD_BACKLOG" "$YIELD_JOURNALS"; do
+  [[ $n =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "--yield-backlog and --yield-journals-under are numbers"
+done
+[ $((YIELD_BACKLOG > 0)) -eq $((YIELD_JOURNALS > 0)) ] || die "--yield-backlog and --yield-journals-under go together"
+[ "$YIELD_BACKLOG" -eq 0 ] || $ALONGSIDE || die "--yield-backlog needs --alongside"
 # Base 10, so a leading zero is not read as octal.
 BRIDGE_LOCK_WAIT_MINS=$((10#$BRIDGE_LOCK_WAIT_MINS))
 [ "$BRIDGE_LOCK_WAIT_MINS" -le "$HOST_LOCK_WAIT_MAX_MINS" ] || die "--bridge-lock-wait-mins is at most $HOST_LOCK_WAIT_MAX_MINS"
@@ -817,12 +840,36 @@ done
 
 # True once no batch should start: the budget is spent, or what is left can't cover a typical batch.
 # --batch-mins is the estimate until a batch has run; then it is the longest measured one.
-LONGEST=$((BATCH_MINS * 60)) MEASURED=false BUDGET_ENDED=false OPERATOR_PAUSED=false
+LONGEST=$((BATCH_MINS * 60)) MEASURED=false BUDGET_ENDED=false OPERATOR_PAUSED=false YIELDED=false
 over_budget() {
   [ "$MAX_MINUTES" -ne 0 ] || return 1
   # Spent whatever the estimate (even 0), or the rest cannot cover it.
   [ "$SECONDS" -lt $((MAX_MINUTES * 60)) ] || return 0
   [ $((SECONDS + LONGEST)) -gt $((MAX_MINUTES * 60)) ]
+}
+
+# --yield-backlog: whether the plan's last counts say to leave the locks to its collection. Any
+# doubt about them means no: the journals' cap stops the plan too.
+yields_to_collect() {
+  [ "$YIELD_BACKLOG" -ne 0 ] || return 1
+  python3 -c '
+import json, os, sys, time
+path, backlog, under, age = sys.argv[1], *map(int, sys.argv[2:])
+try:
+    with open(path) as f:
+        written = os.fstat(f.fileno()).st_mtime
+        state = json.load(f)
+    held, journals = len(state["held_since"]), state["journal_count"]
+    if type(journals) is not int:
+        raise ValueError("journal_count is not a number")
+except (OSError, ValueError, KeyError, TypeError) as e:
+    print(f"warning: no counts to hold a batch back by in {path}: {e!r}", file=sys.stderr)
+    sys.exit(1)
+if time.time() - written > age or held < backlog or journals >= under:
+    sys.exit(1)
+print(json.dumps({"event": "boinc_held_archive_yield", "collection_held": held, "journals": journals,
+                  "yield_backlog": backlog, "yield_journals_under": under}))
+' "$STATE_DIR/state.json" "$YIELD_BACKLOG" "$YIELD_JOURNALS" "$YIELD_STATE_SECS"
 }
 
 # --max-pause-mins: the pages the next batch asks for. Without it, always --pages.
@@ -877,6 +924,7 @@ for i in $(seq 1 "$MAX_BATCHES"); do
       ! $PRE_TICK || pre_batch_tick
       if over_budget; then BUDGET_ENDED=true; break; fi
       if operator_paused; then OPERATOR_PAUSED=true; break; fi
+      if yields_to_collect; then YIELDED=true; break; fi
       pause_controller
       if over_budget; then BUDGET_ENDED=true; break; fi
     fi
@@ -897,6 +945,7 @@ for i in $(seq 1 "$MAX_BATCHES"); do
       join_started_tick
       if over_budget; then BUDGET_ENDED=true; break; fi
       if operator_paused; then OPERATOR_PAUSED=true; break; fi
+      if yields_to_collect; then YIELDED=true; break; fi
       pause_controller
       if over_budget; then BUDGET_ENDED=true; break; fi
     elif [ "$GAP_MINS" -ne 0 ]; then
@@ -965,8 +1014,9 @@ done
 # After the last batch too, and when the budget ended the loop: with no pause of this run's own open,
 # a stopped timer is an operator's.
 if $ALONGSIDE && [ -z "$PAUSE_START" ] && operator_paused; then OPERATOR_PAUSED=true; fi
-if $BUDGET_ENDED || $OPERATOR_PAUSED; then
+if $BUDGET_ENDED || $OPERATOR_PAUSED || $YIELDED; then
   ended=budget_ended
+  ! $YIELDED || ended=yielded_to_collect
   ! $OPERATOR_PAUSED || ended=operator_paused
   printf '{"event": "boinc_held_archive", "batches": %s, "pages": %s, "held": %s, "%s": true, "closing_dry_run": "skipped"}\n' \
     "$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split()))' "${batches[*]:-}")" "$pages" "$held" "$ended"

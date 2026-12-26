@@ -4363,6 +4363,7 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual((event["journals"], event["journal_high"], event["journal_low"],
                           event["journal_soft_cap"]), (2, 2, 1, True))
         self.assertTrue(self.state["journal_soft_cap"])
+        self.assertIs(type(self.state["journal_count"]), int)
         # Under the default marks (90% and 85% of MAX_JOBS) the same tick refills.
         self.journal_soft_cap_setup()
         event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=1)
