@@ -316,8 +316,7 @@ fn text_of(value: serde_json::Value) -> String {
 /// How long, in seconds, a read of several messages hides them before their lease is set.
 const READ_HOLD: i32 = 300;
 
-/// The longest a failed read spends putting its messages back in line; well inside
-/// [`READ_HOLD`], after which another reader could hold them.
+/// The longest a failed read spends putting its messages back in line.
 const PUT_BACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl PgmqQueue {
@@ -355,15 +354,17 @@ impl PgmqQueue {
             .collect())
     }
 
-    /// Makes the messages in `read` visible again, whichever receipt they have now: only for
-    /// messages that no other reader can have received since.
+    /// Makes the messages in `read` visible again, whichever receipt they have now, except those
+    /// received again since: another reader's lease on them has a higher read count.
     async fn put_back(&self, name: &str, read: &[Received]) -> anyhow::Result<()> {
         let ids = message_ids(read)?;
+        let counts: Vec<i64> = read.iter().map(|m| m.dequeue_count.into()).collect();
         let sql = format!(
-            "UPDATE pgmq.q_{name} SET vt = clock_timestamp() \
-             WHERE msg_id = ANY($1::bigint[]) AND vt > clock_timestamp()"
+            "UPDATE pgmq.q_{name} q SET vt = clock_timestamp() \
+             FROM unnest($1::bigint[], $2::bigint[]) r(id, read_ct) \
+             WHERE q.msg_id = r.id AND q.read_ct = r.read_ct AND q.vt > clock_timestamp()"
         );
-        self.client().await?.execute(&sql, &[&ids]).await?;
+        self.client().await?.execute(&sql, &[&ids, &counts]).await?;
         Ok(())
     }
 }
@@ -422,10 +423,14 @@ impl Queue for PgmqQueue {
             return Ok(read);
         }
         match self.hold_all(&name, &read, vt).await {
+            // An empty answer would say that the queue is empty.
+            Ok(held) if held.is_empty() => Err(anyhow::anyhow!(
+                "all {} messages read from {name} were back in line before they could be held",
+                read.len()
+            )),
             Ok(held) => Ok(held),
             Err(e) => {
-                // At most the hold remains, or the whole visibility if the move was made. Nobody
-                // else can have read these since: they were hidden for longer than this takes.
+                // At most the hold remains, or the whole visibility if the move was made.
                 let put_back = self.put_back(&name, &read);
                 let put_back = tokio::time::timeout(PUT_BACK_TIMEOUT, put_back).await;
                 if !matches!(put_back, Ok(Ok(()))) {
@@ -516,6 +521,10 @@ impl Queue for PgmqQueue {
         })
     }
 }
+
+/// Held by each live test while it uses the shared `ocr-deadletter` queue.
+#[cfg(test)]
+pub(crate) static LIVE_DEADLETTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -651,6 +660,7 @@ mod tests {
         let Some(location) = live_database_location() else {
             return;
         };
+        let _queue = LIVE_DEADLETTER.lock().await;
         let q = PgmqQueue::new(&location).unwrap();
         let text = format!(
             "{{\"z\":1,\"a\":\"usnm-store test {}\"}}",
@@ -772,8 +782,36 @@ mod tests {
             let sql = "SELECT $1::text::timestamptz > clock_timestamp() + interval '400 seconds'";
             let row = client.query_one(sql, &[&m.pop_receipt]).await.unwrap();
             assert!(row.get::<_, bool>(0));
+        }
+        // Putting messages back leaves one that was received again since: its lease still holds.
+        let earlier: Vec<Received> = got
+            .iter()
+            .map(|m| Received {
+                dequeue_count: m.dequeue_count - 1,
+                ..m.clone()
+            })
+            .collect();
+        q.put_back("ocr_deadletter", &earlier).await.unwrap();
+        for m in &got[1..] {
             q.delete(m).await.unwrap();
         }
+        // One that was not is visible again, and its receipt is spent.
+        q.put_back("ocr_deadletter", &got[..1]).await.unwrap();
+        let lost = q.delete(&got[0]).await.unwrap_err();
+        assert!(lost.downcast_ref::<LeaseLost>().is_some());
+        let again = q
+            .receive_many("ocr-deadletter", Duration::from_secs(600), 3)
+            .await
+            .unwrap();
+        let m = again.iter().find(|m| m.id == got[0].id).unwrap();
+        assert_eq!(m.dequeue_count, got[0].dequeue_count + 1);
+        // Messages that all lost their receipts are not held.
+        assert!(q
+            .hold_all("ocr_deadletter", &got[..1], 600)
+            .await
+            .unwrap()
+            .is_empty());
+        q.delete(m).await.unwrap();
         assert!(q
             .receive_many("ocr-deadletter", Duration::from_secs(30), 0)
             .await
