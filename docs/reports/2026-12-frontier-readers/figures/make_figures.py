@@ -11,7 +11,7 @@ TESS, QWEN, HAIKU, OPUS = "#2a78d6", "#4f7a35", "#d9822b", "#6b4c94"
 
 FIG1 = [("French", "fr-new", 13.85, 5.35, 5.29, 5.37), ("Finnish", "fi-new", 10.41, 3.27, 1.35, 0.58),
         ("Swedish", "sv-new", 8.75, 2.08, 0.92, 0.54), ("German", "de-rz81", 4.65, 1.56, 1.19, 0.85),
-        ("English", "en-as", 3.40, None, 0.53, 0.42)]
+        ("English", "en-as", 3.40, 0.67, 0.53, 0.42)]
 FIG2 = [  # arm, passes the gate, then value, low, high for each panel
     ("Tesseract, column strips", None, (.715, .684, .747), (35.8, 30.4, 42.3), (6.3, 4.1, 9.3), (10.7, 6.5, 15.0)),
     ("Haiku, blocks, low", False, (.892, .871, .910), (16.9, 13.1, 21.2), (4.0, 2.3, 6.3), (16.9, 12.3, 21.2)),
@@ -54,10 +54,9 @@ def fig1():
         o += [line(X(t), top - 18, X(t), bottom), text(X(t), bottom + 18, f"{t:g}%", 12, MUTED, "middle")]
     for k, (lang, s, *v) in enumerate(FIG1):
         y = top + step * k + 8
-        got = [a for a in v if a is not None]
-        o += [text(20, y + 1, lang), text(20, y + 16, s, 11, MUTED), line(X(min(got)), y, X(max(got)), y, "#bbb", 2)]
-        o += [dot(X(a), y, c, f"{lang}, {n}: {a:.2f}%") for a, (n, c) in zip(v, names) if a is not None]
-    o.append(text((x0 + x1) / 2, bottom + 38, "Folded CER, log scale. Lower is better. Qwen3-VL 8B hasn’t read the English set.", 12, MUTED, "middle"))
+        o += [text(20, y + 1, lang), text(20, y + 16, s, 11, MUTED), line(X(min(v)), y, X(max(v)), y, "#bbb", 2)]
+        o += [dot(X(a), y, c, f"{lang}, {n}: {a:.2f}%") for a, (n, c) in zip(v, names)]
+    o.append(text((x0 + x1) / 2, bottom + 38, "Folded CER, log scale. Lower is better.", 12, MUTED, "middle"))
     save("cer-by-reader.svg", w, h, "Character error rate by reader and language", "Dot plot; values are in the folded CER table of report.md.", o)
 
 
