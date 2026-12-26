@@ -332,6 +332,8 @@ Privacy:
 
 - BOINC stores volunteer email, name, IP address and the account key. `config.xml` sets
   `enable_privacy_by_default`, `enable_delete_account` is on, and the terms of use are shown.
+- Email to volunteers goes through Cloudflare, which gets the address and the text of each message
+  ([Email from the BOINC site](server/email.md)).
 - The daily statistics export (`db_dump`) is public at `/stats/` for BOINC statistics sites, by the
   maintainer's decision of 2026-12-26: every account is in it unless its owner opts out in project
   preferences. `usnm_stats_consent.php` runs hourly and gives each account without a choice a

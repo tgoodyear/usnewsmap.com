@@ -332,6 +332,8 @@ jobs:
         run: python3 -m unittest -v boinc/scripts/test_native_crossbuild_check.py boinc/scripts/test_ocr_stored_form.py
       - name: The Arc token path sends its key only to a loopback endpoint
         run: python3 -m unittest -v images/server/test_lib_kv_token.py
+      - name: The site's sendmail hands mail to the Worker and logs every failure
+        run: python3 -m unittest -v images/server/test_sendmail.py
       - name: Key Vault reads retry transient failures (#958)
         run: python3 -m unittest -v images/server/test_lib_kv_retry.py
       - name: The server images take Debian's security updates (#969)
@@ -582,7 +584,8 @@ jobs:
   # run offline on Node's own test runner, native Cache API/HTMLRewriter integration with
   # pinned Wrangler, and shellcheck of its deploy script. No package.json or npm cache. The BOINC
   # dashboard feed Worker (edge/boinc-feed) has only its node:test tests, run here by path, and so
-  # does the validator Container's Worker (edge/validator-container).
+  # do the BOINC mail Worker (edge/boinc-mail) and the validator Container's Worker
+  # (edge/validator-container).
   edge:
     name: edge (fallback worker tests)
     needs: changes
@@ -598,6 +601,7 @@ jobs:
           node-version: 24
       - run: node --test edge/fallback-worker/*.test.mjs
       - run: node --test edge/boinc-feed/worker.test.mjs
+      - run: node --test edge/boinc-mail/worker.test.mjs
       - run: node --test edge/validator-container/route.test.mjs
       - run: npx --yes --package=wrangler@4.154.0 --call 'node edge/fallback-worker/native-integration.mjs'
         env:

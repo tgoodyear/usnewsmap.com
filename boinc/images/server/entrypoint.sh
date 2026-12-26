@@ -106,7 +106,7 @@ SQL
 #   resource type, #736) never reached it. The daemons start after this, from the new copy.
 # - copied files arrive group-writable, so the code trees are locked again last.
 project_tree() {
-  local i inc="$PROJ/html/project/project.inc" cache_inc="$PROJ/html/project/cache_parameters.inc"
+  local i page inc="$PROJ/html/project/project.inc" cache_inc="$PROJ/html/project/cache_parameters.inc"
   python3 "$TEMPLATES/refresh-scheduler.py" --source "$BOINC_SRC/sched/cgi" --target "$PROJ/cgi-bin/cgi"
   # The previous revision's feeder holds bin/feeder open until it stops, and the SMB share
   # refuses to replace an open file; failing here would stop the new revision from ever
@@ -121,6 +121,10 @@ project_tree() {
   if [ -f "$cache_inc" ]; then
     sed -i -e "s|define('STATUS_PAGE_TTL', 3600);|define('STATUS_PAGE_TTL', 60);|" "$cache_inc"
   fi
+  # Stock pages the image patches (patch-site-email.py); make_project copied them only once.
+  for page in inc/email.inc ops/notify.php user/info.php; do
+    cp "$BOINC_SRC/html/$page" "$PROJ/html/$page"
+  done
   # The project's own web pages ship in the image, so a rollout updates them; overwrites the
   # copies on the share, never deletes stock files.
   cp -R "$TEMPLATES/html/." "$PROJ/html/"
@@ -150,6 +154,7 @@ PY
     kill "$placeholder"; wait "$placeholder" 2>/dev/null || true
   fi
   fetch_secrets
+  fetch_mail_relay
   render_config
   project_tree
   sed -e "s|@PROJ@|$PROJ|g" -e "s|@PROJECT@|$PROJECT|g" -e "s|@MASTER_HOST@|$MASTER_HOST|g" \

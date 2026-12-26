@@ -28,7 +28,7 @@ fail() { log "$*"; exit 1; }
 kv_token() {
   local url realm
   if [ -n "${IDENTITY_ENDPOINT:-}" ] && [ -n "${IDENTITY_HEADER:-}" ]; then
-    curl -fsS -H "X-IDENTITY-HEADER: $IDENTITY_HEADER" \
+    curl -fsS --max-time 30 -H "X-IDENTITY-HEADER: $IDENTITY_HEADER" \
       "$IDENTITY_ENDPOINT?api-version=2019-08-01&resource=https://vault.azure.net&client_id=${AZURE_CLIENT_ID:?}" |
       jq -er .access_token
   elif [ -n "${IDENTITY_ENDPOINT:-}" ] && [ -n "${IMDS_ENDPOINT:-}" ]; then
@@ -38,7 +38,7 @@ kv_token() {
       fail "the Arc identity endpoint must be http on loopback"
     url="$IDENTITY_ENDPOINT?api-version=2020-06-01&resource=https://vault.azure.net"
     # The identity endpoint is local: never through a proxy, which would also see the key.
-    realm="$(curl --noproxy '*' -sS -o /dev/null -D - -H "Metadata: true" "$url" | tr -d '\r' |
+    realm="$(curl --noproxy '*' -sS --max-time 30 -o /dev/null -D - -H "Metadata: true" "$url" | tr -d '\r' |
       sed -n 's/^[Ww][Ww][Ww]-[Aa]uthenticate: *Basic realm=\([^[:space:]]*\).*/\1/p')"
     # The realm may be quoted (realm="/var/opt/azcmagent/tokens/<id>.key").
     realm=${realm#\"}; realm=${realm%\"}
@@ -46,7 +46,7 @@ kv_token() {
       /var/opt/azcmagent/tokens/*.key) [[ $realm != *..* ]] && [ -f "$realm" ] || fail "unexpected Arc challenge file" ;;
       *) fail "no Arc challenge from $IDENTITY_ENDPOINT" ;;
     esac
-    curl --noproxy '*' -fsS -H "Metadata: true" -H @<(printf 'Authorization: Basic %s\n' "$(cat "$realm")") "$url" |
+    curl --noproxy '*' -fsS --max-time 30 -H "Metadata: true" -H @<(printf 'Authorization: Basic %s\n' "$(cat "$realm")") "$url" |
       jq -er .access_token
   else
     fail "no managed identity endpoint in the environment"
@@ -114,6 +114,18 @@ fetch_secrets() {
   chmod 640 "$SECRETS"/keys/*
   chown -R root:boincadm "$SECRETS"
   chmod 750 "$SECRETS" "$SECRETS/keys"
+}
+
+# fetch_mail_relay: the mail Worker's address and token (docs/boinc/server/email.md), after
+# fetch_secrets. Only the serving container sends email, so the jobs don't read it. In a subshell:
+# a failed read costs the emails, never the server's start.
+fetch_mail_relay() {
+  if (kv_get_optional boinc-mail-relay "$SECRETS/mail-relay.json" &&
+      chown root:boincadm "$SECRETS/mail-relay.json" && chmod 640 "$SECRETS/mail-relay.json"); then
+    return 0
+  fi
+  rm -f "$SECRETS/mail-relay.json"
+  log "no mail relay settings; the site sends no email"
 }
 
 # lock_code_trees: www-data runs the public PHP and is in group boincadm for upload/, the logs and

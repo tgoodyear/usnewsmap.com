@@ -2,6 +2,7 @@
 import hashlib
 import argparse
 import gzip
+import http.server
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -371,6 +373,104 @@ def code_trees_locked():
     emit("code-trees-locked", locked=len(locked), unsigned_upload="rejected")
 
 
+def site_email():
+    """A private message and the daily summary, through BOINC's own PHP, PHP's mail() and the
+    image's sendmail, to a local stand-in for the mail Worker (docs/boinc/server/email.md)."""
+    received = []
+
+    class Relay(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            ok = self.headers["Authorization"] == "Bearer fixture-token" and "refused" not in body["to"]
+            received.append((ok, body))
+            reply = json.dumps({"id": "<fixture-id>"} if ok else {"error": "recipient_not_allowed"}).encode()
+            self.send_response(200 if ok else 403)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    relay = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+    threading.Thread(target=relay.serve_forever, daemon=True).start()
+    settings = Path("/dev/shm/boinc/mail-relay.json")
+    settings.write_text(json.dumps({"url": f"http://127.0.0.1:{relay.server_port}/send",
+                                    "token": "fixture-token"}))
+    settings.chmod(0o640)
+    shutil.chown(settings, user="root", group="boincadm")
+    log = Path(ET.parse(PROJECT / "config.xml").findtext("./config/log_dir")) / "mail.log"
+    log.unlink(missing_ok=True)
+    now = int(fixture.sql("SELECT UNIX_TIMESTAMP()"))
+    # pm_notification: 0 none, 1 immediate, 2 daily.
+    users = {}
+    for name, preference in (("sender", 0), ("silent", 0), ("immediate", 1), ("daily", 2), ("refused", 1)):
+        users[name] = fixture.insert_row(
+            fixture.sql, "full_fixture", "user", create_time=now, name=f"mail-{name}",
+            email_addr=f"{name}-{now}@example.org", authenticator=f"mail-{name}-{now}")
+        fixture.insert_row(fixture.sql, "full_fixture", "forum_preferences", userid=users[name],
+                           pm_notification=preference)
+    forum = fixture.insert_row(fixture.sql, "full_fixture", "forum", title="Mail forum", description="")
+    try:
+        def message(name):
+            code = ('chdir($argv[1]); require_once("../inc/util.inc"); require_once("../inc/pm.inc"); '
+                    'require_once("../inc/email.inc"); pm_send_msg(BoincUser::lookup_id((int)$argv[2]), '
+                    'BoincUser::lookup_id((int)$argv[3]), "Grüße", "Zeile eins\\nZeile zwei", true);')
+            run("php", "-r", code, "--", str(PROJECT / "html/user"), str(users["sender"]), str(users[name]),
+                user="www-data", group="www-data", extra_groups=["boincadm"])
+
+        for name in ("silent", "immediate", "daily", "refused"):
+            message(name)
+        fixture.insert_row(fixture.sql, "full_fixture", "notify", userid=users["daily"], create_time=now,
+                           type=5, opaque=forum)  # NOTIFY_SUBSCRIBED_FORUM
+        assert [(ok, body["to"]) for ok, body in received] == [
+            (True, f"immediate-{now}@example.org"), (False, f"refused-{now}@example.org")], received
+        assert received[0][1]["subject"].endswith("private message"), received[0]
+        assert "Subject: Grüße" in received[0][1]["text"], received[0]
+        assert "Zeile eins\nZeile zwei" in received[0][1]["text"], received[0]
+        received.clear()
+        # As bin/start runs the task: from bin/, as boincadm, appending to the log www-data made.
+        command = next(t.findtext("cmd") for t in ET.parse(PROJECT / "config.xml").iter("task")
+                       if "notify" in t.findtext("cmd"))
+        output = run("sh", "-c", f"./{command}", cwd=PROJECT / "bin", user="boincadm", group="boincadm",
+                     extra_groups=[]).stdout
+        assert [(ok, body["to"]) for ok, body in received] == [(True, f"daily-{now}@example.org")], received
+        assert "mail-sender" in received[0][1]["text"], received[0]
+        assert "There are new threads in the forum 'Mail forum'" in received[0][1]["text"], received[0]
+        assert "Ending at" in output and "@" not in output, output
+        received.clear()
+        # An address change whose new address is refused still sends the old one its undo link.
+        code = ('chdir($argv[1]); require_once("../inc/util.inc"); require_once("../inc/email.inc"); '
+                '$user = BoincUser::lookup_id((int)$argv[2]); $user->previous_email_addr = $user->email_addr; '
+                '$user->email_addr = "refused-new@example.org"; $user->email_addr_change_time = time(); '
+                'echo "result=", var_export(send_changed_email($user), true);')
+        changed = run("php", "-r", code, "--", str(PROJECT / "html/user"), str(users["silent"]),
+                      user="www-data", group="www-data", extra_groups=["boincadm"]).stdout
+        sent = {body["to"]: (ok, body["text"]) for ok, body in received}
+        assert set(sent) == {"refused-new@example.org", f"silent-{now}@example.org"}, received
+        assert not sent["refused-new@example.org"][0] and sent[f"silent-{now}@example.org"][0], received
+        assert "recover_email.php?id=" in sent[f"silent-{now}@example.org"][1], received
+        assert "result=false" in changed, changed
+        with urllib.request.urlopen("http://127.0.0.1/info.php", timeout=10) as response:
+            policy = response.read().decode()
+        assert "Cloudflare delivers our email" in policy, "the privacy policy does not mention email"
+        assert "shared with organizations" not in policy and "visible only to" not in policy, policy
+        lines = log.read_text()
+        assert [line.split(" ", 1)[1] for line in lines.splitlines()] == [
+            "sent <fixture-id>", "failed http_403 recipient_not_allowed", "sent <fixture-id>",
+            "sent <fixture-id>", "failed http_403 recipient_not_allowed"], lines
+        emit("site-email", immediate="sent", daily="sent", refused="logged", silent="not sent")
+    finally:
+        relay.shutdown()
+        relay.server_close()
+        settings.unlink()
+        ids = ",".join(map(str, users.values()))
+        for table, column in (("forum_preferences", "userid"), ("notify", "userid"),
+                              ("private_messages", "userid"), ("token", "userid"), ("user", "id")):
+            fixture.sql(f"DELETE FROM full_fixture.{table} WHERE {column} IN ({ids})")
+        fixture.sql(f"DELETE FROM full_fixture.forum WHERE id={forum}")
+
+
 def stats_export():
     """Every account is in the public statistics export unless it opted out."""
     query, schema = fixture.sql, "full_fixture"
@@ -687,6 +787,7 @@ def main():
             feeder_allocation_guard()
         web()
         code_trees_locked()
+        site_email()
         connections()
         if args.phase == "init":
             qwen_tiebreak()

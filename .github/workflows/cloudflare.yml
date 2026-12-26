@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - infra/cloudflare/**
+      - edge/boinc-mail/terraform/**
       - scripts/onprem/serving/*.json
       - .github/workflows/cloudflare.yml
   push:
@@ -60,6 +61,13 @@ jobs:
       - run: terraform init -backend=false -input=false
       - run: terraform validate
       - run: terraform test
+      # The BOINC mail Worker's own Terraform, which an operator applies (edge/boinc-mail/README.md).
+      - name: BOINC mail Worker
+        working-directory: edge/boinc-mail/terraform
+        run: |
+          terraform fmt -check
+          terraform init -backend=false -input=false
+          terraform validate
 
   terraform:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
