@@ -6719,6 +6719,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     journal_count = len(records)
     journal_capped = journal_soft_cap(journal_count, bool(state.get("journal_soft_cap", False)))
     state["journal_soft_cap"] = journal_capped
+    # For held-archive.sh --yield-journals-under, which has no other cheap count.
+    state["journal_count"] = journal_count
     # A queue-fed plan passes over a claimed page another plan's journal is for (#1685): it
     # exports, submits and collects nothing for it, and logs it for `archive_history.py
     # reconcile`, so one stranded page doesn't stop the plan. A fixed page list still refuses.
@@ -7430,6 +7432,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             journal_count = len(records)
             journal_capped = journal_soft_cap(journal_count, journal_capped)
             state["journal_soft_cap"] = journal_capped
+            state["journal_count"] = journal_count
             room_inventory = fresh
             room_workunits = room_in_flight
             # The other apps' share as the fresh inventory has it, with the total it goes with.
@@ -7537,6 +7540,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     feed.settle_export_truncated(truncated, selected, now, owned)
                     export = [page for page in export if page["page"] not in truncated]
             records = read_records()
+            # With this tick's exports, for the archive's --yield-journals-under. The event and the
+            # caps above keep the count the room was worked out from.
+            state["journal_count"] = len(records)
             owned = own(records)
             stuck = sorted(page["page"] for page in export if retried(page))
             require(not stuck, f"the deadline retry of {', '.join(stuck)} exported no job of its own; "

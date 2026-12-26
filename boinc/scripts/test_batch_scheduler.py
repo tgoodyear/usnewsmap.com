@@ -4363,10 +4363,14 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual((event["journals"], event["journal_high"], event["journal_low"],
                           event["journal_soft_cap"]), (2, 2, 1, True))
         self.assertTrue(self.state["journal_soft_cap"])
+        self.assertIs(type(self.state["journal_count"]), int)
         # Under the default marks (90% and 85% of MAX_JOBS) the same tick refills.
         self.journal_soft_cap_setup()
         event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=1)
         self.assertIn("claim", [action[0] for action in self.fake.actions])
+        # The count for held-archive.sh has this tick's export; the event's is from before it.
+        self.assertEqual(self.state["journal_count"], len(self.fake.rows))
+        self.assertGreater(self.state["journal_count"], event["journals"])
         self.assertFalse(event["journal_soft_cap"])
         self.assertEqual((event["journal_high"], event["journal_low"]),
                          (batch.MAX_JOBS * 9 // 10, batch.MAX_JOBS * 85 // 100))

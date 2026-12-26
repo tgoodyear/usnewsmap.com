@@ -521,6 +521,83 @@ class HeldArchive(unittest.TestCase):
         path = Path(f"{self.root / 'lock'}.pauses.d") / self.INVOCATION
         return [[int(word) for word in line.split()] for line in path.read_text().splitlines()]
 
+    YIELD = ("--alongside", "--yield-backlog", "3", "--yield-journals-under", "100")
+
+    def counts(self, held, journals, **more):
+        (self.root / "state/state.json").write_text(json.dumps(
+            {"held_since": {str(n): 1 for n in range(held)}, "journal_count": journals, **more}))
+
+    def test_yield_starts_no_batch_while_collection_is_behind(self):
+        self.counts(3, 99)
+        done = self.run_archive(*self.YIELD)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), [])
+        summary = self.summary(done)
+        self.assertTrue(summary["yielded_to_collect"])
+        self.assertEqual((summary["batches"], summary["closing_dry_run"]), ([], "skipped"))
+        event = next(json.loads(line) for line in done.stdout.splitlines() if "boinc_held_archive_yield" in line)
+        self.assertEqual((event["collection_held"], event["journals"]), (3, 99))
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def test_yield_archives_with_a_small_backlog_or_too_many_journals_or_no_sound_count(self):
+        state = self.root / "state/state.json"
+        def old():
+            self.counts(3, 99)
+            os.utime(state, (time.time() - 4 * 3600,) * 2)
+        cases = {"small backlog": lambda: self.counts(2, 99), "journals": lambda: self.counts(3, 100),
+                 "no count": lambda: state.write_text(json.dumps({"held_since": {"a": 1, "b": 1, "c": 1}})),
+                 "null count": lambda: self.counts(3, None), "old state": old}
+        for name, prepare in cases.items():
+            with self.subTest(name):
+                (self.root / "left").write_text("1")
+                (self.root / "log").write_text("")
+                prepare()
+                done = self.run_archive(*self.YIELD, "--max-batches", "1")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.order()[:4], ["pause", "dispatch", "resume", "bridge"])
+
+    def test_yield_is_looked_at_again_before_each_batch(self):
+        # Collection falls behind during the first batch's bridge step.
+        self.counts(0, 99)
+        late = json.dumps({"held_since": {"a": 1, "b": 1, "c": 1}, "journal_count": 99})
+        (self.root / "step.py").write_text(FAKE_STEP.replace(
+            'if os.environ.get("FAKE_BRIDGE_FAILS")',
+            f'open({str(self.root / "state/state.json")!r}, "w").write({late!r})\nif os.environ.get("FAKE_BRIDGE_FAILS")'))
+        done = self.run_archive(*self.YIELD)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
+        self.assertEqual((self.summary(done)["batches"], self.summary(done)["yielded_to_collect"]), (["0001"], True))
+
+    def test_yield_never_holds_back_a_half_dispatched_batch(self):
+        # Batch 0001 was planned (manifest) by a run that stopped before its dispatch receipt.
+        batch = self.root / "archive/batches/0001"
+        batch.mkdir(parents=True)
+        (batch / "manifest.json").write_text(json.dumps({"pages": []}))
+        fake = (self.root / "tool.py").read_text().replace(
+            'existing = sorted(p.name for p in (archive / "batches").iterdir())\nname = "%04d" % (int(existing[-1]) + 1 if existing else 1)',
+            'existing = sorted(p.name for p in (archive / "batches").iterdir())\n'
+            'unfinished = existing and not (archive / "batches" / existing[-1] / "receipts/dispatch.json").exists()\n'
+            'name = existing[-1] if unfinished else "%04d" % (int(existing[-1]) + 1 if existing else 1)')
+        fake = fake.replace('(batch / "receipts").mkdir(parents=True)', '(batch / "receipts").mkdir(parents=True, exist_ok=True)')
+        self.assertIn("unfinished", fake)
+        (self.root / "tool.py").write_text(fake)
+        self.counts(3, 99)
+        done = self.run_archive(*self.YIELD)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # Batch 0001 is finished, and the backlog then holds back the next one.
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
+        self.assertEqual((self.summary(done)["batches"], self.summary(done)["yielded_to_collect"]), (["0001"], True))
+
+    def test_yield_options_go_together_and_with_alongside(self):
+        for args, message in ((("--alongside", "--yield-backlog", "3"), "go together"),
+                              (("--alongside", "--yield-journals-under", "3"), "go together"),
+                              (("--yield-backlog", "3", "--yield-journals-under", "3"), "needs --alongside"),
+                              (("--alongside", "--yield-backlog", "x", "--yield-journals-under", "3"), "are numbers")):
+            with self.subTest(args):
+                done = self.run_archive(*args)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(message, done.stderr)
+
     def test_alongside_records_its_pause_and_not_its_bridge_step(self):
         old = Path(f"{self.root / 'lock'}.pauses.d") / ("f" * 32)
         old.parent.mkdir()
