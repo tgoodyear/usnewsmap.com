@@ -5950,6 +5950,36 @@ class QueueModeTests(unittest.TestCase):
         exported = [name for action in self.fake.actions if action[0] == "export" for name in action[2]]
         self.assertIn(page, exported)
 
+    def test_a_refill_first_tick_that_met_the_sync_lock_collects_briefly(self):
+        # BOINC is short of work and the claim got none, so the next claim should come soon.
+        self.tick()
+        for job in self.fake.jobs.values():
+            job["spool"] = "/project/usnmocr/results/batch1"
+        base = copy.deepcopy(self.state), copy.deepcopy(self.fake.jobs), copy.deepcopy(self.fake.rows)
+        claim, budgets = self.fake.claim, []
+
+        def collect_batch(pairs, budget_seconds=None):
+            if pairs:  # the call before the refill has none
+                budgets.append(budget_seconds)
+            for job_id, spool in pairs:
+                self.fake.collect(job_id, spool)
+            return pairs
+
+        self.fake.collect_batch = collect_batch
+        short = batch.SYNC_BUSY_COLLECT_SECONDS
+        for busy, asked, expected in ((True, 1800, short), (True, 60, 60), (True, None, None),
+                                      (False, 1800, 1800)):
+            with self.subTest(busy=busy, asked=asked):
+                self.state, self.fake.jobs, self.fake.rows = copy.deepcopy(base)
+                self.fake.sync_lock_busy = busy
+                self.fake.claim = (lambda count: []) if busy else claim
+                budgets.clear()
+                event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW,
+                                   server_status=status_xml(ocr_unsent=0), refill_first_under=6,
+                                   collect_budget_secs=asked, backlog_refill_when_empty=True)
+                self.assertIs(event["refill_first"], True)
+                self.assertEqual(budgets, [expected])
+
     def test_more_claims_than_asked_for_is_refused(self):
         self.fake.claim = lambda count: [message(n) for n in range(1, 10)]
         with self.assertRaisesRegex(ValueError, "more pages than asked"):
