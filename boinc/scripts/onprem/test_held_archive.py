@@ -568,6 +568,26 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
         self.assertEqual((self.summary(done)["batches"], self.summary(done)["yielded_to_collect"]), (["0001"], True))
 
+    def test_yield_never_holds_back_a_half_dispatched_batch(self):
+        # Batch 0001 was planned (manifest) by a run that stopped before its dispatch receipt.
+        batch = self.root / "archive/batches/0001"
+        batch.mkdir(parents=True)
+        (batch / "manifest.json").write_text(json.dumps({"pages": []}))
+        fake = (self.root / "tool.py").read_text().replace(
+            'existing = sorted(p.name for p in (archive / "batches").iterdir())\nname = "%04d" % (int(existing[-1]) + 1 if existing else 1)',
+            'existing = sorted(p.name for p in (archive / "batches").iterdir())\n'
+            'unfinished = existing and not (archive / "batches" / existing[-1] / "receipts/dispatch.json").exists()\n'
+            'name = existing[-1] if unfinished else "%04d" % (int(existing[-1]) + 1 if existing else 1)')
+        fake = fake.replace('(batch / "receipts").mkdir(parents=True)', '(batch / "receipts").mkdir(parents=True, exist_ok=True)')
+        self.assertIn("unfinished", fake)
+        (self.root / "tool.py").write_text(fake)
+        self.counts(3, 99)
+        done = self.run_archive(*self.YIELD)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # Batch 0001 is finished, and the backlog then holds back the next one.
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
+        self.assertEqual((self.summary(done)["batches"], self.summary(done)["yielded_to_collect"]), (["0001"], True))
+
     def test_yield_options_go_together_and_with_alongside(self):
         for args, message in ((("--alongside", "--yield-backlog", "3"), "go together"),
                               (("--alongside", "--yield-journals-under", "3"), "go together"),

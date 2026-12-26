@@ -848,10 +848,20 @@ over_budget() {
   [ $((SECONDS + LONGEST)) -gt $((MAX_MINUTES * 60)) ]
 }
 
+# Whether the newest batch is planned with no dispatch receipt (archive_history.py's open_batch):
+# the next dispatch resumes it.
+open_batch() {
+  local dir newest=""
+  for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do [ -d "$dir" ] && newest=$dir; done
+  [ -n "$newest" ] && [ -f "$newest/manifest.json" ] && [ ! -f "$newest/receipts/dispatch.json" ]
+}
+
 # --yield-backlog: whether the plan's last counts say to leave the locks to its collection. Any
-# doubt about them means no: the journals' cap stops the plan too.
+# doubt about them means no: the journals' cap stops the plan too. A batch left half dispatched never
+# waits: its removed claims can stop the plan's ticks, and with them the collection it would wait for.
 yields_to_collect() {
   [ "$YIELD_BACKLOG" -ne 0 ] || return 1
+  ! open_batch || return 1
   python3 -c '
 import json, os, sys, time
 path, backlog, under, age = sys.argv[1], *map(int, sys.argv[2:])
@@ -957,15 +967,10 @@ for i in $(seq 1 "$MAX_BATCHES"); do
     fi
   fi
   batch_start=$SECONDS
-  # A dispatch that resumes the newest batch (planned, no dispatch receipt: archive_history.py's
-  # open_batch) reports the whole manifest's pages but times only what was left, so its pace would
+  # A dispatch that resumes the newest batch reports the whole manifest's pages but times only what was left, so its pace would
   # look too fast: it doesn't resize the next batch (#2156).
   resumed=false
-  newest=""
-  for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do [ -d "$dir" ] && newest=$dir; done
-  if [ -n "$newest" ] && [ -f "$newest/manifest.json" ] && [ ! -f "$newest/receipts/dispatch.json" ]; then
-    resumed=true
-  fi
+  if open_batch; then resumed=true; fi
   refresh_checks
   # In the background, so a stop can reach it. A background job starts with SIGINT ignored,
   # so the wrapper turns SIGTERM into KeyboardInterrupt: the tool's finally blocks then run.

@@ -7527,6 +7527,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     feed.settle_export_truncated(truncated, selected, now, owned)
                     export = [page for page in export if page["page"] not in truncated]
             records = read_records()
+            # With this tick's exports, for the archive's --yield-journals-under. The event and the
+            # caps above keep the count the room was worked out from.
+            state["journal_count"] = len(records)
             owned = own(records)
             stuck = sorted(page["page"] for page in export if retried(page))
             require(not stuck, f"the deadline retry of {', '.join(stuck)} exported no job of its own; "
