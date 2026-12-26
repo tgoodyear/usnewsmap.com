@@ -2442,7 +2442,9 @@ class Transport:
         """Take up to `count` usable pages off the work queues: one claim step per WIDE_STEP_IDS,
         stopping early once a step takes fewer than it asked for (the queues ran dry). A later
         step's failure keeps the claims the earlier ones made (ClaimFailed carries them all).
-        A step that found ocr-sync's lock held is asked again, for SYNC_LOCK_WAIT_SECONDS in all."""
+        A step that found ocr-sync's lock held is asked again; none starts once those steps and
+        the pauses between them have taken SYNC_LOCK_WAIT_SECONDS. A SIGTERM in a later step or
+        a pause carries the earlier steps' claims out as `claims` on Terminated."""
         claims = []
         self.sync_lock_busy = False
         started = last = time.monotonic()
@@ -2452,6 +2454,9 @@ class Transport:
             self.last_claim_summary = None
             try:
                 got = self.claim_step(want)
+            except Terminated as error:
+                error.claims = claims
+                raise
             except ClaimFailed as error:
                 raise ClaimFailed(str(error), claims + error.claims) from error
             except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
@@ -2462,15 +2467,20 @@ class Transport:
                     raise ClaimFailed(message, claims) from error
                 raise
             claims += got
+            before, last = last, time.monotonic()
             if (self.last_claim_summary or {}).get("sync_lock_busy") is True:
-                if waited + SYNC_LOCK_PAUSE_SECONDS > SYNC_LOCK_WAIT_SECONDS:
+                waited += last - before
+                if waited + SYNC_LOCK_PAUSE_SECONDS >= SYNC_LOCK_WAIT_SECONDS:
                     self.sync_lock_busy = True
                     break
-                time.sleep(SYNC_LOCK_PAUSE_SECONDS)
-                now = time.monotonic()
-                waited, last = waited + now - last, now
+                try:
+                    time.sleep(SYNC_LOCK_PAUSE_SECONDS)
+                except Terminated as error:
+                    error.claims = claims
+                    raise
+                before, last = last, time.monotonic()
+                waited += last - before
                 continue
-            last = time.monotonic()
             if last - started - waited > CLAIM_SECONDS:
                 # Out of time: keep what was taken and start no new step.
                 break
@@ -3471,6 +3481,9 @@ class QueueFeed:
                 # Their messages are hidden now: keep the claims that were made, then stop.
                 self.record(error.claims, need, owned, now)
                 raise
+            except Terminated as error:
+                self.record_terminated(getattr(error, "claims", []), need, now)
+                raise
             self.record(fresh, need, owned, now)
         unpushed = {page: claim for page, claim in self.claims.items()
                     if claim.get("scan") is None and not claim.get("release")
@@ -3528,6 +3541,16 @@ class QueueFeed:
         self.persist()
         if errors:
             raise_transport_errors(errors)
+
+    def record_terminated(self, fresh, need, now):
+        """Keep the claims made before a SIGTERM: their messages are hidden for the lease. Only
+        pages this plan doesn't hold yet, as settling a newer message of one it holds runs steps
+        on the BOINC host, which a stopping tick has no time for. Never raises, so the tick
+        still ends as terminated."""
+        try:
+            self.record([item for item in fresh if self.checked(item)[0] not in self.claims], need, None, now)
+        except (RuntimeError, ValueError, KeyError, TypeError, OSError) as error:
+            log_event({"event": "boinc_batch_claims_not_kept", "claims": len(fresh), "error": type(error).__name__})
 
     def record(self, fresh, need, owned=None, now=None):
         now = time.time() if now is None else now
