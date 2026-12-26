@@ -7058,8 +7058,15 @@ class BundleTests(unittest.TestCase):
         sent = []
         with patch.object(t, "step", side_effect=lambda tg, n, **v: sent.append(v)):
             t.submit_batch([a, b], [[a], [b]])
-        self.assertEqual([(v["JOB_UNITS"], v["BUNDLE_APP_VERSION"]) for v in sent],
+        self.assertEqual([(v["JOB_ID"], v["BUNDLE_APP_VERSION"]) for v in sent],
                          [(a, 106), (b, 106)])
+        t = batch.Transport(cfg, Path("."), batch_submit=True)
+        sent = []
+        with patch.object(t, "step", side_effect=lambda tg, n, **v: sent.append(v)):
+            t.submit_batch([a, b], [[a], [b]])
+            t.submit_batch([a, b])
+        self.assertEqual([(v["JOB_IDS"], v.get("BUNDLE_APP_VERSION")) for v in sent],
+                         [(f"{a},{b}", 106), (f"{a},{b}", None)])
 
     def test_a_tick_hands_its_submissions_over_as_units(self):
         class Bundling(QueueFake):

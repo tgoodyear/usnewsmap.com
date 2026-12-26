@@ -2791,9 +2791,9 @@ class Transport:
                   SOURCE_TRUNCATED_DOCS=",".join(f"{doc_id}:{message}" for doc_id, message in claims))
 
     @timed("submit")
-    def submit(self, job_id):
+    def submit(self, job_id, **pin):
         self.step("bridge", "submit-remote", JOB_ID=job_id,
-                  HANDOFF_URL=self.handoff_url)
+                  HANDOFF_URL=self.handoff_url, **pin)
 
     @timed("collect")
     def collect(self, job_id, spool):
@@ -2805,12 +2805,14 @@ class Transport:
     def submit_batch(self, job_ids, units=None):
         """Submit these jobs: one bridge execution for all of them when batch_submit is on.
         The bridge stops at the first failure, as one execution per job would have. With
-        `units` (lists of job ids, from units_of), each group is one OCR bundle workunit (#1059),
-        and a group of one a single-page unit pinned to the same version: JOB_UNITS, one
-        execution per unit, or one for all of them when batch_submit is on."""
+        `units` (lists of job ids, from units_of) holding a group of more than one, each group
+        is one OCR bundle workunit (#1059): JOB_UNITS, one execution per unit, or one for all of
+        them when batch_submit is on. Units of one page each go as JOB_IDS, one after another,
+        so a page that can't be pulled doesn't hold back the ones before it. Both are pinned to
+        bundle_app_version."""
         if not job_ids:
             return
-        if units:
+        if units and any(len(unit) > 1 for unit in units):
             url = self.handoff_url
             groups = unit_steps(units) if self.batch_submit else [[unit] for unit in units]
             for group in groups:
@@ -2818,13 +2820,14 @@ class Transport:
                           JOB_UNITS=",".join("+".join(unit) for unit in group),
                           BUNDLE_APP_VERSION=self.config["bundle_app_version"], HANDOFF_URL=url)
             return
+        pin = {"BUNDLE_APP_VERSION": self.config["bundle_app_version"]} if units else {}
         if not self.batch_submit:
             for job_id in job_ids:
-                self.submit(job_id)
+                self.submit(job_id, **pin)
             return
         for group in chunks(job_ids):
             self.step("bridge", "submit-remote", JOB_IDS=",".join(group),
-                      HANDOFF_URL=self.handoff_url)
+                      HANDOFF_URL=self.handoff_url, **pin)
 
     @timed("submit")
     def submit_native(self, units):

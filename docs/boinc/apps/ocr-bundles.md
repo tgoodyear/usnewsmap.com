@@ -155,9 +155,10 @@ Before it submits bundles, the tick checks `bundle_app_version` against the inve
 `ocr_app_versions` (#1687): the `usnm_ocr` versions not deprecated in the database, and the
 app's `min_version`. It refuses, after collection and before any submission, when the pinned
 version is held, isn't published, or is outranked on a platform where it is published, since
-the scheduler would never send those units. A page that goes alone from a call with
-`--app-version-num` is pinned to that version too, so a newer released worker, whose hosts
-aren't trusted yet, never gets it. A single-page unit submitted without one carries no pin.
+the scheduler would never send those units. A page that goes alone from such a plan
+is pinned to that version and checked too, so a newer released worker, whose hosts aren't
+trusted yet, never gets it. A step whose units are all one page goes as `JOB_IDS` with
+`BUNDLE_APP_VERSION`. Pages of a plan without bundles carry no pin.
 
 ## Rollout runbook (waits for the maintainer's go)
 

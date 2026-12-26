@@ -3078,6 +3078,17 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             return subprocess.run(["bash", "-euo", "pipefail", "-c", script], env={**env, **extra},
                                   capture_output=True, text=True)
 
+        # A page alone of a plan that sends bundles is pinned to their version; a line job, a
+        # Penn State page and a targeted unit keep the version they have.
+        r = run(BUNDLE_APP_VERSION="106")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(" --page-app-version-num 106", self.calls()[0])
+        r = run(BUNDLE_APP_VERSION="106", LINE_APP_VERSION="108")
+        self.assertIn(" --app-version-num 108", self.calls()[0])
+        self.assertNotIn("--page-app-version-num", self.calls()[0])
+        r = run(BUNDLE_APP_VERSION="1;2")
+        self.assertIn("BUNDLE_APP_VERSION is a usnm_ocr version_num", r.stderr)
+        self.assertEqual(self.calls(), [])
         r = run(NATIVE_TARGET_HOST="13")
         self.assertEqual(r.returncode, 1)
         self.assertIn("needs the trust list", r.stderr)

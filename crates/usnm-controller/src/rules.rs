@@ -1143,7 +1143,8 @@ impl View<'_> {
                 );
             }
         }
-        if units.iter().any(|unit| unit.len() > 1) {
+        // A plan that sends bundles pins its pages alone too.
+        if !units.is_empty() && c.sends_bundles() {
             let pin = c.bundle_app_version.context("no bundle_app_version")?;
             self.inventory.pinned(pin)?;
         }
@@ -2035,6 +2036,13 @@ mod tests {
             }
             .units(&jobs)
             .is_err());
+            // A page alone is pinned like the bundles, so its version is checked as well.
+            let alone = View {
+                inventory: &i,
+                ..view
+            };
+            assert!(alone.units(&jobs[..1]).is_err());
+            assert!(alone.units(&[]).unwrap().is_empty());
         }
 
         let units: Vec<Vec<String>> = (0..7).map(|n| vec![id(n); 32]).collect();

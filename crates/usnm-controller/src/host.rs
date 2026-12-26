@@ -596,12 +596,9 @@ impl<'a, R: Runner> Host<'a, R> {
     /// Submits the units of one step. The jobs that the host's checks refused are returned: they
     /// have no workunit, and may be submitted again.
     pub async fn submit(&self, units: &[&[String]]) -> anyhow::Result<NotSent> {
+        let pin = self.settings.controller.bundle_app_version;
         let vars = if units.iter().any(|unit| unit.len() > 1) {
-            let pin = self
-                .settings
-                .controller
-                .bundle_app_version
-                .context("no bundle_app_version")?;
+            let pin = pin.context("no bundle_app_version")?;
             vec![
                 (
                     "JOB_UNITS",
@@ -614,7 +611,12 @@ impl<'a, R: Runner> Host<'a, R> {
                 ("BUNDLE_APP_VERSION", pin.to_string()),
             ]
         } else {
-            vec![("JOB_IDS", units.concat().join(","))]
+            // Pages alone of a plan that sends bundles are pinned to the bundles' version too.
+            let mut vars = vec![("JOB_IDS", units.concat().join(","))];
+            if let Some(pin) = pin.filter(|_| self.settings.controller.sends_bundles()) {
+                vars.push(("BUNDLE_APP_VERSION", pin.to_string()));
+            }
+            vars
         };
         let said = self.step("bridge", "submit-remote", &vars).await?;
         Ok(NotSent::parse(&said))
