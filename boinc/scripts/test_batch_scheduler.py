@@ -7092,6 +7092,8 @@ class BundleTests(unittest.TestCase):
     @patch.object(batch, "WIDE_STEP_IDS", 3)
     def test_each_export_group_is_submitted_before_the_next_is_exported(self):
         class Grouped(QueueFake):
+            batch_submit = True
+            read_error = RuntimeError("read-journals timed out")
             read_fails = ()
             reads = 0
 
@@ -7099,7 +7101,7 @@ class BundleTests(unittest.TestCase):
                 self.reads += 1
                 if len([a for a in self.actions if a[0] == "export"]) in self.read_fails:
                     self.read_fails = ()
-                    raise RuntimeError("read-journals timed out")
+                    raise self.read_error
                 return super().records()
 
             def submit_batch(self, job_ids, units=None):
@@ -7110,7 +7112,7 @@ class BundleTests(unittest.TestCase):
         cfg = dict(queue_config(), pages_per_unit={"ocr-bulk": 2}, bundle_app_version=106,
                    batch_size=8, max_pending=8, pages_per_host=8)
 
-        def run(**extra):
+        def run(cfg=cfg, **extra):
             fake = Grouped([message(n) for n in range(1, 12)])
             fake.assertions = []
             for name, value in extra.items():
@@ -7129,15 +7131,25 @@ class BundleTests(unittest.TestCase):
                                  ("export", 2), ("units", [2])])
         self.assertEqual(len(fake.jobs), 8)
         # A read that fails between two groups skips that submission alone.
-        fake, _, steps, err = run(read_fails=(1,))
-        self.assertEqual(steps, [("export", 3), ("export", 3), ("units", [2, 2, 2]),
-                                 ("export", 2), ("units", [2])])
-        self.assertIn("boinc_batch_group_submit_skipped", err)
-        self.assertEqual(len(fake.jobs), 8)
+        for error in (RuntimeError("timed out"), ValueError("journal changed"), OSError("read failed")):
+            with self.subTest(error=error):
+                fake, _, steps, err = run(read_fails=(1,), read_error=error)
+                self.assertEqual(steps, [("export", 3), ("export", 3), ("units", [2, 2, 2]),
+                                         ("export", 2), ("units", [2])])
+                self.assertIn("boinc_batch_group_submit_skipped", err)
+                self.assertEqual(len(fake.jobs), 8)
+        # Without --batch-submit everything is submitted after the last export, as before.
+        _, _, steps, _ = run(batch_submit=False)
+        self.assertEqual(steps, [("export", 3), ("export", 3), ("export", 2), ("units", [2, 2, 2, 2])])
+        # A unit is full at its own queue's size, not at the largest queue's.
+        _, _, steps, _ = run(cfg=dict(cfg, pages_per_unit={"ocr-bulk": 2, "ocr-priority": 3}))
+        self.assertEqual(steps[1], ("units", [2]))
 
     @patch.object(batch, "WIDE_STEP_IDS", 3)
     def test_a_failed_group_submit_stops_the_exports_after_it(self):
         class Failing(QueueFake):
+            batch_submit = True
+
             def submit_batch(self, job_ids, units=None):
                 raise RuntimeError("uncertain create_work")
 

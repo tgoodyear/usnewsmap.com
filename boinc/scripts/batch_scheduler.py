@@ -7553,7 +7553,13 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             units = units_of(config, [by_id[j] for j in to_submit])
             if full_only:
                 sizes = {**config["pages_per_unit"], **config.get("unit_pages_now", {})}
-                units = [unit for unit in units if len(unit) >= max(sizes.values())]
+
+                def full(unit):
+                    # Against its own queue's size, as units_of splits them.
+                    reason = by_id[unit[0]]["job"]["message"].get("reason")
+                    return len(unit) >= sizes.get(QUEUE_OF_REASON.get(reason, "ocr-bulk"), 1)
+
+                units = [unit for unit in units if full(unit)]
                 to_submit = [job_id for unit in units for job_id in unit]
             if units:
                 # Pinned units the scheduler won't send starve the plan (#1687): refuse,
@@ -7640,14 +7646,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 if truncated and feed:
                     feed.settle_export_truncated(truncated, selected, now, owned)
                     export = [page for page in export if page["page"] not in truncated]
-                if number < len(groups) and not native and hasattr(transport, "submit_batch"):
+                if number < len(groups) and not native and getattr(transport, "batch_submit", False):
                     # A long export goes to BOINC group by group, so hosts get the first pages
                     # while the rest are exported. The last group, and what doesn't fill a workunit
                     # before it, go with the submission below, as a tick of one group does.
                     try:
                         read = read_records()
-                    except RuntimeError as error:
-                        # Nothing depends on this read: the submission below has its own.
+                    except (RuntimeError, ValueError, OSError) as error:
+                        # Nothing depends on this read: the submission below has its own, which
+                        # still stops the tick on a journal it can't read.
                         print(json.dumps({"event": "boinc_batch_group_submit_skipped", "schema_version": 1,
                                           "plan": config["plan"], "group": number, "groups": len(groups),
                                           "reason": f"{type(error).__name__}: {error}"[:300]},
