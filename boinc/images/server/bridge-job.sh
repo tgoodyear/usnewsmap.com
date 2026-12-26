@@ -137,6 +137,8 @@
 #                               already past reserved is left. LoC is never asked.
 #                               JOB_IDS=<id>[,<id>...] (up to 100) does a tick's jobs in one
 #                               execution, stopping at the first failure (#932).
+#                               BUNDLE_APP_VERSION=<version_num> with JOB_ID or JOB_IDS pins
+#                               a page alone to its plan's worker, as JOB_UNITS pins bundles.
 #                               A line job (#1621) needs LINE_APP_VERSION=<version_num>, the
 #                               docker_lines usnm_ocr version, and takes LINE_TARGET_HOST=<id>
 #                               to send it to one calibrated host; it goes in batch 1621.
@@ -976,6 +978,10 @@ submit_ocr_job() {
   if [ -n "${LINE_APP_VERSION:-}" ]; then
     [[ $LINE_APP_VERSION =~ ^[1-9][0-9]{0,8}$ ]] || fail "LINE_APP_VERSION is a usnm_ocr version_num"
     native_args+=(--app-version-num "$LINE_APP_VERSION")
+  elif [ -n "${BUNDLE_APP_VERSION:-}" ] && [ -z "${RETRY_TARGET_HOST:-}${NATIVE_TARGET_HOST:-}" ]; then
+    # A page alone from a plan that sends bundles goes to the same worker version as they do.
+    [[ $BUNDLE_APP_VERSION =~ ^[1-9][0-9]{0,8}$ ]] || fail "BUNDLE_APP_VERSION is a usnm_ocr version_num"
+    native_args+=(--page-app-version-num "$BUNDLE_APP_VERSION")
   fi
   if [ -n "${LINE_TARGET_HOST:-}" ]; then
     [ -n "${LINE_APP_VERSION:-}" ] || fail "LINE_TARGET_HOST goes with LINE_APP_VERSION"

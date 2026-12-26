@@ -7053,12 +7053,20 @@ class BundleTests(unittest.TestCase):
             self.assertTrue(all(x[:2] == ("bridge", "submit-remote") and
                                 x[2]["BUNDLE_APP_VERSION"] == 106 and "JOB_IDS" not in x[2]
                                 for x in sent))
-        # Units of one page each: exactly today's path.
+        # Units of one page each are pinned too, so a newer released worker never gets them.
         t = batch.Transport(cfg, Path("."))
         sent = []
         with patch.object(t, "step", side_effect=lambda tg, n, **v: sent.append(v)):
             t.submit_batch([a, b], [[a], [b]])
-        self.assertEqual([v["JOB_ID"] for v in sent], [a, b])
+        self.assertEqual([(v["JOB_ID"], v["BUNDLE_APP_VERSION"]) for v in sent],
+                         [(a, 106), (b, 106)])
+        t = batch.Transport(cfg, Path("."), batch_submit=True)
+        sent = []
+        with patch.object(t, "step", side_effect=lambda tg, n, **v: sent.append(v)):
+            t.submit_batch([a, b], [[a], [b]])
+            t.submit_batch([a, b])
+        self.assertEqual([(v["JOB_IDS"], v.get("BUNDLE_APP_VERSION")) for v in sent],
+                         [(f"{a},{b}", 106), (f"{a},{b}", None)])
 
     def test_a_tick_hands_its_submissions_over_as_units(self):
         class Bundling(QueueFake):
@@ -7139,12 +7147,13 @@ class BundleTests(unittest.TestCase):
             batch.tick(cfg, {}, fake, lambda: None, NOW)
         self.assertEqual([len(u) for u in fake.units], [2, 2])
         self.assertIn('"event": "boinc_batch_pin_unchecked"', err.getvalue())
-        # Single-page units carry no pin and aren't checked.
+        # Single-page units are pinned too, so they are checked the same way.
         fake = Versioned([message(n) for n in range(1, 2)])
         fake.assertions = []
         fake.versions = {"min_version": 0, "versions": [version(107)]}
-        batch.tick(cfg, {}, fake, lambda: None, NOW)
-        self.assertEqual(fake.units, [[next(iter(fake.jobs))]])
+        with self.assertRaisesRegex(ValueError, "isn't published, or it is held"):
+            batch.tick(cfg, {}, fake, lambda: None, NOW)
+        self.assertFalse(any(j["stage"] == "submitted" for j in fake.jobs.values()))
         with self.assertRaisesRegex(ValueError, "invalid app version inventory"):
             batch.served_versions({"min_version": -1, "versions": []})
         with self.assertRaisesRegex(ValueError, "invalid app version inventory"):

@@ -321,6 +321,10 @@ pub struct SubmitArgs {
     /// to it, so an older worker never gets one. Required for a line job, unused otherwise.
     #[arg(long)]
     app_version_num: Option<u32>,
+    /// The usnm_ocr version for any other page: the one its plan's bundles are pinned to, so a
+    /// newer released worker never gets a page that goes alone.
+    #[arg(long, conflicts_with = "app_version_num")]
+    page_app_version_num: Option<u32>,
     /// A line job, a controller-side retry's child (#1938, with --trust) or a `usnm_ocr_native`
     /// unit (required there): send it to this one host (`--target_host`), one calibrated on that
     /// worker. Needs `<enable_assignment>1</enable_assignment>`.
@@ -359,6 +363,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         state_file,
         cosmos,
         app_version_num,
+        page_app_version_num,
         target_host,
         app,
         trust,
@@ -366,7 +371,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     } = args;
     if app == SubmitApp::UsnmOcrNative {
         anyhow::ensure!(
-            app_version_num.is_none(),
+            app_version_num.is_none() && page_app_version_num.is_none(),
             "a usnm_ocr_native unit takes no --app-version-num: it is pinned to its build's version"
         );
     }
@@ -469,7 +474,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     let pin = if pinned.lines.is_some() || crate::is_psu(&pinned) {
         app_version_num
     } else {
-        None
+        page_app_version_num
     };
     crate::submit::submit_placed(
         &root,

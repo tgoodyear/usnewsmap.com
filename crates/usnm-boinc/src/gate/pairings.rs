@@ -755,7 +755,7 @@ mod tests {
         ids.iter().for_each(|id| made_with(&s, id, &new));
         let _on = Settings::for_test(on());
         for id in &ids {
-            crate::submit::submit(&s.root, &s.project, id)
+            crate::submit::submit_pinned(&s.root, &s.project, id, None, None, Some(106))
                 .await
                 .unwrap();
         }
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(changed.len(), 1);
         assert_eq!(state(&s, &page), Some(State::Open));
         for id in &ids[FIRST_BATCH..] {
-            crate::submit::submit(&s.root, &s.project, id)
+            crate::submit::submit_pinned(&s.root, &s.project, id, None, None, Some(106))
                 .await
                 .unwrap();
         }
@@ -826,21 +826,21 @@ mod tests {
         let _on = Settings::for_test(on());
         set(&s.root, pairing(UNRECORDED, "page"), State::Open).unwrap();
         for id in &ids[..7] {
-            crate::submit::submit(&s.root, &s.project, id)
+            crate::submit::submit_pinned(&s.root, &s.project, id, None, None, Some(106))
                 .await
                 .unwrap();
         }
         assert_eq!(s.calls().len(), 7);
         let record = load(&s.root, &ids[7]).unwrap();
         set(&s.root, pairing(UNRECORDED, "page"), State::Stopped).unwrap();
-        let said = closed(&s.root, &[&record], "usnm_x", None, false, true).unwrap();
+        let said = closed(&s.root, &[&record], "usnm_x", Some(106), false, true).unwrap();
         assert!(said.unwrap().contains("set by an operator"));
         drop(_on);
         let _preview = Settings::for_test(Settings {
             pairings: Mode::Preview,
             ..Settings::OFF
         });
-        crate::submit::submit(&s.root, &s.project, &ids[7])
+        crate::submit::submit_pinned(&s.root, &s.project, &ids[7], None, None, Some(106))
             .await
             .unwrap();
         assert_eq!(s.calls().len(), 8);

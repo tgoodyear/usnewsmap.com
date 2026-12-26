@@ -2791,9 +2791,9 @@ class Transport:
                   SOURCE_TRUNCATED_DOCS=",".join(f"{doc_id}:{message}" for doc_id, message in claims))
 
     @timed("submit")
-    def submit(self, job_id):
+    def submit(self, job_id, **pin):
         self.step("bridge", "submit-remote", JOB_ID=job_id,
-                  HANDOFF_URL=self.handoff_url)
+                  HANDOFF_URL=self.handoff_url, **pin)
 
     @timed("collect")
     def collect(self, job_id, spool):
@@ -2807,7 +2807,9 @@ class Transport:
         The bridge stops at the first failure, as one execution per job would have. With
         `units` (lists of job ids, from units_of) holding a group of more than one, each group
         is one OCR bundle workunit (#1059): JOB_UNITS, one execution per unit, or one for all of
-        them when batch_submit is on."""
+        them when batch_submit is on. Units of one page each go as JOB_IDS, one after another,
+        so a page that can't be pulled doesn't hold back the ones before it. Both are pinned to
+        bundle_app_version."""
         if not job_ids:
             return
         if units and any(len(unit) > 1 for unit in units):
@@ -2818,13 +2820,14 @@ class Transport:
                           JOB_UNITS=",".join("+".join(unit) for unit in group),
                           BUNDLE_APP_VERSION=self.config["bundle_app_version"], HANDOFF_URL=url)
             return
+        pin = {"BUNDLE_APP_VERSION": self.config["bundle_app_version"]} if units else {}
         if not self.batch_submit:
             for job_id in job_ids:
-                self.submit(job_id)
+                self.submit(job_id, **pin)
             return
         for group in chunks(job_ids):
             self.step("bridge", "submit-remote", JOB_IDS=",".join(group),
-                      HANDOFF_URL=self.handoff_url)
+                      HANDOFF_URL=self.handoff_url, **pin)
 
     @timed("submit")
     def submit_native(self, units):
@@ -7706,15 +7709,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if max(config.get("pages_per_unit", {}).values(), default=1) > 1:
                 by_id = {record["job"]["id"]: record for record in owned.values()}
                 units = units_of(config, [by_id[j] for j in to_submit])
-                if any(len(unit) > 1 for unit in units):
-                    # Pinned bundles the scheduler won't send starve the plan (#1687): refuse,
+                if units:
+                    # Pinned units the scheduler won't send starve the plan (#1687): refuse,
                     # after collection, so controller_tick pages and nothing is submitted.
                     if "ocr_app_versions" not in snapshot:
                         print(json.dumps({
                             "event": "boinc_batch_pin_unchecked", "schema_version": 1,
                             "app_version_num": config["bundle_app_version"],
                             "message": "the inventory has no ocr_app_versions (a server image from "
-                                       "before #1687): bundles submitted without checking their pin"},
+                                       "before #1687): units submitted without checking their pin"},
                             sort_keys=True), file=sys.stderr, flush=True)
                     problem = pinned_version_problem(snapshot, config["bundle_app_version"])
                     require(problem is None, problem or "")

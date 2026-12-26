@@ -319,6 +319,13 @@ fn word(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
 }
 
+impl Controller {
+    /// Whether the plan makes units of more than one page, all pinned to `bundle_app_version`.
+    pub fn sends_bundles(&self) -> bool {
+        self.pages_per_unit.values().any(|n| *n > 1)
+    }
+}
+
 impl Settings {
     /// What the refill worker goes by.
     pub fn parse(plan: &str, app: &str, config: &str, flag_text: &str) -> anyhow::Result<Self> {
