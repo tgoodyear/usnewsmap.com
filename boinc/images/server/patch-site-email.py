@@ -19,6 +19,27 @@ EDITS = (
             $x = subscribed_forum_email_line($notify);
             break;
 """),
+    # The summary is built from adjacent rows of one account, but the query has no order.
+    ("ops/notify.php",
+     """notify.create_time > $t";
+""",
+     """notify.create_time > $t order by notify.userid, notify.id";
+"""),
+    # A forum post emails its subscribers one after another. If the mail relay is slow, stop after
+    # 20 seconds in one page load; each message can still take its own time limit.
+    ("inc/email.inc",
+     """        return mail($email_addr, $subject, $body, $headers);
+""",
+     """        static $mail_seconds = 0;
+        if (PHP_SAPI != "cli" && $mail_seconds > 20) {
+            error_log("usnm-boinc mail: skipped, 20 seconds already spent on email in this page load");
+            return false;
+        }
+        $started = microtime(true);
+        $sent = mail($email_addr, $subject, $body, $headers);
+        $mail_seconds += microtime(true) - $started;
+        return $sent;
+"""),
     # The old address gets the link that undoes an address change. Send it even if the message to
     # the new address fails.
     ("inc/email.inc",
