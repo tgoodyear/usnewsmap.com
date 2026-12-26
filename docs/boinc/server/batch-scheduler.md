@@ -716,7 +716,7 @@ Some LoC JP2s are truncated at the source (a box or tile-part past the end, or n
 
 ### A retried page claimed after its dead letter
 
-A dead-lettered page can be queued again with a new `queued_at` (#1417). Its new claim conflicts with the old one and stops every tick ("claimed a page already in this plan with a different message"); `JOB_IDS`, `usnm-boinc retry` and `release` can't settle it. As root on the BOINC host (the controller's ssh key can't set `SUPERSEDES_FAILED_JOB`):
+A dead-lettered page can be queued again with a new `queued_at` (#1417). Its new claim conflicts with the old one, so every tick that claims it passes it over and counts it in `boinc_batch_claim_conflicts`; `JOB_IDS`, `usnm-boinc retry` and `release` can't settle it. As root on the BOINC host (the controller's ssh key can't set `SUPERSEDES_FAILED_JOB`):
 
 ```sh
 # Dry run: checks, prints the newer message's sha256 and changes nothing.
@@ -840,7 +840,7 @@ A published page can come back the same way. The history archive (`held-archive.
 | Delete failed, or the lease ended first         | Visible; a claim deletes it as answered, or a node rereads it (newest row wins) |
 | The job failed or was never collected           | Visible after the lease; the controller stops on terminal failures              |
 | JP2 cut short at LoC (`--skip-truncated-scans`) | Dead-lettered and deleted before export (`SOURCE_TRUNCATED_DOCS`)               |
-| Same message after its lease, job pending       | Same claim, hidden again; a different message stops the feed                    |
+| Same message after its lease, job pending       | Same claim, hidden again; a different message is passed over and logged         |
 | Second delivery within one pull                 | Deleted; the first claim keeps its pop receipt                                  |
 
 Delivery is at-least-once; `ocr-sync` and the ledger tolerate a page read twice. Claims carry no search text.

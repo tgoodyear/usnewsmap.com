@@ -3572,7 +3572,10 @@ class QueueFeed:
     def record(self, fresh, need, owned=None, now=None):
         now = time.time() if now is None else now
         require(isinstance(fresh, list) and len(fresh) <= need, "claimed more pages than asked")
-        conflict = False
+        # Pages claimed again under another message while an earlier attempt stands. The earlier
+        # one is kept, and the newer message stays hidden for its lease and comes back after it.
+        conflicts = set()
+        unnamed = False
         errors = []
         settled = []
         for item in fresh:
@@ -3594,14 +3597,16 @@ class QueueFeed:
                 # Its held result is archived (#835): the same message, hidden again for a fresh
                 # lease, stands for the archived job, as for a claim still here. A different
                 # message is two attempts at once, as below.
-                conflict = conflict or claim["message"] is None or claim["message"] != archived.get("message")
+                unnamed = unnamed or claim["message"] is None
+                if claim["message"] != archived.get("message"):
+                    conflicts.add(page)
                 continue
             claim.update(self.leased(item, now))
             if page in self.claims:
                 # Its lease ran out while the job was pending and the same message came again,
                 # now hidden for a fresh lease: the existing claim, its scan and its job stand.
-                # A different message for the page is two attempts at once: stop, once the
-                # others are kept. Their messages are hidden for the lease. Unless an operator
+                # A different message for the page is two attempts at once: the existing claim
+                # stands, the page is counted and the other claims go on. Unless an operator
                 # retries the dead-lettered page with another deadline (#1417).
                 if claim["message"] is not None and claim["message"] != self.claims[page].get("message"):
                     if self.retirable(page, owned):
@@ -3623,7 +3628,9 @@ class QueueFeed:
                     for key in LEASE_KEYS:
                         held.pop(key, None)
                     held.update({key: claim[key] for key in LEASE_KEYS if key in claim})
-                conflict = conflict or claim["message"] is None or claim["message"] != self.claims[page].get("message")
+                unnamed = unnamed or claim["message"] is None
+                if claim["message"] != self.claims[page].get("message"):
+                    conflicts.add(page)
                 continue
             self.claims[page] = claim
         if settled:
@@ -3645,12 +3652,16 @@ class QueueFeed:
                     errors.append(error)
             # A newer message not settled (not retired, or its claim isn't that message any
             # more) is a conflict, as before.
-            conflict = conflict or any((page, claim["message"], claim.get("claimed_at")) not in done
-                                       for page, claim in settled)
+            conflicts.update(page for page, claim in settled
+                             if (page, claim["message"], claim.get("claimed_at")) not in done)
         self.persist()
+        if conflicts:
+            log_event({"event": "boinc_batch_claim_conflicts", "schema_version": 1,
+                       "plan": self.config.get("plan"), "pages": len(conflicts), "claimed": len(fresh)})
         if errors:
             raise_transport_errors(errors)
-        require(not conflict, "claimed a page already in this plan with a different message")
+        # Without a message id a claim can't be told from another attempt at its page.
+        require(not unnamed, "claimed a page already in this plan with a different message")
 
     def retire_mode(self):
         mode = self.config.get("retire_settled", "off")
