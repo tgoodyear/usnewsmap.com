@@ -1,20 +1,20 @@
 openapi: 3.0.3
 info:
   title: US News Map API (Cloudflare Schema Validation)
-  version: '1.9'
+  version: '1.10'
   description: 'OpenAPI 3.0.3 request-validation profile derived from the public 3.1 document and checked
-    against the versioned router at 8a293716. Both /v1 and /api/v1 are explicit paths. Validation is partial:
+    against the versioned router at 6995f51b. Both /v1 and /api/v1 are explicit paths. Validation is partial:
     origin checks remain authoritative for query grammar, cross-parameter rules, repeated/unknown keys,
     and POST bodies. Responses are omitted because Cloudflare does not validate them. Root health probes,
     static pages, implicit HEAD, and CORS OPTIONS are outside this inventory. Review Profile Analysis
     before enforcement; do not use this as a whole-host fallthrough allowlist.'
 x-source:
   repository: https://github.com/tgoodyear/usnewsmap.com
-  referenceRevision: 8a29371619df6047bfd4a70a54c176a2117610eb
+  referenceRevision: 6995f51b056363f1ca54ebef9ac93121f5468d8e
   router: crates/usnm-api/src/lib.rs
-  routerSha256: 245b5ca8c71719e5ea63e108835555a68d09b05ef0991ca6b3b1e9982d08f693
+  routerSha256: 8a7748f469fbc9dbc8a6b6c590066ae413d482c1feffa82af9de597d7672026a
   openapiSource: https://api.usnewsmap.com/v1/openapi.json
-  openapiCanonicalSha256: b36dd5ce68766c2ada09946becf360454708fa62a8052fdfe8a43c21afda091a
+  openapiCanonicalSha256: f810cf6ec2cac47358fd1bd53453f6b117c785f8eb5e47fa8c5916346487a7c9
 servers:
 - url: https://api.usnewsmap.com
 - url: https://usnewsmap.com
@@ -162,6 +162,15 @@ paths:
         allowEmptyValue: true
         schema:
           type: string
+      - name: via
+        in: query
+        required: false
+        description: Part of the address in the site's agent tags, so that requests from them can be counted.
+          Leave it out otherwise; it changes no result.
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:agent\-tag)?$
       responses:
         default:
           description: See /v1/openapi.json for response schemas.
@@ -535,6 +544,15 @@ paths:
         schema:
           type: string
           pattern: ^(?:oldest|newest|relevant)?$
+      - name: via
+        in: query
+        required: false
+        description: Part of the address in the site's agent tags, so that requests from them can be counted.
+          Leave it out otherwise; it changes no result.
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:agent\-tag)?$
       responses:
         default:
           description: See /v1/openapi.json for response schemas.
@@ -554,6 +572,38 @@ paths:
       responses:
         default:
           description: See /v1/openapi.json for response schemas.
+  /api/v1/pages/{doc_id}/alto:
+    get:
+      operationId: page_altoAlias1
+      summary: A page's ALTO
+      parameters:
+      - name: doc_id
+        in: path
+        required: true
+        description: 'A LoC page id: `{lccn}_{yyyy-mm-dd}_ed-{n}_seq-{n}`, with or without the `loc:`
+          prefix. Another source''s id is a 404, a malformed one a 400.'
+        schema:
+          type: string
+      - name: source
+        in: query
+        required: false
+        description: 'Whose text: `current` (what the served release holds for the page), `ours` (our
+          stored reading) or `loc` (LoC''s ALTO; a 422 on a replica without the packs).'
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:current|ours|loc)?$
+      - name: release
+        in: query
+        required: false
+        description: 'The index release (`index_version`) to answer for. Only the served one is held:
+          another is a 404.'
+        allowEmptyValue: true
+        schema:
+          type: string
+      responses:
+        default:
+          description: See /v1/openapi.json for response schemas.
   /api/v1/pages/{doc_id}/layout:
     get:
       operationId: page_layoutAlias1
@@ -564,6 +614,47 @@ paths:
         required: true
         description: 'A LoC page id: `{lccn}_{yyyy-mm-dd}_ed-{n}_seq-{n}`, with or without the `loc:`
           prefix. Another source''s id is a 404, a malformed one a 400.'
+        schema:
+          type: string
+      - name: fallback
+        in: query
+        required: false
+        description: '`loc`: for a page we hold no stored ALTO of ours for, give the layout from LoC''s
+          ALTO, labelled `loc`, where this replica has the packs.'
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:loc)?$
+      responses:
+        default:
+          description: See /v1/openapi.json for response schemas.
+  /api/v1/pages/{doc_id}/words:
+    get:
+      operationId: page_wordsAlias1
+      summary: A page's words as compact JSON
+      parameters:
+      - name: doc_id
+        in: path
+        required: true
+        description: 'A LoC page id: `{lccn}_{yyyy-mm-dd}_ed-{n}_seq-{n}`, with or without the `loc:`
+          prefix. Another source''s id is a 404, a malformed one a 400.'
+        schema:
+          type: string
+      - name: source
+        in: query
+        required: false
+        description: 'Whose text: `current` (what the served release holds for the page), `ours` (our
+          stored reading) or `loc` (LoC''s ALTO; a 422 on a replica without the packs).'
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:current|ours|loc)?$
+      - name: release
+        in: query
+        required: false
+        description: 'The index release (`index_version`) to answer for. Only the served one is held:
+          another is a 404.'
+        allowEmptyValue: true
         schema:
           type: string
       responses:
@@ -806,6 +897,15 @@ paths:
         allowEmptyValue: true
         schema:
           type: string
+      - name: via
+        in: query
+        required: false
+        description: Part of the address in the site's agent tags, so that requests from them can be counted.
+          Leave it out otherwise; it changes no result.
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:agent\-tag)?$
       responses:
         default:
           description: See /v1/openapi.json for response schemas.
@@ -1179,6 +1279,15 @@ paths:
         schema:
           type: string
           pattern: ^(?:oldest|newest|relevant)?$
+      - name: via
+        in: query
+        required: false
+        description: Part of the address in the site's agent tags, so that requests from them can be counted.
+          Leave it out otherwise; it changes no result.
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:agent\-tag)?$
       responses:
         default:
           description: See /v1/openapi.json for response schemas.
@@ -1198,6 +1307,38 @@ paths:
       responses:
         default:
           description: See /v1/openapi.json for response schemas.
+  /v1/pages/{doc_id}/alto:
+    get:
+      operationId: page_alto
+      summary: A page's ALTO
+      parameters:
+      - name: doc_id
+        in: path
+        required: true
+        description: 'A LoC page id: `{lccn}_{yyyy-mm-dd}_ed-{n}_seq-{n}`, with or without the `loc:`
+          prefix. Another source''s id is a 404, a malformed one a 400.'
+        schema:
+          type: string
+      - name: source
+        in: query
+        required: false
+        description: 'Whose text: `current` (what the served release holds for the page), `ours` (our
+          stored reading) or `loc` (LoC''s ALTO; a 422 on a replica without the packs).'
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:current|ours|loc)?$
+      - name: release
+        in: query
+        required: false
+        description: 'The index release (`index_version`) to answer for. Only the served one is held:
+          another is a 404.'
+        allowEmptyValue: true
+        schema:
+          type: string
+      responses:
+        default:
+          description: See /v1/openapi.json for response schemas.
   /v1/pages/{doc_id}/layout:
     get:
       operationId: page_layout
@@ -1208,6 +1349,47 @@ paths:
         required: true
         description: 'A LoC page id: `{lccn}_{yyyy-mm-dd}_ed-{n}_seq-{n}`, with or without the `loc:`
           prefix. Another source''s id is a 404, a malformed one a 400.'
+        schema:
+          type: string
+      - name: fallback
+        in: query
+        required: false
+        description: '`loc`: for a page we hold no stored ALTO of ours for, give the layout from LoC''s
+          ALTO, labelled `loc`, where this replica has the packs.'
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:loc)?$
+      responses:
+        default:
+          description: See /v1/openapi.json for response schemas.
+  /v1/pages/{doc_id}/words:
+    get:
+      operationId: page_words
+      summary: A page's words as compact JSON
+      parameters:
+      - name: doc_id
+        in: path
+        required: true
+        description: 'A LoC page id: `{lccn}_{yyyy-mm-dd}_ed-{n}_seq-{n}`, with or without the `loc:`
+          prefix. Another source''s id is a 404, a malformed one a 400.'
+        schema:
+          type: string
+      - name: source
+        in: query
+        required: false
+        description: 'Whose text: `current` (what the served release holds for the page), `ours` (our
+          stored reading) or `loc` (LoC''s ALTO; a 422 on a replica without the packs).'
+        allowEmptyValue: true
+        schema:
+          type: string
+          pattern: ^(?:current|ours|loc)?$
+      - name: release
+        in: query
+        required: false
+        description: 'The index release (`index_version`) to answer for. Only the served one is held:
+          another is a 404.'
+        allowEmptyValue: true
         schema:
           type: string
       responses:
