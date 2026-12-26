@@ -19,8 +19,8 @@ http://:{$FRONT_PORT:8081} {
 	header @noindex X-Robots-Tag noindex
 
 	handle_path /usnmocr_download/* {
-		# Names are looked up in this directory alone: the unit shows the process no other
-		# part of the project, so a link out of it finds nothing. No listings.
+		# Caddy follows links out of this directory. The unit is what stops them: the process
+		# sees no other part of the host but /usr, so such a link finds nothing. No listings.
 		root * {$FRONT_DOWNLOAD_DIR:/srv/usnm-boinc/project/usnmocr/download}
 		@write not method GET HEAD
 		error @write 405
@@ -30,9 +30,16 @@ http://:{$FRONT_PORT:8081} {
 	}
 
 	handle {
+		# BOINC records this header as the client's address, word for word. The tunnel and the
+		# LAN listener have set it already, and Caddy would add its own loopback peer to it.
+		map {http.request.header.X-Forwarded-For} {client_address} {
+			"" {remote_host}
+			default {http.request.header.X-Forwarded-For}
+		}
 		reverse_proxy {$FRONT_BACKEND:127.0.0.1:80} {
 			# No lb_try_duration: Debian 12's Caddy (2.6.2) sends a POST again without its body, so
 			# a report would arrive empty. The client asks again itself.
+			header_up X-Forwarded-For {client_address}
 			transport http {
 				dial_timeout 3s
 			}

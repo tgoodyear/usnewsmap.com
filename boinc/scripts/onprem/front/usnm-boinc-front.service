@@ -4,21 +4,30 @@ Documentation=https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/se
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
+# Read by systemd on the host: inside the unit the directory is always a mount point.
+AssertPathIsMountPoint=/srv/usnm-boinc/project/usnmocr/download
 
 [Service]
 DynamicUser=yes
-ExecStartPre=/usr/bin/mountpoint -q /srv/usnm-boinc/project/usnmocr/download
-ExecStart=/usr/bin/caddy run --adapter caddyfile --config /etc/usnm-boinc/front/Caddyfile
+# Handed over by systemd, so the mode of /etc/usnm-boinc doesn't matter.
+LoadCredential=Caddyfile:/etc/usnm-boinc/front/Caddyfile
+ExecStart=/usr/bin/caddy run --adapter caddyfile --config %d/Caddyfile
 Restart=always
 RestartSec=2
 # A stop lets transfers finish first.
 KillSignal=SIGTERM
 TimeoutStopSec=600
 LimitNOFILE=65536
-Environment=XDG_DATA_HOME=/tmp XDG_CONFIG_HOME=/tmp
-# The process sees one directory of the project, read-only: a link out of it finds nothing.
-TemporaryFileSystem=/srv:ro
-BindReadOnlyPaths=/srv/usnm-boinc/project/usnmocr/download
+Environment=HOME=/tmp XDG_DATA_HOME=/tmp XDG_CONFIG_HOME=/tmp
+# Of the host's files the process sees /usr and the downloads, read-only: Caddy follows links,
+# and one that leads anywhere else finds nothing. Its root is an empty directory of its own;
+# TemporaryFileSystem=/ would do nothing here, since DynamicUser= mounts the host's root over it.
+RuntimeDirectory=usnm-boinc-front
+RootDirectory=/run/usnm-boinc-front
+MountAPIVFS=yes
+BindReadOnlyPaths=/usr -/lib -/lib64 /srv/usnm-boinc/project/usnmocr/download
+ProtectProc=invisible
+ProcSubset=pid
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

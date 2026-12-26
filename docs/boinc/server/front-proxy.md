@@ -27,7 +27,7 @@ Apache in the server container serves the downloads too, so replacing the contai
 In `boinc/scripts/onprem/front/`:
 
 - `Caddyfile`: listens on port 8081, loopback only. `FRONT_PORT`, `FRONT_BACKEND` and `FRONT_DOWNLOAD_DIR` are for the tests.
-- `usnm-boinc-front.service`: runs it without privileges. Of the project's files, the process sees only the download directory, read-only. The LAN listener has a Caddy of its own ([LAN access](onprem.md#lan-access-1357)), because a new certificate restarts that one.
+- `usnm-boinc-front.service`: runs it without privileges. Of the host's files, the process sees only `/usr` and the download directory, read-only, because Caddy follows links: one that leads out of the downloads finds nothing. The LAN listener has a Caddy of its own ([LAN access](onprem.md#lan-access-1357)), because a new certificate restarts that one.
 
 The tests, `boinc/scripts/onprem/test_front_proxy.py`, run the real Caddyfile in front of a stand-in for Apache. They need Debian's `caddy`, or its path in `CADDY`.
 
@@ -42,7 +42,7 @@ systemctl daemon-reload
 systemctl enable --now usnm-boinc-front.service
 ```
 
-Then compare a download through port 8081 with the file on disk, and fetch the front page through it.
+Then compare a download through port 8081 with the file on disk, and fetch the front page through it. Check too that a link out of the download directory, such as one to `/etc/hostname`, gets a 404, and remove it again.
 
 ## Moving traffic
 
@@ -51,4 +51,6 @@ Each step needs the maintainer's yes and is undone by setting the old address ag
 1. The LAN listener: `reverse_proxy localhost:8081` in its Caddyfile, then reload it. Watch the project's own computers download, upload and report.
 2. The tunnel: the address behind `boinc.usnewsmap.com` from `http://localhost:80` to `http://localhost:8081`.
 
-Restarting the front door itself still cuts downloads that take longer than its stop allows (ten minutes), so change it seldom.
+## Restarting it
+
+Every change of the configuration needs a restart, because Caddy's admin interface is off. A restart is an outage: Caddy stops listening at once, then waits up to ten minutes for the transfers under way, and only then does the new one start. Until then every new download, scheduler request and upload fails to connect, and the client tries again later. A transfer that takes longer than the ten minutes is cut. So change it seldom, and when few downloads are under way.

@@ -132,7 +132,10 @@ class FrontProxyTests(unittest.TestCase):
         method, path, sent, headers = backend.seen[-1]
         self.assertEqual((method, path, sent == body), ("POST", UPLOAD, True))
         self.assertEqual(headers["Host"], "boinc.example")
-        self.assertTrue(headers["X-Forwarded-For"].startswith("192.0.2.7"))
+        # BOINC records it word for word as the client's address.
+        self.assertEqual(headers["X-Forwarded-For"], "192.0.2.7")
+        self.ask("GET", "/")
+        self.assertEqual(backend.seen[-1][3]["X-Forwarded-For"], "127.0.0.1")
         self.assertIsNone(self.ask("GET", "/")[1]["X-Robots-Tag"])
         self.assertEqual(self.ask("GET", "/home.php")[1]["X-Robots-Tag"], "noindex")
 
@@ -143,10 +146,16 @@ class FrontProxyTests(unittest.TestCase):
             self.assertEqual((got, body[:8]), (status, b"backend:"))
 
     def test_a_request_is_sent_once_and_never_without_its_body(self):
-        for _ in range(3):
-            self.ask("POST", SCHEDULER, b"<scheduler_request/>")
+        # The backend comes up while a held request would still be tried again.
+        replies = []
+        asked = threading.Thread(
+            target=lambda: replies.append(self.ask("POST", SCHEDULER, b"<scheduler_request/>")))
+        asked.start()
+        time.sleep(0.1)
         backend = self.backend()
-        time.sleep(1)
+        asked.join()
+        time.sleep(0.5)
+        self.assertIn(b"<project_is_down/>", replies[0][2])
         self.assertEqual(backend.seen, [])
         self.assertEqual(self.ask("POST", SCHEDULER, b"<scheduler_request/>")[0], 200)
         self.assertEqual([seen[2] for seen in backend.seen], [b"<scheduler_request/>"])
