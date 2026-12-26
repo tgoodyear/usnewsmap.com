@@ -13,6 +13,7 @@ override_resource {
 
 # A documentation address (RFC 5737), not the real one.
 variables {
+  account_id     = "c0ffee00c0ffee00c0ffee00c0ffee00"
   home_egress_ip = "192.0.2.10"
 }
 
@@ -54,6 +55,20 @@ run "rules_from_files" {
   assert {
     condition     = cloudflare_zone_tracing.usnewsmap.enabled == false
     error_message = "Request tracing stays off."
+  }
+
+  assert {
+    condition = (
+      cloudflare_ai_search_instance.site.source_params.web_crawler.parse_type == "sitemap" &&
+      tolist(cloudflare_ai_search_instance.site.source_params.web_crawler.parse_options.specific_sitemaps) ==
+      tolist(["https://usnewsmap.com/sitemap.xml"])
+    )
+    error_message = "Search for Agents reads only the pages in sitemap.xml."
+  }
+
+  assert {
+    condition     = cloudflare_ai_search_instance.site.cache == false
+    error_message = "AI Search doesn't cache visitors' questions."
   }
 }
 

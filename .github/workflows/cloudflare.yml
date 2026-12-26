@@ -1,7 +1,7 @@
 name: cloudflare
 
 # Terraform for the usnewsmap.com zone's settings that the Worker deploys don't own (infra/cloudflare): Cache
-# Rules, Configuration Rules and request tracing. Tunnels are home-infra's. Pull requests are
+# Rules, Configuration Rules, request tracing and Search for Agents. Tunnels are home-infra's. Pull requests are
 # checked offline (format, validate, tests with the provider mocked). Pushes to main, a daily run and a run by
 # hand plan against Cloudflare and apply. The daily run puts back anything changed in the dashboard.
 on:
@@ -9,12 +9,14 @@ on:
     paths:
       - infra/cloudflare/**
       - scripts/onprem/serving/*.json
+      - scripts/ci/link-search-for-agents.sh
       - .github/workflows/cloudflare.yml
   push:
     branches: [main]
     paths:
       - infra/cloudflare/**
       - scripts/onprem/serving/*.json
+      - scripts/ci/link-search-for-agents.sh
       - .github/workflows/cloudflare.yml
   schedule:
     - cron: "41 13 * * *"
@@ -112,6 +114,7 @@ jobs:
             echo "AWS_ACCESS_KEY_ID=$token_id"
             echo "AWS_SECRET_ACCESS_KEY=$secret"
             echo "TF_VAR_home_egress_ip=$home_ip"
+            echo "TF_VAR_account_id=$account"
           } >> "$GITHUB_ENV"
           printf 'endpoints = { s3 = "https://%s.r2.cloudflarestorage.com" }\n' "$account" > backend.hcl
       - run: terraform fmt -check -recursive
@@ -141,3 +144,10 @@ jobs:
       - name: Apply
         if: steps.head.outputs.current == 'true'
         run: terraform apply -input=false tfplan
+      # The provider can't set which hostname the AI Search instance answers (search-for-agents.tf).
+      - name: Link Search for Agents to the site
+        if: steps.head.outputs.current == 'true'
+        run: |
+          instance=$(terraform output -raw search_for_agents_instance)
+          ../../scripts/ci/link-search-for-agents.sh --instance "$instance" \
+            --zone-id "${instance#search-for-agents-}" --hostname usnewsmap.com

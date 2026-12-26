@@ -6,6 +6,8 @@
   the Cloudflare/Azure cutover.
 - **Amendment 2026-11-30 (maintainer):** a Terraform token for the zone's
   rulesets and tracing, read by CI from Key Vault (item 6).
+- **Amendment 2026-12-25:** the Terraform token can also edit zone settings and AI
+  Search, for Search for Agents (item 6).
 - **Date:** 2026-10
 - **Relates to:** ADR-0009, ADR-0023; #942, #955; `docs/boinc/server/onprem.md`
 
@@ -59,8 +61,10 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
 
 6. **The Terraform token** `usnm-terraform` (added 30 November 2026), for
    [`infra/cloudflare`](../../../infra/cloudflare/README.md). It has Cache Rules Edit, Config Rules
-   Edit, Zone Settings Read and Zone Observability Edit on `usnewsmap.com`, and object read and
-   write on the R2 bucket `usnm-tfstate` only. It has no tunnel permission: Cloudflare Tunnel Edit
+   Edit, Zone Settings Edit and Zone Observability Edit on `usnewsmap.com`, AI Search Edit on the
+   account, and object read and write on the R2 bucket `usnm-tfstate` only. The settings and AI
+   Search permissions are for Search for Agents (25 December 2026); before that it could only read
+   zone settings. It has no tunnel permission: Cloudflare Tunnel Edit
    is account-wide, and a holder could point any tunnel's connector at any address it can reach
    on the home network. Tunnel ingress stays with the operator token (item 3), in home-infra's
    `scripts/lab/apply-tunnel-ingress.sh`. Like the DNS-01
@@ -69,7 +73,8 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
    and the production CI identity has Secrets User on those two secrets alone
    (`infra/modules/edge-worker-ci.bicep`). The `cloudflare` workflow reads them only in its `prod`
    job on main; pull requests run without them. A leaked token could change the site's cache and
-   configuration rules until the next daily apply puts them back. `scripts/ci/no-shared-keys.sh`
+   configuration rules until the next daily apply puts them back, and any zone setting, such as the
+   TLS mode, which nothing puts back but Search for Agents' own. `scripts/ci/no-shared-keys.sh`
    allows exactly the two lines that name it. The home network's address, which one Configuration Rule
    names, is kept out of the public repository the same way: it is the secret `usnm-prod-home-egress-ip`
    in the same vault, read by the same identity, and Terraform takes it as a variable.
