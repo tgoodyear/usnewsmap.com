@@ -97,6 +97,12 @@
             <period>1 hour</period>
             <output>update_stats.out</output>
         </task>
+        <!-- New accounts are in the statistics export unless they opt out (docs/boinc/design.md). -->
+        <task>
+            <cmd>run_in_ops ./usnm_stats_consent.php</cmd>
+            <period>1 hour</period>
+            <output>usnm_stats_consent.out</output>
+        </task>
         <task>
             <cmd>run_in_ops ./update_uotd.php</cmd>
             <period>1 days</period>
