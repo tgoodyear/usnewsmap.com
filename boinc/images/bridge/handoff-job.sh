@@ -35,6 +35,8 @@
 #                         (line-boxes/ghn/<doc id>/boxes.jsonl) in place of LoC's ALTO
 #                         (usnm-boinc export --line-read --line-boxes); one export is all GHN
 #                         pages or none
+#                         A Penn State batch (HANDOFF_BATCH=psu_..., #1592, from usnm-boinc
+#                         psu-stage) takes its scans and manifest from the staging tree too
 #                         [HANDOFF_LINE_WORDS=1] with HANDOFF_LINE_READ: read each word in its
 #                         script (#1666; usnm-boinc export --line-words)
 #                         [HANDOFF_COLUMN_CUT=1] page jobs that read each page in column strips
@@ -499,6 +501,14 @@ case "${HANDOFF_STEP:-}" in
       [[ $HANDOFF_TIMEOUT_SECS =~ ^[1-9][0-9]{0,3}$ ]] && [ "$HANDOFF_TIMEOUT_SECS" -le 3600 ] ||
         fail "HANDOFF_TIMEOUT_SECS is the jobs' page deadline, 1 to 3600 seconds"
     fi
+    psu=false
+    case ${HANDOFF_BATCH:-} in
+      psu_?*)
+        [ "${HANDOFF_LOCAL_SCANS:-}" = 1 ] && [ -n "${HANDOFF_SCANS:-}" ] ||
+          fail "a Penn State batch's pages are staged on the BOINC host: HANDOFF_SCANS, on-prem"
+        [[ $HANDOFF_PLAN =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || fail "HANDOFF_PLAN is letters, digits, - and _"
+        psu=true ;;
+    esac
     # On the BOINC host (#1116) the scans the controller pushed are mounted at /scans: export
     # reads them there, and the jobs' pages (the scans themselves) don't go back up.
     scans_dir="$work/scans"
@@ -548,8 +558,8 @@ case "${HANDOFF_STEP:-}" in
         done
       fi
       # A queue-fed export builds its jobs from the claims, not the manifest (#1115). A line
-      # export's manifest was staged with its pages.
-      if [ -n "${HANDOFF_LINE_READ:-}" ]; then
+      # export's manifest was staged with its pages, and so was a Penn State batch's (#1592).
+      if [ -n "${HANDOFF_LINE_READ:-}" ] || $psu; then
         staged="$local_scans/manifests/$HANDOFF_MANIFEST"
         [ -f "$staged" ] && [ ! -L "$staged" ] || fail "no manifests/$HANDOFF_MANIFEST among the files staged on this host"
         mkdir -p "$(dirname "$work/manifests/$HANDOFF_MANIFEST")"
@@ -658,9 +668,47 @@ case "${HANDOFF_STEP:-}" in
       while IFS= read -r f; do touched+=("jobs/$(basename "$(dirname "$f")")"); done \
         < <(find "$root/jobs" -mindepth 2 -maxdepth 2 -name record.json -newer "$stamp")
     fi
-    if [ "$scans_dir" = "$local_scans" ]; then
-      # The page is the pushed scan, which the bridge's submit reads on this host.
+    if [ "$scans_dir" = "$local_scans" ] && ! $psu; then
+      # The page is the pushed scan, which the bridge's submit reads on this host. A Penn State
+      # job keeps its own copy: its staged scan may be replaced or pruned before the submit.
       for d in ${touched[@]+"${touched[@]}"}; do rm -f "$root/$d/page"; done
+    fi
+    if $psu; then
+      # A Penn State export run again without HANDOFF_JOBS builds the same job ids with new
+      # times. Its first records may be submitted already, so they are never written over.
+      # Other settings (a page deadline, an engine image) build another id for the same page,
+      # so each page's job is also written down, under psu-pages/<plan>/<page>.
+      again=()
+      IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
+      for d in ${touched[@]+"${touched[@]}"}; do
+        id=${d#jobs/}
+        [[ ,${HANDOFF_JOBS:-}, != *",$id,"* ]] || continue
+        doc=""
+        for page in "${pages[@]}"; do
+          ! grep -qF -- "\"$page\"" "$root/$d/record.json" || doc=${page//\//_}
+        done
+        [ -n "$doc" ] || fail "job $id is for none of HANDOFF_PAGES; nothing was written back"
+        usnm-boinc handoff get --from-url "$HANDOFF_URL" --prefix "psu-pages/$HANDOFF_PLAN/$doc" \
+          --to "$work/owners/$doc" || fail "looking for the job of $doc failed; nothing was written back"
+        if [ -f "$work/owners/$doc/job" ]; then
+          owner=$(< "$work/owners/$doc/job")
+          [ "$owner" = "$id" ] ||
+            fail "plan $HANDOFF_PLAN has job $owner for $doc already, so nothing was written back; run it again with that job's settings"
+        fi
+        mkdir -p "$work/owned/$doc"
+        printf '%s\n' "$id" > "$work/owned/$doc/job"
+        usnm-boinc handoff get --from-url "$HANDOFF_URL" --prefix "dispatch/jobs/$id" \
+          --to "$work/earlier/$id" || fail "looking for an earlier record of job $id failed; nothing was written back"
+        [ ! -f "$work/earlier/$id/record.json" ] || again+=("$id")
+      done
+      if [ "${#again[@]}" -gt 0 ]; then
+        fail "exported already, so nothing was written back; to go on, add HANDOFF_JOBS=$(IFS=,; echo "${again[*]}")"
+      fi
+      # Before the records: an export that stops between the two can only be run again as it was.
+      if [ -d "$work/owned" ]; then
+        usnm-boinc handoff put --from "$work/owned" --to-url "$HANDOFF_URL" \
+          --prefix "psu-pages/$HANDOFF_PLAN" || fail "writing down each page's job failed; run the same export again"
+      fi
     fi
     put_back ${touched[@]+"${touched[@]}"}
     exit "$rc" ;;

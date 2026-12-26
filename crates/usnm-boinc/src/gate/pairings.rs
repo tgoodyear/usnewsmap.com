@@ -37,9 +37,10 @@ const MAX_ROWS: usize = 300;
 const STDERR_TAIL: usize = 8192;
 
 /// Every kind [`kind`] gives.
-const KINDS: [&str; 12] = [
+const KINDS: [&str; 13] = [
     "page",
     "page-score",
+    "page-psu",
     "retry",
     "bundle",
     "page-column-cut",

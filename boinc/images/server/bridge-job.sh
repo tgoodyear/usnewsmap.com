@@ -140,6 +140,8 @@
 #                               A line job (#1621) needs LINE_APP_VERSION=<version_num>, the
 #                               docker_lines usnm_ocr version, and takes LINE_TARGET_HOST=<id>
 #                               to send it to one calibrated host; it goes in batch 1621.
+#                               A Penn State page (#1592) needs LINE_APP_VERSION too: a version
+#                               whose worker takes that site's scans.
 #                               A controller-side retry's child (#1938) takes RETRY_TARGET_HOST=<id>,
 #                               one of the hosts its journal names; usnm-boinc checks it against
 #                               $SHARE_DIR/gold/trust.json for the child's image.
@@ -970,8 +972,9 @@ submit_ocr_job() {
   fi
   # A line job (#1621) is pinned to LINE_APP_VERSION, a docker_lines usnm_ocr version, and may
   # be targeted at one calibrated host with LINE_TARGET_HOST; usnm-boinc puts it in batch 1621.
+  # A Penn State page's job (#1592) is pinned the same way, without the target or the batch.
   if [ -n "${LINE_APP_VERSION:-}" ]; then
-    [[ $LINE_APP_VERSION =~ ^[1-9][0-9]{0,8}$ ]] || fail "LINE_APP_VERSION is the docker_lines usnm_ocr version_num"
+    [[ $LINE_APP_VERSION =~ ^[1-9][0-9]{0,8}$ ]] || fail "LINE_APP_VERSION is a usnm_ocr version_num"
     native_args+=(--app-version-num "$LINE_APP_VERSION")
   fi
   if [ -n "${LINE_TARGET_HOST:-}" ]; then

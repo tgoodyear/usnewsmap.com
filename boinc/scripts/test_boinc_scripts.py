@@ -2183,6 +2183,89 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertIn(message, r.stderr)
                 self.assertFalse([c for c in self.calls() if c.startswith("export ")])
 
+    def test_handoff_penn_state_export_reads_the_staged_pages_and_manifest(self):
+        # #1592: these scans and their manifest are only in the staging tree.
+        mount = os.path.join(self.tmp, "scans-mount")
+        scan = "keep/psu_pst_test/sn83031981/1900-01-01/1/1.jp2"
+        manifest = "psu-a/manifest.parquet"
+        for rel, body in ((scan, "jp2"), (scan + ".json", "{}"), ("manifests/" + manifest, "PAR1")):
+            os.makedirs(os.path.dirname(os.path.join(mount, rel)), exist_ok=True)
+            Path(mount, rel).write_text(body)
+        self.stub(self.COPY_STUB + "\n" +
+                  'if [ "$1" = export ]; then\n'
+                  '  for ((i = 1; i <= $#; i++)); do\n'
+                  '    [ "${!i}" = --manifest ] && j=$((i + 1)) && cat "${!j}" >> "$STUB_LOG"\n'
+                  '  done\n'
+                  '  echo >> "$STUB_LOG"\n'
+                  'fi')
+        psu = dict(HANDOFF_MANIFEST=manifest, HANDOFF_PAGES="sn83031981/1900-01-01/ed-1/seq-1",
+                   HANDOFF_BATCH="psu_pst_test", HANDOFF_SCANS=scan, HANDOFF_PLAN="psu-test",
+                   ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_LOCAL_SCANS="1",
+                   USNM_HANDOFF_SCANS_MOUNT=mount)
+        r = self.handoff("export", **psu)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertFalse([c for c in calls if c.startswith("handoff get")], calls)
+        (export,) = [c for c in calls if c.startswith("export ")]
+        self.assertIn("--batch psu_pst_test ", export)
+        self.assertNotIn("--line-read", export)
+        self.assertIn("PAR1", calls)
+        os.remove(self.log)
+        r = self.handoff("export", **{**psu, "HANDOFF_LOCAL_SCANS": ""})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("staged on the BOINC host", r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("export ")])
+
+    def test_handoff_penn_state_export_never_writes_over_an_earlier_record(self):
+        # #1592: the same export again makes the same job ids, whose jobs may be submitted.
+        mount, job = os.path.join(self.tmp, "scans-mount"), "b" * 64
+        scan, manifest = "keep/psu_pst_test/sn83031981/1900-01-01/1/1.jp2", "psu-a/manifest.parquet"
+        for rel in (scan, scan + ".json", "manifests/" + manifest):
+            os.makedirs(os.path.dirname(os.path.join(mount, rel)), exist_ok=True)
+            Path(mount, rel).write_text("{}")
+        export = ('if [ "$1" = export ]; then root=""\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
+                  f'  mkdir -p "$root/jobs/{job}"\n'
+                  f'  echo \'{{"page":"sn83031981/1900-01-01/ed-1/seq-1"}}\' > "$root/jobs/{job}/record.json"\n'
+                  f'  echo jp2 > "$root/jobs/{job}/page"\n'
+                  'fi\n')
+        to = 'to=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --to ] && j=$((i + 1)) && to=${!j}; done\n'
+        there = '[[ "$1 $2 $*" != "handoff get "*dispatch/jobs/* ]] || { mkdir -p "$to" && echo "{}" > "$to/record.json"; }\n'
+        get_file = '[ "$1 $2" != "handoff get-file" ] || { mkdir -p "$(dirname "$to")" && echo "{}" > "$to"; }\n'
+        psu = dict(HANDOFF_MANIFEST=manifest, HANDOFF_PAGES="sn83031981/1900-01-01/ed-1/seq-1",
+                   HANDOFF_BATCH="psu_pst_test", HANDOFF_SCANS=scan, HANDOFF_PLAN="psu-test",
+                   ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_LOCAL_SCANS="1",
+                   USNM_HANDOFF_SCANS_MOUNT=mount)
+        down = '[ "$1 $2" != "handoff get" ] || exit 1\n'
+
+        def owner(who):
+            return ('[[ "$1 $2 $*" != "handoff get "*psu-pages/psu-test/sn83031981_1900-01-01_ed-1_seq-1* ]] || '
+                    f'{{ mkdir -p "$to" && echo {who} > "$to/job"; }}\n')
+        # What goes back: the job keeps its own page, since the staged scan can be pruned.
+        sent = ('from=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --from ] && j=$((i + 1)) && from=${!j}; done\n'
+                '[ "$1 $2" != "handoff put" ] || (cd "$from" && find . -type f | sort >> "$STUB_LOG")\n')
+        for body, extra, code, puts in ((sent + export, {}, 0, 2), (to + there + export, {}, 1, 0),
+                                        # Its page's job, written down by an export that stopped.
+                                        (to + owner(job) + export, {}, 0, 2),
+                                        # Another job of the page: other settings make another id.
+                                        (to + owner("c" * 64) + export, {}, 1, 0),
+                                        (down + export, {}, 1, 0),
+                                        (to + there + get_file + export, {"HANDOFF_JOBS": job}, 0, 1)):
+            with self.subTest(code=code, extra=extra, body=body):
+                self.stub(body)
+                r = self.handoff("export", **{**psu, **extra})
+                self.assertEqual(r.returncode, code, r.stderr)
+                self.assertEqual(len([c for c in self.calls() if c.startswith("handoff put")]), puts)
+                if body == to + there + export:
+                    self.assertIn("HANDOFF_JOBS=" + job, r.stderr)
+                if body == sent + export:
+                    calls = self.calls()
+                    self.assertIn("./page", calls)
+                    self.assertIn("./sn83031981_1900-01-01_ed-1_seq-1/job", calls)
+                if body == to + owner("c" * 64) + export:
+                    self.assertIn("has job " + "c" * 64, r.stderr)
+                os.remove(self.log)
+
     def test_handoff_ghn_line_export_reads_the_staged_boxes(self):
         # #1622: a GHN page, by its wire key, takes its line boxes from the staging tree.
         mount = os.path.join(self.tmp, "scans-mount")

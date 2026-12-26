@@ -34,7 +34,7 @@ To turn it off, remove the lines. Records written in the meantime keep the field
 
 CI gives each released worker a new job of each kind it is sent ([New jobs in released workers](../apps/app-release.md#new-jobs-in-released-workers-2600)), from the list in `boinc/project/served-ocr-workers.json`. With `USNM_REFUSE_UNTESTED_KINDS=1` a submit works out the job's kind and refuses it when the list does not have that kind for the job's worker version. A job with no pinned version could go to any page worker, so every page worker listed must have its kind. The check knows only the list, not what is registered in BOINC: a version must be on the list before it is released, and stay on it until it can no longer be sent.
 
-The kinds are `page`, `page-score` (a score whose exact and legacy readings give two ids), `retry`, `bundle`, `page-column-cut`, `retry-column-cut`, `bundle-column-cut`, `lines`, `lines-ghn`, `lines-words` and `lines-retry`. The language, model profile and time limit of a job are not part of its kind.
+The kinds are `page`, `page-score` (a score whose exact and legacy readings give two ids), `page-psu` (a Penn State scan, #1592), `retry`, `bundle`, `page-column-cut`, `retry-column-cut`, `bundle-column-cut`, `lines`, `lines-ghn`, `lines-words` and `lines-retry`. The language, model profile and time limit of a job are not part of its kind.
 
 A refused job:
 

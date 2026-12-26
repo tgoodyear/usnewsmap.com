@@ -56,6 +56,9 @@ enum Commands {
     /// ALTO: scans under their wire keys, the line finder's boxes and a prefetch manifest,
     /// checked against the GHN page list, for the BOINC host.
     LineStageGhn(job::LineStageGhnArgs),
+    /// Stage one export of Penn State pages (#1592) from the scan store: scans with sidecars and
+    /// a prefetch manifest, checked against the batch's scan catalog, for the BOINC host.
+    PsuStage(job::PsuStageArgs),
     /// Reconcile an uncertain submission after checking the server for its workunit name.
     Reconcile(job::ReconcileArgs),
     /// Read stock batch_collect_assimilator's spool and publish native ALTO/Parquet: one job
@@ -162,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::LinePages(args) => job::line_pages(args),
         Commands::LineStage(args) => job::line_stage(args),
         Commands::LineStageGhn(args) => job::line_stage_ghn(args),
+        Commands::PsuStage(args) => job::psu_stage(args),
         Commands::LineCrops(args) => job::line_crops(args).await,
         Commands::Reconcile(args) => job::reconcile(args),
         Commands::Collect(args) => job::collect(args).await,

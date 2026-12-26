@@ -7159,6 +7159,152 @@ async fn a_ghn_page_is_read_from_the_finders_boxes_and_held_under_its_ghn_id() {
     assert_eq!(report[0].line_merge.rule, "line-assemble-v1");
 }
 
+const PSU_BATCH: &str = "psu_pst_test";
+
+impl Fixture {
+    /// The fixture page as a Penn State page (#1592): a `psu_` batch, a scan on Penn State's
+    /// site, and a title that isn't published, so its manifest row names the language.
+    fn psu(&mut self) {
+        let key: PageKey = "sn99999999/1900-01-01/ed-1/seq-1".parse().unwrap();
+        let base = prefetch::decode(bytes::Bytes::from(
+            std::fs::read(&self.options.manifest).unwrap(),
+        ))
+        .unwrap()
+        .remove(0);
+        let old = scan_path(
+            &self.options.scans,
+            &base,
+            ImageSize::Full,
+            ScanFormat::Jpeg,
+        );
+        let scan = std::fs::read(&old).unwrap();
+        let row = ManifestRow::new(&key, PSU_BATCH, 2, Some("eng".into()), "mixed", 0.0);
+        let path = scan_path(&self.options.scans, &row, ImageSize::Full, ScanFormat::Jpeg);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &scan).unwrap();
+        let mut side: Sidecar =
+            serde_json::from_slice(&std::fs::read(sidecar_path(&old)).unwrap()).unwrap();
+        side.doc_id = key.doc_id();
+        side.batch = PSU_BATCH.into();
+        side.batch_version = 2;
+        side.loc_url = format!(
+            "{}batch_pst_test_ver02/data/sn99999999/1900010101/0001.jp2",
+            boinc::PSU_SCAN_ROOT
+        );
+        side.iiif_base = side.loc_url.clone();
+        std::fs::write(sidecar_path(&path), serde_json::to_vec(&side).unwrap()).unwrap();
+        std::fs::write(&self.options.manifest, prefetch::encode(&[row]).unwrap()).unwrap();
+        std::fs::write(&self.options.pages, key.to_string()).unwrap();
+        self.options.batch = PSU_BATCH.into();
+    }
+    async fn try_export(&self) -> anyhow::Result<Vec<String>> {
+        usnm_boinc::export(
+            &self.options,
+            &self.state,
+            self.stores.curated.as_ref(),
+            self.stores.reference.as_ref(),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_penn_state_page_is_exported_without_a_ledger_row_and_held() {
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    let id = fx.export().await;
+    assert_eq!(fx.export().await, id);
+    let record = usnm_boinc::load(&fx.options.root, &id).unwrap();
+    assert_eq!(record.stage, Stage::Reserved);
+    assert_eq!(record.job.message.batch, PSU_BATCH);
+    assert_eq!(record.job.message.language, "eng");
+    assert!(record.job.scan.url.starts_with(boinc::PSU_SCAN_ROOT));
+    assert_eq!(
+        usnm_boinc::gate::kind(&record.job, false).unwrap(),
+        "page-psu"
+    );
+    // Nothing in the search pipeline names the page.
+    let doc = record.job.message.key().unwrap().doc_id();
+    let ledger = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(ledger.outstanding(&doc).is_none());
+    // Its checked result is kept beside the job and goes nowhere else.
+    let files = fx.result(&id);
+    fx.import(&id, &files).await.unwrap();
+    let held = Some(format!(
+        "Penn State page {doc} of {PSU_BATCH} is not ingested yet (#1592)"
+    ));
+    assert_eq!(usnm_boinc::load(&fx.options.root, &id).unwrap().held, held);
+    let accepted = fx.options.root.join("jobs").join(&id).join("accepted");
+    assert_eq!(
+        std::fs::read(accepted.join("text.txt")).unwrap(),
+        b"HELLO WORLD"
+    );
+    assert!(accepted.join("layout.xml").exists() && accepted.join("result.json").exists());
+    assert!(fx.stores.out.list("pages").await.unwrap().is_empty());
+    assert!(fx.stores.out.list("alto").await.unwrap().is_empty());
+    // A second import of the held page changes nothing.
+    fx.import(&id, &files).await.unwrap();
+    assert_eq!(usnm_boinc::load(&fx.options.root, &id).unwrap().held, held);
+}
+
+#[tokio::test]
+async fn a_penn_state_page_is_only_a_pinned_whole_page_job() {
+    // Submission needs the version whose worker takes the scan, and leaves the job as it was.
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    let id = fx.export().await;
+    let project = fx.tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let err = usnm_boinc::submit::submit(&fx.options.root, &project, &id)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("--app-version-num"), "{err:#}");
+    assert_eq!(
+        usnm_boinc::load(&fx.options.root, &id).unwrap().stage,
+        Stage::Reserved
+    );
+    // Only whole pages of an explicit cohort are exported.
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    fx.options.column_cut = true;
+    let err = fx.try_export().await.unwrap_err();
+    assert!(err.to_string().contains("whole pages"), "{err:#}");
+    // A LoC batch still needs its title published.
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    let psu_row = prefetch::decode(bytes::Bytes::from(
+        std::fs::read(&fx.options.manifest).unwrap(),
+    ))
+    .unwrap()
+    .remove(0);
+    let psu_scan = scan_path(
+        &fx.options.scans,
+        &psu_row,
+        ImageSize::Full,
+        ScanFormat::Jpeg,
+    );
+    let mut row = prefetch::decode(bytes::Bytes::from(
+        std::fs::read(&fx.options.manifest).unwrap(),
+    ))
+    .unwrap()
+    .remove(0);
+    row.batch = "test_pilot".into();
+    let scan = scan_path(&fx.options.scans, &row, ImageSize::Full, ScanFormat::Jpeg);
+    std::fs::write(&fx.options.manifest, prefetch::encode(&[row]).unwrap()).unwrap();
+    std::fs::create_dir_all(scan.parent().unwrap()).unwrap();
+    std::fs::copy(&psu_scan, &scan).unwrap();
+    let mut side: Sidecar =
+        serde_json::from_slice(&std::fs::read(sidecar_path(&psu_scan)).unwrap()).unwrap();
+    side.batch = "test_pilot".into();
+    std::fs::write(sidecar_path(&scan), serde_json::to_vec(&side).unwrap()).unwrap();
+    fx.options.batch = "test_pilot".into();
+    let err = fx.try_export().await.unwrap_err();
+    assert!(
+        err.to_string().contains("title is not published"),
+        "{err:#}"
+    );
+}
+
 #[tokio::test]
 async fn a_ghn_export_refuses_loc_pages_pages_loc_holds_and_skips_held_pages() {
     // A page held by the merged-lines check is passed over.

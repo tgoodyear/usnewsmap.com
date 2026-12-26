@@ -495,6 +495,10 @@ async fn submit_unit(
                 record.job.lines.is_none() && record.bundle.is_none(),
                 "line jobs and bundles are container work, never {NATIVE_APP} units"
             );
+            ensure!(
+                !crate::is_psu(&record.job),
+                "a Penn State page is container work, never a {NATIVE_APP} unit"
+            );
             if let Some(reason) = trust.refuse_native_job(&record.job, Some(host), builds) {
                 anyhow::bail!("trust refuses host {host} for this {NATIVE_APP} job: {reason}");
             }
@@ -518,6 +522,11 @@ async fn submit_unit(
     ensure!(
         record.job.lines.is_none() || is_retry || pin.is_some(),
         "a line job needs --app-version-num, the usnm_ocr version whose worker reads line jobs"
+    );
+    // Workers built before #2708 refuse the page's scan URL.
+    ensure!(
+        !crate::is_psu(&record.job) || pin.is_some(),
+        "a Penn State page needs --app-version-num, a usnm_ocr version whose worker takes its scan"
     );
     // A controller-side retry's child that goes to one host never gets a replacement result
     // either, so its first error must fail the workunit for good (#1919, #1938).

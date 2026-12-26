@@ -384,6 +384,9 @@ fn skip_reason(record: &Record) -> Option<&'static str> {
         Some("bundled or unbundled")
     } else if record.job.lines.is_some() {
         Some("a line job")
+    } else if crate::is_psu(&record.job) {
+        // Only a worker from #2708 on takes its scan (#1592), and this path pins no version.
+        Some("a Penn State page (#1592)")
     } else if !matches!(record.job.exact_only(), Ok(false)) {
         // Its id hashes the exact score (#2600): a worker built before #2574 refuses it.
         Some("exact-only (#2600)")
@@ -1616,6 +1619,10 @@ mod tests {
             lines: vec![],
         });
         assert_eq!(skip_reason(&r), Some("a line job"));
+        // A Penn State page (#1592) needs a pinned version.
+        let mut r = record(page, 1, |_| {});
+        r.job.message.batch = "psu_pst_test".into();
+        assert_eq!(skip_reason(&r), Some("a Penn State page (#1592)"));
         // An exact-only id (#2600) is refused by the workers, so it is never sent.
         let mut r = record(page, 1, |_| {});
         r.job.message.score = Some(0.235_294_117_647_058_82);

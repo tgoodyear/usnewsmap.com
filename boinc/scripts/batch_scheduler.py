@@ -3078,6 +3078,18 @@ def deadline_retried(page, roots, deadline_retries):
     return [chain[-1]]
 
 
+PSU_BATCH_PREFIX = "psu_"
+
+
+def of_another_source(config, record):
+    """Whether another plan's journal `record` reads a Penn State scan (#1592) for a plan whose
+    own pages are LoC's. The two can share a page key, but not a scan, and a Penn State result is
+    always held: it neither owns nor settles the LoC page. A plan of one Penn State batch still
+    conflicts with another plan's journal of its page."""
+    return (str(record["job"]["message"].get("batch", "")).startswith(PSU_BATCH_PREFIX)
+            and not str(config.get("batch") or "").startswith(PSU_BATCH_PREFIX))
+
+
 def rereads_past(config, record):
     """Whether this plan reads past another plan's journal `record` (#2122): the page is on
     this plan's re-read list, and that journal read it without the cut and is settled for good:
@@ -3103,7 +3115,7 @@ def reread_past_jobs(config, records, deadline_retries=None):
     deadline_retried reads it). A plan missing from `deadline_retries` was not inspected, so
     its deadline retries aren't followed. Anything else is judged as it stands. Ownership
     (`owned_records`), the tick's export filter and archive_history's collisions all use this
-    set."""
+    set. A Penn State journal (`of_another_source`) is always read past."""
     listed = config.get("reread_pages", ())
     foreign = [record for record in records if record["plan"] != config["plan"]
                and record["job"]["message"]["page"] in listed]
@@ -3144,7 +3156,8 @@ def reread_past_jobs(config, records, deadline_retries=None):
                     if other is not current]
         return matching[0] if len(matching) == 1 else False
 
-    past = set()
+    past = {(record["plan"], record["job"]["id"]) for record in records
+            if record["plan"] != config["plan"] and of_another_source(config, record)}
     for record in foreign:
         if record["job"].get("engine", {}).get("column_cut") is True:
             continue

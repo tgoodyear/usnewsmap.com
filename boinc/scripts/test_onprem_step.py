@@ -337,6 +337,32 @@ class OnpremStep(unittest.TestCase):
         return subprocess.run(["bash", str(SCRIPT), "--from-ssh"], env=env, input=buf.getvalue(),
                               capture_output=True, timeout=60)
 
+    def test_scans_receive_keeps_a_staged_penn_state_scan(self):
+        # #1592: another version of a batch has the same path, and a job may still need the first.
+        with tempfile.TemporaryDirectory() as d:
+            stage = os.path.join(d, "stage")
+            for batch, replaced in (("psu_pst_test", False), ("nbu_gage", True)):
+                scan = f"keep/{batch}/sn1/1890-05-03/1/7.jp2"
+                first = [(scan, b"one"), (scan + ".json", b"{1}")]
+                for _ in range(2):
+                    done = self.receive(first, stage)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                for name, data in first:
+                    with self.subTest(name=name):
+                        done = self.receive([(name, b"two")], stage)
+                        self.assertEqual(done.returncode == 0, replaced, done.stderr)
+                        self.assertEqual(b"staged already with other content" in done.stderr, not replaced)
+                        self.assertEqual(Path(stage, name).read_bytes(), b"two" if replaced else data)
+            # One that is due for the prune is replaced before any prune has removed it.
+            scan = "keep/psu_pst_test/sn1/1890-05-03/1/7.jp2"
+            for days, replaced in ((3, False), (5, True)):
+                with self.subTest(days=days):
+                    old = time.time() - days * 86400
+                    os.utime(Path(stage, scan), (old, old))
+                    done = self.receive([(scan, b"two")], stage)
+                    self.assertEqual(done.returncode == 0, replaced, done.stderr)
+                    self.assertEqual(Path(stage, scan).read_bytes(), b"two" if replaced else b"one")
+
     def test_scans_receive_takes_only_staged_scans(self):
         # #1116: the controller's push sends copies of scans; only that layout lands.
         with tempfile.TemporaryDirectory() as d:
@@ -1355,6 +1381,15 @@ class OnpremStep(unittest.TestCase):
                                      "--var", "RENEW_NONCE=abcdefgh12", "--var", f"PLAN_SCOPE={plan}",
                                      flock_script=script)
 
+        def export(batch):
+            Path(self.conf.name, "envfile").unlink(missing_ok=True)
+            return self.run_for_real("--env", "prod", "--target", "handoff", "--step", "export", "--wait-mins", "1",
+                                     "--var", "HANDOFF_PLAN=p", "--var", "ENGINE_IMAGE=sha256:" + "c" * 64,
+                                     "--var", f"HANDOFF_BATCH={batch}", "--var", "HANDOFF_MANIFEST=m/manifest.parquet",
+                                     "--var", "HANDOFF_PAGES=sn1/1890-05-03/ed-1/seq-7",
+                                     "--var", f"HANDOFF_SCANS=keep/{batch}/sn1/1890-05-03/1/7.jp2",
+                                     "--var", "PLAN_SCOPE=native-feed-9", flock_script=script)
+
         with (directory / "usnm-boinc-handoff.lock").open("w") as other:
             # Another plan's scoped step holds the hand-off lock shared.
             fcntl.flock(other, fcntl.LOCK_SH)
@@ -1363,6 +1398,12 @@ class OnpremStep(unittest.TestCase):
             done, captured = renew("native-feed-9")
             self.assertIn("another bridge step is running", done.stderr)
             self.assertIsNone(captured)
+            # A Penn State export looks for its pages' jobs in every plan (#1592): alone as well.
+            done, captured = export("psu_pst_test")
+            self.assertIn("another bridge step is running", done.stderr)
+            self.assertIsNone(captured)
+            done, captured = export("nbu_gage")
+            self.assertNotIn("another bridge step is running", done.stderr)
             done, captured = collect("native-feed-9")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("HANDOFF_STEP=collect", captured)
@@ -1571,7 +1612,8 @@ class OnpremStep(unittest.TestCase):
 
     def test_line_export_reads_the_pages_staged_on_this_host(self):
         # #1621: a line export takes its scans, ALTO and manifest from the staging tree, like a
-        # queue-fed export; any other cohort export still reads the container's copies.
+        # queue-fed export, and a Penn State batch (#1592) its scans and manifest; any other
+        # cohort export still reads the container's copies.
         self.write_handoff_env()
         stage = Path(self.conf.name, "stage")
         stage.mkdir()
@@ -1581,10 +1623,12 @@ class OnpremStep(unittest.TestCase):
                   "--var", "HANDOFF_MANIFEST=chr-lines-a/manifest.parquet",
                   "--var", "ENGINE_IMAGE=sha256:" + "c" * 64,
                   "--var", "HANDOFF_SCANS=keep/dlc_misctopsn83020866/sn83020866/1828-03-06/1/1.jpg")
-        for extra, local in ((("--var", "HANDOFF_LINE_READ=chr"), True), ((), False),
-                             (("--var", "HANDOFF_CLAIMS=1"), True)):
-            with self.subTest(extra=extra):
-                done, envfile = self.run_for_real(*export, *extra,
+        psu = tuple("HANDOFF_BATCH=psu_pst_test" if a.startswith("HANDOFF_BATCH=") else a
+                    for a in export)
+        for args, local in (((*export, "--var", "HANDOFF_LINE_READ=chr"), True), (export, False),
+                            ((*export, "--var", "HANDOFF_CLAIMS=1"), True), (psu, True)):
+            with self.subTest(args=args):
+                done, envfile = self.run_for_real(*args,
                                                   extra_env={"USNM_BOINC_SCAN_STAGE": str(stage)})
                 self.assertEqual(done.returncode, 0, done.stderr)
                 arguments = Path(self.conf.name, "podman-args").read_text().splitlines()

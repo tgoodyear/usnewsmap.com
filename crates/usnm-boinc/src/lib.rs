@@ -53,6 +53,7 @@ pub mod memgate;
 pub mod native;
 pub mod ndlocr;
 pub mod pairlog;
+pub mod psu;
 pub mod quality;
 pub mod qwen;
 pub mod recall;
@@ -681,6 +682,17 @@ pub fn records(root: &Path) -> anyhow::Result<Vec<Record>> {
 }
 
 /// Find a full-resolution cached page in either set. Never fetches from LoC.
+/// Whether `batch` is one of Penn State's (`psu_...`, #1592). Its pages' `doc_id`s look like
+/// LoC's, so the batch name is what tells them apart.
+pub fn is_psu_batch(batch: &str) -> bool {
+    batch.starts_with(usnm_core::ids::PSU_BATCH_PREFIX)
+}
+
+/// Whether the job reads a Penn State scan (#1592).
+pub fn is_psu(job: &Job) -> bool {
+    is_psu_batch(&job.message.batch)
+}
+
 fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch::Sidecar)> {
     for set in ["keep", "buffer"] {
         for format in [ScanFormat::Jp2, ScanFormat::Jpeg] {
@@ -917,6 +929,10 @@ fn read_page_batches(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
             "invalid base batch for {page}"
         );
         ensure!(
+            !is_psu_batch(batch),
+            "{page} is in a Penn State batch; its pages are exported with --batch"
+        );
+        ensure!(
             batches.insert(page.to_owned(), batch.to_owned()).is_none(),
             "--page-batches names {page} twice"
         );
@@ -965,6 +981,16 @@ pub async fn export(
             None
         }
     };
+    // Penn State's pages (#1592) are not in the search pipeline yet: a cohort of their own, read
+    // whole, with no queue message, ledger row or published title behind them.
+    let psu = is_psu_batch(&opts.batch);
+    ensure!(
+        !psu || (opts.claims.is_none()
+            && opts.deadline_retries.is_empty()
+            && opts.line_read.is_none()
+            && !opts.column_cut),
+        "a Penn State batch is exported as whole pages of an explicit cohort"
+    );
     if let Some(language) = &opts.line_read {
         ensure!(
             boinc::LINE_LANGUAGES.contains(&language.as_str()),
@@ -1129,13 +1155,21 @@ pub async fn export(
             },
             |(_, _, cut, _)| *cut,
         );
+        // The plan may have journaled LoC's page of the same key with the cut.
+        ensure!(
+            !(psu && column_cut),
+            "a Penn State page is read whole, but this plan has a column-cut job of {page}: \
+             export it in a plan of its own"
+        );
         let (scan, side) = cached(&opts.scans, &row)?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
         let title_lccn = usnm_core::page_id::ghn_wire_lccn(&row.lccn).unwrap_or(&row.lccn);
-        let title_languages = snapshot
-            .titles
-            .get(title_lccn)
-            .context("selected title is not published")?;
+        // A Penn State page's title may not be published: its manifest row names the language.
+        let title_languages: &[String] = match snapshot.titles.get(title_lccn) {
+            _ if psu => &[],
+            Some(languages) => languages,
+            None => bail!("selected title is not published"),
+        };
         let now = Utc::now();
         // A queued page keeps its queue message and ledger row; a cohort page
         // gets a bulk message of its own now.
@@ -1222,7 +1256,7 @@ pub async fn export(
                     boxes_sha256: Some(boinc::sha256(&bytes)),
                     scan_height,
                     scan_width,
-                    title_languages: title_languages.clone(),
+                    title_languages: title_languages.to_vec(),
                 };
                 let read = boinc::LineRead {
                     language: language.clone(),
@@ -1259,7 +1293,7 @@ pub async fn export(
                     boxes_sha256: None,
                     scan_height,
                     scan_width,
-                    title_languages: title_languages.clone(),
+                    title_languages: title_languages.to_vec(),
                 };
                 let read = boinc::LineRead {
                     language: language.clone(),
@@ -1444,9 +1478,10 @@ pub async fn export(
             .iter()
             .map(|r| r.queued())
             .collect::<anyhow::Result<Vec<_>>>()?;
-        if opts.line_boxes.is_some() {
-            // GHN pages (#1622) are not in the search pipeline, and a ledger row would give
-            // them a bare id there: nothing is reserved. `import` holds their pages.
+        if opts.line_boxes.is_some() || psu {
+            // GHN pages (#1622) and Penn State's (#1592) are not in the search pipeline, and a
+            // ledger row would give them a bare id there: nothing is reserved. `import` holds
+            // their pages.
         } else if opts.claims.is_some() {
             // Their rows are in the ledger already: check, don't write.
             ocr_local::boinc::adopt(state, curated, &snapshot, &rows).await?;
@@ -1885,6 +1920,25 @@ pub(crate) async fn import_with(
         let reason = format!(
             "{}: {}; {} is not ingested yet (#1622)",
             page.admission.rule, page.admission.verdict, page.doc_id
+        );
+        if record.held.as_deref() != Some(reason.as_str()) {
+            record.held = Some(reason);
+            save(root, &record)?;
+        }
+        return Ok(());
+    }
+    // A Penn State page (#1592) is not in the search pipeline, and its bare id could be taken for
+    // a LoC page's there: its checked result is kept and held here.
+    if is_psu(&record.job) {
+        if !accepted.join("result.json").exists() {
+            atomic(&accepted.join("text.txt"), &raw_text)?;
+            atomic(&accepted.join("layout.xml"), &raw_alto)?;
+            atomic(&accepted.join("result.json"), &result_bytes)?;
+        }
+        let reason = format!(
+            "Penn State page {} of {} is not ingested yet (#1592)",
+            key.doc_id(),
+            record.job.message.batch
         );
         if record.held.as_deref() != Some(reason.as_str()) {
             record.held = Some(reason);

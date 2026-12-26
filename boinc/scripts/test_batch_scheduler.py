@@ -4555,6 +4555,23 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(event["ownership_conflicts"], 0)
         self.assertTrue([a for a in self.fake.actions if a[0] == "export" and page in a[2]])
 
+    def test_a_penn_state_journal_of_the_same_page_key_owns_nothing(self):
+        # #1592: it reads another scan, and its held result doesn't settle LoC's page.
+        for stage, held in (("reserved", None), ("submitted", "Penn State page is not ingested yet")):
+            row = self.foreign(1)
+            row["stage"] = stage
+            row["job"]["message"]["batch"] = "psu_pst_test"
+            if held:
+                row["held"] = held
+            self.assertEqual(batch.reread_past_jobs(self.config, [row]), {(row["plan"], row["job"]["id"])})
+            # A plan of a Penn State batch does conflict with it.
+            self.assertEqual(batch.reread_past_jobs({**self.config, "batch": "psu_pst_test"}, [row]), set())
+        self.fake.rows = [copy.deepcopy(row)]
+        event = self.tick()
+        self.assertEqual(event["ownership_conflicts"], 0)
+        self.assertTrue([a for a in self.fake.actions
+                         if a[0] == "export" and message(1)["page"] in a[2]])
+
     def cut_tick(self, **kwargs):
         """A tick of a column-cut plan (#2122) whose loaded worker reads engine.column_cut."""
         self.config.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
