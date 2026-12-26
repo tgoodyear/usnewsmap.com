@@ -1,8 +1,9 @@
 //! The BOINC host's steps a refill runs, with the arguments the tick gives them (`_step_argv` in
 //! `boinc/scripts/batch_scheduler.py`), under lock records of the worker's own there.
 //!
-//! The worker has two lock scopes on the host, so a claim can run beside an export: `<plan>-claim`
-//! for the claim step and `<plan>-refill` for the others. Each has its own lock record.
+//! The refill worker has two lock scopes on the host, so a claim can run beside an export:
+//! `<plan>-claim` for the claim step and `<plan>-refill` for the others. The collect worker has
+//! one, `<plan>-collect`. Each has its own lock record.
 
 use std::cell::{Cell, RefCell};
 use std::fs::File;
@@ -48,7 +49,7 @@ pub trait Runner {
 #[derive(Debug)]
 pub struct Commands {
     repo: PathBuf,
-    /// The admission lock and the tick lock, while the worker has them.
+    /// The locks of this computer that the worker has: see [`Runner::keep`].
     locks: RefCell<Option<[File; 2]>>,
 }
 
@@ -254,8 +255,9 @@ impl Record {
 pub struct Host<'a, R> {
     pub runner: &'a R,
     settings: &'a Settings,
-    refill: Record,
-    claim: Record,
+    main: Record,
+    /// The refill worker's second one, for its claim step.
+    claim: Option<Record>,
 }
 
 type Vars<'v> = &'v [(&'v str, String)];
@@ -265,9 +267,23 @@ impl<'a, R: Runner> Host<'a, R> {
         Self {
             runner,
             settings,
-            refill: Record::new("refill"),
-            claim: Record::new("claim"),
+            main: Record::new("refill"),
+            claim: Some(Record::new("claim")),
         }
+    }
+
+    /// The collect worker's.
+    pub fn collecting(runner: &'a R, settings: &'a Settings) -> Self {
+        Self {
+            runner,
+            settings,
+            main: Record::new("collect"),
+            claim: None,
+        }
+    }
+
+    fn records(&self) -> impl Iterator<Item = &Record> {
+        std::iter::once(&self.main).chain(&self.claim)
     }
 
     fn scope(&self, record: &Record) -> String {
@@ -315,7 +331,7 @@ impl<'a, R: Runner> Host<'a, R> {
         if let (false, false, Some(lock_secs)) =
             (locking, reading, self.settings.step_lock_wait_secs)
         {
-            if target == "bridge" && lock_secs > 0 {
+            if (target == "bridge" || step == "collect") && lock_secs > 0 {
                 mins += lock_secs.div_ceil(60);
                 secs += lock_secs + 60;
                 wait = vec!["--lock-wait-secs".into(), lock_secs.to_string()];
@@ -345,7 +361,7 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Refuses once a lock record is lost, or too near its end to start a step.
     pub fn check(&self) -> anyhow::Result<()> {
-        for record in [&self.refill, &self.claim] {
+        for record in self.records() {
             if let Some(lock) = &*record.lock.borrow() {
                 if lock.sent.elapsed() >= LOCK_TTL - DISPATCH_MARGIN {
                     record.lost.set(true);
@@ -359,7 +375,7 @@ impl<'a, R: Runner> Host<'a, R> {
     }
 
     async fn step(&self, target: &str, step: &str, vars: Vars<'_>) -> anyhow::Result<String> {
-        self.step_of(&self.refill, target, step, vars).await
+        self.step_of(&self.main, target, step, vars).await
     }
 
     async fn step_of(
@@ -393,10 +409,15 @@ impl<'a, R: Runner> Host<'a, R> {
         Ok(done.stdout)
     }
 
-    /// Takes both lock records, or none.
+    /// Takes every lock record, or none.
     pub async fn acquire(&self) -> anyhow::Result<()> {
-        let (refill, claim) = tokio::join!(self.take(&self.refill), self.take(&self.claim));
-        let taken = refill.and(claim);
+        let (main, claim) = tokio::join!(self.take(&self.main), async {
+            match &self.claim {
+                Some(claim) => self.take(claim).await,
+                None => Ok(()),
+            }
+        });
+        let taken = main.and(claim);
         if taken.is_err() {
             self.release().await;
         }
@@ -436,7 +457,11 @@ impl<'a, R: Runner> Host<'a, R> {
     /// Renews the lock records there are. A renewal that only failed is tried again at the next
     /// beat, until the record is too old to start a step.
     pub async fn renew(&self) {
-        tokio::join!(self.renewed(&self.refill), self.renewed(&self.claim));
+        tokio::join!(self.renewed(&self.main), async {
+            if let Some(claim) = &self.claim {
+                self.renewed(claim).await;
+            }
+        });
     }
 
     async fn renewed(&self, record: &Record) {
@@ -472,7 +497,11 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Gives the records back. One that is not given back ends by itself.
     pub async fn release(&self) {
-        tokio::join!(self.give(&self.refill), self.give(&self.claim));
+        tokio::join!(self.give(&self.main), async {
+            if let Some(claim) = &self.claim {
+                self.give(claim).await;
+            }
+        });
     }
 
     async fn give(&self, record: &Record) {
@@ -510,10 +539,7 @@ impl<'a, R: Runner> Host<'a, R> {
             &[("BATCH_NONCE", nonce.clone())],
         )
         .await?;
-        let name = format!(
-            "scheduler/plans/{}/inventory.json",
-            self.scope(&self.refill)
-        );
+        let name = format!("scheduler/plans/{}/inventory.json", self.scope(&self.main));
         let inventory = Inventory::parse(&self.object(&name).await?, now())?;
         ensure!(
             inventory.nonce == nonce,
@@ -540,7 +566,8 @@ impl<'a, R: Runner> Host<'a, R> {
         if let Some(languages) = &self.settings.languages {
             vars.push(("CLAIM_LANGUAGES", languages.join(",")));
         }
-        self.step_of(&self.claim, "handoff", "claim", &vars)
+        let record = self.claim.as_ref().context("not a refill worker")?;
+        self.step_of(record, "handoff", "claim", &vars)
             .await
             .map(drop)
     }
@@ -592,6 +619,29 @@ impl<'a, R: Runner> Host<'a, R> {
         let said = self.step("bridge", "submit-remote", &vars).await?;
         Ok(NotSent::parse(&said))
     }
+
+    /// Copies these jobs' results (job, spool) from the BOINC host to the hand-off store.
+    pub async fn spool_out(&self, jobs: &[(String, String)]) -> anyhow::Result<()> {
+        let spools: Vec<_> = jobs.iter().map(|(id, at)| format!("{id}={at}")).collect();
+        let vars = [("HANDOFF_SPOOLS", spools.join(","))];
+        self.step("bridge", "spool-out", &vars).await.map(drop)
+    }
+
+    /// Imports and publishes these jobs' results, and writes their journals last.
+    pub async fn collect(&self, jobs: &[(String, String)]) -> anyhow::Result<()> {
+        let ids: Vec<_> = jobs.iter().map(|(id, _)| id.as_str()).collect();
+        let mut vars = vec![("JOB_IDS", ids.join(","))];
+        if self.settings.collect_parallel > 1 {
+            vars.push((
+                "COLLECT_PARALLEL",
+                self.settings.collect_parallel.to_string(),
+            ));
+        }
+        if let Some(together) = self.settings.collect_group_jobs {
+            vars.push(("COLLECT_GROUP_JOBS", together.to_string()));
+        }
+        self.step("handoff", "collect", &vars).await.map(drop)
+    }
 }
 
 #[cfg(test)]
@@ -615,7 +665,7 @@ mod tests {
         .unwrap();
         let runner = Commands::new("/".into());
         let host = Host::new(&runner, &s);
-        for record in [&host.refill, &host.claim] {
+        for record in host.records() {
             *record.lock.borrow_mut() = Some(Lock {
                 holder: "holder-1".into(),
                 generation: 4,
@@ -628,9 +678,9 @@ import batch_scheduler as b
 config = json.loads(sys.argv[1])
 b.MAX_JOBS = 120000
 t = object.__new__(b.Transport)
-t.config, t.onprem_steps = config, {"claim", "export"}
+t.config, t.onprem_steps = config, {"claim", "export", "collect"}
 t.plan_scope = t.local_lock = True
-t.refill_worker = False
+t.refill_worker = t.collect_worker = False
 t.step_lock_wait_secs, t.lock_fence = 90, ("holder-1", 4)
 type(t).handoff_url = "/handoff-state"
 steps = json.loads(sys.argv[2])
@@ -646,6 +696,8 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
             ("handoff", "lock-release"),
             ("bridge", "batch-inventory"),
             ("bridge", "submit-remote"),
+            ("bridge", "spool-out"),
+            ("handoff", "collect"),
         ];
         let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/scripts");
         let mut plan = config();
@@ -670,7 +722,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
         };
         for ((target, step), (expected, limit)) in steps.into_iter().zip(tick) {
             // The tick's callers name the hand-off address; here the builder does.
-            let (argv, ours) = host.argv(&host.refill, target, step, &[("A", "1".into())]);
+            let (argv, ours) = host.argv(&host.main, target, step, &[("A", "1".into())]);
             let mut expected = expected;
             if target == "bridge" {
                 expected.extend(["--var".into(), format!("HANDOFF_URL={HANDOFF_URL}")]);
@@ -678,7 +730,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
             assert_eq!(ours.as_secs(), limit, "{step}");
             assert_eq!(sorted(argv), sorted(expected), "{step}");
         }
-        let (claim, _) = host.argv(&host.claim, "handoff", "claim", &[]);
+        let (claim, _) = host.argv(host.claim.as_ref().unwrap(), "handoff", "claim", &[]);
         assert_eq!(words(&claim, "PLAN_SCOPE"), ["plan-1-claim"]);
         assert_eq!(words(&claim, "LOCK_PLAN"), ["plan-1-claim"]);
     }
@@ -703,7 +755,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
         for lost in [false, true] {
             let host = Host::new(&runner, &s);
             assert!(host.check().is_ok());
-            host.claim.lost.set(lost);
+            host.claim.as_ref().unwrap().lost.set(lost);
             assert_eq!(host.check().is_err(), lost);
         }
     }

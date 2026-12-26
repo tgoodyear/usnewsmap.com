@@ -93,6 +93,13 @@ fn ocr_app() -> String {
     "usnm_ocr".into()
 }
 
+/// Which of the tick's duties a worker has taken over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Duty {
+    Refill,
+    Collect,
+}
+
 /// Where the tick reads BOINC's own counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -131,6 +138,10 @@ pub struct Settings {
     pub handover: PathBuf,
     /// `--drain`: nothing new.
     pub drain: bool,
+    /// Jobs that one collect step works on at once.
+    pub collect_parallel: i64,
+    /// Jobs that it loads together. Without it the host's script decides.
+    pub collect_group_jobs: Option<i64>,
 }
 
 fn whole(flags: &BTreeMap<String, Vec<String>>, name: &str) -> anyhow::Result<Option<i64>> {
@@ -148,7 +159,7 @@ fn whole(flags: &BTreeMap<String, Vec<String>>, name: &str) -> anyhow::Result<Op
 /// The flags file: words between blanks, `#` comment lines, and `@` lines for the timer. An
 /// unknown flag is refused: it may be a limit.
 fn flags(text: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
-    const SWITCHES: [&str; 14] = [
+    const SWITCHES: [&str; 15] = [
         "--drain",
         "--gold-refill-when-empty",
         "--backlog-refill-when-empty",
@@ -163,6 +174,7 @@ fn flags(text: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
         "--local-lock",
         "--ssh-reads",
         "--plan-scope",
+        "--collect-worker",
     ];
     const VALUED: [&str; 30] = [
         "--low-watermark",
@@ -308,20 +320,47 @@ fn word(text: &str) -> bool {
 }
 
 impl Settings {
+    /// What the refill worker goes by.
     pub fn parse(plan: &str, app: &str, config: &str, flag_text: &str) -> anyhow::Result<Self> {
+        Self::of(Duty::Refill, plan, app, config, flag_text)
+    }
+
+    /// What the collect worker goes by. It has no use for a refill's limits, and its plan may be
+    /// one that the tick refills.
+    pub fn collecting(
+        plan: &str,
+        app: &str,
+        config: &str,
+        flag_text: &str,
+    ) -> anyhow::Result<Self> {
+        Self::of(Duty::Collect, plan, app, config, flag_text)
+    }
+
+    fn of(
+        duty: Duty,
+        plan: &str,
+        app: &str,
+        config: &str,
+        flag_text: &str,
+    ) -> anyhow::Result<Self> {
         let value: Value = serde_json::from_str(config).context("in the plan's configuration")?;
         for key in TICK_ONLY {
             ensure!(
                 value.get(key).is_none_or(Value::is_null),
-                "a plan with {key} is refilled by the tick only"
+                "a plan with {key} is the tick's only"
             );
         }
+        // The spot check draws from the pages that the tick itself collected.
+        ensure!(
+            duty == Duty::Refill || value.get("spot_check").is_none_or(Value::is_null),
+            "a plan with spot_check is collected by the tick only"
+        );
         let controller: Controller =
             serde_json::from_value(value.clone()).context("in the plan's configuration")?;
         let c = &controller;
         ensure!(
             c.schema_version == 1 && c.source.as_deref() == Some("queue"),
-            "only a plan fed from the queue is refilled by the worker"
+            "the worker follows only a plan fed from the queue"
         );
         ensure!(
             c.plan == plan && c.app == app,
@@ -331,7 +370,7 @@ impl Settings {
         );
         ensure!(
             c.app != "usnm_surya",
-            "the worker refills container OCR only"
+            "the worker follows container OCR only"
         );
         ensure!(
             [
@@ -355,7 +394,7 @@ impl Settings {
                 && c.max_pending >= 0
                 && c.pages_per_host >= 0
                 // A claim that ends within the hour is not exported.
-                && (2..=168).contains(&c.lease_hours),
+                && (if duty == Duty::Refill { 2 } else { 1 }..=168).contains(&c.lease_hours),
             "the plan's configuration has a limit out of range"
         );
         ensure!(
@@ -383,18 +422,22 @@ impl Settings {
         let flags = flags(flag_text)?;
         let has = |name: &str| flags.contains_key(name);
         let values = |name: &str| flags.get(name).cloned().unwrap_or_default();
-        for needed in [
-            "--batch-export",
-            "--batch-submit",
-            "--ssh-reads",
-            "--local-lock",
-            "--refill-worker",
-        ] {
+        let (needed, steps): (&[&str], &[&str]) = match duty {
+            Duty::Refill => (
+                &["--batch-export", "--batch-submit", "--refill-worker"],
+                &["claim", "export"],
+            ),
+            Duty::Collect => (
+                &["--batch-spool-out", "--batch-collect", "--collect-worker"],
+                &["collect"],
+            ),
+        };
+        for needed in needed.iter().chain(&["--ssh-reads", "--local-lock"]) {
             ensure!(has(needed), "the tick's flags have no {needed}");
         }
-        for step in ["claim", "export"] {
+        for step in steps {
             ensure!(
-                values("--onprem-handoff").iter().any(|v| v == step),
+                values("--onprem-handoff").iter().any(|v| v == *step),
                 "the tick's flags have no --onprem-handoff {step}"
             );
         }
@@ -421,8 +464,12 @@ impl Settings {
         );
         let refill_cap = whole(&flags, "--refill-cap")?.unwrap_or(c.batch_size);
         ensure!(
-            (2..=MAX_TICK_PAGES).contains(&refill_cap),
-            "--refill-cap is out of range: the worker needs room for two pages, one of them for a refused job"
+            (1..=MAX_TICK_PAGES).contains(&refill_cap),
+            "--refill-cap is out of range"
+        );
+        ensure!(
+            duty == Duty::Collect || refill_cap > 1,
+            "--refill-cap is too small: the worker needs room for two pages, one of them for a refused job"
         );
         let explicit_global = whole(&flags, "--max-global-pending")?.or(c.max_global_pending);
         let explicit_high = whole(&flags, "--high-watermark")?.or(c.high_watermark);
@@ -435,7 +482,8 @@ impl Settings {
         let other_app_budget = whole(&flags, "--other-app-budget")?;
         // Without any of these the tick counts every app's work against the plan's high mark.
         ensure!(
-            status != Status::Unread
+            duty == Duty::Collect
+                || status != Status::Unread
                 || [explicit_low, explicit_high, explicit_global, other_app_budget]
                     .iter()
                     .any(Option::is_some),
@@ -462,6 +510,13 @@ impl Settings {
         ensure!(
             step_lock_wait_secs.is_none_or(|secs| secs <= MAX_STEP_LOCK_WAIT_SECS),
             "--step-lock-wait-secs is out of range"
+        );
+        let collect_parallel = whole(&flags, "--collect-parallel")?.unwrap_or(1);
+        let collect_group_jobs = whole(&flags, "--collect-group-jobs")?;
+        ensure!(
+            (1..=8).contains(&collect_parallel)
+                && collect_group_jobs.is_none_or(|jobs| (1..=100).contains(&jobs)),
+            "--collect-parallel or --collect-group-jobs is out of range"
         );
         let mut siblings = Vec::new();
         for path in values("--check-state-dir") {
@@ -512,11 +567,11 @@ impl Settings {
             skip_truncated: has("--skip-truncated-scans"),
             siblings,
             step_lock_wait_secs,
-            handover: values("--refill-worker")
-                .pop()
-                .context("no --refill-worker")?
-                .into(),
+            // Empty for a plan that the tick refills: only the collect worker follows one.
+            handover: values("--refill-worker").pop().unwrap_or_default().into(),
             drain: has("--drain"),
+            collect_parallel,
+            collect_group_jobs,
             controller,
         })
     }
@@ -633,6 +688,72 @@ pub(crate) mod tests {
 
     pub(crate) fn main_settings(config: &Value) -> anyhow::Result<Settings> {
         Settings::parse("plan-main", "usnm_ocr", &config.to_string(), MAIN_FLAGS)
+    }
+
+    /// The collect worker's flags on a plan that the tick refills.
+    pub(crate) const COLLECT_FLAGS: &str = "--batch-spool-out --batch-collect --ssh-reads \
+        --local-lock --onprem-handoff collect --collect-worker\n";
+
+    pub(crate) fn collecting(config: &Value, flags: &str) -> anyhow::Result<Settings> {
+        Settings::collecting("plan-1", "usnm_ocr", &config.to_string(), flags)
+    }
+
+    #[test]
+    fn a_plan_may_have_one_worker_or_both() {
+        let s = collecting(&config(), COLLECT_FLAGS).unwrap();
+        assert_eq!((s.collect_parallel, s.collect_group_jobs), (1, None));
+        assert!(settings(&config(), "").is_ok());
+        assert!(collecting(&config(), FLAGS).is_err());
+        assert!(settings(&config(), COLLECT_FLAGS).is_ok());
+        let main = main_config().to_string();
+        let flags = format!("{MAIN_FLAGS}--collect-worker");
+        let s = Settings::collecting("plan-main", "usnm_ocr", &main, &flags).unwrap();
+        assert_eq!((s.collect_parallel, s.collect_group_jobs), (8, Some(100)));
+        assert_eq!(s.digest, main_settings(&main_config()).unwrap().digest);
+    }
+
+    #[test]
+    fn the_collect_worker_has_no_use_for_the_refills_smallest_limits() {
+        let mut short = config();
+        short["lease_hours"] = serde_json::json!(1);
+        assert!(settings(&short, "").is_err());
+        assert!(collecting(&short, COLLECT_FLAGS).is_ok());
+        short["lease_hours"] = serde_json::json!(0);
+        assert!(collecting(&short, COLLECT_FLAGS).is_err());
+        for (cap, collects) in [(1, true), (0, false)] {
+            let flags = format!("--refill-cap {cap}");
+            assert!(settings(&config(), &flags).is_err());
+            let flags = format!("{COLLECT_FLAGS} {flags}");
+            assert_eq!(collecting(&config(), &flags).is_ok(), collects, "{cap}");
+        }
+    }
+
+    #[test]
+    fn a_plan_the_collect_worker_does_not_follow_is_refused() {
+        for needed in COLLECT_FLAGS
+            .split(" --")
+            .map(|f| f.trim_start_matches("--"))
+        {
+            let flags = COLLECT_FLAGS.replace(&format!("--{}", needed.trim()), "");
+            assert!(collecting(&config(), &flags).is_err(), "{needed}");
+        }
+        for more in [
+            "--collect-parallel 9",
+            "--collect-group-jobs 101",
+            "--new 1",
+        ] {
+            let flags = format!("{COLLECT_FLAGS}{more}");
+            assert!(collecting(&config(), &flags).is_err(), "{more}");
+        }
+        for (key, value) in [
+            ("spot_check", serde_json::json!({"share": 1})),
+            ("native_hosts", serde_json::json!({})),
+            ("source", serde_json::json!("pages")),
+        ] {
+            let mut config = config();
+            config[key] = value;
+            assert!(collecting(&config, COLLECT_FLAGS).is_err(), "{key}");
+        }
     }
 
     /// The digest of the configuration as the tick loads it.

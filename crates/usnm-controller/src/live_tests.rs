@@ -404,6 +404,7 @@ impl Bench {
                 app: APP.into(),
                 low_unsent: 100,
                 refill: Some(serde_json::from_value::<Refill>(refill).unwrap()),
+                collect: None,
             }],
         };
         let fake = Fake::default();

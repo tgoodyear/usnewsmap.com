@@ -90,8 +90,8 @@ Gold onboarding and promotion, and the native and container spot checks, stay in
 ### Limits that remain
 
 - **Backpressure stays.** The refill still stops at the journal cap and the global workunit cap. It also keeps the scheduler's `collection_backlog` rule: results waiting to be collected stop it, unless the backlog is within `--backlog-refill-under`, or BOINC has nothing unsent and `--backlog-refill-when-empty` is set, or stage 1's low-queue rule applies. The refill worker reads the waiting count for itself and applies the same rule.
-- **One plan's hand-off steps stay serial at first.** The per-plan hand-off lock is exclusive for a whole step. Until it is narrowed, a plan's refill can wait for one collect step, though not for a whole collect phase.
-- **PostgreSQL becomes needed for collection too,** not just for claims. If it is down, workers finish the step they hold and wait.
+- **One plan's hand-off steps stay serial at first.** The per-plan hand-off lock is exclusive for a whole step. Until it is narrowed, the steps of a plan's tick wait for each other. The Refill and [Collect](controller-collect-worker.md) workers have hand-off scopes of their own, so their steps do not wait for the tick's.
+- **PostgreSQL becomes needed for claims and refill.** If it is down, those workers finish the step they hold and wait. [Collecting](controller-collect-worker.md) goes by the journals alone and needs no database.
 
 ## 4. Jobs that cannot succeed
 
@@ -140,7 +140,7 @@ Each stage has a flag, a rollback and 24 hours of measurement before the next.
 3. **Reservation ledger.** Stages 1 and 2 of the locking design, with the ledger in PostgreSQL. The tick does not use it, so its admission lock stays, and the worker takes that lock too (section 10). Rollback: `restore --begin --apply` closes it.
 4. **Refill worker,** for the main plan first, then a native plan once it has the pause check from stage 1. Needs separate state, the lease holder and the ledger from section 5. The tick stops refilling a plan that has the flag. Rollback: clear the flag once the worker's reservations are settled.
 5. **Archive in slices.** Section 4 of the locking design, after its split of the host locks (L2). Only the plan being archived pauses.
-6. **Observe, collect and renew workers.** Observe comes first, since it writes the rows that wake the others. Renew needs the short claim-shard locks (L3), or it would wait behind whole hand-off steps. The timer then runs the periodic check that rebuilds missing rows, and gold and spot work until those have a worker.
+6. **Observe, collect and renew workers.** [The collect worker](controller-collect-worker.md) is written, off by default, and looks for finished pages itself, so it does not have to wait for Observe. Observe writes the rows that wake the others. Renew needs the short claim-shard locks (L3), or it would wait behind whole hand-off steps. The timer then runs the periodic check that rebuilds missing rows, and gold and spot work until those have a worker.
 
 Stages 0 and 1 are worth doing alone: they need none of the rest.
 

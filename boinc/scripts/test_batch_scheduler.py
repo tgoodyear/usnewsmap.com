@@ -11051,6 +11051,138 @@ class RefillWorkerTests(unittest.TestCase):
                 self.assertIn(f"PLAN_SCOPE={expected}", argv)
 
 
+class CollectWorkerTests(unittest.TestCase):
+    """--collect-worker: usnm-controller publishes the plan's results, and the tick does the rest."""
+
+    def setUp(self):
+        self.config = queue_config()
+        self.state = {"plan": "batch-test"}
+        self.fake = QueueFake([message(number) for number in range(5, 8)])
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory)
+        page = message(1)["page"]
+        self.state["claims"] = {page: {**message(1), "scan_base": message(1)["scan"],
+                                       "message": message(1)["message_sha256"]}}
+        self.fake.rows.append(record(page, 1))
+        self.fake.jobs[f"{1:064x}"] = {"stage": "submitted", "spool": "/project/usnmocr/results/batch1"}
+
+    def tick(self, **kwargs):
+        return batch.tick(self.config, self.state, self.fake, lambda: None, NOW,
+                          admission=RefillWorkerTests.Admitted(), **kwargs)
+
+    def did(self, name):
+        return [action for action in self.fake.actions if action[0] == name]
+
+    def test_the_tick_leaves_the_results_and_refills(self):
+        report = self.tick(collect_worker=True)
+        self.assertEqual(self.did("collect"), [])
+        self.assertIs(self.state["collect_worker"], True)
+        # They still count as waiting, which holds the refill back as it does without the worker.
+        self.assertEqual(report["collection_backlog"], 1)
+        # Taken back.
+        self.tick()
+        self.assertTrue(self.did("collect"))
+        self.assertNotIn("collect_worker", self.state)
+
+    def test_a_short_queue_is_refilled_however_many_results_wait(self):
+        for unsent, reason in ((4, None), (5, "collection_backlog")):
+            with self.subTest(unsent=unsent):
+                state, fake = copy.deepcopy((self.state, self.fake))
+                report = batch.tick(self.config, state, fake, lambda: None, NOW, collect_worker=True,
+                                    refill_first_under=5, server_status=status_xml(ocr_unsent=unsent),
+                                    admission=RefillWorkerTests.Admitted())
+                self.assertEqual(report["collection_backlog"], 1)
+                self.assertEqual(any(action[0] == "submit" for action in fake.actions), reason is None)
+                (self.assertEqual if reason else self.assertNotEqual)(
+                    report["backpressure_reason"], "collection_backlog")
+
+    def test_the_worker_is_told_which_reservations_are_superseded(self):
+        # Another plan's reservation of the page, whose message this plan holds now.
+        row = record(message(1)["page"], 9)
+        row["plan"] = "other-plan"
+        row["job"]["engine"]["image"] = "sha256:" + "e" * 64
+        self.fake.rows.append(row)
+        held = batch.queue_message_sha256(row["job"]["message"])
+        self.state["claims"][message(1)["page"]]["message"] = held
+        self.tick(collect_worker=True, sibling_live={"other-plan": {}})
+        self.assertEqual(self.state["superseded_reservations"],
+                         {message(1)["page"]: [{"plan": "other-plan", "job": f"{9:064x}"}]})
+        # Only while that plan has let go of it.
+        self.tick(collect_worker=True, sibling_live={"other-plan": {message(1)["page"]: {held}}})
+        self.assertEqual(self.state["superseded_reservations"], {})
+        self.tick(sibling_live={"other-plan": {}})
+        self.assertNotIn("superseded_reservations", self.state)
+
+    def test_the_tick_goes_on_from_what_the_worker_published(self):
+        self.fake.rows[0]["stage"] = "published"
+        report = self.tick(collect_worker=True)
+        self.assertEqual((self.did("collect"), report["collection_backlog"]), ([], 0))
+        self.assertTrue(self.did("submit"))
+
+    def test_where_it_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "collect-worker"):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW, collect_worker=True)
+        for key in batch.COLLECT_WORKER_REFUSES:
+            self.config[key] = {}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "--collect-worker"):
+                self.tick(collect_worker=True)
+            del self.config[key]
+        path = self.directory / "config.json"
+        path.write_text(json.dumps({key: value for key, value in self.config.items() if key != "pages"}))
+        scope = ["--plan-scope", "--admission-lock", str(self.directory / "admission.lock")]
+        for extra in (["--batch-spool-out", "--batch-collect"], [*scope, "--batch-spool-out"],
+                      [*scope, "--batch-collect"], [*scope, "--batch-spool-out", "--batch-collect"]):
+            errors = io.StringIO()
+            with self.subTest(extra=extra), contextlib.redirect_stderr(errors), \
+                    contextlib.redirect_stdout(errors):
+                self.assertEqual(batch.main(["--config", str(path), "--state-dir", str(self.directory),
+                                             "--collect-worker", *extra]), 1)
+            self.assertIn("--collect-worker", errors.getvalue())
+
+    def test_what_the_worker_could_not_follow_is_refused_before_the_handover(self):
+        config = {key: value for key, value in scoped_config().items() if key != "pages"}
+        path = self.directory / "config.json"
+        arguments = ["--config", str(path), "--state-dir", str(self.directory), "--collect-worker",
+                     "--plan-scope", "--admission-lock", str(self.directory / "admission.lock"),
+                     "--batch-spool-out", "--batch-collect", "--ssh-reads", "--local-lock"]
+        for step in batch.ONPREM_HANDOFF:
+            arguments += ["--onprem-handoff", step]
+
+        def refusal(plan, cap, *extra):
+            path.write_text(json.dumps({**config, "plan": plan}))
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(errors), \
+                    patch.object(batch, "MAX_JOBS", cap):
+                batch.main([*arguments, *extra])
+            return errors.getvalue()
+
+        normal = batch.DEFAULT_MAX_JOBS
+        taken = refusal("a" * 55, normal)
+        self.assertNotIn("error", taken)
+        self.assertIn("at most 55 characters", refusal("a" * 56, normal))
+        # USNM_MAX_JOURNALS, which only the tick has.
+        self.assertIn("--max-journals in the plan's flags", refusal("a", 20000))
+        self.assertNotIn("error", refusal("a", 20000, "--max-journals", "20000"))
+        # The worker would not know a shortened flag, and nobody would collect.
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+            batch.main([*arguments, "--dr"])
+        self.assertIn("unrecognized arguments: --dr", errors.getvalue())
+        self.assertNotIn("error", refusal("a", normal, "--drain"))
+
+    def test_a_plan_is_not_named_as_a_workers_lock(self):
+        for suffix in batch.WORKER_SCOPES:
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "does not end in"):
+                batch.Transport(scoped_config("feed" + suffix), self.directory, plan_scope=True,
+                                onprem_handoff=("claim", "collect", "export"))
+
+    def test_the_host_reads_the_journals_while_the_worker_writes_them(self):
+        transport = batch.Transport(scoped_config(), self.directory, plan_scope=True, collect_worker=True,
+                                    onprem_handoff=("claim", "collect", "export"))
+        for step, expected in (("read-journals", "native-feed-9-collect"), ("claim", "native-feed-9")):
+            self.assertIn(f"PLAN_SCOPE={expected}", transport._step_argv("handoff", step, {})[0])
+
+
 class JournalSettleTests(unittest.TestCase):
     """#1836: journals another plan changes while a scoped plan downloads them are fetched again."""
 

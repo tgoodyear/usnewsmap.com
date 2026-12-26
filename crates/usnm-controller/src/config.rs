@@ -25,6 +25,10 @@ pub struct Plan {
     /// What the refill worker needs to really refill the plan. Without it the plan is only watched.
     #[serde(default)]
     pub refill: Option<Refill>,
+    /// What the collect worker needs to publish the plan's finished pages. Without it the tick
+    /// does that.
+    #[serde(default)]
+    pub collect: Option<Collect>,
 }
 
 /// The hand-over of a plan's refill from the Python tick. The plan's limits are not here: the
@@ -70,6 +74,39 @@ pub struct Refill {
     pub paused: PathBuf,
 }
 
+/// The hand-over of a plan's collection from the Python tick
+/// (`docs/boinc/server/controller-collect-worker.md`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Collect {
+    /// Off, the worker leaves the plan alone.
+    #[serde(default)]
+    pub live: bool,
+    /// The tick's configuration of the plan (JSON).
+    pub controller_config: PathBuf,
+    /// The tick's flags, one or more on a line.
+    pub flags: PathBuf,
+    /// The tick's state directory. The worker only reads it.
+    pub state_dir: PathBuf,
+    /// The checkout the steps run in.
+    #[serde(default = "repo")]
+    pub repo: PathBuf,
+    /// Groups of up to 100 pages before the locks are given back.
+    #[serde(default = "hold_groups")]
+    pub hold_groups: usize,
+    #[serde(default = "tick_lock")]
+    pub tick_lock: PathBuf,
+    /// Ticks run side by side while this file exists. Without it no worker collects.
+    #[serde(default = "side_by_side")]
+    pub side_by_side: PathBuf,
+    /// The timers are paused while this file exists, and so is the worker.
+    #[serde(default = "paused")]
+    pub paused: PathBuf,
+    /// The dispatch archive holds this lock while it waits for the tick lock and works alone.
+    #[serde(default = "archive_lock")]
+    pub archive_lock: PathBuf,
+}
+
 fn repo() -> PathBuf {
     "/opt/usnm".into()
 }
@@ -78,6 +115,9 @@ fn slice_pages() -> usize {
 }
 fn hold_slices() -> usize {
     4
+}
+fn hold_groups() -> usize {
+    10
 }
 fn admission_lock() -> PathBuf {
     "/run/usnm-boinc-controller-admission.lock".into()
@@ -91,11 +131,19 @@ fn side_by_side() -> PathBuf {
 fn paused() -> PathBuf {
     "/root/controller-timers.txt".into()
 }
+fn archive_lock() -> PathBuf {
+    "/run/usnm-boinc-held-archive.lock".into()
+}
+
+/// What the workers add to a plan's name; WORKER_SCOPES in boinc/scripts/batch_scheduler.py.
+const SUFFIXES: [&str; 3] = ["-refill", "-claim", "-collect"];
 
 /// The BOINC host's lock names are up to 63 of these characters, and the worker's own scopes
-/// are the plan's name and `-refill` or `-claim`.
-fn scope(plan: &str) -> bool {
-    plan.len() <= 56
+/// are the plan's name and `suffix`: `-refill` and `-claim`, or `-collect`. A plan whose own name
+/// ends so could share a lock with another plan's worker.
+fn scope(plan: &str, suffix: &str) -> bool {
+    plan.len() + suffix.len() <= 63
+        && !SUFFIXES.iter().any(|s| plan.ends_with(s))
         && !plan.starts_with('-')
         && plan
             .bytes()
@@ -105,7 +153,7 @@ fn scope(plan: &str) -> bool {
 impl Refill {
     fn check(&self, plan: &str) -> anyhow::Result<()> {
         ensure!(
-            scope(plan),
+            scope(plan, "-refill"),
             "the plan's name can't name a lock on the BOINC host"
         );
         ensure!(
@@ -130,6 +178,32 @@ impl Refill {
             &self.tick_lock,
             &self.side_by_side,
             &self.paused,
+        ] {
+            ensure!(path.is_absolute(), "{} is not absolute", path.display());
+        }
+        Ok(())
+    }
+}
+
+impl Collect {
+    fn check(&self, plan: &str) -> anyhow::Result<()> {
+        ensure!(
+            scope(plan, "-collect"),
+            "the plan's name can't name a lock on the BOINC host"
+        );
+        ensure!(
+            (1..=50).contains(&self.hold_groups),
+            "hold_groups is 1 to 50"
+        );
+        for path in [
+            &self.controller_config,
+            &self.flags,
+            &self.state_dir,
+            &self.repo,
+            &self.tick_lock,
+            &self.side_by_side,
+            &self.paused,
+            &self.archive_lock,
         ] {
             ensure!(path.is_absolute(), "{} is not absolute", path.display());
         }
@@ -173,6 +247,11 @@ impl Config {
                 refill
                     .check(&plan.plan)
                     .with_context(|| format!("refill of {}", plan.plan))?;
+            }
+            if let Some(collect) = &plan.collect {
+                collect
+                    .check(&plan.plan)
+                    .with_context(|| format!("collect of {}", plan.plan))?;
             }
         }
         Ok(config)
@@ -233,6 +312,47 @@ mod tests {
             ("\"flags\"", "\"alive\":true,\"flags\""),
         ] {
             assert!(Config::parse(&text.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn collecting_is_off_unless_the_plan_says_so() {
+        let text = r#"{"server_status_url":"https://example.org/s","plans":[{"plan":"queue-1",
+            "app":"usnm_ocr","low_unsent":3000,"collect":{"controller_config":"/c.json",
+            "flags":"/c.flags","state_dir":"/state"}}]}"#;
+        let config = Config::parse(text).unwrap();
+        let collect = config.plans[0].collect.as_ref().unwrap();
+        assert!(!collect.live && config.plans[0].refill.is_none());
+        for (from, to) in [
+            ("\"/c.json\"", "\"c.json\""),
+            ("queue-1", "Queue-1"),
+            ("\"flags\"", "\"hold_groups\":0,\"flags\""),
+            ("\"flags\"", "\"hold_groups\":51,\"flags\""),
+            ("\"flags\"", "\"handover\":\"/h.json\",\"flags\""),
+            ("\"flags\"", "\"archive_lock\":\"a.lock\",\"flags\""),
+        ] {
+            assert!(Config::parse(&text.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn a_plans_name_leaves_room_for_the_workers_scopes() {
+        let more = r#""controller_config":"/c.json","flags":"/c.flags","state_dir":"/state""#;
+        let refill = format!(r#""refill":{{{more},"handover":"/h/handover.json"}}"#);
+        let collect = format!(r#""collect":{{{more}}}"#);
+        for (worker, longest) in [(refill, 56), (collect, 55)] {
+            let text = |plan: &str| {
+                format!(
+                    r#"{{"server_status_url":"https://example.org/s","plans":[{{"plan":"{}",
+                    "app":"usnm_ocr","low_unsent":3000,{worker}}}]}}"#,
+                    plan
+                )
+            };
+            assert!(Config::parse(&text(&"a".repeat(longest))).is_ok());
+            assert!(Config::parse(&text(&"a".repeat(longest + 1))).is_err());
+            for suffix in SUFFIXES {
+                assert!(Config::parse(&text(&format!("a{suffix}"))).is_err());
+            }
         }
     }
 }
