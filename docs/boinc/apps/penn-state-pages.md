@@ -37,6 +37,12 @@ Export reads the scans and the manifest from the staging area, on the BOINC host
 A scan has the same staged path in every version of its batch. The receive step refuses to
 replace a staged Penn State scan with a different one, because a job may still need it. Stage
 the newer version four days after the old copy was last received.
+A job also keeps its own copy of the scan from the export on, so a pruned or replaced staged
+scan never leaves a waiting job without its page.
+
+A plan has one job for each page. The export writes that job's id under
+`psu-pages/<plan>/<page>` in the hand-off, and refuses the same page again with other settings
+(another page deadline or engine image). Run it again with the first settings, or use a new plan.
 
 Export under a plan of the pages' own, with the new worker's digest:
 

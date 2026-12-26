@@ -2225,17 +2225,30 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             Path(mount, rel).write_text("{}")
         export = ('if [ "$1" = export ]; then root=""\n'
                   '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
-                  f'  mkdir -p "$root/jobs/{job}" && echo "{{}}" > "$root/jobs/{job}/record.json"\n'
+                  f'  mkdir -p "$root/jobs/{job}"\n'
+                  f'  echo \'{{"page":"sn83031981/1900-01-01/ed-1/seq-1"}}\' > "$root/jobs/{job}/record.json"\n'
+                  f'  echo jp2 > "$root/jobs/{job}/page"\n'
                   'fi\n')
         to = 'to=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --to ] && j=$((i + 1)) && to=${!j}; done\n'
-        there = '[ "$1 $2" != "handoff get" ] || { mkdir -p "$to" && echo "{}" > "$to/record.json"; }\n'
+        there = '[[ "$1 $2 $*" != "handoff get "*dispatch/jobs/* ]] || { mkdir -p "$to" && echo "{}" > "$to/record.json"; }\n'
         get_file = '[ "$1 $2" != "handoff get-file" ] || { mkdir -p "$(dirname "$to")" && echo "{}" > "$to"; }\n'
         psu = dict(HANDOFF_MANIFEST=manifest, HANDOFF_PAGES="sn83031981/1900-01-01/ed-1/seq-1",
                    HANDOFF_BATCH="psu_pst_test", HANDOFF_SCANS=scan, HANDOFF_PLAN="psu-test",
                    ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_LOCAL_SCANS="1",
                    USNM_HANDOFF_SCANS_MOUNT=mount)
         down = '[ "$1 $2" != "handoff get" ] || exit 1\n'
-        for body, extra, code, puts in ((export, {}, 0, 1), (to + there + export, {}, 1, 0),
+
+        def owner(who):
+            return ('[[ "$1 $2 $*" != "handoff get "*psu-pages/psu-test/sn83031981_1900-01-01_ed-1_seq-1* ]] || '
+                    f'{{ mkdir -p "$to" && echo {who} > "$to/job"; }}\n')
+        # What goes back: the job keeps its own page, since the staged scan can be pruned.
+        sent = ('from=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --from ] && j=$((i + 1)) && from=${!j}; done\n'
+                '[ "$1 $2" != "handoff put" ] || (cd "$from" && find . -type f | sort >> "$STUB_LOG")\n')
+        for body, extra, code, puts in ((sent + export, {}, 0, 2), (to + there + export, {}, 1, 0),
+                                        # Its page's job, written down by an export that stopped.
+                                        (to + owner(job) + export, {}, 0, 2),
+                                        # Another job of the page: other settings make another id.
+                                        (to + owner("c" * 64) + export, {}, 1, 0),
                                         (down + export, {}, 1, 0),
                                         (to + there + get_file + export, {"HANDOFF_JOBS": job}, 0, 1)):
             with self.subTest(code=code, extra=extra, body=body):
@@ -2245,6 +2258,12 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertEqual(len([c for c in self.calls() if c.startswith("handoff put")]), puts)
                 if body == to + there + export:
                     self.assertIn("HANDOFF_JOBS=" + job, r.stderr)
+                if body == sent + export:
+                    calls = self.calls()
+                    self.assertIn("./page", calls)
+                    self.assertIn("./sn83031981_1900-01-01_ed-1_seq-1/job", calls)
+                if body == to + owner("c" * 64) + export:
+                    self.assertIn("has job " + "c" * 64, r.stderr)
                 os.remove(self.log)
 
     def test_handoff_ghn_line_export_reads_the_staged_boxes(self):
