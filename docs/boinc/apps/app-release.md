@@ -849,6 +849,13 @@ build run by hand. The class takes general admission as described above. The Win
 say that a 6 GB-class card runs this slower build and needs 5,120 MiB free when a task starts.
 A real 6 GB card having that much free is still unmeasured.
 
+**The first container version with the static wrapper** (#2675, `x86_64-pc-linux-gnu`) goes out
+with `--hold`. CI starts that wrapper without any shared libraries, but no container job has run
+with it yet. After `app-version-hold.php --action release --apply`, any Linux host the scheduler
+finds eligible can get the version. Have a test host with glibc older than 2.36 attached, such as
+Ubuntu 22.04 (2.35), and check there that a job downloads, runs, suspends and resumes, uploads and
+validates. If any check fails, hold the version again at once.
+
 For `usnm_gold` the script also reads `gold-engine-platforms.json` from the running
 `usnm-boinc-server` container. Without a binding for the worker on `--platform` it refuses,
 unless `--hold`, and then it warns. Without `"server": "onprem"` it can't read the running
