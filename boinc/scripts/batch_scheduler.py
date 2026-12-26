@@ -1125,6 +1125,10 @@ CLAIM_SECONDS = 1200
 # off its whole export, 3,500 freshly claimed pages in the last case.
 SYNC_LOCK_PAUSE_SECONDS = 30
 SYNC_LOCK_WAIT_SECONDS = 900
+# The most a refill-first tick's collect takes after a claim that gave up on that lock. BOINC is
+# short of work and got none, so the next tick should claim again soon: on 26 Dec 2026 a sync held
+# the lock for 32 minutes, and the 30-minute collect after the claim put the next one off long past its release.
+SYNC_BUSY_COLLECT_SECONDS = 300
 # Held claims one renew step takes (#2146): each hand-off renew call is batched at STEP_IDS.
 RENEW_BATCH = STEP_IDS
 # A tick renews as many steps as its plan's held claims need (renew_quota): a claim is due once
@@ -6949,18 +6953,18 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             state["collect_after"] = to_collect[-1][0]
             persist()
 
-    def run_collect():
-        """Collect `to_collect` and read the journals again. Before the refill, or after it on a
-        refill-first tick."""
+    def run_collect(budget_secs=collect_budget_secs):
+        """Collect `to_collect`, for at most `budget_secs` if given, and read the journals again.
+        Before the refill, or after it on a refill-first tick."""
         nonlocal to_collect, collect_error, recollect_failed, records, owned
         attempted = None  # the jobs a failed collect got to, when it stops at the first failure
         collect_reported = False  # the failure path has already logged what the collect published
         try:
             if hasattr(transport, "collect_batch"):
-                if collect_budget_secs is None:
+                if budget_secs is None:
                     transport.collect_batch(to_collect)
                 else:
-                    to_collect = transport.collect_batch(to_collect, budget_seconds=collect_budget_secs)
+                    to_collect = transport.collect_batch(to_collect, budget_seconds=budget_secs)
                     mark_collected()
             else:
                 attempted = []
@@ -7681,7 +7685,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         state["refilling"] = high_target != 0 and (refilling or was_refilling)
         persist()
         to_collect = [(job_id, spool) for job_id, spool in put_off if job_id not in resubmitted]
-        run_collect()
+        if sync_lock_busy and collect_budget_secs is not None:
+            run_collect(min(collect_budget_secs, SYNC_BUSY_COLLECT_SECONDS))
+        else:
+            run_collect()
         if CONTAINER_SPOT_KEY in config:
             container_spot_draw(config, state, persist, now, owned, server, [j for j, _ in to_collect])
         settle_failed(owned)
