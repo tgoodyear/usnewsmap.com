@@ -37,14 +37,14 @@ notification can appear in two summaries. The same script deletes on-site notifi
 - Cloudflare's dashboard (Email Sending, activity log) shows deliveries and bounces, found by
   message id. Cloudflare stops sending to an address after a hard bounce or a complaint.
 
-| Reason | Meaning |
-| --- | --- |
-| `not_configured`, `bad_relay_settings` | The Key Vault secret is missing or malformed. |
-| `no_answer ...` | The Worker didn't answer in time or couldn't be reached. |
-| `http_401 unauthorised` | The token in Key Vault and the Worker's `RELAY_TOKEN` differ. |
-| `http_403 recipient_not_allowed` | `ALLOWED_TO` on the Worker doesn't include this address. |
-| `http_502 E_...` | Cloudflare refused the message; the code is from its Email Sending documentation. |
-| `not_one_recipient`, `empty_body`, `too_large` | The message isn't one the site should send. |
+| Reason                                         | Meaning                                                                           |
+| ---------------------------------------------- | --------------------------------------------------------------------------------- |
+| `not_configured`, `bad_relay_settings`         | The Key Vault secret is missing or malformed.                                     |
+| `no_answer ...`                                | The Worker didn't answer in time or couldn't be reached.                          |
+| `http_401 unauthorised`                        | The token in Key Vault and the Worker's `RELAY_TOKEN` differ.                     |
+| `http_403 recipient_not_allowed`               | `ALLOWED_TO` on the Worker doesn't include this address.                          |
+| `http_502 E_...`                               | Cloudflare refused the message; the code is from its Email Sending documentation. |
+| `not_one_recipient`, `empty_body`, `too_large` | The message isn't one the site should send.                                       |
 
 ## Turning email on, off, or limiting it
 
