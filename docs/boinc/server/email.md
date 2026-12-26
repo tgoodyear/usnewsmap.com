@@ -53,4 +53,5 @@ The Worker's `ALLOWED_TO` secret decides who can get email: a list of addresses 
 everyone, and nobody when it is unset. A change takes effect at once and needs no server restart.
 
 To change the token, set the new value as `RELAY_TOKEN` and in `boinc-mail-relay`, then restart the
-server. Messages fail with `http_401` in between.
+server. Messages fail with `http_401` in between. [ADR-0024](../../design/adr/0024-cloudflare-tunnel-and-r2-credentials.md)
+(item 7) records why this shared token is allowed and what it can do.
