@@ -303,7 +303,7 @@ class Incremental(unittest.TestCase):
         path = self.file(self.t.hot, "keep", "b_one", 1)
         path.with_name("1.jp2.json").write_text(json.dumps({"sha256": SHA[8]}))
         self.t.rows.append(dict(self.t.rows[0], sha256=SHA[8]))
-        self.assertEqual(self.t.step(at=2)[1], [2, 3, 4, 5, 8])
+        self.assertEqual(self.t.step("--max-drop-percent", "100", at=2)[1], [2, 3, 4, 5, 8])
 
     def test_a_failed_look_is_not_remembered(self):
         real = os.stat
@@ -350,7 +350,7 @@ class Incremental(unittest.TestCase):
         for n in (1, 2):
             self.file(self.t.hot, "keep", "b_one", n).unlink()
         self.t.state.write_bytes(b"torn")
-        self.assertIn("from 4 to 2 scans", self.refused())
+        self.assertIn("lose 2 of its 4 scans", self.refused())
         got, shas = self.t.step("--max-drop-percent", "100", at=1)
         self.assertEqual(shas, [3, 4])
         self.assertEqual(self.t.step(at=2)[1], [3, 4])  # the smaller list is the new measure
@@ -358,7 +358,7 @@ class Incremental(unittest.TestCase):
     def test_an_emptied_index_is_refused(self):
         self.t.step()
         self.t.rows.clear()
-        self.assertIn("from 4 to 0 scans", self.refused())
+        self.assertIn("lose 4 of its 4 scans", self.refused())
 
     def test_a_state_that_cannot_be_used_makes_the_pass_full(self):
         self.t.step()
@@ -387,6 +387,8 @@ class Incremental(unittest.TestCase):
         self.assertEqual(self.t.step(at=1)[0]["full_reason"], "the index is shorter")
         self.t.rows.insert(0, {"pad": "x"})
         self.assertEqual(self.t.step(at=2)[0]["full_reason"], "the index was rewritten")
+        self.t.rows.reverse()  # the same length, ending in a whole line
+        self.assertEqual(self.t.step(at=3)[0]["full_reason"], "the index was rewritten")
 
     def test_without_state_every_pass_is_full_and_no_state_is_written(self):
         self.t.publish()
@@ -394,13 +396,47 @@ class Incremental(unittest.TestCase):
         self.assertEqual((printed["full_reason"], printed["checked"]), ("no --state", 5))
         self.assertFalse(self.t.state.exists())
 
-    def test_a_state_that_cannot_be_written_does_not_hide_a_change(self):
+    def test_a_state_that_cannot_be_written_leaves_the_old_list(self):
         self.t.step()
-        self.t.scan(self.t.hot, "keep", 6, batch="b_new")
+        self.file(self.t.hot, "keep", "b_one", 1).unlink()
+        before = self.t.files()
         with mock.patch.object(sc, "save_state", side_effect=OSError("full")), self.assertRaises(OSError):
-            self.t.step(at=1)
-        got, shas = self.t.step(at=2)
-        self.assertEqual((got["checked"], shas), (1, [1, 2, 3, 4, 6]))
+            self.t.step("--full", "--max-drop-percent", "100", at=1)
+        self.assertEqual(self.t.files(), before)
+
+    def test_a_scan_a_list_left_out_does_not_come_back_unchecked(self):
+        """A run that stops between the state and the list: the next list is the state's."""
+        self.t.step()
+        self.file(self.t.hot, "keep", "b_one", 1).unlink()
+        real = sc.write_atomic
+
+        def stopping(path, mode, chunks):
+            if path == str(self.t.out):
+                raise OSError("full")
+            real(path, mode, chunks)
+        with mock.patch.object(sc, "write_atomic", stopping), self.assertRaises(OSError):
+            self.t.step("--full", "--max-drop-percent", "100", at=1)
+        got, shas = self.t.step("--max-drop-percent", "100", at=2)
+        self.assertEqual((got["full"], shas), (False, [2, 3, 4]))
+
+    def test_new_scans_do_not_hide_a_loss(self):
+        self.t.step()
+        for n in (1, 2):
+            self.file(self.t.hot, "keep", "b_one", n).unlink()
+        for n in (6, 7, 8):
+            self.t.scan(self.t.hot, "keep", n, batch="b_new")
+        self.assertIn("lose 2 of its 4 scans", self.refused("--full"))
+
+    def test_a_batch_whose_look_failed_still_counts_when_it_goes(self):
+        self.t.step()
+        real = sc.batch_places
+        with mock.patch.object(sc, "batch_places", lambda b, r: None if b == "b_two" else real(b, r)):
+            got, shas = self.t.step(at=1)
+        self.assertEqual((got["checked"], got["batches_vanished"], shas), (1, 0, [1, 2, 3, 4]))
+        self.assertEqual(self.t.step(at=2)[0]["checked"], 0)
+        # Gone from the first root, with a copy in the second.
+        shutil.move(self.t.hot / "buffer" / "b_two", self.t.cold / "buffer" / "b_two")
+        self.assertIn("are gone from", self.refused(at=3))
 
     def test_bad_bounds_are_refused(self):
         for bad in (["--full-hours", "0"], ["--full-hours", "nan"], ["--missing-hours", "inf"],

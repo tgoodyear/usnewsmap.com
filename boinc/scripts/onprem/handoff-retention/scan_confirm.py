@@ -31,7 +31,7 @@ under every root (a few stats a batch, none a scan). A row is checked on disk wh
     last checked;
   - the pass is full: --full-hours (default 168) have passed since the last full pass began, or
     --full is given, or the state is missing, unreadable, of another version or made with
-    other roots, or the index is shorter than it was or is another file. Without --state every
+    other roots, or the part of the index read last time is not as it was. Without --state every
     pass is full.
 The list is always made from the rows in the index now, so a row that left it leaves the list.
 
@@ -49,13 +49,15 @@ index gains a row for it, and otherwise within --missing-hours, one timer interv
 A run stops, and leaves the old list and the old state as they are, when a root holds no batch
 directory in keep/ or buffer/ (not mounted, or empty) before or after the pass, when a root was
 replaced during the pass, when more than --max-drop-percent (default 5) of the batches a root
-held at the last run are gone from it, or when the list would lose more than that share of
-its entries. When such a loss is real, run once with --max-drop-percent 100.
+held at the last run are gone from it, or when more than that share of the old list's entries
+would not be on the new one, whatever was added. When such a loss is real, run once with
+--max-drop-percent 100.
 
 --out is written through a temporary name and renamed: a first line `# {json}` (version,
 generated time, `last_full`, the index's size and row count, confirmed and missing counts, what
 the pass checked), then the confirmed sha256 values, sorted, one per line. --state is written
-the same way, after the list. It reads only and writes only --out and --state.
+the same way, before the list: a list never leaves out a scan that the state still confirms. It
+reads only and writes only --out and --state.
 """
 import argparse
 import errno
@@ -133,9 +135,10 @@ def scan_name(row):
     return str(row.get("batch")), str(row.get("doc_id"))
 
 
-def index_rows(path, start, end):
-    """(offset after the line, row) for each whole line from start to end. The fetcher may be
-    mid-append: a last line without its newline is not a row yet, and is read next time."""
+def index_rows(path, start, end, digest=None):
+    """(offset after the line, row) for each whole line from start to end, adding the lines to
+    `digest`. The fetcher may be mid-append: a last line without its newline is not a row yet,
+    and is read next time."""
     with open(path, "rb") as f:
         f.seek(start)
         offset = start
@@ -143,6 +146,8 @@ def index_rows(path, start, end):
             offset += len(line)
             if offset > end or not line.endswith(b"\n"):
                 return
+            if digest:
+                digest.update(line)
             try:
                 row = json.loads(line)
             except ValueError:
@@ -249,6 +254,16 @@ def key_set(keys):
     return {keys[i:i + KEY_BYTES] for i in range(0, len(keys), KEY_BYTES)}
 
 
+def prefix_digest(path, end):
+    """The digest of the file's first `end` bytes, as index_rows adds them up."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while end > 0 and (block := f.read(min(end, 1 << 20))):
+            digest.update(block)
+            end -= len(block)
+    return digest.hexdigest()
+
+
 def why_full(a, state, now, size):
     """Why the pass has to look at every row, or None."""
     if a.full:
@@ -256,22 +271,20 @@ def why_full(a, state, now, size):
     # A last pass in the future (the clock was set back) says nothing about its age.
     if not 0 <= now - state["last_full"] < a.full_hours * 3600:
         return "due"
-    end = state["index_end"]
-    if size < end:
+    if size < state["index_end"]:
         return "the index is shorter"
-    if end:
-        with open(a.index, "rb") as f:
-            f.seek(end - 1)
-            if f.read(1) != b"\n":
-                return "the index was rewritten"
+    if prefix_digest(a.index, state["index_end"]) != state["index_sha256"]:
+        return "the index was rewritten"
     return None
 
 
-def listed_before(path):
-    """How many the list to be replaced confirms, or None when there is none to read."""
+def lost_from(path, shas):
+    """(entries of the list to be replaced, how many of them are not in shas), or None when
+    there is no list to read."""
     try:
         with open(path) as f:
-            return int(json.loads(f.readline()[2:])["confirmed"])
+            before = int(json.loads(f.readline()[2:])["confirmed"])
+            return before, before - sum(bytes.fromhex(line.strip()) in shas for line in f)
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -342,7 +355,7 @@ def publish(a):
             seen[batch] = batches[batch] if batch in batches else batch_places(batch, roots)
         return seen[batch] is not None and seen[batch] == was.get(batch)
 
-    end = 0
+    end, digest = 0, hashlib.sha256()
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
         pending = []
 
@@ -353,7 +366,7 @@ def publish(a):
                 settle(row, key, ok)
             pending.clear()
 
-        for end, row in index_rows(a.index, 0, size):
+        for end, row in index_rows(a.index, 0, size, digest):
             if row is None:
                 continue
             counts["rows"] += 1
@@ -372,11 +385,10 @@ def publish(a):
 
     if root_ids(roots) != ids:
         sys.exit("error: a root was replaced during the pass; nothing written")
-    before = listed_before(a.out)
-    if before is None:
-        before = state["confirmed"] if state else 0
-    if (before - len(shas)) * 100 > before * a.max_drop_percent:
-        sys.exit(f"error: the list would go from {before} to {len(shas)} scans; nothing written")
+    before, lost = lost_from(a.out, shas) or (
+        (state["confirmed"], state["confirmed"] - len(shas)) if state else (0, 0))
+    if lost * 100 > before * a.max_drop_percent:
+        sys.exit(f"error: the list would lose {lost} of its {before} scans; nothing written")
     # A digest the index lists twice (a re-fetch) counts once, and once any copy is confirmed
     # it is confirmed.
     missing -= shas
@@ -387,16 +399,19 @@ def publish(a):
                   last_missing_check=utc(last_missing), batches=len(seen),
                   batches_vanished=len(vanished),
                   batches_changed=sum(seen[b] is None or seen[b] != was[b] for b in seen if b in was))
+    # Before the list: were it after, a state that could not be written would still confirm a
+    # scan this list leaves out, and the next run would list it again unchecked.
+    if a.state:
+        # A batch whose look failed keeps its last known places, so that its loss still counts.
+        # Its rows were checked by this run.
+        places = {b: was.get(b) if p is None else p for b, p in seen.items()}
+        save_state(a.state, {"roots": roots, "last_full": last_full, "last_missing": last_missing,
+                             "index_end": end, "index_sha256": digest.hexdigest(), "confirmed": len(shas),
+                             "batches": {b: p for b, p in places.items() if p is not None}},
+                   found_keys, missing_keys)
     first = "# " + json.dumps(header, sort_keys=True) + "\n"
     lines = itertools.chain([first], (sha.hex() + "\n" for sha in sorted(shas)))
     write_atomic(a.out, 0o644, map(str.encode, lines))
-    # After the list: a run stopped between the two leaves an older state, whose rows and
-    # batches the next run compares again.
-    if a.state:
-        save_state(a.state, {"roots": roots, "last_full": last_full, "last_missing": last_missing,
-                             "index_end": end, "confirmed": len(shas),
-                             "batches": {b: p for b, p in seen.items() if p is not None}},
-                   found_keys, missing_keys)
     print(json.dumps(dict(header, step="scan-confirm", full_reason=reason), sort_keys=True))
     return 0
 
