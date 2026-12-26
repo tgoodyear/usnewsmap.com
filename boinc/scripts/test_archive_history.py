@@ -3056,18 +3056,111 @@ class LockWaitTests(unittest.TestCase):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
         held = self.hold(self.locks[0])
         self.addCleanup(held.close)
-        real, waits = time.sleep, []
+        real, waits = archive.queued_lock, []
 
-        def sleep(secs):
-            self.hold(lock.with_name(lock.name + ".gate")).close()
-            waits.append(secs)
-            real(secs)
+        def queued(path, secs):
+            for free in (lock.with_name(lock.name + ".gate"), lock):
+                self.hold(free).close()
+            waits.append(path)
+            return real(path, secs)
 
-        with mock.patch.object(archive.time, "sleep", sleep), \
+        with mock.patch.object(archive, "queued_lock", queued), \
                 self.assertRaisesRegex(archive.Refused, "step.lock is locked"):
             with archive.flocked([self.locks[0], lock], wait_secs=0.2, gated=True):
                 self.fail("took a held lock")
-        self.assertTrue(waits)
+        self.assertEqual(set(waits), {self.locks[0]})
+
+    def lock_waiters(self, path):
+        """How many opens of `path` the kernel has queued for its lock."""
+        inode = f":{path.stat().st_ino}"
+        with open("/proc/locks") as locks:
+            return sum(1 for line in locks if " -> " in line and line.split()[6].endswith(inode))
+
+    @unittest.skipUnless(os.path.exists("/proc/locks"), "needs /proc/locks")
+    def test_steps_that_queue_one_after_another_do_not_keep_it_waiting(self):
+        # Two steps that take the step lock in turn, each queued before the other lets go: the lock
+        # is never free for a try that doesn't queue.
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        done = threading.Event()
+        held = self.hold(self.locks[0])
+        turns = []
+
+        def step():
+            while not done.is_set():
+                with open(self.locks[0], "a") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                    turns.append(time.monotonic())
+                    # Lets go only once another taker is queued, so no try finds the lock free.
+                    until = time.monotonic() + 2
+                    while not done.is_set() and time.monotonic() < until and not self.lock_waiters(self.locks[0]):
+                        time.sleep(0.01)
+                    time.sleep(0.05)
+
+        def let_go():  # once both steps and the bridge step are queued behind the first holder
+            until = time.monotonic() + 4
+            while time.monotonic() < until and self.lock_waiters(self.locks[0]) < 3:
+                time.sleep(0.01)
+            queued.append(self.lock_waiters(self.locks[0]))
+            held.close()
+
+        queued = []
+        threads = [threading.Thread(target=step) for _ in range(2)]
+        try:
+            for thread in threads:
+                thread.start()
+            until = time.monotonic() + 5
+            while self.lock_waiters(self.locks[0]) < 2:
+                self.assertLess(time.monotonic(), until, "the steps never queued")
+                time.sleep(0.01)
+            threads.append(threading.Thread(target=let_go))
+            threads[-1].start()
+            with archive.flocked([self.locks[0], lock], wait_secs=10, gated=True):
+                for path in (self.locks[0], lock):
+                    with open(path, "a") as other, self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = len(turns)
+        finally:
+            done.set()
+            held.close()  # a step still queued behind it would never end
+            for thread in threads:
+                if thread.ident:
+                    thread.join()
+        self.assertEqual(queued, [3])  # the bridge step queued behind both
+        self.assertGreaterEqual(got, 2)  # and they handed the lock on while it waited
+        self.hold(self.locks[0]).close()  # let go
+        phases = [(event["phase"], event["lock"]) for event in self.lock_events()]
+        self.assertEqual(phases[-6:], [("acquired", "step.lock"), ("acquired", lock.name + ".gate"),
+                                       ("acquired", lock.name), ("released", lock.name + ".gate"),
+                                       ("released", "step.lock"), ("released", lock.name)])
+
+    def test_a_queued_lock_is_let_go_when_the_gate_is_held(self):
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        gate = lock.with_name(lock.name + ".gate")
+        held = self.hold(self.locks[0])
+        real, seen = archive.queued_lock, []
+
+        def queued(path, secs):
+            held.close()
+            handle = real(path, secs)
+            seen.append(self.hold(gate))  # another step comes to the gate meanwhile
+            return handle
+
+        real_sleep = time.sleep
+
+        def sleep(secs):
+            self.hold(self.locks[0]).close()  # nothing but the gate is waited for
+            seen[0].close()
+            real_sleep(min(secs, 0.02))
+
+        with mock.patch.object(archive, "queued_lock", queued), mock.patch.object(archive.time, "sleep", sleep):
+            with archive.flocked([self.locks[0], lock], wait_secs=5, gated=True):
+                pass
+        self.assertEqual(len(seen), 1)
+        # The second time it is free: the first wait isn't counted again.
+        waits = [event["secs"] for event in self.lock_events()
+                 if (event["phase"], event["lock"]) == ("acquired", "step.lock")]
+        self.assertEqual(len(waits), 2)
+        self.assertEqual(waits[1], 0)
 
     def test_no_other_lock_is_touched_while_the_hand_off_lock_or_its_gate_is_held(self):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
