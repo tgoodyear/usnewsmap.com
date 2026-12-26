@@ -3056,18 +3056,75 @@ class LockWaitTests(unittest.TestCase):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
         held = self.hold(self.locks[0])
         self.addCleanup(held.close)
-        real, waits = time.sleep, []
+        real, waits = archive.queued_lock, []
 
-        def sleep(secs):
-            self.hold(lock.with_name(lock.name + ".gate")).close()
-            waits.append(secs)
-            real(secs)
+        def queued(path, secs):
+            for free in (lock.with_name(lock.name + ".gate"), lock):
+                self.hold(free).close()
+            waits.append(path)
+            return real(path, secs)
 
-        with mock.patch.object(archive.time, "sleep", sleep), \
+        with mock.patch.object(archive, "queued_lock", queued), \
                 self.assertRaisesRegex(archive.Refused, "step.lock is locked"):
             with archive.flocked([self.locks[0], lock], wait_secs=0.2, gated=True):
                 self.fail("took a held lock")
-        self.assertTrue(waits)
+        self.assertEqual(set(waits), {self.locks[0]})
+
+    def test_steps_that_queue_one_after_another_do_not_keep_it_waiting(self):
+        # Two steps that take the step lock in turn, each queued before the other lets go: the lock
+        # is never free for a try that doesn't queue.
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        done, first = threading.Event(), threading.Event()
+
+        def step():
+            while not done.is_set():
+                with open(self.locks[0], "a") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                    first.set()
+                    time.sleep(0.1)
+
+        threads = [threading.Thread(target=step) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        first.wait()
+        try:
+            with archive.flocked([self.locks[0], lock], wait_secs=5, gated=True):
+                for path in (self.locks[0], lock):
+                    with open(path, "a") as other, self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            done.set()
+            for thread in threads:
+                thread.join()
+        self.hold(self.locks[0]).close()  # let go
+        phases = [(event["phase"], event["lock"]) for event in self.lock_events()]
+        self.assertEqual(phases[-6:], [("acquired", "step.lock"), ("acquired", lock.name + ".gate"),
+                                       ("acquired", lock.name), ("released", lock.name + ".gate"),
+                                       ("released", "step.lock"), ("released", lock.name)])
+
+    def test_a_queued_lock_is_let_go_when_the_gate_is_held(self):
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        gate = lock.with_name(lock.name + ".gate")
+        held = self.hold(self.locks[0])
+        real, seen = archive.queued_lock, []
+
+        def queued(path, secs):
+            held.close()
+            handle = real(path, secs)
+            seen.append(self.hold(gate))  # another step comes to the gate meanwhile
+            return handle
+
+        real_sleep = time.sleep
+
+        def sleep(secs):
+            self.hold(self.locks[0]).close()  # nothing but the gate is waited for
+            seen[0].close()
+            real_sleep(min(secs, 0.02))
+
+        with mock.patch.object(archive, "queued_lock", queued), mock.patch.object(archive.time, "sleep", sleep):
+            with archive.flocked([self.locks[0], lock], wait_secs=5, gated=True):
+                pass
+        self.assertEqual(len(seen), 1)
 
     def test_no_other_lock_is_touched_while_the_hand_off_lock_or_its_gate_is_held(self):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
