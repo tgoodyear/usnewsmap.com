@@ -111,6 +111,8 @@ struct Upload {
     len: u64,
     md5: String,
     body: Body,
+    /// The file `body` names, when it is a copy made for this upload.
+    _copy: Option<tempfile::NamedTempFile>,
 }
 
 enum Body {
@@ -133,6 +135,7 @@ impl Upload {
             len,
             md5,
             body,
+            _copy: None,
         }
     }
 }
@@ -428,6 +431,7 @@ fn quality_inputs(job: &QualityJob, unit: &Path, cap: usize) -> anyhow::Result<V
                     len: std::fs::metadata(&path)?.len(),
                     md5: md5.clone(),
                     body: Body::File(path),
+                    _copy: None,
                 });
             }
             let bytes = read(&path, quality::submit::limit(file))?;
@@ -596,13 +600,21 @@ fn inputs(root: &Path, record: &Record, cap: usize) -> anyhow::Result<Vec<Upload
     let request = read(&input.join("request.json"), boinc::MAX_REQUEST)?;
     let job: boinc::Job = serde_json::from_slice(&request)?;
     ensure!(job == record.job, "staged request changed");
-    let page = read(&input.join("page"), boinc::MAX_SCAN)?;
-    ensure!(
-        page.len() as u64 == job.scan.bytes && boinc::sha256(&page) == job.scan.sha256,
-        "staged scan changed"
-    );
+    let name = format!("{id}_page");
+    let page = match crate::scan_share::peek(&input, &job)? {
+        (bytes, Some(path)) => Upload::of(name, bytes, &path, cap),
+        // Another process may prune a shared scan before it is streamed.
+        (bytes, None) if bytes.len() > cap => {
+            let mut copy = tempfile::NamedTempFile::new()?;
+            std::io::Write::write_all(&mut copy, &bytes)?;
+            let mut page = Upload::of(name, bytes, copy.path(), cap);
+            page._copy = Some(copy);
+            page
+        }
+        (bytes, None) => Upload::of(name, bytes, &input, cap),
+    };
     Ok(vec![
-        Upload::of(format!("{id}_page"), page, &input.join("page"), cap),
+        page,
         Upload::of(
             format!("{id}_request_json"),
             request,
@@ -1215,6 +1227,43 @@ mod tests {
         .unwrap();
         atomic(&d.join("page"), page).unwrap();
         save(root, r).unwrap();
+    }
+
+    /// #2653: a shared scan over the cap is streamed from a copy of the checked bytes, and the
+    /// job folder is left as it was.
+    #[test]
+    fn a_shared_scan_over_the_cap_outlives_its_staged_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let page = b"a shared scan".to_vec();
+        let r = record(&page, 1, |_| {});
+        stage(tmp.path(), &r, &page);
+        let d = tmp.path().join("jobs").join(&r.job.id);
+        std::fs::remove_file(d.join("page")).unwrap();
+        let scans = crate::scan_share::Scans {
+            staged: Some(tmp.path().join("staged")),
+            kept: vec![tmp.path().join("kept")],
+            share: true,
+        };
+        let mut staged = PathBuf::new();
+        for tree in ["kept", "staged"] {
+            let paths = crate::scan_share::staged_paths(&tmp.path().join(tree), &r.job).unwrap();
+            staged = paths[0].clone();
+            atomic(&staged, &page).unwrap();
+        }
+        assert!(crate::scan_share::refer(&d, &r.job, &scans).unwrap());
+
+        let small = inputs(tmp.path(), &r, page.len()).unwrap();
+        assert!(matches!(&small[0].body, Body::Bytes(b) if *b == page));
+        let ups = inputs(tmp.path(), &r, page.len() - 1).unwrap();
+        std::fs::remove_file(&staged).unwrap();
+        let Body::File(path) = &ups[0].body else {
+            panic!("a page over the cap is streamed")
+        };
+        let path = path.clone();
+        assert_eq!(std::fs::read(&path).unwrap(), page);
+        assert!(!d.join("page").exists());
+        drop(ups);
+        assert!(!path.exists());
     }
 
     fn cfg(base: &str, batch: u32, dry: bool) -> Config {

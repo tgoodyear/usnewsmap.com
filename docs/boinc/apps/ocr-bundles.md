@@ -68,7 +68,9 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
   host's `bridge.env` sets `USNM_PULL_PARALLEL` (1 to 16): a pull holds its page in memory, a
   page may be 128 MiB, and the Azure bridge job has 1 GiB. If that call fails,
   no unit of the step is submitted; a repeat of the call reports the state of a page it pulled
-  before. Then it runs
+  before. With `USNM_SHARE_SCANS=1` the pages stay in the staging tree and are read from there
+  ([batch-scheduler.md](../server/batch-scheduler.md#sharing-scans-instead-of-copying-them-2653)).
+  Then it runs
   `usnm-boinc submit-bundle` once for the step, with a `--unit <id>+<id>...` for each unit
   that still has reserved pages, and `--parallel M`. M is 1 unless the host's `bridge.env`
   sets `USNM_SUBMIT_PARALLEL` (1 to 16): a bundle's pages are held in memory while it is

@@ -2849,6 +2849,64 @@ async fn an_onprem_export_leaves_the_page_out_of_the_container() {
         page
     );
 
+    // A sharing pull (#2653) refers to the staged scan when the kept store has it too, and
+    // leaves the page out of the job folder.
+    let kept = fx.tmp.path().join("kept-scans");
+    let to = kept.join("keep/test_pilot/sn00000001/1900-01-01/1/1.jpg");
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::write(&to, &page).unwrap();
+    let mut scans = usnm_boinc::scan_share::Scans {
+        staged: Some(pushed.clone()),
+        kept: vec![kept],
+        share: true,
+    };
+    let sharing = fx.tmp.path().join("server-sharing");
+    let job = sharing.join("jobs").join(&id);
+    let ids = [id.clone()];
+    for _ in 0..2 {
+        assert_eq!(
+            handoff::pull_many(container.clone(), &sharing, &ids, scans.clone(), 1)
+                .await
+                .unwrap(),
+            [Pulled::Reserved]
+        );
+        assert!(!job.join("page").exists());
+        let reference: usnm_boinc::scan_share::Reference =
+            serde_json::from_slice(&std::fs::read(job.join("scan.json")).unwrap()).unwrap();
+        assert!(reference.path.starts_with(&pushed));
+        assert_eq!(reference.bytes, page.len() as u64);
+        assert_eq!(reference.sha256, boinc::sha256(&page));
+    }
+    for name in ["request.json", "record.json"] {
+        assert_eq!(
+            std::fs::read(job.join(name)).unwrap(),
+            std::fs::read(server.join("jobs").join(&id).join(name)).unwrap()
+        );
+    }
+    // With sharing off again and the staged scan unreadable, then pruned, the next pull copies
+    // the kept scan.
+    scans.share = false;
+    let locked = fx.tmp.path().join("locked");
+    let staged = locked.join("keep/test_pilot/sn00000001/1900-01-01/1/1.jpg");
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::write(&staged, &page).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    for tree in [Some(locked), None] {
+        scans.staged = tree;
+        assert_eq!(
+            handoff::pull_with(container.as_ref(), &sharing, &id, scans.clone())
+                .await
+                .unwrap(),
+            Pulled::Reserved
+        );
+        assert_eq!(std::fs::read(job.join("page")).unwrap(), page);
+        std::fs::remove_file(job.join("page")).unwrap();
+    }
+
     // After the staged scan is pruned: a retry of the reserved job uses the server's own
     // copy, and a job past reservation needs no page at all.
     std::fs::remove_dir_all(&pushed).unwrap();
@@ -3167,7 +3225,16 @@ async fn pull_many_copies_a_steps_jobs_under_one_lock() {
     let server = first.tmp.path().join("server-handoff");
     let pull = |ids: Vec<String>, parallel| {
         let (container, server) = (container.clone(), server.clone());
-        async move { handoff::pull_many(container, &server, &ids, None, parallel).await }
+        async move {
+            handoff::pull_many(
+                container,
+                &server,
+                &ids,
+                usnm_boinc::scan_share::Scans::default(),
+                parallel,
+            )
+            .await
+        }
     };
 
     let twice = pull(vec![ids[0].clone(), ids[1].clone(), ids[0].clone()], 4).await;

@@ -62,6 +62,11 @@ pub enum HandoffCommands {
         /// comes from there when it matches, and from the container otherwise (#1116).
         #[arg(long)]
         scans: Option<PathBuf>,
+        /// Refer to the staged scan (`scan.json`) instead of copying it into the job folder,
+        /// when the kept store (USNM_KEPT_SCANS) also holds one (#2653). The other pages are
+        /// copied, and stderr says how many and why.
+        #[arg(long, requires = "scans")]
+        share_scans: bool,
     },
     /// Server side: write a job's spool files, its host id and trust.json to the container.
     /// With --root (the server's hand-off root), a page submitted in an OCR bundle gets its
@@ -160,7 +165,13 @@ pub async fn run(command: HandoffCommands) -> anyhow::Result<()> {
             list,
             parallel,
             scans,
+            share_scans,
         } => {
+            let scans = crate::scan_share::Scans {
+                staged: scans,
+                kept: crate::kept::roots(),
+                share: share_scans,
+            };
             anyhow::ensure!(list || job.len() == 1, "more than one --job needs --list");
             let state = |pulled: &x::Pulled| -> anyhow::Result<String> {
                 Ok(match pulled {
@@ -173,12 +184,12 @@ pub async fn run(command: HandoffCommands) -> anyhow::Result<()> {
             };
             let store = usnm_store::open(&from_url)?;
             if list {
-                let pulled = x::pull_many(store, &root, &job, scans.as_deref(), parallel).await?;
+                let pulled = x::pull_many(store, &root, &job, scans, parallel).await?;
                 for (id, pulled) in job.iter().zip(&pulled) {
                     println!("{id} {}", state(pulled)?);
                 }
             } else {
-                let pulled = x::pull_with(store.as_ref(), &root, &job[0], scans.as_deref()).await?;
+                let pulled = x::pull_with(store.as_ref(), &root, &job[0], scans).await?;
                 println!("{}", state(&pulled)?);
             }
         }

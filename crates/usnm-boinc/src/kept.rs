@@ -60,6 +60,11 @@ pub fn job_page_from(dir: &Path, job: &boinc::Job, roots: &[PathBuf]) -> anyhow:
 
 /// The kept copy of `job`'s scan: bytes whose length and sha256 are the ones its request names.
 pub fn kept_scan(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>> {
+    Ok(find(job, roots)?.1)
+}
+
+/// The kept copy's path and its checked bytes.
+fn find(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     ensure!(
         !roots.is_empty(),
         "no kept-scans store is configured ({KEPT_SCANS_ENV} is not set)"
@@ -75,7 +80,9 @@ pub fn kept_scan(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>>
             for extension in EXTENSIONS {
                 let path = root.join(set).join(&relative).with_extension(extension);
                 match read_kept(&path, job.scan.bytes) {
-                    Ok(Some(scan)) if boinc::sha256(&scan) == job.scan.sha256 => return Ok(scan),
+                    Ok(Some(scan)) if boinc::sha256(&scan) == job.scan.sha256 => {
+                        return Ok((path, scan))
+                    }
                     Ok(Some(_)) | Err(_) => differs = Some(path),
                     Ok(None) => {}
                 }
@@ -99,6 +106,26 @@ pub fn kept_scan(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>>
         job.message.page,
         job.message.batch
     )
+}
+
+/// Whether the kept store holds the job's scan, read and checked as [`kept_scan`] does, in a
+/// file that is neither inside the staging tree `tree` nor the staged file itself under another
+/// name (a hard link, or the tree mounted twice): the staging prune would take it too.
+pub(crate) fn holds(job: &boinc::Job, roots: &[PathBuf], tree: &Path, staged: &Path) -> bool {
+    let own = |path: &Path| -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (std::fs::metadata(path)?, std::fs::metadata(staged)?);
+            if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+                return Ok(false);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = staged;
+        Ok(!path.canonicalize()?.starts_with(tree.canonicalize()?))
+    };
+    find(job, roots).is_ok_and(|(path, _)| own(&path).unwrap_or(false))
 }
 
 /// `<batch>/<lccn>/<date>/<ed>/<seq>` for the job's page, from its queue message. Each part is
