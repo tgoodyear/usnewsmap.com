@@ -12,6 +12,7 @@ has: login links, address changes and account deletion.
    with a token. The server holds no Cloudflare credential.
 3. The Worker sends it with Cloudflare Email Sending, always from `noreply@boinc.usnewsmap.com`.
    Cloudflare signs it (DKIM) and holds the SPF and DMARC records under `boinc.usnewsmap.com`.
+   The sending domain and the Worker are in Terraform, beside the Worker.
 
 The Worker's address and token are the Key Vault secret `boinc-mail-relay`, a JSON object
 `{"url": "https://.../send", "token": "..."}`. The server reads it at each start. If the secret is

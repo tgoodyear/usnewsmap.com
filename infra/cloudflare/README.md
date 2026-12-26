@@ -15,7 +15,8 @@ reads them from there. To change one, edit the file and open a pull request.
 
 The Workers, and the routes, custom domains, observability and route failure mode their deploys set, stay
 with `wrangler` and the deploy scripts (`edge/*/`). `edge-drift` still checks those against
-`edge/fallback-worker/zone-expected.json`. `southernblackout.usnewsmap.com` belongs to the
+`edge/fallback-worker/zone-expected.json`. The BOINC mail Worker and its sending domain have their own
+Terraform, in [`edge/boinc-mail`](../../edge/boinc-mail/README.md), applied by an operator. `southernblackout.usnewsmap.com` belongs to the
 great-southern-blackout repository's Terraform, and `nativeground.usnewsmap.com` to the native-ground
 repository's.
 

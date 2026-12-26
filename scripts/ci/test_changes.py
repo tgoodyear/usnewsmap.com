@@ -1071,7 +1071,7 @@ class BuildInputs(unittest.TestCase):
     def test_the_boinc_mail_worker_runs_in_the_edge_job(self):
         # Its tests run in the edge job, by path; its README is documentation.
         for path in ["edge/boinc-mail/worker.mjs", "edge/boinc-mail/worker.test.mjs",
-                     "edge/boinc-mail/wrangler.jsonc"]:
+                     "edge/boinc-mail/terraform/main.tf"]:
             with self.subTest(path=path):
                 self.assertEqual(self.select(path), {"edge", "code", "infra"})
         self.assertEqual(self.select("edge/boinc-mail/README.md"), {"markdown"})
