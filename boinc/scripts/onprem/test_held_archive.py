@@ -354,7 +354,7 @@ class HeldArchive(unittest.TestCase):
                          ["dispatch sees: archive lock held, gap file absent"] * 2)
         self.assertEqual([line for line in log if line.startswith("step ")],
                          [f"step -- --env prod --target archive --step bridge --var ARCHIVE_BATCH={n} "
-                          "--var ARCHIVE_SLICE_SECS=20 --wait-mins 1" for n in ("0001", "0002")])
+                          "--var ARCHIVE_SLICE_SECS=60 --wait-mins 1" for n in ("0001", "0002")])
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
         self.assertFalse((self.root / "lock.gap").exists())
         self.assertEqual((self.root / "timer").read_text().strip(), "active")

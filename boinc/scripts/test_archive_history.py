@@ -2808,8 +2808,9 @@ class SlicedBridgeTests(BridgeTests):
             archive.in_slices(contextlib.nullcontext, lambda: checks.append(1), item, ["a", "b"], 20, 0)
         self.assertEqual((seen, len(checks)), (["a", "a", "b"], 2))
 
-    def test_kept_reads_end_by_the_slices_deadline(self):
-        # Four reads of 8 seconds each, one after another: a third in the same slice would end after it.
+    def kept_reads(self, slice_secs):
+        """The time limit of each read and the length of each lock hold, for four reads of 8 seconds,
+        one after another."""
         clock, reads, holds = [1000.0], [], []
         real = archive.flocked
 
@@ -2829,10 +2830,22 @@ class SlicedBridgeTests(BridgeTests):
         with mock.patch.object(archive, "flocked", flocked), mock.patch.object(archive, "leave_kept", leave), \
                 mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(archive.time, "sleep"):
-            code, _, errors = run(self.leave("--slice-secs", "20", *self.APPLY))
+            code, _, errors = run(self.leave("--slice-secs", str(slice_secs), *self.APPLY))
         self.assertEqual(code, 0, errors)
+        return reads, holds
+
+    def test_kept_reads_end_by_the_slices_deadline(self):
+        # A third read in the same slice would end after it.
+        reads, holds = self.kept_reads(20)
         self.assertEqual(reads, [10] * 4)
-        self.assertLessEqual(max(holds), 20)
+        self.assertEqual(max(holds), 16)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_a_long_slice_keeps_only_a_short_reserve_for_a_read(self):
+        # All four fit in one slice: half of it kept in reserve would have stopped at the third.
+        reads, holds = self.kept_reads(60)
+        self.assertEqual(reads, [15] * 4)
+        self.assertEqual(max(holds), 32)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
     def test_jobs_that_waited_for_a_read_past_the_deadline_wait_for_the_next_slice(self):

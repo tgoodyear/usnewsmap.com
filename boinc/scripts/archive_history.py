@@ -150,6 +150,9 @@ STAGE_MARKS = (".stage-scans.lock", ".stage-scans.pruned")
 # the batch's pages are archived, so a slow store does not hold the step's locks.
 KEPT_READ_SECS = 60
 KEPT_TOTAL_SECS = 900
+# The same limit in a sliced bridge step, or half a slice if that is less. A slice starts no read
+# with less time than this left, so a long limit would leave the end of every slice unused.
+SLICED_READ_SECS = 15
 SPOOL_FILE = re.compile(
     r"usnm_([0-9a-f]{64})(__file_(result\.json|text\.txt|layout\.xml)|_error|_no_output_files)")
 BUNDLE_SPOOL_FILE = re.compile(
@@ -2929,8 +2932,7 @@ def bridge(args):
             left_out = LeftOut(batch / "bridge-left-out.jsonl")
             one_at_a_time = threading.Lock()  # the kept store's child and the left-out list
 
-            # A sliced run gives one read of the kept store no more than half a slice.
-            read_secs = min(KEPT_READ_SECS, args.slice_secs / 2) if sliced else KEPT_READ_SECS
+            read_secs = min(SLICED_READ_SECS, args.slice_secs / 2) if sliced else KEPT_READ_SECS
 
             # Every move below follows a check() under the same lock hold, which refused anything
             # in place that is not the planned file.
