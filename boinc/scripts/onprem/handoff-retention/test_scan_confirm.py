@@ -1,5 +1,6 @@
 """Tests for the scan confirmation list, with a throwaway scan tree."""
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -354,6 +355,50 @@ class Incremental(unittest.TestCase):
         got, shas = self.t.step("--max-drop-percent", "100", at=1)
         self.assertEqual(shas, [3, 4])
         self.assertEqual(self.t.step(at=2)[1], [3, 4])  # the smaller list is the new measure
+
+    def test_a_mass_loss_is_refused_without_a_usable_list_too(self):
+        self.t.step()
+        for n in (1, 2):
+            self.file(self.t.hot, "keep", "b_one", n).unlink()
+        for n in (6, 7, 8):
+            self.t.scan(self.t.hot, "keep", n, batch="b_new")
+        self.t.out.write_text("torn")
+        self.assertIn("lose 2 of its 4 scans", self.refused("--full"))
+
+    def test_two_runs_do_not_work_on_one_list(self):
+        self.t.step()
+        held = os.open(self.t.out.parent, os.O_RDONLY)  # as a run holds it
+        fcntl.flock(held, fcntl.LOCK_EX)
+        self.assertIn("another run", self.refused())
+        os.close(held)
+        self.t.step(at=1)
+        self.t.step(at=2)  # the lock went with the run
+
+    def test_an_index_rewritten_during_the_pass_changes_nothing(self):
+        self.t.step()
+        real, index = sc.why_full, self.t.base / "index.jsonl"
+
+        def rewriting(*args):
+            why = real(*args)
+            with open(index, "r+b") as f:  # in place, so the open file sees it
+                lines = f.read().splitlines(True)
+                f.seek(0)
+                f.write(b"".join([lines[1], lines[0], *lines[2:]]))
+            return why
+        with mock.patch.object(sc, "why_full", rewriting):
+            self.assertIn("rewritten during", self.refused())
+
+    def test_an_index_replaced_during_the_pass_is_the_next_runs(self):
+        self.t.step()
+        real, index = sc.why_full, self.t.base / "index.jsonl"
+
+        def replacing(*args):
+            why = real(*args)
+            (self.t.base / "new").write_text("")
+            os.replace(self.t.base / "new", index)
+            return why
+        with mock.patch.object(sc, "why_full", replacing):
+            self.assertEqual(self.t.step(at=1)[1], [1, 2, 3, 4])
 
     def test_an_emptied_index_is_refused(self):
         self.t.step()

@@ -50,8 +50,9 @@ A run stops, and leaves the old list and the old state as they are, when a root 
 directory in keep/ or buffer/ (not mounted, or empty) before or after the pass, when a root was
 replaced during the pass, when more than --max-drop-percent (default 5) of the batches a root
 held at the last run are gone from it, or when more than that share of the old list's entries
-would not be on the new one, whatever was added. When such a loss is real, run once with
---max-drop-percent 100.
+would not be on the new one, whatever was added (the state's rows are compared when the old
+list cannot be read). When such a loss is real, run once with --max-drop-percent 100. A run
+also stops when another one is working on the same --out: it holds a lock on that directory.
 
 --out is written through a temporary name and renamed: a first line `# {json}` (version,
 generated time, `last_full`, the index's size and row count, confirmed and missing counts, what
@@ -61,6 +62,7 @@ reads only and writes only --out and --state.
 """
 import argparse
 import errno
+import fcntl
 import hashlib
 import itertools
 import json
@@ -135,24 +137,23 @@ def scan_name(row):
     return str(row.get("batch")), str(row.get("doc_id"))
 
 
-def index_rows(path, start, end, digest=None):
+def index_rows(f, start, end, digest=None):
     """(offset after the line, row) for each whole line from start to end, adding the lines to
     `digest`. The fetcher may be mid-append: a last line without its newline is not a row yet,
     and is read next time."""
-    with open(path, "rb") as f:
-        f.seek(start)
-        offset = start
-        for line in f:
-            offset += len(line)
-            if offset > end or not line.endswith(b"\n"):
-                return
-            if digest:
-                digest.update(line)
-            try:
-                row = json.loads(line)
-            except ValueError:
-                row = None
-            yield offset, row if isinstance(row, dict) else None
+    f.seek(start)
+    offset = start
+    for line in f:
+        offset += len(line)
+        if offset > end or not line.endswith(b"\n"):
+            return
+        if digest:
+            digest.update(line)
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        yield offset, row if isinstance(row, dict) else None
 
 
 def root_ids(roots):
@@ -254,17 +255,17 @@ def key_set(keys):
     return {keys[i:i + KEY_BYTES] for i in range(0, len(keys), KEY_BYTES)}
 
 
-def prefix_digest(path, end):
+def prefix_digest(f, end):
     """The digest of the file's first `end` bytes, as index_rows adds them up."""
     digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        while end > 0 and (block := f.read(min(end, 1 << 20))):
-            digest.update(block)
-            end -= len(block)
+    f.seek(0)
+    while end > 0 and (block := f.read(min(end, 1 << 20))):
+        digest.update(block)
+        end -= len(block)
     return digest.hexdigest()
 
 
-def why_full(a, state, now, size):
+def why_full(a, state, now, index, size):
     """Why the pass has to look at every row, or None."""
     if a.full:
         return "--full"
@@ -273,7 +274,7 @@ def why_full(a, state, now, size):
         return "due"
     if size < state["index_end"]:
         return "the index is shorter"
-    if prefix_digest(a.index, state["index_end"]) != state["index_sha256"]:
+    if prefix_digest(index, state["index_end"]) != state["index_sha256"]:
         return "the index was rewritten"
     return None
 
@@ -295,12 +296,27 @@ def utc(t):
 
 def publish(a):
     now = time.time()
-    roots = [os.path.realpath(r) for r in a.root]
-    ids = root_ids(roots)
-    size = os.stat(a.index).st_size
+    # One run at a time, the timer's or one by hand: an older run must not put its answers over
+    # a newer one's. The lock goes with the process.
+    lock = os.open(os.path.dirname(os.path.abspath(a.out)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        roots = [os.path.realpath(r) for r in a.root]
+        ids = root_ids(roots)
+        # Opened once: an index put in its place meanwhile is the next run's.
+        with open(a.index, "rb") as index:
+            return publish_locked(a, now, roots, ids, index)
+    except BlockingIOError:
+        sys.exit("error: another run is working on this list; nothing written")
+    finally:
+        os.close(lock)
+
+
+def publish_locked(a, now, roots, ids, index):
+    size = os.fstat(index.fileno()).st_size
     state, reason = load_state(a.state, roots)
     if state:
-        reason = why_full(a, state, now, size)
+        reason = why_full(a, state, now, index, size)
     full = reason is not None
     was = state["batches"] if state else {}
 
@@ -326,8 +342,7 @@ def publish(a):
         known = key_set(state["found"])
         retry = not 0 <= now - state["last_missing"] < a.missing_hours * 3600
         absent = set() if retry else key_set(state["missing"])
-        fresh = {scan_name(row) for _, row in index_rows(a.index, state["index_end"], size) if row}
-        del state["found"], state["missing"]
+        fresh = {scan_name(row) for _, row in index_rows(index, state["index_end"], size) if row}
 
     found_keys, missing_keys = bytearray(), bytearray()
     shas, missing, seen = set(), set(), {}
@@ -356,6 +371,7 @@ def publish(a):
         return seen[batch] is not None and seen[batch] == was.get(batch)
 
     end, digest = 0, hashlib.sha256()
+    same_index = full or state["index_end"] == 0
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
         pending = []
 
@@ -366,7 +382,9 @@ def publish(a):
                 settle(row, key, ok)
             pending.clear()
 
-        for end, row in index_rows(a.index, 0, size, digest):
+        for end, row in index_rows(index, 0, size, digest):
+            if not same_index and end == state["index_end"]:
+                same_index = digest.hexdigest() == state["index_sha256"]
             if row is None:
                 continue
             counts["rows"] += 1
@@ -385,8 +403,12 @@ def publish(a):
 
     if root_ids(roots) != ids:
         sys.exit("error: a root was replaced during the pass; nothing written")
-    before, lost = lost_from(a.out, shas) or (
-        (state["confirmed"], state["confirmed"] - len(shas)) if state else (0, 0))
+    if not same_index:
+        sys.exit("error: the index was rewritten during the pass; nothing written")
+    before, lost = lost_from(a.out, shas) or (0, 0)
+    if not before and state:
+        before = state["keys"][0] // KEY_BYTES
+        lost = len(key_set(state["found"]) - key_set(bytes(found_keys)))
     if lost * 100 > before * a.max_drop_percent:
         sys.exit(f"error: the list would lose {lost} of its {before} scans; nothing written")
     # A digest the index lists twice (a re-fetch) counts once, and once any copy is confirmed
