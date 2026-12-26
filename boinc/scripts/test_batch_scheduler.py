@@ -6001,11 +6001,29 @@ class QueueModeTests(unittest.TestCase):
         before = dict(self.state["claims"][other])
         claims = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
         newer = message(2)
-        newer["message"] = "f" * 64
+        newer["message_sha256"] = "f" * 64
         claims.record_terminated([message(1), newer], 2, NOW)
         self.assertNotIn("lease_lost", self.state["claims"][page])
         self.assertNotEqual(self.state["claims"][page].get("claimed_at"), 1)
-        self.assertEqual(dict(self.state["claims"].get(other) or {}), before)
+        # The other page's claim file names the newer message now, so nothing is built from it.
+        self.assertEqual(self.state["claims"][other], {**before, "other_message": True})
+        self.assertEqual(list(self.state["claim_conflicts"]), [other])
+
+    def test_a_newer_message_claimed_before_a_sigterm_runs_no_step_on_the_host(self):
+        self.tick()
+        self.config["retire_settled"] = "confirm"
+        page = "sn12345678/1900-01-01/ed-1/seq-1"
+        called = []
+        self.fake.retire_settled = lambda *args: called.append("retire")
+        self.fake.deadline_retry = lambda *args: called.append("retry")
+        newer = message(1)
+        newer["message_sha256"] = "f" * 64
+        saved = []
+        batch.QueueFeed(self.config, self.state, self.fake, lambda: saved.append(1)).record_terminated(
+            [newer], 1, NOW)
+        self.assertEqual(called, [])
+        self.assertTrue(self.state["claims"][page]["other_message"])
+        self.assertTrue(saved)
 
     def test_a_claim_that_found_the_sync_lock_held_leaves_the_export_to_the_next_tick(self):
         # #2640: the export waits for the same lock, so its pages keep their claims for a tick.

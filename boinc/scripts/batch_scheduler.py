@@ -3592,15 +3592,12 @@ class QueueFeed:
     def record_terminated(self, fresh, need, now):
         """Keep the claims made before a SIGTERM: their messages are hidden for the lease. A
         message this plan already holds takes its new lease. A page it holds under another
-        message is left out, as settling that runs steps on the BOINC host, which a stopping
-        tick has no time for. Never raises, so the tick still ends as terminated."""
-        def kept(item):
-            page, claim = self.checked(item)
-            held = self.claims.get(page)
-            return held is None or (claim["message"] is not None and claim["message"] == held.get("message"))
-
+        message is marked as a conflict, as its claim file names the newer message now. With no
+        journals given (`owned`), nothing is retired or retried: those run steps on the BOINC
+        host, which a stopping tick has no time for. Never raises, so the tick still ends as
+        terminated."""
         try:
-            self.record([item for item in fresh if kept(item)], need, None, now)
+            self.record(fresh, need, None, now)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as error:
             log_event({"event": "boinc_batch_claims_not_kept", "claims": len(fresh), "error": type(error).__name__})
 
