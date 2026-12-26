@@ -179,6 +179,19 @@ class PhaseTest(unittest.TestCase):
         admitted, _ = self.run_main("--phase", "prepare", "--prompt-version", "3", bundle=4, unsent=3, held=5)
         self.assertEqual(admitted, [15])
 
+    def test_a_publication_with_nothing_unsent_still_checks_and_audits_its_units(self):
+        # Empty, or with held pages only: neither submits, and an earlier run's failed audit is made up.
+        for held in (0, 5):
+            for only in ((), ("--held-only",)):
+                with self.subTest(held=held, only=only), \
+                        mock.patch.object(qwen_submit, "staged_units") as checked:
+                    admitted, out = self.run_main("--phase", "publish", "--prompt-version", "3", *only,
+                                                  bundle=4, held=held)
+                    self.assertEqual((admitted, self.calls), ([], []))
+                    checked.assert_called_once()
+                    self.assertIn("audit", [name for name, _ in self.batches])
+                    self.assertEqual(json.loads(out), {"campaign": "camp", "status": "nothing_unsent", "verified_new": 0})
+
     def test_publish_with_the_images_own_binary_hashes_the_models_as_before(self):
         self.run_main("--phase", "publish", "--prompt-version", "3", "--submit-binary", "usnm-boinc")
         (submit,) = self.calls
@@ -451,6 +464,24 @@ class PublishReadsTest(unittest.TestCase):
         self.assertEqual(sorted(reads), sorted(self.root.glob("units/*/qwen.json")))
         self.put("units", "bundle-00006-g", "8" * 64, version=1)
         self.assertIn("holds request version 1", self.new_admission())
+
+    def test_a_publication_reserves_what_its_pending_units_ship(self):
+        self.fixture()
+        self.a.phase = "publish"
+        big = 5 * 64 * 1024**2  # sparse; past the four pages' reserve
+        for unit in ("bundle-00001-a", "bundle-00004-d"):  # the first is submitted already
+            with open(self.root / "units" / unit / "page.jpg", "wb") as f:
+                f.truncate(big)
+        shipped = sum(f.stat().st_size for unit in ("bundle-00004-d", "bundle-00005-e")
+                      for f in (self.root / "units" / unit).iterdir())
+        for spare, reason in ((0, None), (-1, "reserved_input_free_space")):
+            out = io.StringIO()
+            state = dict(self.STATE, free_bytes=50 * 1024**3 + shipped + spare)
+            with self.assertRaises(SystemExit) if reason else contextlib.nullcontext():
+                with contextlib.redirect_stdout(out):
+                    qwen_submit.admission(self.a, state, self.root)
+            decision = json.loads(out.getvalue())
+            self.assertEqual((decision["reason"], decision["reserve_bytes"]), (reason, shipped))
 
     def test_the_receipt_check_names_the_same_units_without_reading_them(self):
         self.fixture()

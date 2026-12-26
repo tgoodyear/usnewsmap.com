@@ -653,7 +653,9 @@ def assert_root_request_version(a, root, found=None):
                                f"not {a.prompt_version}; a version gets its own root")
 
 
-def admission(a, state, root):
+def staged_units(a, root):
+    """Checks the root's staged jobs against each other and the audit receipt: the pending units'
+    directories, the audited jobs and the receipt's bytes. Raises on anything to reconcile."""
     # One read of every job in the root serves the version check, the identity check and the
     # comparison with the audit receipt. The checks and their order are unchanged.
     # A publication sends units only and holds the bridge step lock, so it leaves out the pages
@@ -666,7 +668,7 @@ def admission(a, state, root):
     receipt = root / "audit.json"
     raw = receipt.read_bytes() if receipt.exists() else None
     verified = json.loads(raw) if raw is not None else {}
-    pending = 0
+    pending = []
     seen = set()
     units = root / "units"
     for path, job_bytes, job in found:
@@ -678,9 +680,20 @@ def admission(a, state, root):
         previous = verified.get(job["id"])
         if previous is not None and previous["job_sha256"] != hashlib.sha256(job_bytes).hexdigest():
             raise RuntimeError(f"Previously audited Qwen job changed: {path}; reconcile, never replay")
-        pending += not (path.parent / "submitted").exists()
+        if not (path.parent / "submitted").exists():
+            pending.append(path.parent)
     if set(verified) - seen:
         raise RuntimeError("Previously audited Qwen job missing or identity changed; reconcile, never replay")
+    return pending, verified, raw
+
+
+def admission(a, state, root):
+    pending, verified, raw = staged_units(a, root)
+    reserve = a.max_pages * a.reserve_mib * 1024**2
+    if a.phase == "publish":
+        # The submission copies each unit's files, and a bundle's strip can be far larger than one
+        # page's reserve. The unit count still sets the queue limits below.
+        reserve = max(reserve, sum(f.stat().st_size for unit in pending for f in unit.iterdir()))
     reason = None
     unreadable = unreadable_versions(state, a.prompt_version)
     if unreadable:
@@ -689,7 +702,7 @@ def admission(a, state, root):
         reason = "fresh_original_watermark"
     elif state["unresolved_native"] + a.max_pages > a.max_unresolved:
         reason = "unresolved_native_ceiling"
-    elif state["free_bytes"] - a.max_pages * a.reserve_mib * 1024**2 < a.min_free_gb * 1024**3:
+    elif state["free_bytes"] - reserve < a.min_free_gb * 1024**3:
         reason = "reserved_input_free_space"
     decision = {
         "status": "deferred" if reason else "admitted",
@@ -698,7 +711,8 @@ def admission(a, state, root):
         "fresh_pairs": state["fresh_pairs"], "max_ready_replicas": a.max_ready,
         "unresolved_native": state["unresolved_native"], "max_unresolved": a.max_unresolved,
         "free_bytes": state["free_bytes"], "reserve_mib_per_page": a.reserve_mib,
-        "min_free_gb": a.min_free_gb, "pending_staged_units": pending,
+        "reserve_bytes": reserve,
+        "min_free_gb": a.min_free_gb, "pending_staged_units": len(pending),
         "audit_total": len(verified), "prompt_version": a.prompt_version,
         "unreadable_app_versions": unreadable,
         "audit_sha256": hashlib.sha256(raw).hexdigest() if raw is not None else None,
@@ -1553,9 +1567,18 @@ def main():
     # every page directory under the step lock.
     held = held_pages(root) if a.bundle_size > 1 and a.phase != "publish" else 0
     unsent = unsubmitted_units(root) if a.bundle_size > 1 else 0
+    if a.phase == "publish" and a.bundle_size > 1 and not unsent:
+        # Nothing to submit, but a run that submitted its last unit and then failed in the audit
+        # left that unit without a receipt.
+        staged_units(a, root)
+        assert_submitted(root)
+        print(json.dumps({"campaign": a.campaign, "status": "nothing_unsent", **audit(root, a.project, batch)},
+                         sort_keys=True))
+        if a.sample:
+            assert_processed(root, a.sample)
+        return
     if a.held_only and not held and not unsent:
-        nothing = {"status": "nothing_unsent"} if a.phase == "publish" else {"held_pages": 0, "status": "nothing_held"}
-        print(json.dumps({"campaign": a.campaign, **nothing}, sort_keys=True))
+        print(json.dumps({"campaign": a.campaign, "held_pages": 0, "status": "nothing_held"}, sort_keys=True))
         return
     a.max_pages = new_pages + held + unsent
     admission(a, state, root)
