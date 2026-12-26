@@ -168,6 +168,11 @@ impl<'a, R: Runner> Worker<'a, R> {
         if self.collect.paused.try_exists()? {
             return Ok(Some("timers_paused"));
         }
+        // Several plans' holds could keep the shared tick lock taken for as long as the archive
+        // waits for it. As the tick's wrapper, none begins or goes on while the archive is there.
+        if archive_waits(&self.collect.archive_lock)? {
+            return Ok(Some("archive_running"));
+        }
         // A symlink is not the operator's file, as the tick's wrapper has it.
         match self.collect.side_by_side.symlink_metadata() {
             Ok(found) if found.is_file() => Ok(None),
@@ -317,6 +322,21 @@ impl<'a, R: Runner> Worker<'a, R> {
 
 fn read(path: &Path) -> anyhow::Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Whether the archive has its lock. It lets go of it between batches. A missing file is no
+/// archive, and the look is a shared one, so two workers do not see each other.
+fn archive_waits(path: &Path) -> anyhow::Result<bool> {
+    let lock = match std::fs::File::open(path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("the archive's lock"),
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error).context("the archive's lock"),
+    }
 }
 
 fn state(dir: &Path) -> anyhow::Result<State> {
@@ -512,7 +532,7 @@ mod tests {
             let collect = json!({"live": true, "controller_config": dir.join("tick.json"),
                 "flags": dir.join("tick.flags"), "state_dir": dir, "repo": "/", "hold_groups": 2,
                 "tick_lock": dir.join("tick.lock"), "side_by_side": dir.join("side-by-side"),
-                "paused": dir.join("paused")});
+                "paused": dir.join("paused"), "archive_lock": dir.join("archive.lock")});
             let plan = json!({"plan": "plan-1", "app": "usnm_ocr", "low_unsent": 1,
                 "collect": collect});
             let fake = Fake::default();
@@ -617,6 +637,29 @@ mod tests {
         assert_eq!(worker.hold().await.unwrap(), done(1, 0, 100, 150));
         std::fs::remove_file(paused).unwrap();
         assert_eq!(worker.hold().await.unwrap(), done(2, 0, 150, 0));
+    }
+
+    #[tokio::test]
+    async fn the_archive_goes_first() {
+        let bench = Bench::new(1..=250);
+        let worker = bench.worker();
+        let lock = std::fs::File::create(bench.dir.join("archive.lock")).unwrap();
+        lock.lock().unwrap();
+        let archive = Hold::Nothing("archive_running");
+        assert_eq!(worker.hold().await.unwrap(), archive);
+        assert!(bench.fake.ran.borrow().is_empty());
+        // One that comes during a hold waits for the running group alone.
+        lock.unlock().unwrap();
+        let lock = std::rc::Rc::new(lock);
+        let taken = lock.clone();
+        let then = move || taken.lock().unwrap();
+        *bench.fake.at_collect.borrow_mut() = Some(Box::new(then));
+        assert_eq!(worker.hold().await.unwrap(), done(1, 0, 100, 150));
+        assert_eq!(worker.hold().await.unwrap(), archive);
+        // The file stays between batches, with the lock free.
+        lock.unlock().unwrap();
+        assert_eq!(worker.hold().await.unwrap(), done(2, 0, 150, 0));
+        lock.try_lock().unwrap();
     }
 
     #[tokio::test]

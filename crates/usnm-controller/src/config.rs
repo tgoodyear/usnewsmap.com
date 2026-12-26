@@ -102,6 +102,9 @@ pub struct Collect {
     /// The timers are paused while this file exists, and so is the worker.
     #[serde(default = "paused")]
     pub paused: PathBuf,
+    /// The dispatch archive holds this lock while it waits for the tick lock and works alone.
+    #[serde(default = "archive_lock")]
+    pub archive_lock: PathBuf,
 }
 
 fn repo() -> PathBuf {
@@ -127,6 +130,9 @@ fn side_by_side() -> PathBuf {
 }
 fn paused() -> PathBuf {
     "/root/controller-timers.txt".into()
+}
+fn archive_lock() -> PathBuf {
+    "/run/usnm-boinc-held-archive.lock".into()
 }
 
 /// What the workers add to a plan's name; WORKER_SCOPES in boinc/scripts/batch_scheduler.py.

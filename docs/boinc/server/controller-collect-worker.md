@@ -9,12 +9,12 @@ A plan's tick does everything in turn: refill, collect, archive, reports. While 
 The worker looks for finished pages every 30 seconds (`--poll-secs`), and goes on after five seconds while more are waiting. Each look reads the inventory and every plan's journals. When a look leaves nothing to go on with, the worker therefore rests for at least ten times what the reading took, up to 15 minutes. Several plans are collected side by side and do not wait for each other. The worker works in _holds_:
 
 1. It takes the tick lock (shared) and its own lock record on the BOINC host, `<plan>-collect`.
-2. It reads the inventory, the journals and the tick's state, and lists the plan's pages that have a result and no published journal. Pages kept back by a held scope, passed over by the plan or already archived are left out, as in the tick. So is a page whose journal does not match the allocation in the tick's state, until the tick or an operator has dealt with it.
+2. It reads the inventory, the journals and the tick's state, and lists the plan's pages that have a result and no published journal. Pages kept back by a held scope, passed over by the plan or already archived are left out, as in the tick. So is a page whose journal does not match the allocation in the tick's state, or whose jobs are not one chain of retries, until the tick or an operator has dealt with it.
 3. For one group of up to 100 pages after another, it brings the results to the hand-off store and publishes them, with the tick's own two steps (`spool-out` and `collect`).
 4. After `hold_groups` groups, or after 20 minutes with at least one group done, it begins no other group and gives the locks back.
 
 - **Beside the tick.** The tick has a lock record of its own, so it can refill while the worker collects. On the BOINC host, the steps of both share the hand-off lock, and each has a lock for its own scope, so they overlap. Only the few steps that take the hand-off lock alone, such as renewing claims, wait for the worker's running step.
-- **The archive.** A dispatch archive takes the tick lock alone, so it never runs beside the worker. The worker looks for the pause file between groups, and gives the locks back when it finds it.
+- **The archive.** A dispatch archive takes the tick lock alone, so it never runs beside the worker. Before a hold and between groups, the worker looks at the lock that the archive holds while it waits or works. It begins nothing while that lock is taken, so several plans' holds cannot keep the archive waiting. It looks for the pause file in the same places.
 - **No state, no database.** The journals say what is published. A hold that was cut off leaves the rest of its pages as they were, and the next hold finds them. The worker reads the tick's state file and never writes it.
 - **Whose turn it is.** The tick notes in its state that it leaves the results to the worker. Without that note the worker does nothing, so the two do not both collect.
 
@@ -44,7 +44,7 @@ In `/etc/usnm/boinc-controller.json`, for the plan:
 | `state_dir`         |         | The tick's state directory.                                  |
 | `hold_groups`       | 10      | Groups of pages before the locks are given back, at most 50. |
 
-`repo`, `tick_lock`, `side_by_side` and `paused` have the paths of the installed units as defaults. The size of a group and the pages published at once come from the plan's own flags, `--collect-group-jobs` and `--collect-parallel`.
+`repo`, `tick_lock`, `side_by_side`, `paused` and `archive_lock` have the paths of the installed units as defaults. The size of a group and the pages published at once come from the plan's own flags, `--collect-group-jobs` and `--collect-parallel`.
 
 The worker is for container plans fed from the queue. It refuses a plan with `spot_check`, because the spot check draws from the pages the tick collected, and one with `native_hosts`, a cohort or a re-read list. The tick refuses `--collect-worker` for the same plans. The worker also refuses a flag that it does not know.
 
