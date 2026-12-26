@@ -7089,6 +7089,78 @@ class BundleTests(unittest.TestCase):
         batch.tick(queue_config(), {}, plain, lambda: None, NOW)
         self.assertEqual(plain.units, None)
 
+    @patch.object(batch, "WIDE_STEP_IDS", 3)
+    def test_each_export_group_is_submitted_before_the_next_is_exported(self):
+        class Grouped(QueueFake):
+            batch_submit = True
+            read_error = RuntimeError("read-journals timed out")
+            read_fails = ()
+            reads = 0
+
+            def records(self):
+                self.reads += 1
+                if len([a for a in self.actions if a[0] == "export"]) in self.read_fails:
+                    self.read_fails = ()
+                    raise self.read_error
+                return super().records()
+
+            def submit_batch(self, job_ids, units=None):
+                self.actions.append(("units", [len(unit) for unit in units]))
+                for job_id in job_ids:
+                    self.jobs[job_id] = {"stage": "submitted", "spool": None}
+
+        cfg = dict(queue_config(), pages_per_unit={"ocr-bulk": 2}, bundle_app_version=106,
+                   batch_size=8, max_pending=8, pages_per_host=8)
+
+        def run(cfg=cfg, **extra):
+            fake = Grouped([message(n) for n in range(1, 12)])
+            fake.assertions = []
+            for name, value in extra.items():
+                setattr(fake, name, value)
+            state = {}
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                batch.tick(cfg, state, fake, lambda: None, NOW)
+            steps = [(action[0], len(action[-1]) if action[0] == "export" else action[1])
+                     for action in fake.actions if action[0] in ("export", "units")]
+            return fake, state, steps, err.getvalue()
+
+        # Groups of 3, 3 and 2 pages: only whole units go before the last export, each job once,
+        # and the page left over from a group fills a unit of the next one.
+        fake, _, steps, _ = run()
+        self.assertEqual(steps, [("export", 3), ("units", [2]), ("export", 3), ("units", [2, 2]),
+                                 ("export", 2), ("units", [2])])
+        self.assertEqual(len(fake.jobs), 8)
+        # A read that fails between two groups skips that submission alone.
+        for error in (RuntimeError("timed out"), ValueError("journal changed"), OSError("read failed")):
+            with self.subTest(error=error):
+                fake, _, steps, err = run(read_fails=(1,), read_error=error)
+                self.assertEqual(steps, [("export", 3), ("export", 3), ("units", [2, 2, 2]),
+                                         ("export", 2), ("units", [2])])
+                self.assertIn("boinc_batch_group_submit_skipped", err)
+                self.assertEqual(len(fake.jobs), 8)
+        # Without --batch-submit everything is submitted after the last export, as before.
+        _, _, steps, _ = run(batch_submit=False)
+        self.assertEqual(steps, [("export", 3), ("export", 3), ("export", 2), ("units", [2, 2, 2, 2])])
+        # A unit is full at its own queue's size, not at the largest queue's.
+        _, _, steps, _ = run(cfg=dict(cfg, pages_per_unit={"ocr-bulk": 2, "ocr-priority": 3}))
+        self.assertEqual(steps[1], ("units", [2]))
+
+    @patch.object(batch, "WIDE_STEP_IDS", 3)
+    def test_a_failed_group_submit_stops_the_exports_after_it(self):
+        class Failing(QueueFake):
+            batch_submit = True
+
+            def submit_batch(self, job_ids, units=None):
+                raise RuntimeError("uncertain create_work")
+
+        cfg = dict(queue_config(), pages_per_unit={"ocr-bulk": 2}, bundle_app_version=106,
+                   batch_size=8, max_pending=8, pages_per_host=8)
+        fake = Failing([message(n) for n in range(1, 12)])
+        fake.assertions = []
+        with self.assertRaisesRegex(RuntimeError, "uncertain create_work"):
+            batch.tick(cfg, {}, fake, lambda: None, NOW)
+        self.assertEqual([len(action[-1]) for action in fake.actions if action[0] == "export"], [3])
+
     def test_bundles_refuse_a_pin_the_scheduler_will_not_send(self):
         # #1687: on 9 Nov usnm_ocr 107 made the feeder drop 106, and units pinned to 106 went unsent.
         class Versioned(QueueFake):
