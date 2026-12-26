@@ -1,6 +1,7 @@
 """Actual make_project, Apache/CGI and daemon lifecycle on an existing reviewed image."""
 import hashlib
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
@@ -370,6 +371,69 @@ def code_trees_locked():
     emit("code-trees-locked", locked=len(locked), unsigned_upload="rejected")
 
 
+def stats_export():
+    """Every account is in the public statistics export unless it opted out."""
+    query, schema = fixture.sql, "full_fixture"
+    kind = int(query(f"SELECT id FROM {schema}.consent_type WHERE shortname='STATSEXPORT'"))
+    rows = lambda user: query(f"SELECT CONCAT_WS(',',consent_time,consent_flag,consent_not_required,source) "
+                              f"FROM {schema}.consent WHERE userid={user} ORDER BY id").splitlines()
+
+    def add(name, authenticator=None):
+        return fixture.insert_row(query, schema, "user", create_time=1000, name=f"stats-{name}",
+                                  email_addr=f"stats-{name}@example.test", total_credit=5, cross_project_id=name,
+                                  authenticator=authenticator or f"stats-{name}")
+
+    def seed():
+        run("./run_in_ops", "./usnm_stats_consent.php", cwd=PROJECT / "bin", user="boincadm", group="boincadm")
+
+    def fetch(path):
+        with urllib.request.urlopen(f"http://127.0.0.1{path}", timeout=10) as response:
+            assert response.headers["Cache-Control"] == "public, max-age=3600", dict(response.headers)
+            return response.read()
+
+    users = {"included": add("included"), "out": add("out"), "deleted": add("deleted", "deleted_1_x")}
+    fixture.insert_row(query, schema, "consent", userid=users["out"], consent_type_id=kind,
+                       consent_time=2000, consent_flag=0, source="Webform")
+    try:
+        seed()
+        seed()
+        assert query(f"SELECT enabled FROM {schema}.consent_type WHERE id={kind}") == "1"
+        assert rows(users["included"]) == ["1000,1,1,default"], rows(users["included"])
+        assert rows(users["out"]) == ["2000,0,0,Webform"], rows(users["out"])
+        assert rows(users["deleted"]) == [], rows(users["deleted"])
+        # An account newer than the last hourly run: its box is ticked the first time it is shown.
+        users["new"] = add("new")
+        ticked = {}
+        for name in ("new", "out"):
+            request = urllib.request.Request("http://127.0.0.1/prefs_edit.php?subset=project",
+                                             headers={"Cookie": f"auth=stats-{name}"})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                box = re.search(r"<input type=checkbox name=consent_STATSEXPORT ([a-z]*)>", response.read().decode())
+            assert box, f"no statistics-export box for {name}"
+            ticked[name] = box.group(1) == "checked"
+        assert ticked == {"new": True, "out": False}, ticked
+        assert rows(users["new"]) == ["1000,1,1,default"], rows(users["new"])
+        run("./db_dump", "-d", "2", "--dump_spec", "../db_dump_spec.xml", cwd=PROJECT / "bin",
+            user="boincadm", group="boincadm")
+        for prefix in ("/stats", "/usnmocr/stats"):
+            listing = fetch(f"{prefix}/")
+            for name in ("tables.xml", "user.gz", "host.gz", "team.gz"):
+                assert f'href="{name}"'.encode() in listing, f"{prefix}/ does not list {name}"
+            ET.fromstring(fetch(f"{prefix}/tables.xml"))
+        exported = gzip.decompress(fetch("/stats/user.gz")).decode()
+        names = sorted(name for name in re.findall(r"<name>(.*?)</name>", exported) if name.startswith("stats-"))
+        assert names == ["stats-included", "stats-new"], names
+        assert "example.test" not in exported, "an email address is in the export"
+        with urllib.request.urlopen("http://127.0.0.1/info.php", timeout=10) as response:
+            page = response.read()
+        validate_page("info.php", response.status, page)
+        assert b"Statistics sites" in page and b"Privacy policy" in page, "info.php lost a section"
+    finally:
+        ids = ",".join(map(str, users.values()))
+        query(f"DELETE FROM {schema}.consent WHERE userid IN ({ids}); DELETE FROM {schema}.user WHERE id IN ({ids})")
+    emit("actual-stats-export", included=2, opted_out=1, deleted=1)
+
+
 def scheduler_rpc(case=None):
     request = urllib.request.Request("http://127.0.0.1/usnmocr_cgi/cgi",
                                     data=b"<scheduler_request><core_client_major_version>8</core_client_major_version>"
@@ -607,6 +671,7 @@ def main():
         connections()
         if args.phase == "init":
             qwen_tiebreak()
+            stats_export()
         stop_services()
         negatives()
         hashes = json.loads((ROOT / "copied-hashes.json").read_text())

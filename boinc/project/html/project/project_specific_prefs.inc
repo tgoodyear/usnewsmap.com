@@ -1,5 +1,10 @@
 <?php
 require_once(__DIR__."/usnm_stock_prefs.inc");
+require_once(__DIR__."/usnm_stats_consent.inc");
+
+// Before prefs_project.inc lists the consent boxes: a new account's box must show ticked, or
+// saving any other preference would opt it out.
+usnm_stats_consent_defaults();
 
 function project_specific_prefs_default() {
     return usnm_stock_prefs_default();
