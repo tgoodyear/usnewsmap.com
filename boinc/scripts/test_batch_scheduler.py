@@ -5906,6 +5906,31 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(list(self.state["claims"]), ["sn12345678/1900-01-01/ed-1/seq-1"])
         self.assertEqual(self.saved[-1]["claims"], self.state["claims"])
 
+    def test_claims_made_before_a_sigterm_are_kept(self):
+        stopped = batch.Terminated()
+        stopped.claims = [message(1)]
+        self.fake.claim = lambda count: (_ for _ in ()).throw(stopped)
+        with self.assertRaises(batch.Terminated):
+            self.tick()
+        self.assertEqual(list(self.state["claims"]), ["sn12345678/1900-01-01/ed-1/seq-1"])
+        self.assertEqual(self.saved[-1]["claims"], self.state["claims"])
+
+    def test_a_held_message_claimed_again_before_a_sigterm_takes_its_new_lease(self):
+        self.tick()
+        page = "sn12345678/1900-01-01/ed-1/seq-1"
+        held = self.state["claims"][page]
+        held["claimed_at"] = 1
+        held["lease_lost"] = {"at": 1, "why": "claimed_elsewhere"}
+        other = "sn12345678/1900-01-01/ed-1/seq-2"
+        before = dict(self.state["claims"][other])
+        claims = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+        newer = message(2)
+        newer["message"] = "f" * 64
+        claims.record_terminated([message(1), newer], 2, NOW)
+        self.assertNotIn("lease_lost", self.state["claims"][page])
+        self.assertNotEqual(self.state["claims"][page].get("claimed_at"), 1)
+        self.assertEqual(dict(self.state["claims"].get(other) or {}), before)
+
     def test_a_claim_that_found_the_sync_lock_held_leaves_the_export_to_the_next_tick(self):
         # #2640: the export waits for the same lock, so its pages keep their claims for a tick.
         claim = self.fake.claim
@@ -7917,31 +7942,85 @@ class QueueTransportTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "stale/concurrent"):
             self.transport.claim(1)
 
-    def test_a_claim_step_that_found_the_sync_lock_held_ends_the_claim(self):
-        # claim pull gives up on the ocr-sync lock with an empty summary: not a failure, the
-        # claims of the steps before it stay, no further step is asked for, and the event says why.
-        sent, steps = {}, []
+    def claim_past_sync_lock(self, busy_steps, count, step_seconds=40):
+        """claim(count) where the steps numbered in busy_steps (from 1) find ocr-sync's lock held:
+        the claims, the steps' CLAIM_MAX, the pauses and the events' sync_lock_busy."""
+        sent, steps, pauses, clock = {}, [], [], [0.0]
         full = [message(i) for i in range(batch.WIDE_STEP_IDS)]
 
         def step(target, name, **variables):
             sent.update(variables)
             steps.append(variables["CLAIM_MAX"])
+            clock[0] += step_seconds
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            clock[0] += seconds
 
         def blob(name):
-            busy = len(steps) > 1
+            busy = len(steps) in busy_steps
             return {"schema_version": 1, "nonce": sent["CLAIM_NONCE"], "received": 0 if busy else 500,
                     "budget_spent": False, "sync_lock_busy": busy, "claims": [] if busy else full}
 
         err = io.StringIO()
         with patch.object(self.transport, "step", side_effect=step), \
                 patch.object(self.transport, "blob", side_effect=blob), \
+                patch.object(batch.time, "sleep", side_effect=sleep), \
+                patch.object(batch.time, "monotonic", side_effect=lambda: clock[0]), \
                 contextlib.redirect_stderr(err):
-            self.assertEqual(self.transport.claim(batch.WIDE_STEP_IDS * 3), full)
-        self.assertEqual(len(steps), 2)
-        self.assertTrue(self.transport.sync_lock_busy)
-        events = [json.loads(line) for line in err.getvalue().splitlines()
+            claims = self.transport.claim(count)
+        events = [json.loads(line)["sync_lock_busy"] for line in err.getvalue().splitlines()
                   if '"boinc_batch_claim_step"' in line]
-        self.assertEqual([event["sync_lock_busy"] for event in events], [False, True])
+        return claims, steps, pauses, events
+
+    def test_a_claim_step_that_found_the_sync_lock_held_is_asked_again(self):
+        claims, steps, pauses, events = self.claim_past_sync_lock({2, 3}, batch.WIDE_STEP_IDS * 2)
+        self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 2)
+        self.assertEqual(steps, [batch.WIDE_STEP_IDS] * 4)
+        self.assertEqual(pauses, [batch.SYNC_LOCK_PAUSE_SECONDS] * 2)
+        self.assertEqual(events, [False, True, True, False])
+        # The export may go on: the lock was free at the last step.
+        self.assertFalse(self.transport.sync_lock_busy)
+
+    def test_a_claim_gives_up_on_a_sync_lock_that_stays_held(self):
+        # Not a failure: the claims of the steps before it stay, and the event says why.
+        claims, steps, pauses, events = self.claim_past_sync_lock(range(2, 1000), batch.WIDE_STEP_IDS * 3)
+        self.assertEqual(len(claims), batch.WIDE_STEP_IDS)
+        self.assertTrue(self.transport.sync_lock_busy)
+        self.assertEqual(events, [False] + [True] * (len(steps) - 1))
+        # The busy steps count, the last one too, and none starts once the time is spent.
+        pause = batch.SYNC_LOCK_PAUSE_SECONDS
+        self.assertEqual(len(pauses), len(steps) - 2)
+        self.assertLess(len(pauses) * (40 + pause), batch.SYNC_LOCK_WAIT_SECONDS)
+        self.assertGreaterEqual(len(pauses) * (40 + pause) + 40 + pause, batch.SYNC_LOCK_WAIT_SECONDS)
+
+    def test_a_sigterm_while_waiting_on_the_sync_lock_carries_the_claims_out(self):
+        full = [message(i) for i in range(batch.WIDE_STEP_IDS)]
+        for where in ("pause", "step"):
+            with self.subTest(where):
+                calls = []
+
+                def claim_step(want):
+                    calls.append(want)
+                    if len(calls) == 1:
+                        return full
+                    if where == "step":
+                        raise batch.Terminated()
+                    self.transport.last_claim_summary = {"sync_lock_busy": True}
+                    return []
+
+                with patch.object(self.transport, "claim_step", side_effect=claim_step), \
+                        patch.object(batch.time, "sleep", side_effect=batch.Terminated()), \
+                        self.assertRaises(batch.Terminated) as caught:
+                    self.transport.claim(batch.WIDE_STEP_IDS * 2)
+                self.assertEqual(caught.exception.claims, full)
+
+    def test_waiting_on_the_sync_lock_is_not_claiming_time(self):
+        # Three waits of 280 s, then four steps of 250 s: past CLAIM_SECONDS only with the waits.
+        claims, steps, _, _ = self.claim_past_sync_lock(set(range(2, 5)), batch.WIDE_STEP_IDS * 4,
+                                                        step_seconds=250)
+        self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 4)
+        self.assertEqual(len(steps), 7)
 
     def test_claim_recovery_preserves_later_receipt_write_warning(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
