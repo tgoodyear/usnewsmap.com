@@ -262,11 +262,12 @@ def prefix_digest(f, end):
     while end > 0 and (block := f.read(min(end, 1 << 20))):
         digest.update(block)
         end -= len(block)
-    return digest.hexdigest()
+    return digest
 
 
 def why_full(a, state, now, index, size):
-    """Why the pass has to look at every row, or None."""
+    """Why the pass has to look at every row, or None. Then state["digest"] is that of the part of
+    the index read last time, for the rows after it to be added to."""
     if a.full:
         return "--full"
     # A last pass in the future (the clock was set back) says nothing about its age.
@@ -274,7 +275,8 @@ def why_full(a, state, now, index, size):
         return "due"
     if size < state["index_end"]:
         return "the index is shorter"
-    if prefix_digest(index, state["index_end"]) != state["index_sha256"]:
+    state["digest"] = prefix_digest(index, state["index_end"])
+    if state["digest"].hexdigest() != state["index_sha256"]:
         return "the index was rewritten"
     return None
 
@@ -342,7 +344,8 @@ def publish_locked(a, now, roots, ids, index):
         known = key_set(state["found"])
         retry = not 0 <= now - state["last_missing"] < a.missing_hours * 3600
         absent = set() if retry else key_set(state["missing"])
-        fresh = {scan_name(row) for _, row in index_rows(index, state["index_end"], size) if row}
+        fresh = {scan_name(row) for _, row in index_rows(index, state["index_end"], size, state["digest"])
+                 if row}
 
     found_keys, missing_keys = bytearray(), bytearray()
     shas, missing, seen = set(), set(), {}
@@ -371,7 +374,6 @@ def publish_locked(a, now, roots, ids, index):
         return seen[batch] is not None and seen[batch] == was.get(batch)
 
     end, digest = 0, hashlib.sha256()
-    same_index = full or state["index_end"] == 0
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
         pending = []
 
@@ -383,8 +385,6 @@ def publish_locked(a, now, roots, ids, index):
             pending.clear()
 
         for end, row in index_rows(index, 0, size, digest):
-            if not same_index and end == state["index_end"]:
-                same_index = digest.hexdigest() == state["index_sha256"]
             if row is None:
                 continue
             counts["rows"] += 1
@@ -403,12 +403,13 @@ def publish_locked(a, now, roots, ids, index):
 
     if root_ids(roots) != ids:
         sys.exit("error: a root was replaced during the pass; nothing written")
-    if not same_index:
+    # `fresh` came from an earlier read: the rows used are the ones it was made from.
+    if not full and digest.hexdigest() != state["digest"].hexdigest():
         sys.exit("error: the index was rewritten during the pass; nothing written")
     before, lost = lost_from(a.out, shas) or (0, 0)
     if not before and state:
-        before = state["keys"][0] // KEY_BYTES
-        lost = len(key_set(state["found"]) - key_set(bytes(found_keys)))
+        held = key_set(state["found"])
+        before, lost = len(held), len(held - key_set(bytes(found_keys)))
     if lost * 100 > before * a.max_drop_percent:
         sys.exit(f"error: the list would lose {lost} of its {before} scans; nothing written")
     # A digest the index lists twice (a re-fetch) counts once, and once any copy is confirmed

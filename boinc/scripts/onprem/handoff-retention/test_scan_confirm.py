@@ -365,6 +365,34 @@ class Incremental(unittest.TestCase):
         self.t.out.write_text("torn")
         self.assertIn("lose 2 of its 4 scans", self.refused("--full"))
 
+    def test_rows_listed_twice_do_not_hide_a_loss(self):
+        self.t.rows += [dict(self.t.rows[0])] * 40
+        self.t.step()
+        self.file(self.t.hot, "keep", "b_one", 2).unlink()
+        self.t.out.write_text("torn")
+        self.assertIn("lose 1 of its 4 scans", self.refused("--full"))
+
+    def test_added_rows_rewritten_during_the_pass_change_nothing(self):
+        self.t.step()
+        self.t.scan(self.t.hot, "keep", 6, batch="b_new")
+        self.t.scan(self.t.hot, "keep", 7, batch="b_new")
+        real_rows, reads, index = sc.index_rows, [], self.t.base / "index.jsonl"
+
+        def rows(f, start, end, digest=None):
+            reads.append(start)
+            if len(reads) == 2:  # the main read, after the added rows were read
+                lines = index.read_bytes().splitlines(True)
+                with open(index, "r+b") as out:
+                    out.write(b"".join([*lines[:5], lines[6], lines[5], *lines[7:]]))
+            return real_rows(f, start, end, digest)
+        with mock.patch.object(sc, "index_rows", rows):
+            self.assertIn("rewritten during", self.refused())
+
+    def test_a_damaged_list_is_replaced_when_nothing_is_lost(self):
+        self.t.step()
+        self.t.out.write_text("torn")
+        self.assertEqual(self.t.step(at=1)[1], [1, 2, 3, 4])
+
     def test_two_runs_do_not_work_on_one_list(self):
         self.t.step()
         held = os.open(self.t.out.parent, os.O_RDONLY)  # as a run holds it
