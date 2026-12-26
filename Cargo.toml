@@ -85,7 +85,7 @@ hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = ["std
 # The md5s in LoC's BagIt batch manifests, checked against each fetched JP2 (#368).
 md-5 = "0.11"
 # The bounded ALTO reader (usnm-alto): streaming, no DTD processing.
-quick-xml = "0.42"
+quick-xml = "0.43"
 # `snap`: Hugging Face's Parquet files (Newspaper Navigator, `usnm-ingest pictures`) are Snappy-compressed.
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
 moka = { version = "0.12", features = ["future"] }
