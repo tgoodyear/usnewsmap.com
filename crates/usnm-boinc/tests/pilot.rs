@@ -4140,12 +4140,12 @@ mod queue_feed {
     }
 
     /// Swap the fixture's queue for one that records what is asked of it.
-    fn record(f: &mut Fed) -> Arc<RecordingQueue> {
+    fn record(f: &mut Fed, ends: ExtendEnds) -> Arc<RecordingQueue> {
         let recording = Arc::new(RecordingQueue {
             inner: f.fx.stores.queue.clone(),
             extends: Default::default(),
             reads: Default::default(),
-            ends: ExtendEnds::Refused,
+            ends,
         });
         f.fx.stores.queue = recording.clone() as Arc<dyn usnm_store::queue::Queue>;
         recording
@@ -4157,7 +4157,7 @@ mod queue_feed {
         let mut listed = HashSet::new();
         queue_many(&f, &mut listed, BULK, Reason::Bulk, 1000..=1259, false).await;
         queue_many(&f, &mut listed, BULK, Reason::Bulk, 2..=11, true).await;
-        let recording = record(&mut f);
+        let recording = record(&mut f, ExtendEnds::Refused);
         let mut opts = claim::Options {
             queues: vec![BULK.into()],
             max: 150,
@@ -4179,16 +4179,18 @@ mod queue_feed {
         assert_eq!(queue.peek(BULK, 32).await.unwrap().len(), 4);
     }
 
-    #[tokio::test]
-    async fn a_claim_that_fails_part_way_through_a_read_puts_the_rest_back() {
-        let mut f = fed(true).await;
+    /// A claim that reads six messages at once and fails on the first. Returns the queue's
+    /// texts before it and the queue after it.
+    async fn fails_on_the_first_of_six(f: &mut Fed, ends: ExtendEnds) -> Vec<String> {
         let mut listed: HashSet<Fetched> = [Fetched {
             batch: "test_pilot".into(),
             doc_id: DOC.into(),
         }]
         .into();
-        queue_many(&f, &mut listed, BULK, Reason::Bulk, 2..=6, true).await;
-        record(&mut f);
+        queue_many(f, &mut listed, BULK, Reason::Bulk, 2..=6, true).await;
+        let before = f.fx.stores.queue.peek(BULK, 32).await.unwrap();
+        assert_eq!(before.len(), 6);
+        record(f, ends);
         let out = f.fx.tmp.path().join("claims");
         // The first page's claim file can't be written: a directory has its name.
         std::fs::create_dir_all(out.join(format!("{DOC}.json")).join("in-the-way")).unwrap();
@@ -4221,10 +4223,41 @@ mod queue_feed {
         )
         .await;
         assert!(failed.is_err());
-        // Six were read in one go; the five the claim never reached can be read again now.
+        // Six were read in one go, and one was judged.
         assert_eq!((report.claims.len(), report.received), (0, 1));
-        let queue = f.fx.stores.queue.as_ref();
-        assert_eq!(queue.peek(BULK, 32).await.unwrap().len(), 5);
+        before
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_part_way_through_a_read_sends_the_rest_back() {
+        let mut f = fed(true).await;
+        let before = fails_on_the_first_of_six(&mut f, ExtendEnds::Refused).await;
+        // The five the claim never reached can be read again now.
+        let after = f.fx.stores.queue.peek(BULK, 32).await.unwrap();
+        assert_eq!(after, before[1..]);
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_part_way_through_a_read_shortens_the_rests_leases() {
+        let mut f = fed(true).await;
+        let before = fails_on_the_first_of_six(&mut f, ExtendEnds::Forwarded).await;
+        // Hidden for one more second, not the hour, and then where they were.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let after = f.fx.stores.queue.peek(BULK, 32).await.unwrap();
+        assert_eq!(after, before[1..]);
+    }
+
+    #[tokio::test]
+    async fn a_message_whose_lease_ran_out_before_it_was_judged_is_not_claimed() {
+        let f = fed(true).await;
+        let opts = claim::Options {
+            queues: vec![BULK.into()],
+            max: 1,
+            max_receives: 3,
+            lease: Duration::ZERO,
+        };
+        let report = pull_options(&f, &f.fx.tmp.path().join("claims"), None, &opts).await;
+        assert!(report.claims.is_empty());
     }
 
     #[tokio::test]

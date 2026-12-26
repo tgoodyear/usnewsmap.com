@@ -297,7 +297,9 @@ fn judge(text: &str, src: &Sources<'_>) -> Verdict {
 ///
 /// A bulk queue is read [`BULK_READ`] messages at a time, never more than the claim still has
 /// room for, so every message read is judged. If the claim fails part way through a read, the
-/// messages it hadn't reached are put back in line before the error is returned.
+/// messages it hadn't reached are put back in line before the error is returned, as far as
+/// [`PUT_BACK_BUDGET`] allows. A claim's `lease_until` counts from before its read, and a message
+/// whose lease ran out before it was judged is left to the queue.
 pub async fn pull(
     src: &Sources<'_>,
     opts: &Options,
@@ -306,11 +308,29 @@ pub async fn pull(
 ) -> anyhow::Result<()> {
     let mut read = VecDeque::new();
     let result = pull_read(src, opts, out, report, &mut read).await;
-    for msg in read {
-        put_back_unread(src.queue, &msg).await;
+    let unread = read.len();
+    let put_back = async {
+        for msg in read {
+            put_back_unread(src.queue, &msg).await;
+        }
+    };
+    // After a lost connection every one of these could wait for a reconnect of its own, and the
+    // caller holds its lock and has its summary to write.
+    if tokio::time::timeout(PUT_BACK_BUDGET, put_back)
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "warning: gave up putting {unread} unread messages back after {} s; \
+             the rest come back when their lease runs out",
+            PUT_BACK_BUDGET.as_secs()
+        );
     }
     result
 }
+
+/// The longest [`pull`] spends putting unread messages back before it returns its error.
+const PUT_BACK_BUDGET: Duration = Duration::from_secs(15);
 
 /// How many messages one read of a bulk queue takes. A pgmq read passes every hidden message
 /// ahead of the first visible one: with 106,000 hidden (26 Dec 2026) that is 55 ms, for one
@@ -362,6 +382,9 @@ async fn pull_read(
         let hide_unusable = queue != PRIORITY;
         let mut sent_back = HashSet::new();
         let mut received = 0;
+        // Just before the read that took the messages in `read`, so their leases end no earlier
+        // than this plus the lease.
+        let mut read_at = (std::time::Instant::now(), Utc::now());
         while report.claims.len() < opts.max && received < opts.max_receives {
             if read.is_empty() {
                 // The priority queue is short, and a message sent back to it can be read again
@@ -374,6 +397,7 @@ async fn pull_read(
                     1
                 };
                 let n = u32::try_from(n)?;
+                read_at = (std::time::Instant::now(), Utc::now());
                 *read = src.queue.receive_many(queue, opts.lease, n).await?.into();
             }
             let Some(msg) = read.pop_front() else {
@@ -381,6 +405,12 @@ async fn pull_read(
             };
             received += 1;
             report.tally(Event::Received);
+            if read_at.0.elapsed() >= opts.lease {
+                // This message, and those read with it, may be in line again already: a claim on
+                // one would hold nothing.
+                read.clear();
+                continue;
+            }
             if sent_back.contains(&msg.text) {
                 // The queue is short enough that we met a copy we sent back. Put it
                 // back again, rather than leave it hidden for the lease, and stop.
@@ -419,7 +449,7 @@ async fn pull_read(
                         dequeue_count: msg.dequeue_count,
                         text: msg.text.clone(),
                         claimed_at: now.to_rfc3339_opts(SecondsFormat::Micros, true),
-                        lease_until: (now + chrono::Duration::from_std(opts.lease)?)
+                        lease_until: (read_at.1 + chrono::Duration::from_std(opts.lease)?)
                             .to_rfc3339_opts(SecondsFormat::Micros, true),
                         ledger,
                         ended: None,

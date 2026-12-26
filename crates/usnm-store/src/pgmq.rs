@@ -658,12 +658,16 @@ mod tests {
             q.send("ocr-deadletter", text).await.unwrap();
         }
         let mut got = Vec::new();
+        let mut first = true;
         loop {
             let read = q
                 .receive_many("ocr-deadletter", Duration::from_secs(30), 3)
                 .await
                 .unwrap();
             assert!(read.len() <= 3);
+            // At least five are visible, so the first read is a full one.
+            assert!(!first || read.len() == 3);
+            first = false;
             if read.is_empty() {
                 break;
             }
