@@ -47,8 +47,14 @@ RUN git init /usr/local/boinc \
  && ./configure --disable-client --disable-manager \
  && make -j "${BUILD_JOBS}" \
  && make -C api \
- && make -C samples/docker_wrapper \
  && rm -rf .git
+# The wrapper runs on volunteers' computers, not in this image, so it's linked statically: a dynamic
+# one needs this image's glibc (2.36) or newer and exits at once on Ubuntu 22.04 or Debian 11 (#2675).
+COPY boinc/scripts/check-linux-wrapper.py /opt/usnm-build/
+RUN make -C /usr/local/boinc/samples/docker_wrapper LDFLAGS="-O0 -g -static" \
+ && w="$(find /usr/local/boinc/samples/docker_wrapper -maxdepth 1 -type f -perm -u+x -name 'docker_wrapper*' | head -n 1)" \
+ && test -n "$w" \
+ && python3 /opt/usnm-build/check-linux-wrapper.py --server-built --platform x86_64-pc-linux-gnu --wrapper "$w"
 
 FROM ${BASE}
 RUN apt-get update \

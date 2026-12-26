@@ -40,7 +40,7 @@ restart and re-pin it after ([boinc-intel-gpu.md](intel-gpu.md)).
 - `make_project` creates the schema, the project tree, and key pairs in its key directory (`py/Boinc/setup_project.py`). The init mode uses tmpfs and removes the generated signing private key. The in-VNet secrets job puts the upload keys in Key Vault; the in-VNet init job uses the mounted project share and the server entrypoint's safe ensure-project mode.
 - `make_project` refuses an existing project root, so the project lives in a subdirectory of the share: `/project/usnmocr`. `/project/handoff` is its sibling.
 - BOINC's key generator is `crypt_prog -genkey 1024`, built with the server. The secrets job runs the image's key-generation path inside the VNet and writes the upload keys directly to Key Vault. The code-signing private key remains offline and is never made by this deployment.
-- The `docker_wrapper` that `install.py` copies into the app version is built from the same source (`samples/docker_wrapper`) and left at `/usr/local/lib/usnm-boinc/docker_wrapper`. UNVERIFIED that it builds in this configuration, and that a binary linked on Debian 12 runs on volunteers' older glibc.
+- The `docker_wrapper` that `install.py` copies into the app version is built from the same source (`samples/docker_wrapper`) and left at `/usr/local/lib/usnm-boinc/docker_wrapper`. It's linked statically, because one linked against this image's glibc (2.36) exited at once on volunteers' computers with an older one ([#2675](https://github.com/tgoodyear/usnewsmap.com/issues/2675)). `boinc/scripts/check-linux-wrapper.py` refuses a Linux wrapper that needs a glibc newer than 2.31 (Debian 11, Ubuntu 20.04), in the image build and again before a release is signed.
 
 ## Build
 
