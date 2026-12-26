@@ -454,6 +454,12 @@ def store(name, data):
     # the reader waits on a permit, and must get one to come round and report the failure.
     try:
         dest = os.path.join(stage, name)
+        # A Penn State scan has the same path in every version of its batch, and a job exported
+        # from the staged one may still need it: another version waits until the prune.
+        if name.startswith("keep/psu_") and os.path.exists(dest):
+            with open(dest, "rb") as staged:
+                if staged.read() != data:
+                    raise OSError(f"{name} is staged already with other content")
         os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
         tmp = f"{dest}.tmp-{os.getpid()}"
         try:
@@ -1027,7 +1033,14 @@ case $TARGET:$STEP in
     # renew (#2146) and retire-settled rewrite claim files another plan's claim, collect or
     # release may also rewrite, so they take the hand-off lock alone; their PLAN_SCOPE only
     # names where the report goes.
-    case $STEP in renew | retire-settled) [ "$TARGET" != handoff ] || plan_lock="" ;; esac ;;
+    case $STEP in renew | retire-settled) [ "$TARGET" != handoff ] || plan_lock="" ;; esac
+    # A Penn State export has no claim to keep another plan off its pages: it looks for their
+    # job records in every plan and then writes its own, so it takes the hand-off lock alone too.
+    if [ "$TARGET:$STEP" = handoff:export ]; then
+      for v in ${VARS[@]+"${VARS[@]}"}; do
+        case $v in HANDOFF_BATCH=psu_?*) plan_lock="" ;; esac
+      done
+    fi ;;
 esac
 lock_started=$SECONDS
 # Who holds a lock, for the failure text: the sidecar files handoff_lock.py note-holder writes.

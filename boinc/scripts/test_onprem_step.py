@@ -337,6 +337,23 @@ class OnpremStep(unittest.TestCase):
         return subprocess.run(["bash", str(SCRIPT), "--from-ssh"], env=env, input=buf.getvalue(),
                               capture_output=True, timeout=60)
 
+    def test_scans_receive_keeps_a_staged_penn_state_scan(self):
+        # #1592: another version of a batch has the same path, and a job may still need the first.
+        with tempfile.TemporaryDirectory() as d:
+            stage = os.path.join(d, "stage")
+            for batch, replaced in (("psu_pst_test", False), ("nbu_gage", True)):
+                scan = f"keep/{batch}/sn1/1890-05-03/1/7.jp2"
+                first = [(scan, b"one"), (scan + ".json", b"{1}")]
+                for _ in range(2):
+                    done = self.receive(first, stage)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                for name, data in first:
+                    with self.subTest(name=name):
+                        done = self.receive([(name, b"two")], stage)
+                        self.assertEqual(done.returncode == 0, replaced, done.stderr)
+                        self.assertEqual(b"staged already with other content" in done.stderr, not replaced)
+                        self.assertEqual(Path(stage, name).read_bytes(), b"two" if replaced else data)
+
     def test_scans_receive_takes_only_staged_scans(self):
         # #1116: the controller's push sends copies of scans; only that layout lands.
         with tempfile.TemporaryDirectory() as d:
@@ -1355,6 +1372,15 @@ class OnpremStep(unittest.TestCase):
                                      "--var", "RENEW_NONCE=abcdefgh12", "--var", f"PLAN_SCOPE={plan}",
                                      flock_script=script)
 
+        def export(batch):
+            Path(self.conf.name, "envfile").unlink(missing_ok=True)
+            return self.run_for_real("--env", "prod", "--target", "handoff", "--step", "export", "--wait-mins", "1",
+                                     "--var", "HANDOFF_PLAN=p", "--var", "ENGINE_IMAGE=sha256:" + "c" * 64,
+                                     "--var", f"HANDOFF_BATCH={batch}", "--var", "HANDOFF_MANIFEST=m/manifest.parquet",
+                                     "--var", "HANDOFF_PAGES=sn1/1890-05-03/ed-1/seq-7",
+                                     "--var", f"HANDOFF_SCANS=keep/{batch}/sn1/1890-05-03/1/7.jp2",
+                                     "--var", "PLAN_SCOPE=native-feed-9", flock_script=script)
+
         with (directory / "usnm-boinc-handoff.lock").open("w") as other:
             # Another plan's scoped step holds the hand-off lock shared.
             fcntl.flock(other, fcntl.LOCK_SH)
@@ -1363,6 +1389,12 @@ class OnpremStep(unittest.TestCase):
             done, captured = renew("native-feed-9")
             self.assertIn("another bridge step is running", done.stderr)
             self.assertIsNone(captured)
+            # A Penn State export looks for its pages' jobs in every plan (#1592): alone as well.
+            done, captured = export("psu_pst_test")
+            self.assertIn("another bridge step is running", done.stderr)
+            self.assertIsNone(captured)
+            done, captured = export("nbu_gage")
+            self.assertNotIn("another bridge step is running", done.stderr)
             done, captured = collect("native-feed-9")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("HANDOFF_STEP=collect", captured)

@@ -34,6 +34,10 @@ at the others. Give it the newest version's file that lists the pages.
 
 Export reads the scans and the manifest from the staging area, on the BOINC host only.
 
+A scan has the same staged path in every version of its batch. The receive step refuses to
+replace a staged Penn State scan with a different one, because a job may still need it. Stage
+the newer version after the old copy is pruned, four days after it was last received.
+
 Export under a plan of the pages' own, with the new worker's digest:
 
 ```sh
@@ -48,7 +52,8 @@ An export run again in the same plan stops before it writes anything, and names 
 are there already. Add them as `HANDOFF_JOBS=<ids>` to keep their records and go on.
 
 Submit each job on its own with `LINE_APP_VERSION=<the worker's version_num>`: submission
-refuses a Penn State job without it. The version must be released (not on hold), or the
+refuses a Penn State job without it. Run that step as root on the BOINC host: the SSH command
+does not accept `LINE_APP_VERSION`. The version must be released (not on hold), or the
 scheduler sends the job to nobody. The jobs' kind in the [job gate](../server/job-gate.md) is
 `page-psu`.
 
