@@ -28,7 +28,7 @@ use anyhow::{bail, ensure, Context};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::Path,
     time::Duration,
 };
@@ -294,11 +294,52 @@ fn judge(text: &str, src: &Sources<'_>) -> Verdict {
 /// The report is filled in as it goes, so a caller that gets an error can
 /// still say what was taken before it: those messages are hidden for the
 /// lease, and their claim files are already in `out`.
+///
+/// A bulk queue is read [`BULK_READ`] messages at a time, never more than the claim still has
+/// room for, so every message read is judged. If the claim fails part way through a read, the
+/// messages it hadn't reached are put back in line before the error is returned.
 pub async fn pull(
     src: &Sources<'_>,
     opts: &Options,
     out: &Path,
     report: &mut Report,
+) -> anyhow::Result<()> {
+    let mut read = VecDeque::new();
+    let result = pull_read(src, opts, out, report, &mut read).await;
+    for msg in read {
+        put_back_unread(src.queue, &msg).await;
+    }
+    result
+}
+
+/// How many messages one read of a bulk queue takes. A pgmq read passes every hidden message
+/// ahead of the first visible one: with 106,000 hidden (26 Dec 2026) that is 55 ms, for one
+/// message or for a hundred.
+const BULK_READ: usize = 100;
+
+/// Make a message [`pull`] read but never judged visible again in a second, where it was.
+/// Best effort: one that can't be comes back when its lease runs out.
+async fn put_back_unread(queue: &dyn Queue, msg: &Received) {
+    let put_back = match queue.extend(msg, Duration::from_secs(1)).await {
+        Err(e) if e.downcast_ref::<ExtendRefused>().is_some() => send_back(queue, msg).await,
+        other => other.map(|_| ()),
+    };
+    if let Err(e) = put_back {
+        if e.downcast_ref::<LeaseLost>().is_none() {
+            eprintln!(
+                "warning: putting an unread message back failed ({e:#}); \
+                 it comes back when its lease runs out"
+            );
+        }
+    }
+}
+
+async fn pull_read(
+    src: &Sources<'_>,
+    opts: &Options,
+    out: &Path,
+    report: &mut Report,
+    read: &mut VecDeque<Received>,
 ) -> anyhow::Result<()> {
     ensure!(
         (1..=500).contains(&opts.max) && opts.max_receives >= opts.max,
@@ -322,7 +363,20 @@ pub async fn pull(
         let mut sent_back = HashSet::new();
         let mut received = 0;
         while report.claims.len() < opts.max && received < opts.max_receives {
-            let Some(msg) = src.queue.receive(queue, opts.lease).await? else {
+            if read.is_empty() {
+                // The priority queue is short, and a message sent back to it can be read again
+                // in the same claim: one at a time.
+                let n = if hide_unusable {
+                    BULK_READ
+                        .min(opts.max - report.claims.len())
+                        .min(opts.max_receives - received)
+                } else {
+                    1
+                };
+                let n = u32::try_from(n)?;
+                *read = src.queue.receive_many(queue, opts.lease, n).await?.into();
+            }
+            let Some(msg) = read.pop_front() else {
                 break;
             };
             received += 1;

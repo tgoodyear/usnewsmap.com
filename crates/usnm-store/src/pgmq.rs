@@ -315,24 +315,41 @@ fn text_of(value: serde_json::Value) -> String {
 #[async_trait]
 impl Queue for PgmqQueue {
     async fn receive(&self, queue: &str, visibility: Duration) -> anyhow::Result<Option<Received>> {
+        Ok(self.receive_many(queue, visibility, 1).await?.pop())
+    }
+
+    /// One read, so one pass over the hidden messages at the front of the queue for all `n`.
+    async fn receive_many(
+        &self,
+        queue: &str,
+        visibility: Duration,
+        n: u32,
+    ) -> anyhow::Result<Vec<Received>> {
         let name = pg_name(queue)?;
         let vt = i32::try_from(visibility.as_secs()).context("visibility timeout")?;
         ensure!(vt > 0, "a visibility timeout of at least a second");
+        let n = i32::try_from(n).context("messages to receive")?;
+        ensure!(n > 0, "receive at least one message");
         let client = self.client().await?;
-        let row = client
-            .query_opt(
-                "SELECT msg_id, read_ct, vt::text, message FROM pgmq.read($1, $2, 1)",
-                &[&name, &vt],
+        let mut rows = client
+            .query(
+                "SELECT msg_id, read_ct, vt::text, message FROM pgmq.read($1, $2, $3)",
+                &[&name, &vt, &n],
             )
             .await
             .with_context(|| format!("reading {name}"))?;
-        Ok(row.map(|row| Received {
-            queue: queue.to_owned(),
-            id: row.get::<_, i64>(0).to_string(),
-            pop_receipt: row.get(2),
-            dequeue_count: u32::try_from(row.get::<_, i32>(1)).unwrap_or(0),
-            text: text_of(row.get(3)),
-        }))
+        // The read returns the rows of an UPDATE, in no promised order.
+        rows.sort_by_key(|row| row.get::<_, i64>(0));
+        Ok(rows
+            .into_iter()
+            .map(|row| Received {
+                queue: queue.to_owned(),
+                id: row.get::<_, i64>(0).to_string(),
+                pop_receipt: row.get(2),
+                dequeue_count: u32::try_from(row.get::<_, i32>(1)).unwrap_or(0),
+                text: text_of(row.get(3)),
+            })
+            .collect())
     }
 
     async fn delete(&self, msg: &Received) -> anyhow::Result<()> {
@@ -632,5 +649,36 @@ mod tests {
             .unwrap_err()
             .downcast_ref::<LeaseLost>()
             .is_some());
+        // One read takes several messages, in the order they were sent, each with its own
+        // receipt. (In this test, not its own: both would read the same queue.)
+        let texts: Vec<String> = (0..5)
+            .map(|i| format!("{{\"many\":\"{} {i}\"}}", std::process::id()))
+            .collect();
+        for text in &texts {
+            q.send("ocr-deadletter", text).await.unwrap();
+        }
+        let mut got = Vec::new();
+        loop {
+            let read = q
+                .receive_many("ocr-deadletter", Duration::from_secs(30), 3)
+                .await
+                .unwrap();
+            assert!(read.len() <= 3);
+            if read.is_empty() {
+                break;
+            }
+            got.extend(read.into_iter().filter(|m| texts.contains(&m.text)));
+        }
+        assert_eq!(
+            got.iter().map(|m| m.text.clone()).collect::<Vec<_>>(),
+            texts
+        );
+        for m in &got {
+            q.delete(m).await.unwrap();
+        }
+        assert!(q
+            .receive_many("ocr-deadletter", Duration::from_secs(30), 0)
+            .await
+            .is_err());
     }
 }
