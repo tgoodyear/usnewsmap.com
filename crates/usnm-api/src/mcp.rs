@@ -182,7 +182,7 @@ fn tools(config: &crate::config::Config) -> Vec<Tool> {
         if let Some(parameters) = api["paths"][path]["get"]["parameters"].as_array() {
             for parameter in parameters {
                 let Some(key) = parameter["name"].as_str() else { continue };
-                if ["format", "g"].contains(&key) { continue; }
+                if ["format", "g", "via"].contains(&key) { continue; }
                 let mut schema = parameter["schema"].clone();
                 if schema["type"] == "array" {
                     schema = json!({"type": "string", "maxLength": 2048});

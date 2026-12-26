@@ -657,3 +657,44 @@ async fn warm_up_is_logged_and_measured_and_fills_the_cache() {
     assert!(f["ms"].is_u64());
     assert!(!console.contains("cross of gold") && !console.contains("q="));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_from_the_agent_tags_are_counted_once_they_have_results() {
+    let (endpoint, seen) = fake_ingestion().await;
+    let conn = format!(
+        "InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint={endpoint}"
+    );
+    let (_tracer, meter_provider) =
+        usnm_telemetry::providers(&conn, Plain::with_token("tok"), SERVICE).unwrap();
+    let state = Arc::new(
+        AppState::new(config(), Arc::new(fixture_backend()), refdata().await)
+            .with_metrics(Metrics::new(&meter_provider.meter(SERVICE.name))),
+    );
+    let ok = StatusCode::OK;
+    let bad = StatusCode::BAD_REQUEST;
+    for (uri, expected) in [
+        ("/v1/aggregate?via=agent-tag&q=zebrasecret", ok),
+        // From the cache the first one filled.
+        ("/v1/aggregate?via=agent-tag&q=zebrasecret", ok),
+        ("/v1/hits?via=agent-tag&q=zebrasecret&state=GA", ok),
+        // Without the marker, or refused: not counted.
+        ("/v1/aggregate?q=zebrasecret", ok),
+        ("/v1/hits?q=zebrasecret&state=GA", ok),
+        ("/v1/aggregate?via=agent-tag&q=text:parensecret", bad),
+        ("/v1/aggregate?via=other&q=zebrasecret", bad),
+        ("/v1/hits?via=other&q=zebrasecret&state=GA", bad),
+    ] {
+        assert_eq!(status_of(&state, uri).await, expected, "{uri}");
+    }
+    tokio::task::spawn_blocking(move || meter_provider.shutdown().unwrap())
+        .await
+        .unwrap();
+
+    let uploads = seen.uploads();
+    let envs = envelopes(&uploads.iter().map(|u| u.json.clone()).collect::<Vec<_>>());
+    let count = |e| metric_total(&envs, "api.agent_tag_requests", &[("endpoint", e)]);
+    assert_eq!(count("aggregate"), 2.0);
+    assert_eq!(count("hits"), 1.0);
+    let all = seen.all_json();
+    assert!(!SECRETS.iter().any(|s| all.contains(s)), "{all}");
+}
