@@ -10455,16 +10455,18 @@ class StepChunkingTests(unittest.TestCase):
         self.assertEqual(sent, ["spool-out", "spool-out", "collect", "collect"])
 
     def test_bundles_are_never_split_across_submit_steps(self):
-        ids = self.ids(120)
-        units = [ids[i:i + 10] for i in range(0, 120, 10)]
+        ids = self.ids(300)
+        units = [ids[i:i + 10] for i in range(0, 300, 10)]
         cfg = dict(queue_config(), pages_per_unit={"ocr-bulk": 10}, bundle_app_version=106)
         t = batch.Transport(cfg, Path("."), batch_submit=True)
         sent = self.steps(t, lambda: t.submit_batch(ids, units))
         groups = [v["JOB_UNITS"].split(",") for _, _, v in sent]
-        self.assertEqual([len(g) for g in groups], [10, 2])
+        self.assertEqual([len(g) for g in groups], [25, 5])
         self.assertTrue(all(len(u.split("+")) == 10 for g in groups for u in g))
-        self.assertEqual(batch.unit_steps([ids[:60], ids[60:110], ids[110:]]),
-                         [[ids[:60]], [ids[60:110], ids[110:]]])
+        self.assertEqual(batch.unit_steps([ids[:200], ids[200:290], ids[290:]]),
+                         [[ids[:200]], [ids[200:290], ids[290:]]])
+        full = [ids[i:i + 32] for i in range(0, 256, 32)]
+        self.assertEqual(batch.unit_steps(full), [full])
 
     def test_claim_and_export_steps_take_up_to_wide_step_ids(self):
         # 29 Nov: each step's ssh, podman and start-up cost 15-20 s whatever it took, so claim and

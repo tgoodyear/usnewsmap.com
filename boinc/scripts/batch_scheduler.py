@@ -1073,11 +1073,11 @@ def chunks(items, size=None):
 
 
 def unit_steps(units):
-    """Workunits (lists of job ids) in order, grouped so no group holds more than STEP_IDS ids.
+    """Workunits (lists of job ids) in order, grouped so no group holds more than UNIT_STEP_IDS ids.
     A unit is never split: JOB_UNITS keeps each bundle whole."""
     groups, current, size = [], [], 0
     for unit in units:
-        if current and size + len(unit) > STEP_IDS:
+        if current and size + len(unit) > UNIT_STEP_IDS:
             groups.append(current)
             current, size = [], 0
         current.append(unit)
@@ -1099,6 +1099,10 @@ EXPORT_TOGETHER_BATCHES = 250
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
+# Pages in one bundle submit step (JOB_UNITS): eight bundles of 32. The bridge creates up to
+# USNM_SUBMIT_PARALLEL bundles at once, and a step of 100 pages gives it only three. The bridge
+# job must accept as many ids (bridge-job.sh), so it is deployed before this scheduler is.
+UNIT_STEP_IDS = 256
 # --collect-budget-secs: the longest budget, and the flags its group-by-group collect needs.
 MAX_COLLECT_BUDGET_SECS = 7200
 COLLECT_BUDGET_NEEDS = "--collect-budget-secs needs --batch-spool-out and --batch-collect"
