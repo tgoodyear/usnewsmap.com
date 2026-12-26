@@ -20,7 +20,9 @@ missing or can't be read, the server starts anyway and every message is logged a
 `failed not_configured`.
 
 There is no queue and no retry. An immediate email is sent while the sender's page loads, with a
-limit of 8 seconds on each network step. If it fails, the notification is still on the site.
+limit of 8 seconds on each network step. One page load stops sending after 20 seconds of email in
+all, so a forum post with many subscribers can't hold a page open; Apache's error log has a line for
+each message skipped. If an email fails or is skipped, the notification is still on the site.
 
 ## Changes to BOINC's own pages
 
@@ -28,9 +30,10 @@ limit of 8 seconds on each network step. If it fails, the notification is still 
 server start copies them to the project:
 
 - `ops/notify.php`: the daily summary includes new threads in a subscribed forum. BOINC's script
-  deleted those notifications without sending them.
+  deleted those notifications without sending them. It also sorts by account, so each account gets
+  one summary.
 - `inc/email.inc`: when an account's address changes, the old address gets its undo link even if the
-  message to the new address fails.
+  message to the new address fails. One page load stops sending after 20 seconds.
 - `user/info.php`: the privacy policy says that Cloudflare delivers the site's email, and what it
   receives.
 

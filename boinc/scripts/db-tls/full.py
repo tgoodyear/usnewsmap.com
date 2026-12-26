@@ -383,6 +383,8 @@ def site_email():
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             ok = self.headers["Authorization"] == "Bearer fixture-token" and "refused" not in body["to"]
             received.append((ok, body))
+            if body["to"].startswith("slow"):
+                time.sleep(6)
             reply = json.dumps({"id": "<fixture-id>"} if ok else {"error": "recipient_not_allowed"}).encode()
             self.send_response(200 if ok else 403)
             self.send_header("Content-Length", str(len(reply)))
@@ -404,7 +406,8 @@ def site_email():
     now = int(fixture.sql("SELECT UNIX_TIMESTAMP()"))
     # pm_notification: 0 none, 1 immediate, 2 daily.
     users = {}
-    for name, preference in (("sender", 0), ("silent", 0), ("immediate", 1), ("daily", 2), ("refused", 1)):
+    for name, preference in (("sender", 0), ("silent", 0), ("immediate", 1), ("daily", 2), ("second", 2),
+                             ("refused", 1)):
         users[name] = fixture.insert_row(
             fixture.sql, "full_fixture", "user", create_time=now, name=f"mail-{name}",
             email_addr=f"{name}-{now}@example.org", authenticator=f"mail-{name}-{now}")
@@ -419,7 +422,8 @@ def site_email():
             run("php", "-r", code, "--", str(PROJECT / "html/user"), str(users["sender"]), str(users[name]),
                 user="www-data", group="www-data", extra_groups=["boincadm"])
 
-        for name in ("silent", "immediate", "daily", "refused"):
+        # The daily account's two notices have the second account's between them.
+        for name in ("silent", "immediate", "daily", "second", "refused"):
             message(name)
         fixture.insert_row(fixture.sql, "full_fixture", "notify", userid=users["daily"], create_time=now,
                            type=5, opaque=forum)  # NOTIFY_SUBSCRIBED_FORUM
@@ -434,7 +438,8 @@ def site_email():
                        if "notify" in t.findtext("cmd"))
         output = run("sh", "-c", f"./{command}", cwd=PROJECT / "bin", user="boincadm", group="boincadm",
                      extra_groups=[]).stdout
-        assert [(ok, body["to"]) for ok, body in received] == [(True, f"daily-{now}@example.org")], received
+        assert [(ok, body["to"]) for ok, body in received] == [
+            (True, f"daily-{now}@example.org"), (True, f"second-{now}@example.org")], received
         assert "mail-sender" in received[0][1]["text"], received[0]
         assert "There are new threads in the forum 'Mail forum'" in received[0][1]["text"], received[0]
         assert "Ending at" in output and "@" not in output, output
@@ -458,7 +463,20 @@ def site_email():
         lines = log.read_text()
         assert [line.split(" ", 1)[1] for line in lines.splitlines()] == [
             "sent <fixture-id>", "failed http_403 recipient_not_allowed", "sent <fixture-id>",
-            "sent <fixture-id>", "failed http_403 recipient_not_allowed"], lines
+            "sent <fixture-id>", "sent <fixture-id>", "failed http_403 recipient_not_allowed"], lines
+        # One page load stops sending after 20 seconds: 4 messages of 6 seconds, then none.
+        received.clear()
+        page = PROJECT / "html/user/mail_limit_fixture.php"
+        page.write_text('<?php require_once("../inc/util.inc"); require_once("../inc/email.inc"); '
+                        '$user = new stdClass; $user->email_addr = "slow@example.org"; '
+                        'for ($i = 0; $i < 6; $i++) echo send_email($user, "s", "b") ? "sent " : "skipped ";')
+        page.chmod(0o644)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1/{page.name}", timeout=60) as response:
+                shown = response.read().decode()
+        finally:
+            page.unlink()
+        assert shown.split() == ["sent"] * 4 + ["skipped"] * 2 and len(received) == 4, (shown, len(received))
         emit("site-email", immediate="sent", daily="sent", refused="logged", silent="not sent")
     finally:
         relay.shutdown()
