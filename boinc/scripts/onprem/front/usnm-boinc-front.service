@@ -1,0 +1,31 @@
+[Unit]
+Description=usnm BOINC front door: job downloads, and an answer while the server container is away
+Documentation=https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/server/front-proxy.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+DynamicUser=yes
+ExecStartPre=/usr/bin/mountpoint -q /srv/usnm-boinc/project/usnmocr/download
+ExecStart=/usr/bin/caddy run --adapter caddyfile --config /etc/usnm-boinc/front/Caddyfile
+Restart=always
+RestartSec=2
+# A stop lets transfers finish first.
+KillSignal=SIGTERM
+TimeoutStopSec=600
+LimitNOFILE=65536
+Environment=XDG_DATA_HOME=/tmp XDG_CONFIG_HOME=/tmp
+# The process sees one directory of the project, read-only: a link out of it finds nothing.
+TemporaryFileSystem=/srv:ro
+BindReadOnlyPaths=/srv/usnm-boinc/project/usnmocr/download
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

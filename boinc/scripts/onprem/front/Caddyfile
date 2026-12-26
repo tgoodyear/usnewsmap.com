@@ -1,0 +1,71 @@
+# The BOINC server's front door on the server host: it serves the job downloads itself and
+# passes everything else to Apache in the server container. The container can then be replaced
+# without cutting a download, and clients that ask meanwhile are told to try again
+# (docs/boinc/server/front-proxy.md). It runs as usnm-boinc-front.service, apart from the LAN
+# listener's Caddy, whose restarts for a new certificate would cut downloads too.
+{
+	admin off
+	auto_https off
+	servers {
+		protocols h1
+	}
+}
+
+http://:{$FRONT_PORT:8081} {
+	bind 127.0.0.1 [::1]
+
+	# As in boinc/images/server/apache-project.conf.template.
+	@noindex not path / /index.php
+	header @noindex X-Robots-Tag noindex
+
+	handle_path /usnmocr_download/* {
+		# Names are looked up in this directory alone: the unit shows the process no other
+		# part of the project, so a link out of it finds nothing. No listings.
+		root * {$FRONT_DOWNLOAD_DIR:/srv/usnm-boinc/project/usnmocr/download}
+		@write not method GET HEAD
+		error @write 405
+		file_server {
+			index off
+		}
+	}
+
+	handle {
+		reverse_proxy {$FRONT_BACKEND:127.0.0.1:80} {
+			# No lb_try_duration: Debian 12's Caddy (2.6.2) sends a POST again without its body, so
+			# a report would arrive empty. The client asks again itself.
+			transport http {
+				dial_timeout 3s
+			}
+			trusted_proxies 127.0.0.0/8 ::1
+		}
+	}
+
+	handle_errors {
+		# The server is still away. The scheduler's own words for that (send_message in
+		# BOINC's sched_main.cpp): the client backs off and asks again.
+		@scheduler {
+			path /usnmocr_cgi/cgi
+			expression {http.error.status_code} in [502, 503, 504]
+		}
+		handle @scheduler {
+			header Content-Type text/plain
+			header Cache-Control no-store
+			respond `<scheduler_reply>
+    <message priority="low">The project's server is being updated</message>
+    <request_delay>120</request_delay>
+    <project_is_down/>
+</scheduler_reply>
+` 200
+		}
+		# For an upload or a page: a 5xx is an error the client tries again after.
+		@away expression {http.error.status_code} in [502, 503, 504]
+		handle @away {
+			header Retry-After 120
+			header Cache-Control no-store
+			respond "The server is being updated. Please try again in a few minutes." 503
+		}
+		handle {
+			respond {http.error.status_code}
+		}
+	}
+}
