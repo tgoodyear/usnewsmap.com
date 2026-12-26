@@ -297,9 +297,9 @@ check. The master URL is part of every volunteer's attachment and cannot change.
 - Keep the PHP surface small: disable forums, profiles, private messages and teams in
   `html/project/project.inc`. Account creation can use `INVITE_CODES` so the project starts
   effectively private (#441's pilot is a few friends).
-- BOINC's per-host quotas are set tightly in `config.xml` (`max_wus_in_progress`,
-  `daily_result_quota`, `max_wus_to_send`); the cohort size (at most 100 tasks per batch) is
-  the effective ceiling. How the project behaves under a flood has not been tested (UNVERIFIED);
+- BOINC's quotas are set in `config.xml`: `max_wus_in_progress` allows a host 4 CPU tasks in
+  progress per CPU core, and `max_wus_to_send` and `daily_result_quota` limit one request and one
+  day. A new host gets the full allowance at once; nothing starts it on a smaller one. How the project behaves under a flood has not been tested (UNVERIFIED);
   the pause switch (2.2) is the backstop.
 - Secrets: Key Vault (RBAC mode), a runtime user-assigned managed identity shared by the app and
   the bridge, init and publish jobs, and a separate identity for the secrets job. Exceptions to

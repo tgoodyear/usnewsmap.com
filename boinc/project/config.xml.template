@@ -47,7 +47,11 @@
              of this and its own backoff, so the first four such replies in a row each mean
              about 20 minutes (docs/boinc/server/feeder-refresh.md, Client retry behaviour; #1462). -->
         <maintenance_delay>1200</maintenance_delay>
-        <max_wus_in_progress>32</max_wus_in_progress>
+        <!-- At most 4 CPU tasks in progress per CPU core, not per host. An OCR bundle averages about
+             20 minutes, so 4 a core is about 80 minutes of work. At 32 a core, one new 32-core host
+             took 1,022 tasks in its first requests, then stopped contacting the server and held
+             them all until their deadline. -->
+        <max_wus_in_progress>4</max_wus_in_progress>
         <!-- At most 6 GPU tasks in progress per GPU (#1435): a Qwen bundle runs 3 to 80 minutes,
              so a few cover a host between scheduler requests, and a host cannot queue hundreds
              of units, which held each one's pair for hours behind that queue. It is the flat
