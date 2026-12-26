@@ -406,9 +406,11 @@ fn skip_reason(record: &Record) -> Option<&'static str> {
 /// server marks a page it submitted, bundled or requeued out of a bundle there only: collection
 /// leaves the controller's record as it was, a plain first attempt (#2651).
 fn server_skip_reason(root: &Path, id: &str) -> anyhow::Result<Option<&'static str>> {
-    if !dir(root, id)?.join("record.json").try_exists()? {
-        return Ok(None);
-    }
+    // Not `try_exists`: that reads a dangling symlink as no record. `load` refuses it below.
+    match std::fs::symlink_metadata(dir(root, id)?.join("record.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entry => entry.context("looking for the BOINC server's record")?,
+    };
     let record = load(root, id).context("reading the BOINC server's record")?;
     Ok(
         if record.unbundled.is_some() || record.left_bundle.is_some() {
@@ -1583,6 +1585,14 @@ mod tests {
             .unwrap();
         let report = run(&checked, controller.path(), &[], true).await.unwrap();
         assert_eq!((report.failed, report.submitted), (1, 0));
+        // A dangling symlink is an unreadable record, not a missing one.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(path.join("record.json")).unwrap();
+            std::os::unix::fs::symlink(path.join("gone"), path.join("record.json")).unwrap();
+            let report = run(&checked, controller.path(), &[], true).await.unwrap();
+            assert_eq!((report.failed, report.submitted), (1, 0));
+        }
         let m = s.lock().unwrap();
         assert!(m.puts.is_empty() && m.posts.is_empty());
     }
