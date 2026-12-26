@@ -27,6 +27,7 @@
 //! stay at the front and stop a scan there each time (the copy goes to the back,
 //! as on Azure).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -312,27 +313,136 @@ fn text_of(value: serde_json::Value) -> String {
     }
 }
 
+/// How long, in seconds, a read of several messages hides them before their lease is set.
+const READ_HOLD: i32 = 300;
+
+/// The longest a failed read spends putting its messages back in line.
+const PUT_BACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl PgmqQueue {
+    /// Moves the visibility time of every message in `read` that still has its receipt to `vt`
+    /// seconds from now, and returns those with their new receipts, in the same order.
+    async fn hold_all(
+        &self,
+        name: &str,
+        read: &[Received],
+        vt: i32,
+    ) -> anyhow::Result<Vec<Received>> {
+        let ids = message_ids(read)?;
+        let receipts: Vec<&str> = read.iter().map(|m| m.pop_receipt.as_str()).collect();
+        let sql = format!(
+            "UPDATE pgmq.q_{name} q SET vt = clock_timestamp() + $3::integer * interval '1 second' \
+             FROM unnest($1::bigint[], $2::text[]) r(id, receipt) \
+             WHERE q.msg_id = r.id AND q.vt = r.receipt::timestamptz RETURNING q.msg_id, q.vt::text"
+        );
+        let client = self.client().await?;
+        let held: HashMap<String, String> = client
+            .query(&sql, &[&ids, &receipts, &vt])
+            .await
+            .with_context(|| format!("holding {} messages from {name}", read.len()))?
+            .into_iter()
+            .map(|row| (row.get::<_, i64>(0).to_string(), row.get(1)))
+            .collect();
+        Ok(read
+            .iter()
+            .filter_map(|m| {
+                Some(Received {
+                    pop_receipt: held.get(&m.id)?.clone(),
+                    ..m.clone()
+                })
+            })
+            .collect())
+    }
+
+    /// Makes the messages in `read` visible again, whichever receipt they have now, except those
+    /// received again since: another reader's lease on them has a higher read count.
+    async fn put_back(&self, name: &str, read: &[Received]) -> anyhow::Result<()> {
+        let ids = message_ids(read)?;
+        let counts: Vec<i64> = read.iter().map(|m| m.dequeue_count.into()).collect();
+        let sql = format!(
+            "UPDATE pgmq.q_{name} q SET vt = clock_timestamp() \
+             FROM unnest($1::bigint[], $2::bigint[]) r(id, read_ct) \
+             WHERE q.msg_id = r.id AND q.read_ct = r.read_ct AND q.vt > clock_timestamp()"
+        );
+        self.client().await?.execute(&sql, &[&ids, &counts]).await?;
+        Ok(())
+    }
+}
+
+fn message_ids(read: &[Received]) -> anyhow::Result<Vec<i64>> {
+    read.iter()
+        .map(|m| m.id.parse().context("message id"))
+        .collect()
+}
+
 #[async_trait]
 impl Queue for PgmqQueue {
     async fn receive(&self, queue: &str, visibility: Duration) -> anyhow::Result<Option<Received>> {
+        Ok(self.receive_many(queue, visibility, 1).await?.pop())
+    }
+
+    /// One read, so one pass over the hidden messages at the front of the queue for all `n`.
+    ///
+    /// Several messages are read for [`READ_HOLD`] first and then moved to `visibility`
+    /// together. If the read's answer is lost, nobody knows which messages it hid, and they come
+    /// back after that rather than after a lease of days. If the move's answer is lost, the
+    /// messages are known, and are put back in line.
+    async fn receive_many(
+        &self,
+        queue: &str,
+        visibility: Duration,
+        n: u32,
+    ) -> anyhow::Result<Vec<Received>> {
         let name = pg_name(queue)?;
         let vt = i32::try_from(visibility.as_secs()).context("visibility timeout")?;
         ensure!(vt > 0, "a visibility timeout of at least a second");
+        let n = i32::try_from(n).context("messages to receive")?;
+        ensure!(n > 0, "receive at least one message");
+        let hold = if n > 1 { vt.min(READ_HOLD) } else { vt };
         let client = self.client().await?;
-        let row = client
-            .query_opt(
-                "SELECT msg_id, read_ct, vt::text, message FROM pgmq.read($1, $2, 1)",
-                &[&name, &vt],
+        let mut rows = client
+            .query(
+                "SELECT msg_id, read_ct, vt::text, message FROM pgmq.read($1, $2, $3)",
+                &[&name, &hold, &n],
             )
             .await
             .with_context(|| format!("reading {name}"))?;
-        Ok(row.map(|row| Received {
-            queue: queue.to_owned(),
-            id: row.get::<_, i64>(0).to_string(),
-            pop_receipt: row.get(2),
-            dequeue_count: u32::try_from(row.get::<_, i32>(1)).unwrap_or(0),
-            text: text_of(row.get(3)),
-        }))
+        // The read returns the rows of an UPDATE, in no promised order.
+        rows.sort_by_key(|row| row.get::<_, i64>(0));
+        let read: Vec<Received> = rows
+            .into_iter()
+            .map(|row| Received {
+                queue: queue.to_owned(),
+                id: row.get::<_, i64>(0).to_string(),
+                pop_receipt: row.get(2),
+                dequeue_count: u32::try_from(row.get::<_, i32>(1)).unwrap_or(0),
+                text: text_of(row.get(3)),
+            })
+            .collect();
+        if hold == vt || read.is_empty() {
+            return Ok(read);
+        }
+        match self.hold_all(&name, &read, vt).await {
+            // An empty answer would say that the queue is empty.
+            Ok(held) if held.is_empty() => Err(anyhow::anyhow!(
+                "all {} messages read from {name} were back in line before they could be held",
+                read.len()
+            )),
+            Ok(held) => Ok(held),
+            Err(e) => {
+                // At most the hold remains, or the whole visibility if the move was made.
+                let put_back = self.put_back(&name, &read);
+                let put_back = tokio::time::timeout(PUT_BACK_TIMEOUT, put_back).await;
+                if !matches!(put_back, Ok(Ok(()))) {
+                    tracing::warn!(
+                        queue = %name,
+                        messages = read.len(),
+                        "messages read but not held could not be put back in line"
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn delete(&self, msg: &Received) -> anyhow::Result<()> {
@@ -411,6 +521,10 @@ impl Queue for PgmqQueue {
         })
     }
 }
+
+/// Held by each live test while it uses the shared `ocr-deadletter` queue.
+#[cfg(test)]
+pub(crate) static LIVE_DEADLETTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -546,6 +660,7 @@ mod tests {
         let Some(location) = live_database_location() else {
             return;
         };
+        let _queue = LIVE_DEADLETTER.lock().await;
         let q = PgmqQueue::new(&location).unwrap();
         let text = format!(
             "{{\"z\":1,\"a\":\"usnm-store test {}\"}}",
@@ -632,5 +747,74 @@ mod tests {
             .unwrap_err()
             .downcast_ref::<LeaseLost>()
             .is_some());
+        // One read takes several messages, in the order they were sent, each with its own
+        // receipt. (In this test, not its own: both would read the same queue.)
+        let texts: Vec<String> = (0..5)
+            .map(|i| format!("{{\"many\":\"{} {i}\"}}", std::process::id()))
+            .collect();
+        for text in &texts {
+            q.send("ocr-deadletter", text).await.unwrap();
+        }
+        let mut got = Vec::new();
+        let mut first = true;
+        loop {
+            let read = q
+                .receive_many("ocr-deadletter", Duration::from_secs(600), 3)
+                .await
+                .unwrap();
+            assert!(read.len() <= 3);
+            // At least five are visible, so the first read is a full one.
+            assert!(!first || read.len() == 3);
+            first = false;
+            if read.is_empty() {
+                break;
+            }
+            got.extend(read.into_iter().filter(|m| texts.contains(&m.text)));
+        }
+        assert_eq!(
+            got.iter().map(|m| m.text.clone()).collect::<Vec<_>>(),
+            texts
+        );
+        // Each is hidden for the time asked for, longer than the read itself hides it, under the
+        // receipt it came with.
+        let client = q.client().await.unwrap();
+        for m in &got {
+            let sql = "SELECT $1::text::timestamptz > clock_timestamp() + interval '400 seconds'";
+            let row = client.query_one(sql, &[&m.pop_receipt]).await.unwrap();
+            assert!(row.get::<_, bool>(0));
+        }
+        // Putting messages back leaves one that was received again since: its lease still holds.
+        let earlier: Vec<Received> = got
+            .iter()
+            .map(|m| Received {
+                dequeue_count: m.dequeue_count - 1,
+                ..m.clone()
+            })
+            .collect();
+        q.put_back("ocr_deadletter", &earlier).await.unwrap();
+        for m in &got[1..] {
+            q.delete(m).await.unwrap();
+        }
+        // One that was not is visible again, and its receipt is spent.
+        q.put_back("ocr_deadletter", &got[..1]).await.unwrap();
+        let lost = q.delete(&got[0]).await.unwrap_err();
+        assert!(lost.downcast_ref::<LeaseLost>().is_some());
+        let again = q
+            .receive_many("ocr-deadletter", Duration::from_secs(600), 3)
+            .await
+            .unwrap();
+        let m = again.iter().find(|m| m.id == got[0].id).unwrap();
+        assert_eq!(m.dequeue_count, got[0].dequeue_count + 1);
+        // Messages that all lost their receipts are not held.
+        assert!(q
+            .hold_all("ocr_deadletter", &got[..1], 600)
+            .await
+            .unwrap()
+            .is_empty());
+        q.delete(m).await.unwrap();
+        assert!(q
+            .receive_many("ocr-deadletter", Duration::from_secs(30), 0)
+            .await
+            .is_err());
     }
 }

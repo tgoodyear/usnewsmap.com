@@ -4078,6 +4078,8 @@ mod queue_feed {
     struct RecordingQueue {
         inner: Arc<dyn usnm_store::queue::Queue>,
         extends: std::sync::Mutex<Vec<Duration>>,
+        /// How many messages each `receive_many` asked for.
+        reads: std::sync::Mutex<Vec<u32>>,
         ends: ExtendEnds,
     }
     #[async_trait::async_trait]
@@ -4088,6 +4090,22 @@ mod queue_feed {
             visibility: Duration,
         ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
             self.inner.receive(queue, visibility).await
+        }
+        async fn receive_many(
+            &self,
+            queue: &str,
+            visibility: Duration,
+            n: u32,
+        ) -> anyhow::Result<Vec<usnm_store::queue::Received>> {
+            self.reads.lock().unwrap().push(n);
+            let mut read = Vec::new();
+            while read.len() < n as usize {
+                match self.inner.receive(queue, visibility).await? {
+                    Some(msg) => read.push(msg),
+                    None => break,
+                }
+            }
+            Ok(read)
         }
         async fn delete(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
             self.inner.delete(msg).await
@@ -4121,6 +4139,129 @@ mod queue_feed {
         }
     }
 
+    /// Swap the fixture's queue for one that records what is asked of it.
+    fn record(f: &mut Fed, ends: ExtendEnds) -> Arc<RecordingQueue> {
+        let recording = Arc::new(RecordingQueue {
+            inner: f.fx.stores.queue.clone(),
+            extends: Default::default(),
+            reads: Default::default(),
+            ends,
+        });
+        f.fx.stores.queue = recording.clone() as Arc<dyn usnm_store::queue::Queue>;
+        recording
+    }
+
+    #[tokio::test]
+    async fn a_bulk_queue_is_read_many_at_a_time_never_past_the_claims_room() {
+        let mut f = fed(false).await;
+        let mut listed = HashSet::new();
+        queue_many(&f, &mut listed, BULK, Reason::Bulk, 1000..=1259, false).await;
+        queue_many(&f, &mut listed, BULK, Reason::Bulk, 2..=11, true).await;
+        let recording = record(&mut f, ExtendEnds::Refused);
+        let mut opts = claim::Options {
+            queues: vec![BULK.into()],
+            max: 150,
+            max_receives: 265,
+            lease: Duration::from_secs(3600),
+        };
+        // 261 unusable messages first (the fixture's own page has no scan here either).
+        let report = pull_options(&f, &f.fx.tmp.path().join("claims"), None, &opts).await;
+        assert_eq!((report.claims.len(), report.received), (4, 265));
+        assert!(report.budget_spent);
+        assert_eq!(*recording.reads.lock().unwrap(), [100, 100, 65]);
+        recording.reads.lock().unwrap().clear();
+        // Room for two claims: two messages are read, and the four behind them stay in line.
+        opts.max = 2;
+        let report = pull_options(&f, &f.fx.tmp.path().join("claims"), None, &opts).await;
+        assert_eq!((report.claims.len(), report.received), (2, 2));
+        assert_eq!(*recording.reads.lock().unwrap(), [2]);
+        let queue = f.fx.stores.queue.as_ref();
+        assert_eq!(queue.peek(BULK, 32).await.unwrap().len(), 4);
+    }
+
+    /// A claim that reads six messages at once and fails on the first. Returns the queue's
+    /// texts before it and the queue after it.
+    async fn fails_on_the_first_of_six(f: &mut Fed, ends: ExtendEnds) -> Vec<String> {
+        let mut listed: HashSet<Fetched> = [Fetched {
+            batch: "test_pilot".into(),
+            doc_id: DOC.into(),
+        }]
+        .into();
+        queue_many(f, &mut listed, BULK, Reason::Bulk, 2..=6, true).await;
+        let before = f.fx.stores.queue.peek(BULK, 32).await.unwrap();
+        assert_eq!(before.len(), 6);
+        record(f, ends);
+        let out = f.fx.tmp.path().join("claims");
+        // The first page's claim file can't be written: a directory has its name.
+        std::fs::create_dir_all(out.join(format!("{DOC}.json")).join("in-the-way")).unwrap();
+        let snapshot = Snapshot::load(&f.fx.state, f.fx.stores.reference.as_ref())
+            .await
+            .unwrap();
+        let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+        let (_, list) = newest_fetched(f.fx.stores.out.as_ref(), "v1")
+            .await
+            .unwrap();
+        let mut report = claim::Report::default();
+        let failed = claim::pull(
+            &claim::Sources {
+                queue: f.fx.stores.queue.as_ref(),
+                snapshot: &snapshot,
+                ledger: &ledger,
+                fetched: &list,
+                installed: &usnm_boinc::installed_models(),
+                languages: None,
+                held: None,
+            },
+            &claim::Options {
+                queues: vec![BULK.into()],
+                max: 50,
+                max_receives: 50,
+                lease: Duration::from_secs(3600),
+            },
+            &out,
+            &mut report,
+        )
+        .await;
+        assert!(failed.is_err());
+        // Six were read in one go, and one was judged.
+        assert_eq!((report.claims.len(), report.received), (0, 1));
+        before
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_part_way_through_a_read_sends_the_rest_back() {
+        let mut f = fed(true).await;
+        let before = fails_on_the_first_of_six(&mut f, ExtendEnds::Refused).await;
+        // The five the claim never reached can be read again now.
+        let after = f.fx.stores.queue.peek(BULK, 32).await.unwrap();
+        assert_eq!(after, before[1..]);
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_part_way_through_a_read_shortens_the_rests_leases() {
+        let mut f = fed(true).await;
+        let before = fails_on_the_first_of_six(&mut f, ExtendEnds::Forwarded).await;
+        // Hidden for one more second, not the hour, and then where they were.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let after = f.fx.stores.queue.peek(BULK, 32).await.unwrap();
+        assert_eq!(after, before[1..]);
+    }
+
+    #[tokio::test]
+    async fn a_message_whose_lease_ran_out_before_it_was_judged_is_not_claimed() {
+        let f = fed(true).await;
+        let opts = claim::Options {
+            queues: vec![BULK.into()],
+            max: 3,
+            max_receives: 3,
+            lease: Duration::ZERO,
+        };
+        let report = pull_options(&f, &f.fx.tmp.path().join("claims"), None, &opts).await;
+        assert!(report.claims.is_empty());
+        // Every message read counts against the limit, also those dropped with the first.
+        assert_eq!(report.received, 3);
+    }
+
     #[tokio::test]
     async fn priority_hides_ask_for_five_minutes_or_an_hour() {
         // The lease each wait asks for, not only that the message is hidden: it was received
@@ -4136,6 +4277,7 @@ mod queue_feed {
             let recording = Arc::new(RecordingQueue {
                 inner: f.fx.stores.queue.clone(),
                 extends: Default::default(),
+                reads: Default::default(),
                 ends: ExtendEnds::Forwarded,
             });
             f.fx.stores.queue = recording.clone() as Arc<dyn usnm_store::queue::Queue>;
@@ -4181,6 +4323,7 @@ mod queue_feed {
             f.fx.stores.queue = Arc::new(RecordingQueue {
                 inner: inner.clone(),
                 extends: Default::default(),
+                reads: Default::default(),
                 ends,
             }) as Arc<dyn usnm_store::queue::Queue>;
             inner.send(PRIORITY, &f.message.encode()).await.unwrap();
@@ -6417,6 +6560,7 @@ mod queue_feed {
         let q = RecordingQueue {
             inner: f.fx.stores.queue.clone(),
             extends: Default::default(),
+            reads: Default::default(),
             ends: ExtendEnds::Refused,
         };
         let first_dir = f.fx.tmp.path().join("first");
