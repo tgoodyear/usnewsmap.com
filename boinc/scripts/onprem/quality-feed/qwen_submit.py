@@ -656,7 +656,10 @@ def assert_root_request_version(a, root, found=None):
 def admission(a, state, root):
     # One read of every job in the root serves the version check, the identity check and the
     # comparison with the audit receipt. The checks and their order are unchanged.
-    found = jobs_once(root)
+    # A publication sends units only and holds the bridge step lock, so it leaves out the pages
+    # they were packed from: a campaign keeps every page it ever staged (33,000 in one on 26 Dec
+    # 2026), and the preparation before it has read them with no lock held.
+    found = jobs_once(root / "units" if a.phase == "publish" else root)
     assert_root_request_version(a, root, found)
     if list(root.glob("units/*/submitting")):
         raise RuntimeError("Uncertain Qwen submission: reconcile existing markers against BOINC, never replay")
@@ -1546,10 +1549,13 @@ def main():
     # A publish run has nothing to stage: with bundles the staged units are counted as unsent, and
     # without them each of the --max-pages pages is a unit.
     new_pages = 0 if a.held_only or (a.phase == "publish" and a.bundle_size > 1) else a.max_pages
-    held = held_pages(root) if a.bundle_size > 1 else 0
+    # It packs nothing either, so held pages can't go out with it, and looking for them opens
+    # every page directory under the step lock.
+    held = held_pages(root) if a.bundle_size > 1 and a.phase != "publish" else 0
     unsent = unsubmitted_units(root) if a.bundle_size > 1 else 0
     if a.held_only and not held and not unsent:
-        print(json.dumps({"campaign": a.campaign, "held_pages": 0, "status": "nothing_held"}, sort_keys=True))
+        nothing = {"status": "nothing_unsent"} if a.phase == "publish" else {"held_pages": 0, "status": "nothing_held"}
+        print(json.dumps({"campaign": a.campaign, **nothing}, sort_keys=True))
         return
     a.max_pages = new_pages + held + unsent
     admission(a, state, root)

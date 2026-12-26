@@ -29,7 +29,7 @@ class PhaseTest(unittest.TestCase):
         self.plan.write_text(json.dumps({"engine": {"image": "i", "llama": "l", "weights": "w"}}))
         self.calls = []
 
-    def run_main(self, *extra, bundle=None, unsent=0, binaries=()):
+    def run_main(self, *extra, bundle=None, unsent=0, held=0, binaries=()):
         argv = ["qwen_submit.py", "--share", str(self.share), "--project", str(self.share / "usnmocr"),
                 "--campaign", "camp", "--engine-plan", str(self.plan), "--models", "/models",
                 "--max-pages", "7", "--stage-binary", "/ops/usnm-boinc-stage", *extra]
@@ -48,7 +48,7 @@ class PhaseTest(unittest.TestCase):
             mock.patch.object(qwen_submit, "admission", lambda a, state, root: admitted.append(a.max_pages)),
             mock.patch.object(qwen_submit, "assert_bundle_layout"),
             mock.patch.object(qwen_submit, "unsubmitted_units", return_value=unsent),
-            mock.patch.object(qwen_submit, "held_pages", return_value=0),
+            mock.patch.object(qwen_submit, "held_pages", return_value=held),
             mock.patch.object(qwen_submit, "assert_submitted"),
             mock.patch.object(qwen_submit, "audit",
                               lambda root, project, batch=8: self.batches.append(("audit", batch))
@@ -172,6 +172,12 @@ class PhaseTest(unittest.TestCase):
         (submit,) = self.calls
         self.assertEqual(submit[submit.index("--max-units") + 1], "3")
         self.assertEqual(admitted, [3])
+
+    def test_only_a_run_that_packs_counts_the_held_pages(self):
+        admitted, _ = self.run_main("--phase", "publish", "--prompt-version", "3", bundle=4, unsent=3, held=5)
+        self.assertEqual(admitted, [3])
+        admitted, _ = self.run_main("--phase", "prepare", "--prompt-version", "3", bundle=4, unsent=3, held=5)
+        self.assertEqual(admitted, [15])
 
     def test_publish_with_the_images_own_binary_hashes_the_models_as_before(self):
         self.run_main("--phase", "publish", "--prompt-version", "3", "--submit-binary", "usnm-boinc")
@@ -350,7 +356,7 @@ class PublishReadsTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "qwen" / "camp"
-        self.a = types.SimpleNamespace(campaign="camp", prompt_version=3, preflight=True, max_pages=4,
+        self.a = types.SimpleNamespace(campaign="camp", prompt_version=3, preflight=True, max_pages=4, phase="all",
                                        max_ready=1000, max_unresolved=2000, reserve_mib=64, min_free_gb=50)
 
     def put(self, kind, name, identity, *, version=3, submitted=False, audited=False):
@@ -436,6 +442,15 @@ class PublishReadsTest(unittest.TestCase):
         with self.count_job_reads() as reads:
             self.assertEqual(self.new_admission(), (2, 2))
         self.assertEqual(sorted(reads), sorted(self.root.glob("**/qwen.json")))
+
+    def test_a_publication_checks_the_units_and_never_opens_the_pages(self):
+        self.fixture()
+        self.a.phase = "publish"
+        with self.count_job_reads() as reads:
+            self.assertEqual(self.new_admission(), (2, 2))
+        self.assertEqual(sorted(reads), sorted(self.root.glob("units/*/qwen.json")))
+        self.put("units", "bundle-00006-g", "8" * 64, version=1)
+        self.assertIn("holds request version 1", self.new_admission())
 
     def test_the_receipt_check_names_the_same_units_without_reading_them(self):
         self.fixture()
