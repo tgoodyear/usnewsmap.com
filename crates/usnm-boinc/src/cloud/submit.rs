@@ -406,8 +406,9 @@ fn skip_reason(record: &Record) -> Option<&'static str> {
 /// server marks a page it submitted, bundled or requeued out of a bundle there only: collection
 /// leaves the controller's record as it was, a plain first attempt (#2651).
 fn server_skip_reason(root: &Path, id: &str) -> anyhow::Result<Option<&'static str>> {
-    // Not `try_exists`: that reads a dangling symlink as no record. `load` refuses it below.
-    match std::fs::symlink_metadata(dir(root, id)?.join("record.json")) {
+    // Only a job with no entry at all is new to the server. Any entry, a dangling symlink too,
+    // must hold a record that loads.
+    match std::fs::symlink_metadata(dir(root, id)?) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         entry => entry.context("looking for the BOINC server's record")?,
     };
@@ -1585,11 +1586,18 @@ mod tests {
             .unwrap();
         let report = run(&checked, controller.path(), &[], true).await.unwrap();
         assert_eq!((report.failed, report.submitted), (1, 0));
-        // A dangling symlink is an unreadable record, not a missing one.
+        // So is a job directory without a record, and a dangling symlink for either.
+        std::fs::remove_file(path.join("record.json")).unwrap();
+        let report = run(&checked, controller.path(), &[], true).await.unwrap();
+        assert_eq!((report.failed, report.submitted), (1, 0));
         #[cfg(unix)]
         {
-            std::fs::remove_file(path.join("record.json")).unwrap();
-            std::os::unix::fs::symlink(path.join("gone"), path.join("record.json")).unwrap();
+            let gone = server.path().join("gone");
+            std::os::unix::fs::symlink(&gone, path.join("record.json")).unwrap();
+            let report = run(&checked, controller.path(), &[], true).await.unwrap();
+            assert_eq!((report.failed, report.submitted), (1, 0));
+            std::fs::remove_dir_all(&path).unwrap();
+            std::os::unix::fs::symlink(&gone, &path).unwrap();
             let report = run(&checked, controller.path(), &[], true).await.unwrap();
             assert_eq!((report.failed, report.submitted), (1, 0));
         }
