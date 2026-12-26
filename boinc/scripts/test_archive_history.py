@@ -2842,8 +2842,15 @@ class SlicedBridgeTests(BridgeTests):
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
     def test_a_long_slice_keeps_only_a_short_reserve_for_a_read(self):
-        # All four fit in one slice: half of it kept in reserve would have stopped at the third.
+        # All four fit in one slice.
         reads, holds = self.kept_reads(60)
+        self.assertEqual(reads, [15] * 4)
+        self.assertEqual(max(holds), 32)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_the_reserve_for_a_read_is_not_half_of_a_long_slice(self):
+        # The fourth read starts 24 seconds in: 16 are left, and a reserve of half the slice asks for 20.
+        reads, holds = self.kept_reads(40)
         self.assertEqual(reads, [15] * 4)
         self.assertEqual(max(holds), 32)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])

@@ -512,7 +512,7 @@ def main(argv=None):
                         help="reuse native content-addressed rows; incomplete warming never loads")
     parser.add_argument("--max-dirty-units", type=int, default=8)
     parser.add_argument("--step-lock-wait-secs", type=int, default=0,
-                        help="bounded collection-only step-lock admission, 0 (nonblocking) to 60 seconds")
+                        help="bounded collection-only step-lock admission, 0 (nonblocking) to 300 seconds")
     parser.add_argument("--warm-without-lock", action="store_true",
                         help="compute row parts first without the step lock (`quality collect "
                              "--warm-only`, so the collector must be from #1817 on); the lock is then "
@@ -566,7 +566,7 @@ def main(argv=None):
             or not re.fullmatch(r"sha256:[a-f0-9]{64}", args.engine_image)
             or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", args.server_host)
             or min(args.server_ct, args.max_dirty_units) < 1
-            or not 0 <= args.step_lock_wait_secs <= 60):
+            or not 0 <= args.step_lock_wait_secs <= 300):
         parser.error("invalid campaign, engine image, server host, container id, dirty-unit or lock-wait bound")
     if args.warm_without_lock and not (args.incremental and args.step_lock_wait_secs):
         parser.error("--warm-without-lock needs --incremental and --step-lock-wait-secs")
