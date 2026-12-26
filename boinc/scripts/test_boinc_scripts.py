@@ -3749,7 +3749,8 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
                     self.assertEqual(len(bundles), 1, bundles)
                     self.assertTrue(bundles[0].endswith(submitted), bundles[0])
         for extra in ({"JOB_UNITS": f"{j1}+{j2}", "JOB_ID": j1}, {"JOB_UNITS": "x"},
-                      {"JOB_UNITS": "+".join([j1] * 33)}, {"BUNDLE_APP_VERSION": ""}):
+                      {"JOB_UNITS": "+".join([j1] * 33)},
+                      {"JOB_UNITS": ",".join([j1] * 257)}, {"BUNDLE_APP_VERSION": ""}):
             with self.subTest(extra=extra):
                 if os.path.exists(self.log):
                     os.remove(self.log)

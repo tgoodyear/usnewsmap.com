@@ -62,7 +62,8 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
 ## The server
 
 - **Submission.** `submit-remote` takes `JOB_UNITS=<id>+<id>...,<id>` and
-  `BUNDLE_APP_VERSION`. It pulls every page of the step from the hand-off container in one
+  `BUNDLE_APP_VERSION`. A step holds up to 256 pages (eight bundles of 32); the bridge job
+  that accepts a step this size is deployed before the scheduler that sends it. It pulls every page of the step from the hand-off container in one
   `usnm-boinc handoff pull --list --parallel N` call, which copies N pages at a time under
   one hold of the hand-off root's lock and prints `<id> <state>` for each. N is 4 unless the
   host's `bridge.env` sets `USNM_PULL_PARALLEL` (1 to 16): a pull holds its page in memory, a
