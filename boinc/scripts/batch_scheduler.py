@@ -1108,6 +1108,35 @@ COLLECT_BUDGET_NEEDS = "--collect-budget-secs needs --batch-spool-out and --batc
 RETIRE_MODES = ("off", "dry-run", "confirm")
 # A claim the dry run found retirable, or refused, isn't asked about again for this long.
 RETIRE_RECHECK_SECS = 86400
+# Why a retire-settled step refuses a claim or a re-read (crates/usnm-boinc/src/claim.rs): a
+# verdict on the page. Any other `why` is a storage or queue error, which the tick reports.
+RETIRE_REFUSALS = re.compile(
+    r"^job \S+ is not \S+'s$|^job \S+ is not published$|^job \S+ has no ledger row\b|^no journal for job "
+    r"|^the ledger has no outcome for |^the ledger's latest outcome for \S+ is not an import"
+    r"|^\S+ was queued again before its import\b|^its page's claim isn't retired in this run$"
+    r"|^no claim for |^the claim for \S+ (is another claim|has ended)$"
+    r"|^\S+'s latest reservation is a column-cut re-read "
+    r"|^job \S+ is neither published nor ")
+# A page whose newer message still comes back this long after it was first passed over counts in
+# the tick's `ownership_conflicts`, until it hasn't been seen for CLAIM_CONFLICT_SEEN_SECS.
+CLAIM_CONFLICT_ALERT_SECS = 86400
+CLAIM_CONFLICT_SEEN_SECS = 86400
+CLAIM_CONFLICT_KEEP_SECS = 30 * 86400
+
+
+def retire_failures(entries):
+    """The error for a retire-settled summary's entries that failed rather than were refused, as
+    a list of one, or an empty list."""
+    failed = [str(entry.get("why")) for entry in entries
+              if not entry.get("done") and not RETIRE_REFUSALS.search(str(entry.get("why")))]
+    return [RuntimeError(f"retire-settled failed for {len(failed)} pages: {failed[0][:300]}")] if failed else []
+
+
+def lasting_claim_conflicts(state, now):
+    """How many pages have had a newer message passed over for a day and still do."""
+    return sum(entry["last"] - entry["first"] >= CLAIM_CONFLICT_ALERT_SECS
+               and now - entry["last"] < CLAIM_CONFLICT_SEEN_SECS
+               for entry in state.get("claim_conflicts", {}).values())
 # Claim and export steps take up to WIDE_STEP_IDS (29 Nov 2026): each execution costs its ssh,
 # podman and start-up (15-20 s) whatever it takes, and these two dominate a tick's steps. The
 # hand-off job and usnm-boinc accept as many (claim's CLAIM_MAX, export's HANDOFF_PAGES/SCANS/
@@ -3425,7 +3454,8 @@ class QueueFeed:
              "scan_base": claim["scan_base"], "pushed_to": claim.get("pushed_to", "container"),
              **({"supersedes": claim["supersedes"]} if claim.get("supersedes") else {}),
              **({"restage": True} if claim.get("restage") else {}),
-             **({"cut_short": True} if "export_truncated" in claim else {})}
+             **({"cut_short": True} if "export_truncated" in claim else {}),
+             **({"other_message": True} if claim.get("other_message") else {})}
             for page, claim in sorted(self.claims.items()) if claim.get("scan")]
 
     @staticmethod
@@ -3481,7 +3511,8 @@ class QueueFeed:
         now = time.time() if now is None else now
         self.retry_releases()
         started = set(selected)
-        waiting = [claim for page, claim in self.claims.items() if page not in started]
+        waiting = [claim for page, claim in self.claims.items()
+                   if page not in started and not claim.get("other_message")]
         need = max(0, count - len(waiting))
         if need:
             publish = getattr(self.transport, "publish_held", None)
@@ -3602,6 +3633,10 @@ class QueueFeed:
                     conflicts.add(page)
                 continue
             claim.update(self.leased(item, now))
+            if page in self.claims and (claim["message"] is None or self.claims[page].get("message") is None):
+                unnamed = True
+                self.claims[page]["other_message"] = True
+                continue
             if page in self.claims:
                 # Its lease ran out while the job was pending and the same message came again,
                 # now hidden for a fresh lease: the existing claim, its scan and its job stand.
@@ -3628,7 +3663,9 @@ class QueueFeed:
                     for key in LEASE_KEYS:
                         held.pop(key, None)
                     held.update({key: claim[key] for key in LEASE_KEYS if key in claim})
-                unnamed = unnamed or claim["message"] is None
+                    # The hand-off's claim file names the held message again.
+                    held.pop("other_message", None)
+                    conflicts.discard(page)
                 if claim["message"] != self.claims[page].get("message"):
                     conflicts.add(page)
                 continue
@@ -3639,7 +3676,7 @@ class QueueFeed:
                      if confirm and self.claims[page].get("retired") == owned[page]["job"]["id"]}
             asked = [(page, owned[page]) for page, _ in settled if page not in known]
             try:
-                retired = known | (self.retire_claims(asked, now) if asked else set())
+                retired = known | (self.retire_claims(asked, now, errors) if asked else set())
             except (RuntimeError, ValueError, OSError) as error:
                 errors.append(error)
                 retired = set()
@@ -3647,13 +3684,25 @@ class QueueFeed:
             done = set()
             if rereads:
                 try:
-                    done = self.settle_rereads(rereads, owned, now)
+                    done = self.settle_rereads(rereads, owned, now, errors)
                 except (RuntimeError, ValueError, OSError) as error:
                     errors.append(error)
             # A newer message not settled (not retired, or its claim isn't that message any
             # more) is a conflict, as before.
             conflicts.update(page for page, claim in settled
                              if (page, claim["message"], claim.get("claimed_at")) not in done)
+        seen = {page: entry for page, entry in self.state.get("claim_conflicts", {}).items()
+                if now - entry["last"] < CLAIM_CONFLICT_KEEP_SECS}
+        for page in conflicts:
+            seen[page] = {"first": seen.get(page, {"first": int(now)})["first"], "last": int(now)}
+            if page in self.claims:
+                # The claim step wrote the newer message in the page's hand-off claim file, which
+                # an export builds its job from: none is built until the held message is back.
+                self.claims[page]["other_message"] = True
+        if seen:
+            self.state["claim_conflicts"] = seen
+        else:
+            self.state.pop("claim_conflicts", None)
         self.persist()
         if conflicts:
             log_event({"event": "boinc_batch_claim_conflicts", "schema_version": 1,
@@ -3676,11 +3725,12 @@ class QueueFeed:
                 and claim is not None and isinstance(claim.get("message"), str) and ID.fullmatch(claim["message"])
                 and not claim.get("release") and "source_truncated" not in claim)
 
-    def retire_claims(self, pages, now):
+    def retire_claims(self, pages, now, errors=None):
         """Ask the retire-settled step about `pages` ([(page, its published journal)]) and mark
         each claim the step retired (`retired`: its job). Returns the pages retired, which is
         none in a dry run: a dry run only logs and notes when it asked (`retire_checked_at`).
-        A claim the step refused is noted the same way and stays as it was."""
+        A claim the step refused is noted the same way and stays as it was. A claim it failed on
+        (a storage error, not a refusal) adds to `errors`, when given."""
         confirm = self.retire_mode() == "confirm"
         retired = set()
         counts = {}
@@ -3691,6 +3741,8 @@ class QueueFeed:
                  for page, record in group], confirm)
             settled, refused = summary.get("settled"), summary.get("refused")
             require(isinstance(settled, list) and isinstance(refused, list), "invalid retire-settled summary")
+            if errors is not None:
+                errors += retire_failures([entry for entry in refused if isinstance(entry, dict)])
             for entry in settled + refused:
                 require(isinstance(entry, dict) and entry.get("doc_id") in by_doc, "invalid retire-settled summary")
                 page, record = by_doc[entry["doc_id"]]
@@ -3713,14 +3765,15 @@ class QueueFeed:
             pass
         return retired
 
-    def settle_rereads(self, rereads, owned, now):
+    def settle_rereads(self, rereads, owned, now, errors):
         """A newer message for a page whose claim is retired (the maintainer's decision, 13 Dec
         2026): the page was imported, so the re-read is done already. No job is made: the plan
         keeps its claim and journal, and one confirmed retire-settled step per STEP_IDS pages
         checks the newer claim is still that message (sha256 and claimed_at, as renewal does),
         records the ledger outcome already_imported, so the seeder never queues the page again,
         and deletes the message. Returns the claims settled, as (page, message sha256,
-        claimed_at); a re-read the step refused (or one with no claimed_at to check) is not."""
+        claimed_at); a re-read the step refused (or one with no claimed_at to check) is not. One
+        it failed on (a storage or queue error) adds to `errors`."""
         done, entries = set(), []
         for group in chunks([(page, claim) for page, claim in rereads if claim.get("claimed_at")]):
             # By claim, not page: two newer messages for one page each keep their own result.
@@ -3733,6 +3786,7 @@ class QueueFeed:
                  for page, claim in group])
             listed = summary.get("rereads")
             require(isinstance(listed, list), "invalid retire-settled summary")
+            errors += retire_failures([entry for entry in listed if isinstance(entry, dict)])
             for entry in listed:
                 key = (entry.get("doc_id"), entry.get("message_sha256"), entry.get("claimed_at")) \
                     if isinstance(entry, dict) else None
@@ -4035,7 +4089,7 @@ class QueueFeed:
         # The retry's scan is pushed and checked again: a cut-short mark of the old attempt goes.
         # The newer message's lease is the one held now (#2146).
         self.claims[page] = {**{key: value for key, value in self.claims[page].items()
-                                if key != "export_truncated" and key not in LEASE_KEYS},
+                                if key not in ("export_truncated", "other_message") and key not in LEASE_KEYS},
                              **{key: claim[key] for key in LEASE_KEYS if key in claim},
                              "message": claim["message"], "supersedes": job["id"]}
         self.state.setdefault("deadline_retries", {})[job["id"]] = {
@@ -7399,7 +7453,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 # The fresh claims are allocated now: one another plan's journal is for is passed
                 # over and reported, even when nothing else is exported (#1685).
                 owned = own(records)
-            fresh = [page for page in config["pages"] if page["page"] not in selected][
+            fresh = [page for page in config["pages"]
+                     if page["page"] not in selected and not page.get("other_message")][
                 :min(refill, free, journal_room())] if not sync_lock_busy else []
             for page in fresh:
                 selected[page["page"]] = now
@@ -7420,7 +7475,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                    if record["plan"] != config["plan"]
                    and (record["plan"], record["job"]["id"]) not in read_past} - set(superseded)
         export = [page for page in config["pages"] if page["page"] in selected and
-                  not page.get("cut_short") and
+                  not page.get("cut_short") and not page.get("other_message") and
                   page["page"] not in foreign and page["page"] not in conflicts and
                   (page["page"] not in owned or retried(page) or
                    (owned[page["page"]]["stage"] == "prepared"
@@ -7828,6 +7883,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         alerts.append({"code": "ownership_conflict", "pages": len(disputed),
                        "first": [{"page": page, "other_plans": conflicts[page]["plans"]}
                                  for page in disputed[:5]]})
+    lasting = lasting_claim_conflicts(state, now)
+    if lasting:
+        alerts.append({"code": "claim_conflict", "pages": lasting})
     if native_paused:
         alerts.append({"code": "native_paused", "app": NATIVE_APP_NAME, **native_paused,
                        "message": "native OCR paused; inspect the held results, then --resume-native"})
@@ -7869,7 +7927,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "scope_held": scope_held,
         "scope_held_archived": len(state.get("archived_held", {})),
         "scope_held_elsewhere": len(elsewhere_held),
-        "ownership_conflicts": len(disputed),
+        "ownership_conflicts": len(disputed) + lasting,
+        "claim_conflicts": lasting,
         "settled_elsewhere": len(conflicts) - len(disputed),
         "superseded_reservations": len(superseded),
         "stood_down": sum(1 for entry in conflicts.values() if entry.get("stood_down")),

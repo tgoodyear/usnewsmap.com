@@ -5485,6 +5485,24 @@ class QueueModeTests(unittest.TestCase):
         return batch.tick(self.config, self.state, self.fake,
                           lambda: self.saved.append(copy.deepcopy(self.state)), NOW, sibling_archived=sibling)
 
+    def test_a_page_whose_claim_file_names_a_newer_message_is_not_exported(self):
+        # The page is held with no journal yet when a newer message for it is claimed.
+        held = batch.QueueFeed.checked(message(1))[1]
+        page = held["page"]
+        self.state["claims"] = {page: held}
+        exported = lambda: any(a[0] == "export" and page in a[-1] for a in self.fake.actions)
+        self.fake.waiting = [{**message(1), "message_sha256": "f" * 64}]
+        with skips_conflicts():
+            self.tick()
+        self.fake.waiting = [message(2)]
+        self.tick()
+        self.assertFalse(exported(), self.fake.actions)
+        self.assertTrue(any(a[0] == "export" and message(2)["page"] in a[-1] for a in self.fake.actions), self.fake.actions)
+        self.assertEqual(self.state["claims"][page]["message"], message(1)["message_sha256"])
+        self.fake.waiting = [message(1)]
+        self.tick()
+        self.assertTrue(exported(), self.fake.actions)
+
     def test_a_page_another_plan_archived_as_held_is_not_claimed_again(self):
         # Two plans with one worker export the same job id for a page (11 Nov 2026): the live
         # plan keeps the message hidden when another plan archived the page as held.
@@ -6089,6 +6107,7 @@ class RetireFake(QueueFake):
         self.rereads = []
         self.refuse = set()
         self.reread_refuse = set()
+        self.why = None
         self.settled = []
         self.settle_refuse = set()
         self.fail = None
@@ -6108,12 +6127,13 @@ class RetireFake(QueueFake):
         return {"schema_version": 1, "nonce": "n", "confirm": confirm,
                 "settled": [{"doc_id": doc, "message_sha256": sha, "job": job, "done": done}
                             for doc, sha, job in claims if doc not in self.refuse],
-                "refused": [{"doc_id": doc, "message_sha256": sha, "job": job, "why": "queued again"}
+                "refused": [{"doc_id": doc, "message_sha256": sha, "job": job, "why": self.why or f"{doc} was queued again before its import: the newer "
+                                                          "message may be another attempt"}
                             for doc, sha, job in claims if doc in self.refuse],
                 "rereads": [{"doc_id": doc, "message_sha256": sha, "claimed_at": at, "job": job,
                              **({"done": "deleted"} if doc in retired and doc not in self.reread_refuse
                                 and (doc, sha) not in self.reread_refuse
-                                else {"why": "the claim for it is another claim"})}
+                                else {"why": self.why or f"the claim for {doc} is another claim"})}
                             for doc, sha, at, job in rereads],
                 "settled_claims": [{"doc_id": doc, "message_sha256": sha, "claimed_at": at, "job": job,
                                     **({"why": "the ledger has no outcome"} if doc in self.settle_refuse
@@ -6150,6 +6170,50 @@ class RetireSettledTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different message"):
             feed.record([unnamed, message(2)], 2, self.journals, now=NOW)
         self.assertIn(message(2)["page"], self.state["claims"])
+
+    def test_a_held_claim_without_a_message_id_still_stops(self):
+        feed = self.feed(None)
+        feed.record([{**message(1), "message_sha256": None}], 1, now=NOW)
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer(), message(2)], 2, self.journals, now=NOW)
+        self.assertIn(message(2)["page"], self.state["claims"])
+
+    def test_a_storage_error_is_reported_not_passed_over_as_a_refusal(self):
+        for refuse in ("refuse", "reread_refuse"):
+            with self.subTest(refuse):
+                self.setUp()
+                feed = self.feed("confirm")
+                feed.record([message(1)], 1, now=NOW)
+                setattr(self.fake, refuse, {message(1)["doc_id"]})
+                self.fake.why = "error sending request"
+                with self.assertRaisesRegex(RuntimeError, "retire-settled failed for 1 pages: error sending"), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    feed.record([self.newer(), message(2)], 2, self.journals, now=NOW)
+                self.assertIn(message(2)["page"], self.state["claims"])
+
+    def test_a_page_with_a_newer_claim_file_waits_for_its_own_message(self):
+        feed = self.feed(None)
+        feed.record([message(1)], 1, now=NOW)
+        self.state["claims"][self.page]["scan"] = "/scans/keep/a.jp2"
+        with skips_conflicts():
+            feed.record([self.newer()], 1, {}, now=NOW)
+        feed.restore()
+        self.assertTrue(self.config["pages"][0]["other_message"])
+        feed.record([message(1)], 1, {}, now=NOW)
+        feed.restore()
+        self.assertNotIn("other_message", self.config["pages"][0])
+
+    def test_a_conflict_counts_for_health_once_it_has_lasted_a_day(self):
+        feed = self.feed(None)
+        feed.record([message(1)], 1, now=NOW)
+        day = batch.CLAIM_CONFLICT_ALERT_SECS
+        for at, count in ((NOW, 0), (NOW + day - 1, 0), (NOW + day, 1)):
+            with skips_conflicts():
+                feed.record([self.newer()], 1, self.journals, now=at)
+            self.assertEqual(batch.lasting_claim_conflicts(self.state, at), count)
+        self.assertEqual(batch.lasting_claim_conflicts(self.state, NOW + 3 * day), 0)
+        feed.record([message(2)], 1, now=NOW + 40 * day)
+        self.assertNotIn("claim_conflicts", self.state)
 
     def test_off_by_default_a_newer_message_is_still_a_conflict(self):
         feed = self.feed(None)
