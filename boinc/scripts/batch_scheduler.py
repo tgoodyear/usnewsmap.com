@@ -1114,11 +1114,14 @@ RETIRE_REFUSALS = re.compile(
     r"^job \S+ is not \S+'s$|^job \S+ is not published$|^job \S+ has no ledger row\b|^no journal for job "
     r"|^the ledger has no outcome for |^the ledger's latest outcome for \S+ is not an import"
     r"|^\S+ was queued again before its import\b|^its page's claim isn't retired in this run$"
+    r"|^the ledger's latest reservation for \S+ is not this message's$"
     r"|^no claim for |^the claim for \S+ (is another claim|has ended)$"
     r"|^\S+'s latest reservation is a column-cut re-read "
     r"|^job \S+ is neither published nor ")
 # A page whose newer message still comes back this long after it was first passed over counts in
-# the tick's `ownership_conflicts`, until it hasn't been seen for CLAIM_CONFLICT_SEEN_SECS.
+# the tick's `ownership_conflicts`, until it hasn't been seen for the plan's lease and
+# CLAIM_CONFLICT_SEEN_SECS more: a message passed over stays hidden for its whole lease, and
+# then waits for a claim step to reach it.
 CLAIM_CONFLICT_ALERT_SECS = 86400
 CLAIM_CONFLICT_SEEN_SECS = 86400
 CLAIM_CONFLICT_KEEP_SECS = 30 * 86400
@@ -1132,10 +1135,11 @@ def retire_failures(entries):
     return [RuntimeError(f"retire-settled failed for {len(failed)} pages: {failed[0][:300]}")] if failed else []
 
 
-def lasting_claim_conflicts(state, now):
+def lasting_claim_conflicts(state, now, lease_hours):
     """How many pages have had a newer message passed over for a day and still do."""
+    unseen = lease_hours * 3600 + CLAIM_CONFLICT_SEEN_SECS
     return sum(entry["last"] - entry["first"] >= CLAIM_CONFLICT_ALERT_SECS
-               and now - entry["last"] < CLAIM_CONFLICT_SEEN_SECS
+               and now - entry["last"] < unseen
                for entry in state.get("claim_conflicts", {}).values())
 # Claim and export steps take up to WIDE_STEP_IDS (29 Nov 2026): each execution costs its ssh,
 # podman and start-up (15-20 s) whatever it takes, and these two dominate a tick's steps. The
@@ -3530,7 +3534,7 @@ class QueueFeed:
             self.record(fresh, need, owned, now)
         unpushed = {page: claim for page, claim in self.claims.items()
                     if claim.get("scan") is None and not claim.get("release")
-                    and "source_truncated" not in claim}
+                    and "source_truncated" not in claim and not claim.get("other_message")}
         if unpushed:
             found, missing, truncated = self.transport.push_pages(
                 sorted(claim["scan_base"] for claim in unpushed.values()))
@@ -3784,9 +3788,11 @@ class QueueFeed:
                 True,
                 [(claim["doc_id"], claim["message"], claim["claimed_at"], owned[page]["job"]["id"])
                  for page, claim in group])
-            listed = summary.get("rereads")
-            require(isinstance(listed, list), "invalid retire-settled summary")
-            errors += retire_failures([entry for entry in listed if isinstance(entry, dict)])
+            listed, refused = summary.get("rereads"), summary.get("refused")
+            require(isinstance(listed, list) and isinstance(refused, list), "invalid retire-settled summary")
+            # A claim whose receipt couldn't be read is in `refused`; its re-read only says the
+            # claim isn't retired in this run.
+            errors += retire_failures([entry for entry in refused + listed if isinstance(entry, dict)])
             for entry in listed:
                 key = (entry.get("doc_id"), entry.get("message_sha256"), entry.get("claimed_at")) \
                     if isinstance(entry, dict) else None
@@ -4178,7 +4184,9 @@ class QueueFeed:
         page would be claimed again, and LoC's copy is no better to fetch again. Each claim is
         kept until its dead letter went, then listed in the state's `source_truncated`. Every
         tick tries, draining or not, so a failed step doesn't leave the lease to run out."""
-        pages = sorted(page for page, claim in self.claims.items() if "source_truncated" in claim)
+        # Not a claim whose hand-off file names a newer message: the step would refuse the held one.
+        pages = sorted(page for page, claim in self.claims.items()
+                       if "source_truncated" in claim and not claim.get("other_message"))
         if not pages:
             return
         require(all(isinstance(self.claims[page]["message"], str) and ID.fullmatch(self.claims[page]["message"])
@@ -4874,14 +4882,15 @@ def settled(record):
 def retained_backlog(config, records, owned, selected, pending_jobs, passed=()):
     """Work the global cap counts beyond BOINC's pending workunits: journals of any plan that
     are neither settled nor pending on BOINC (uncollected results, recovered reservations),
-    and selected pages with no journal yet. `passed` are pages passed over for another plan's
+    and selected pages with no journal yet, less those that can't get one until their held
+    message is back (`other_message`). `passed` are pages passed over for another plan's
     journal (#1685): not missing work, though their unsettled journals still count."""
     uncollected = sum(
         not settled(record) and record["job"]["id"] not in pending_jobs
         for record in records
     )
     missing = [page for page in config["pages"] if page["page"] in selected and page["page"] not in owned
-               and page["page"] not in passed]
+               and page["page"] not in passed and not page.get("other_message")]
     return uncollected, missing
 
 
@@ -7776,7 +7785,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             not settled(record) and record["job"]["id"] not in pending_jobs
             for record in (owned.values() if native else records)
         )
-        post_missing = sum(page not in owned and page not in conflicts for page in selected)
+        blocked = {page["page"] for page in config["pages"] if page.get("other_message")}
+        post_missing = sum(page not in owned and page not in conflicts and page not in blocked
+                           for page in selected)
         post_cohort_pending = ocr_in_flight + post_uncollected_not_pending + post_missing
         state["refilling"] = going_on and high_target != 0 and post_cohort_pending < high_target
 
@@ -7883,7 +7894,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         alerts.append({"code": "ownership_conflict", "pages": len(disputed),
                        "first": [{"page": page, "other_plans": conflicts[page]["plans"]}
                                  for page in disputed[:5]]})
-    lasting = lasting_claim_conflicts(state, now)
+    lasting = lasting_claim_conflicts(state, now, int(config.get("lease_hours") or 24))
     if lasting:
         alerts.append({"code": "claim_conflict", "pages": lasting})
     if native_paused:

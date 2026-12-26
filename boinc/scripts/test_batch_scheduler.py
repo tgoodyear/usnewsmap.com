@@ -6191,6 +6191,56 @@ class RetireSettledTests(unittest.TestCase):
                     feed.record([self.newer(), message(2)], 2, self.journals, now=NOW)
                 self.assertIn(message(2)["page"], self.state["claims"])
 
+    def test_a_retired_claims_unreadable_receipt_is_reported(self):
+        # The re-read's own refusal is a normal one: the error is in the claim's entry.
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.retire_sweep(self.journals, NOW)
+        real = self.fake.retire_settled
+
+        def unreadable(*args, **kwargs):
+            summary = real(*args, **kwargs)
+            for entry in summary["settled"]:
+                summary["refused"].append({**entry, "why": "error sending request"})
+                del summary["refused"][-1]["done"]
+            summary["settled"] = []
+            for entry in summary["rereads"]:
+                entry.pop("done", None)
+                entry["why"] = "its page's claim isn't retired in this run"
+            return summary
+
+        self.fake.retire_settled = unreadable
+        with self.assertRaisesRegex(RuntimeError, "error sending"), contextlib.redirect_stderr(io.StringIO()):
+            feed.record([self.newer(), message(2)], 2, self.journals, now=NOW)
+        self.assertIn(message(2)["page"], self.state["claims"])
+
+    def test_every_normal_refusal_is_a_verdict_not_a_failure(self):
+        doc = message(1)["doc_id"]
+        for why in (f"the ledger's latest reservation for {doc} is not this message's",
+                    f"the claim for {doc} has ended", "its page's claim isn't retired in this run"):
+            with self.subTest(why):
+                self.assertEqual(batch.retire_failures([{"why": why}]), [])
+        self.assertEqual(len(batch.retire_failures([{"why": f"the claim for {doc} has an invalid queued_at"}])), 1)
+
+    def test_a_page_waiting_for_its_own_message_is_not_staged_or_counted_as_backlog(self):
+        feed = self.feed(None)
+        feed.record([message(1)], 1, now=NOW)
+        claim = self.state["claims"][self.page]
+        claim["scan"] = None
+        with skips_conflicts():
+            feed.record([self.newer()], 1, {}, now=NOW)
+        pushes = []
+        self.fake.push_pages = lambda scans: pushes.append(scans) or ({}, [], {})
+        feed.fill(0, {self.page: NOW}, {}, NOW)
+        self.assertEqual(pushes, [])
+        self.assertNotIn("release", claim)
+        # Selected before its export was interrupted: it can't be exported, so it isn't missing work.
+        self.assertEqual(batch.retained_backlog(self.config, [], {}, {self.page: NOW}, set()), (0, []))
+        # One found cut short before the newer message came isn't dead-lettered by the old id.
+        claim["source_truncated"] = "short"
+        feed.retry_truncated(NOW)
+        self.assertIn(self.page, self.state["claims"])
+
     def test_a_page_with_a_newer_claim_file_waits_for_its_own_message(self):
         feed = self.feed(None)
         feed.record([message(1)], 1, now=NOW)
@@ -6207,12 +6257,14 @@ class RetireSettledTests(unittest.TestCase):
         feed = self.feed(None)
         feed.record([message(1)], 1, now=NOW)
         day = batch.CLAIM_CONFLICT_ALERT_SECS
-        for at, count in ((NOW, 0), (NOW + day - 1, 0), (NOW + day, 1)):
+        for at, count in ((NOW, 0), (NOW + day - 1, 0), (NOW + 4 * day, 1), (NOW + 8 * day, 1)):
             with skips_conflicts():
                 feed.record([self.newer()], 1, self.journals, now=at)
-            self.assertEqual(batch.lasting_claim_conflicts(self.state, at), count)
-        self.assertEqual(batch.lasting_claim_conflicts(self.state, NOW + 3 * day), 0)
-        feed.record([message(2)], 1, now=NOW + 40 * day)
+            self.assertEqual(batch.lasting_claim_conflicts(self.state, at, 96), count)
+        # The message is hidden for its 96-hour lease: still unsettled, so still counted.
+        self.assertEqual(batch.lasting_claim_conflicts(self.state, NOW + 12 * day, 96), 1)
+        self.assertEqual(batch.lasting_claim_conflicts(self.state, NOW + 13 * day, 96), 0)
+        feed.record([message(2)], 1, now=NOW + 48 * day)
         self.assertNotIn("claim_conflicts", self.state)
 
     def test_off_by_default_a_newer_message_is_still_a_conflict(self):
