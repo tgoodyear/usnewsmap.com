@@ -120,10 +120,10 @@ class Sendmail(unittest.TestCase):
                 thread.join(5)
 
     def test_settings(self):
-        self.configure(5)
-        self.assertEqual(self.run_it(PLAIN), (1, "failed bad_relay_settings"))
-        self.configure("http://example.org/send")
-        self.assertEqual(self.run_it(PLAIN), (1, "failed bad_relay_settings"))
+        for url in (5, "http://example.org/send", "https:///send", "https://:443/send"):
+            with self.subTest(url=url):
+                self.configure(url)
+                self.assertEqual(self.run_it(PLAIN), (1, "failed bad_relay_settings"))
         self.relay.write_text("{}")
         self.assertEqual(self.run_it(PLAIN), (1, "failed bad_relay_settings"))
         self.relay.unlink()

@@ -82,7 +82,8 @@ def relay(path):
         raise NotSent("not_configured") from None
     except (OSError, ValueError, KeyError, TypeError):
         raise NotSent("bad_relay_settings") from None
-    if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname == "127.0.0.1"):
+    if not parts.hostname or not (
+            parts.scheme == "https" or (parts.scheme == "http" and parts.hostname == "127.0.0.1")):
         raise NotSent("bad_relay_settings")
     return url, token
 
