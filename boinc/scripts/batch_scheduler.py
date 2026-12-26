@@ -7475,6 +7475,103 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # Every tick, so the list stays current when this one claims nothing (#1754).
         feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))
         feed.publish_settled()
+
+    def last_refused(record):
+        # A job the server's checks refused stays reserved (docs/boinc/server/job-gate.md). It
+        # goes after the others, the one refused longest ago first, so a prefix of refused
+        # jobs can't use up submit_limit tick after tick.
+        return server.get(record["job"]["id"], {}).get("refused_at") or ""
+
+    def submittable():
+        """The jobs of `owned` this tick may submit now, in order, with the set of all that wait
+        for a submission and the limit. What the tick already submitted (`submitted_jobs`) is in
+        neither: its journal is unsettled and not in the inventory, so it counts as backlog."""
+        # A held job (#835) stays `reserved` once collected. Its bridge journal says `submitted`
+        # until it is archived; restored from the archive it has none, and is never submitted.
+        candidates = {record["job"]["id"] for record in owned.values()
+                      if not record.get("retry") and record["stage"] == "reserved"
+                      and not kept_by_policy(record)
+                      and record["job"]["id"] not in existing_jobs
+                      and record["job"]["id"] not in submitted_jobs
+                      and server.get(record["job"]["id"], {}).get("stage") in (None, "reserved")}
+        backlog = sum(not settled(record) and
+                      record["job"]["id"] not in pending_jobs | candidates for record in records)
+        # Selected pages that still need a job. One that can't get it until its held message is
+        # back (`other_message`) takes no room from the jobs that can go now.
+        waiting = {page["page"] for page in config["pages"] if page.get("other_message")}
+        unjournaled = sum(page not in owned and page not in conflicts and page not in waiting
+                          for page in selected)
+        backlog += unjournaled
+        cohort_backlog = backlog
+        if native:
+            cohort_backlog = sum(not settled(record) and
+                                 record["job"]["id"] not in pending_jobs | candidates
+                                 for record in owned.values())
+            cohort_backlog += unjournaled
+        cohort_submit_room = max(0, target - ocr_in_flight - cohort_backlog)
+        # Every plan's unsettled journals not pending in the inventory the room is counted from.
+        global_backlog = (sum(not settled(record) and record["job"]["id"] not in room_pending | candidates
+                              for record in records)
+                          + unjournaled)
+        global_submit_room = max(0, global_room(cohort_info, room_in_flight + global_backlog, room_other)
+                                 - replay_reserve)
+        submit_limit = min(refill - submitted, cohort_submit_room, global_submit_room)
+        to_submit = []
+        for record in sorted(owned.values(), key=last_refused):
+            job_id = record["job"]["id"]
+            # A native plan scans every reserved job: one no admitted host has room for is passed
+            # over, and submit_limit bounds the ones assigned (#1780), so a prefix of such jobs
+            # can't hold back the rest tick after tick.
+            if not record.get("retry") and record["stage"] == "reserved" and \
+                    not settled(record) and job_id not in submitted_jobs and \
+                    server.get(job_id, {}).get("stage") in (None, "reserved") and \
+                    (native or len(to_submit) < submit_limit):
+                if not native:
+                    require(job_id not in existing_jobs,
+                            f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
+                to_submit.append(job_id)
+        if config.get("column_cut") and to_submit:
+            # Single pages and leftovers aren't pinned: refuse while an older worker could get
+            # them (#2122), after collection, as for a pin the scheduler won't send.
+            problem = column_cut_version_problem(snapshot, config["column_cut_app_version"])
+            require(problem is None, problem or "")
+            # A bridge older than HANDOFF_COLUMN_CUT exports the page whole: such a job is not
+            # submitted under the plan, nor bundled with its cut jobs.
+            jobs = {record["job"]["id"]: record["job"] for record in owned.values()}
+            whole = sorted(job_id for job_id in to_submit
+                           if jobs[job_id]["engine"].get("column_cut") is not True)
+            require(not whole, f"column_cut plan has {len(whole)} reserved job(s) without engine.column_cut "
+                               f"(first {whole[0] if whole else ''}): the bridge exported them whole; "
+                               "update the bridge image and reconcile them before submitting")
+        return to_submit, candidates, submit_limit
+
+    def submit_batched(to_submit, *, full_only=False):
+        """Submit these jobs through submit_batch and return the ones sent. `full_only` leaves out
+        those that don't fill a workunit yet: a later export may fill it."""
+        if max(config.get("pages_per_unit", {}).values(), default=1) > 1:
+            by_id = {record["job"]["id"]: record for record in owned.values()}
+            units = units_of(config, [by_id[j] for j in to_submit])
+            if full_only:
+                sizes = {**config["pages_per_unit"], **config.get("unit_pages_now", {})}
+                units = [unit for unit in units if len(unit) >= max(sizes.values())]
+                to_submit = [job_id for unit in units for job_id in unit]
+            if units:
+                # Pinned units the scheduler won't send starve the plan (#1687): refuse,
+                # after collection, so controller_tick pages and nothing is submitted.
+                if "ocr_app_versions" not in snapshot:
+                    print(json.dumps({
+                        "event": "boinc_batch_pin_unchecked", "schema_version": 1,
+                        "app_version_num": config["bundle_app_version"],
+                        "message": "the inventory has no ocr_app_versions (a server image from "
+                                   "before #1687): units submitted without checking their pin"},
+                        sort_keys=True), file=sys.stderr, flush=True)
+                problem = pinned_version_problem(snapshot, config["bundle_app_version"])
+                require(problem is None, problem or "")
+            transport.submit_batch(to_submit, units)
+        else:
+            transport.submit_batch(to_submit)
+        return to_submit
+
     if (allocating and target and (not held or backlog_open) and not drain and not gold_holds
             and not native_paused and refill_worker is None):
         if free > 0 and not journal_capped:
@@ -7523,7 +7620,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # retry adds its own, a bundle one for all its pages), so the pages a tick exports
             # bound the journals it adds by the room left under the mark, counted under the lock.
             export = export[:min(refill, journal_room())]
-            for group in chunks(export, WIDE_STEP_IDS):  # an export step: WIDE_STEP_IDS pages and journals
+            groups = list(chunks(export, WIDE_STEP_IDS))  # an export step: WIDE_STEP_IDS pages and journals
+            for number, group in enumerate(groups, 1):
                 pages = {page["page"] for page in group}
                 # Each journal's page, so each execution reads only its own pages' journals. Not
                 # another plan's whole reading of a page on the re-read list (#2122): the plan
@@ -7542,6 +7640,25 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 if truncated and feed:
                     feed.settle_export_truncated(truncated, selected, now, owned)
                     export = [page for page in export if page["page"] not in truncated]
+                if number < len(groups) and not native and hasattr(transport, "submit_batch"):
+                    # A long export goes to BOINC group by group, so hosts get the first pages
+                    # while the rest are exported. The last group, and what doesn't fill a workunit
+                    # before it, go with the submission below, as a tick of one group does.
+                    try:
+                        read = read_records()
+                    except RuntimeError as error:
+                        # Nothing depends on this read: the submission below has its own.
+                        print(json.dumps({"event": "boinc_batch_group_submit_skipped", "schema_version": 1,
+                                          "plan": config["plan"], "group": number, "groups": len(groups),
+                                          "reason": f"{type(error).__name__}: {error}"[:300]},
+                                         sort_keys=True), file=sys.stderr, flush=True)
+                        continue
+                    records = read
+                    owned = own(records)
+                    ready, _, _ = submittable()
+                    sent = submit_batched(ready, full_only=True) if ready else []
+                    submitted += len(sent)
+                    submitted_jobs.update(sent)
             records = read_records()
             # With this tick's exports, for the archive's --yield-journals-under. The event and the
             # caps above keep the count the room was worked out from.
@@ -7550,69 +7667,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             stuck = sorted(page["page"] for page in export if retried(page))
             require(not stuck, f"the deadline retry of {', '.join(stuck)} exported no job of its own; "
                     "reconcile it before the next tick")
-        # A held job (#835) stays `reserved` once collected. Its bridge journal says `submitted`
-        # until it is archived; restored from the archive it has none, and is never submitted.
-        candidates = {record["job"]["id"] for record in owned.values()
-                      if not record.get("retry") and record["stage"] == "reserved"
-                      and not kept_by_policy(record)
-                      and record["job"]["id"] not in existing_jobs
-                      and server.get(record["job"]["id"], {}).get("stage") in (None, "reserved")}
-        backlog = sum(not settled(record) and
-                      record["job"]["id"] not in pending_jobs | candidates for record in records)
-        # Selected pages that still need a job. One that can't get it until its held message is
-        # back (`other_message`) takes no room from the jobs that can go now.
-        waiting = {page["page"] for page in config["pages"] if page.get("other_message")}
-        unjournaled = sum(page not in owned and page not in conflicts and page not in waiting
-                          for page in selected)
-        backlog += unjournaled
-        cohort_backlog = backlog
-        if native:
-            cohort_backlog = sum(not settled(record) and
-                                 record["job"]["id"] not in pending_jobs | candidates
-                                 for record in owned.values())
-            cohort_backlog += unjournaled
-        cohort_submit_room = max(0, target - ocr_in_flight - cohort_backlog)
-        # Every plan's unsettled journals not pending in the inventory the room is counted from.
-        global_backlog = (sum(not settled(record) and record["job"]["id"] not in room_pending | candidates
-                              for record in records)
-                          + unjournaled)
-        global_submit_room = max(0, global_room(cohort_info, room_in_flight + global_backlog, room_other)
-                                 - replay_reserve)
-        submit_limit = min(refill, cohort_submit_room, global_submit_room)
-        to_submit = []
-
-        def last_refused(record):
-            # A job the server's checks refused stays reserved (docs/boinc/server/job-gate.md). It
-            # goes after the others, the one refused longest ago first, so a prefix of refused
-            # jobs can't use up submit_limit tick after tick.
-            return server.get(record["job"]["id"], {}).get("refused_at") or ""
-
-        for record in sorted(owned.values(), key=last_refused):
-            job_id = record["job"]["id"]
-            # A native plan scans every reserved job: one no admitted host has room for is passed
-            # over, and submit_limit bounds the ones assigned (#1780), so a prefix of such jobs
-            # can't hold back the rest tick after tick.
-            if not record.get("retry") and record["stage"] == "reserved" and \
-                    not settled(record) and \
-                    server.get(job_id, {}).get("stage") in (None, "reserved") and \
-                    (native or len(to_submit) < submit_limit):
-                if not native:
-                    require(job_id not in existing_jobs,
-                            f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
-                to_submit.append(job_id)
-        if config.get("column_cut") and to_submit:
-            # Single pages and leftovers aren't pinned: refuse while an older worker could get
-            # them (#2122), after collection, as for a pin the scheduler won't send.
-            problem = column_cut_version_problem(snapshot, config["column_cut_app_version"])
-            require(problem is None, problem or "")
-            # A bridge older than HANDOFF_COLUMN_CUT exports the page whole: such a job is not
-            # submitted under the plan, nor bundled with its cut jobs.
-            jobs = {record["job"]["id"]: record["job"] for record in owned.values()}
-            whole = sorted(job_id for job_id in to_submit
-                           if jobs[job_id]["engine"].get("column_cut") is not True)
-            require(not whole, f"column_cut plan has {len(whole)} reserved job(s) without engine.column_cut "
-                               f"(first {whole[0] if whole else ''}): the bridge exported them whole; "
-                               "update the bridge image and reconcile them before submitting")
+        to_submit, candidates, submit_limit = submittable()
         if native:
             # Each unit to one of the plan's hosts with room: its CPUs, at most pages_per_host,
             # less its units not yet settled. Recorded before submission, so a tick that stops
@@ -7706,24 +7761,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                         native_paused = state["native_paused"]
                     to_submit = []
         elif hasattr(transport, "submit_batch"):
-            if max(config.get("pages_per_unit", {}).values(), default=1) > 1:
-                by_id = {record["job"]["id"]: record for record in owned.values()}
-                units = units_of(config, [by_id[j] for j in to_submit])
-                if units:
-                    # Pinned units the scheduler won't send starve the plan (#1687): refuse,
-                    # after collection, so controller_tick pages and nothing is submitted.
-                    if "ocr_app_versions" not in snapshot:
-                        print(json.dumps({
-                            "event": "boinc_batch_pin_unchecked", "schema_version": 1,
-                            "app_version_num": config["bundle_app_version"],
-                            "message": "the inventory has no ocr_app_versions (a server image from "
-                                       "before #1687): units submitted without checking their pin"},
-                            sort_keys=True), file=sys.stderr, flush=True)
-                    problem = pinned_version_problem(snapshot, config["bundle_app_version"])
-                    require(problem is None, problem or "")
-                transport.submit_batch(to_submit, units)
-            else:
-                transport.submit_batch(to_submit)
+            submit_batched(to_submit)
         else:
             for job_id in to_submit:
                 transport.submit(job_id)
