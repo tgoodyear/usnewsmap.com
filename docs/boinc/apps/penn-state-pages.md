@@ -36,7 +36,7 @@ Export reads the scans and the manifest from the staging area, on the BOINC host
 
 A scan has the same staged path in every version of its batch. The receive step refuses to
 replace a staged Penn State scan with a different one, because a job may still need it. Stage
-the newer version after the old copy is pruned, four days after it was last received.
+the newer version four days after the old copy was last received.
 
 Export under a plan of the pages' own, with the new worker's digest:
 
@@ -67,3 +67,7 @@ export it in a new plan with another `--timeout-secs`.
 directory (`text.txt`, `layout.xml`, `result.json`) and marks the record held:
 `Penn State page <doc_id> of <batch> is not ingested yet (#1592)`. Nothing reaches the curated
 pages or the ALTO store.
+
+Keep these plans small for now. `archive_history.py` archives a published page, or a held one
+that has a queue claim, and a Penn State record is neither. Its records stay in the hand-off
+directory and count toward the limit on job records that every plan shares.

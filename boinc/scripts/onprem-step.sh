@@ -447,6 +447,9 @@ stage, lock_path, wait, stamp_path = sys.argv[1], sys.argv[2], int(sys.argv[3]),
 # closed and a rename: written one after another, those waits were about 60% of a push (8 Dec
 # 2026, 33 MB/s). This many files are written at once instead; the stream is still read in order.
 WRITERS = 8
+# A staged file this old is needed by no job: a scan is read until its job is submitted, and the
+# lease is 36 hours.
+KEPT_SECS = 4 * 86400
 
 
 def store(name, data):
@@ -455,8 +458,10 @@ def store(name, data):
     try:
         dest = os.path.join(stage, name)
         # A Penn State scan has the same path in every version of its batch, and a job exported
-        # from the staged one may still need it: another version waits until the prune.
-        if name.startswith("keep/psu_") and os.path.exists(dest):
+        # from the staged one may still need it: another version waits until
+        # the staged one is old enough to prune, whether or not a prune has run since.
+        if name.startswith("keep/psu_") and os.path.exists(dest) \
+                and os.stat(dest).st_mtime >= time.time() - KEPT_SECS:
             with open(dest, "rb") as staged:
                 if staged.read() != data:
                     raise OSError(f"{name} is staged already with other content")
@@ -553,7 +558,7 @@ with concurrent.futures.ThreadPoolExecutor(WRITERS) as pool, \
     # the stage). Leaving the pool on an error waits for the writes already handed over too.
     for done in writes.values():
         done.result()
-# Prune what no job needs any more: a scan is read until its job is submitted, and the lease is 36 hours.
+# Prune what no job needs any more (KEPT_SECS).
 # At most once an hour (#2387), by the time of a stamp beside the lock: the walk reads the times
 # of every staged file, about 10 s for 46,000 files, and a tick sends ten pushes.
 now = time.time()
@@ -561,7 +566,7 @@ try:
     due = not 0 <= now - os.stat(stamp_path).st_mtime < 3600
 except FileNotFoundError:
     due = True
-cutoff = now - 4 * 86400
+cutoff = now - KEPT_SECS
 pruned = 0
 unread = []
 if due:

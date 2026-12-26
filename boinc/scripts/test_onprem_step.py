@@ -353,6 +353,15 @@ class OnpremStep(unittest.TestCase):
                         self.assertEqual(done.returncode == 0, replaced, done.stderr)
                         self.assertEqual(b"staged already with other content" in done.stderr, not replaced)
                         self.assertEqual(Path(stage, name).read_bytes(), b"two" if replaced else data)
+            # One that is due for the prune is replaced before any prune has removed it.
+            scan = "keep/psu_pst_test/sn1/1890-05-03/1/7.jp2"
+            for days, replaced in ((3, False), (5, True)):
+                with self.subTest(days=days):
+                    old = time.time() - days * 86400
+                    os.utime(Path(stage, scan), (old, old))
+                    done = self.receive([(scan, b"two")], stage)
+                    self.assertEqual(done.returncode == 0, replaced, done.stderr)
+                    self.assertEqual(Path(stage, scan).read_bytes(), b"two" if replaced else b"one")
 
     def test_scans_receive_takes_only_staged_scans(self):
         # #1116: the controller's push sends copies of scans; only that layout lands.
