@@ -372,6 +372,11 @@ jobs:
         run: python3 -m unittest -v boinc/scripts/test_merge_users.py
         env:
           USNM_MERGE_MYSQL_PORT: '3307'
+      - name: Statistics export defaults run on MySQL
+        working-directory: .
+        run: python3 -m unittest -v boinc/scripts/test_stats_consent.py
+        env:
+          USNM_STATS_MYSQL_PORT: '3307'
       - name: Spool-out reads a failed result's row with its own queries (#1869)
         working-directory: .
         run: python3 -m unittest -v boinc/scripts/test_boinc_scripts.py -k test_bridge_spool_out_failed_result_queries_run_on_mysql

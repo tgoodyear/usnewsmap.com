@@ -418,6 +418,14 @@ def stats_export():
             ticked[name] = box.group(1) == "checked"
         assert ticked == {"new": True, "out": False}, ticked
         assert rows(users["new"]) == ["999,1,1,default"], rows(users["new"])
+        shows, hides = add("shows"), add("hides")
+        users.update(shows=shows, hides=hides)
+        query(f"UPDATE {schema}.user SET show_hosts=1 WHERE id IN ({shows},{users['out']})")
+        seed()
+        hosts = {name: fixture.insert_row(query, schema, "host", create_time=1000, userid=users[name],
+                                          total_credit=5, domain_name=f"stats-{name}.example.test",
+                                          host_cpid=f"stats-{name}")
+                 for name in ("shows", "hides", "out", "tied")}
         run("./db_dump", "-d", "2", "--dump_spec", "../db_dump_spec.xml", cwd=PROJECT / "bin",
             user="boincadm", group="boincadm")
         for prefix in ("/stats", "/usnmocr/stats"):
@@ -427,16 +435,22 @@ def stats_export():
             ET.fromstring(fetch(f"{prefix}/tables.xml"))
         exported = gzip.decompress(fetch("/stats/user.gz")).decode()
         names = sorted(name for name in re.findall(r"<name>(.*?)</name>", exported) if name.startswith("stats-"))
-        assert names == ["stats-included", "stats-new"], names
+        assert names == ["stats-hides", "stats-included", "stats-new", "stats-shows"], names
         assert "example.test" not in exported, "an email address is in the export"
+        machines = gzip.decompress(fetch("/stats/host.gz")).decode()
+        owners = {int(host.findtext("id")): host.findtext("userid") for host in ET.fromstring(machines).iter("host")}
+        owners = {name: owners.get(host, "absent") for name, host in hosts.items()}
+        assert owners == {"shows": str(shows), "hides": None, "out": "absent", "tied": "absent"}, owners
+        assert "example.test" not in machines, "a computer name is in the export"
         with urllib.request.urlopen("http://127.0.0.1/info.php", timeout=10) as response:
             page = response.read()
         validate_page("info.php", response.status, page)
         assert b"Statistics sites" in page and b"Privacy policy" in page, "info.php lost a section"
     finally:
         ids = ",".join(map(str, users.values()))
-        query(f"DELETE FROM {schema}.consent WHERE userid IN ({ids}); DELETE FROM {schema}.user WHERE id IN ({ids})")
-    emit("actual-stats-export", included=2, opted_out=2, deleted=1)
+        query(f"DELETE FROM {schema}.host WHERE userid IN ({ids}); "
+              f"DELETE FROM {schema}.consent WHERE userid IN ({ids}); DELETE FROM {schema}.user WHERE id IN ({ids})")
+    emit("actual-stats-export", included=4, opted_out=2, deleted=1)
 
 
 def scheduler_rpc(case=None):

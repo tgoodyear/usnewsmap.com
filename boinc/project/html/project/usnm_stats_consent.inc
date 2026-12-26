@@ -14,8 +14,9 @@ require_once(__DIR__."/../inc/util.inc");
 // Insert the default for one account, or for every account without a row (null).
 function usnm_stats_consent_insert($id, $userid) {
     $db = BoincDb::get();
-    $missing = "FROM DBNAME.user u WHERE u.authenticator NOT LIKE 'deleted%' AND NOT EXISTS"
-        ." (SELECT 1 FROM DBNAME.consent c WHERE c.userid=u.id AND c.consent_type_id=$id)";
+    // A join, not a subquery: MySQL doesn't allow an INSERT's own table in a subquery.
+    $missing = "FROM DBNAME.user u LEFT JOIN DBNAME.consent c ON c.userid=u.id AND c.consent_type_id=$id"
+        ." WHERE c.userid IS NULL AND u.authenticator NOT LIKE 'deleted%'";
     if ($userid !== null) $missing .= " AND u.id=".(int)$userid;
     $any = $db->do_query("SELECT u.id $missing LIMIT 1");
     if (!$any) return false;
