@@ -4,7 +4,8 @@
 
 export const FROM = { email: "noreply@boinc.usnewsmap.com", name: "usnewsmap OCR" };
 
-const MAX_BYTES = 256 * 1024;
+// sendmail.py takes messages up to 200 KiB; JSON escapes can make each byte six.
+const MAX_BYTES = 1280 * 1024;
 const MAX_SUBJECT = 300;
 // One plain address: no display name, list, whitespace or control character.
 const ADDRESS = /^[^\s@,;:<>()[\]\\"\u0000-\u001f\u007f]{1,64}@[a-z0-9-]+(\.[a-z0-9-]+)+$/i;

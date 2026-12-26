@@ -150,6 +150,7 @@ PY
     kill "$placeholder"; wait "$placeholder" 2>/dev/null || true
   fi
   fetch_secrets
+  fetch_mail_relay
   render_config
   project_tree
   sed -e "s|@PROJ@|$PROJ|g" -e "s|@PROJECT@|$PROJECT|g" -e "s|@MASTER_HOST@|$MASTER_HOST|g" \

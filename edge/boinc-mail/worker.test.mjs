@@ -60,6 +60,12 @@ test("counts a subject in characters, as sendmail.py does", async () => {
   assert.equal((await post(env, { ...GOOD, subject: "😀".repeat(301) }))[0], 400);
 });
 
+test("takes the largest message sendmail.py posts, at its longest in JSON", async () => {
+  const { env, sent } = setup();
+  assert.equal((await post(env, { ...GOOD, text: "\u0001".repeat(200 * 1024) }))[0], 200);
+  assert.equal(sent[0].text.length, 200 * 1024);
+});
+
 test("refuses malformed messages", async () => {
   const { env, sent } = setup({ list: "*" });
   const bad = [
@@ -73,7 +79,7 @@ test("refuses malformed messages", async () => {
   for (const [error, body] of bad) {
     assert.deepEqual(await post(env, body), [400, { error }], JSON.stringify(body));
   }
-  assert.deepEqual(await post(env, { ...GOOD, text: "x".repeat(300 * 1024) }), [413, { error: "too_large" }]);
+  assert.deepEqual(await post(env, { ...GOOD, text: "x".repeat(1300 * 1024) }), [413, { error: "too_large" }]);
   assert.equal((await post(env, GOOD, { path: "/" }))[0], 404);
   assert.equal((await post(env, null, { method: "GET" }))[0], 405);
   assert.equal(sent.length, 0);

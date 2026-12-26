@@ -331,6 +331,20 @@ class BoincPages(unittest.TestCase):
         on = {k for k, v in self.outputs().items() if v == "true"}
         self.assertEqual(on, {"boinc_pages"})
 
+    def test_the_daily_task_runs_the_contrib_jobs_too(self):
+        # The server image checks run it. A rename or removal counts as an edit does.
+        task = self.repo / "boinc/project/html/ops/usnm_notify.php"
+        for name, change in (("edit", lambda: self.touch(task)), ("removal", task.unlink),
+                             ("rename", lambda: task.rename(self.repo / "boinc/project/html/user/moved.php"))):
+            with self.subTest(name):
+                if not task.exists():
+                    task.parent.mkdir(exist_ok=True)
+                    task.write_text("<?php\n")
+                    self.commit("task")
+                self.change = change
+                on = {k for k, v in self.outputs().items() if v == "true"}
+                self.assertLessEqual({"boinc_pages", "contrib"}, on)
+
     def test_a_page_with_the_entrypoint_runs_the_contrib_jobs(self):
         def change():
             self.touch("boinc/project/html/user/about.php")

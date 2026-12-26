@@ -98,7 +98,7 @@ class Sendmail(unittest.TestCase):
         self.assertEqual(self.received[0][2]["text"], "Hello\nGrüße\n")
 
     def test_accented_text_is_not_escaped(self):
-        # Escaped as \u00fc this would be three times the size, over the Worker's 256 KiB.
+        # Escaped as \u00fc this would be three times the size.
         self.assertEqual(self.run_it(PLAIN + "ü" * 90 * 1024)[0], 0)
         self.assertLess(self.sizes[0], 200 * 1024)
 

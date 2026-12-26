@@ -24,7 +24,8 @@
 # check: check.usnewsmap.com (edge/check/: its Worker, page, language configurations, scripts and
 # task-building tools; #1620), whose job tests, lints and dry-run builds them.
 # boinc_pages: the BOINC project's own web pages (boinc/project/html/), which
-# only need a PHP syntax check; a change to them alone runs nothing else.
+# only need a PHP syntax check; a change to them alone runs nothing else, except under
+# html/ops/ (a daily task), which contrib checks too.
 # contrib: the hosting for the stock BOINC server (boinc/: shell,
 # XML and Bicep; ADR-0019), which no other job builds.
 # Everything runs for a default workflow_dispatch (scripts/azure/bootstrap.sh dispatches ci
@@ -142,7 +143,8 @@ if grep -Eq '\.md$' <<< "$files"; then markdown=true; else markdown=false; fi
 # have regression tests in scripts/ci/. No README is compiled into an image.
 files=$(awk '!/\.md$/ && ($0 !~ /^docs\// || $0 ~ /^docs\/reports\/2026-11-gpu-studies\/scripts\/.*\.(py|sh)$/)' <<< "$files")
 if grep -Eq '^boinc/project/html/' <<< "$files"; then boinc_pages=true; else boinc_pages=false; fi
-files=$(grep -Ev '^boinc/project/html/' <<< "$files" || true)
+# html/ops/ holds a daily task, not a page: the server image checks run it, so it stays in contrib.
+files=$(awk '!/^boinc\/project\/html\// || /^boinc\/project\/html\/ops\//' <<< "$files")
 matches() { [ -n "$files" ] && grep -Eq "$1" <<< "$files"; }
 # Gold fixtures are excluded from application/image rules. The embedded v1 lock
 # is considered separately for Rust below, and for BOINC's contrib checks.

@@ -98,7 +98,7 @@ def reply_field(data, name):
 
 def send(message, settings):
     url, token = settings
-    # Unescaped, so accented text keeps its size and stays under the Worker's limit.
+    # Unescaped, so accented text keeps its size.
     data = json.dumps(message, ensure_ascii=False).encode("utf-8", "replace")
     request = urllib.request.Request(url, data=data, method="POST", headers={
         "Authorization": f"Bearer {token}", "Content-Type": "application/json",
