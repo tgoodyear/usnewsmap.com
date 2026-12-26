@@ -371,9 +371,16 @@ pub(crate) async fn submit_units_with(
         units: units.iter().map(|_| Submitted::default()).collect(),
         error: None,
     };
+    // A page alone names its worker image like a bundled one, so it is pinned to the same version:
+    // unpinned, it would go to a newer released worker, on hosts not yet trusted with that image.
+    // In a call with line jobs the version is theirs, and a worker for lines takes no pages.
+    let page_pin = app_version.filter(|v| *v > 0 && plans.iter().all(|plan| plan.lines.is_empty()));
     for (at, plan) in plans.iter().enumerate() {
         for id in &plan.alone {
-            let pin = plan.lines.contains(id).then_some(plan.app_version);
+            let pin = match plan.lines.contains(id) {
+                true => Some(plan.app_version),
+                false => page_pin,
+            };
             if let Err(error) =
                 crate::submit::submit_pinned(root, project, id, None, None, pin).await
             {
@@ -1011,7 +1018,7 @@ pub(crate) mod tests {
         let calls = s.calls();
         assert_eq!(calls.len(), 2);
         assert!(calls[0].contains(&format!("--wu_name usnm_{}", ids[0])));
-        assert!(!calls[0].contains("--app_version_num"));
+        assert!(calls[0].contains("--app_version_num 106"));
         assert!(!calls[0].contains("--batch"));
         assert!(calls[1].contains("--app_version_num 106"));
         // One page alone is a single-page unit.

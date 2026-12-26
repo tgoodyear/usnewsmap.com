@@ -2805,12 +2805,12 @@ class Transport:
     def submit_batch(self, job_ids, units=None):
         """Submit these jobs: one bridge execution for all of them when batch_submit is on.
         The bridge stops at the first failure, as one execution per job would have. With
-        `units` (lists of job ids, from units_of) holding a group of more than one, each group
-        is one OCR bundle workunit (#1059): JOB_UNITS, one execution per unit, or one for all of
-        them when batch_submit is on."""
+        `units` (lists of job ids, from units_of), each group is one OCR bundle workunit (#1059),
+        and a group of one a single-page unit pinned to the same version: JOB_UNITS, one
+        execution per unit, or one for all of them when batch_submit is on."""
         if not job_ids:
             return
-        if units and any(len(unit) > 1 for unit in units):
+        if units:
             url = self.handoff_url
             groups = unit_steps(units) if self.batch_submit else [[unit] for unit in units]
             for group in groups:
@@ -7706,15 +7706,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if max(config.get("pages_per_unit", {}).values(), default=1) > 1:
                 by_id = {record["job"]["id"]: record for record in owned.values()}
                 units = units_of(config, [by_id[j] for j in to_submit])
-                if any(len(unit) > 1 for unit in units):
-                    # Pinned bundles the scheduler won't send starve the plan (#1687): refuse,
+                if units:
+                    # Pinned units the scheduler won't send starve the plan (#1687): refuse,
                     # after collection, so controller_tick pages and nothing is submitted.
                     if "ocr_app_versions" not in snapshot:
                         print(json.dumps({
                             "event": "boinc_batch_pin_unchecked", "schema_version": 1,
                             "app_version_num": config["bundle_app_version"],
                             "message": "the inventory has no ocr_app_versions (a server image from "
-                                       "before #1687): bundles submitted without checking their pin"},
+                                       "before #1687): units submitted without checking their pin"},
                             sort_keys=True), file=sys.stderr, flush=True)
                     problem = pinned_version_problem(snapshot, config["bundle_app_version"])
                     require(problem is None, problem or "")
