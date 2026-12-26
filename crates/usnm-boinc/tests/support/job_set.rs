@@ -6,7 +6,7 @@
 //! (`scripts/ci/released-workers.py`). Without it, the test only checks that they build.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use usnm_boinc::retry;
+use usnm_boinc::{gate, retry};
 use usnm_ocr_contract::boinc::bundle::{Bundle, JOB_FILE, PAGES_FILE};
 
 /// The released workers, by app version, that CI runs the jobs on.
@@ -121,7 +121,10 @@ async fn kinds(version: u32, image: &str) -> BTreeMap<&'static str, Files> {
         .collect();
     let root = &fx.options.root;
 
-    set.insert("page", single(root, &ids[&1]).1);
+    // Each job is of the kind the server's own check takes it for (`usnm_boinc::gate`).
+    let (page, files) = single(root, &ids[&1]);
+    assert_eq!(gate::kind(&page, false).unwrap(), "page");
+    set.insert("page", files);
 
     let (odd, files) = single(root, &ids[&2]);
     assert_ne!(odd.identity().unwrap(), odd.exact_identity().unwrap());
@@ -137,11 +140,13 @@ async fn kinds(version: u32, image: &str) -> BTreeMap<&'static str, Files> {
             ("request.json", serde_json::to_vec(&exact).unwrap()),
         ],
     );
+    assert_eq!(gate::kind(&odd, false).unwrap(), "page-score");
     set.insert("page-score", files);
 
     let child = retried(&fx, &ids[&3], version, image).await;
     let (job, files) = single(root, &child);
     assert_eq!((job.v, job.attempt), (Job::version_for(true, false), 1));
+    assert_eq!(gate::kind(&job, false).unwrap(), "retry");
     set.insert("retry", files);
 
     let (mut jobs, mut scans) = (Vec::new(), Vec::new());
@@ -150,6 +155,7 @@ async fn kinds(version: u32, image: &str) -> BTreeMap<&'static str, Files> {
         jobs.push(job);
         scans.extend(&files[0].1);
     }
+    assert_eq!(gate::kind(&jobs[0], true).unwrap(), "bundle");
     let bundle = Bundle::new(jobs).unwrap();
     bundle.validate().unwrap();
     set.insert(
@@ -166,6 +172,7 @@ async fn kinds(version: u32, image: &str) -> BTreeMap<&'static str, Files> {
     let id = fx.export().await;
     let (job, files) = single(&fx.options.root, &id);
     assert_eq!(job.v, boinc::LINES_VERSION);
+    assert_eq!(gate::kind(&job, false).unwrap(), "lines");
     set.insert("lines", files);
     set
 }

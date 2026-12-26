@@ -1,6 +1,9 @@
 # Lists the scans whose copy is confirmed on the storage host (scan_confirm.py publish), for the
 # hand-off retention step on the BOINC host: sha256 values only, in the handoff-scans share the
-# BOINC host mounts. Reads /tank/ocr/scans and /cold/ocr-scans; writes only the list.
+# BOINC host mounts. Reads /tank/ocr/scans and /cold/ocr-scans; writes only the list and, beside
+# it, the state that lets a run look only at new rows and changed batches. Every row is looked at
+# again once a week (--full-hours) and whenever the state can't be used, so delete the state, or
+# run once with --full, to force it. TimeoutStartSec has to leave room for that pass.
 [Unit]
 Description=usnewsmap scan confirmation list for hand-off retention
 
@@ -10,7 +13,9 @@ User=ocrdata
 Group=ocrdata
 ExecStart=/usr/bin/python3 -I /opt/usnm-scan-confirm/scan_confirm.py publish \
   --index /tank/ocr/scans/index-full.jsonl --root /tank/ocr/scans --root /cold/ocr-scans \
-  --out /nvme-serving/handoff-scans/scan-confirmed/confirmed-sha256.txt
+  --out /tank/handoff-scans/scan-confirmed/confirmed-sha256.txt \
+  --state /tank/handoff-scans/scan-confirmed/scan-confirm-state \
+  --full-hours 168 --missing-hours 24
 Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=3h
@@ -19,4 +24,4 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ReadOnlyPaths=/tank/ocr/scans /cold/ocr-scans
-ReadWritePaths=/nvme-serving/handoff-scans/scan-confirmed
+ReadWritePaths=/tank/handoff-scans/scan-confirmed

@@ -142,6 +142,7 @@ impl Fx {
             engine_failure: None,
             result_exit_status: None,
             reread: None,
+            exporter_build: None,
         };
         let mut previous = parent.queued().unwrap();
         if queue_fed {
@@ -939,6 +940,7 @@ fn set_origin_saves_the_host_before_the_put_and_keeps_what_it_is_not_given() {
         engine_failure: None,
         result_exit_status: None,
         reread: None,
+        exporter_build: None,
     };
     std::fs::create_dir_all(crate::dir(temp.path(), &job.id).unwrap()).unwrap();
     crate::save(temp.path(), &record).unwrap();

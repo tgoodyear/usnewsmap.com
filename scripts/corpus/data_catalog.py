@@ -109,7 +109,7 @@ MAX_BOINC_FAILURE_GROUPS = 1000
 BOINC_STAGES = ("prepared", "reserved", "submitting", "submitted", "published", "failed")
 BOINC_RECORD_FIELDS = {"job", "plan", "stage", "stamp", "error", "terminal", "retry", "ledger",
                        "bundle", "unbundled", "left_bundle", "held", "origin", "engine_failure",
-                       "result_exit_status", "reread"}
+                       "result_exit_status", "reread", "exporter_build"}
 # How the engine ended a page that failed for good (#1869, EngineFailure in
 # crates/usnm-ocr-worker/src/engine.rs). The projection keeps the class, exit status and signal;
 # the stderr tail may name local paths and is never kept.
@@ -1242,6 +1242,11 @@ def adapt_boinc_record(record, job_dir_id, result=None):
     require(reread is None or (isinstance(reread, str) and re.fullmatch(r"[0-9a-f]{64}", reread) is not None
                                and engine.get("column_cut") is True),
             "invalid BOINC re-read marker")
+    # The commit of the exporter that made the job (docs/boinc/server/job-gate.md). Not kept.
+    exporter_build = record.get("exporter_build")
+    require(exporter_build is None or (isinstance(exporter_build, str) and
+                                       re.fullmatch(r"[0-9a-f]{40}", exporter_build) is not None),
+            "invalid BOINC exporter build")
     if projection["bundle"] is not None:
         projection["workunit"] = "usnm_ocrb_" + str(projection["bundle"])
     if result is not None:

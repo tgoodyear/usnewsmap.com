@@ -1211,6 +1211,7 @@ mod tests {
             engine_failure: None,
             result_exit_status: None,
             reread: None,
+            exporter_build: None,
         };
         mutate(&mut r);
         r

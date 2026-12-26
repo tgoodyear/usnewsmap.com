@@ -3845,11 +3845,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "clap",
  "quick-xml",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",

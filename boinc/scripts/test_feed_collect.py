@@ -1294,7 +1294,7 @@ class MaintenanceTests(unittest.TestCase):
                     "tick": {"ok": True, "seconds": 5, "finished_at": NOW}, "archive_runs": runs}
         C.fresh(deepcopy(document), NOW, "controller")
         for bad in ({}, [[NOW]], [[NOW + 1, None]], [[NOW - 5, NOW - 6]], [[NOW - 5, NOW + 1]], [["1", None]],
-                    [[NOW, None]] * (C.MAX_ARCHIVE_RUNS + 1)):
+                    [[NOW - 5, NOW, "other"]], [[NOW - 5, NOW, False]], [[NOW, None]] * (C.MAX_ARCHIVE_RUNS + 1)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 C.fresh(deepcopy(document) | {"archive_runs": bad}, NOW, "controller")
 
@@ -1310,6 +1310,90 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(C.time, "time", return_value=NOW), \
                 patch.object(C.time, "clock_gettime", return_value=5000):
             self.assertEqual(C.archive_runs(), [[NOW - 600, None]])
+
+    def test_archive_runs_report_an_alongside_runs_pause_not_its_bridge_step(self):
+        # held-archive.sh --alongside pauses the controller for the dispatch only. Counting the
+        # whole run would excuse usnm_ocr_no_work while the controller ticks.
+        kind = C.ARCHIVE_PAUSE
+        cases = {  # invocation: (systemd's state, start and end, result, the file, the entry)
+            "a" * 32: ("start", 4000, 0, "success", f"{NOW - 900} {NOW - 700}\n", [NOW - 900, NOW - 700, kind]),
+            "b" * 32: ("start", 4100, 0, "success", f"{NOW - 100}\n", [NOW - 100, None, kind]),
+            "c" * 32: ("start", 4200, 0, "success", "", None),  # nothing paused yet
+            "d" * 32: ("dead", 1000, 4000, "success", f"{NOW - 3500} {NOW - 3300}\n",
+                       [NOW - 3500, NOW - 3300, kind]),
+            "e" * 32: ("dead", 1100, 4001, "exit-code", f"{NOW - 3400}\n", [NOW - 3400, NOW - 999, True]),
+            # A file it can't make sense of counts the whole run, as no file does.
+            "f" * 32: ("dead", 1200, 4002, "success", "soon\n", [NOW - 3800, NOW - 998]),
+            "1" * 32: ("dead", 1300, 4003, "success", f"{NOW - 1010} {NOW - 1020}\n", [NOW - 3700, NOW - 997]),
+            "2" * 32: ("dead", 1400, 4004, "success", None, [NOW - 3600, NOW - 996]),
+            # A second's rounding never puts a pause in the future.
+            "3" * 32: ("start", 4300, 0, "success", f"{NOW - 200} {NOW + 1}\n", [NOW - 200, NOW, kind]),
+            # Every pause of a run, and only the last may be open.
+            "4" * 32: ("start", 1500, 0, "success", f"{NOW - 3000} {NOW - 2700}\n{NOW - 90}\n",
+                       [NOW - 3000, NOW - 2700, kind], [NOW - 90, None, kind]),
+            "5" * 32: ("dead", 1600, 4005, "exit-code", f"{NOW - 2900} {NOW - 2600}\n{NOW - 1500}\n",
+                       [NOW - 2900, NOW - 2600, True], [NOW - 1500, NOW - 995, True]),
+            "6" * 32: ("dead", 1700, 4006, "success", f"{NOW - 2800}\n{NOW - 1500} {NOW - 1400}\n",
+                       [NOW - 3300, NOW - 994])}
+        expected = [entry for case in cases.values() for entry in case[5:] if entry]
+        units = {f"usnm-boinc-held-archive-native-feed-{n}.service": invocation for n, invocation in enumerate(cases)}
+
+        def run(argv, **_):
+            if argv[1] == "list-units":
+                return "".join(f"{unit} loaded inactive dead Archive\n" for unit in units).encode()
+            invocation = units[argv[2]]
+            sub, start, end, result = cases[invocation][:4]
+            return (f"LoadState=loaded\nSubState={sub}\nExecMainStartTimestampMonotonic={start * 10**6}\n"
+                    f"ExecMainExitTimestampMonotonic={end * 10**6}\nResult={result}\n"
+                    f"InvocationID={invocation}\n").encode()
+        with tempfile.TemporaryDirectory() as folder, patch.object(C, "run", side_effect=run), \
+                patch.object(C, "MAX_ARCHIVE_RUNS", len(expected)), \
+                patch.object(C, "ARCHIVE_PAUSES_DIR", Path(folder)), \
+                patch.object(C.time, "time", return_value=NOW), \
+                patch.object(C.time, "clock_gettime", return_value=5000):
+            for invocation, case in cases.items():
+                if case[4] is not None:
+                    (Path(folder) / invocation).write_text(case[4])
+            runs = C.archive_runs()
+            C.validate_archive_runs(runs, NOW)
+        self.assertCountEqual(runs, expected)
+
+    def test_archive_runs_drop_the_oldest_pauses_past_the_limit(self):
+        def run(argv, **_):
+            if argv[1] == "list-units":
+                return b"usnm-boinc-held-archive.service loaded activating start Archive\n"
+            return (f"LoadState=loaded\nSubState=start\nExecMainStartTimestampMonotonic={1000 * 10**6}\n"
+                    f"ExecMainExitTimestampMonotonic=0\nResult=success\nInvocationID={'a' * 32}\n").encode()
+        pauses = [[NOW - 3900 + 100 * n, NOW - 3890 + 100 * n] for n in range(C.MAX_ARCHIVE_RUNS + 3)]
+        with tempfile.TemporaryDirectory() as folder, patch.object(C, "run", side_effect=run), \
+                patch.object(C, "ARCHIVE_PAUSES_DIR", Path(folder)), \
+                patch.object(C.time, "time", return_value=NOW), \
+                patch.object(C.time, "clock_gettime", return_value=5000):
+            (Path(folder) / ("a" * 32)).write_text("".join(f"{start} {end}\n" for start, end in pauses))
+            self.assertEqual(C.archive_runs(), [[*pause, C.ARCHIVE_PAUSE] for pause in pauses[3:]])
+
+    def test_archive_runs_keep_an_open_pause_beside_a_full_list_of_whole_runs(self):
+        invocations = {f"usnm-boinc-held-archive-native-feed-{n}.service": f"{n:032x}"
+                       for n in range(C.MAX_ARCHIVE_RUNS + 1)}
+
+        def run(argv, **_):
+            if argv[1] == "list-units":
+                return "".join(f"{unit} loaded inactive dead Archive\n" for unit in invocations).encode()
+            n = int(invocations[argv[2]], 16)
+            state = ("start", 1005, 0) if n == 0 else ("dead", 1000 + 100 * n, 1050 + 100 * n)
+            return ("LoadState=loaded\nSubState=%s\nExecMainStartTimestampMonotonic=%d000000\n"
+                    "ExecMainExitTimestampMonotonic=%d000000\nResult=success\n" % state
+                    + f"InvocationID={invocations[argv[2]]}\n").encode()
+        with tempfile.TemporaryDirectory() as folder, patch.object(C, "run", side_effect=run), \
+                patch.object(C, "ARCHIVE_PAUSES_DIR", Path(folder)), \
+                patch.object(C.time, "time", return_value=NOW), \
+                patch.object(C.time, "clock_gettime", return_value=5000):
+            # One pause that has ended and one still open, both older than any of the 16 whole runs.
+            (Path(folder) / f"{0:032x}").write_text(f"{NOW - 3990} {NOW - 3980}\n{NOW - 3970}\n")
+            runs = C.archive_runs()
+            C.validate_archive_runs(runs, NOW)
+        whole = [[NOW - 4000 + 100 * n, NOW - 3950 + 100 * n] for n in range(1, C.MAX_ARCHIVE_RUNS + 1)]
+        self.assertEqual(runs, [[NOW - 3970, None, C.ARCHIVE_PAUSE]] + whole[1:])
 
     def test_archive_runs_leave_out_a_run_that_paused_nothing(self):
         # #2131: a --skip-if-idle dry run can take minutes, and the run then ends with nothing to
@@ -3821,6 +3905,9 @@ class PlanTickTests(unittest.TestCase):
         module = (ROOT / "infra/modules/boinc-feed-alerts.bicep").read_text()
         self.assertIn("array_concat(Feed.checks, iff(isnull(Feed.plan_checks), dynamic([]), Feed.plan_checks))", module)
 
+    def test_the_status_pause_marks_match_the_collectors(self):
+        self.assertEqual(F.ARCHIVE_PAUSE, C.ARCHIVE_PAUSE)
+
     def test_the_status_states_match_the_collectors(self):
         self.assertEqual(F.PLAN_STATES_SEEN, C.PLAN_STATES)
 
@@ -3841,7 +3928,7 @@ class PausedByValidationTests(unittest.TestCase):
 
 class PausedAndReasonTests(unittest.TestCase):
     def systemd(self, units, timers):
-        """A fake systemctl: `units` maps archive unit -> (SubState, start, end); `timers` maps timer -> ActiveState."""
+        """A fake systemctl: `units` maps archive unit -> (SubState, start, end, *invocation); `timers` maps timer -> ActiveState."""
         def run(argv, **_):
             if argv[1] == "list-units":
                 names = timers if "usnm-boinc-priority-controller@*.timer" in argv else units
@@ -3849,24 +3936,57 @@ class PausedAndReasonTests(unittest.TestCase):
             name = argv[2]
             if name in timers:
                 return f"LoadState=loaded\nActiveState={timers[name]}\n".encode()
-            sub, start, end = units.get(name, ("dead", 0, 0))
+            sub, start, end, *invocation = units.get(name, ("dead", 0, 0))
             return (f"LoadState=loaded\nSubState={sub}\nExecMainStartTimestampMonotonic={start}\n"
-                    f"ExecMainExitTimestampMonotonic={end}\n").encode()
+                    f"ExecMainExitTimestampMonotonic={end}\n"
+                    + "".join(f"InvocationID={value}\n" for value in invocation)).encode()
         return run
 
-    def paused(self, units, timers, marker=None):
+    def paused(self, units, timers, marker=None, maintenance=()):
         unit = "usnm-boinc-priority-controller@main.service"
         with patch.object(C, "run", side_effect=self.systemd(units, timers)), \
                 patch.object(C.time, "time", return_value=NOW), \
                 patch.object(C.time, "clock_gettime", return_value=5000), \
                 patch.object(C, "MAINTENANCE_MARKER", marker or Path("/nonexistent/marker")):
-            return C.paused_by((), unit)
+            return C.paused_by(maintenance, unit)
 
     def test_per_plan_held_archive_unit_pauses(self):
         unit = "usnm-boinc-held-archive@main.service"
         timers = {"usnm-boinc-priority-controller@main.timer": "active"}
         self.assertEqual(self.paused({unit: ("start", 4400000000, 0)}, timers), unit)
         self.assertIsNone(self.paused({unit: ("dead", 1000000000, 2000000000)}, timers))
+
+    def test_a_run_that_recorded_its_pauses_pauses_only_then(self):
+        # The controller ticks beside the rest of an --alongside run, so an overdue tick is not its doing.
+        timers = {"usnm-boinc-priority-controller@main.timer": "active"}
+        run = "a" * 32
+        running, ended = ("start", 1000 * 10**6, 0, run), ("dead", 1000 * 10**6, 4990 * 10**6, run)
+        for name, state, record, pausing in (
+                ("in a pause", running, f"{NOW - 3000} {NOW - 2900}\n{NOW - 20}\n", True),
+                ("just paused", running, f"{NOW - 930} {NOW - 900}\n", True),
+                ("bridging", running, f"{NOW - 3000} {NOW - 901}\n", False),
+                ("nothing paused yet", running, "", False),
+                ("ended long after its last pause", ended, f"{NOW - 3000} {NOW - 2900}\n", False),
+                ("ended in a pause", ended, f"{NOW - 3000}\n", True),
+                ("no record", running, None, True), ("no record, just ended", ended, None, True),
+                ("a bad record", running, "soon\n", True)):
+            for unit, maintenance in (("usnm-boinc-held-archive@main.service", ()),
+                                      ("usnm-boinc-held-archive.service", ("usnm-boinc-held-archive.service",))):
+                with self.subTest(name=name, unit=unit), tempfile.TemporaryDirectory() as folder, \
+                        patch.object(C, "ARCHIVE_PAUSES_DIR", Path(folder)):
+                    if record is not None:
+                        (Path(folder) / run).write_text(record)
+                    self.assertEqual(self.paused({unit: state}, timers, maintenance=maintenance),
+                                     unit if pausing else None)
+
+    def test_a_run_that_is_queued_or_had_nothing_to_archive_pauses_nothing(self):
+        timers = {"usnm-boinc-priority-controller@main.timer": "active"}
+        unit = "usnm-boinc-held-archive@main.service"
+        for marker in ("ARCHIVE_QUEUED_DIR", "ARCHIVE_NO_PAUSE_DIR"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(C, marker, Path(folder)):
+                (Path(folder) / ("a" * 32)).touch()
+                self.assertIsNone(self.paused({unit: ("start", 4400 * 10**6, 0, "a" * 32)}, timers))
 
     def test_stopped_controller_timers_pause_but_one_active_does_not(self):
         main = "usnm-boinc-priority-controller@main.timer"

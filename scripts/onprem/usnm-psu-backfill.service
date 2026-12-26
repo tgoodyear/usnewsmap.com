@@ -2,7 +2,7 @@
 Description=Resumable Penn State Open ONI pre-1931 backfill
 Wants=network-online.target
 After=network-online.target
-RequiresMountsFor=/tank/ocr/scans /tank/ocr/text
+RequiresMountsFor=/tank/ocr/scans /tank/ocr/text /cold/ocr-scans
 ConditionPathExists=!/var/lib/usnm-psu-backfill/complete
 
 [Service]
@@ -27,6 +27,9 @@ IOSchedulingClass=idle
 SyslogIdentifier=usnm-psu-backfill
 NoNewPrivileges=yes
 ProtectSystem=strict
+# scan-cold-mover.sh moves a batch idle for 6 hours to the cold pool and leaves
+# a symlink, so an unfinished batch gets the rest of its scans there.
+ReadWritePaths=/cold/ocr-scans/keep
 ReadWritePaths=/tank/ocr/scans/keep /tank/ocr/scans/catalog /tank/ocr/text/psu-openoni
 ProtectHome=yes
 PrivateTmp=yes

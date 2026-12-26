@@ -38,6 +38,7 @@ pub mod cloud;
 pub mod collect_group;
 pub mod controller_retry;
 pub mod failed_result;
+pub mod gate;
 pub mod gold;
 pub mod handoff;
 pub mod host_trust;
@@ -54,6 +55,7 @@ pub mod ndlocr;
 pub mod pairlog;
 pub mod quality;
 pub mod qwen;
+pub mod recall;
 pub mod reject;
 pub mod retry;
 pub mod scan_share;
@@ -396,6 +398,11 @@ pub struct Record {
     /// page's other reads. Set when the job is exported and never changed; a retry keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread: Option<String>,
+    /// The commit of the build that made this job (`gate::exporter_build`), so the jobs of one
+    /// build can be found if a worker refuses them. Absent on a record made before the field, or
+    /// with its setting off; nothing depends on it to read or publish a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exporter_build: Option<String>,
 }
 
 /// The host a result came from, as `collect` was told it.
@@ -1421,6 +1428,7 @@ pub async fn export(
                 engine_failure: None,
                 result_exit_status: None,
                 reread,
+                exporter_build: gate::exporter_build(),
             };
             save(&opts.root, &record)?;
             record

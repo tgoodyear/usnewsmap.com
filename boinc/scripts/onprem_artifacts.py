@@ -361,6 +361,9 @@ def build(source, commit, stage_secs=BUILD_STAGE_SECS):
                 "--file", str(source / "boinc/images" / directory / "Containerfile")]
         for name in args:
             argv += ["--build-arg", name + "=" + images[{"BASE_IMAGE": "base", "SERVER_IMAGE": "server", "BIN_IMAGE": "bin"}[name]]]
+        if key == "bin":
+            # The exporter build a job's record carries (docs/boinc/server/job-gate.md).
+            argv += ["--build-arg", "USNM_GIT_SHA=" + commit]
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError(f"the image builds passed their shared {stage_secs} s before the {key} "

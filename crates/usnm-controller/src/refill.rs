@@ -1,15 +1,19 @@
-//! The refill worker, in shadow: it takes a refill job, reads BOINC's counts again and records
-//! what it would do. It has no code that claims pages or submits jobs.
+//! The refill worker: it takes a refill job and reads BOINC's counts again. In shadow, and for a
+//! plan that is not live, it records what it would do. For a live plan it refills ([`live`]).
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use anyhow::Context;
 use serde_json::json;
 
-use crate::config::Config;
+use crate::config::{Config, Refill};
 use crate::db::Db;
+use crate::host::{Commands, Runner};
 use crate::jobs::{self, Claimed, Kind};
+use crate::live;
 use crate::status::StatusPage;
+use crate::store;
 
 /// Long enough for one read of the status page and one write.
 const LEASE: Duration = Duration::from_secs(120);
@@ -18,6 +22,8 @@ const LEASE: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     WouldRefill,
+    /// The worker refilled, as far as the limits let it.
+    Refilled,
     /// The count rose above the mark before the job was taken.
     NotNeeded,
     /// The configuration no longer has the plan.
@@ -28,6 +34,7 @@ impl Decision {
     fn name(self) -> &'static str {
         match self {
             Self::WouldRefill => "would_refill",
+            Self::Refilled => "refilled",
             Self::NotNeeded => "not_needed",
             Self::UnknownPlan => "unknown_plan",
         }
@@ -76,7 +83,7 @@ pub(crate) async fn settle(
         if !jobs::finish(t, job, result).await? {
             return Ok(false);
         }
-        if decision == Decision::WouldRefill {
+        if matches!(decision, Decision::WouldRefill | Decision::Refilled) {
             t.execute(
                 "UPDATE usnm_controller.low_periods SET decided_at=now()
                  WHERE id=$1 AND decided_at IS NULL",
@@ -89,13 +96,76 @@ pub(crate) async fn settle(
     .await
 }
 
-/// Takes one job if there is one.
+/// What a worker needs for plans that are live.
+pub struct Live<'a, R> {
+    /// Runs the plan's commands.
+    pub runner: &'a dyn Fn(&Refill) -> R,
+    /// Set to stop the worker after its running steps.
+    pub stopping: &'a Cell<bool>,
+}
+
+/// The period was seen to: how long that took is reported.
+async fn decided(db: &Db, job: &Claimed) -> anyhow::Result<()> {
+    db.transaction(async |t| {
+        t.execute(
+            "UPDATE usnm_controller.low_periods SET decided_at=now()
+             WHERE id=$1 AND ended_at IS NULL AND decided_at IS NULL",
+            &[&job.low_period],
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Takes one job if there is one, and only records what it would do.
 pub async fn step(db: &Db, config: &Config, page: &StatusPage, who: &str) -> anyhow::Result<Step> {
+    step_with(db, config, page, who, None::<&Live<Commands>>).await
+}
+
+/// Takes one job if there is one. Without `live` nothing is ever refilled.
+pub async fn step_with<R: Runner>(
+    db: &Db,
+    config: &Config,
+    page: &StatusPage,
+    who: &str,
+    live: Option<&Live<'_, R>>,
+) -> anyhow::Result<Step> {
     let Some(job) = jobs::claim(db, Kind::Refill, who, LEASE).await? else {
         return Ok(Step::Idle);
     };
-    let (decision, unsent) = match decide(config, page, &job).await {
+    let work = async {
+        let (decision, unsent) = decide(config, page, &job).await?;
+        let plan = config.plan(&job.plan);
+        let refill = plan.and_then(|p| p.refill.as_ref()).filter(|r| r.live);
+        let (Decision::WouldRefill, Some(plan), Some(refill), Some(live)) =
+            (decision, plan, refill, live)
+        else {
+            return anyhow::Ok((decision, unsent, None));
+        };
+        decided(db, &job).await?;
+        let runner = (live.runner)(refill);
+        let done = live::Worker::new(db, page, &runner, Some(&job), plan, who, live.stopping)
+            .run()
+            .await?;
+        // Nothing may be held, so nothing was done.
+        let decision = if done.ended == live::IN_SHADOW {
+            Decision::WouldRefill
+        } else {
+            Decision::Refilled
+        };
+        Ok((decision, unsent, Some(done)))
+    };
+    let (decision, unsent, done) = match work.await {
         Ok(decided) => decided,
+        Err(error) if error.is::<live::Stopping>() => {
+            jobs::put_back(db, &job).await?;
+            tracing::info!(
+                plan = job.plan,
+                "stopping: refill job left to the next worker"
+            );
+            return Ok(Step::PutBack);
+        }
         Err(error) => {
             tracing::warn!(
                 plan = job.plan,
@@ -106,7 +176,11 @@ pub async fn step(db: &Db, config: &Config, page: &StatusPage, who: &str) -> any
             return Ok(Step::PutBack);
         }
     };
-    let result = json!({"decision": decision.name(), "unsent": unsent, "shadow": true});
+    let shadow = decision != Decision::Refilled;
+    let mut result = json!({"decision": decision.name(), "unsent": unsent, "shadow": shadow});
+    if let Some(done) = done {
+        result["refill"] = json!(done);
+    }
     if !settle(db, &job, decision, &result).await? {
         tracing::warn!(plan = job.plan, "refill claim lost before it was settled");
         return Ok(Step::Lost);
@@ -114,10 +188,54 @@ pub async fn step(db: &Db, config: &Config, page: &StatusPage, who: &str) -> any
     tracing::info!(
         plan = job.plan,
         unsent,
+        shadow,
         decision = decision.name(),
-        "refill (shadow)"
+        result = %result,
+        "refill"
     );
     Ok(Step::Decided(decision))
+}
+
+/// Settles what the last holds of the live plans left: submits whose end was not seen, charges
+/// against the ledger's room, and a claim step's pages. Such a plan may have no refill job for
+/// long. With `all`, every live plan has its turn at once, and one that is not settled is an error.
+pub async fn settle_plans<R: Runner>(
+    db: &Db,
+    config: &Config,
+    page: &StatusPage,
+    who: &str,
+    live: &Live<'_, R>,
+    all: bool,
+) -> anyhow::Result<()> {
+    let mut plans = 0;
+    let mut unsettled = Vec::new();
+    for plan in &config.plans {
+        let Some(refill) = plan.refill.as_ref().filter(|r| r.live) else {
+            continue;
+        };
+        plans += 1;
+        if !all && !store::owes(db, &plan.plan).await? {
+            continue;
+        }
+        let runner = (live.runner)(refill);
+        let done = live::Worker::new(db, page, &runner, None, plan, who, live.stopping)
+            .run()
+            .await;
+        match done {
+            Ok(done) if done.ended == live::SETTLED => {
+                tracing::info!(plan = plan.plan, "settled the earlier holds")
+            }
+            Ok(done) => unsettled.push(format!("{}: {}", plan.plan, done.ended)),
+            Err(error) => unsettled.push(format!("{}: {error:#}", plan.plan)),
+        }
+    }
+    anyhow::ensure!(!all || plans > 0, "no plan is live");
+    anyhow::ensure!(
+        unsettled.is_empty(),
+        "not settled: {}",
+        unsettled.join("; ")
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

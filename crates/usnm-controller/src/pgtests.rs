@@ -15,11 +15,11 @@ use crate::report;
 use crate::scheduler::{observe, retire};
 use crate::status::{AppCounts, Apps, StatusPage};
 
-static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const AGAIN: Duration = Duration::from_secs(600);
 const LEASE: Duration = Duration::from_secs(60);
 
-fn location() -> Option<String> {
+pub(crate) fn location() -> Option<String> {
     match std::env::var("USNM_TEST_CONTROLLER") {
         Ok(location) => Some(location),
         Err(_) => {
@@ -45,6 +45,7 @@ async fn fixture() -> Option<(Db, Config)> {
         plan: format!("t-{}-{ms}-{n}", std::process::id()),
         app: "app".into(),
         low_unsent: 100,
+        refill: None,
     };
     let config = Config {
         server_status_url: "https://unused.invalid/".into(),
@@ -65,6 +66,10 @@ fn counts(unsent: u64) -> Apps {
 
 /// A status page on this machine whose unsent count the test sets. None answers 503.
 async fn page(unsent: Arc<StdMutex<Option<u64>>>) -> StatusPage {
+    page_of("app", unsent).await
+}
+
+pub(crate) async fn page_of(name: &'static str, unsent: Arc<StdMutex<Option<u64>>>) -> StatusPage {
     use axum::http::StatusCode;
     let app = axum::Router::new().route(
         "/",
@@ -72,7 +77,7 @@ async fn page(unsent: Arc<StdMutex<Option<u64>>>) -> StatusPage {
             let unsent = *unsent.lock().unwrap();
             async move {
                 match unsent {
-                    Some(n) => (StatusCode::OK, format!("<server_status><tasks_by_app><app><name>app</name><unsent>{n}</unsent><in_progress>1</in_progress></app></tasks_by_app></server_status>")),
+                    Some(n) => (StatusCode::OK, format!("<server_status><tasks_by_app><app><name>{name}</name><unsent>{n}</unsent><in_progress>1</in_progress></app></tasks_by_app></server_status>")),
                     None => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
                 }
             }

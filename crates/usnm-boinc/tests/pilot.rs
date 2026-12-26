@@ -4634,7 +4634,12 @@ mod queue_feed {
                 .len(),
             1
         );
-        assert!(!claim::release(f.handoff.as_ref(), q, DOC).await.unwrap());
+        assert_eq!(
+            claim::release(f.handoff.as_ref(), q, DOC, None)
+                .await
+                .unwrap(),
+            claim::Released::Already
+        );
     }
 
     #[tokio::test]
@@ -4720,7 +4725,12 @@ mod queue_feed {
         pull(&f, &claims, Duration::from_secs(3600)).await;
         publish_claim(&f, &claims).await;
         let q = f.fx.stores.queue.as_ref();
-        assert!(claim::release(f.handoff.as_ref(), q, DOC).await.unwrap());
+        assert_eq!(
+            claim::release(f.handoff.as_ref(), q, DOC, None)
+                .await
+                .unwrap(),
+            claim::Released::Released
+        );
         assert!(claim::dead_letter(f.handoff.as_ref(), q, DOC, "x", None)
             .await
             .is_err());
@@ -6120,8 +6130,18 @@ mod queue_feed {
         publish_claim(&f, &claims).await;
         let q = f.fx.stores.queue.as_ref();
         // Giving the claim back leaves one message to read, at count zero.
-        assert!(claim::release(f.handoff.as_ref(), q, DOC).await.unwrap());
-        assert!(!claim::release(f.handoff.as_ref(), q, DOC).await.unwrap());
+        assert_eq!(
+            claim::release(f.handoff.as_ref(), q, DOC, None)
+                .await
+                .unwrap(),
+            claim::Released::Released
+        );
+        assert_eq!(
+            claim::release(f.handoff.as_ref(), q, DOC, None)
+                .await
+                .unwrap(),
+            claim::Released::Already
+        );
         assert_eq!(q.approximate_count(BULK).await.unwrap(), 1);
         let again = q
             .receive(BULK, Duration::from_secs(60))
@@ -6305,6 +6325,126 @@ mod queue_feed {
             dequeue_count: c.dequeue_count,
             text: c.text.clone(),
         }
+    }
+
+    /// #2667: a release tried again after its lease ran out leaves alone the claim another plan
+    /// has made of the page since, and that plan still holds it.
+    #[tokio::test]
+    async fn a_late_release_leaves_another_plans_claim_alone() {
+        let f = fed(true).await;
+        let q = f.fx.stores.queue.as_ref();
+        let first_dir = f.fx.tmp.path().join("first");
+        let report = pull(&f, &first_dir, Duration::from_secs(1)).await;
+        assert_eq!(report.claims.len(), 1);
+        let first = report.claims[0].clone();
+        publish_claim(&f, &first_dir).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let second_dir = f.fx.tmp.path().join("second");
+        let report = pull(&f, &second_dir, Duration::from_secs(3600)).await;
+        assert_eq!(report.claims.len(), 1, "{:?}", report.skipped);
+        let second = report.claims[0].clone();
+        // The same message, so only `claimed_at` tells the two claims apart.
+        assert_eq!(second.text, first.text);
+        assert_ne!(second.claimed_at, first.claimed_at);
+
+        // Before the second plan's claim file is written, the first one's still matches: its
+        // receipt is what shows the message is held by another.
+        let sha = usnm_ocr_contract::boinc::sha256(first.text.as_bytes());
+        let stale = handoff_claim(&f).await;
+        for held in [Some((sha.as_str(), Some(first.claimed_at.as_str()))), None] {
+            assert_eq!(
+                claim::release(f.handoff.as_ref(), q, DOC, held)
+                    .await
+                    .unwrap(),
+                claim::Released::LeaseLost
+            );
+            assert_eq!(handoff_claim(&f).await, stale);
+            assert!(q
+                .receive(BULK, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .is_none());
+        }
+        publish_claim(&f, &second_dir).await;
+
+        let other = "0".repeat(64);
+        let before = serde_json::to_value(handoff_claim(&f).await).unwrap();
+        for held in [
+            (sha.as_str(), Some(first.claimed_at.as_str())),
+            (other.as_str(), Some(second.claimed_at.as_str())),
+            (other.as_str(), None),
+        ] {
+            assert_eq!(
+                claim::release(f.handoff.as_ref(), q, DOC, Some(held))
+                    .await
+                    .unwrap(),
+                claim::Released::ClaimedAgain
+            );
+            assert_eq!(
+                serde_json::to_value(handoff_claim(&f).await).unwrap(),
+                before
+            );
+            assert!(q
+                .receive(BULK, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .is_none());
+        }
+
+        // The second plan can give its own claim back, once.
+        let own = Some((sha.as_str(), Some(second.claimed_at.as_str())));
+        for expected in [claim::Released::Released, claim::Released::Already] {
+            assert_eq!(
+                claim::release(f.handoff.as_ref(), q, DOC, own)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(q
+            .receive(BULK, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// #2667: a queue that can't extend a lease checks the receipt only when it deletes. A late
+    /// release there sends a copy, but doesn't mark the claim released.
+    #[tokio::test]
+    async fn a_late_release_on_a_queue_that_cannot_extend_marks_nothing() {
+        let f = fed(true).await;
+        let q = RecordingQueue {
+            inner: f.fx.stores.queue.clone(),
+            extends: Default::default(),
+            ends: ExtendEnds::Refused,
+        };
+        let first_dir = f.fx.tmp.path().join("first");
+        pull(&f, &first_dir, Duration::from_secs(1)).await;
+        publish_claim(&f, &first_dir).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let second_dir = f.fx.tmp.path().join("second");
+        let report = pull(&f, &second_dir, Duration::from_secs(3600)).await;
+        assert_eq!(report.claims.len(), 1, "{:?}", report.skipped);
+
+        let stale = handoff_claim(&f).await;
+        assert_eq!(
+            claim::release(f.handoff.as_ref(), &q, DOC, None)
+                .await
+                .unwrap(),
+            claim::Released::LeaseLost
+        );
+        assert_eq!(handoff_claim(&f).await, stale);
+
+        // The claim that holds the message is released as before.
+        publish_claim(&f, &second_dir).await;
+        assert_eq!(
+            claim::release(f.handoff.as_ref(), &q, DOC, None)
+                .await
+                .unwrap(),
+            claim::Released::Released
+        );
+        assert_eq!(handoff_claim(&f).await.ended.as_deref(), Some("released"));
     }
 
     /// #2146: a plan that holds a claim past its lease renews it, so the message stays hidden

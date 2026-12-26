@@ -2376,6 +2376,16 @@ class BoincJournalTests(unittest.TestCase):
             with self.assertRaises(c.CatalogError):
                 self.ingest("bad")
 
+    def test_the_exporter_build_is_read_and_not_kept(self):
+        self.write(self.record(exporter_build="ab" * 20))
+        self.assertEqual(self.ingest()["inserted"], 1)
+        self.assertNotIn("exporter_build", json.dumps(self.runs()[0]["data"]))
+        for bad in ("ab", "AB" * 20, 1, True):
+            shutil.rmtree(self.journal, ignore_errors=True)
+            self.write(self.record(exporter_build=bad))
+            with self.assertRaises(c.CatalogError):
+                self.ingest("bad")
+
     def test_a_cut_re_reads_marker_is_read_and_not_kept(self):
         # #2122: the bridge marks a listed page of a column-cut plan with the list's sha256.
         cut = copy.deepcopy(self.job)

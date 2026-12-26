@@ -1,0 +1,789 @@
+//! The BOINC host's steps a refill runs, with the arguments the tick gives them (`_step_argv` in
+//! `boinc/scripts/batch_scheduler.py`), under lock records of the worker's own there.
+//!
+//! The worker has two lock scopes on the host, so a claim can run beside an export: `<plan>-claim`
+//! for the claim step and `<plan>-refill` for the others. Each has its own lock record.
+
+use std::cell::{Cell, RefCell};
+use std::fs::File;
+use std::io::{Read, Seek};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{ensure, Context};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::rules::{self, hex64, stop, Inventory, Journals};
+use crate::settings::Settings;
+
+/// The lock record's length, and how long before its end no step may start any more.
+const LOCK_TTL: Duration = Duration::from_secs(300);
+const DISPATCH_MARGIN: Duration = Duration::from_secs(150);
+/// Between two renewals.
+pub const RENEW: Duration = Duration::from_secs(30);
+const HANDOFF_URL: &str = "/handoff-state";
+const DEFAULT_MAX_JOURNALS: i64 = 10_000;
+
+#[derive(Clone, Debug, Default)]
+pub struct Output {
+    /// `None` when it was stopped by a signal or at its limit.
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs one command to its end, or to `limit`.
+#[allow(async_fn_in_trait)] // Used on one task only.
+pub trait Runner {
+    async fn run(&self, argv: &[String], limit: Duration) -> anyhow::Result<Output>;
+
+    /// Locks that every command started from now on has until it ends; `None` ends that.
+    fn keep(&self, _locks: Option<[File; 2]>) {}
+}
+
+/// Commands of this computer, run in the checkout.
+#[derive(Debug)]
+pub struct Commands {
+    repo: PathBuf,
+    /// The admission lock and the tick lock, while the worker has them.
+    locks: RefCell<Option<[File; 2]>>,
+}
+
+/// A command's output, in a file: unlike a pipe, the command can write to it after this process
+/// was killed. The shell around the command removes the file, and so does this end.
+struct Written {
+    path: PathBuf,
+    file: File,
+}
+
+impl Written {
+    fn new() -> anyhow::Result<Self> {
+        let path = std::env::temp_dir().join(format!("usnm-step-{}", nonce()?));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        Ok(Self { path, file })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read(&mut self) -> anyhow::Result<String> {
+        let mut bytes = Vec::new();
+        self.file.rewind()?;
+        self.file.read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Only once the command has ended, or never began.
+    fn remove(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Commands {
+    pub fn new(repo: PathBuf) -> Self {
+        Self {
+            repo,
+            locks: RefCell::new(None),
+        }
+    }
+}
+
+/// Killed by `timeout`, as a shell says it.
+const TIMED_OUT: i32 = 128 + 9;
+
+impl Runner for Commands {
+    /// The command has the worker's two locks as long as it runs, also when this process is killed
+    /// or the future is dropped: until it has ended, a tick would not count what it is about to
+    /// write, and the held archive must not begin. ssh closes the files it was given, so a shell
+    /// around it has the locks, as its input and its output.
+    async fn run(&self, argv: &[String], limit: Duration) -> anyhow::Result<Output> {
+        ensure!(!argv.is_empty(), "an empty command");
+        let locks = match &*self.locks.borrow() {
+            Some([one, two]) => [one.try_clone()?.into(), two.try_clone()?.into()],
+            None => [Stdio::null(), Stdio::null()],
+        };
+        let [stdin, held] = locks;
+        let (mut stdout, mut stderr) = (Written::new()?, Written::new()?);
+        let script = r#"o=$1 e=$2; shift 2; "$@" </dev/null >"$o" 2>"$e"; c=$?
+            rm -f "$o" "$e"; exit $c"#;
+        let started = tokio::process::Command::new("sh")
+            .args(["-c", script, "sh"])
+            .args([stdout.path(), stderr.path()])
+            .args(["timeout", "--signal=KILL", &limit.as_secs_f64().to_string()])
+            .args(argv)
+            .current_dir(&self.repo)
+            .stdin(stdin)
+            .stdout(held)
+            .stderr(Stdio::null())
+            // A terminal's stop signals the worker only, which ends after the step.
+            .process_group(0)
+            .spawn()
+            .context("starting a shell");
+        let ended = match started {
+            Ok(mut child) => child.wait().await.context("waiting for a step"),
+            Err(error) => Err(error),
+        };
+        stdout.remove();
+        stderr.remove();
+        let code = ended?.code();
+        if code == Some(TIMED_OUT) {
+            return Ok(Output {
+                stderr: format!("killed, or no end after {limit:?}"),
+                ..Output::default()
+            });
+        }
+        Ok(Output {
+            code,
+            stdout: stdout.read()?,
+            stderr: stderr.read()?,
+        })
+    }
+
+    fn keep(&self, locks: Option<[File; 2]>) {
+        *self.locks.borrow_mut() = locks;
+    }
+}
+
+/// The last of a step's own words, for the log.
+pub fn tail(text: &str) -> &str {
+    let from = text.len().saturating_sub(2000);
+    let from = (from..=text.len())
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(0);
+    text[from..].trim()
+}
+
+/// Nothing of the step ran: it did not get a lock, or the record was no longer this worker's.
+fn nothing_ran(stderr: &str) -> bool {
+    stderr.contains("error: another bridge step still holds the lock after ")
+        || stderr.contains("error: another bridge step is running on this host")
+        || stderr
+            .lines()
+            .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
+}
+
+/// The jobs of a submit step that got no workunit.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NotSent {
+    /// `refused <job id>`: the host's checks refused them. They may be submitted again.
+    pub refused: Vec<String>,
+    /// `exact-only <job id>`: the host settled them as failed, for the tick to collect.
+    pub settled: Vec<String>,
+}
+
+impl NotSent {
+    /// One job on a line.
+    fn parse(said: &str) -> Self {
+        let of = |what: &str| {
+            said.lines()
+                .filter_map(|line| line.trim().strip_prefix(what))
+                .filter(|id| hex64(id))
+                .map(str::to_owned)
+                .collect()
+        };
+        Self {
+            refused: of("refused "),
+            settled: of("exact-only "),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Lock {
+    holder: String,
+    generation: i64,
+    /// When the acquire or the last good renewal was sent.
+    sent: Instant,
+}
+
+/// What a claim step said.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Claimed {
+    schema_version: u32,
+    nonce: String,
+    pub claims: Vec<Value>,
+    #[serde(default)]
+    pub budget_spent: bool,
+    /// The fetcher's sync had its lock: nothing was taken, and the queues may hold more.
+    #[serde(default)]
+    pub sync_lock_busy: bool,
+}
+
+pub fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// A name no other step or holder has had: 32 hex digits.
+pub fn nonce() -> anyhow::Result<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid").context("making a nonce")?;
+    Ok(id.trim().replace('-', ""))
+}
+
+/// One lock scope on the host and the worker's lock record of it.
+struct Record {
+    suffix: &'static str,
+    lock: RefCell<Option<Lock>>,
+    lost: Cell<bool>,
+    /// Fenced steps whose end is not known: the next holder has to wait for them.
+    open: Cell<u32>,
+}
+
+impl Record {
+    fn new(suffix: &'static str) -> Self {
+        Self {
+            suffix,
+            lock: RefCell::new(None),
+            lost: Cell::new(false),
+            open: Cell::new(0),
+        }
+    }
+}
+
+pub struct Host<'a, R> {
+    pub runner: &'a R,
+    settings: &'a Settings,
+    refill: Record,
+    claim: Record,
+}
+
+type Vars<'v> = &'v [(&'v str, String)];
+
+impl<'a, R: Runner> Host<'a, R> {
+    pub fn new(runner: &'a R, settings: &'a Settings) -> Self {
+        Self {
+            runner,
+            settings,
+            refill: Record::new("refill"),
+            claim: Record::new("claim"),
+        }
+    }
+
+    fn scope(&self, record: &Record) -> String {
+        format!("{}-{}", self.settings.controller.plan, record.suffix)
+    }
+
+    /// The step's command line and time limit. Every step but the lock's and the reads is fenced.
+    fn argv(
+        &self,
+        record: &Record,
+        target: &str,
+        step: &str,
+        vars: Vars<'_>,
+    ) -> (Vec<String>, Duration) {
+        let locking = step.starts_with("lock-");
+        let reading = step.starts_with("read-");
+        let mut all: Vec<(&str, String)> = vars.to_vec();
+        if !locking && step != "read-object" {
+            all.push(("PLAN_SCOPE", self.scope(record)));
+        }
+        if !locking && !reading && target == "handoff" {
+            all.push(("EXPECTED_HANDOFF_URL", HANDOFF_URL.into()));
+        }
+        if target == "bridge" {
+            all.push(("HANDOFF_URL", HANDOFF_URL.into()));
+        }
+        if reading && self.settings.max_journals != DEFAULT_MAX_JOURNALS {
+            all.push(("MAX_JOURNALS", self.settings.max_journals.to_string()));
+        }
+        if !reading {
+            all.push(("LOCK_PLAN", self.scope(record)));
+        }
+        if !reading && !locking {
+            if let Some(lock) = &*record.lock.borrow() {
+                all.push(("LOCK_HOLDER", lock.holder.clone()));
+                all.push(("LOCK_GENERATION", lock.generation.to_string()));
+            }
+        }
+        let (mut mins, mut secs) = match step {
+            "read-journals" => (10, 600),
+            _ if locking || reading => (2, 120),
+            _ => (30, 2100),
+        };
+        let mut wait = Vec::new();
+        if let (false, false, Some(lock_secs)) =
+            (locking, reading, self.settings.step_lock_wait_secs)
+        {
+            if target == "bridge" && lock_secs > 0 {
+                mins += lock_secs.div_ceil(60);
+                secs += lock_secs + 60;
+                wait = vec!["--lock-wait-secs".into(), lock_secs.to_string()];
+            }
+        }
+        let c = &self.settings.controller;
+        let mut argv = c.step_command.clone();
+        for word in [
+            "--env",
+            &c.env,
+            "--target",
+            target,
+            "--step",
+            step,
+            "--wait-mins",
+        ] {
+            argv.push(word.into());
+        }
+        argv.push(mins.to_string());
+        argv.extend(wait);
+        for (key, value) in all {
+            argv.push("--var".into());
+            argv.push(format!("{key}={value}"));
+        }
+        (argv, Duration::from_secs(secs))
+    }
+
+    /// Refuses once a lock record is lost, or too near its end to start a step.
+    pub fn check(&self) -> anyhow::Result<()> {
+        for record in [&self.refill, &self.claim] {
+            if let Some(lock) = &*record.lock.borrow() {
+                if lock.sent.elapsed() >= LOCK_TTL - DISPATCH_MARGIN {
+                    record.lost.set(true);
+                }
+            }
+            if record.lost.get() {
+                return stop("the worker's lock on the BOINC host was lost");
+            }
+        }
+        Ok(())
+    }
+
+    async fn step(&self, target: &str, step: &str, vars: Vars<'_>) -> anyhow::Result<String> {
+        self.step_of(&self.refill, target, step, vars).await
+    }
+
+    async fn step_of(
+        &self,
+        record: &Record,
+        target: &str,
+        step: &str,
+        vars: Vars<'_>,
+    ) -> anyhow::Result<String> {
+        if step != "lock-release" {
+            self.check()?;
+        }
+        let (argv, limit) = self.argv(record, target, step, vars);
+        let fenced =
+            argv.iter().any(|word| word.starts_with("LOCK_HOLDER=")) && !step.starts_with("lock-");
+        // Open until its end is known, also when this call is dropped.
+        record.open.set(record.open.get() + u32::from(fenced));
+        let done = self.runner.run(&argv, limit).await?;
+        if done.code == Some(0) || (done.code.is_some() && nothing_ran(&done.stderr)) {
+            record.open.set(record.open.get() - u32::from(fenced));
+        }
+        if done.code != Some(0) {
+            tracing::warn!(
+                step = format!("{target}/{step}"),
+                code = done.code,
+                stderr = tail(&done.stderr),
+                "a step on the BOINC host failed"
+            );
+            anyhow::bail!("{target}/{step} failed");
+        }
+        Ok(done.stdout)
+    }
+
+    /// Takes both lock records, or none.
+    pub async fn acquire(&self) -> anyhow::Result<()> {
+        let (refill, claim) = tokio::join!(self.take(&self.refill), self.take(&self.claim));
+        let taken = refill.and(claim);
+        if taken.is_err() {
+            self.release().await;
+        }
+        taken
+    }
+
+    async fn take(&self, record: &Record) -> anyhow::Result<()> {
+        let sent = Instant::now();
+        let holder = format!("{:.45}-{:.12}", self.scope(record), nonce()?);
+        let out = self
+            .step_of(
+                record,
+                "handoff",
+                "lock-acquire",
+                &[
+                    ("LOCK_HOLDER", holder.clone()),
+                    ("LOCK_HOST", "controller".into()),
+                    ("LOCK_PID", std::process::id().to_string()),
+                    ("LOCK_TTL", LOCK_TTL.as_secs().to_string()),
+                ],
+            )
+            .await?;
+        #[derive(Deserialize)]
+        struct Acquired {
+            generation: i64,
+        }
+        let acquired: Acquired = serde_json::from_str(out.trim().lines().last().unwrap_or(""))
+            .context("lock-acquire returned no generation")?;
+        *record.lock.borrow_mut() = Some(Lock {
+            holder,
+            generation: acquired.generation,
+            sent,
+        });
+        Ok(())
+    }
+
+    /// Renews the lock records there are. A renewal that only failed is tried again at the next
+    /// beat, until the record is too old to start a step.
+    pub async fn renew(&self) {
+        tokio::join!(self.renewed(&self.refill), self.renewed(&self.claim));
+    }
+
+    async fn renewed(&self, record: &Record) {
+        let Some(lock) = record.lock.borrow().clone() else {
+            return;
+        };
+        let vars = [
+            ("LOCK_HOLDER", lock.holder.clone()),
+            ("LOCK_GENERATION", lock.generation.to_string()),
+            ("LOCK_TTL", LOCK_TTL.as_secs().to_string()),
+        ];
+        let (argv, limit) = self.argv(record, "handoff", "lock-renew", &vars);
+        let left = LOCK_TTL.saturating_sub(lock.sent.elapsed());
+        let sent = Instant::now();
+        let done = self
+            .runner
+            .run(&argv, limit.min(left).max(Duration::from_secs(1)))
+            .await
+            .unwrap_or_default();
+        if done.code == Some(0) {
+            if let Some(held) = &mut *record.lock.borrow_mut() {
+                held.sent = sent;
+            }
+        } else if done.stderr.contains("lock moved on") || done.stderr.contains("lock expired") {
+            record.lost.set(true);
+        } else {
+            tracing::warn!(
+                stderr = tail(&done.stderr),
+                "lock renewal failed; trying again"
+            );
+        }
+    }
+
+    /// Gives the records back. One that is not given back ends by itself.
+    pub async fn release(&self) {
+        tokio::join!(self.give(&self.refill), self.give(&self.claim));
+    }
+
+    async fn give(&self, record: &Record) {
+        let Some(lock) = record.lock.borrow().clone() else {
+            return;
+        };
+        let mut vars = vec![
+            ("LOCK_HOLDER", lock.holder),
+            ("LOCK_GENERATION", lock.generation.to_string()),
+        ];
+        if record.open.get() == 0 && !record.lost.get() {
+            vars.push(("LOCK_CLEAN", "1".into()));
+        }
+        // Not `None` before: a renewal under way must not find the record gone and call it lost.
+        let released = self.step_of(record, "handoff", "lock-release", &vars).await;
+        *record.lock.borrow_mut() = None;
+        if let Err(error) = released {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "the lock record was not released"
+            );
+        }
+    }
+
+    async fn object(&self, name: &str) -> anyhow::Result<String> {
+        self.step("handoff", "read-object", &[("OBJECT", name.into())])
+            .await
+    }
+
+    pub async fn inventory(&self) -> anyhow::Result<Inventory> {
+        let nonce = nonce()?;
+        self.step(
+            "bridge",
+            "batch-inventory",
+            &[("BATCH_NONCE", nonce.clone())],
+        )
+        .await?;
+        let name = format!(
+            "scheduler/plans/{}/inventory.json",
+            self.scope(&self.refill)
+        );
+        let inventory = Inventory::parse(&self.object(&name).await?, now())?;
+        ensure!(
+            inventory.nonce == nonce,
+            "the inventory is another reader's"
+        );
+        Ok(inventory)
+    }
+
+    pub async fn journals(&self) -> anyhow::Result<Journals> {
+        rules::journals(&self.step("handoff", "read-journals", &[]).await?)
+    }
+
+    /// Takes up to `count` pages from the queues. After a failure, [`Host::claimed`] may still
+    /// find what it took.
+    pub async fn claim(&self, nonce: &str, count: usize) -> anyhow::Result<()> {
+        let c = &self.settings.controller;
+        let mut vars = vec![
+            ("HANDOFF_MANIFEST", c.manifest.clone()),
+            ("CLAIM_NONCE", nonce.to_owned()),
+            ("CLAIM_MAX", count.to_string()),
+            ("CLAIM_QUEUES", c.claim_queues.join(",")),
+            ("CLAIM_LEASE_HOURS", c.lease_hours.to_string()),
+        ];
+        if let Some(languages) = &self.settings.languages {
+            vars.push(("CLAIM_LANGUAGES", languages.join(",")));
+        }
+        self.step_of(&self.claim, "handoff", "claim", &vars)
+            .await
+            .map(drop)
+    }
+
+    /// The claim step's summary, if it is the one of `nonce`.
+    pub async fn claimed(&self, nonce: &str) -> anyhow::Result<Option<Claimed>> {
+        // `null`: no claim step has run here yet.
+        let vars = [
+            ("OBJECT", "scheduler/claims.json".into()),
+            ("OBJECT_OPTIONAL", "1".into()),
+        ];
+        let text = self.step("handoff", "read-object", &vars).await?;
+        let claimed: Option<Claimed> =
+            serde_json::from_str(&text).context("in the claim summary")?;
+        ensure!(
+            claimed.as_ref().is_none_or(|c| c.schema_version == 1),
+            "an unknown kind of claim summary"
+        );
+        Ok(claimed.filter(|c| c.nonce == nonce))
+    }
+
+    pub async fn export(&self, vars: Vars<'_>) -> anyhow::Result<()> {
+        self.step("handoff", "export", vars).await.map(drop)
+    }
+
+    /// Submits the units of one step. The jobs that the host's checks refused are returned: they
+    /// have no workunit, and may be submitted again.
+    pub async fn submit(&self, units: &[&[String]]) -> anyhow::Result<NotSent> {
+        let vars = if units.iter().any(|unit| unit.len() > 1) {
+            let pin = self
+                .settings
+                .controller
+                .bundle_app_version
+                .context("no bundle_app_version")?;
+            vec![
+                (
+                    "JOB_UNITS",
+                    units
+                        .iter()
+                        .map(|unit| unit.join("+"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                ("BUNDLE_APP_VERSION", pin.to_string()),
+            ]
+        } else {
+            vec![("JOB_IDS", units.concat().join(","))]
+        };
+        let said = self.step("bridge", "submit-remote", &vars).await?;
+        Ok(NotSent::parse(&said))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::tests::{config, settings};
+
+    fn words(argv: &[String], key: &str) -> Vec<String> {
+        argv.iter()
+            .filter_map(|w| w.strip_prefix(&format!("{key}=")).map(str::to_owned))
+            .collect()
+    }
+
+    /// The tick's own argument builder, for the same steps and variables.
+    #[test]
+    fn the_steps_have_the_ticks_arguments() {
+        let s = settings(
+            &config(),
+            "--max-journals 120000 --step-lock-wait-secs 90 --plan-scope",
+        )
+        .unwrap();
+        let runner = Commands::new("/".into());
+        let host = Host::new(&runner, &s);
+        for record in [&host.refill, &host.claim] {
+            *record.lock.borrow_mut() = Some(Lock {
+                holder: "holder-1".into(),
+                generation: 4,
+                sent: Instant::now(),
+            });
+        }
+        let program = r#"
+import json, sys
+import batch_scheduler as b
+config = json.loads(sys.argv[1])
+b.MAX_JOBS = 120000
+t = object.__new__(b.Transport)
+t.config, t.onprem_steps = config, {"claim", "export"}
+t.plan_scope = t.local_lock = True
+t.refill_worker = False
+t.step_lock_wait_secs, t.lock_fence = 90, ("holder-1", 4)
+type(t).handoff_url = "/handoff-state"
+steps = json.loads(sys.argv[2])
+print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in steps]))
+"#;
+        let steps = [
+            ("handoff", "claim"),
+            ("handoff", "export"),
+            ("handoff", "read-object"),
+            ("handoff", "read-journals"),
+            ("handoff", "lock-acquire"),
+            ("handoff", "lock-renew"),
+            ("handoff", "lock-release"),
+            ("bridge", "batch-inventory"),
+            ("bridge", "submit-remote"),
+        ];
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/scripts");
+        let mut plan = config();
+        plan["plan"] = "plan-1-refill".into();
+        let out = std::process::Command::new("python3")
+            .args(["-c", program])
+            .arg(plan.to_string())
+            .arg(serde_json::to_string(&steps).unwrap())
+            .env("PYTHONPATH", scripts)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let tick: Vec<(Vec<String>, u64)> = serde_json::from_slice(&out.stdout).unwrap();
+        let sorted = |mut argv: Vec<String>| {
+            argv.sort();
+            argv
+        };
+        for ((target, step), (expected, limit)) in steps.into_iter().zip(tick) {
+            // The tick's callers name the hand-off address; here the builder does.
+            let (argv, ours) = host.argv(&host.refill, target, step, &[("A", "1".into())]);
+            let mut expected = expected;
+            if target == "bridge" {
+                expected.extend(["--var".into(), format!("HANDOFF_URL={HANDOFF_URL}")]);
+            }
+            assert_eq!(ours.as_secs(), limit, "{step}");
+            assert_eq!(sorted(argv), sorted(expected), "{step}");
+        }
+        let (claim, _) = host.argv(&host.claim, "handoff", "claim", &[]);
+        assert_eq!(words(&claim, "PLAN_SCOPE"), ["plan-1-claim"]);
+        assert_eq!(words(&claim, "LOCK_PLAN"), ["plan-1-claim"]);
+    }
+
+    #[test]
+    fn a_submit_names_the_jobs_without_a_workunit() {
+        let [a, b, c] = ["a", "b", "c"].map(|x| x.repeat(64));
+        let said = format!("submitted {a}\nrefused {b}\nrefused something else\nexact-only {c}\n");
+        let expected = NotSent {
+            refused: vec![b],
+            settled: vec![c],
+        };
+        assert_eq!(NotSent::parse(&said), expected);
+        assert_eq!(NotSent::parse(""), NotSent::default());
+    }
+
+    /// One lost record stops the steps of both.
+    #[test]
+    fn both_lock_records_have_to_last() {
+        let s = settings(&config(), "").unwrap();
+        let runner = Commands::new("/".into());
+        for lost in [false, true] {
+            let host = Host::new(&runner, &s);
+            assert!(host.check().is_ok());
+            host.claim.lost.set(lost);
+            assert_eq!(host.check().is_err(), lost);
+        }
+    }
+
+    #[test]
+    fn only_a_refused_lock_says_that_nothing_ran() {
+        for text in [
+            "x\nerror: another bridge step still holds the lock after 90s\n",
+            "error: another bridge step is running on this host; try again",
+            "error: the controller lock is not this controller's; export not run\n",
+        ] {
+            assert!(nothing_ran(text), "{text}");
+        }
+        for text in ["", "error: the controller lock", "exit 255"] {
+            assert!(!nothing_ran(text), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_ends_at_its_limit() {
+        let run = |script: &str, ms| {
+            let argv = ["sh", "-c", script].map(String::from);
+            async move { runner_run(&argv, ms).await }
+        };
+        async fn runner_run(argv: &[String], ms: u64) -> Output {
+            Commands::new("/".into())
+                .run(argv, Duration::from_millis(ms))
+                .await
+                .unwrap()
+        }
+        let done = run("pwd; echo no >&2; exit 3", 5000).await;
+        assert_eq!(
+            (done.code, done.stdout.trim(), done.stderr.trim()),
+            (Some(3), "/", "no")
+        );
+        assert_eq!(run("sleep 5", 50).await.code, None);
+        // A failure as any other: nothing says for sure that nothing ran.
+        let gone = runner_run(&["/no/such/program".into()], 5000).await;
+        assert_eq!(gone.code, Some(127));
+    }
+
+    #[tokio::test]
+    async fn a_step_that_outlives_its_worker_keeps_its_locks() {
+        use crate::admission::Admission;
+        let dir = std::env::temp_dir().join(format!("usnm-outlives-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("admission.lock");
+        let take = async |secs| {
+            Admission::acquire(&path, true, Duration::from_secs(secs))
+                .await
+                .unwrap()
+        };
+        let runner = Commands::new(dir.clone());
+        let held = take(0).await.unwrap();
+        let open = || File::create(dir.join("tick.lock")).unwrap();
+        let ticks = open();
+        ticks.try_lock_shared().unwrap();
+        runner.keep(Some([held.share().unwrap(), ticks.try_clone().unwrap()]));
+        let script = "echo said; echo > started; while ! [ -e go ]; do sleep 0.05; done; \
+            echo said again; echo > ended";
+        let argv = ["sh", "-c", script].map(String::from);
+        let started = async {
+            while !dir.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            done = runner.run(&argv, Duration::from_secs(60)) => panic!("{done:?}"),
+            () = started => {}
+        }
+        // All that the worker had of the locks goes with it.
+        runner.keep(None);
+        drop(held);
+        drop(ticks);
+        assert!(take(0).await.is_none());
+        assert!(open().try_lock().is_err());
+        std::fs::write(dir.join("go"), "").unwrap();
+        assert!(take(30).await.is_some());
+        open().try_lock().unwrap();
+        assert!(dir.join("ended").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

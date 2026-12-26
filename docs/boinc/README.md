@@ -61,7 +61,9 @@ baselines and adapted models with `usnm_qwen`.
 - [Boundaries and monitoring](server/boundaries-and-monitoring.md): the public dataset-page counts, workbook query validation and the pilot's boundaries.
 - [The worker image](apps/worker-image.md): building and publishing the worker image, and the local synthetic demonstration.
 - [The server and the apps](server/server-and-apps.md): connecting a stock BOINC project, installing app versions and plan classes, and moving the project share.
+- [Bundle input cleanup](server/bundle-input-cleanup.md): what reads the joined scan copies of OCR bundles in `download/`, and how an operator finds and deletes the ones nothing needs.
 - [Feeder-only refresh](server/feeder-refresh.md): when and how to restart only the feeder so its `--allapps` slot allocation matches the app registry, with the readbacks, retry limit and rollback (#1462).
+- [Checks before a job is sent](server/job-gate.md): the exporter build on each job, the refusal of untested kinds of job, and the recall command.
 - [The bridge steps](server/bridge-steps.md): starting a bridge step, registering the apps, two October 2026 campaign records, and running the server and maintainer on different hosts.
 - [The scan-cache hand-off](server/scan-cache-handoff.md): getting one page from the scan cache to the BOINC server, with the infrastructure, the runbook, the scan fetcher's identity and the quality wave's page JPEG cache.
 - [Allocation, recovery and acceptance](server/allocation-and-recovery.md): how a cohort is allocated, how to recover failed work, and the live acceptance exercise.

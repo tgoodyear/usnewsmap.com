@@ -1,0 +1,835 @@
+//! A plan's limits, from the files the Python tick reads: its configuration (JSON), its flags and
+//! its state. The worker refuses a plan with a setting it does not follow.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::{bail, ensure, Context};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// Kept out of the plan's digest, as the tick has it (`UNALLOCATED`).
+const UNALLOCATED: [&str; 11] = [
+    "gold_onboarding",
+    "native_hosts",
+    "native_spot_check",
+    "spot_check",
+    "pages_per_host_max",
+    "page_deadline_secs",
+    "scan_stage",
+    "retire_settled",
+    "reread_list",
+    "reread_pages",
+    "unit_pages_now",
+];
+/// Settings for work only the tick knows how to refill.
+const TICK_ONLY: [&str; 5] = [
+    "native_hosts",
+    "cohort",
+    "cohorts",
+    "reread_list",
+    "reread_list_sha256",
+];
+/// The tick's most journals, unless `--max-journals` says otherwise, and the most it takes.
+const DEFAULT_MAX_JOURNALS: i64 = 10_000;
+const MAX_JOURNALS_CEILING: i64 = 150_000;
+/// The feeder's slots: every app's work stays under it unless `--global-hard-cap` raises it.
+const FEEDER_SLOTS: i64 = 4096;
+const MAX_GLOBAL_PENDING: i64 = 100_000;
+const DEFAULT_MAX_GLOBAL_PENDING: i64 = 1000;
+const MAX_TICK_PAGES: i64 = 6000;
+/// The longest a host step waits for the step lock.
+const MAX_STEP_LOCK_WAIT_SECS: u64 = 1200;
+/// New hosts that one gold run takes units for, unless its scope says otherwise.
+const GOLD_MAX_HOSTS: i64 = 10;
+
+/// The plan's configuration, as far as a refill needs it. The tick checks the rest.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Controller {
+    schema_version: u32,
+    source: Option<String>,
+    pub plan: String,
+    pub env: String,
+    pub account: String,
+    pub image: String,
+    pub manifest: String,
+    pub scans_root: String,
+    pub manifests_root: String,
+    #[serde(default = "ocr_app")]
+    pub app: String,
+    batch_size: i64,
+    max_pending: i64,
+    pages_per_host: i64,
+    low_watermark: Option<i64>,
+    high_watermark: Option<i64>,
+    max_global_pending: Option<i64>,
+    pub page_deadline_secs: Option<i64>,
+    pub push_command: Vec<String>,
+    pub step_command: Vec<String>,
+    pub scan_stage: Option<String>,
+    #[serde(default)]
+    pub column_cut: bool,
+    pub column_cut_app_version: Option<i64>,
+    #[serde(default)]
+    pages_per_unit: BTreeMap<String, usize>,
+    #[serde(default)]
+    unit_pages_now: BTreeMap<String, usize>,
+    pub bundle_app_version: Option<i64>,
+    pub claim_queues: Vec<String>,
+    pub lease_hours: i64,
+    claim_languages: Option<Vec<String>>,
+    server_status_url: Option<String>,
+    gold_onboarding: Option<Vec<GoldScope>>,
+}
+
+/// One scope of the gold onboarding, which stays the tick's.
+#[derive(Clone, Debug, Deserialize)]
+struct GoldScope {
+    max_hosts: Option<i64>,
+}
+
+fn ocr_app() -> String {
+    "usnm_ocr".into()
+}
+
+/// Where the tick reads BOINC's own counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Nowhere: its limits go by the inventory alone.
+    Unread,
+    Url(String),
+    /// A copy of the status page on the controller's disk.
+    File,
+}
+
+/// The configuration and the flags together: what one refill goes by.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub controller: Controller,
+    /// What the tick's state says the configuration was when the plan began.
+    pub digest: String,
+    pub status: Status,
+    pub max_journals: i64,
+    pub journal_high: i64,
+    pub journal_low: i64,
+    pub refill_cap: i64,
+    explicit_low: Option<i64>,
+    explicit_high: Option<i64>,
+    explicit_global: Option<i64>,
+    pub other_app_budget: Option<i64>,
+    pub hard_cap: Option<i64>,
+    pub refill_when_empty: bool,
+    pub refill_under: i64,
+    pub refill_first_under: Option<i64>,
+    pub languages: Option<Vec<String>>,
+    pub export_together: bool,
+    pub skip_truncated: bool,
+    pub siblings: Vec<PathBuf>,
+    pub step_lock_wait_secs: Option<u64>,
+    /// `--refill-worker`: the file the tick reads the worker's claims from.
+    pub handover: PathBuf,
+    /// `--drain`: nothing new.
+    pub drain: bool,
+}
+
+fn whole(flags: &BTreeMap<String, Vec<String>>, name: &str) -> anyhow::Result<Option<i64>> {
+    let Some(values) = flags.get(name) else {
+        return Ok(None);
+    };
+    let value: i64 = values
+        .last()
+        .and_then(|v| v.parse().ok())
+        .with_context(|| format!("{name} takes a whole number"))?;
+    ensure!(value >= 0, "{name} is not negative");
+    Ok(Some(value))
+}
+
+/// The flags file: words between blanks, `#` comment lines, and `@` lines for the timer. An
+/// unknown flag is refused: it may be a limit.
+fn flags(text: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+    const SWITCHES: [&str; 14] = [
+        "--drain",
+        "--gold-refill-when-empty",
+        "--backlog-refill-when-empty",
+        "--batch-submit",
+        "--batch-spool-out",
+        "--batch-collect",
+        "--dead-letter-failed",
+        "--skip-truncated-scans",
+        "--batch-export",
+        "--export-together",
+        "--rest-journals",
+        "--local-lock",
+        "--ssh-reads",
+        "--plan-scope",
+    ];
+    const VALUED: [&str; 30] = [
+        "--low-watermark",
+        "--high-watermark",
+        "--max-global-pending",
+        "--refill-cap",
+        "--backlog-refill-under",
+        "--refill-first-under",
+        "--collect-budget-secs",
+        "--journal-high-mark",
+        "--journal-low-mark",
+        "--max-journals",
+        "--other-app-budget",
+        "--global-hard-cap",
+        "--server-status-url",
+        "--server-status-file",
+        "--collect-parallel",
+        "--collect-group-jobs",
+        "--check-state-dir",
+        "--archive-dir",
+        "--claim-language",
+        "--skip-claim-language",
+        "--release-native-spot-hold",
+        "--release-native-spot-page",
+        "--release-container-spot-hold",
+        "--note",
+        "--step-lock-wait-secs",
+        "--admission-wait-secs",
+        "--admission-priority-plan",
+        "--admission-lock",
+        "--onprem-handoff",
+        "--refill-worker",
+    ];
+    let mut words = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with(['#', '@']))
+        .flat_map(str::split_whitespace);
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    while let Some(word) = words.next() {
+        let (name, given) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (word, None),
+        };
+        let entry = found.entry(name.to_owned()).or_default();
+        if VALUED.contains(&name) {
+            let value = given.or_else(|| words.next().map(str::to_owned));
+            entry.push(value.with_context(|| format!("{name} has no value"))?);
+        } else {
+            ensure!(
+                SWITCHES.contains(&name) && given.is_none(),
+                "the worker does not know the flag {name}"
+            );
+        }
+    }
+    Ok(found)
+}
+
+/// `json.dumps(value, sort_keys=True)`: the text the tick's digest is of.
+fn python_dumps(value: &Value, out: &mut String) -> anyhow::Result<()> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            ensure!(!n.is_f64(), "a fraction in the configuration");
+            out.push_str(&n.to_string());
+        }
+        Value::String(s) => python_string(s, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                python_dumps(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            // Python sorts by code point, and so does str.
+            let sorted: BTreeMap<_, _> = map.iter().collect();
+            out.push('{');
+            for (i, (key, item)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                python_string(key, out);
+                out.push_str(": ");
+                python_dumps(item, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn python_string(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// The sha256 the tick keeps in its state as `config_sha256`.
+fn digest(config: &Value) -> anyhow::Result<String> {
+    let mut allocation = config
+        .as_object()
+        .context("the configuration is not an object")?
+        .clone();
+    allocation.retain(|key, _| !UNALLOCATED.contains(&key.as_str()));
+    // A queue plan's pages come from its claims.
+    allocation.insert("pages".into(), Value::Array(vec![]));
+    let mut text = String::new();
+    python_dumps(&Value::Object(allocation), &mut text)?;
+    Ok(hex(&Sha256::digest(text.as_bytes())))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Letters and digits and what the names in a step's variables use: never a comma or a blank.
+fn word(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+}
+
+impl Settings {
+    pub fn parse(plan: &str, app: &str, config: &str, flag_text: &str) -> anyhow::Result<Self> {
+        let value: Value = serde_json::from_str(config).context("in the plan's configuration")?;
+        for key in TICK_ONLY {
+            ensure!(
+                value.get(key).is_none_or(Value::is_null),
+                "a plan with {key} is refilled by the tick only"
+            );
+        }
+        let controller: Controller =
+            serde_json::from_value(value.clone()).context("in the plan's configuration")?;
+        let c = &controller;
+        ensure!(
+            c.schema_version == 1 && c.source.as_deref() == Some("queue"),
+            "only a plan fed from the queue is refilled by the worker"
+        );
+        ensure!(
+            c.plan == plan && c.app == app,
+            "the configuration is of plan {} and app {}",
+            c.plan,
+            c.app
+        );
+        ensure!(
+            c.app != "usnm_surya",
+            "the worker refills container OCR only"
+        );
+        ensure!(
+            [
+                &c.env,
+                &c.account,
+                &c.image,
+                &c.manifest,
+                &c.scans_root,
+                &c.manifests_root
+            ]
+            .into_iter()
+            .all(|v| word(v))
+                && !c.claim_queues.is_empty()
+                && c.claim_queues.iter().all(|v| word(v))
+                && !c.push_command.is_empty()
+                && !c.step_command.is_empty(),
+            "the plan's configuration has an empty or odd value"
+        );
+        ensure!(
+            (1..=MAX_TICK_PAGES).contains(&c.batch_size)
+                && c.max_pending >= 0
+                && c.pages_per_host >= 0
+                // A claim that ends within the hour is not exported.
+                && (2..=168).contains(&c.lease_hours),
+            "the plan's configuration has a limit out of range"
+        );
+        ensure!(
+            c.gold_onboarding
+                .iter()
+                .flatten()
+                .all(|scope| scope.max_hosts.is_none_or(|n| (1..=100).contains(&n))),
+            "gold_onboarding max_hosts is 1 to 100"
+        );
+        let units = c.pages_per_unit.values().chain(c.unit_pages_now.values());
+        let largest = units.copied().max().unwrap_or(1);
+        ensure!(
+            c.pages_per_unit
+                .values()
+                .chain(c.unit_pages_now.values())
+                .all(|n| (1..=32).contains(n))
+                && (largest == 1 || c.bundle_app_version.is_some()),
+            "pages per unit are 1 to 32, with bundle_app_version above 1"
+        );
+        ensure!(
+            !c.column_cut || c.column_cut_app_version.is_some(),
+            "column_cut needs column_cut_app_version"
+        );
+
+        let flags = flags(flag_text)?;
+        let has = |name: &str| flags.contains_key(name);
+        let values = |name: &str| flags.get(name).cloned().unwrap_or_default();
+        for needed in [
+            "--batch-export",
+            "--batch-submit",
+            "--ssh-reads",
+            "--local-lock",
+            "--refill-worker",
+        ] {
+            ensure!(has(needed), "the tick's flags have no {needed}");
+        }
+        for step in ["claim", "export"] {
+            ensure!(
+                values("--onprem-handoff").iter().any(|v| v == step),
+                "the tick's flags have no --onprem-handoff {step}"
+            );
+        }
+        // In the tick's own order.
+        let status = if has("--server-status-file") {
+            Status::File
+        } else {
+            values("--server-status-url")
+                .pop()
+                .or_else(|| c.server_status_url.clone())
+                .map_or(Status::Unread, Status::Url)
+        };
+        let max_journals = whole(&flags, "--max-journals")?.unwrap_or(DEFAULT_MAX_JOURNALS);
+        ensure!(
+            (1..=MAX_JOURNALS_CEILING).contains(&max_journals),
+            "--max-journals is out of range"
+        );
+        let journal_high = whole(&flags, "--journal-high-mark")?.unwrap_or(max_journals * 90 / 100);
+        let journal_low = whole(&flags, "--journal-low-mark")?
+            .unwrap_or((max_journals * 85 / 100).min(journal_high - 1));
+        ensure!(
+            0 < journal_low && journal_low < journal_high && journal_high <= max_journals,
+            "the journal marks are out of order"
+        );
+        let refill_cap = whole(&flags, "--refill-cap")?.unwrap_or(c.batch_size);
+        ensure!(
+            (2..=MAX_TICK_PAGES).contains(&refill_cap),
+            "--refill-cap is out of range: the worker needs room for two pages, one of them for a refused job"
+        );
+        let explicit_global = whole(&flags, "--max-global-pending")?.or(c.max_global_pending);
+        let explicit_high = whole(&flags, "--high-watermark")?.or(c.high_watermark);
+        let explicit_low = whole(&flags, "--low-watermark")?.or(c.low_watermark);
+        ensure!(
+            explicit_low
+                .is_none_or(|low| (0..=explicit_high.unwrap_or(c.max_pending)).contains(&low)),
+            "the low mark is out of range"
+        );
+        let other_app_budget = whole(&flags, "--other-app-budget")?;
+        // Without any of these the tick counts every app's work against the plan's high mark.
+        ensure!(
+            status != Status::Unread
+                || [explicit_low, explicit_high, explicit_global, other_app_budget]
+                    .iter()
+                    .any(Option::is_some),
+            "a plan without --server-status-url, a mark or a global cap is refilled by the tick only"
+        );
+        let hard = whole(&flags, "--global-hard-cap")?;
+        ensure!(
+            hard.is_none() || other_app_budget.is_some(),
+            "--global-hard-cap needs --other-app-budget"
+        );
+        let hard_cap = other_app_budget.map(|_| hard.unwrap_or(FEEDER_SLOTS));
+        if let (Some(budget), Some(hard)) = (other_app_budget, hard_cap) {
+            ensure!(
+                (FEEDER_SLOTS..=MAX_GLOBAL_PENDING).contains(&hard)
+                    && explicit_global.is_some_and(|cap| budget < cap.min(hard)),
+                "--other-app-budget and the global caps don't fit together"
+            );
+        }
+        ensure!(
+            explicit_global.is_none_or(|cap| cap <= MAX_GLOBAL_PENDING),
+            "--max-global-pending is out of range"
+        );
+        let step_lock_wait_secs = whole(&flags, "--step-lock-wait-secs")?.map(i64::unsigned_abs);
+        ensure!(
+            step_lock_wait_secs.is_none_or(|secs| secs <= MAX_STEP_LOCK_WAIT_SECS),
+            "--step-lock-wait-secs is out of range"
+        );
+        let mut siblings = Vec::new();
+        for path in values("--check-state-dir") {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                bail!("--check-state-dir is not absolute");
+            }
+            siblings.push(path);
+        }
+        let skipped = values("--skip-claim-language");
+        let languages = controller.claim_languages.as_ref().map(|own| {
+            let mut all = own.clone();
+            for more in values("--claim-language") {
+                if !all.contains(&more) {
+                    all.push(more);
+                }
+            }
+            all.retain(|language| !skipped.contains(language));
+            all
+        });
+        ensure!(
+            languages
+                .as_ref()
+                .is_none_or(|all| !all.is_empty() && all.iter().all(|l| word(l))),
+            "no language is left to claim"
+        );
+        ensure!(
+            languages.is_some() || (skipped.is_empty() && values("--claim-language").is_empty()),
+            "claim languages need claim_languages in the configuration"
+        );
+        Ok(Self {
+            digest: digest(&value)?,
+            status,
+            max_journals,
+            journal_high,
+            journal_low,
+            refill_cap,
+            explicit_low,
+            explicit_high,
+            explicit_global,
+            other_app_budget,
+            hard_cap,
+            refill_when_empty: has("--backlog-refill-when-empty"),
+            refill_under: whole(&flags, "--backlog-refill-under")?.unwrap_or(0),
+            refill_first_under: whole(&flags, "--refill-first-under")?,
+            languages,
+            export_together: has("--export-together"),
+            skip_truncated: has("--skip-truncated-scans"),
+            siblings,
+            step_lock_wait_secs,
+            handover: values("--refill-worker")
+                .pop()
+                .context("no --refill-worker")?
+                .into(),
+            drain: has("--drain"),
+            controller,
+        })
+    }
+
+    /// The most of the plan's pages in flight, for this many active computers.
+    pub fn high(&self, active_hosts: i64) -> i64 {
+        if active_hosts <= 0 {
+            return 0;
+        }
+        self.explicit_high.unwrap_or_else(|| {
+            self.controller
+                .max_pending
+                .min(active_hosts.saturating_mul(self.controller.pages_per_host))
+        })
+    }
+
+    /// A refill begins at this many pages in flight or fewer, and goes on to `high`.
+    pub fn low(&self, high: i64) -> i64 {
+        self.explicit_low.map_or(high / 2, |low| low.min(high))
+    }
+
+    /// The most in flight for every plan together.
+    pub fn global_cap(&self, high: i64) -> i64 {
+        self.explicit_global.unwrap_or_else(|| {
+            DEFAULT_MAX_GLOBAL_PENDING
+                .max(high)
+                .max(self.controller.max_pending)
+        })
+    }
+
+    /// Room under the global caps that the worker leaves free for the tick's gold units. The tick
+    /// issues none at a full cap, and a worker that refills all the time would keep it full.
+    pub fn gold_room(&self) -> i64 {
+        self.controller
+            .gold_onboarding
+            .iter()
+            .flatten()
+            .map(|scope| scope.max_hosts.unwrap_or(GOLD_MAX_HOSTS))
+            .sum()
+    }
+
+    /// Pages in one unit from a queue. `unit_pages_now` goes before what the plan began with.
+    pub fn unit_pages(&self, queue: &str) -> usize {
+        let c = &self.controller;
+        c.unit_pages_now
+            .get(queue)
+            .or_else(|| c.pages_per_unit.get(queue))
+            .copied()
+            .unwrap_or(1)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) const FLAGS: &str =
+        "# the plan's flags\n@kind main\n--batch-export --batch-submit\n\
+        --ssh-reads --local-lock --onprem-handoff claim --onprem-handoff export\n\
+        --refill-worker /var/lib/handover/plan-1.json --max-global-pending 5000\n";
+
+    pub(crate) fn config() -> Value {
+        serde_json::json!({
+            "schema_version": 1, "source": "queue", "plan": "plan-1", "env": "test",
+            "account": "acct", "image": format!("sha256:{}", "a".repeat(64)),
+            "manifest": "scan-manifest.jsonl", "scans_root": "/scans", "manifests_root": "/manifests",
+            "batch_size": 100, "max_pending": 1000, "pages_per_host": 100,
+            "push_command": ["push"], "step_command": ["step"], "scan_stage": "/stage",
+            "claim_queues": ["ocr-bulk"], "lease_hours": 48,
+            "pages_per_unit": {"ocr-bulk": 2}, "unit_pages_now": {"ocr-bulk": 3},
+            "bundle_app_version": 7, "claim_languages": ["eng", "deu"], "note": "caf\u{e9} \u{1f600}\n",
+        })
+    }
+
+    pub(crate) fn settings(config: &Value, more: &str) -> anyhow::Result<Settings> {
+        Settings::parse(
+            "plan-1",
+            "usnm_ocr",
+            &config.to_string(),
+            &format!("{FLAGS}{more}"),
+        )
+    }
+
+    /// A plan as the main one is set up. The names and paths are invented.
+    pub(crate) fn main_config() -> Value {
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        serde_json::json!({
+            "schema_version": 1, "source": "queue", "plan": "plan-main", "env": "test",
+            "account": "acct", "image": digest("a"),
+            "manifest": "snapshots/1/manifest.parquet", "scans_root": "/scans",
+            "manifests_root": "/manifests", "batch_size": 500, "max_pending": 1000,
+            "pages_per_host": 100, "push_command": ["push"], "step_command": ["step"],
+            "scan_stage": "/stage", "claim_queues": ["ocr-priority", "ocr-bulk"],
+            "claim_languages": ["eng"], "lease_hours": 36, "retire_settled": "confirm",
+            "pages_per_unit": {"ocr-bulk": 10, "ocr-priority": 3},
+            "unit_pages_now": {"ocr-bulk": 32}, "bundle_app_version": 106,
+            "gold_onboarding": [{"campaign": "campaign-1", "engine_base": digest("b"),
+                "interval_minutes": 60, "language": "eng", "max_hosts": 10, "profile": "eng"}],
+        })
+    }
+
+    pub(crate) const MAIN_FLAGS: &str = "--global-hard-cap 25000 --max-global-pending 24000 \
+        --other-app-budget 2500 --low-watermark 90000 --high-watermark 100000 --refill-cap 6000 \
+        --rest-journals --batch-submit --batch-spool-out --batch-collect --collect-parallel 8 \
+        --onprem-handoff claim --onprem-handoff collect --onprem-handoff export \
+        --dead-letter-failed --check-state-dir /state/one --check-state-dir /state/two \
+        --check-state-dir /state/three --step-lock-wait-secs 1200 --local-lock --ssh-reads \
+        --gold-refill-when-empty --backlog-refill-when-empty --claim-language yid \
+        --claim-language ita --claim-language pol --claim-language spa --max-journals 150000 \
+        --backlog-refill-under 12000 --batch-export --export-together --admission-wait-secs 1800 \
+        --archive-dir /archive --skip-truncated-scans --collect-group-jobs 100 \
+        --refill-first-under 3000 --collect-budget-secs 1200\n\
+        --refill-worker /var/lib/handover/plan-main.json\n";
+
+    pub(crate) fn main_settings(config: &Value) -> anyhow::Result<Settings> {
+        Settings::parse("plan-main", "usnm_ocr", &config.to_string(), MAIN_FLAGS)
+    }
+
+    /// The digest of the configuration as the tick loads it.
+    fn ticks_digest(config: &Value) -> String {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        const LOAD: &str = "from pathlib import Path; import batch_scheduler as b; \
+            print(b.digest(b.load_config(Path('/dev/stdin'))))";
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/scripts");
+        let mut python = Command::new("python3")
+            .args(["-c", LOAD])
+            .env("PYTHONPATH", scripts)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = python.stdin.take().unwrap();
+        stdin.write_all(config.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = python.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// The tick loads the same configuration, and keeps the same digest of it.
+    #[test]
+    fn the_main_plan_is_followed() {
+        let config = main_config();
+        let s = main_settings(&config).unwrap();
+        assert_eq!(s.digest, ticks_digest(&config));
+        assert_eq!((s.high(5), s.low(100_000)), (100_000, 90_000));
+        assert_eq!((s.global_cap(100_000), s.hard_cap), (24_000, Some(25_000)));
+        assert_eq!((s.journal_high, s.journal_low), (135_000, 127_500));
+        assert_eq!((s.refill_cap, s.step_lock_wait_secs), (6000, Some(1200)));
+        assert_eq!(
+            (s.unit_pages("ocr-bulk"), s.unit_pages("ocr-priority")),
+            (32, 3)
+        );
+        assert_eq!(
+            s.languages.as_ref().unwrap(),
+            &["eng", "yid", "ita", "pol", "spa"]
+        );
+        assert_eq!(s.siblings.len(), 3);
+
+        // Gold onboarding may come and go within the plan's life.
+        for (gold, room) in [
+            (Value::Null, 0),
+            (serde_json::json!([]), 0),
+            (
+                serde_json::json!([{"language": "eng"}, {"max_hosts": 25}]),
+                35,
+            ),
+        ] {
+            let mut other = config.clone();
+            other["gold_onboarding"] = gold;
+            let other = main_settings(&other).unwrap();
+            assert_eq!((other.gold_room(), &other.digest), (room, &s.digest));
+        }
+        for gold in [
+            serde_json::json!({"max_hosts": 1}),
+            serde_json::json!([{"max_hosts": 0}]),
+            serde_json::json!([{"max_hosts": 101}]),
+        ] {
+            let mut other = config.clone();
+            other["gold_onboarding"] = gold.clone();
+            assert!(main_settings(&other).is_err(), "{gold}");
+        }
+    }
+
+    #[test]
+    fn the_flags_go_before_the_configuration() {
+        let s = settings(&config(), "").unwrap();
+        assert_eq!((s.high(0), s.high(3), s.high(99)), (0, 300, 1000));
+        assert_eq!((s.global_cap(300), s.refill_cap), (5000, 100));
+        assert_eq!((s.low(300), s.low(0)), (150, 0));
+        let low = settings(&config(), "--low-watermark 200").unwrap();
+        assert_eq!((low.low(300), low.low(100)), (200, 100));
+        assert_eq!((s.journal_high, s.journal_low), (9000, 8500));
+        assert_eq!(
+            (s.unit_pages("ocr-bulk"), s.unit_pages("ocr-priority")),
+            (3, 1)
+        );
+        let s = settings(
+            &config(),
+            "--high-watermark=2000 --refill-cap 50 --other-app-budget 100\n\
+             --max-journals 120000 --skip-claim-language deu --claim-language fra --drain",
+        )
+        .unwrap();
+        assert_eq!(
+            (s.high(3), s.refill_cap, s.hard_cap),
+            (2000, 50, Some(4096))
+        );
+        assert_eq!((s.journal_high, s.journal_low), (108_000, 102_000));
+        assert_eq!(s.languages.unwrap(), ["eng", "fra"]);
+        assert!(s.drain);
+    }
+
+    #[test]
+    fn the_counts_come_from_where_the_tick_reads_them() {
+        let url = |url: &str| Status::Url(url.into());
+        for (configured, flags, expected) in [
+            (None, "", Status::Unread),
+            (Some("https://a"), "", url("https://a")),
+            (
+                Some("https://a"),
+                "--server-status-url https://b",
+                url("https://b"),
+            ),
+            (
+                None,
+                "--server-status-url https://b --server-status-file /c",
+                Status::File,
+            ),
+        ] {
+            let mut config = config();
+            if let Some(configured) = configured {
+                config["server_status_url"] = configured.into();
+            }
+            assert_eq!(settings(&config, flags).unwrap().status, expected);
+        }
+    }
+
+    #[test]
+    fn a_plan_the_worker_does_not_follow_is_refused() {
+        for more in [
+            "--new-limit 3",
+            "--refill-cap",
+            "--refill-cap 0",
+            "--refill-cap 1",
+            "--global-hard-cap 5000",
+            "--other-app-budget 5000",
+            "--journal-high-mark 10 --journal-low-mark 10",
+            "--max-journals 150001",
+            "--claim-language x,y",
+            "--low-watermark 1001",
+            "--low-watermark 6 --high-watermark 5",
+            "--check-state-dir here",
+            "--step-lock-wait-secs 1201",
+        ] {
+            assert!(settings(&config(), more).is_err(), "{more}");
+        }
+        for (key, value) in [
+            ("source", serde_json::json!("pages")),
+            ("native_hosts", serde_json::json!({})),
+            ("cohort", serde_json::json!({"a": 1})),
+            ("cohorts", serde_json::json!({"a": {}})),
+            ("lease_hours", serde_json::json!(1)),
+            ("reread_list_sha256", serde_json::json!("x")),
+            ("plan", serde_json::json!("plan-2")),
+            ("app", serde_json::json!("other")),
+            ("bundle_app_version", Value::Null),
+            ("claim_queues", serde_json::json!([])),
+            ("column_cut", serde_json::json!(true)),
+        ] {
+            let mut config = config();
+            config[key] = value;
+            assert!(settings(&config, "").is_err(), "{key}");
+        }
+        for needed in [
+            "--batch-export",
+            "--local-lock",
+            "--onprem-handoff claim",
+            "--max-global-pending 5000",
+        ] {
+            let flags = FLAGS.replace(needed, "");
+            assert!(
+                Settings::parse("plan-1", "usnm_ocr", &config().to_string(), &flags).is_err(),
+                "{needed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_digest_is_the_ticks() {
+        let config = config();
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/scripts");
+        let out = std::process::Command::new("python3")
+            .args(["-c", "import json,sys; import batch_scheduler as b; c=json.loads(sys.argv[1]); c['pages']=[]; print(b.digest(c))"])
+            .arg(config.to_string())
+            .env("PYTHONPATH", scripts)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            digest(&config).unwrap(),
+            String::from_utf8(out.stdout).unwrap().trim()
+        );
+    }
+}

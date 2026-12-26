@@ -79,6 +79,7 @@ class Fake:
                                             {job_id for job_id, job in self.jobs.items()
                                              if job["stage"] == "submitted"}),
                     "jobs": copy.deepcopy(self.jobs)}
+        snapshot["existing_workunits"] = len(snapshot["existing_jobs"])
         if self.other_app:
             by_app = snapshot["pending_workunits_by_app"] = {"usnm_ocr": len(pending)}
             by_app[self.other_app] = by_app.get(self.other_app, 0) + self.other
@@ -774,6 +775,31 @@ class SchedulerTests(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.fake.jobs), 4)
         self.assertEqual(len({row["job"]["id"] for row in self.fake.rows}), 4)
+
+    def test_jobs_the_server_refused_are_submitted_last_and_the_oldest_refusal_first(self):
+        # docs/boinc/server/job-gate.md: a refused job stays reserved. Four of them at the front of
+        # the plan must not take every place of every tick.
+        self.config["pages"] = self.config["pages"][:5]
+        self.config.update(batch_size=1, max_pending=1)
+        self.fake.rows = [record(page["page"], n) for n, page in enumerate(self.config["pages"], 1)]
+        jobs = [row["job"]["id"] for row in self.fake.rows]
+        clock = iter(range(10, 60))
+
+        def submit(job_id):
+            self.fake.actions.append(("submit", job_id))
+            if job_id in jobs[:4]:
+                self.fake.jobs[job_id] = {"stage": "reserved", "spool": None,
+                                          "refused_at": f"2026-12-21T10:00:{next(clock)}+00:00"}
+            else:
+                self.fake.jobs[job_id] = {"stage": "published", "spool": None}
+                self.fake.rows[4]["stage"] = "published"
+
+        with patch.object(self.fake, "submit", submit):
+            for _ in range(7):
+                self.tick()
+        sent = [job for action, job in self.fake.actions if action == "submit"]
+        self.assertEqual(sent[:5], jobs)
+        self.assertEqual(sent[5:], jobs[:2])
 
     def test_uncertain_submission_never_resubmits_or_allocates(self):
         self.fake.crash_submit = True
@@ -2626,6 +2652,7 @@ class QueueFake(Fake):
         self.uncached = set()
         self.truncated = {}
         self.claimed = []
+        self.release_claims = []
         self.released = []
         self.pushes = []
 
@@ -2641,7 +2668,9 @@ class QueueFake(Fake):
         return (found, [base for base in bases if base in self.uncached],
                 {base: self.truncated[base] for base in bases if base in self.truncated})
 
-    def release(self, doc_ids):
+    def release(self, claims):
+        self.release_claims += claims
+        doc_ids = [doc_id for doc_id, _, _ in claims]
         self.actions.append(("release", sorted(doc_ids)))
         self.released += doc_ids
 
@@ -3347,6 +3376,169 @@ class NativePlanTests(unittest.TestCase):
         event = self.tick()
         self.assertEqual(self.native_submissions(), [])
         self.assertEqual(event["backpressure_reason"], "native_paused")
+
+    def test_a_submit_pause_clears_once_every_job_it_names_is_gone(self):
+        self.fake.refuse = {13}
+        self.tick()
+        paused = dict(self.state["native_paused"])
+        named = set(paused["jobs"])
+        self.assertTrue(named)
+        self.assertEqual(self.fake.jobs, {})
+        self.fake.refuse = set()
+        # One named job still has its hand-off journal: the pause stays.
+        rows = self.fake.rows
+        kept = [row for row in rows if row["job"]["id"] in named][:1]
+        self.assertTrue(kept)
+        rows[:] = [row for row in rows if row["job"]["id"] not in named] + kept
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        # The last one leaves too: nothing is left to reconcile, so the pause clears itself.
+        rows[:] = [row for row in rows if row["job"]["id"] not in named]
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(cleared["paused_at"], paused["at"])
+        self.assertIn("no job of the failed submission is left", cleared["message"])
+        self.assertTrue(self.state["native_pause_clears"][-1]["gone"])
+        self.assertNotIn("native_pause_submitted", self.state)
+
+    def test_a_submit_pause_waits_for_the_jobs_past_the_five_it_names(self):
+        self.config["pages_per_host"] = 24
+        self.fake.refuse = {13}
+        self.tick()
+        paused = self.state["native_paused"]
+        submitted = self.state["native_pause_submitted"]["jobs"]
+        self.assertEqual(paused["jobs"], submitted[:5])
+        self.assertEqual(paused["count"], len(submitted))
+        self.assertGreater(len(submitted), 5)
+        self.fake.refuse = set()
+        # The five are gone, a sixth still has its journal.
+        rows = self.fake.rows
+        rows[:] = [row for row in rows if row["job"]["id"] not in submitted[:5]]
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        # A pause recorded without the full list can't show that there was no sixth.
+        full = self.state.pop("native_pause_submitted")
+        rows[:] = [row for row in rows if row["job"]["id"] not in submitted]
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.state["native_pause_submitted"] = full
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_submit_pause_with_a_settled_collect_clears_in_the_same_tick(self):
+        self.fake.refuse = {13}
+        self.tick()
+        named = set(self.state["native_pause_submitted"]["jobs"])
+        self.fake.refuse = set()
+        # An earlier tick recorded a kept result beside the pause; it has since been settled.
+        self.state["native_paused"]["collect"] = {"at": 1, "cause": "collect", "jobs": ["x"]}
+        self.fake.rows[:] = [row for row in self.fake.rows if row["job"]["id"] not in named]
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        self.assertEqual(len([a for a in event["alerts"] if a["code"] == "native_pause_cleared"]), 1)
+
+    def test_a_submit_pause_stays_while_the_workunit_inventory_is_at_its_limit(self):
+        self.fake.refuse = {13}
+        self.tick()
+        named = set(self.state["native_paused"]["jobs"])
+        self.fake.refuse = set()
+        self.fake.rows[:] = [row for row in self.fake.rows if row["job"]["id"] not in named]
+        # Archived bundles with no journal fill the inventory: their ids are not listed, so the
+        # named jobs could be among them.
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "existing_jobs_limit": 10, "existing_workunits": 10}
+        event = self.tick()
+        self.assertIn("native_paused", self.state)
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.fake.inventory = inventory
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_submit_pause_stays_when_the_server_reports_no_workunit_count(self):
+        self.failed_submission_with_its_journals_gone()
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {k: v for k, v in inventory().items() if k != "existing_workunits"}
+        self.tick()
+        self.assertIn("native_paused", self.state)
+        self.fake.inventory = lambda: {**inventory(), "existing_workunits": 0}
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_page_whose_scan_is_gone_after_a_submit_pause_is_given_back(self):
+        self.failed_submission_with_its_journals_gone()
+        exported, gone, export = [], [], self.fake.export
+        def without_one_scan(pages, job_ids=()):
+            gone[:] = [page["page"] for page in pages if page.get("restage")][:1]
+            self.fake.export_gone = set(gone)
+            pages = [page for page in pages if page["page"] not in gone]
+            exported.extend(page["page"] for page in pages)
+            return export(pages, job_ids)
+        self.fake.export = without_one_scan
+        self.tick()
+        self.assertEqual(len(gone), 1)
+        # The others are exported in the same tick; this one's message goes back to the queue.
+        self.assertTrue(exported)
+        self.assertNotIn(gone[0], self.state["claims"])
+        self.assertNotIn(gone[0], self.state["selected"])
+        self.assertTrue([a for a in self.fake.actions if a[0] == "release"])
+
+    def failed_submission_with_its_journals_gone(self):
+        self.fake.refuse = {13}
+        self.tick()
+        self.fake.refuse = set()
+        named = self.state["native_pause_submitted"]["jobs"]
+        self.fake.rows[:] = [row for row in self.fake.rows if row["job"]["id"] not in named]
+        return named
+
+    def test_a_submit_pause_stays_while_the_server_holds_one_of_its_jobs(self):
+        named = self.failed_submission_with_its_journals_gone()
+        inventory = self.fake.inventory
+        for what, held in (("workunit", {"existing_jobs": [named[0]], "existing_workunits": 1}),
+                           ("bridge journal", {"jobs": {named[0]: {"stage": "reserved", "spool": None}}})):
+            with self.subTest(what):
+                self.fake.inventory = lambda held=held: {**inventory(), **held}
+                self.tick()
+                self.assertIn("native_paused", self.state)
+        self.fake.inventory = inventory
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_submit_pause_without_its_full_list_clears_only_if_it_names_fewer_than_five(self):
+        named = self.failed_submission_with_its_journals_gone()
+        paused = dict(self.state["native_paused"])
+        # The list is missing, or is an earlier pause's.
+        for submitted in (None, {"at": paused["at"] - 1, "jobs": named}):
+            for count, clears in ((5, False), (4, True), (0, False)):
+                with self.subTest(submitted=bool(submitted), count=count):
+                    state = {"native_paused": {**paused, "jobs": [f"{n:x}" * 64 for n in range(10, 10 + count)]}}
+                    if submitted:
+                        state["native_pause_submitted"] = submitted
+                    self.state = state
+                    self.fake.rows.clear()
+                    self.tick()
+                    self.assertEqual("native_paused" not in self.state, clears)
+
+    def test_a_submit_pause_rereads_the_journals_only_when_it_could_clear(self):
+        self.fake.refuse = {13}
+        self.tick()
+        self.fake.refuse = set()
+        reads, records = [], self.fake.records
+        self.fake.records = lambda: reads.append(1) or records()
+        self.tick()
+        self.assertIn("native_paused", self.state)
+        self.assertEqual(len(reads), 1)
+
+    def test_pages_left_by_a_cleared_submit_pause_have_their_scans_pushed_again(self):
+        self.failed_submission_with_its_journals_gone()
+        exported, export = [], self.fake.export
+        self.fake.export = lambda pages, job_ids=(): exported.extend(pages) or export(pages, job_ids)
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+        self.assertTrue(exported)
+        left = [page for page in exported if page.get("restage")]
+        self.assertEqual(len(left), 4)
 
     def lock_timeout_on_submit(self, created=()):
         """The next submission fails as onprem-step.sh does when the lock stays held; `created`
@@ -4996,9 +5188,30 @@ class QueueModeTests(unittest.TestCase):
         self.assertTrue(self.state["claims"]["sn12345678/1900-01-01/ed-1/seq-1"]["release"])
         self.fake.release = original
         self.fake.uncached = set()
+        claim = self.state["claims"]["sn12345678/1900-01-01/ed-1/seq-1"]
+        claim["claimed_at"] = "2026-10-20T00:00:00Z"
         self.tick()
         self.assertEqual(self.fake.released, ["sn12345678_1900-01-01_ed-1_seq-1"])
+        # Named by claim, so another plan's claim of the page since is left alone (#2667).
+        self.assertEqual(self.fake.release_claims,
+                         [("sn12345678_1900-01-01_ed-1_seq-1", f"{1:064x}", "2026-10-20T00:00:00Z")])
         self.assertNotIn("sn12345678/1900-01-01/ed-1/seq-1", self.state["claims"])
+
+    def test_a_lost_claim_is_dropped_without_a_release(self):
+        # #2667: it may carry the `claimed_at` of the plan that holds the page now.
+        lost, kept = (f"sn12345678/1900-01-01/ed-1/seq-{n}" for n in (1, 2))
+        self.fake.uncached = {f"keep/test_batch/sn12345678/1900-01-01/1/{n}" for n in (1, 2)}
+        original = self.fake.release
+        self.fake.release = lambda ids: (_ for _ in ()).throw(RuntimeError("release failed"))
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            self.tick()
+        self.fake.release = original
+        self.fake.uncached = set()
+        self.state["claims"][lost]["lease_lost"] = {"at": int(NOW), "why": "claimed_elsewhere"}
+        self.tick()
+        self.assertEqual(self.fake.released, [kept.replace("/", "_")])
+        self.assertNotIn(lost, self.state["claims"])
+        self.assertNotIn(kept, self.state["claims"])
 
     def test_a_page_whose_jp2_loc_holds_cut_short_is_dead_lettered_never_exported(self):
         # #1457: the push names it (--skip-truncated); it is listed for LoC and another page
@@ -8011,7 +8224,7 @@ class QueueTransportTests(unittest.TestCase):
         transport = batch.Transport(cfg, Path("."))
         with patch.object(transport, "run", return_value="") as run:
             transport.step("handoff", "collect", JOB_IDS="a" * 64)
-            transport.release(["a_b"])
+            transport.release([("a_b", None, None)])
         for call in run.call_args_list:
             argv = call.args[0]
             self.assertEqual(argv[:2], ["bash", str(batch.REPO / "boinc/scripts/start-boinc-bridge.sh")])
@@ -8111,6 +8324,32 @@ class QueueTransportTests(unittest.TestCase):
                 patch.object(t, "step") as step:
             with self.assertRaisesRegex(ValueError, "gone from the scan server"):
                 t.export(pages, [])
+            step.assert_not_called()
+
+    def test_export_restages_a_page_left_by_a_cleared_submit_pause(self):
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "root@boinc.example", "--"]
+        cfg["scans_root"] = "/tank/ocr/scans"
+        t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+        base = "keep/dlc_aaa/sn1/1890-05-03/1/1"
+        page = {"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "pushed_to": "onprem",
+                "scan_base": base, "scan": f"/tank/ocr/scans/{base}.jp2", "restage": True}
+        with patch.object(t, "push_pages", return_value=({base: f"{base}.jp2"}, [], {})) as push, \
+                patch.object(t, "step"):
+            t.export([page], [])
+        push.assert_called_once_with([base])
+        # Its scan is gone: it is left out for the caller to give back, and the rest is exported.
+        other = {**page, "page": "sn1/1890-05-03/ed-1/seq-2", "scan_base": base[:-1] + "2",
+                 "scan": f"/tank/ocr/scans/{base[:-1]}2.jp2"}
+        del other["restage"]
+        with patch.object(t, "push_pages", return_value=({}, [base], {})), patch.object(t, "step") as step:
+            t.export([page, other], [])
+            self.assertEqual(t.export_gone, {page["page"]})
+            self.assertEqual(step.call_args.kwargs["HANDOFF_SCANS"], f"{base[:-1]}2.jp2")
+            # One with a job on record still waits for an operator.
+            step.reset_mock()
+            with self.assertRaisesRegex(ValueError, "gone from the scan server"):
+                t.export([{**page, "supersedes": "a" * 64}, other], [])
             step.assert_not_called()
 
     def stale_export_fixture(self, skip_truncated):
@@ -8591,10 +8830,12 @@ class QueueTransportTests(unittest.TestCase):
 
     def test_release_step(self):
         with patch.object(self.transport, "run", return_value="") as run:
-            self.transport.release(["a_b", "c_d"])
+            # A claim recorded without its message, or without `claimed_at`, is still released.
+            self.transport.release([("a_b", None, "2026-12-25T01:02:03Z"), ("c_d", "d" * 64, None),
+                                    ("e_f", "e" * 64, "2026-12-25T01:02:03Z")])
         argv = run.call_args.args[0]
         self.assertIn("release", argv)
-        self.assertIn("HANDOFF_DOCS=a_b,c_d", argv)
+        self.assertIn(f"HANDOFF_DOCS=a_b,c_d:{'d' * 64},e_f:{'e' * 64}:2026-12-25T01:02:03Z", argv)
 
 
 def status_xml(ocr_unsent=0, ocr_in_progress=0, qwen_unsent=456, quality_unsent=24,
@@ -9931,7 +10172,7 @@ class StepChunkingTests(unittest.TestCase):
 
     def test_release_and_push_split_into_steps_of_100(self):
         t = batch.Transport(queue_config(), Path("."))
-        sent = self.steps(t, lambda: t.release([f"doc{i}" for i in range(230)]))
+        sent = self.steps(t, lambda: t.release([(f"doc{i}", "a" * 64, None) for i in range(230)]))
         self.assertEqual([len(v["HANDOFF_DOCS"].split(",")) for _, _, v in sent], [100, 100, 30])
         bases = [f"keep/b/sn{i:08d}/1900-01-01/1/{i}" for i in range(210)]
         calls = []
@@ -10462,6 +10703,243 @@ class SideBySidePlanTests(unittest.TestCase):
         event, view = self.admitted_after(change, before, max_global_pending=2, other_app_budget=0)
         self.assertEqual([a for a in view.actions if a[0] in ("export", "submit")], [])
 
+
+
+class RefillWorkerTests(unittest.TestCase):
+    """--refill-worker: usnm-controller claims, exports and submits for the plan, and the tick does
+    the rest."""
+
+    class Admitted:
+        waited = 0.0
+
+        def acquire(self):
+            return True
+
+        def release(self):
+            pass
+
+    def setUp(self):
+        self.config = queue_config()
+        self.state = {"plan": "batch-test"}
+        self.saved = []
+        self.fake = QueueFake([message(number) for number in range(5, 8)])
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory)
+        self.directory = directory
+        self.file = directory / "batch-test.json"
+        self.entries = []
+
+    def add(self, **entry):
+        self.entries.append({"seq": len(self.entries) + 1, "entry": {
+            "message": None, "item": None, "scan": None, "release": False, "source_truncated": None, **entry}})
+        self.write()
+
+    def write(self, **changed):
+        self.file.write_text(json.dumps({"schema_version": 1, "plan": "batch-test", "entries": self.entries,
+                                         **changed}))
+
+    def claim(self, item, **scan):
+        self.add(page=item["page"], message=item["message_sha256"], item=item)
+        if scan:
+            self.add(page=item["page"], message=item["message_sha256"], **scan)
+
+    def worker_job(self, number, stage="submitted"):
+        """The worker claims a page, exports it and has got as far as `stage` with its submit."""
+        item = message(number)
+        self.claim(item, scan=f"/tank/ocr/scans/{item['scan']}.jp2")
+        self.fake.rows.append(record(item["page"], number))
+        if stage is not None:
+            self.fake.jobs[f"{number:064x}"] = {"stage": stage, "spool": None}
+        return item["page"]
+
+    def tick(self, worker=True, **kwargs):
+        return batch.tick(self.config, self.state, self.fake,
+                          lambda: self.saved.append(copy.deepcopy(self.state)), NOW, admission=self.Admitted(),
+                          **({"refill_worker": self.file} if worker else {}), **kwargs)
+
+    def did(self, *names):
+        return [action for action in self.fake.actions if action[0] in names]
+
+    def test_the_tick_takes_the_claims_over_and_refills_nothing(self):
+        page = self.worker_job(1)
+        waiting = message(2)
+        self.claim(waiting)
+        self.tick()
+        self.assertEqual(self.did("claim", "export", "submit"), [])
+        self.assertEqual(sorted(self.state["claims"]), sorted([page, waiting["page"]]))
+        claim = self.state["claims"][page]
+        self.assertEqual((claim["scan"], claim["message"]),
+                         (f"/tank/ocr/scans/{message(1)['scan']}.jp2", message(1)["message_sha256"]))
+        self.assertIsNone(self.state["claims"][waiting["page"]].get("scan"))
+        self.assertEqual((self.state["refill_worker_seq"], self.state["refill_worker_file"]), (3, str(self.file)))
+        # The rest stays the tick's.
+        self.fake.jobs[f"{1:064x}"]["spool"] = "/project/usnmocr/results/batch1"
+        self.tick()
+        self.assertTrue(self.did("collect"))
+
+    def test_no_file_yet_and_a_dry_queue_are_an_empty_hand_over(self):
+        self.tick()
+        self.assertEqual(self.did("claim", "export", "submit"), [])
+        self.assertEqual(self.state["refill_worker_seq"], 0)
+
+    def test_the_scans_the_worker_did_not_get_are_settled(self):
+        gone, short = message(1), message(2)
+        self.claim(gone, release=True)
+        self.claim(short, source_truncated="ends early")
+        self.tick()
+        self.assertEqual(self.fake.released, [gone["doc_id"]])
+        self.assertTrue(self.did("dead-letter-truncated"))
+        self.assertEqual(self.state["claims"], {})
+        self.assertIn(short["page"], self.state["source_truncated"])
+        # The entries stay in the file until the worker sees the number: they are not taken again.
+        self.tick()
+        self.assertEqual((self.state["claims"], len(self.fake.released)), ({}, 1))
+
+    def test_a_tick_killed_before_it_saved_the_number_takes_the_same_entries_again(self):
+        page = self.worker_job(1)
+        self.tick()
+        before = copy.deepcopy(self.state)
+        self.state["refill_worker_seq"] = 0
+        self.tick()
+        self.assertEqual(self.state["claims"], before["claims"])
+        self.assertEqual(list(self.state["claims"]), [page])
+
+    def test_another_message_for_a_claimed_page_stops_one_tick_and_loses_nothing(self):
+        page = self.worker_job(1)
+        self.tick()
+        self.claim({**message(1), "message_sha256": f"{99:064x}"})
+        other = self.worker_job(2)
+        with self.assertRaisesRegex(ValueError, "different message"):
+            self.tick()
+        self.assertEqual(self.saved[-1]["refill_worker_seq"], len(self.entries))
+        self.assertEqual(self.state["claims"][page]["message"], message(1)["message_sha256"])
+        self.assertTrue(self.state["claims"][other]["scan"])
+        self.tick()
+
+    def test_the_workers_submit_in_flight_is_no_uncertainty_of_the_tick(self):
+        self.worker_job(1, "submitting")
+        self.tick()
+        self.assertEqual(self.did("submit"), [])
+        with self.assertRaisesRegex(ValueError, "uncertain"):
+            self.tick(worker=False)
+
+    def test_the_tick_goes_on_with_gold_onboarding(self):
+        class Feed(GoldFake, QueueFake):
+            def __init__(self, waiting):
+                QueueFake.__init__(self, waiting)
+                self.steps, self.fail_steps, self.admits = [], set(), True
+
+        self.fake = Feed([message(number) for number in range(5, 8)])
+        self.config = {**queue_config(), "gold_onboarding": [dict(GOLD)], "max_global_pending": 1000}
+        self.worker_job(1)
+        self.fake.jobs[f"{1:064x}"]["spool"] = "/project/usnmocr/results/batch1"
+        # The host of the worker's result waits for gold-promote.
+        self.fake.hold = True
+        self.worker_job(2, "submitting")
+
+        def tick(minutes):
+            self.fake.now = NOW + minutes * 60
+            return batch.tick(self.config, self.state, self.fake, lambda: None, self.fake.now,
+                              admission=self.Admitted(), refill_worker=self.file, gold_refill_when_empty=True,
+                              server_status=status_xml(qwen_unsent=0, quality_unsent=0, quality_in_progress=0,
+                                                       train_unsent=0))
+
+        # The worker's submit that is under way leaves no room for gold, and stops nothing else.
+        event = tick(0)
+        self.assertEqual(event["gold_onboarding"][0]["steps"],
+                         {"gold-onboard": batch.GOLD_SKIPPED_AT_CAP, "gold-promote": "ok"})
+        self.assertEqual(self.did("step"), [("step", "gold-promote")])
+        self.assertTrue(self.did("collect"))
+        self.fake.jobs[f"{2:064x}"]["stage"] = "submitted"
+        event = tick(120)
+        self.assertEqual(event["gold_onboarding"][0]["steps"], {"gold-onboard": "ok", "gold-promote": "ok"})
+        # Neither the gold tick nor the next one refills, though BOINC is empty.
+        tick(125)
+        self.assertEqual(self.did("claim", "export", "submit"), [])
+
+    def test_the_refill_goes_back_to_the_tick_and_to_the_worker_again(self):
+        page = self.worker_job(1)
+        self.tick()
+        late = self.worker_job(2)
+        # The worker is stopped and the flag gone: this tick takes the last claims and refills.
+        self.tick(worker=False)
+        self.assertLessEqual({page, late}, set(self.state["claims"]))
+        self.assertNotIn("refill_worker_file", self.state)
+        self.assertTrue(self.did("claim"))
+        self.assertEqual(self.state["refill_worker_seq"], len(self.entries))
+        # The file is as the worker left it. Its old claims are not taken in a second time.
+        claims = set(self.state["claims"])
+        del self.state["claims"][late]
+        self.fake.rows = [row for row in self.fake.rows if row["job"]["message"]["page"] != late]
+        self.fake.jobs.pop(f"{2:064x}")
+        self.tick()
+        self.assertEqual(set(self.state["claims"]), claims - {late})
+
+    def test_a_file_that_is_not_the_plans_is_refused(self):
+        self.worker_job(1)
+        for changed in ({"plan": "other"}, {"schema_version": 2},
+                        {"entries": [self.entries[1], self.entries[0]]}):
+            with self.subTest(changed=changed):
+                self.write(**changed)
+                with self.assertRaises(ValueError):
+                    self.tick()
+        self.file.write_text("{")
+        with self.assertRaises(ValueError):
+            self.tick()
+        self.assertFalse(self.state.get("claims"))
+
+    def test_other_plans_and_the_archive_see_the_claims_at_once(self):
+        self.tick()
+        page = self.worker_job(1)
+        (self.directory / "state.json").write_text(json.dumps(self.state))
+        own = self.directory / "own"
+        sha = message(1)["message_sha256"]
+        self.assertEqual(batch.sibling_claim_messages(own, [self.directory]), {page: {sha}})
+        merged = batch.with_refill_worker(self.state)
+        self.assertEqual(self.state["claims"], {})
+        self.assertTrue(merged["claims"][page]["scan"])
+        # The state has the claim already, and the scan is news to it.
+        self.tick()
+        self.state["claims"][page].pop("scan")
+        self.state["refill_worker_seq"] = 1
+        self.assertTrue(batch.with_refill_worker(self.state)["claims"][page]["scan"])
+        self.assertNotIn("scan", self.state["claims"][page])
+        plain = {"claims": {}}
+        self.assertIs(batch.with_refill_worker(plain), plain)
+
+    def test_others_see_the_lease_of_a_message_claimed_again(self):
+        self.tick()
+        page = self.worker_job(1)
+        self.tick()
+        self.state["claims"][page].update(lease_until=5, lease_lost=True)
+        self.claim({**message(1), "claimed_at": "2026-12-25T00:00:00Z", "lease_until": "2026-12-27T00:00:00Z"})
+        claim = batch.with_refill_worker(self.state)["claims"][page]
+        self.assertEqual(claim["lease_until"], int(batch.rfc3339_seconds("2026-12-27T00:00:00Z")))
+        self.assertNotIn("lease_lost", claim)
+        self.assertTrue(claim["scan"])
+        self.assertTrue(self.state["claims"][page]["lease_lost"])
+
+    def test_where_it_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "refill.worker"):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_worker=self.file)
+        path = self.directory / "config.json"
+        path.write_text(json.dumps({key: value for key, value in self.config.items() if key != "pages"}))
+        for extra in (["--refill-worker", str(self.file)],
+                      ["--plan-scope", "--admission-lock", str(self.directory / "admission.lock"),
+                       "--refill-worker", "batch-test.json"]):
+            errors = io.StringIO()
+            with self.subTest(extra=extra), contextlib.redirect_stderr(errors), \
+                    contextlib.redirect_stdout(errors):
+                self.assertEqual(batch.main(["--config", str(path), "--state-dir", str(self.directory), *extra]), 1)
+            self.assertIn("--refill-worker", errors.getvalue())
+
+    def test_the_host_reads_the_journals_while_the_worker_writes_them(self):
+        for worker, scope in ((True, "native-feed-9-refill"), (False, "native-feed-9")):
+            transport = batch.Transport(scoped_config(), self.directory, plan_scope=True, refill_worker=worker,
+                                        onprem_handoff=("claim", "collect", "export"))
+            for step, expected in (("read-journals", scope), ("collect", "native-feed-9")):
+                argv = transport._step_argv("handoff", step, {})[0]
+                self.assertIn(f"PLAN_SCOPE={expected}", argv)
 
 
 class JournalSettleTests(unittest.TestCase):

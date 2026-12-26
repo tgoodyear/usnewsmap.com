@@ -74,6 +74,9 @@ have() { baz acr repository show --name "$registry" --image "$1:$2" -o none 2> /
 # - usnm-boinc-bridge-bin: the usnm-boinc binary, keyed on the Rust sources, embedded BOINC
 #   templates, .dockerignore (the context is the repository) and its Containerfile.
 # Keys are git object hashes of the committed tree, so they name exactly what was built.
+# The binary's key leaves out the commit on purpose: a binary that is used again keeps the
+# USNM_GIT_SHA it was compiled with. That is the build its job records name (exporter_build),
+# and it stays the same until an input of the binary changes.
 base_inputs=(HEAD:boinc/images/base/Containerfile HEAD:boinc/scripts/patch-server-apple-gpu.py
   HEAD:boinc/scripts/patch-server-intel-proc-type.py
   HEAD:boinc/scripts/patch-server-gpu-ram-cap.py
@@ -84,7 +87,7 @@ base_inputs=(HEAD:boinc/images/base/Containerfile HEAD:boinc/scripts/patch-serve
   HEAD:boinc/scripts/patch-server-gold-routing.py HEAD:boinc/scripts/gold-engine-routing.h
   HEAD:boinc/scripts/patch-server-db-tls.py HEAD:boinc/images/base/mysql-tls.cnf)
 base_key=$(git rev-parse "${base_inputs[@]}" | git hash-object --stdin | cut -c1-16)
-bin_inputs=(HEAD:crates HEAD:Cargo.toml HEAD:Cargo.lock HEAD:boinc/apps HEAD:boinc/apps/qwen/weights.lock HEAD:boinc/project/native-build-trust.json HEAD:fixtures/ocr-gold/bundle-v1.lock.json HEAD:boinc/scripts/acceptance_server.py HEAD:.dockerignore HEAD:boinc/images/bridge-bin/Containerfile)
+bin_inputs=(HEAD:crates HEAD:Cargo.toml HEAD:Cargo.lock HEAD:boinc/apps HEAD:boinc/apps/qwen/weights.lock HEAD:boinc/project/native-build-trust.json HEAD:boinc/project/served-ocr-workers.json HEAD:fixtures/ocr-gold/bundle-v1.lock.json HEAD:boinc/scripts/acceptance_server.py HEAD:.dockerignore HEAD:boinc/images/bridge-bin/Containerfile)
 if git rev-parse -q --verify HEAD:rust-toolchain.toml > /dev/null; then bin_inputs+=(HEAD:rust-toolchain.toml); fi
 bin_key=$(git rev-parse "${bin_inputs[@]}" | git hash-object --stdin | cut -c1-16)
 
@@ -103,7 +106,7 @@ if have usnm-boinc-bridge-bin "$bin_key"; then
 else
   echo "building usnm-boinc-bridge-bin:$bin_key in $registry (release build: about 10 minutes)"
   acr_build_verified baz_build "$registry" "usnm-boinc-bridge-bin:$bin_key" 7200 --platform linux/amd64 \
-    --file boinc/images/bridge-bin/Containerfile . ||
+    --build-arg "USNM_GIT_SHA=$sha" --file boinc/images/bridge-bin/Containerfile . ||
     die "the bridge binary build failed"
 fi
 bin_image="$registry.azurecr.io/usnm-boinc-bridge-bin@$(digest usnm-boinc-bridge-bin "$bin_key")"

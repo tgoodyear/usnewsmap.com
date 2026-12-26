@@ -615,7 +615,7 @@ test("the letter key marks the letters in question, with their equivalents, and 
   assert.match(appJs, /e\.key === "k" \|\| e\.key === "K"\) toggleKey\(\)/);
   assert.match(appJs, /setAttribute\("aria-expanded"/);
   assert.match(appJs, /JSON\.stringify\(\{ task: task\.id, choice, display: DISPLAY, font: fontState\(task\), names_shown: namesState\(task\) \}\)/);
-  assert.match(appJs, /const DISPLAY = 3;/);
+  assert.match(appJs, /const DISPLAY = 4;/);
   // a ligature's entry ("ct") is marked when any of its letters is in question
   assert.match(appJs, /hot\.has\(el\.dataset\.g\) \|\| letters\(el\.dataset\.g\)\.some\(\(l\) => hot\.has\(l\)\)/);
   // a key may only name a bundled typeface, its map's or else the language's glyph_font
@@ -720,4 +720,24 @@ test("r rotunda (ꝛ) has a font: borrowed from the bundled Fraktur font for tha
   assert.match(css, /font-family: "Rotunda";[^}]*src: url\("fonts\/UnifrakturMaguntia-Book\.ttf"\)[^}]*unicode-range: U\+A75B, U\+A75A;/);
   assert.match(css, /--font-script:[^;]*"Rotunda", system-ui, sans-serif;/);
   assert.match(css, /--font-ui:[^;]*"Rotunda", sans-serif;/);
+});
+
+test("a card with its own question replaces the page's rules, on every task kind", () => {
+  // pageHelp, asksOwn and ownHelp as the page has them, with a minimal document.
+  const from = appJs.indexOf("const asksOwn"), to = appJs.indexOf("function ownHelp(");
+  assert.ok(from > 0 && to > from, "app.js has asksOwn and pageHelp before ownHelp");
+  const els = { rules: { hidden: false }, guidance: { hidden: false, children: [1] } };
+  const run = new Function("$", "cfg", "pageCfg", appJs.slice(from, to) + "pageHelp(!asksOwn()); return asksOwn();");
+  const page = { rules: "words" }, shown = (cfg) => [run((id) => els[id], cfg, page), els.rules.hidden, els.guidance.hidden];
+  assert.deepEqual(shown({ question: "Which reading matches the whole printed line?" }), [true, true, true]);
+  assert.deepEqual(shown({ rules: "no question" }), [false, false, false], "an included word pick keeps the page's rules");
+  assert.deepEqual(shown(page), [false, false, false]);
+  els.guidance.children = [];
+  assert.deepEqual(shown(page), [false, false, true], "no notes, no empty list");
+});
+
+test("a whole line keeps every space it has, and still wraps", () => {
+  assert.match(appJs, /if \(cfg\.unit === "lines"\) span\.classList\.add\("spaces"\);/);
+  assert.match(css, /\.script\.spaces \{ white-space: break-spaces; \}/);
+  assert.equal(JSON.parse(readFileSync(new URL("./languages/en-lines.json", import.meta.url), "utf8")).unit, "lines");
 });

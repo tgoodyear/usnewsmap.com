@@ -1,0 +1,33 @@
+[Unit]
+Description=BOINC controller: the Refill worker for the plans it owns (claims, exports, submits)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/usnm/controller-service/location
+# One Refill worker service at a time.
+Conflicts=usnm-controller-refill.service
+
+[Service]
+# Only a plan with "refill": {"live": true} in the configuration is refilled; for any other plan it
+# records what it would do, as the shadow service does. install.sh does not enable it: the steps
+# are in docs/boinc/server/controller-workers-design.md, "Running stage 4".
+ExecStart=/usr/local/bin/usnm-controller refill --database-file /etc/usnm/controller-service/location --config /etc/usnm/boinc-controller.json
+# The checkout, identity and settings that the plan's ticks have.
+WorkingDirectory=/opt/usnm
+Environment=HOME=/root USNM_SETTINGS_HOME=/root/.config/usnewsmap
+# The hand-over files the ticks read.
+StateDirectory=usnm-controller-refill
+Restart=on-failure
+RestartSec=15
+# A stop waits for the running steps. If the worker is killed all the same, its steps go on to
+# their end with the admission lock, so nobody counts work before all of it is there.
+TimeoutStopSec=45min
+KillMode=process
+OOMPolicy=continue
+Nice=10
+MemoryMax=2G
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,7 @@
 //! for the whole bundle (`crate::submit::reconcile`).
 use crate::{atomic, atomic_download, dir, load, read, save, Lock, Stage};
 use anyhow::{ensure, Context};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
@@ -25,7 +26,7 @@ pub struct Submitted {
     /// The bundles made: usually one, more when the pages' scans pass the bundle's byte limit.
     pub bundles: Vec<String>,
     /// Pages submitted as single-page units: those taken out of an earlier bundle, or a lone
-    /// page left over.
+    /// page left over. A page the server's checks refused (`crate::gate`) is in neither list.
     pub alone: Vec<String>,
 }
 
@@ -113,7 +114,8 @@ pub struct Units {
     pub error: Option<anyhow::Error>,
 }
 
-/// How one unit's pages go: which alone, which together, and the version that reads them.
+/// How one unit's pages go: which alone, which together, and the version that reads them. A
+/// page the server's checks refused is in neither.
 struct Plan {
     alone: Vec<String>,
     bundles: Vec<Vec<String>>,
@@ -144,6 +146,7 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         "a unit holds 1 to {} pages",
         boinc::bundle::MAX_PAGES
     );
+    let settings = crate::gate::Settings::from_env()?;
     let mut alone = vec![];
     let mut together = vec![];
     let mut lines = std::collections::BTreeSet::new();
@@ -176,18 +179,41 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
     // Split by the bundle's byte limit as well as its page count, in order; a page left on
     // its own goes alone.
     let mut bundles = vec![];
-    for mut group in by_bytes(together, boinc::bundle::MAX_PAGES_BYTES as u64) {
+    // With the pairing gate on, a bundle holds the pages of one exporter build, so a build that
+    // is refused holds back no other's.
+    let mut builds: BTreeMap<Option<&str>, Vec<_>> = BTreeMap::new();
+    for page in together {
+        let build = (settings.pairings == crate::gate::Mode::On)
+            .then(|| crate::gate::build_of(&records[&page.0]));
+        builds.entry(build).or_default().push(page);
+    }
+    let limit = boinc::bundle::MAX_PAGES_BYTES as u64;
+    for mut group in builds
+        .into_values()
+        .flat_map(|pages| by_bytes(pages, limit))
+    {
         // A bundle's id comes from its pages, so the pages of a bundle that failed as a whole,
         // claimed together again, would make that same bundle: its old workunit and failed
         // spool would answer for the new attempt. The last page goes alone instead, which
         // gives the others a new id.
-        while group.len() > 1 && rejoins(&group, &records)? {
-            alone.extend(group.pop());
+        // Only pages still together are checked as a bundle's; one that goes alone is checked
+        // by its own submit. A refused page leaves, so the rest are looked at again.
+        loop {
+            while group.len() > 1 && rejoins(&group, &records)? {
+                alone.extend(group.pop());
+            }
+            if group.len() < 2 {
+                break;
+            }
+            let pages = group.len();
+            group = passing(root, group, &records, app_version, settings)?;
+            if group.len() == pages {
+                break;
+            }
         }
-        if group.len() == 1 {
-            alone.extend(group);
-        } else {
-            bundles.push(group);
+        match group.len() {
+            0 | 1 => alone.extend(group),
+            _ => bundles.push(group),
         }
     }
     for group in &bundles {
@@ -224,6 +250,47 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         lines,
         app_version,
     })
+}
+
+/// Takes the bundles whose pairing is refused out of `plan`, for a caller that holds the root's
+/// lock. Their pages stay reserved.
+fn drop_refused(root: &Path, plan: &mut Plan) -> anyhow::Result<()> {
+    let settings = crate::gate::Settings::from_env()?;
+    if settings.pairings == crate::gate::Mode::Off {
+        return Ok(());
+    }
+    let mut kept = vec![];
+    for group in std::mem::take(&mut plan.bundles) {
+        let pages = group
+            .iter()
+            .map(|id| load(root, id))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let jobs = pages.iter().map(|r| r.job.clone()).collect();
+        let name = Bundle::new(jobs)?.workunit();
+        if !crate::gate::refuse_bundle(root, &pages, &name, plan.app_version, settings)? {
+            kept.push(group);
+        }
+    }
+    plan.bundles = kept;
+    Ok(())
+}
+
+/// The pages of a bundle `group` that the server's checks let into one.
+fn passing(
+    root: &Path,
+    group: Vec<String>,
+    records: &std::collections::HashMap<String, crate::Record>,
+    app_version: Option<u32>,
+    settings: crate::gate::Settings,
+) -> anyhow::Result<Vec<String>> {
+    let version = app_version.filter(|v| *v > 0);
+    let mut passing = vec![];
+    for id in group {
+        if !crate::gate::refuse(root, &records[&id], version, true, settings)? {
+            passing.push(id);
+        }
+    }
+    Ok(passing)
 }
 
 /// Submit reserved pages `ids` as one unit (2 to 32 pages, one image and one queue). A page
@@ -264,7 +331,7 @@ pub async fn submit_units(
 
 /// [`submit_units`] with the take of the root's lock for the bundles given, so a test can
 /// refuse it.
-async fn submit_units_with(
+pub(crate) async fn submit_units_with(
     root: &Path,
     project: &Path,
     units: &[Vec<String>],
@@ -281,7 +348,7 @@ async fn submit_units_with(
     for id in units.iter().flatten() {
         ensure!(seen.insert(id), "job {id} is listed twice");
     }
-    let plans = {
+    let mut plans = {
         let _lock = Lock::take(root)?;
         let mut plans = Vec::with_capacity(units.len());
         for (at, ids) in units.iter().enumerate() {
@@ -308,7 +375,9 @@ async fn submit_units_with(
                 out.error = Some(named(error, at, units));
                 return Ok(out);
             }
-            out.units[at].alone.push(id.clone());
+            if !crate::gate::is_refused(root, id)? {
+                out.units[at].alone.push(id.clone());
+            }
         }
     }
     // Single pages are created by now. From here on a failure goes in `out.error`, never out
@@ -324,6 +393,15 @@ async fn submit_units_with(
             return Ok(out);
         }
     };
+    // Checked under this take of the lock, so a pairing stopped since the plans were made is
+    // refused, and before any bundle is created.
+    for (at, plan) in plans.iter_mut().enumerate() {
+        if let Err(error) = drop_refused(root, plan) {
+            let error = error.context("no bundle was started; the bundles are still reserved");
+            out.error = Some(named(error, at, units));
+            return Ok(out);
+        }
+    }
     let gate = Arc::new(tokio::sync::Semaphore::new(parallel));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut tasks = tokio::task::JoinSet::new();
@@ -614,6 +692,7 @@ pub(crate) mod tests {
                         engine_failure: None,
                         result_exit_status: None,
                         reread: None,
+                        exporter_build: None,
                     },
                 )
                 .unwrap();
@@ -862,6 +941,25 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(staged.lines.is_some());
+    }
+
+    #[test]
+    fn only_the_refused_pages_leave_a_bundle() {
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let mut records: std::collections::HashMap<_, _> = ids
+            .iter()
+            .map(|id| (id.clone(), load(&s.root, id).unwrap()))
+            .collect();
+        records.get_mut(&ids[1]).unwrap().job.engine.column_cut = true;
+        let mut settings = crate::gate::Settings::OFF;
+        let all = passing(&s.root, ids.clone(), &records, Some(106), settings).unwrap();
+        assert_eq!(all, ids);
+        settings.untested = crate::gate::Mode::On;
+        let kept = passing(&s.root, ids.clone(), &records, Some(106), settings).unwrap();
+        assert_eq!(kept, [ids[0].clone(), ids[2].clone()]);
+        let refused = crate::gate::refused(&s.root).unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].kind, "bundle-column-cut");
     }
 
     #[tokio::test]
@@ -1194,6 +1292,18 @@ pub(crate) mod tests {
         let refused = submit_units(&s.root, &s.project, &units, Some(106), 1).await;
         let error = format!("{:#}", refused.unwrap_err());
         assert!(error.contains("belong to one plan"), "{error}");
+        assert!(s.calls().is_empty());
+        // Pages that can't share a bundle, here for their deadlines.
+        let (s, mut ids) = Server::new(&[1, 2, 3]);
+        let mut other = job(4);
+        other.engine.timeout_secs -= 1;
+        other.id = other.identity().unwrap();
+        ids.push(s.put(4, other));
+        let units = vec![ids[0..2].to_vec(), ids[2..4].to_vec()];
+        let refused = submit_units(&s.root, &s.project, &units, Some(106), 1).await;
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("unit 2 of 2"), "{error}");
+        assert!(error.contains("share one image"), "{error}");
         assert!(s.calls().is_empty());
         // A line job in one unit and a bundle in another: one version can't serve both.
         let (s, ids) = Server::new(&[1, 2, 3]);

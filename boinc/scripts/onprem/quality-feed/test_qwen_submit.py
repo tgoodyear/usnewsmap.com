@@ -5,8 +5,10 @@ import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -38,6 +40,7 @@ class PhaseTest(unittest.TestCase):
         self.walks = []
         patches = (
             mock.patch.object(sys, "argv", argv),
+            mock.patch.object(qwen_submit, "stop_with_client"),
             mock.patch.object(qwen_submit, "inventory",
                               lambda share, project, batch=8, documents_held=False:
                               self.batches.append(("inventory", batch))
@@ -193,6 +196,59 @@ class PhaseTest(unittest.TestCase):
                 share=self.share, engine_plan=self.plan, stage_binary="/ops/s", bundle_size=1, prompt_version=3,
                 page_records=None), self.share / "qwen/camp", self.share / "quality/camp", 1)
         self.assertEqual(seen, [("stage", "held")])
+
+    def stage_chunk(self, chunk, quality="pages", **more):
+        """stage_root for `chunk`'s page numbers: the stage command and the pages it names, if any."""
+        for n in range(1, 4):
+            page = self.share / "quality/camp" / quality / f"sn1_1900-01-01_ed-1_seq-{n}"
+            page.mkdir(parents=True, exist_ok=True)
+            (page / "quality.json").write_text(json.dumps({"doc_id": page.name, "language": "rus"}))
+        # Another chunk's page: reading it would fail.
+        (self.share / "quality/camp" / quality / "sn1_1900-01-01_ed-1_seq-3/quality.json").write_text("{")
+        path = self.share / "sample.jsonl"
+        path.write_text("".join(json.dumps({"doc_id": f"sn1_1900-01-01_ed-1_seq-{n}"}) + "\n" for n in chunk))
+        seen = []
+
+        def staged(cmd, **kw):
+            named = json.loads(Path(cmd[cmd.index("--members") + 1]).read_text()) if "--members" in cmd else None
+            seen.append((cmd, named))
+
+        with mock.patch.object(qwen_submit.subprocess, "run", staged):
+            qwen_submit.stage_root(types.SimpleNamespace(**{
+                "share": self.share, "engine_plan": self.plan, "stage_binary": "/ops/s", "bundle_size": 32,
+                "prompt_version": 3, "page_records": None, "sample": path, **more}),
+                self.share / "qwen/camp", self.share / "quality/camp", 2)
+        ((cmd, named),) = seen
+        self.assertEqual("--pack-whole-root" in cmd, named is not None and more.get("bundle_size", 32) > 1)
+        return cmd[cmd.index("--max-pages") + 1], named
+
+    def test_a_chunk_reads_and_stages_its_own_pages_only(self):
+        docs = ["sn1_1900-01-01_ed-1_seq-1", "sn1_1900-01-01_ed-1_seq-2"]
+        self.assertEqual(self.stage_chunk([1, 2]), ("2", docs))
+        self.assertEqual(self.stage_chunk([1, 2], bundle_size=1), ("2", docs))
+        # Page 9 has no quality.json: LoC had no scan of it.
+        self.assertEqual(self.stage_chunk([2, 9]), ("2", docs[1:]))
+
+    def test_a_campaign_without_pages_stages_its_units(self):
+        (self.share / "quality/camp/pages").rmdir()
+        self.assertEqual(self.stage_chunk([1], quality="units"), ("2", ["sn1_1900-01-01_ed-1_seq-1"]))
+
+    def test_a_page_only_under_units_is_staged_beside_pages(self):
+        old = self.share / "quality/camp/units/sn1_1900-01-01_ed-1_seq-9"
+        old.mkdir(parents=True)
+        (old / "quality.json").write_text(json.dumps({"doc_id": old.name, "language": "rus"}))
+        self.assertEqual(self.stage_chunk([1, 9]), ("2", ["sn1_1900-01-01_ed-1_seq-1", old.name]))
+
+    def test_a_run_with_no_page_of_its_own_stages_none(self):
+        self.assertEqual(self.stage_chunk([9]), ("0", None))
+
+    def test_held_pages_alone_read_no_quality_page(self):
+        self.assertIsNone(self.stage_chunk([], held_only=True, sample=None)[1])
+
+    def test_a_chunk_page_another_root_holds_is_refused(self):
+        self.put_job("other", "u1", "sn1_1900-01-01_ed-1_seq-1")
+        with self.assertRaisesRegex(RuntimeError, "duplicate page"):
+            self.stage_chunk([1])
 
     def test_a_transaction_defers_rather_than_wait_for_a_long_staging(self):
         import fcntl
@@ -419,6 +475,90 @@ class PublishReadsTest(unittest.TestCase):
         self.assertEqual(sent, expected)
         self.assertEqual((result["verified_new"], result["verified_total"]), (3, 5))
         self.assertEqual(qwen_submit.audit(self.root, self.root, 8), {"verified_new": 0, "verified_total": 5})
+
+
+class ClientGoneTest(unittest.TestCase):
+    """stop_with_client in a process of its own, as the server runs it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.share = Path(tmp.name)
+
+    def start(self, body, first=b"hold\n"):
+        script = ("import subprocess, sys, time\nfrom pathlib import Path\nimport qwen_submit\n"
+                  "share = Path(sys.argv[1])\nqwen_submit.stop_with_client()\n" + body)
+        child = subprocess.Popen([sys.executable, "-c", script, str(self.share)], cwd=HERE,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(child.stderr.close)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        child.stdin.write(first)
+        child.stdin.flush()
+        self.assertEqual(child.stdout.readline(), b"ready\n")
+        return child
+
+    def assert_stops(self, child):
+        time.sleep(0.2)
+        self.assertIsNone(child.poll())
+        child.stdin.close()
+        self.assertEqual(child.wait(20), 1)
+        self.assertIn(b"the shipper went away", child.stderr.read())
+
+    def test_it_stops_waiting_for_the_staging_lock(self):
+        with qwen_submit.stage_roots_lock(self.share):
+            self.assert_stops(self.start(
+                "print('ready', flush=True)\nwith qwen_submit.stage_roots_lock(share):\n    pass\n"))
+
+    def test_a_step_that_has_begun_finishes_before_it_stops(self):
+        # Killed half-way, a stage can leave a page a retry refuses, and a model copy its temporary file.
+        stage = ("import sys, time; from pathlib import Path; share = Path(sys.argv[1]); "
+                 "(share / 'begun').touch(); time.sleep(1.5); (share / 'done').touch()")
+        child = self.start(
+            "root = share / 'qwen' / 'root'\nroot.mkdir(parents=True)\nprint('ready', flush=True)\n"
+            "with qwen_submit.stage_roots_lock(share):\n    with qwen_submit.whole_step(), qwen_submit.held_run(root):\n"
+            f"        subprocess.run([sys.executable, '-c', {stage!r}, str(share)], check=True)\n"
+            "    (share / 'next step').touch()\n")
+        deadline = time.monotonic() + 20
+        while not (self.share / "begun").exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.assert_stops(child)
+        self.assertTrue((self.share / "done").exists())
+        self.assertFalse((self.share / "next step").exists())
+        # The step ended cleanly: its marker is cleared and the lock is free.
+        self.assertEqual(qwen_submit.held_runs(self.share / "qwen" / "root"), [])
+        with qwen_submit.stage_roots_lock(self.share, wait_secs=0):
+            pass
+
+    def test_a_pipe_that_closes_before_the_whole_line_counts_as_gone(self):
+        for first in (b"", b"hol"):
+            with self.subTest(first=first):
+                self.assert_stops(self.start("print('ready', flush=True)\ntime.sleep(60)\n", first))
+
+    def test_a_stdin_that_does_not_ask_for_it_is_not_watched(self):
+        body = "print('ready', flush=True)\ntime.sleep(0.5)\n"
+        child = self.start(body, b"other\n")
+        child.stdin.close()
+        self.assertEqual(child.wait(20), 0, child.stderr.read())
+        script = "import qwen_submit, time\nqwen_submit.stop_with_client()\n" + body
+        done = subprocess.run([sys.executable, "-c", script], cwd=HERE, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=20)
+        self.assertEqual((done.returncode, done.stdout), (0, b"ready\n"), done.stderr)
+        closed = subprocess.run(["sh", "-c", 'exec "$0" -c "$1" <&-', sys.executable, script], cwd=HERE,
+                                capture_output=True, timeout=20)
+        self.assertEqual((closed.returncode, closed.stdout), (0, b"ready\n"), closed.stderr)
+
+    def test_only_a_preparation_watches(self):
+        for phase, watches in (("prepare", 1), ("publish", 0), ("all", 0)):
+            with self.subTest(phase=phase), \
+                    mock.patch.object(sys, "argv", ["qwen_submit.py", "--phase", phase]), \
+                    mock.patch.object(qwen_submit, "inventory", side_effect=RuntimeError("far enough")), \
+                    mock.patch.object(qwen_submit, "stop_with_client") as watch:
+                with self.assertRaisesRegex(RuntimeError, "far enough"):
+                    qwen_submit.main()
+                self.assertEqual(watch.call_count, watches)
 
 
 if __name__ == "__main__":

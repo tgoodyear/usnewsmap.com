@@ -1876,6 +1876,21 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         r = self.handoff("release", QUEUE_URL="https://usnmst.queue.core.windows.net", HANDOFF_DOCS="a b")
         self.assertNotEqual(r.returncode, 0)
 
+    def test_handoff_release_of_named_claims(self):
+        # #2667: a page named with its claim isn't released from another plan's.
+        queue = "https://usnmst.queue.core.windows.net"
+        first = "sn83045462_1890-05-03_ed-1_seq-1:" + "d" * 64
+        second = "sn83045462_1890-05-03_ed-1_seq-2:" + "e" * 64 + ":2026-12-25T01:02:03.456789Z"
+        r = self.handoff("release", QUEUE_URL=queue, HANDOFF_DOCS=f"{first},{second},a_b")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (call,) = self.calls()
+        self.assertIn(f"--claim {first} --claim {second} --doc-id a_b", call)
+        for bad in ("a:" + "D" * 64, "a:" + "d" * 63, "a:" + "d" * 64 + ":yesterday", "a:", "a,,b", "",
+                    "a\n:" + "d" * 64, "a:" + "d" * 64 + "\nb",
+                    ",".join(["a:" + "d" * 64] * 101)):
+            self.assertNotEqual(self.handoff("release", QUEUE_URL=queue, HANDOFF_DOCS=bad).returncode, 0, bad)
+        self.assertEqual(len(self.calls()), 1)
+
     def test_handoff_dead_letter(self):
         r = self.handoff("dead-letter", QUEUE_URL="https://usnmst.queue.core.windows.net",
                          JOB_IDS="a" * 64 + "," + "b" * 64)
@@ -3071,6 +3086,12 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, f"exact-only {'1' * 64}\n")
         self.assertFalse(os.path.exists(self.log + ".sql"))
+        # Nor does one the server's checks refused.
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\nprintf "refused %s\\n" "$JOB_ID"\n')
+        r = run(RETRY_TARGET_HOST="9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.log + ".sql"))
         with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
             f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n')
         for extra in ({"RETRY_TARGET_HOST": "0"}, {"RETRY_TARGET_HOST": "x"},
@@ -3208,6 +3229,91 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env={**env, **extra},
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 1)
+
+    def test_bridge_recall_lists_unless_told_to_cancel(self):
+        with open(BRIDGE_JOB_SCRIPT) as f:
+            text = f.read()
+        block = text.split('  elif [ "$step" = recall ]; then\n', 1)[1].split("\n  else\n", 1)[0]
+        bindir = os.path.join(self.tmp, "recall-bin")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n')
+        os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
+        script = ('fail() { echo "error: $*" >&2; exit 1; }\nmycnf=/c\nDB_NAME=usnmocr\nHANDOFF_DIR=/h\n' + block + "\n")
+        base = ("recall --root /h --mysql-defaults-file /c "
+                "--mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database usnmocr")
+        env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log}
+        pairing = {"RECALL_BUILD": "a" * 40, "RECALL_KIND": "page-score", "RECALL_APP_VERSION": "106"}
+        named = f" --build {'a' * 40} --kind page-score --app-version-num 106"
+        for extra, expected in (
+            ({}, base), ({"RECALL_BUILD": "unrecorded"}, base + " --build unrecorded"),
+            (pairing, base + named),
+            ({**pairing, "RECALL_APPLY": "1", "RECALL_IN_PROGRESS": "1"}, base + named + " --in-progress --apply"),
+            ({"RECALL_BUILD": "abc"}, None), ({"RECALL_KIND": "page; x"}, None),
+            ({"RECALL_APP_VERSION": "0"}, None), ({"RECALL_APPLY": "yes"}, None), ({"RECALL_IN_PROGRESS": "2"}, None),
+        ):
+            with self.subTest(extra=extra):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env={**env, **extra},
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0 if expected else 1, r.stderr)
+                self.assertEqual(self.calls(), [expected] if expected else [])
+
+    def test_bridge_submit_reads_the_pairings_once_and_only_with_the_gate_set(self):
+        # Checks 3 and 4 (docs/boinc/server/job-gate.md): the step reads what came back before it
+        # submits, once for all its jobs. A failed read is logged and the submits go on.
+        j1, j2 = "1" * 64, "2" * 64
+        for fail_job, value, observed in (("9" * 64, None, 0), ("9" * 64, "0", 0), ("9" * 64, "1", 1),
+                                          ("9" * 64, "preview", 1), ('""', "1", 1)):
+            with self.subTest(fail_job=fail_job, value=value):
+                bridge, env = self.bridge_batch_copy(fail_job)
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                if value is not None:
+                    env = {**env, "USNM_PAIRING_GATE": value}
+                r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "submit-remote",
+                                                            "JOB_IDS": f"{j1},{j2}"},
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                steps = [c.split()[1] for c in self.calls() if c.startswith("single ")]
+                self.assertEqual(steps, ["gate"] * observed + ["submit-remote"] * 2)
+                self.assertEqual("could not read the pairings" in r.stderr, fail_job == '""')
+        r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "submit-remote", "JOB_IDS": j1,
+                                                    "USNM_PAIRING_GATE": "yes"}, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("USNM_PAIRING_GATE is 1, preview or 0", r.stderr)
+
+    def test_bridge_gate_actions_check_what_they_are_given(self):
+        with open(BRIDGE_JOB_SCRIPT) as f:
+            text = f.read()
+        block = text.split('if [ "$step" = gate ]; then\n', 1)[1].split("\nfi\n", 1)[0]
+        bindir = os.path.join(self.tmp, "gate-bin")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n')
+        os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
+        script = ('fail() { echo "error: $*" >&2; exit 1; }\nwrite_mycnf() { mycnf=/c; }\n'
+                  "DB_NAME=usnmocr\nHANDOFF_DIR=/h\n" + block + "\n")
+        env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log}
+        order = {"GATE_ACTION": "set", "GATE_BUILD": "a" * 40, "GATE_KIND": "page-score",
+                 "GATE_APP_VERSION": "106", "GATE_STATE": "open"}
+        for extra, expected in (
+            ({}, "gate refused --root /h"), ({"GATE_ACTION": "list"}, "gate list --root /h"),
+            (order, f"gate set --root /h --build {'a' * 40} --kind page-score --app-version-num 106 --state open"),
+            ({"GATE_ACTION": "observe"}, "gate observe --root /h --mysql-defaults-file /c "
+                                         "--mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database usnmocr"),
+            ({"GATE_ACTION": "drop"}, None), ({"GATE_ACTION": "set"}, None), ({**order, "GATE_BUILD": "abc"}, None),
+            ({**order, "GATE_KIND": "page; x"}, None), ({**order, "GATE_APP_VERSION": "0"}, None),
+            ({**order, "GATE_STATE": "closed"}, None),
+        ):
+            with self.subTest(extra=extra):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env={**env, **extra},
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0 if expected else 1, r.stderr)
+                self.assertEqual(self.calls(), [expected] if expected else [])
 
     def test_bridge_spool_out_reads_a_failed_result_only_when_the_host_setting_is_on(self):
         # #1869: with USNM_RECORD_ENGINE_FAILURE=1, a failed unit's result row goes to put-spool in

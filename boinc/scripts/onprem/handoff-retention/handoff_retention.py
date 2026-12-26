@@ -1039,10 +1039,11 @@ KEPT_READER = [sys.executable, "-I", os.path.abspath(__file__), "kept-digest"]
 KEPT_CHECKER = KEPT_READER[:-1] + ["kept-check"]
 
 
-def scan_digests(a, page, candidates, size, own=None, offset=None):
+def scan_digests(a, page, candidates, size, own=None, offset=None, within=()):
     """What `kept-digest` finds at the page and at the candidate paths: (the page, the kept
     copies). With `offset` the scan is the `size` bytes of the page file from there (a bundle's
-    `pages`). `own` names the trees a kept copy must be outside (default: --root and --archive). Both scans are read, and every look at the kept store is made (resolving the path,
+    `pages`). `own` names the trees a kept copy must be outside (default: --root and --archive),
+    and `within` the trees one of which it must be inside (default: anywhere). Both scans are read, and every look at the kept store is made (resolving the path,
     opening and reading the file), in a child process with a time limit: an archive or a kept
     store that stops answering must not hold this run, and so the bridge's locks, open. The
     child does not inherit the lock files."""
@@ -1051,6 +1052,8 @@ def scan_digests(a, page, candidates, size, own=None, offset=None):
         argv += ["--offset", str(offset)]
     for mine in own_trees(a) + [a.archive] if own is None else own:
         argv += ["--own", mine]
+    for store in within:
+        argv += ["--within", store]
     for candidate in candidates:
         argv += ["--candidate", candidate]
     child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1094,6 +1097,7 @@ def kept_digest(a):
     except OSError:
         pass
     own = [os.path.realpath(path, strict=True) for path in a.own]
+    within = [os.path.realpath(path, strict=True) for path in a.within]
     copies = []
     for candidate in a.candidate:
         try:
@@ -1102,6 +1106,8 @@ def kept_digest(a):
             # A kept copy under the hand-off root or the archive is the page, or a link this
             # step could remove: it is not a primary.
             if any(inside(real, mine) for mine in own) or staged(os.path.dirname(real)):
+                continue
+            if within and not any(inside(real, store) for store in within):
                 continue
             # Non-blocking: a named pipe here must not hold the read open.
             fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1449,6 +1455,7 @@ def main(argv=None):
     kd.add_argument("--offset", type=int)
     kd.add_argument("--page", required=True)
     kd.add_argument("--own", action="append", default=[])
+    kd.add_argument("--within", action="append", default=[])
     kd.add_argument("--candidate", action="append", default=[])
     kc = sub.add_parser("kept-check", help="internal: the prune steps run it to look up the kept store")
     kc.add_argument("--kept-root", action="append", default=[])

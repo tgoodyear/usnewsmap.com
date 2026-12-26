@@ -47,9 +47,13 @@ use crate::ocr_damage::{self, StoredScore};
 /// How long the lock lasts without renewal, and how often it is renewed.
 const LOCK_TTL: chrono::Duration = chrono::Duration::minutes(15);
 const LOCK_RENEW: Duration = Duration::from_secs(5 * 60);
-/// How long a run waits for a held lock in all, and how long past the
-/// holder's lease it waits before trying again.
+/// How long a run waits for a held lock in all, how often it tries again
+/// meanwhile, and how long past the end of the holder's lease the last try
+/// comes. Holders usually release long before their lease ends, and several
+/// short ones can take turns: on 25 December 2026 a run that slept to the
+/// end of each lease had waited out two of them, 29 minutes in all.
 const LOCK_WAIT_MAX: Duration = Duration::from_secs(30 * 60);
+const LOCK_WAIT_POLL: Duration = Duration::from_secs(10);
 const LOCK_WAIT_MARGIN: Duration = Duration::from_secs(5);
 /// How long a received dead letter stays hidden while it is written.
 const DEAD_LETTER_HIDE: Duration = Duration::from_secs(600);
@@ -220,8 +224,9 @@ impl Lease {
     }
 
     /// [`Lease::take`], but waits out a holder (a BOINC hand-off, or the last
-    /// run) until its lease runs out. The wait stops at `deadline`, and
-    /// after `LOCK_WAIT_MAX` in all.
+    /// run) until it releases the lock or its lease runs out, trying again
+    /// every `LOCK_WAIT_POLL`. The wait stops at `deadline`, and after
+    /// `LOCK_WAIT_MAX` in all.
     pub(super) async fn take_waiting(
         state: &State,
         owner: &str,
@@ -229,6 +234,7 @@ impl Lease {
     ) -> anyhow::Result<Self> {
         let started = Instant::now();
         let stop_at = deadline.map_or(started + LOCK_WAIT_MAX, |d| d.min(started + LOCK_WAIT_MAX));
+        let mut waiting_on = None;
         loop {
             let attempt_started = Instant::now();
             if attempt_started >= stop_at {
@@ -249,11 +255,16 @@ impl Lease {
             let Some(held) = e.downcast_ref::<LockHeld>() else {
                 return Err(e);
             };
-            let wait = (held.until - Utc::now()).to_std().unwrap_or_default() + LOCK_WAIT_MARGIN;
+            let to_end = (held.until - Utc::now()).to_std().unwrap_or_default();
+            let wait = LOCK_WAIT_POLL.min(to_end + LOCK_WAIT_MARGIN);
             if Instant::now() + wait >= stop_at {
                 return Err(e.context("waited for the ocr-sync lock, which is still held"));
             }
-            tracing::info!(holder = %held.holder, wait_secs = wait.as_secs(), "ocr-sync lock is held; waiting");
+            // Once for each holder, not for each try.
+            if waiting_on.as_ref() != Some(&held.holder) {
+                tracing::info!(holder = %held.holder, until = %held.until, "ocr-sync lock is held; waiting");
+                waiting_on = Some(held.holder.clone());
+            }
             tokio::time::sleep(wait).await;
         }
     }
@@ -1747,6 +1758,50 @@ mod lease_tests {
         assert!(until <= get_started + LOCK_TTL.to_std().unwrap());
         assert!(until + Duration::from_secs(4) >= get_started + LOCK_TTL.to_std().unwrap());
         lease.check().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_released_early_is_taken_without_waiting_out_its_lease() {
+        let state = state();
+        state.lock(crate::LOCK, "other", LOCK_TTL).await.unwrap();
+        let releaser = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(25)).await;
+                state.unlock(crate::LOCK, "other").await.unwrap();
+            })
+        };
+        let started = Instant::now();
+        let lease = Lease::take_waiting(&state, "me", None).await.unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_secs(25), "{waited:?}");
+        assert!(
+            waited <= Duration::from_secs(25) + LOCK_WAIT_POLL,
+            "{waited:?}"
+        );
+        lease.check().unwrap();
+        releaser.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_held_throughout_is_tried_until_the_wait_runs_out() {
+        for limit in [Duration::from_secs(95), LOCK_WAIT_MAX] {
+            let state = state();
+            state
+                .lock(crate::LOCK, "other", chrono::Duration::days(1))
+                .await
+                .unwrap();
+            let started = Instant::now();
+            let deadline = (limit < LOCK_WAIT_MAX).then(|| started + limit);
+            let err = Lease::take_waiting(&state, "me", deadline)
+                .await
+                .err()
+                .unwrap();
+            let waited = started.elapsed();
+            assert!(err.to_string().contains("still held"), "{err:#}");
+            assert!(waited < limit, "{waited:?} of {limit:?}");
+            assert!(waited + LOCK_WAIT_POLL >= limit, "{waited:?} of {limit:?}");
+        }
     }
 
     #[tokio::test]
