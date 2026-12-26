@@ -14,7 +14,7 @@ use base64::Engine;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use usnm_core::ids::PageKey;
-use usnm_core::params::{BrowseRequest, RawParams};
+use usnm_core::params::{BrowseRequest, RawParams, VIA_KEY};
 use usnm_core::query::highlight_terms;
 use usnm_core::time::date_from_day;
 use usnm_search::{BrowseKey, Hit, HitSort, HitsPage, HitsQuery};
@@ -28,7 +28,7 @@ use crate::{version, AppState};
 
 pub const MAX_LIMIT: usize = 50;
 /// The parameters it takes besides the search's ([`usnm_core::params::COMMON_KEYS`]).
-pub(crate) const EXTRA_KEYS: &[&str] = &["place", "cursor", "limit", "sort"];
+pub(crate) const EXTRA_KEYS: &[&str] = &["place", "cursor", "limit", "sort", VIA_KEY];
 
 /// A search's cursor: the offset of its next page, at most
 /// `Config::max_offset` (10,000).
@@ -302,8 +302,13 @@ pub async fn hits(
 ) -> Result<Response, ApiError> {
     let raw = RawParams::parse(uri.query().unwrap_or(""))?;
     raw.reject_unknown(EXTRA_KEYS)?;
+    let from_agent_tag = raw.from_agent_tag()?;
     if raw.get("q").is_none() && state.config.browse_pages {
-        return browse(state, &uri, &raw, &headers).await;
+        let response = browse(state.clone(), &uri, &raw, &headers).await?;
+        if from_agent_tag {
+            state.metrics.agent_tag("hits", response.status());
+        }
+        return Ok(response);
     }
     let snap = state.snapshot.load_full();
     let rd = &snap.refdata;
@@ -432,6 +437,9 @@ pub async fn hits(
     )
     .await?;
     record_ocr_requests(&state, &headers, &response, body.as_deref());
+    if from_agent_tag {
+        state.metrics.agent_tag("hits", response.status());
+    }
     Ok(response)
 }
 
