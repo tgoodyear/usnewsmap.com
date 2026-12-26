@@ -40,6 +40,21 @@ pub const GHN_SCAN_ROOT: &str = "https://iiif-ha.galib.uga.edu/iiif/2/newspapers
 /// `usnm_core::ids::PSU_BATCH_PREFIX`. The site's files have no IIIF base in our catalog, so both
 /// of the job's scan URLs name the JP2.
 pub const PSU_SCAN_ROOT: &str = "https://panewsarchive.psu.edu/data/batches/";
+
+/// Whether `url` names a JP2 under [`PSU_SCAN_ROOT`] and nothing that resolves elsewhere: plain
+/// path segments only, with no dot segment, escape, query or fragment.
+fn is_psu_scan(url: &str) -> bool {
+    url.strip_prefix(PSU_SCAN_ROOT).is_some_and(|path| {
+        path.ends_with(".jp2")
+            && path.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with('.')
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+    })
+}
 /// `result.json`, error markers, and a page job's `request.json`.
 pub const MAX_JSON: usize = 16 * 1024;
 /// A `request.json` of any kind: a line job's carries its line boxes.
@@ -402,6 +417,10 @@ impl Job {
                 "invalid scan URL"
             );
         }
+        ensure!(
+            !psu || (self.scan.url == self.scan.iiif_base && is_psu_scan(&self.scan.url)),
+            "invalid scan URL"
+        );
         if let Some(md5) = &self.scan.md5 {
             ensure!(
                 md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -1352,6 +1371,33 @@ mod line_tests {
             })
             .is_err());
         }
+        // Under the root but resolving elsewhere, or not one plain JP2 path.
+        for tail in [
+            "../../lccn/x.jp2",
+            "%2e%2e/%2E%2E/lccn/x.jp2",
+            "./x.jp2",
+            "a//x.jp2",
+            "a/x.jp2?b=.jp2",
+            "a/x.jp2#.jp2",
+            "a\\..\\x.jp2",
+            "a/x.jpg",
+        ] {
+            assert!(
+                checked(&|job| {
+                    psu(job);
+                    job.scan.url = format!("{PSU_SCAN_ROOT}{tail}");
+                    job.scan.iiif_base = job.scan.url.clone();
+                })
+                .is_err(),
+                "{tail}"
+            );
+        }
+        // Both fields name the same scan.
+        assert!(checked(&|job| {
+            psu(job);
+            job.scan.iiif_base = job.scan.iiif_base.replace("0001.jp2", "0002.jp2");
+        })
+        .is_err());
         // Any other batch's page still needs LoC's URLs.
         assert!(checked(&|job| {
             psu(job);
