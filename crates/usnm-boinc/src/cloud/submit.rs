@@ -10,7 +10,9 @@
 //! `POST /admin/v1/files/<name>/register`, which takes the size and MD5 from the stored object.
 //!
 //! For `usnm_ocr`, only plain first-attempt single-page jobs go: retries, bundled and line jobs, and failed
-//! records are skipped. Records are only read (no lock, no save). Each job's two inputs are put
+//! records are skipped. A page requeued out of an OCR bundle is marked only on the BOINC server's
+//! copy of its record, so that copy is checked too (`Config::with_server_root`, #2651).
+//! Records are only read (no lock, no save). Each job's two inputs are put
 //! under the physical names `submit_unit` stages (`<id>_page`, `<id>_request_json`), then the
 //! jobs that uploaded are created in chunks. Safe to repeat: a same-contents upload is
 //! idempotent and an existing job name counts as already submitted.
@@ -161,6 +163,8 @@ pub struct Config {
     /// The largest body the admin upload takes; a bigger input goes through `r2`.
     max_upload: usize,
     r2: Option<R2>,
+    /// The BOINC server's root, when its records are checked too (`with_server_root`).
+    server_root: Option<PathBuf>,
 }
 
 /// The R2 bucket behind the server's files, for inputs over the admin upload cap.
@@ -245,7 +249,21 @@ impl Config {
             app: App::default(),
             max_upload: MAX_UPLOAD,
             r2: None,
+            server_root: None,
         })
+    }
+
+    /// Also read each `usnm_ocr` job's record under the BOINC server's own root, and skip a job
+    /// the server has submitted or taken out of a bundle (#2651). A root without a `jobs`
+    /// directory is refused: a wrong path would pass every job.
+    pub fn with_server_root(mut self, root: &Path) -> anyhow::Result<Config> {
+        ensure!(
+            root.join("jobs").is_dir(),
+            "no jobs directory under the server root {}",
+            root.display()
+        );
+        self.server_root = Some(root.to_owned());
+        Ok(self)
     }
 
     /// Put inputs over the admin upload cap straight to this bucket.
@@ -382,6 +400,25 @@ fn skip_reason(record: &Record) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Why the BOINC server's own record of job `id` under `root` keeps it from being sent. The
+/// server marks a page it submitted, bundled or requeued out of a bundle there only: collection
+/// leaves the controller's record as it was, a plain first attempt (#2651).
+fn server_skip_reason(root: &Path, id: &str) -> anyhow::Result<Option<&'static str>> {
+    if !dir(root, id)?.join("record.json").try_exists()? {
+        return Ok(None);
+    }
+    let record = load(root, id).context("reading the BOINC server's record")?;
+    Ok(
+        if record.unbundled.is_some() || record.left_bundle.is_some() {
+            Some("the BOINC server requeued it out of a bundle")
+        } else if record.stage != Stage::Reserved {
+            Some("the BOINC server has already submitted it")
+        } else {
+            skip_reason(&record)
+        },
+    )
 }
 
 /// Why this ndlocr or quality unit is not sent: the on-prem submit has already taken it.
@@ -861,7 +898,18 @@ pub async fn run(cfg: &Config, root: &Path, ids: &[String], all: bool) -> anyhow
                 continue;
             }
         };
-        if let Some(why) = item.skip_reason() {
+        let mut skip = item.skip_reason();
+        if let (None, Item::Ocr(_), Some(server)) = (skip, &item, &cfg.server_root) {
+            skip = match server_skip_reason(server, &id) {
+                Ok(why) => why,
+                Err(e) => {
+                    report.failed += 1;
+                    report.lines.push(format!("{id}: failed: {e:#}"));
+                    continue;
+                }
+            };
+        }
+        if let Some(why) = skip {
             report.skipped += 1;
             report.lines.push(format!("{id}: skipped: {why}"));
             continue;
@@ -1444,6 +1492,97 @@ mod tests {
             report.to_string(),
             "submitted 0, already there 0, skipped 4, failed 0"
         );
+        let m = s.lock().unwrap();
+        assert!(m.puts.is_empty() && m.posts.is_empty());
+    }
+
+    /// #2651: the server's marks never reach the controller's record, so with two roots only the
+    /// server's copy shows that a page was requeued out of its bundle.
+    #[tokio::test]
+    async fn a_page_the_server_requeued_or_submitted_is_skipped_with_two_roots() {
+        use crate::bundle::spool::{requeue, Failure};
+        let controller = tempfile::tempdir().unwrap();
+        let server = tempfile::tempdir().unwrap();
+        let page = b"page bytes";
+        let r: Vec<Record> = (1..=6).map(|seq| record(page, seq, |_| {})).collect();
+        for r in &r {
+            stage(controller.path(), r, page);
+        }
+        let on_server = |i: usize, f: &dyn Fn(&mut Record)| {
+            let mut copy = r[i].clone();
+            f(&mut copy);
+            stage(server.path(), &copy, page);
+        };
+        // 0 and 1 were requeued by the server's own code; 2 waits in a bundle; 3 was submitted
+        // alone; 4 was only pulled; the server has no record of 5.
+        for i in 0..3 {
+            on_server(i, &|r| {
+                r.stage = Stage::Submitted;
+                r.bundle = Some("b".repeat(64));
+            });
+        }
+        for (i, failure) in [(0, Failure::Page), (1, Failure::Bundle)] {
+            requeue(server.path(), &r[i].job.id, "failed", failure).unwrap();
+        }
+        on_server(3, &|r| r.stage = Stage::Submitted);
+        on_server(4, &|_| {});
+
+        let (s, base) = serve(Mock::default()).await;
+        // The controller's root alone shows six plain first attempts.
+        let alone = run(&cfg(&base, 100, true), controller.path(), &[], true)
+            .await
+            .unwrap();
+        assert_eq!(alone.submitted, 6);
+
+        let checked = cfg(&base, 100, false)
+            .with_server_root(server.path())
+            .unwrap();
+        let report = run(&checked, controller.path(), &[], true).await.unwrap();
+        assert_eq!(
+            report.to_string(),
+            "submitted 2, already there 0, skipped 4, failed 0"
+        );
+        for (i, why) in [
+            (0, "the BOINC server requeued it out of a bundle"),
+            (1, "the BOINC server requeued it out of a bundle"),
+            (2, "the BOINC server has already submitted it"),
+            (3, "the BOINC server has already submitted it"),
+        ] {
+            let line = format!("{}: skipped: {why}", r[i].job.id);
+            assert!(report.lines.contains(&line), "{line}: {:?}", report.lines);
+        }
+        let m = s.lock().unwrap();
+        let mut sent: Vec<&str> = m.posts[0]["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["name"].as_str().unwrap())
+            .collect();
+        sent.sort_unstable();
+        let mut want = [r[4].job.workunit(), r[5].job.workunit()];
+        want.sort_unstable();
+        assert_eq!(sent, want);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_server_record_or_root_sends_nothing() {
+        let controller = tempfile::tempdir().unwrap();
+        let server = tempfile::tempdir().unwrap();
+        let page = b"page bytes";
+        let r = record(page, 1, |_| {});
+        stage(controller.path(), &r, page);
+        let (s, base) = serve(Mock::default()).await;
+        // A root with no jobs directory is a wrong path, not a server without records.
+        assert!(cfg(&base, 100, false)
+            .with_server_root(server.path())
+            .is_err());
+        let path = server.path().join("jobs").join(&r.job.id);
+        atomic(&path.join("record.json"), b"{").unwrap();
+        let checked = cfg(&base, 100, false)
+            .with_server_root(server.path())
+            .unwrap();
+        let report = run(&checked, controller.path(), &[], true).await.unwrap();
+        assert_eq!((report.failed, report.submitted), (1, 0));
         let m = s.lock().unwrap();
         assert!(m.puts.is_empty() && m.posts.is_empty());
     }

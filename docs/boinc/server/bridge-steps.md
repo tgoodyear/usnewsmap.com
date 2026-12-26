@@ -224,7 +224,7 @@ there, so the inputs go up over HTTPS and the server keeps them in its own bucke
 Nothing in the running bridge, the timers or the scripts calls it, and `submit` is unchanged.
 
 ```
-usnm-boinc cloud submit --root <controller root> --base-url https://<dev server> --token-file <file> (--id <job id>... | --all) [--app usnm_ocr|usnm_ndlocr|usnm_quality] [--batch-size N] [--dry-run]
+usnm-boinc cloud submit --root <controller root> (--server-root <BOINC server root> | --no-server) --base-url https://<dev server> --token-file <file> (--id <job id>... | --all) [--app usnm_ocr|usnm_ndlocr|usnm_quality] [--batch-size N] [--dry-run]
        [--r2-endpoint <url> --r2-bucket <name> --r2-credentials-file <file>]
 ```
 
@@ -234,6 +234,11 @@ staged quality units (see "usnm_quality" and "Inputs over the admin cap" below).
 - Records under `<root>/jobs/` are only read: no lock is taken and no record is saved, so a job's on-prem stage is
   never changed. Run it on a copy of the root, or on jobs the on-prem server isn't given, so a page isn't computed
   twice.
+- `usnm_ocr` needs `--server-root`, the on-prem BOINC server's own root, or `--no-server` when no BOINC server was given
+  the jobs. When a page fails in an OCR bundle, only the server's copy of its record is marked, and the controller's
+  still looks like a first attempt (#2651). A job that the server has submitted, bundled or requeued out of a bundle is
+  skipped. A server record that can't be read fails that job, and a root without a `jobs` directory stops the run. A
+  copy of the server's root is as old as the copy. The other apps take neither option.
 - Only plain first-attempt single-page jobs that are reserved or submitted go, the stages `collect` takes a result in.
   Prepared records (their reservation never finished), settled ones (held results included), retries, bundled and unbundled pages and line jobs
   are skipped and listed. `request.json` and `page` get the checks `submit_unit` makes (the request equals the record's

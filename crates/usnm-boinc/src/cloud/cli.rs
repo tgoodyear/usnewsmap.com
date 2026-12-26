@@ -162,6 +162,14 @@ pub struct SubmitArgs {
     /// ndlocr or quality root, with units at `<root>/units/<doc>/`.
     #[arg(long)]
     root: PathBuf,
+    /// The BOINC server's own root, with its copies of the records at `<root>/jobs/<id>/`. A
+    /// usnm_ocr job that the server has submitted, or requeued out of a bundle, is skipped: only
+    /// that copy shows it. usnm_ocr needs this or --no-server.
+    #[arg(long, conflicts_with = "no_server")]
+    server_root: Option<PathBuf>,
+    /// The jobs under --root were never given to a BOINC server, so there is no copy to check.
+    #[arg(long)]
+    no_server: bool,
     /// The app to submit.
     #[arg(long, value_enum, default_value_t)]
     app: cloud_submit::App,
@@ -196,6 +204,24 @@ pub struct SubmitArgs {
     /// taken from the command line and never logged.
     #[arg(long, requires = "r2_endpoint")]
     r2_credentials_file: Option<PathBuf>,
+}
+
+impl SubmitArgs {
+    /// usnm_ocr records need one of --server-root and --no-server; the other apps keep the
+    /// on-prem state in the units under --root and take neither.
+    fn check_server(&self) -> anyhow::Result<()> {
+        let given = self.server_root.is_some() || self.no_server;
+        if self.app == cloud_submit::App::Ocr && !given {
+            bail!(
+                "usnm_ocr needs --server-root <the BOINC server's root>, or --no-server if no \
+                 BOINC server was given these jobs"
+            );
+        }
+        if self.app != cloud_submit::App::Ocr && given {
+            bail!("--server-root and --no-server are for usnm_ocr");
+        }
+        Ok(())
+    }
 }
 
 fn read_token(file: &Option<PathBuf>, env: &str) -> anyhow::Result<String> {
@@ -297,6 +323,7 @@ pub async fn run(command: CloudCommands) -> anyhow::Result<()> {
             }
         }
         CloudCommands::Submit(a) => {
+            a.check_server()?;
             let token = if a.dry_run {
                 String::new()
             } else {
@@ -308,6 +335,9 @@ pub async fn run(command: CloudCommands) -> anyhow::Result<()> {
                 (&a.r2_endpoint, &a.r2_bucket, &a.r2_credentials_file)
             {
                 cfg = cfg.with_r2(cloud_submit::R2::new(endpoint, bucket, credentials)?);
+            }
+            if let Some(server) = &a.server_root {
+                cfg = cfg.with_server_root(server)?;
             }
             let report = cloud_submit::run(&cfg, &a.root, &a.ids, a.all).await?;
             println!("{report}");
@@ -384,5 +414,41 @@ mod signing_secret_tests {
         assert_eq!(read(b"sek\n\n").unwrap(), "sek\n");
         assert!(read(b"").is_err());
         assert!(read(b"\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod submit_args_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: SubmitArgs,
+    }
+
+    /// #2651: a usnm_ocr run names the server's root or says there is none.
+    #[test]
+    fn usnm_ocr_needs_the_server_root_or_no_server() {
+        let parse = |extra: &[&str]| {
+            let base = [
+                "x",
+                "--root",
+                "r",
+                "--base-url",
+                "https://x.example",
+                "--all",
+            ];
+            Cli::try_parse_from(base.iter().chain(extra)).map(|c| c.args)
+        };
+        let ok = |extra: &[&str]| parse(extra).unwrap().check_server().is_ok();
+        assert!(!ok(&[]));
+        assert!(ok(&["--server-root", "s"]));
+        assert!(ok(&["--no-server"]));
+        assert!(parse(&["--server-root", "s", "--no-server"]).is_err());
+        assert!(ok(&["--app", "usnm_quality"]));
+        assert!(!ok(&["--app", "usnm_quality", "--no-server"]));
+        assert!(!ok(&["--app", "usnm_ndlocr", "--server-root", "s"]));
     }
 }
