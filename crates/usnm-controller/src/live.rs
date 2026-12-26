@@ -41,7 +41,7 @@ use crate::store::{self, Numbered, Waits};
 /// How long the job and the place under the plan's lease last without a renewal.
 pub(crate) const STAY: Duration = Duration::from_secs(120);
 /// The longest wait for the tick lock, and then for the admission lock.
-const TICK_LOCK_WAIT: Duration = Duration::from_secs(900);
+pub(crate) const TICK_LOCK_WAIT: Duration = Duration::from_secs(900);
 /// A tick keeps the admission lock for a whole gold run or refill. Shorter than the service's
 /// stop time.
 const ADMISSION_WAIT: Duration = if cfg!(test) {
@@ -50,9 +50,9 @@ const ADMISSION_WAIT: Duration = if cfg!(test) {
     Duration::from_secs(1800)
 };
 /// While waiting for one of those two locks: how often the worker looks whether to stop.
-const LOOK: Duration = Duration::from_secs(1);
+pub(crate) const LOOK: Duration = Duration::from_secs(1);
 /// Between two holds, for a tick that waits for the same locks.
-const BETWEEN: Duration = if cfg!(test) {
+pub(crate) const BETWEEN: Duration = if cfg!(test) {
     Duration::from_millis(5)
 } else {
     Duration::from_secs(5)
@@ -108,7 +108,7 @@ pub struct Done {
 }
 
 /// Ends [`Runner::keep`].
-struct Kept<'a, R: Runner>(&'a R);
+pub(crate) struct Kept<'a, R: Runner>(pub(crate) &'a R);
 
 impl<R: Runner> Drop for Kept<'_, R> {
     fn drop(&mut self) {
@@ -199,7 +199,7 @@ fn write_handover(path: &Path, plan: &str, entries: &[Numbered]) -> anyhow::Resu
 }
 
 /// The tick lock, shared with ticks that run side by side. The held archive takes it alone.
-async fn tick_lock(path: &Path, at_most: Duration) -> anyhow::Result<Option<File>> {
+pub(crate) async fn tick_lock(path: &Path, at_most: Duration) -> anyhow::Result<Option<File>> {
     let lock = OpenOptions::new()
         .append(true)
         .create(true)

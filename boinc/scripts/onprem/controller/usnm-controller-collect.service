@@ -1,0 +1,28 @@
+[Unit]
+Description=BOINC controller: the Collect worker for the plans it owns (publishes finished pages)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/usnm/boinc-controller.json
+
+[Service]
+# Only a plan with "collect": {"live": true} in the configuration is collected. install.sh does not
+# enable it: the steps are in docs/boinc/server/controller-collect-worker.md.
+ExecStart=/usr/local/bin/usnm-controller collect --config /etc/usnm/boinc-controller.json
+# The checkout, identity and settings that the plan's ticks have.
+WorkingDirectory=/opt/usnm
+Environment=HOME=/root USNM_SETTINGS_HOME=/root/.config/usnewsmap
+Restart=on-failure
+RestartSec=15
+# A stop waits for the running step. If the worker is killed all the same, its step goes on to its
+# end with the tick lock, so the archive does not start beside it.
+TimeoutStopSec=45min
+KillMode=process
+OOMPolicy=continue
+Nice=10
+MemoryMax=2G
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

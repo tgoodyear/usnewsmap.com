@@ -1317,10 +1317,13 @@ class Transport:
                  batch_submit=False, batch_spool_out=False, batch_collect=False, batch_export=False,
                  export_together=False, onprem_handoff=(), timings=None, rest_journals=False, collect_parallel=1,
                  collect_group_jobs=None, skip_truncated=False, extra_claim_languages=(), skip_claim_languages=(),
-                 step_lock_wait_secs=0, local_lock=False, ssh_reads=False, plan_scope=False, refill_worker=False):
+                 step_lock_wait_secs=0, local_lock=False, ssh_reads=False, plan_scope=False, refill_worker=False,
+                 collect_worker=False):
         self.config = config
         # --refill-worker: this plan's journals may move while the host reads them too.
         self.refill_worker = refill_worker
+        # --collect-worker: so may they while the collect worker publishes.
+        self.collect_worker = collect_worker
         # --plan-scope (#1836): the plan's own controller lease and reports, and PLAN_SCOPE on
         # its BOINC host steps, so plans tick side by side. Only for a hand-off plan whose
         # hand-off steps all run on-prem; the admission lock in main() goes with it. With
@@ -1591,6 +1594,8 @@ class Transport:
             variables["PLAN_SCOPE"] = self.config["plan"]
             if self.refill_worker and step == "read-journals":
                 variables["PLAN_SCOPE"] += "-refill"
+            elif self.collect_worker and step == "read-journals":
+                variables["PLAN_SCOPE"] += "-collect"
         if target == "handoff" and onprem and (not lock_step or step == "write-held-pages"):
             variables["EXPECTED_HANDOFF_URL"] = self.handoff_url
         if target == "handoff" and step in ("read-object", "read-journals") and MAX_JOBS != DEFAULT_MAX_JOBS:
@@ -6304,17 +6309,25 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
          gold_refill_when_empty=False, backlog_refill_when_empty=False, backlog_refill_under=None,
          refill_first_under=None, collect_budget_secs=None,
          sibling_live=None, sibling_claimed=None, sibling_deadline_retries=None,
-         journal_high=None, journal_low=None, global_hard_cap=None, archive_dir=None, refill_worker=None):
+         journal_high=None, journal_low=None, global_hard_cap=None, archive_dir=None, refill_worker=None,
+         collect_worker=False):
     """One tick. `admission` (an Admission, #1836) is the lock of a plan that ticks beside others:
     gold, and publishing held pages through claims, exports, submits and spot replays, run only
     while it is held, after reading every plan's journals, claims (`refresh_sibling_claims`) and
     workunits again.
 
     `refill_worker` is the hand-over file of the worker that claims, exports and submits for this
-    plan: the tick takes the worker's claims into its state and does everything else."""
+    plan: the tick takes the worker's claims into its state and does everything else.
+
+    `collect_worker`: a worker collects this plan's results. The tick collects none, and notes in
+    its state that it leaves them, which the worker waits for."""
     require(refill_worker is None or (config.get("source") == "queue" and admission is not None
                                       and config.get("app", OCR_APP_NAME) == OCR_APP_NAME),
             f"--refill-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope")
+    require(not collect_worker or (config.get("source") == "queue" and admission is not None
+                                   and config.get("app", OCR_APP_NAME) == OCR_APP_NAME
+                                   and config.get(CONTAINER_SPOT_KEY) is None),
+            f"--collect-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope and no {CONTAINER_SPOT_KEY}")
     if config.get("app") == SURYA_APP_NAME:
         require(admission is None, "--plan-scope is for hand-off plans")
         require(refill_cap is None, "--refill-cap is for OCR plans")
@@ -6374,6 +6387,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         state["refill_worker_file"] = str(refill_worker)
         state.setdefault("refill_worker_seq", 0)
         unsure = ()
+    if collect_worker:
+        state["collect_worker"] = True
+    else:
+        state.pop("collect_worker", None)
     snapshot = transport.inventory()
     now = time.time() if now is None else now
     tick_started = time.monotonic()
@@ -6803,7 +6820,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             continue  # its scope is held (#835): collected again only by hand, once lifted
         if job_id in kept_out:
             continue  # a cross-build spot pair is out of its limits: not imported until settled
-        if record["stage"] != "published" and remote and remote["spool"]:
+        if record["stage"] != "published" and remote and remote["spool"] and not collect_worker:
             if len(to_collect) >= collect_limit:
                 collect_truncated = True  # the rest is backlog, for the next tick
                 continue
@@ -8078,6 +8095,10 @@ def run_main(argv=None):
                         help="with --plan-scope: usnm-controller claims, exports and submits for this plan and "
                              "names its claims in FILE; the tick takes them into its state, refills nothing and "
                              "does the rest. To take the refill back, stop the worker and drop the flag")
+    parser.add_argument("--collect-worker", action="store_true",
+                        help="with --plan-scope, --batch-spool-out and --batch-collect: usnm-controller collects "
+                             "this plan's results; the tick collects none and does the rest. To take the "
+                             "collection back, stop the worker and drop the flag")
     parser.add_argument("--onprem-handoff", action="append", choices=sorted(ONPREM_HANDOFF), default=[],
                         help="run this hand-off step (claim, with its release, or collect) on the on-prem BOINC "
                              "host through step_command instead of the Azure hand-off job; repeat for both (#967)")
@@ -8170,6 +8191,11 @@ def run_main(argv=None):
             args.plan_scope and args.refill_worker.is_absolute() and config.get("source") == "queue"
             and config.get("app", OCR_APP_NAME) == OCR_APP_NAME),
             f"--refill-worker is an absolute path, for queue-fed {OCR_APP_NAME} plans with --plan-scope")
+        require(not args.collect_worker or (
+            args.plan_scope and args.batch_spool_out and args.batch_collect and config.get("source") == "queue"
+            and config.get("app", OCR_APP_NAME) == OCR_APP_NAME and config.get(CONTAINER_SPOT_KEY) is None),
+            f"--collect-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope, --batch-spool-out and "
+            f"--batch-collect, and without {CONTAINER_SPOT_KEY}")
         if not args.apply and surya:
             # What-if: the steps a tick would run when the queue is empty, with the largest
             # SURYA_MAX the submit step can get. Nothing is read or run.
@@ -8195,6 +8221,7 @@ def run_main(argv=None):
                 "local_lock": args.local_lock, "ssh_reads": args.ssh_reads,
                 "plan_scope": args.plan_scope,
                 "refill_worker": args.refill_worker is not None,
+                "collect_worker": args.collect_worker,
                 "batch_size": config["batch_size"],
                 "refill_cap": config["batch_size"] if args.refill_cap is None else args.refill_cap,
             }
@@ -8257,12 +8284,15 @@ def run_main(argv=None):
                 step_lock_wait_secs=args.step_lock_wait_secs, local_lock=args.local_lock,
                 ssh_reads=args.ssh_reads, plan_scope=args.plan_scope,
                 refill_worker=args.refill_worker is not None,
+                collect_worker=args.collect_worker,
             )
             tick_kwargs = {"drain": args.drain, "dead_letter_failed": args.dead_letter_failed}
             if args.archive_dir is not None:
                 tick_kwargs["archive_dir"] = args.archive_dir
             if args.refill_worker is not None:
                 tick_kwargs["refill_worker"] = args.refill_worker
+            if args.collect_worker:
+                tick_kwargs["collect_worker"] = True
             if config.get("app") == NATIVE_APP_NAME and NATIVE_SPOT_KEY in config:
                 tick_kwargs["pair_log"] = PairStore(args.state_dir / NATIVE_SPOT_PAIR_LOG).append
                 tick_kwargs["resolution_log"] = PairStore(args.state_dir / NATIVE_SPOT_RESOLUTION_LOG,

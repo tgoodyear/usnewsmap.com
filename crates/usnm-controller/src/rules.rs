@@ -293,7 +293,19 @@ pub fn hex64(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The tick's state file, as far as a refill reads it.
+/// `/<path>/results/<path>` in letters that a step's variables may have.
+fn result_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+        && path[1..]
+            .find("/results/")
+            .is_some_and(|at| at > 0 && !path.ends_with("/results/"))
+}
+
+/// The tick's state file, as far as a worker reads it.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct State {
     plan: Option<String>,
@@ -314,6 +326,9 @@ pub struct State {
     refill_worker_file: Option<String>,
     /// The last hand-over entry the tick took. It stays when the refill goes back to the tick.
     refill_worker_seq: Option<i64>,
+    /// The tick's `--collect-worker`. Absent while the tick collects by itself.
+    #[serde(default)]
+    collect_worker: bool,
     /// See [`State::mark_elsewhere`].
     #[serde(skip)]
     elsewhere: BTreeSet<String>,
@@ -332,6 +347,14 @@ impl State {
             (Some(_), Some(_)) => stop("the last tick read another --refill-worker file"),
             _ => stop("no tick has run with --refill-worker yet"),
         }
+    }
+
+    /// An error while the tick still collects by itself.
+    pub fn collection_is_the_workers(&self) -> anyhow::Result<()> {
+        if self.collect_worker {
+            return Ok(());
+        }
+        stop("no tick has run with --collect-worker yet")
     }
 
     /// Notes the plan's reserved jobs whose held result a sibling plan has archived: the page is
@@ -653,6 +676,34 @@ impl View<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The plan's jobs with a result on the BOINC host, and where it is there, in job id order.
+    /// As the tick, this leaves a page alone that has another plan's journal too, and a job that
+    /// is still being submitted.
+    pub fn to_collect(&self, journals: &Journals) -> anyhow::Result<Vec<(String, String)>> {
+        let others: BTreeSet<&str> = journals
+            .values()
+            .filter(|j| !self.own(j))
+            .map(Journal::page)
+            .collect();
+        let mut found = Vec::new();
+        for journal in journals.values() {
+            let id = &journal.job.id;
+            if !self.own(journal)
+                || self.settled(journal)
+                || others.contains(journal.page())
+                || !self.inventory.spooled(id)
+                || self.inventory.stage(id) == Some("submitting")
+            {
+                continue;
+            }
+            let spool = self.inventory.jobs.get(id).and_then(|r| r.spool.as_ref());
+            let spool = spool.and_then(Value::as_str).unwrap_or("");
+            ensure!(result_path(spool), "invalid assimilator spool of job {id}");
+            found.push((id.clone(), spool.to_owned()));
+        }
+        Ok(found)
     }
 
     /// Whether BOINC has the job, or took it before.
@@ -1355,6 +1406,57 @@ mod tests {
         assert_eq!(merged(read).unwrap(), 4);
         assert!(merged(&read.replace("/a/", "/c/")).is_err());
         assert!(merged(r#"{"refill_worker_seq": 4}"#).is_err());
+    }
+
+    #[test]
+    fn a_finished_page_of_the_plan_is_collected_once() {
+        let s = settings(&config(), "").unwrap();
+        let spool = "/project/usnmocr/results/batch1";
+        let done = json!({"stage": "submitted", "spool": spool});
+        let i = inventory(json!({"jobs": {
+            id(1): done, id(2): done, id(3): done, id(4): done, id(5): done, id(6): done,
+            id(7): {"stage": "submitting", "spool": spool}, id(8): {"stage": "submitted", "spool": null},
+            id(9): {"stage": "failed", "spool": spool}, id(11): done}}));
+        let mut journals: Journals = [
+            journal(1, "plan-1", "reserved", json!({})),
+            journal(2, "plan-1", "published", json!({})),
+            journal(3, "plan-1", "failed", json!({})),
+            journal(4, "plan-1", "reserved", json!({"held": {"scope": "x"}})),
+            journal(5, "plan-2", "reserved", json!({})),
+            journal(6, "plan-1", "reserved", json!({})),
+            journal(7, "plan-1", "reserved", json!({})),
+            journal(8, "plan-1", "reserved", json!({})),
+            journal(9, "plan-1", "submitted", json!({})),
+            journal(11, "plan-1", "reserved", json!({})),
+        ]
+        .into();
+        // Another plan has a journal of page 6 too.
+        let (other, mut twin) = journal(10, "plan-2", "published", json!({}));
+        twin.job.message.page = Some(page(6));
+        journals.insert(other, twin);
+        let state = json!({"plan": "plan-1", "archived_runs": {id(11): "batch"}});
+        let state = State::parse(&state.to_string()).unwrap();
+        let found = |inventory: &Inventory| {
+            let view = View {
+                settings: &s,
+                inventory,
+                state: &state,
+            };
+            view.to_collect(&journals)
+        };
+        let expected = [1, 9].map(|n| (id(n), spool.to_owned()));
+        assert_eq!(found(&i).unwrap(), expected);
+        for odd in [
+            "/a/../results/b",
+            "/results/b",
+            "a/results/b",
+            "/a/results/",
+            "/a b/results/c",
+            "/a/b",
+        ] {
+            let i = inventory(json!({"jobs": {id(1): {"stage": "submitted", "spool": odd}}}));
+            assert!(found(&i).is_err(), "{odd}");
+        }
     }
 
     #[test]

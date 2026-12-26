@@ -1,0 +1,631 @@
+//! The collect worker: it publishes the finished pages of a plan that is handed to it, beside the
+//! plan's tick (`docs/boinc/server/controller-collect-worker.md`).
+//!
+//! Its work is a run of *holds*. A hold takes the locks, reads the inventory and the journals once,
+//! and then brings one group of jobs after another to the hand-off store and publishes it, with the
+//! same two steps as the tick. The locks are given back between holds, so that whoever needs the
+//! tick lock alone gets it.
+//!
+//! The worker keeps no state. A step that was cut off left the journals of what it did not finish
+//! as they were, and the next hold finds those jobs again.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+
+use crate::config::{Collect, Plan};
+use crate::host::{Host, Runner, RENEW};
+use crate::live::{tick_lock, Kept, BETWEEN, LOOK, TICK_LOCK_WAIT};
+use crate::rules::{Claims, State, View, STEP_IDS};
+use crate::settings::Settings;
+
+/// A hold begins no further group after this. The next hold has a new inventory.
+const HOLD_MOST: Duration = Duration::from_secs(20 * 60);
+
+/// The wait after a hold with a failed step, unless other results wait: a job that fails every
+/// time is not tried at every look.
+const AFTER_FAILURE: Duration = Duration::from_secs(5 * 60);
+
+/// What a hold did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Collected {
+    pub groups: usize,
+    /// Groups of which a step failed. Some of their jobs may be published all the same.
+    pub failed: usize,
+    /// Jobs in all those groups.
+    pub tried: usize,
+    /// Jobs with a result that no group of this hold had.
+    pub left: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    Done(Collected),
+    /// Why it did nothing.
+    Nothing(&'static str),
+}
+
+impl Hold {
+    /// Whether the next hold need not wait for new results.
+    fn goes_on(self) -> bool {
+        matches!(self, Self::Done(c) if c.left > 0 && c.failed < c.groups)
+    }
+}
+
+pub struct Worker<'a, R> {
+    runner: &'a R,
+    plan: &'a Plan,
+    collect: &'a Collect,
+    /// Set from outside to stop the worker after its running step.
+    stopping: &'a Cell<bool>,
+    /// The last job tried. The next group begins after it, so jobs that fail every time do not
+    /// keep the others waiting.
+    after: RefCell<String>,
+}
+
+impl<'a, R: Runner> Worker<'a, R> {
+    pub fn new(
+        runner: &'a R,
+        plan: &'a Plan,
+        collect: &'a Collect,
+        stopping: &'a Cell<bool>,
+    ) -> Self {
+        Self {
+            runner,
+            plan,
+            collect,
+            stopping,
+            after: RefCell::default(),
+        }
+    }
+
+    /// Why the worker may not work now.
+    fn idle(&self) -> anyhow::Result<Option<&'static str>> {
+        if self.stopping.get() {
+            return Ok(Some("stopping"));
+        }
+        if self.collect.paused.try_exists()? {
+            return Ok(Some("timers_paused"));
+        }
+        // A symlink is not the operator's file, as the tick's wrapper has it.
+        match self.collect.side_by_side.symlink_metadata() {
+            Ok(found) if found.is_file() => Ok(None),
+            Ok(_) => Ok(Some("not_side_by_side")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Some("not_side_by_side"))
+            }
+            Err(error) => Err(error).context("the side-by-side file"),
+        }
+    }
+
+    /// Takes the locks, outermost first, collects, and gives them back in the other order.
+    pub async fn hold(&self) -> anyhow::Result<Hold> {
+        if let Some(why) = self.idle()? {
+            return Ok(Hold::Nothing(why));
+        }
+        let settings = Settings::collecting(
+            &self.plan.plan,
+            &self.plan.app,
+            &read(&self.collect.controller_config)?,
+            &read(&self.collect.flags)?,
+        )?;
+        let told = async {
+            while !self.stopping.get() {
+                tokio::time::sleep(LOOK).await;
+            }
+        };
+        let ticks = tokio::select! {
+            biased;
+            () = told => return Ok(Hold::Nothing("stopping")),
+            ticks = tick_lock(&self.collect.tick_lock, TICK_LOCK_WAIT) => ticks?,
+        };
+        let Some(ticks) = ticks else {
+            return Ok(Hold::Nothing("tick_lock_busy"));
+        };
+        // A step that outlives a killed worker keeps the tick lock.
+        self.runner
+            .keep(Some([ticks.try_clone()?, ticks.try_clone()?]));
+        let _kept = Kept(self.runner);
+        let host = Host::collecting(self.runner, &settings);
+        host.acquire().await?;
+        let work = async {
+            let done = self.locked(&host, &settings).await;
+            host.release().await;
+            done
+        };
+        tokio::select! {
+            biased;
+            done = work => done,
+            () = async {
+                loop {
+                    tokio::time::sleep(RENEW).await;
+                    host.renew().await;
+                }
+            } => unreachable!("it has no end"),
+        }
+    }
+
+    async fn locked(&self, host: &Host<'_, R>, settings: &Settings) -> anyhow::Result<Hold> {
+        // Another holder of the locks may have paused the timers meanwhile.
+        if let Some(why) = self.idle()? {
+            return Ok(Hold::Nothing(why));
+        }
+        let from = Instant::now();
+        let (inventory, journals) = tokio::join!(host.inventory(), host.journals());
+        let (inventory, journals) = (inventory?, journals?);
+        // After the journals: a job whose journal is gone is in the state by then.
+        let mut own = state(&self.collect.state_dir)?;
+        own.check(settings)?;
+        own.collection_is_the_workers()?;
+        let siblings = settings
+            .siblings
+            .iter()
+            .map(|dir| state(dir))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut archived: BTreeSet<String> = own.archived().cloned().collect();
+        archived.extend(siblings.iter().flat_map(|s| s.archived().cloned()));
+        let claims = Claims::new(&own, archived);
+        own.mark_elsewhere(&siblings, &journals, &claims);
+        let view = View {
+            settings,
+            inventory: &inventory,
+            state: &own,
+        };
+        let mut jobs = view.to_collect(&journals)?;
+        if jobs.is_empty() {
+            return Ok(Hold::Nothing("nothing_finished"));
+        }
+        let next = jobs.partition_point(|(id, _)| *id <= *self.after.borrow());
+        let first = next % jobs.len();
+        jobs.rotate_left(first);
+        let reading_secs = from.elapsed().as_secs();
+        let mut done = Collected {
+            left: jobs.len(),
+            ..Collected::default()
+        };
+        for group in jobs.chunks(STEP_IDS).take(self.collect.hold_groups) {
+            if from.elapsed() >= HOLD_MOST || self.idle()?.is_some() {
+                break;
+            }
+            host.check()?;
+            // As in the tick, the jobs that did arrive are published although others did not, and
+            // a failed group does not keep the next one waiting.
+            let brought = host.spool_out(group).await;
+            host.check()?;
+            let published = host.collect(group).await;
+            for (step, said) in [("spool-out", &brought), ("collect", &published)] {
+                if let Err(error) = said {
+                    tracing::warn!(
+                        plan = self.plan.plan,
+                        step,
+                        first = group[0].0,
+                        jobs = group.len(),
+                        error = format!("{error:#}"),
+                        "the step failed; its jobs are tried again"
+                    );
+                }
+            }
+            done.groups += 1;
+            done.failed += usize::from(brought.is_err() || published.is_err());
+            done.tried += group.len();
+            done.left -= group.len();
+            if let Some((last, _)) = group.last() {
+                self.after.borrow_mut().clone_from(last);
+            }
+        }
+        tracing::info!(
+            plan = self.plan.plan,
+            groups = done.groups,
+            failed = done.failed,
+            tried = done.tried,
+            left = done.left,
+            reading_secs,
+            secs = from.elapsed().as_secs(),
+            "collected"
+        );
+        Ok(Hold::Done(done))
+    }
+}
+
+fn read(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+fn state(dir: &Path) -> anyhow::Result<State> {
+    let path = dir.join("state.json");
+    State::parse(&read(&path)?).with_context(|| format!("in {}", path.display()))
+}
+
+/// Gives each plan a hold in turn until the worker is told to stop.
+pub async fn run<R: Runner>(
+    workers: &[Worker<'_, R>],
+    stopping: &Cell<bool>,
+    poll: Duration,
+    once: bool,
+) -> anyhow::Result<()> {
+    // Why each plan did nothing at its last turn: said once, not at every look.
+    let mut said = vec![""; workers.len()];
+    loop {
+        let mut goes_on = false;
+        let mut failed = None;
+        for (worker, said) in workers.iter().zip(&mut said) {
+            let plan = &worker.plan.plan;
+            match worker.hold().await {
+                Ok(hold) => {
+                    goes_on |= hold.goes_on();
+                    let why = match hold {
+                        Hold::Nothing(why) => why,
+                        Hold::Done(_) => "",
+                    };
+                    if why != *said && !why.is_empty() {
+                        tracing::info!(plan, why, "nothing collected");
+                    }
+                    *said = why;
+                    if let Hold::Done(Collected { failed: 1.., .. }) = hold {
+                        failed = Some(anyhow::anyhow!("a step of {plan} failed"));
+                    }
+                }
+                Err(error) => {
+                    *said = "";
+                    tracing::warn!(
+                        plan,
+                        error = format!("{error:#}"),
+                        "the hold failed; trying again"
+                    );
+                    failed = Some(error.context(format!("collecting {plan}")));
+                }
+            }
+        }
+        if once {
+            return failed.map_or(Ok(()), Err);
+        }
+        let from = Instant::now();
+        let wait = match failed {
+            _ if goes_on => BETWEEN,
+            Some(_) => poll.max(AFTER_FAILURE),
+            None => poll,
+        };
+        while from.elapsed() < wait {
+            if stopping.get() {
+                return Ok(());
+            }
+            tokio::time::sleep(LOOK.min(wait - from.elapsed().min(wait))).await;
+        }
+        if stopping.get() {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::host::{self, Output};
+    use crate::settings::tests::{collecting, config, COLLECT_FLAGS};
+
+    fn id(n: usize) -> String {
+        format!("{n:064x}")
+    }
+
+    /// A BOINC host with finished jobs, by number.
+    #[derive(Default)]
+    struct Fake {
+        /// Each job's plan and stage.
+        journals: RefCell<BTreeMap<usize, (&'static str, &'static str)>>,
+        /// Jobs whose collection fails.
+        bad: BTreeSet<usize>,
+        /// Jobs whose results do not arrive.
+        lost: BTreeSet<usize>,
+        /// Steps that ran, with their jobs.
+        ran: RefCell<Vec<(String, Vec<usize>)>>,
+        locked: Cell<bool>,
+        nonce: RefCell<String>,
+        /// Done at the first collect.
+        at_collect: RefCell<Option<Box<dyn Fn()>>>,
+    }
+
+    impl Fake {
+        fn answer(&self, argv: &[String]) -> Result<Value, String> {
+            let after = |key: &str| {
+                let at = argv.iter().position(|a| a == key).unwrap();
+                argv[at + 1].clone()
+            };
+            let vars: BTreeMap<&str, &str> = argv
+                .windows(2)
+                .filter(|w| w[0] == "--var")
+                .map(|w| w[1].split_once('=').unwrap())
+                .collect();
+            let step = after("--step");
+            for scope in ["PLAN_SCOPE", "LOCK_PLAN"] {
+                assert!(vars.get(scope).is_none_or(|s| *s == "plan-1-collect"));
+            }
+            let numbers = |list: &str| -> Vec<usize> {
+                list.split(',')
+                    .map(|j| usize::from_str_radix(&j[..64], 16).unwrap())
+                    .collect()
+            };
+            let mut jobs = Vec::new();
+            let said = match step.as_str() {
+                "lock-acquire" => {
+                    assert!(!self.locked.replace(true));
+                    Ok(json!({"generation": 1}))
+                }
+                "lock-release" => {
+                    assert!(self.locked.replace(false));
+                    Ok(json!(""))
+                }
+                "lock-renew" => Ok(json!("")),
+                "batch-inventory" => {
+                    *self.nonce.borrow_mut() = vars["BATCH_NONCE"].into();
+                    Ok(json!(""))
+                }
+                "read-object" => {
+                    let all: Vec<String> = self.journals.borrow().keys().map(|n| id(*n)).collect();
+                    let stage = |id: &String| {
+                        let spool = format!("/project/usnmocr/results/{}", &id[60..]);
+                        (id.clone(), json!({"stage": "submitted", "spool": spool}))
+                    };
+                    let jobs: serde_json::Map<String, Value> = all.iter().map(stage).collect();
+                    Ok(json!({"schema_version": 1, "nonce": *self.nonce.borrow(),
+                        "created_at": host::now(), "pending_workunits": 0, "active_hosts": 5,
+                        "pending_ocr_workunits": 0, "pending_jobs": [], "existing_jobs": all,
+                        "jobs": jobs}))
+                }
+                "read-journals" => {
+                    let record = |(n, (plan, stage)): (&usize, &(&str, &str))| {
+                        let job = json!({"id": id(*n), "engine": {"image": "i", "timeout_secs": 60},
+                            "message": {"page": format!("sn1/1900-01-01/ed-1/seq-{n}"),
+                                "batch": "dlc_a", "reason": "bulk"}});
+                        (
+                            format!("dispatch/jobs/{}/record.json", id(*n)),
+                            json!({"sha256": "x",
+                                "record": {"plan": plan, "stage": stage, "job": job}}),
+                        )
+                    };
+                    let all: serde_json::Map<String, Value> =
+                        self.journals.borrow().iter().map(record).collect();
+                    Ok(json!({"journals": all}))
+                }
+                "spool-out" => {
+                    jobs = numbers(vars["HANDOFF_SPOOLS"]);
+                    match jobs.iter().any(|n| self.lost.contains(n)) {
+                        true => Err("not all arrived".into()),
+                        false => Ok(json!("")),
+                    }
+                }
+                "collect" => {
+                    jobs = numbers(vars["JOB_IDS"]);
+                    if let Some(then) = self.at_collect.borrow_mut().take() {
+                        then();
+                    }
+                    let mut journals = self.journals.borrow_mut();
+                    for n in jobs.iter().filter(|n| !self.bad.contains(n)) {
+                        journals.get_mut(n).unwrap().1 = "published";
+                    }
+                    match jobs.iter().any(|n| self.bad.contains(n)) {
+                        true => Err("a page failed".into()),
+                        false => Ok(json!("")),
+                    }
+                }
+                other => panic!("{other}"),
+            };
+            if !step.starts_with("lock-") && !step.starts_with("read-") {
+                assert!(self.locked.get());
+                self.ran.borrow_mut().push((step, jobs));
+            }
+            said
+        }
+
+        /// The jobs of each collect step.
+        fn collected(&self) -> Vec<Vec<usize>> {
+            let ran = self.ran.borrow();
+            let steps = ran.iter().filter(|(step, _)| step == "collect");
+            steps.map(|(_, jobs)| jobs.clone()).collect()
+        }
+    }
+
+    impl Runner for Fake {
+        async fn run(&self, argv: &[String], _: Duration) -> anyhow::Result<Output> {
+            Ok(match self.answer(argv) {
+                Ok(said) => Output {
+                    code: Some(0),
+                    stdout: said.to_string(),
+                    stderr: String::new(),
+                },
+                Err(why) => Output {
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: why,
+                },
+            })
+        }
+    }
+
+    struct Bench {
+        dir: PathBuf,
+        plan: Plan,
+        fake: Fake,
+        stopping: Cell<bool>,
+    }
+
+    impl Bench {
+        fn new(jobs: impl IntoIterator<Item = usize>) -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let ms = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+            let name = format!("usnm-collect-{}-{ms}-{n}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("tick.json"), config().to_string()).unwrap();
+            std::fs::write(dir.join("tick.flags"), COLLECT_FLAGS).unwrap();
+            std::fs::write(dir.join("side-by-side"), "").unwrap();
+            let collect = json!({"live": true, "controller_config": dir.join("tick.json"),
+                "flags": dir.join("tick.flags"), "state_dir": dir, "repo": "/", "hold_groups": 2,
+                "tick_lock": dir.join("tick.lock"), "side_by_side": dir.join("side-by-side"),
+                "paused": dir.join("paused")});
+            let plan = json!({"plan": "plan-1", "app": "usnm_ocr", "low_unsent": 1,
+                "collect": collect});
+            let fake = Fake::default();
+            let own = jobs.into_iter().map(|n| (n, ("plan-1", "reserved")));
+            fake.journals.borrow_mut().extend(own);
+            let bench = Self {
+                dir,
+                plan: serde_json::from_value(plan).unwrap(),
+                fake,
+                stopping: Cell::new(false),
+            };
+            bench.state(json!({"collect_worker": true}));
+            bench
+        }
+
+        fn state(&self, more: Value) {
+            let digest = collecting(&config(), COLLECT_FLAGS).unwrap().digest;
+            let mut state = json!({"plan": "plan-1", "config_sha256": digest, "claims": {}});
+            let more = more.as_object().unwrap().clone();
+            state.as_object_mut().unwrap().extend(more);
+            std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
+        }
+
+        fn worker(&self) -> Worker<'_, Fake> {
+            let collect = self.plan.collect.as_ref().unwrap();
+            Worker::new(&self.fake, &self.plan, collect, &self.stopping)
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            assert!(std::thread::panicking() || !self.fake.locked.get());
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn done(groups: usize, failed: usize, tried: usize, left: usize) -> Hold {
+        Hold::Done(Collected {
+            groups,
+            failed,
+            tried,
+            left,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_hold_publishes_the_plans_own_finished_pages() {
+        let bench = Bench::new(1..=250);
+        let others = [
+            (251, ("plan-2", "reserved")),
+            (252, ("plan-1", "published")),
+        ];
+        bench.fake.journals.borrow_mut().extend(others);
+        bench.state(json!({"collect_worker": true, "archived_runs": {id(250): "b"}}));
+        let worker = bench.worker();
+        assert_eq!(worker.hold().await.unwrap(), done(2, 0, 200, 49));
+        assert_eq!(worker.hold().await.unwrap(), done(1, 0, 49, 0));
+        let nothing = Hold::Nothing("nothing_finished");
+        assert_eq!(worker.hold().await.unwrap(), nothing);
+        let all: Vec<usize> = bench.fake.collected().concat();
+        assert_eq!(all, (1..=249).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_collected_until_the_tick_leaves_it() {
+        let bench = Bench::new([1]);
+        bench.state(json!({}));
+        assert!(bench.worker().hold().await.is_err());
+        assert!(bench.fake.collected().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pause_keeps_the_worker_from_the_locks() {
+        let bench = Bench::new([1]);
+        let worker = bench.worker();
+        std::fs::write(bench.dir.join("paused"), "").unwrap();
+        let paused = Hold::Nothing("timers_paused");
+        assert_eq!(worker.hold().await.unwrap(), paused);
+        std::fs::remove_file(bench.dir.join("paused")).unwrap();
+        std::fs::remove_file(bench.dir.join("side-by-side")).unwrap();
+        let alone = Hold::Nothing("not_side_by_side");
+        assert_eq!(worker.hold().await.unwrap(), alone);
+        bench.stopping.set(true);
+        let stopping = Hold::Nothing("stopping");
+        assert_eq!(worker.hold().await.unwrap(), stopping);
+        assert!(bench.fake.ran.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pause_or_a_stop_ends_the_hold_after_its_group() {
+        let bench = Bench::new(1..=250);
+        let paused = bench.dir.join("paused");
+        let pause = paused.clone();
+        let then = move || std::fs::write(&pause, "").unwrap();
+        *bench.fake.at_collect.borrow_mut() = Some(Box::new(then));
+        let worker = bench.worker();
+        assert_eq!(worker.hold().await.unwrap(), done(1, 0, 100, 150));
+        std::fs::remove_file(paused).unwrap();
+        assert_eq!(worker.hold().await.unwrap(), done(2, 0, 150, 0));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_fails_every_time_does_not_hold_up_the_others() {
+        let mut bench = Bench::new(1..=300);
+        bench.fake.bad = (1..=100).collect();
+        bench.fake.lost = [150].into();
+        let worker = bench.worker();
+        // The group without all its results is collected all the same.
+        assert_eq!(worker.hold().await.unwrap(), done(2, 2, 200, 100));
+        // The third hundred comes before the first is tried again.
+        assert_eq!(worker.hold().await.unwrap(), done(2, 1, 200, 0));
+        let steps = bench.fake.collected();
+        let first: Vec<usize> = steps.iter().map(|jobs| jobs[0]).collect();
+        assert_eq!(first, [1, 101, 201, 1]);
+        assert_eq!(worker.hold().await.unwrap(), done(1, 1, 100, 0));
+    }
+
+    #[tokio::test]
+    async fn a_holder_of_the_tick_lock_alone_is_waited_for() {
+        let bench = Bench::new([1]);
+        let lock = std::fs::File::create(bench.dir.join("tick.lock")).unwrap();
+        lock.lock().unwrap();
+        let worker = bench.worker();
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(bench.fake.ran.borrow().is_empty());
+            bench.stopping.set(true);
+        };
+        let (held, ()) = tokio::join!(worker.hold(), stop);
+        assert_eq!(held.unwrap(), Hold::Nothing("stopping"));
+        assert!(bench.fake.ran.borrow().is_empty());
+        bench.stopping.set(false);
+        drop(lock);
+        assert_eq!(worker.hold().await.unwrap(), done(1, 0, 1, 0));
+        // The hold gave it back.
+        let lock = std::fs::File::create(bench.dir.join("tick.lock")).unwrap();
+        lock.try_lock().unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_turn_says_whether_it_failed() {
+        let mut bench = Bench::new([1, 2]);
+        let poll = Duration::from_millis(5);
+        let workers = [bench.worker()];
+        run(&workers, &bench.stopping, poll, true).await.unwrap();
+        bench.fake.bad = [3].into();
+        bench
+            .fake
+            .journals
+            .borrow_mut()
+            .insert(3, ("plan-1", "reserved"));
+        let workers = [bench.worker()];
+        assert!(run(&workers, &bench.stopping, poll, true).await.is_err());
+        bench.stopping.set(true);
+        run(&workers, &bench.stopping, poll, false).await.unwrap();
+    }
+}

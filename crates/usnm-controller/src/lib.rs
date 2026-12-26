@@ -8,8 +8,12 @@
 //! configuration says so. It reads the tick's own files ([`settings`]), counts as the tick does
 //! ([`rules`]) and runs the same steps on the BOINC host ([`host`], [`scans`]). [`store`] is its
 //! state.
+//!
+//! [`collect`] publishes finished pages for a plan whose configuration says so
+//! (`docs/boinc/server/controller-collect-worker.md`). It needs no database.
 
 pub mod admission;
+pub mod collect;
 pub mod config;
 pub mod db;
 pub mod host;

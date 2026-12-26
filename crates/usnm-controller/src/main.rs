@@ -1,4 +1,4 @@
-//! `usnm-controller schedule | refill | hold | restore | report`: one service per worker.
+//! `usnm-controller schedule | refill | collect | hold | restore | report`: one service per worker.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use usnm_controller::collect;
 use usnm_controller::config::{Config, Refill};
 use usnm_controller::db::Db;
 use usnm_controller::host::Commands;
@@ -71,6 +72,19 @@ enum Command {
         /// the way back to the tick.
         #[arg(long, conflicts_with = "shadow")]
         settle: bool,
+    },
+    /// Publish the finished pages of every plan whose configuration has `collect.live`. It needs no
+    /// database.
+    Collect {
+        /// The plans (JSON).
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        /// Seconds between looks once nothing is left to collect.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(5..=300))]
+        poll_secs: u64,
+        /// Give every plan one turn and exit. A failed turn is a failed exit.
+        #[arg(long)]
+        once: bool,
     },
     /// Hold the lease of every plan in the configuration, for the workers to join.
     Hold {
@@ -235,6 +249,36 @@ async fn refill(worker: &Worker, shadow: bool, settle: bool) -> anyhow::Result<(
     work.await
 }
 
+/// Collects until a signal, and ends after the running step.
+async fn collect(config: &Path, poll: Duration, once: bool) -> anyhow::Result<()> {
+    let config = Config::read(config)?;
+    let stopping = Cell::new(false);
+    let runners: Vec<_> = config
+        .plans
+        .iter()
+        .filter_map(|plan| {
+            let collect = plan.collect.as_ref().filter(|c| c.live)?;
+            Some((plan, collect, Commands::new(collect.repo.clone())))
+        })
+        .collect();
+    if runners.is_empty() {
+        tracing::info!("no plan has its collection here");
+    }
+    let workers: Vec<_> = runners
+        .iter()
+        .map(|(plan, collect, runner)| collect::Worker::new(runner, plan, collect, &stopping))
+        .collect();
+    let work = collect::run(&workers, &stopping, poll, once);
+    tokio::pin!(work);
+    tokio::select! {
+        done = &mut work => return done,
+        signal = stopped() => signal?,
+    }
+    tracing::info!("stopping after the running step");
+    stopping.set(true);
+    work.await
+}
+
 /// Renews every lease three times in its length, until a signal; then gives back those that no
 /// worker works under. The others run out unless this holder comes back first.
 async fn hold(
@@ -378,7 +422,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let command = Cli::parse().command;
-    // Hold and refill have something to do after the signal.
+    // These have something to do after the signal.
     if let Command::Hold {
         database,
         config,
@@ -398,9 +442,19 @@ async fn main() -> anyhow::Result<()> {
     {
         return refill(worker, *shadow, *settle).await;
     }
+    if let Command::Collect {
+        config,
+        poll_secs,
+        once,
+    } = &command
+    {
+        return collect(config, Duration::from_secs(*poll_secs), *once).await;
+    }
     let work = async {
         match &command {
-            Command::Hold { .. } | Command::Refill { .. } => unreachable!("handled above"),
+            Command::Hold { .. } | Command::Refill { .. } | Command::Collect { .. } => {
+                unreachable!("handled above")
+            }
             Command::Restore {
                 database,
                 begin: _,
