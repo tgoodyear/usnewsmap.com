@@ -465,9 +465,11 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         .await?;
         return Ok(());
     }
-    let pin = match crate::load(&root, &job)?.job.lines {
-        Some(_) => app_version_num,
-        None => None,
+    let pinned = crate::load(&root, &job)?.job;
+    let pin = if pinned.lines.is_some() || crate::is_psu(&pinned) {
+        app_version_num
+    } else {
+        None
     };
     crate::submit::submit_placed(
         &root,
@@ -1021,6 +1023,53 @@ pub fn line_stage_ghn(args: LineStageGhnArgs) -> anyhow::Result<()> {
         &select,
         &args.images,
         &args.line_boxes,
+        &args.manifest_name,
+        &args.out,
+    )?;
+    println!("HANDOFF_BATCH={}", staged.batch);
+    println!("HANDOFF_MANIFEST={}", staged.manifest);
+    println!("HANDOFF_PAGES={}", staged.pages.join(","));
+    println!("HANDOFF_SCANS={}", staged.scans.join(","));
+    Ok(())
+}
+
+#[derive(Args)]
+pub struct PsuStageArgs {
+    /// The batch's scan catalog (`catalog/psu_<batch>.jsonl`, #1592).
+    #[arg(long)]
+    catalog: PathBuf,
+    /// The pages to stage, one `doc_id` per line: 1 to 100, of one batch.
+    #[arg(long)]
+    select: PathBuf,
+    /// The scan store: each page's `image_path` is under it.
+    #[arg(long)]
+    scans: PathBuf,
+    /// The pages' language, a MARC code.
+    #[arg(long, default_value = "eng")]
+    language: String,
+    /// The prefetch manifest's directory name under `manifests/`.
+    #[arg(long)]
+    manifest_name: String,
+    /// A new directory for the staging tree.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+/// Writes a Penn State export's staging tree and prints the hand-off export's inputs as
+/// `NAME=value` lines.
+pub fn psu_stage(args: PsuStageArgs) -> anyhow::Result<()> {
+    let pages = crate::psu::read_catalog(&args.catalog)?;
+    let select = String::from_utf8(crate::read(&args.select, 64 * 1024)?)?
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let staged = crate::psu::stage(
+        &pages,
+        &select,
+        &args.scans,
+        &args.language,
         &args.manifest_name,
         &args.out,
     )?;

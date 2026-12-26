@@ -79,6 +79,11 @@ pub fn kind(job: &Job, bundled: bool) -> anyhow::Result<&'static str> {
             (false, false) => "lines",
         });
     }
+    // A worker built before #2708 refuses a Penn State page's scan URL. Such a page is never
+    // retried, bundled or cut into columns.
+    if crate::is_psu(job) {
+        return Ok("page-psu");
+    }
     if job.engine.column_cut {
         return Ok(match (bundled, retry) {
             (true, _) => "bundle-column-cut",
@@ -423,6 +428,10 @@ mod tests {
         assert_eq!(kind(&job, false).unwrap(), "retry-column-cut");
         job.engine.column_cut = false;
         assert_eq!(kind(&job, false).unwrap(), "retry");
+        job.attempt = 0;
+        job.message.batch = "psu_pst_test".into();
+        assert_eq!(kind(&job, false).unwrap(), "page-psu");
+        assert!(untested("page-psu", Some(106)).unwrap().is_some());
 
         for kind in ["page", "page-score", "retry", "bundle"] {
             assert_eq!(untested(kind, Some(106)).unwrap(), None, "{kind}");

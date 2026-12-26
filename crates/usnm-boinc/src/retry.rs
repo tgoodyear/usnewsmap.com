@@ -418,6 +418,11 @@ pub async fn prepare(
         !crate::lines::is_ghn(&previous.job),
         "a GHN page's line job is not retried; export the page again in a new plan with another --timeout-secs"
     );
+    // Nor has a Penn State page (#1592).
+    ensure!(
+        !crate::is_psu(&previous.job),
+        "a Penn State page is not retried; export the page again in a new plan with another --timeout-secs"
+    );
     if previous.retry.is_none() && previous.ledger.is_some() {
         let key = previous.job.message.key()?;
         let bytes = opts

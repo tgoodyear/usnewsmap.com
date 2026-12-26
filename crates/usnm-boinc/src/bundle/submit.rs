@@ -161,6 +161,11 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
             record.stage == Stage::Reserved,
             "job {id} is not reserved; uncertain submissions require reconciliation"
         );
+        // Any worker can be sent a bundle, and one built before #2708 refuses the page's scan URL.
+        ensure!(
+            !crate::is_psu(&record.job),
+            "job {id} is a Penn State page: submit it alone, with --app-version-num"
+        );
         // A line job (#1621) never goes in a bundle: it goes alone, pinned like one.
         if record.job.lines.is_some() {
             lines.insert(id.clone());
