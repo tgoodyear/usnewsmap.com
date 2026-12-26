@@ -393,14 +393,19 @@ def stats_export():
 
     users = {"included": add("included"), "out": add("out"), "deleted": add("deleted", "deleted_1_x")}
     fixture.insert_row(query, schema, "consent", userid=users["out"], consent_type_id=kind,
-                       consent_time=2000, consent_flag=0, source="Webform")
+                       consent_time=1000, consent_flag=0, source="Webform")
     try:
         seed()
         seed()
         assert query(f"SELECT enabled FROM {schema}.consent_type WHERE id={kind}") == "1"
-        assert rows(users["included"]) == ["1000,1,1,default"], rows(users["included"])
-        assert rows(users["out"]) == ["2000,0,0,Webform"], rows(users["out"])
+        assert rows(users["included"]) == ["999,1,1,default"], rows(users["included"])
+        assert rows(users["out"]) == ["1000,0,0,Webform"], rows(users["out"])
         assert rows(users["deleted"]) == [], rows(users["deleted"])
+        # A default loses to an opt-out saved in the account's first second.
+        users["tied"] = add("tied")
+        seed()
+        fixture.insert_row(query, schema, "consent", userid=users["tied"], consent_type_id=kind,
+                           consent_time=1000, consent_flag=0, source="Webform")
         # An account newer than the last hourly run: its box is ticked the first time it is shown.
         users["new"] = add("new")
         ticked = {}
@@ -412,7 +417,7 @@ def stats_export():
             assert box, f"no statistics-export box for {name}"
             ticked[name] = box.group(1) == "checked"
         assert ticked == {"new": True, "out": False}, ticked
-        assert rows(users["new"]) == ["1000,1,1,default"], rows(users["new"])
+        assert rows(users["new"]) == ["999,1,1,default"], rows(users["new"])
         run("./db_dump", "-d", "2", "--dump_spec", "../db_dump_spec.xml", cwd=PROJECT / "bin",
             user="boincadm", group="boincadm")
         for prefix in ("/stats", "/usnmocr/stats"):
@@ -431,7 +436,7 @@ def stats_export():
     finally:
         ids = ",".join(map(str, users.values()))
         query(f"DELETE FROM {schema}.consent WHERE userid IN ({ids}); DELETE FROM {schema}.user WHERE id IN ({ids})")
-    emit("actual-stats-export", included=2, opted_out=1, deleted=1)
+    emit("actual-stats-export", included=2, opted_out=2, deleted=1)
 
 
 def scheduler_rpc(case=None):

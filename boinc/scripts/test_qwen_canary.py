@@ -1481,6 +1481,7 @@ foreach ($after->plan_class as $node) {
                 ROOT / "boinc/project/html/project/project_specific_prefs.inc",
                 folder / "project_specific_prefs.inc",
             )
+            (folder / "usnm_stats_consent.inc").write_text("<?php\nfunction usnm_stats_consent_page() {}\n")
             (folder / "usnm_stock_prefs.inc").write_text("""<?php
 function usnm_stock_prefs_default() { return "<max_jobs>1</max_jobs>"; }
 function usnm_stock_prefs_parse($xml) { return (object)["max_jobs"=>1]; }

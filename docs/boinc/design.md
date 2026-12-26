@@ -338,7 +338,9 @@ Privacy:
   `consent` row with source `default`; it never changes a choice. The export has account names,
   countries, teams, credit and computers' hardware, and no email or IP addresses. A computer names
   its owner only if the account shows its computers. `db_dump` applies no consent to teams, so a
-  founder's name stays in the team list after an opt-out.
+  founder's name stays in the team list after an opt-out. Nor does it to `user_deleted.gz` and
+  `host_deleted.gz`, which list only the IDs of deleted accounts and computers, so that sites can
+  delete their copies.
 - The files on the share are scans the cache already holds, volunteers' results and the spool.
   No search text, user data or credentials of ours.
 - Web server and scheduler logs include IP addresses. Log Analytics retention is 30 days.
