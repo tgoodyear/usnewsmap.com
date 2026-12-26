@@ -156,9 +156,10 @@ impl RawParams {
     /// [`VIA_KEY`] is an error: it would be a free-form, cache-busting parameter.
     pub fn from_agent_tag(&self) -> Result<bool, ParamError> {
         match self.get(VIA_KEY) {
-            None => Ok(false),
             Some(VIA_AGENT_TAG) => Ok(true),
-            Some(_) => Err(invalid(VIA_KEY, format!("must be {VIA_AGENT_TAG}"))),
+            // `get` reads an empty value as absent; here it's as wrong as any other.
+            None if !self.has(VIA_KEY) => Ok(false),
+            _ => Err(invalid(VIA_KEY, format!("must be {VIA_AGENT_TAG}"))),
         }
     }
 
@@ -630,10 +631,9 @@ mod tests {
         let marked = |q: &str| RawParams::parse(q).unwrap().from_agent_tag();
         assert_eq!(marked("via=agent-tag&q=gold"), Ok(true));
         assert_eq!(marked("q=gold"), Ok(false));
-        assert!(matches!(
-            marked("q=gold&via=other"),
-            Err(ParamError::Invalid { .. })
-        ));
+        for q in ["q=gold&via=other", "q=gold&via=", "q=gold&via"] {
+            assert!(matches!(marked(q), Err(ParamError::Invalid { .. })), "{q}");
+        }
         assert_eq!(
             req("via=agent-tag&q=gold").unwrap().canonical(),
             req("q=gold").unwrap().canonical()
