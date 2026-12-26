@@ -7917,31 +7917,62 @@ class QueueTransportTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "stale/concurrent"):
             self.transport.claim(1)
 
-    def test_a_claim_step_that_found_the_sync_lock_held_ends_the_claim(self):
-        # claim pull gives up on the ocr-sync lock with an empty summary: not a failure, the
-        # claims of the steps before it stay, no further step is asked for, and the event says why.
-        sent, steps = {}, []
+    def claim_past_sync_lock(self, busy_steps, count, step_seconds=40):
+        """claim(count) where the steps numbered in busy_steps (from 1) find ocr-sync's lock held:
+        the claims, the steps' CLAIM_MAX, the pauses and the events' sync_lock_busy."""
+        sent, steps, pauses, clock = {}, [], [], [0.0]
         full = [message(i) for i in range(batch.WIDE_STEP_IDS)]
 
         def step(target, name, **variables):
             sent.update(variables)
             steps.append(variables["CLAIM_MAX"])
+            clock[0] += step_seconds
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            clock[0] += seconds
 
         def blob(name):
-            busy = len(steps) > 1
+            busy = len(steps) in busy_steps
             return {"schema_version": 1, "nonce": sent["CLAIM_NONCE"], "received": 0 if busy else 500,
                     "budget_spent": False, "sync_lock_busy": busy, "claims": [] if busy else full}
 
         err = io.StringIO()
         with patch.object(self.transport, "step", side_effect=step), \
                 patch.object(self.transport, "blob", side_effect=blob), \
+                patch.object(batch.time, "sleep", side_effect=sleep), \
+                patch.object(batch.time, "monotonic", side_effect=lambda: clock[0]), \
                 contextlib.redirect_stderr(err):
-            self.assertEqual(self.transport.claim(batch.WIDE_STEP_IDS * 3), full)
-        self.assertEqual(len(steps), 2)
-        self.assertTrue(self.transport.sync_lock_busy)
-        events = [json.loads(line) for line in err.getvalue().splitlines()
+            claims = self.transport.claim(count)
+        events = [json.loads(line)["sync_lock_busy"] for line in err.getvalue().splitlines()
                   if '"boinc_batch_claim_step"' in line]
-        self.assertEqual([event["sync_lock_busy"] for event in events], [False, True])
+        return claims, steps, pauses, events
+
+    def test_a_claim_step_that_found_the_sync_lock_held_is_asked_again(self):
+        claims, steps, pauses, events = self.claim_past_sync_lock({2, 3}, batch.WIDE_STEP_IDS * 2)
+        self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 2)
+        self.assertEqual(steps, [batch.WIDE_STEP_IDS] * 4)
+        self.assertEqual(pauses, [batch.SYNC_LOCK_PAUSE_SECONDS] * 2)
+        self.assertEqual(events, [False, True, True, False])
+        # The export may go on: the lock was free at the last step.
+        self.assertFalse(self.transport.sync_lock_busy)
+
+    def test_a_claim_gives_up_on_a_sync_lock_that_stays_held(self):
+        # Not a failure: the claims of the steps before it stay, and the event says why.
+        claims, steps, pauses, events = self.claim_past_sync_lock(range(2, 1000), batch.WIDE_STEP_IDS * 3)
+        self.assertEqual(len(claims), batch.WIDE_STEP_IDS)
+        self.assertTrue(self.transport.sync_lock_busy)
+        self.assertEqual(events, [False] + [True] * (len(steps) - 1))
+        spent = len(pauses) * (40 + batch.SYNC_LOCK_PAUSE_SECONDS)
+        self.assertLessEqual(spent, batch.SYNC_LOCK_WAIT_SECONDS + 40)
+        self.assertGreater(spent, batch.SYNC_LOCK_WAIT_SECONDS - 100)
+
+    def test_waiting_on_the_sync_lock_is_not_claiming_time(self):
+        # Three waits of 280 s, then four steps of 250 s: past CLAIM_SECONDS only with the waits.
+        claims, steps, _, _ = self.claim_past_sync_lock(set(range(2, 5)), batch.WIDE_STEP_IDS * 4,
+                                                        step_seconds=250)
+        self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 4)
+        self.assertEqual(len(steps), 7)
 
     def test_claim_recovery_preserves_later_receipt_write_warning(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
