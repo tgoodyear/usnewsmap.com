@@ -35,6 +35,11 @@ pub const LOC_SCAN_ROOT: &str = "https://tile.loc.gov/";
 /// as the GHN fetcher takes the images (`usnm_ocr_worker::ghn::IMAGES`). A job is for a GHN page
 /// when its page key is the page's wire spelling (`usnm_core::page_id::GHN_WIRE_PREFIX`).
 pub const GHN_SCAN_ROOT: &str = "https://iiif-ha.galib.uga.edu/iiif/2/newspapers/";
+/// Where the scan URLs of a page from Penn State's Open ONI site point (#1592): the batch files
+/// its fetcher takes. A job is for such a page when its batch name begins with
+/// `usnm_core::ids::PSU_BATCH_PREFIX`. The site's files have no IIIF base in our catalog, so both
+/// of the job's scan URLs name the JP2.
+pub const PSU_SCAN_ROOT: &str = "https://panewsarchive.psu.edu/data/batches/";
 /// `result.json`, error markers, and a page job's `request.json`.
 pub const MAX_JSON: usize = 16 * 1024;
 /// A `request.json` of any kind: a line job's carries its line boxes.
@@ -357,7 +362,20 @@ impl Job {
             !ghn || self.lines.is_some(),
             "a GHN page is read by line jobs only"
         );
-        let scan_root = if ghn { GHN_SCAN_ROOT } else { LOC_SCAN_ROOT };
+        // The batch name decides, both ways: a Penn State batch's page never names a LoC scan, and
+        // no other batch's page names a Penn State one.
+        let psu = self
+            .message
+            .batch
+            .starts_with(usnm_core::ids::PSU_BATCH_PREFIX);
+        ensure!(!(ghn && psu), "a GHN page is not in a Penn State batch");
+        let scan_root = if ghn {
+            GHN_SCAN_ROOT
+        } else if psu {
+            PSU_SCAN_ROOT
+        } else {
+            LOC_SCAN_ROOT
+        };
         ensure!(
             self.engine.kind == crate::routing::EngineKind::for_language(self.route_language()),
             "engine does not match language route"
@@ -1294,6 +1312,52 @@ mod line_tests {
         page.scan = job.scan.clone();
         page.id = page.identity().unwrap();
         assert!(page.validate().is_err());
+    }
+
+    #[test]
+    fn a_penn_state_batch_takes_penn_states_scan_urls_only() {
+        let checked = |edit: &dyn Fn(&mut Job)| {
+            let mut job: Job = serde_json::from_str(LEGACY).unwrap();
+            edit(&mut job);
+            job.id = job.identity().unwrap();
+            job.validate()
+        };
+        let jp2 = format!(
+            "{PSU_SCAN_ROOT}batch_pst_bonaDea_ver03/data/sn84035968/000002001/1859071801/0001.jp2"
+        );
+        let psu = |job: &mut Job| {
+            job.message.page = "sn84035968/1859-07-18/ed-1/seq-1".into();
+            job.message.batch = "psu_pst_bonadea".into();
+            job.batch_version = 3;
+            job.scan.url = jp2.clone();
+            job.scan.iiif_base = jp2.clone();
+        };
+        checked(&psu).unwrap();
+        // Either URL on LoC's server is refused, and so is another path of Penn State's site.
+        let loc = "https://tile.loc.gov/image-services/iiif/x/full/full/0/default.jpg";
+        let site = "https://panewsarchive.psu.edu/lccn/sn84035968/1859-07-18/ed-1/seq-1/";
+        for bad in [
+            loc,
+            site,
+            "https://panewsarchive.psu.edu.example/data/batches/x.jp2",
+        ] {
+            assert!(checked(&|job| {
+                psu(job);
+                job.scan.url = bad.into();
+            })
+            .is_err());
+            assert!(checked(&|job| {
+                psu(job);
+                job.scan.iiif_base = bad.into();
+            })
+            .is_err());
+        }
+        // Any other batch's page still needs LoC's URLs.
+        assert!(checked(&|job| {
+            psu(job);
+            job.message.batch = "pst_bonadea".into();
+        })
+        .is_err());
     }
 
     fn rejected(edit: impl FnOnce(&mut Job)) -> bool {
