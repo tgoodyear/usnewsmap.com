@@ -332,6 +332,8 @@ Privacy:
 
 - BOINC stores volunteer email, name, IP address and the account key. `config.xml` sets
   `enable_privacy_by_default`, `enable_delete_account` is on, and the terms of use are shown.
+- Email to volunteers goes through Cloudflare, which gets the address and the text of each message
+  ([Email from the BOINC site](server/email.md)).
 - The files on the share are scans the cache already holds, volunteers' results and the spool.
   No search text, user data or credentials of ours.
 - Web server and scheduler logs include IP addresses. Log Analytics retention is 30 days.

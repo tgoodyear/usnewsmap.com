@@ -111,6 +111,14 @@ fetch_secrets() {
   # The public half of the offline code-signing key arrives with the first signed app version
   # (provision-boinc.sh, step 4); until then the project serves without it.
   kv_get_optional code-sign-public-key "$SECRETS/keys/code_sign_public" || true
+  # The mail Worker's address and token (docs/boinc/server/email.md). In a subshell: a failed read
+  # costs the emails, never the server's start.
+  if (kv_get_optional boinc-mail-relay "$SECRETS/mail-relay.json"); then
+    chmod 640 "$SECRETS/mail-relay.json"
+  else
+    rm -f "$SECRETS/mail-relay.json"
+    log "no mail relay settings; the site sends no email"
+  fi
   chmod 640 "$SECRETS"/keys/*
   chown -R root:boincadm "$SECRETS"
   chmod 750 "$SECRETS" "$SECRETS/keys"

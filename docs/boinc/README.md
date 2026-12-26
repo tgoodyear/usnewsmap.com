@@ -67,6 +67,7 @@ baselines and adapted models with `usnm_qwen`.
 - [The bridge steps](server/bridge-steps.md): starting a bridge step, registering the apps, two October 2026 campaign records, and running the server and maintainer on different hosts.
 - [The scan-cache hand-off](server/scan-cache-handoff.md): getting one page from the scan cache to the BOINC server, with the infrastructure, the runbook, the scan fetcher's identity and the quality wave's page JPEG cache.
 - [Allocation, recovery and acceptance](server/allocation-and-recovery.md): how a cohort is allocated, how to recover failed work, and the live acceptance exercise.
+- [Email from the BOINC site](server/email.md): how the site's email is sent, the daily summary, the logs and how to turn it on or off.
 - [The gold check](server/gold-check.md): scoring a host's engine on public ground truth, host trust for `usnm_ocr`, building the gold bundle and engine routing.
 - [Releasing an app version](apps/app-release.md): signing and publishing app versions, the feeder sizing, the native GPU windows and client acceptance.
 - [The AMD #885 release](apps/amd-885-release.md): the record of the scoped AMD Vulkan production release.

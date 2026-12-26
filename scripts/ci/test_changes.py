@@ -1068,6 +1068,14 @@ class BuildInputs(unittest.TestCase):
                 self.assertEqual(self.select(path), {"edge", "code", "infra"})
         self.assertEqual(self.select("edge/boinc-feed/README.md"), {"markdown"})
 
+    def test_the_boinc_mail_worker_runs_in_the_edge_job(self):
+        # Its tests run in the edge job, by path; its README is documentation.
+        for path in ["edge/boinc-mail/worker.mjs", "edge/boinc-mail/worker.test.mjs",
+                     "edge/boinc-mail/wrangler.jsonc"]:
+            with self.subTest(path=path):
+                self.assertEqual(self.select(path), {"edge", "code", "infra"})
+        self.assertEqual(self.select("edge/boinc-mail/README.md"), {"markdown"})
+
     def test_the_validator_container_worker_runs_in_the_edge_job(self):
         # Its route tests run in the edge job, by path; its README is documentation.
         for path in ["edge/validator-container/route.mjs", "edge/validator-container/route.test.mjs",

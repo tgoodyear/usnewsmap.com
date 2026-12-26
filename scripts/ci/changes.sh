@@ -328,10 +328,10 @@ page_language='^(crates/usnm-core/src/page_language/|crates/usnm-core/src/lang\.
 contrib='^(boinc/|web/public/\.well-known/|fixtures/ocr-gold/(selections/|bundle-v[12]\.lock\.json$)|scripts/ocr-survey/transcription\.py$|infra/workbooks/boinc\.json$|crates/usnm-boinc/|scripts/ci/(check-boinc-server-image|registry-retry)\.sh$)'
 # shellcheck disable=SC2034 # read by name through ${!part}
 ocr_gold='^(scripts/ocr-survey/|fixtures/ocr-gold/|crates/usnm-ocr-survey/tests/golden/)'
-# The fallback Worker and the BOINC dashboard feed Worker: their source, tests, fixtures, Wrangler
+# The fallback Worker and the BOINC dashboard feed and mail Workers: their source, tests, fixtures, Wrangler
 # configs and deploy script (their READMEs count as documentation, above).
 # shellcheck disable=SC2034 # read by name through ${!part}
-edge='^edge/(fallback-worker|boinc-feed|validator-container)/'
+edge='^edge/(fallback-worker|boinc-feed|boinc-mail|validator-container)/'
 # check.usnewsmap.com: everything under edge/check/ but its Markdown.
 # shellcheck disable=SC2034 # read by name through ${!part}
 check='^edge/check/'

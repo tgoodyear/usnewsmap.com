@@ -102,6 +102,13 @@
             <period>1 days</period>
             <disabled>1</disabled>
         </task>
+        <!-- The daily email summary; it also deletes on-site notifications older than 90 days
+             (docs/boinc/server/email.md). -->
+        <task>
+            <cmd>run_in_ops ./usnm_notify.php</cmd>
+            <period>24 hours</period>
+            <output>notify.out</output>
+        </task>
     </tasks>
     <daemons>
         <daemon>
