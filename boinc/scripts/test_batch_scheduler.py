@@ -5915,6 +5915,22 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(list(self.state["claims"]), ["sn12345678/1900-01-01/ed-1/seq-1"])
         self.assertEqual(self.saved[-1]["claims"], self.state["claims"])
 
+    def test_a_held_message_claimed_again_before_a_sigterm_takes_its_new_lease(self):
+        self.tick()
+        page = "sn12345678/1900-01-01/ed-1/seq-1"
+        held = self.state["claims"][page]
+        held["claimed_at"] = 1
+        held["lease_lost"] = {"at": 1, "why": "claimed_elsewhere"}
+        other = "sn12345678/1900-01-01/ed-1/seq-2"
+        before = dict(self.state["claims"][other])
+        claims = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+        newer = message(2)
+        newer["message"] = "f" * 64
+        claims.record_terminated([message(1), newer], 2, NOW)
+        self.assertNotIn("lease_lost", self.state["claims"][page])
+        self.assertNotEqual(self.state["claims"][page].get("claimed_at"), 1)
+        self.assertEqual(dict(self.state["claims"].get(other) or {}), before)
+
     def test_a_claim_that_found_the_sync_lock_held_leaves_the_export_to_the_next_tick(self):
         # #2640: the export waits for the same lock, so its pages keep their claims for a tick.
         claim = self.fake.claim

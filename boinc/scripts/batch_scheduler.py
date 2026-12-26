@@ -3543,12 +3543,17 @@ class QueueFeed:
             raise_transport_errors(errors)
 
     def record_terminated(self, fresh, need, now):
-        """Keep the claims made before a SIGTERM: their messages are hidden for the lease. Only
-        pages this plan doesn't hold yet, as settling a newer message of one it holds runs steps
-        on the BOINC host, which a stopping tick has no time for. Never raises, so the tick
-        still ends as terminated."""
+        """Keep the claims made before a SIGTERM: their messages are hidden for the lease. A
+        message this plan already holds takes its new lease. A page it holds under another
+        message is left out, as settling that runs steps on the BOINC host, which a stopping
+        tick has no time for. Never raises, so the tick still ends as terminated."""
+        def kept(item):
+            page, claim = self.checked(item)
+            held = self.claims.get(page)
+            return held is None or (claim["message"] is not None and claim["message"] == held.get("message"))
+
         try:
-            self.record([item for item in fresh if self.checked(item)[0] not in self.claims], need, None, now)
+            self.record([item for item in fresh if kept(item)], need, None, now)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError) as error:
             log_event({"event": "boinc_batch_claims_not_kept", "claims": len(fresh), "error": type(error).__name__})
 
