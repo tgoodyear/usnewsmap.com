@@ -616,7 +616,11 @@ Network, step by step:
 | gold originals                                              | the BOINC client                           | the BOINC project's download server               |
 | the task itself                                             | nobody                                     | no network inside containers; loopback-only local |
 
-What leaves your machine: the result files in the table in section 3, and what any stock BOINC client sends its project (host description, account details). The project stores your email address, name, IP address and account key. Privacy is on by default, and you can delete your account ([design](../design.md), Privacy). Web server and scheduler logs keep IP addresses for 30 days.
+What leaves your machine: the result files in the table in section 3, and what any stock BOINC client sends its project (host description, account details). The project stores your email address, name, IP address and account key. Other volunteers don't see your computers unless you allow it, and you can delete your account ([design](../design.md), Privacy).
+
+Once a day the project publishes statistics at `https://boinc.usnewsmap.com/stats/`, which BOINC statistics sites read. They include your account name, country, team and credit, and your computers' hardware, but no email or IP address. To opt out, open your project preferences on the website, choose **Edit preferences**, and clear the box about exporting your data to statistics sites. The next daily export leaves you out; statistics sites may keep earlier copies, and a team founder's name stays in the team list.
+
+Web server and scheduler logs keep IP addresses for 30 days.
 
 Disk: the gold check keeps about 78 MB of sticky files plus the 18 page images for as long as you stay attached, and each running gold task copies them into its slot. `usnm_quality` keeps the campaign's sticky `places.txt` (`usnm_quality_places_<sha256>`). Native `usnm_qwen` keeps the sticky `<sticky/><no_delete/>` GGUF model and multimodal projector files (`usnm_qwen_model_<sha256>`) in the project directory: 5.38 GiB for the 8B `Q4_K_M` set (`apple_gpu_8b` and `nvidia_cuda_8b`) or 2.12 GiB for the 2B `Q8_0` set (`nvidia_cuda_2b` and `mt`).
 

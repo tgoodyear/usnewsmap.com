@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use schemars::generate::SchemaSettings;
 use schemars::SchemaGenerator;
 use serde_json::{json, Map, Value};
-use usnm_core::params::{COMMON_KEYS, CONGRESS_SERIES, MAX_LIST_VALUES};
+use usnm_core::params::{COMMON_KEYS, CONGRESS_SERIES, MAX_LIST_VALUES, VIA_AGENT_TAG};
 use usnm_core::query;
 
 use crate::config::Config;
@@ -499,6 +499,14 @@ fn param(path: &str, name: &str, config: &Config) -> Value {
              keep the response; it changes no result."
                 .into(),
             json!({ "type": "string" }),
+        ),
+        "via" => query_param(
+            "via",
+            false,
+            "Part of the address in the site's agent tags, so that requests from them can be \
+             counted. Leave it out otherwise; it changes no result."
+                .into(),
+            json!({ "type": "string", "enum": [VIA_AGENT_TAG] }),
         ),
         "format" => query_param(
             "format",

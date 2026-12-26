@@ -322,6 +322,26 @@ class DaemonConfig(unittest.TestCase):
         self.assertEqual(root.findtext("./config/maintenance_delay"), "1200")
 
 
+class StatsExport(unittest.TestCase):
+    """The daily export is public, and new accounts get their default within the hour."""
+
+    ROOT = Path(__file__).parent
+
+    def test_the_consent_default_runs_hourly(self):
+        tasks = {t.findtext("cmd"): t for t in ET.parse(self.ROOT / "config.xml.template").findall("./tasks/task")}
+        task = tasks["run_in_ops ./usnm_stats_consent.php"]
+        self.assertEqual(task.findtext("period"), "1 hour")
+        self.assertIsNone(task.find("disabled"))
+        self.assertTrue(os.access(self.ROOT / "html/ops/usnm_stats_consent.php", os.X_OK))
+
+    def test_the_stats_alias_comes_before_the_project_alias(self):
+        conf = (self.ROOT.parent / "images/server/apache-project.conf.template").read_text()
+        aliases = re.findall(r'^Alias (\S+) "(\S+)"$', conf, re.M)
+        self.assertIn(("/stats", "@PROJ@/html/stats"), aliases)
+        paths = [path for path, _ in aliases]
+        self.assertLess(paths.index("/@PROJECT@/stats"), paths.index("/@PROJECT@"))
+
+
 class NoScanDeletion(unittest.TestCase):
     """Scans in download/ are never deleted (2026-11-08)."""
 

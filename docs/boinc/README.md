@@ -54,7 +54,7 @@ baselines and adapted models with `usnm_qwen`.
 
 - [BOINC server on-prem](server/onprem.md): what runs on the on-prem host and the cutover order.
 - [Batch controller](server/batch-scheduler.md): the bounded tick that chains the pipeline steps.
-- [Cross-host start guard](server/start-guard.md), [local pipeline documents](server/local-state.md), [local download host](server/file-host.md) and [BOINC beside the retired OCR worker](server/ocr-node.md).
+- [Cross-host start guard](server/start-guard.md), [local pipeline documents](server/local-state.md), [local download host](server/file-host.md), [the front door](server/front-proxy.md) and [BOINC beside the retired OCR worker](server/ocr-node.md).
 
 ## Pipeline pages
 

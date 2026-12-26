@@ -7,6 +7,9 @@ ServerTokens Prod
 DocumentRoot "@PROJ@/html/user"
 Alias /@PROJECT@_download "@PROJ@/download"
 Alias /@PROJECT@_ops "@PROJ@/html/ops"
+# db_dump's daily export, for BOINC statistics sites. Before /@PROJECT@, which would match first.
+Alias /stats "@PROJ@/html/stats"
+Alias /@PROJECT@/stats "@PROJ@/html/stats"
 Alias /@PROJECT@ "@PROJ@/html/user"
 ScriptAlias /@PROJECT@_cgi "@PROJ@/cgi-bin"
 DirectoryIndex index.php index.html
@@ -36,6 +39,16 @@ DirectoryIndex index.php index.html
     AllowOverride None
     Require all granted
     <FilesMatch ".*">
+        SetHandler none
+    </FilesMatch>
+</Directory>
+<Directory "@PROJ@/html/stats">
+    Options Indexes
+    AllowOverride None
+    Require all granted
+    # Short, so a copy from before an opt-out isn't served for long.
+    Header set Cache-Control "public, max-age=3600"
+    <FilesMatch "\.">
         SetHandler none
     </FilesMatch>
 </Directory>

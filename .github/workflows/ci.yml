@@ -374,6 +374,11 @@ jobs:
         run: python3 -m unittest -v boinc/scripts/test_merge_users.py
         env:
           USNM_MERGE_MYSQL_PORT: '3307'
+      - name: Statistics export defaults run on MySQL
+        working-directory: .
+        run: python3 -m unittest -v boinc/scripts/test_stats_consent.py
+        env:
+          USNM_STATS_MYSQL_PORT: '3307'
       - name: Spool-out reads a failed result's row with its own queries (#1869)
         working-directory: .
         run: python3 -m unittest -v boinc/scripts/test_boinc_scripts.py -k test_bridge_spool_out_failed_result_queries_run_on_mysql
@@ -1299,6 +1304,14 @@ jobs:
             boinc/scripts/onprem/feed-monitor/*.sh scripts/ci/feed-monitor-release.sh \
             boinc/scripts/onprem/controller/*.sh
           sudo python3 -m unittest -v boinc/scripts/onprem/test_lan_tls_sync.py
+      - name: The BOINC front door runs under Caddy
+        if: needs.changes.outputs.infra == 'true'
+        run: |
+          sudo apt-get update -qq
+          # Unpacked, not installed: the package would start a server on port 80.
+          dir=$(mktemp -d "$RUNNER_TEMP/caddy.XXXXXX")
+          (cd "$dir" && apt-get download -qq caddy && dpkg -x caddy_*.deb .)
+          CADDY="$dir/usr/bin/caddy" python3 -m unittest -v boinc/scripts/onprem/test_front_proxy.py
       - name: The CI scripts pass shellcheck
         if: needs.changes.outputs.infra == 'true'
         run: shellcheck -x -S warning scripts/ci/*.sh scripts/ci/ocr-engine-contract/contract-test-adapter.sh

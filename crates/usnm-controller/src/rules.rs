@@ -634,13 +634,15 @@ pub struct Claims {
 
 impl Claims {
     pub fn new(state: &State, archived: BTreeSet<String>) -> Self {
-        const SETTLED_BY_THE_TICK: [&str; 6] = [
+        const SETTLED_BY_THE_TICK: [&str; 7] = [
             "release",
             "source_truncated",
             "export_truncated",
             "cut_short",
             "retired",
             "supersedes",
+            // The hand-off claim file is a newer message's: no export until the held one is back.
+            "other_message",
         ];
         let pages = state
             .claims
@@ -1920,6 +1922,7 @@ mod tests {
                 page(6): {"batch": "dlc_a", "scan_base": "keep/6", "message": id(6), "lease_until": 1000},
                 page(7): {"batch": "dlc_a", "scan_base": "keep/7", "message": id(7), "release": true},
                 page(8): {"batch": "dlc_a", "scan_base": "keep/8", "message": id(8)},
+                page(14): {"batch": "dlc_a", "scan_base": "keep/14", "message": id(14), "other_message": true},
             }})
             .to_string(),
         )
