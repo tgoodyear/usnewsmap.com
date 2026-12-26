@@ -30,10 +30,16 @@ async function authorised(request, token) {
   return differs === 0;
 }
 
+// Only the domain ignores case: some mail systems tell A@ and a@ apart.
+const mailbox = (address) => {
+  const at = address.lastIndexOf("@");
+  return address.slice(0, at) + address.slice(at).toLowerCase();
+};
+
 // ALLOWED_TO is a comma-separated list of addresses, or "*" for any. Unset or empty allows none.
 export function allowed(to, list) {
-  const entries = String(list ?? "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
-  return entries.includes("*") || entries.includes(to.toLowerCase());
+  const entries = String(list ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  return entries.includes("*") || entries.map(mailbox).includes(mailbox(to));
 }
 
 async function readBody(request) {
@@ -64,7 +70,7 @@ export default {
     }
     const { to, subject, text, html } = message ?? {};
     if (typeof to !== "string" || !ADDRESS.test(to)) return answer(400, { error: "to" });
-    if (typeof subject !== "string" || !subject.trim() || subject.length > MAX_SUBJECT ||
+    if (typeof subject !== "string" || !subject.trim() || [...subject].length > MAX_SUBJECT ||
         /[\u0000-\u001f\u007f]/.test(subject)) return answer(400, { error: "subject" });
     for (const part of [text, html]) {
       if (part !== undefined && typeof part !== "string") return answer(400, { error: "body" });

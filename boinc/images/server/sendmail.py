@@ -12,6 +12,7 @@ import argparse
 import email.header
 import email.utils
 import grp
+import http.client
 import json
 import os
 import re
@@ -61,8 +62,10 @@ def parse(raw):
     if not body.strip():
         raise NotSent("empty_body")
     # BOINC sends plain UTF-8 text, or an HTML page with a Content-type header.
-    # With EMAIL_FROM defined it runs that header into the From line, hence the search.
-    html = re.search(r"content-type:\s*text/html", head, re.I)
+    # With EMAIL_FROM defined it runs that header into the From line. No other header counts:
+    # the subject can hold a member's words.
+    html = (any(re.match(r"text/html\b", v, re.I) for v in headers.get("content-type", []))
+            or any(re.search(r"content-type:\s*text/html\b", v, re.I) for v in headers.get("from", [])))
     return {"to": recipients[0], "subject": subject[:MAX_SUBJECT] or "(no subject)",
             "html" if html else "text": body}
 
@@ -72,6 +75,8 @@ def relay(path):
         with open(path, encoding="utf-8") as f:
             settings = json.load(f)
         url, token = settings["url"], settings["token"]
+        if not isinstance(url, str) or not isinstance(token, str):
+            raise ValueError
         parts = urllib.parse.urlsplit(url)
     except FileNotFoundError:
         raise NotSent("not_configured") from None
@@ -93,7 +98,9 @@ def reply_field(data, name):
 
 def send(message, settings):
     url, token = settings
-    request = urllib.request.Request(url, data=json.dumps(message).encode(), method="POST", headers={
+    # Unescaped, so accented text keeps its size and stays under the Worker's limit.
+    data = json.dumps(message, ensure_ascii=False).encode("utf-8", "replace")
+    request = urllib.request.Request(url, data=data, method="POST", headers={
         "Authorization": f"Bearer {token}", "Content-Type": "application/json",
         "User-Agent": "usnm-boinc-mail/1"})
     try:
@@ -101,9 +108,12 @@ def send(message, settings):
             return reply_field(response.read(4096), "id") or "-"
     except urllib.error.HTTPError as error:
         # An error reply holds only a code from the Worker's own list, or Cloudflare's E_ code.
-        code = reply_field(error.read(4096), "error")
+        try:
+            code = reply_field(error.read(4096), "error")
+        except (OSError, http.client.HTTPException):
+            code = ""
         raise NotSent(f"http_{error.code}" + (f" {code}" if code and "@" not in code else "")) from None
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         raise NotSent(f"no_answer {type(getattr(error, 'reason', error)).__name__}") from None
 
 

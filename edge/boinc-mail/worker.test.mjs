@@ -48,9 +48,16 @@ test("sends only to allowed recipients, and to nobody when the list is unset", a
   const { env, sent } = setup();
   assert.deepEqual(await post(env, { ...GOOD, to: "other@example.org" }), [403, { error: "recipient_not_allowed" }]);
   assert.equal(sent.length, 0);
-  assert.equal((await post(env, { ...GOOD, to: "Reader@Example.org" }))[0], 200);
+  assert.equal((await post(env, { ...GOOD, to: "reader@Example.ORG" }))[0], 200);
+  assert.equal((await post(env, { ...GOOD, to: "Reader@example.org" }))[0], 403);
   for (const list of [undefined, "", " , "]) assert.equal(allowed("a@example.org", list), false);
   assert.equal(allowed("a@example.org", "*"), true);
+});
+
+test("counts a subject in characters, as sendmail.py does", async () => {
+  const { env } = setup();
+  assert.equal((await post(env, { ...GOOD, subject: "😀".repeat(300) }))[0], 200);
+  assert.equal((await post(env, { ...GOOD, subject: "😀".repeat(301) }))[0], 400);
 });
 
 test("refuses malformed messages", async () => {

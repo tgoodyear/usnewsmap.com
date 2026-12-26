@@ -1,6 +1,7 @@
 """The server image's sendmail: what it posts, what it logs, and its exit status."""
 import http.server
 import json
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -14,12 +15,13 @@ PLAIN = "To: reader@example.org\r\nSubject: [Site] - private message\r\n\r\nHell
 
 class Sendmail(unittest.TestCase):
     def setUp(self):
-        self.received, self.answer = [], (200, {"id": "<abc@example.net>"}, {})
+        self.received, self.sizes, self.answer = [], [], (200, {"id": "<abc@example.net>"}, {})
         test = self
 
         class Relay(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                test.sizes.append(len(body))
                 test.received.append((self.path, self.headers["Authorization"], json.loads(body)))
                 status, reply, headers = test.answer
                 reply = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
@@ -91,7 +93,35 @@ class Sendmail(unittest.TestCase):
         self.configure("http://127.0.0.1:1/send")
         self.assertEqual(self.run_it(PLAIN), (1, "failed no_answer ConnectionRefusedError"))
 
+    def test_a_subject_naming_html_stays_text(self):
+        self.assertEqual(self.run_it(PLAIN.replace("private message", "Content-type: text/html"))[0], 0)
+        self.assertEqual(self.received[0][2]["text"], "Hello\nGrüße\n")
+
+    def test_accented_text_is_not_escaped(self):
+        # Escaped as \u00fc this would be three times the size, over the Worker's 256 KiB.
+        self.assertEqual(self.run_it(PLAIN + "ü" * 90 * 1024)[0], 0)
+        self.assertLess(self.sizes[0], 200 * 1024)
+
+    def test_broken_replies_are_logged(self):
+        for reply, reason in ((b"nonsense\r\n\r\n", "failed no_answer BadStatusLine"),
+                              (b"HTTP/1.1 502 x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", "failed http_502")):
+            with self.subTest(reason=reason), socket.create_server(("127.0.0.1", 0)) as server:
+                def serve():
+                    connection, _ = server.accept()
+                    with connection:
+                        data = b""
+                        while not data.endswith(b"}"):
+                            data += connection.recv(65536)
+                        connection.sendall(reply)
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                self.configure(f"http://127.0.0.1:{server.getsockname()[1]}/send")
+                self.assertEqual(self.run_it(PLAIN), (1, reason))
+                thread.join(5)
+
     def test_settings(self):
+        self.configure(5)
+        self.assertEqual(self.run_it(PLAIN), (1, "failed bad_relay_settings"))
         self.configure("http://example.org/send")
         self.assertEqual(self.run_it(PLAIN), (1, "failed bad_relay_settings"))
         self.relay.write_text("{}")
