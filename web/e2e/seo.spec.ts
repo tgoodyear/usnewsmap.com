@@ -379,6 +379,17 @@ test("llms.txt is plain text that describes the site and the API", async ({ requ
   }
 });
 
+test("every page tells AI agents to search the newspapers with the API", async ({ request }) => {
+  for (const path of ["/", "/privacy", "/examples/antietam"]) {
+    const html = await (await request.get(path)).text();
+    const tag = (name: string) => html.match(new RegExp(`<meta\\s+name="agent:${name}"\\s+content="([^"]*)"`))?.[1];
+    expect(tag("endpoint"), path).toBe(`${SITE}/v1/aggregate?q={query}`);
+    expect(tag("method"), path).toBe("GET");
+    expect(tag("documentation"), path).toBe(`${SITE}/llms.txt`);
+    expect(tag("instructions"), path).toContain("/v1/hits");
+  }
+});
+
 test("the API's OpenAPI document is served on the site's origin too", async ({ request }) => {
   const res = await request.get("/v1/openapi.json");
   expect(res.status()).toBe(200);
