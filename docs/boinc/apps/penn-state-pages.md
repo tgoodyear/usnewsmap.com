@@ -29,6 +29,8 @@ tar -C <new dir> -c keep manifests |
 
 ## Export and submit
 
+Export reads the scans and the manifest from the staging area, on the BOINC host only.
+
 Export under a plan of the pages' own, with the new worker's digest:
 
 ```sh

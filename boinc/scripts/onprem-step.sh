@@ -1195,12 +1195,13 @@ echo "running $STEP as $name for up to $step_timeout seconds after lock acquisit
 rc=0
 if [ "$TARGET" = handoff ]; then
   # export takes the scans the controller pushed here (#1116), read-only, instead of the
-  # container's copies. Queue-fed exports, and line exports (#1621), whose pages, ALTO and
-  # manifest are staged here: any other cohort export's scans still go to the container.
+  # container's copies. Queue-fed exports, and those whose pages and manifest are staged here:
+  # line exports (#1621) and Penn State batches (#1592). Any other cohort export's scans still
+  # go to the container.
   local_export=false
   queue_export=false
   for v in ${VARS[@]+"${VARS[@]}"}; do
-    case $v in HANDOFF_CLAIMS=1 | HANDOFF_LINE_READ=?*) local_export=true ;; esac
+    case $v in HANDOFF_CLAIMS=1 | HANDOFF_LINE_READ=?* | HANDOFF_BATCH=psu_?*) local_export=true ;; esac
     case $v in HANDOFF_CLAIMS=1) queue_export=true ;; esac
   done
   if [ "$STEP" = export ] && [ -d "$STAGE" ] && $local_export; then

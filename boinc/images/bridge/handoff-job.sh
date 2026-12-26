@@ -35,6 +35,8 @@
 #                         (line-boxes/ghn/<doc id>/boxes.jsonl) in place of LoC's ALTO
 #                         (usnm-boinc export --line-read --line-boxes); one export is all GHN
 #                         pages or none
+#                         A Penn State batch (HANDOFF_BATCH=psu_..., #1592, from usnm-boinc
+#                         psu-stage) takes its scans and manifest from the staging tree too
 #                         [HANDOFF_LINE_WORDS=1] with HANDOFF_LINE_READ: read each word in its
 #                         script (#1666; usnm-boinc export --line-words)
 #                         [HANDOFF_COLUMN_CUT=1] page jobs that read each page in column strips
@@ -499,6 +501,13 @@ case "${HANDOFF_STEP:-}" in
       [[ $HANDOFF_TIMEOUT_SECS =~ ^[1-9][0-9]{0,3}$ ]] && [ "$HANDOFF_TIMEOUT_SECS" -le 3600 ] ||
         fail "HANDOFF_TIMEOUT_SECS is the jobs' page deadline, 1 to 3600 seconds"
     fi
+    psu=false
+    case ${HANDOFF_BATCH:-} in
+      psu_?*)
+        [ "${HANDOFF_LOCAL_SCANS:-}" = 1 ] && [ -n "${HANDOFF_SCANS:-}" ] ||
+          fail "a Penn State batch's pages are staged on the BOINC host: HANDOFF_SCANS, on-prem"
+        psu=true ;;
+    esac
     # On the BOINC host (#1116) the scans the controller pushed are mounted at /scans: export
     # reads them there, and the jobs' pages (the scans themselves) don't go back up.
     scans_dir="$work/scans"
@@ -548,8 +557,8 @@ case "${HANDOFF_STEP:-}" in
         done
       fi
       # A queue-fed export builds its jobs from the claims, not the manifest (#1115). A line
-      # export's manifest was staged with its pages.
-      if [ -n "${HANDOFF_LINE_READ:-}" ]; then
+      # export's manifest was staged with its pages, and so was a Penn State batch's (#1592).
+      if [ -n "${HANDOFF_LINE_READ:-}" ] || $psu; then
         staged="$local_scans/manifests/$HANDOFF_MANIFEST"
         [ -f "$staged" ] && [ ! -L "$staged" ] || fail "no manifests/$HANDOFF_MANIFEST among the files staged on this host"
         mkdir -p "$(dirname "$work/manifests/$HANDOFF_MANIFEST")"

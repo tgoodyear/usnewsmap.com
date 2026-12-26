@@ -1571,7 +1571,8 @@ class OnpremStep(unittest.TestCase):
 
     def test_line_export_reads_the_pages_staged_on_this_host(self):
         # #1621: a line export takes its scans, ALTO and manifest from the staging tree, like a
-        # queue-fed export; any other cohort export still reads the container's copies.
+        # queue-fed export, and a Penn State batch (#1592) its scans and manifest; any other
+        # cohort export still reads the container's copies.
         self.write_handoff_env()
         stage = Path(self.conf.name, "stage")
         stage.mkdir()
@@ -1581,10 +1582,12 @@ class OnpremStep(unittest.TestCase):
                   "--var", "HANDOFF_MANIFEST=chr-lines-a/manifest.parquet",
                   "--var", "ENGINE_IMAGE=sha256:" + "c" * 64,
                   "--var", "HANDOFF_SCANS=keep/dlc_misctopsn83020866/sn83020866/1828-03-06/1/1.jpg")
-        for extra, local in ((("--var", "HANDOFF_LINE_READ=chr"), True), ((), False),
-                             (("--var", "HANDOFF_CLAIMS=1"), True)):
-            with self.subTest(extra=extra):
-                done, envfile = self.run_for_real(*export, *extra,
+        psu = tuple("HANDOFF_BATCH=psu_pst_test" if a.startswith("HANDOFF_BATCH=") else a
+                    for a in export)
+        for args, local in (((*export, "--var", "HANDOFF_LINE_READ=chr"), True), (export, False),
+                            ((*export, "--var", "HANDOFF_CLAIMS=1"), True), (psu, True)):
+            with self.subTest(args=args):
+                done, envfile = self.run_for_real(*args,
                                                   extra_env={"USNM_BOINC_SCAN_STAGE": str(stage)})
                 self.assertEqual(done.returncode, 0, done.stderr)
                 arguments = Path(self.conf.name, "podman-args").read_text().splitlines()

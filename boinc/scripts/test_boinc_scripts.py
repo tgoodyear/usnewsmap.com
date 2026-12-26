@@ -2183,6 +2183,39 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertIn(message, r.stderr)
                 self.assertFalse([c for c in self.calls() if c.startswith("export ")])
 
+    def test_handoff_penn_state_export_reads_the_staged_pages_and_manifest(self):
+        # #1592: these scans and their manifest are only in the staging tree.
+        mount = os.path.join(self.tmp, "scans-mount")
+        scan = "keep/psu_pst_test/sn83031981/1900-01-01/1/1.jp2"
+        manifest = "psu-a/manifest.parquet"
+        for rel, body in ((scan, "jp2"), (scan + ".json", "{}"), ("manifests/" + manifest, "PAR1")):
+            os.makedirs(os.path.dirname(os.path.join(mount, rel)), exist_ok=True)
+            Path(mount, rel).write_text(body)
+        self.stub(self.COPY_STUB + "\n" +
+                  'if [ "$1" = export ]; then\n'
+                  '  for ((i = 1; i <= $#; i++)); do\n'
+                  '    [ "${!i}" = --manifest ] && j=$((i + 1)) && cat "${!j}" >> "$STUB_LOG"\n'
+                  '  done\n'
+                  '  echo >> "$STUB_LOG"\n'
+                  'fi')
+        psu = dict(HANDOFF_MANIFEST=manifest, HANDOFF_PAGES="sn83031981/1900-01-01/ed-1/seq-1",
+                   HANDOFF_BATCH="psu_pst_test", HANDOFF_SCANS=scan, HANDOFF_PLAN="psu-test",
+                   ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_LOCAL_SCANS="1",
+                   USNM_HANDOFF_SCANS_MOUNT=mount)
+        r = self.handoff("export", **psu)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertFalse([c for c in calls if c.startswith("handoff get")], calls)
+        (export,) = [c for c in calls if c.startswith("export ")]
+        self.assertIn("--batch psu_pst_test ", export)
+        self.assertNotIn("--line-read", export)
+        self.assertIn("PAR1", calls)
+        os.remove(self.log)
+        r = self.handoff("export", **{**psu, "HANDOFF_LOCAL_SCANS": ""})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("staged on the BOINC host", r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("export ")])
+
     def test_handoff_ghn_line_export_reads_the_staged_boxes(self):
         # #1622: a GHN page, by its wire key, takes its line boxes from the staging tree.
         mount = os.path.join(self.tmp, "scans-mount")
