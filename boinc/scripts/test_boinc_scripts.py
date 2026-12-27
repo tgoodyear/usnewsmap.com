@@ -2054,13 +2054,15 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.calls()
-        claim_gets = [c for c in calls if "--path claims/" in c]
+        # The claims are read side by side, so in either order.
+        claim_gets = sorted((c for c in calls if "--path claims/" in c), key=lambda c: c.split("--path ")[1])
         self.assertEqual(len(claim_gets), 2, calls)
         self.assertIn("--path claims/sn83045462_1890-05-03_ed-1_seq-1.json", claim_gets[0])
+        self.assertIn("--path claims/sn83045462_1890-05-03_ed-1_seq-2.json", claim_gets[1])
         export = [c for c in calls if c.startswith("export ")]
         self.assertEqual(len(export), 1)
         self.assertIn("--claims ", export[0])
-        self.assertLess(calls.index(claim_gets[1]), calls.index(export[0]))
+        self.assertLess(max(map(calls.index, claim_gets)), calls.index(export[0]))
         self.assertNotIn("--deadline-retry", export[0])
         self.assertFalse([c for c in calls if "/deadline-retry" in c])
 
@@ -2375,13 +2377,14 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         claims = [c for c in calls if "--path claims/" in c]
         self.assertEqual(len(claims), 3)
 
-    def export_of_jobs(self, jobs, extra_stub=""):
-        """One batch of three pages, whose export makes `jobs`."""
+    def export_of_jobs(self, jobs, extra_stub="", keeps="record.json"):
+        """One batch of three pages, whose export makes `jobs`, each with a file `keeps`."""
         self.stub(extra_stub + self.COPY_STUB + "\n"
                   'if [ "$1" = export ]; then root=""\n'
                   '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
                   f'  for j in {" ".join(jobs)}; do\n'
                   '    mkdir -p "$root/jobs/$j" && echo "{}" > "$root/jobs/$j/record.json"\n'
+                  f'    echo "{{}}" > "$root/jobs/$j/{keeps}"\n'
                   '  done\n'
                   'fi\n')
         return self.handoff(
@@ -2415,6 +2418,36 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                                       f'  [ -e "{once}" ] || {{ : > "{once}"; exit 1; }} ;; esac\n')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.job_puts(), sorted(jobs + [bad]))
+
+    def test_handoff_export_logs_every_job_it_could_not_write(self):
+        # Two jobs that can never be written: the others are, and both records are in the log.
+        jobs = [f"{n:064x}" for n in range(1, 21)]
+        bad = [f"{7:064x}", f"{12:064x}"]
+        nap = os.path.join(self.tmp, "bin", "sleep")  # the waits between tries
+        with open(nap, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(nap, 0o755)
+        r = self.export_of_jobs(jobs, 'case "$*" in ' + "|".join(f'"handoff put "*dispatch/jobs/{b}*' for b in bad)
+                                + ') exit 1 ;; esac\n')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("could not write 2 of 20 jobs back", r.stderr)
+        self.assertEqual(set(self.job_puts()), set(jobs))
+        # Side by side once, then five tries for the first and one for the second.
+        self.assertEqual(sorted(self.job_puts().count(b) for b in bad), [2, 6])
+        for b in bad:
+            self.assertRegex(r.stdout + r.stderr, rf"USNM-HANDOFF-RECORD \S*{b}/record.json ")
+
+    def test_handoff_export_writes_jobs_that_keep_their_scan_one_at_a_time(self):
+        # A put holds its files in memory, so eight scans at once could pass the job's limit.
+        jobs, busy = [f"{n:064x}" for n in range(1, 9)], os.path.join(self.tmp, "busy")
+        for scan, together in (("page", False), ("page.json", True)):
+            with self.subTest(scan=scan):
+                overlaps = os.path.join(self.tmp, f"overlaps-{scan}")
+                r = self.export_of_jobs(
+                    jobs, f'case "$*" in "handoff put "*dispatch/jobs/*) mkdir "{busy}" 2>/dev/null || : > "{overlaps}"\n'
+                          f'  sleep 0.2; rmdir "{busy}" 2>/dev/null ;; esac\n', keeps=scan)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(os.path.exists(overlaps), together)
 
     def test_handoff_export_stops_when_a_claim_cannot_be_read(self):
         r = self.export_of_jobs(["1" * 64], 'case "$*" in *"--path claims/"*seq-2.json*) exit 1 ;; esac\n')

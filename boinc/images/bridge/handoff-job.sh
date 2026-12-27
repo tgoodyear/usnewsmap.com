@@ -436,34 +436,44 @@ case "${COLLECT_PHASE:-}" in
   *) fail "COLLECT_PHASE is this script's own, for one job of JOB_IDS" ;;
 esac
 root="$work/dispatch"
-# put_back DIR...: writes each journal directory (relative to the root) back, retrying.
+# put_back_one TRIES DIR: writes one journal directory (relative to the root) back. When every try
+# failed it puts the directory's record in the log and returns 1.
+put_back_one() {
+  local try
+  [ -d "$root/$2" ] || return 0
+  for ((try = 1; try <= $1; try++)); do
+    usnm-boinc handoff put --from "$root/$2" --to-url "$HANDOFF_URL" --prefix "dispatch/$2" && return 0
+    log "writing dispatch/$2 back failed (attempt $try)"
+    [ "$try" -eq "$1" ] || sleep $((try * 10))
+  done
+  find "$root/$2" -name record.json -exec sh -c 'printf "USNM-HANDOFF-RECORD %s %s\n" "$1" "$(tr -d "\n" < "$1")"' _ {} \;
+  return 1
+}
+# put_back DIR...: writes each directory back in this order, and stops at the first it cannot write.
 put_back() {
-  local d try
+  local d
   for d in "$@"; do
-    [ -d "$root/$d" ] || continue
-    for try in 1 2 3 4 5; do
-      usnm-boinc handoff put --from "$root/$d" --to-url "$HANDOFF_URL" --prefix "dispatch/$d" && continue 2
-      log "writing dispatch/$d back failed (attempt $try)"
-      sleep $((try * 10))
-    done
-    find "$root/$d" -name record.json -exec sh -c 'printf "USNM-HANDOFF-RECORD %s %s\n" "$1" "$(tr -d "\n" < "$1")"' _ {} \;
-    fail "could not write dispatch/$d back; its record is in this log"
+    put_back_one 5 "$d" || fail "could not write dispatch/$d back; its record is in this log"
   done
 }
-# put_back_jobs jobs/ID...: put_back for an export's jobs, STAGE_PARALLEL at a time. The export
+# put_back_jobs jobs/ID...: writes an export's jobs back, STAGE_PARALLEL at a time. The export
 # holds the hand-off lock meanwhile, and every write is synced: one at a time, 500 jobs took
-# 30 s to 3 minutes. Each job that was written is listed. put_back then takes every other one,
-# so a write that failed, or was never started, is retried there and is never passed over.
+# 30 s to 3 minutes. A put holds its files in memory, so jobs that keep their scan go one at a time.
+# Each job that was written is listed, and every other one is tried again here. Once one has failed
+# all its tries, the store is taken to be down and the rest get one try each, but each job is either
+# written or has its record in the log before the export fails.
 put_back_jobs() {
-  local d
-  local -A written=()
-  local left=()
-  while IFS= read -r d; do written[$d]=1; done < <(
-    [ "$#" -eq 0 ] || printf '%s\0' "$@" | xargs -0 -r -P "$STAGE_PARALLEL" -I@ \
-      sh -c 'usnm-boinc handoff put --from "$1/$2" --to-url "$3" --prefix "dispatch/$2" >&2 && printf "%s\n" "$2"' \
-      _ "$root" @ "$HANDOFF_URL")
-  for d in "$@"; do [ -n "${written[$d]:-}" ] || left+=("$d"); done
-  put_back ${left[@]+"${left[@]}"}
+  local d done_jobs width=$STAGE_PARALLEL tries=5 failed=0
+  [ "$#" -gt 0 ] || return 0
+  for d in "$@"; do [ ! -e "$root/$d/page" ] || width=1; done
+  done_jobs=$(printf '%s\0' "$@" | xargs -0 -r -P "$width" -I@ \
+    sh -c 'usnm-boinc handoff put --from "$1/$2" --to-url "$3" --prefix "dispatch/$2" >&2 && printf "%s\n" "$2"' \
+    _ "$root" @ "$HANDOFF_URL") || true
+  for d in "$@"; do
+    [[ $'\n'$done_jobs$'\n' != *$'\n'"$d"$'\n'* ]] || continue
+    put_back_one "$tries" "$d" || { failed=$((failed + 1)); tries=1; }
+  done
+  [ "$failed" -eq 0 ] || fail "could not write $failed of $# jobs back; their records are in this log"
 }
 case "${HANDOFF_STEP:-}" in
   export)
