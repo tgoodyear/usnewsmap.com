@@ -97,6 +97,12 @@ class TemporaryExit(unittest.TestCase):
         # The base image is rebuilt when the patch changes.
         self.assertIn(f"HEAD:boinc/scripts/{name}", (HERE / "build-boinc-images.sh").read_text())
 
+    def test_the_release_checks_look_for_what_the_patch_adds(self):
+        for system in ("linux", "mac", "windows"):
+            mark = load(f"check-{system}-wrapper").PATCH_MARK.decode()
+            self.assertIn(f'"{mark}"', PATCH.patch_source(SOURCE))
+            self.assertNotIn(mark, SOURCE)
+
     @unittest.skipUnless(os.environ.get("BOINC_SOURCE_ROOT"), "needs the pinned BOINC source")
     def test_the_pinned_source_takes_this_patch_and_the_mac_one(self):
         source = Path(os.environ["BOINC_SOURCE_ROOT"], "samples/docker_wrapper/docker_wrapper.cpp").read_text()

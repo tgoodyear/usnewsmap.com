@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Verify a Windows docker_wrapper artifact's checksum, upstream source pin and PE32+ x86_64 header."""
+"""Verify a Windows docker_wrapper artifact's checksum, upstream source pin, PE32+ x86_64 header and
+temporary exit patch."""
 from __future__ import annotations
 
 import argparse
@@ -13,6 +14,9 @@ CPU = {
     "windows_x86_64": IMAGE_FILE_MACHINE_AMD64,
 }
 MACHINE = CPU
+# The name of the file only a wrapper with patch-wrapper-temporary-exit.py writes. A stock one gets a
+# task that asked for a retry aborted or finished without outputs (#2732).
+PATCH_MARK = b"usnm_wrapper_stopped"
 
 
 def machine(data: bytes) -> int:
@@ -42,6 +46,8 @@ def check(wrapper: Path, platform: str, digest: str, source_pin: Path) -> None:
         raise ValueError("wrapper SHA-256 mismatch")
     if CPU[platform] not in architectures(data):
         raise ValueError("wrapper lacks the selected Windows architecture")
+    if PATCH_MARK not in data:
+        raise ValueError("wrapper was built without boinc/scripts/patch-wrapper-temporary-exit.py")
     root = Path(__file__).resolve().parents[2]
     pinned = [
         line.removeprefix("ARG BOINC_COMMIT=")

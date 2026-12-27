@@ -1242,6 +1242,17 @@ maintainer publishes and signs from the merged commit.
    available. Check pause and resume, client restart and reboot, then run a
    matched gold campaign before calling Mac support complete.
 
+### Linux ARM and Windows wrappers
+
+The repository has no build for the `aarch64-unknown-linux-gnu` and `windows_x86_64`
+wrappers. Build them from the BOINC commit pinned by the server Containerfile, after
+patching the source with `python3 boinc/scripts/patch-wrapper-temporary-exit.py --source
+samples/docker_wrapper/docker_wrapper.cpp`. The release script refuses a wrapper without
+that patch on every platform, because a stock one can lose a task that asks to be retried
+later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)).
+
+### Mac test findings
+
 The standalone Mac spike found an upstream `Run_Podman` command-quoting failure
 when restarting a paused container, which `boinc/scripts/patch-mac-wrapper.py`
 fixes during `boinc/scripts/build-mac-wrapper.sh` ([Mac tests without a project

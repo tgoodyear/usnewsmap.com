@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Verify a Mac artifact's checksum, upstream source pin and required Mach-O slice."""
+"""Verify a Mac artifact's checksum, upstream source pin, required Mach-O slice and temporary exit patch."""
 import argparse
 import hashlib
 from pathlib import Path
 import struct
 
 CPU = {"arm64-apple-darwin": 0x0100000C, "x86_64-apple-darwin": 0x01000007}
+# The name of the file only a wrapper with patch-wrapper-temporary-exit.py writes. A stock one gets a
+# task that asked for a retry aborted or finished without outputs (#2732).
+PATCH_MARK = b"usnm_wrapper_stopped"
 
 
 def architectures(data: bytes) -> set[int]:
@@ -31,6 +34,8 @@ def check(wrapper: Path, platform: str, digest: str, source_pin: Path) -> None:
         raise ValueError("wrapper SHA-256 mismatch")
     if CPU[platform] not in architectures(data):
         raise ValueError("wrapper lacks the selected Mac architecture")
+    if PATCH_MARK not in data:
+        raise ValueError("wrapper was built without boinc/scripts/patch-wrapper-temporary-exit.py")
     root = Path(__file__).resolve().parents[2]
     pinned = [line.removeprefix("ARG BOINC_COMMIT=") for line in
               (root / "boinc/images/base/Containerfile").read_text().splitlines()

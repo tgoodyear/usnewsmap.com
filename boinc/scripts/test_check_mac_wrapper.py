@@ -36,7 +36,7 @@ class CheckMacWrapper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             wrapper = root / "wrapper"
-            wrapper.write_bytes(b"\xcf\xfa\xed\xfe" + struct.pack("<I", module.CPU["arm64-apple-darwin"]) + b"payload")
+            wrapper.write_bytes(b"\xcf\xfa\xed\xfe" + struct.pack("<I", module.CPU["arm64-apple-darwin"]) + module.PATCH_MARK)
             digest = hashlib.sha256(wrapper.read_bytes()).hexdigest()
             pin = root / "BOINC_COMMIT"
             repo = Path(__file__).resolve().parents[2]
@@ -44,6 +44,10 @@ class CheckMacWrapper(unittest.TestCase):
                                 (repo / "boinc/images/base/Containerfile").read_text().splitlines()
                                 if l.startswith("ARG BOINC_COMMIT=")))
             module.check(wrapper, "arm64-apple-darwin", digest, pin)
+            stock = root / "stock"
+            stock.write_bytes(wrapper.read_bytes().replace(module.PATCH_MARK, b""))
+            with self.assertRaisesRegex(ValueError, "without boinc/scripts/patch-wrapper-temporary-exit.py"):
+                module.check(stock, "arm64-apple-darwin", hashlib.sha256(stock.read_bytes()).hexdigest(), pin)
             with self.assertRaisesRegex(ValueError, "architecture"):
                 module.check(wrapper, "x86_64-apple-darwin", digest, pin)
             with self.assertRaisesRegex(ValueError, "SHA-256"):
