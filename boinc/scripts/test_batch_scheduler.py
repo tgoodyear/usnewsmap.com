@@ -7909,6 +7909,30 @@ class TimingsTests(unittest.TestCase):
             self.assertEqual(t.run([], "success"), "ok")
         self.assertEqual(json.loads(path.read_text()), receipt)
 
+    def test_a_passed_step_logs_what_the_job_checks_said(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        t = batch.Transport(queue_config(), directory)
+        reason = "CI runs no page-cut job on worker 106"
+        lines = [f"job {digit * 64} would be refused (preview): {reason}" for digit in "ab"]
+        lines += ["usnm_b_1 would be refused (preview): pairing x is stopped: y", "another line",
+                  f"job {'c' * 64} refused, no workunit made and still reserved: {reason} (build z)"]
+        for stderr, expected in (("\n".join(lines) + "\n", 4), ("another line\n", None), ("", None)):
+            out = io.StringIO()
+            with self.subTest(stderr=stderr), contextlib.redirect_stderr(out), \
+                    patch.object(batch.subprocess, "run",
+                                 return_value=subprocess.CompletedProcess([], 0, "out", stderr)):
+                self.assertEqual(t.run(["private-argv"], "bridge/submit-remote"), "out")
+            events = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual([e["total"] for e in events], [expected] if expected else [])
+            if events:
+                self.assertEqual(events[0]["event"], "boinc_batch_job_gate")
+                self.assertEqual(events[0]["step"], "bridge/submit-remote")
+                self.assertEqual(events[0]["reasons"], [
+                    {"verdict": "preview", "reason": reason, "count": 2},
+                    {"verdict": "preview", "reason": "pairing x is stopped: y", "count": 1},
+                    {"verdict": "refused", "reason": reason + " (build z)", "count": 1},
+                ])
+
     def test_timeout_keeps_partial_bytes_and_atomically_replaces_previous_receipt(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = directory / "last-command-failure.json"

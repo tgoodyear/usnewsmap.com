@@ -168,7 +168,8 @@
 # (USNM-HANDOFF-RECORD lines) so it can be restored by hand: a lost reservation's record
 # can't be made again (its queued_at is in the ledger).
 set -euo pipefail
-# How many staged scans an export on the BOINC host copies at a time (#2387).
+# How many staged scans an export on the BOINC host copies at a time (#2387), and how many page
+# claims it reads and jobs it writes back at a time.
 STAGE_PARALLEL=8
 log() { echo "usnm-boinc-handoff: $*" >&2; }
 fail() { log "$*"; exit 1; }
@@ -435,20 +436,83 @@ case "${COLLECT_PHASE:-}" in
   *) fail "COLLECT_PHASE is this script's own, for one job of JOB_IDS" ;;
 esac
 root="$work/dispatch"
-# put_back DIR...: writes each journal directory (relative to the root) back, retrying.
+# log_records DIR...: the records of journal directories (relative to the root), in the log.
+log_records() {
+  (cd "$root" && find "$@" -name record.json -exec sh -c \
+    'for f; do printf "USNM-HANDOFF-RECORD %s %s\n" "$PWD/$f" "$(tr -d "\n" < "$f")"; done' _ {} +)
+}
+# put_back_one TRIES DIR: writes one journal directory (relative to the root) back. When every try
+# failed it puts the directory's record in the log and returns 1.
+put_back_one() {
+  local try
+  [ -d "$root/$2" ] || return 0
+  for ((try = 1; try <= $1; try++)); do
+    usnm-boinc handoff put --from "$root/$2" --to-url "$HANDOFF_URL" --prefix "dispatch/$2" && return 0
+    log "writing dispatch/$2 back failed (attempt $try)"
+    [ "$try" -eq "$1" ] || sleep $((try * 10))
+  done
+  log_records "$2"
+  return 1
+}
+# put_back DIR...: writes each directory back in this order, and stops at the first it cannot write.
 put_back() {
-  local d try
+  local d
   for d in "$@"; do
-    [ -d "$root/$d" ] || continue
-    for try in 1 2 3 4 5; do
-      usnm-boinc handoff put --from "$root/$d" --to-url "$HANDOFF_URL" --prefix "dispatch/$d" && continue 2
-      log "writing dispatch/$d back failed (attempt $try)"
-      sleep $((try * 10))
-    done
-    find "$root/$d" -name record.json -exec sh -c 'printf "USNM-HANDOFF-RECORD %s %s\n" "$1" "$(tr -d "\n" < "$1")"' _ {} \;
-    fail "could not write dispatch/$d back; its record is in this log"
+    put_back_one 5 "$d" || fail "could not write dispatch/$d back; its record is in this log"
   done
 }
+# put_back_jobs jobs/ID...: writes an export's jobs back, STAGE_PARALLEL at a time. The export
+# holds the hand-off lock meanwhile, and every write is synced: one at a time, 500 jobs took
+# 30 s to 3 minutes. A put holds its files in memory, so jobs that keep their scan go one at a time.
+# After a write that failed no other is started side by side. The writer that failed first puts the
+# records of the jobs not written yet in the log at once: with the store down, the run's time limit
+# can end it while the other writers or the tries below still wait. So the log can hold a record of
+# a job that was written, by this run or a later one, and a write that failed may still have reached
+# the store: docs/boinc/apps/ocr-bundles.md says which records may be restored.
+# Each job left is tried again here. Once one has failed all its tries, the rest get one each.
+put_back_jobs() {
+  local d width=$STAGE_PARALLEL tries=5 left=() unwritten=()
+  [ "$#" -gt 0 ] || return 0
+  for d in "$@"; do [ ! -e "$root/$d/page" ] || width=1; done
+  printf '%s\n' "$@" > "$work/put-all"
+  : > "$work/put-done"
+  # After a failure the writers not started yet do nothing (put_one_of_many). None returns 255 to
+  # stop xargs: with several of those, findutils 4.9 can end before its other writers do, and the
+  # tries below would write a job that is still being written. The names go through the
+  # environment: xargs replaces every @.
+  printf '%s\0' "$@" | PUT_ROOT=$root PUT_WORK=$work xargs -0 -r -P "$width" -I@ \
+    bash -c 'root=$PUT_ROOT work=$PUT_WORK; put_one_of_many "$1"' _ @ || true
+  while IFS= read -r d; do left+=("$d"); done < <(jobs_to_put)
+  for d in ${left[@]+"${left[@]}"}; do
+    if put_back_one "$tries" "$d"; then
+      log "wrote dispatch/$d back after all"
+    else
+      unwritten+=("${d#jobs/}")
+      tries=1
+    fi
+  done
+  [ "${#unwritten[@]}" -eq 0 ] ||
+    fail "could not write ${#unwritten[@]} of $# jobs back; docs/boinc/apps/ocr-bundles.md says which records in this log may be restored: ${unwritten[*]}"
+}
+# jobs_to_put: the jobs of put_back_jobs that are not written yet.
+jobs_to_put() { grep -vxFf "$work/put-done" "$work/put-all" || true; }
+# put_one_of_many jobs/ID: one writer of put_back_jobs. The mark comes before the list of jobs left
+# is read, and a finished write is listed before the mark is looked for, so no job is missed by both.
+put_one_of_many() {
+  local left=() d
+  [ ! -d "$work/put-failed" ] || return 1
+  if usnm-boinc handoff put --from "$root/$1" --to-url "$HANDOFF_URL" --prefix "dispatch/$1"; then
+    printf '%s\n' "$1" >> "$work/put-done"
+    [ ! -d "$work/put-failed" ] || log "wrote dispatch/$1 back after all"
+    return 0
+  fi
+  if mkdir "$work/put-failed" 2> /dev/null; then
+    while IFS= read -r d; do left+=("$d"); done < <(jobs_to_put)
+    log_records "${left[@]}" || true
+  fi
+  return 1
+}
+export -f log log_records jobs_to_put put_one_of_many
 case "${HANDOFF_STEP:-}" in
   export)
     [[ ${HANDOFF_MANIFEST:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]] &&
@@ -545,7 +609,8 @@ case "${HANDOFF_STEP:-}" in
         # export: the staging tree read at about 50 MB/s, and at about 350 MB/s eight at a time.
         # Every name passed the pattern above, so none holds a blank, a quote or an @.
         printf '%s\0' "${scan_copies[@]}" |
-          xargs -0 -r -P "$STAGE_PARALLEL" -I@ cp "$local_scans/@" "$work/scans/@" ||
+          SCANS_FROM=$local_scans SCANS_TO="$work/scans" xargs -0 -r -P "$STAGE_PARALLEL" -I@ \
+            sh -c 'cp "$SCANS_FROM/$1" "$SCANS_TO/$1"' _ @ ||
           fail "copying the staged scans failed"
       fi
       if [ -n "${HANDOFF_JOBS:-}" ]; then
@@ -620,10 +685,13 @@ case "${HANDOFF_STEP:-}" in
       IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
       [ "${#pages[@]}" -le 500 ] || fail "HANDOFF_PAGES is at most 500 queue-fed pages"
       for page in "${pages[@]}"; do
-        doc=${page//\//_}
-        usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "claims/$doc.json" \
-          --to "$work/claims/$doc.json"
+        # Checked before xargs reads the names: no blank, quote or @.
+        [[ $page =~ ^[A-Za-z0-9/_-]+$ ]] || fail "HANDOFF_PAGES is a comma-separated list of page keys"
       done
+      printf '%s\0' "${pages[@]//\//_}" |
+        CLAIMS_TO="$work/claims" xargs -0 -r -P "$STAGE_PARALLEL" -I@ \
+          sh -c 'usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "claims/$1.json" --to "$CLAIMS_TO/$1.json"' _ @ ||
+        fail "copying the pages' claims failed"
       claim_args=(--claims "$work/claims")
     fi
     [ -z "${HANDOFF_TIMEOUT_SECS:-}" ] || claim_args+=(--timeout-secs "$HANDOFF_TIMEOUT_SECS")
@@ -710,7 +778,7 @@ case "${HANDOFF_STEP:-}" in
           --prefix "psu-pages/$HANDOFF_PLAN" || fail "writing down each page's job failed; run the same export again"
       fi
     fi
-    put_back ${touched[@]+"${touched[@]}"}
+    put_back_jobs ${touched[@]+"${touched[@]}"}
     exit "$rc" ;;
   claim)
     [ -n "${QUEUE_URL:-}" ] || fail "QUEUE_URL is not set (the job's own setting)"
