@@ -1,7 +1,8 @@
 //! The refill worker: it takes a refill job and reads BOINC's counts again. In shadow, and for a
 //! plan that is not live, it records what it would do. For a live plan it refills ([`live`]).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -102,7 +103,12 @@ pub struct Live<'a, R> {
     pub runner: &'a dyn Fn(&Refill) -> R,
     /// Set to stop the worker after its running steps.
     pub stopping: &'a Cell<bool>,
+    pub refusals: &'a Refusals,
 }
+
+/// Each plan's jobs that the BOINC host's checks refused for a lasting reason since it last took
+/// one. A new start of the worker forgets them, and so ends a pause.
+pub type Refusals = RefCell<BTreeMap<String, BTreeSet<String>>>;
 
 /// The period was seen to: how long that took is reported.
 async fn decided(db: &Db, job: &Claimed) -> anyhow::Result<()> {
@@ -145,7 +151,7 @@ pub async fn step_with<R: Runner>(
         };
         decided(db, &job).await?;
         let runner = (live.runner)(refill);
-        let done = live::Worker::new(db, page, &runner, Some(&job), plan, who, live.stopping)
+        let done = live::Worker::new(db, page, &runner, Some(&job), plan, who, live)
             .run()
             .await?;
         // Nothing may be held, so nothing was done.
@@ -218,7 +224,7 @@ pub async fn settle_plans<R: Runner>(
             continue;
         }
         let runner = (live.runner)(refill);
-        let done = live::Worker::new(db, page, &runner, None, plan, who, live.stopping)
+        let done = live::Worker::new(db, page, &runner, None, plan, who, live)
             .run()
             .await;
         match done {

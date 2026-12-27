@@ -109,7 +109,8 @@ die() { echo "error: $*" >&2; exit 1; }
 # JOB_UNITS and BUNDLE_APP_VERSION: OCR bundles (#1059), checked by bridge-job.sh.
 # NATIVE_UNITS: native OCR units, each for one host (#1780). The controller picks the host, and
 # usnm-boinc submit creates the unit only if the trust list admits that host.
-SSH_VARS=" BATCH_NONCE BUNDLE_APP_VERSION HANDOFF_SPOOL HANDOFF_SPOOLS HANDOFF_URL JOB_ID JOB_IDS JOB_UNITS NATIVE_UNITS "
+# GIVE_UP_REFUSED: settles only jobs the server's own checks refuse (docs/boinc/server/job-gate.md).
+SSH_VARS=" BATCH_NONCE BUNDLE_APP_VERSION GIVE_UP_REFUSED HANDOFF_SPOOL HANDOFF_SPOOLS HANDOFF_URL JOB_ID JOB_IDS JOB_UNITS NATIVE_UNITS "
 # The Surya steps of the controller's Surya plan (#968) take their own, and only these.
 SSH_SURYA_CROPS_VARS=" SURYA_CAMPAIGN QUALITY_CAMPAIGN SURYA_ENGINE_IMAGE SURYA_ENGINE_LLAMA SURYA_ENGINE_WEIGHTS SURYA_MAX SURYA_TIMEOUT_SECS "
 SSH_SURYA_SUBMIT_VARS=" SURYA_CAMPAIGN SURYA_MAX "

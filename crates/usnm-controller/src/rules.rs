@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::settings::Settings;
 use crate::status::AppCounts;
+use crate::store::{Lasting, Refusal};
 
 /// Job ids or pages in one submit, push or read step.
 pub const STEP_IDS: usize = 100;
@@ -72,6 +73,12 @@ struct Remote {
     spool_failed: bool,
     /// When the host's checks last refused the job a workunit. It stays `reserved`.
     refused_at: Option<String>,
+    /// Trying again won't change that, and why. An older image says neither.
+    #[serde(default)]
+    refused_lasting: bool,
+    refused_reason: Option<String>,
+    /// The reservation of the job that it refused.
+    refused_stamp: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -229,6 +236,9 @@ pub struct Journal {
     held: Value,
     #[serde(default)]
     retry: Value,
+    /// Which reservation of the job this is. A page reserved again can get the same job id.
+    #[serde(default)]
+    stamp: Option<String>,
     pub job: Job,
 }
 
@@ -284,6 +294,11 @@ impl Journal {
 
     fn is_retry(&self) -> bool {
         !self.retry.is_null()
+    }
+
+    /// Whether `stamp` is of another reservation of the job. Not when either has none.
+    fn other_than(&self, stamp: &str) -> bool {
+        !stamp.is_empty() && self.stamp.as_deref().is_some_and(|own| own != stamp)
     }
 
     /// The attempt of a reviewed retry. A first job has none.
@@ -785,6 +800,50 @@ impl View<'_> {
         self.refused_at(journal).is_some()
     }
 
+    /// The jobs that the host refuses for a reason that trying again can't change. Only those with a
+    /// journal of the plan are the plan's for certain: a journal can be archived before the host's.
+    pub fn lasting(&self, journals: &Journals) -> Lasting {
+        let mut lasting = Lasting::default();
+        for (job, remote) in &self.inventory.jobs {
+            let (true, Some(at)) = (remote.refused_lasting, &remote.refused_at) else {
+                continue;
+            };
+            let stamp = remote.refused_stamp.clone().unwrap_or_default();
+            lasting.reported.push((job.clone(), stamp.clone()));
+            if remote.spool_failed {
+                lasting.settled.push((job.clone(), stamp.clone()));
+            }
+            let journal = journals.get(job);
+            if journal.is_some_and(|j| self.own(j) && !j.is_retry() && !j.other_than(&stamp)) {
+                lasting.found.push(Refusal {
+                    job: job.clone(),
+                    at: at.clone(),
+                    stamp,
+                    reason: remote.refused_reason.clone().unwrap_or_default(),
+                });
+            }
+        }
+        lasting
+    }
+
+    /// The host settled the job as failed without a workunit, and the tick has not collected it.
+    fn settled_unsent(&self, job: &str) -> bool {
+        let remote = self.inventory.jobs.get(job);
+        remote.is_some_and(|r| r.stage.as_deref() == Some("reserved") && r.spool_failed)
+    }
+
+    /// The host settled an earlier reservation of the job, and its entry is still there. That
+    /// result is not this journal's: the job waits until the archive removes the entry.
+    fn settled_before(&self, journal: &Journal) -> bool {
+        let id = &journal.job.id;
+        let stamp = self
+            .inventory
+            .jobs
+            .get(id)
+            .and_then(|r| r.refused_stamp.as_deref());
+        self.settled_unsent(id) && stamp.is_some_and(|s| journal.other_than(s))
+    }
+
     /// The BOINC host failed the job's bundle before any of it was submitted.
     pub fn never_submitted(&self, journal: &Journal) -> bool {
         journal.stage == "reserved"
@@ -939,6 +998,7 @@ impl View<'_> {
             if self.settled(journal)
                 || !self.inventory.spooled(id)
                 || self.inventory.stage(id) == Some("submitting")
+                || self.settled_before(journal)
             {
                 continue;
             }
@@ -1130,6 +1190,7 @@ impl View<'_> {
                 journal.stage == "reserved"
                     && among.is_none_or(|pages| pages.contains(*page))
                     && !self.sent(journals, &journal.job.id)
+                    && !self.settled_unsent(&journal.job.id)
                     && !self.settled(journal)
                     && !others.contains(page)
                     && claims.get(page).is_some_and(|c| c.usable(now))
@@ -1557,6 +1618,74 @@ mod tests {
         let ids: Vec<_> = jobs.iter().map(|j| j.job.id.clone()).collect();
         assert_eq!(ids, [id(3), id(2), id(1)]);
         assert!(!view.refused(jobs[0]) && view.refused(jobs[1]));
+        // An older image does not say which refusals last.
+        assert_eq!(view.lasting(&journals), Lasting::default());
+    }
+
+    #[test]
+    fn a_job_refused_for_good_is_told_from_the_others() {
+        let s = settings(&config(), "").unwrap();
+        let claims: serde_json::Map<String, Value> = (1..=3)
+            .map(|n| (page(n), json!({"batch": "dlc_a", "scan_base": "keep/x"})))
+            .collect();
+        let state = json!({"plan": "plan-1", "claims": claims}).to_string();
+        let state = State::parse(&state).unwrap();
+        let lasting = |more: Value| {
+            let mut remote = json!({"stage": "reserved", "refused_at": "2026-12-25T01:00:00Z",
+                "refused_lasting": true, "refused_reason": "worker 9 is unknown",
+                "refused_stamp": "s1"});
+            let more = more.as_object().unwrap().clone();
+            remote.as_object_mut().unwrap().extend(more);
+            remote
+        };
+        let i = inventory(json!({"jobs": {
+            id(1): lasting(json!({})),
+            id(2): lasting(json!({"spool": "/project/x/results/0", "spool_failed": true})),
+            id(3): lasting(json!({"refused_lasting": false}))}}));
+        let view = View {
+            settings: &s,
+            inventory: &i,
+            state: &state,
+        };
+        let mut journals: Journals = (1..=3)
+            .map(|n| journal(n, "plan-1", "reserved", json!({})))
+            .collect();
+        let lasting = view.lasting(&journals);
+        let jobs: Vec<_> = lasting.found.iter().map(|r| r.job.clone()).collect();
+        let of = |n| (id(n), "s1".to_owned());
+        assert_eq!((jobs, &lasting.settled), (vec![id(1), id(2)], &vec![of(2)]));
+        assert_eq!(lasting.found[0].reason, "worker 9 is unknown");
+        assert_eq!(lasting.found[0].stamp, "s1");
+        // The host has settled job 2 as failed: the tick collects it, and it is not sent again.
+        let mut claims = Claims::default();
+        for n in 1..=3 {
+            claims.apply(&Entry::claimed(item(n, n)).unwrap()).unwrap();
+        }
+        let jobs = view.unsent(&journals, &claims, 0.0, None).unwrap();
+        assert!(jobs.len() == 2 && jobs.iter().all(|j| j.job.id != id(2)));
+        // The journal is of a later reservation of job 2 than the one that the host settled: that
+        // refusal is not its own, and it is neither collected nor sent while the entry is there.
+        for (stamp, own) in [("s1", true), ("s2", false)] {
+            journals.insert(
+                id(2),
+                journal(2, "plan-1", "reserved", json!({"stamp": stamp})).1,
+            );
+            let found = view.lasting(&journals).found;
+            assert_eq!(found.iter().any(|r| r.job == id(2)), own);
+            let spools = view.to_collect(&journals).unwrap();
+            assert_eq!(spools.iter().any(|(job, _)| *job == id(2)), own);
+            let jobs = view.unsent(&journals, &claims, 0.0, None).unwrap();
+            assert!(jobs.iter().all(|j| j.job.id != id(2)));
+        }
+        // Another plan's jobs are not this worker's. One without a journal may be: its journal was
+        // archived, and the host still reports it, so its row in the ledger stays.
+        journals = [journal(1, "plan-2", "reserved", json!({}))].into();
+        let left = Lasting {
+            found: vec![],
+            ..lasting
+        };
+        assert_eq!(left.reported, [of(1), of(2)]);
+        assert_eq!(view.lasting(&journals), left);
     }
 
     #[test]

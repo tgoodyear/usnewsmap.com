@@ -75,6 +75,25 @@ class InventoryTests(unittest.TestCase):
         }))
         self.assertEqual(self.payload()["jobs"][self.job],
                          {"stage": "reserved", "spool": None, "refused_at": at})
+        # A reason that trying again can't change is given too; any other is not.
+        for lasting in (True, False):
+            (self.root / "gate/refused" / f"{self.job}.json").write_text(
+                json.dumps({"at": at, "lasting": lasting, "reason": "no such worker"}))
+            said = {"refused_lasting": True, "refused_reason": "no such worker",
+                    "refused_stamp": ""} if lasting else {}
+            self.assertEqual(self.payload()["jobs"][self.job],
+                             {"stage": "reserved", "spool": None, "refused_at": at, **said})
+        # The refusal of an earlier reservation under the same id says nothing of this one.
+        for stamp, said in ("20261221T090000000000Z", {"refused_at": at}), ("20261220T090000000000Z", {}):
+            (self.root / "gate/refused" / f"{self.job}.json").write_text(json.dumps({"at": at, "stamp": stamp}))
+            (self.root / "jobs" / self.job / "record.json").write_text(json.dumps({
+                "job": {"id": self.job}, "stage": "reserved", "stamp": "20261221T090000000000Z"}))
+            self.assertEqual(self.payload()["jobs"][self.job], {"stage": "reserved", "spool": None, **said})
+        # One that lasts names its reservation.
+        stamp = "20261221T090000000000Z"
+        (self.root / "gate/refused" / f"{self.job}.json").write_text(
+            json.dumps({"at": at, "stamp": stamp, "lasting": True, "reason": "no such worker"}))
+        self.assertEqual(self.payload()["jobs"][self.job]["refused_stamp"], stamp)
 
     def test_a_terminal_marker_is_reported_and_whole_outputs_alone_are_not(self):
         # #2340: the controller may collect a job whose bridge journal is at failed only when

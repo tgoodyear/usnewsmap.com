@@ -257,15 +257,32 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
     })
 }
 
-/// Takes the bundles whose pairing is refused out of `plan`, for a caller that holds the root's
-/// lock. Their pages stay reserved.
+/// Takes the bundles whose pairing is refused out of `plan`, and those with a page that was given
+/// up since the plan was made, for a caller that holds the root's lock. Their pages stay reserved.
 fn drop_refused(root: &Path, plan: &mut Plan) -> anyhow::Result<()> {
     let settings = crate::gate::Settings::from_env()?;
-    if settings.pairings == crate::gate::Mode::Off {
-        return Ok(());
-    }
     let mut kept = vec![];
     for group in std::mem::take(&mut plan.bundles) {
+        let mut gone = vec![];
+        for id in &group {
+            if crate::gate::given_up(root, &load(root, id)?)? {
+                gone.push(id);
+            }
+        }
+        if !gone.is_empty() {
+            eprintln!(
+                "a bundle is not made, for {gone:?} were given up; its other jobs can go again"
+            );
+            // Every page, for the caller takes one that isn't named for submitted.
+            for id in &group {
+                println!("refused {id}");
+            }
+            continue;
+        }
+        if settings.pairings == crate::gate::Mode::Off {
+            kept.push(group);
+            continue;
+        }
         let pages = group
             .iter()
             .map(|id| load(root, id))
@@ -387,7 +404,7 @@ pub(crate) async fn submit_units_with(
                 out.error = Some(named(error, at, units));
                 return Ok(out);
             }
-            if !crate::gate::is_refused(root, id)? {
+            if !crate::gate::is_refused(root, &load(root, id)?)? {
                 out.units[at].alone.push(id.clone());
             }
         }
@@ -598,6 +615,7 @@ pub(super) async fn submit_bundle_locked(
                 record.stage = Stage::Submitted;
                 record.error = None;
                 save(root, record)?;
+                println!("taken {}", record.job.id);
             }
             Ok(bundle.id)
         }
@@ -1237,6 +1255,44 @@ pub(crate) mod tests {
             .unwrap();
         assert!(done.error.is_none());
         assert_eq!(done.units.iter().map(|u| u.alone.len()).sum::<usize>(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_page_given_up_after_the_plan_makes_no_bundle() {
+        fn given_up_first(root: &Path) -> anyhow::Result<Lock> {
+            let job = std::fs::read_dir(root.join("jobs"))?.next().unwrap()?;
+            let job = job.file_name().into_string().unwrap();
+            let refused = crate::gate::Refused {
+                job: job.clone(),
+                plan: "plan".into(),
+                stamp: Some(load(root, &job)?.stamp),
+                exporter_build: String::new(),
+                app_version_num: Some(999),
+                kind: "worker".into(),
+                reason: "worker 999 is unknown".into(),
+                lasting: true,
+                given_up: true,
+                at: String::new(),
+            };
+            let dir = root.join("gate/refused");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join(format!("{job}.json")),
+                serde_json::to_vec(&refused)?,
+            )?;
+            Lock::take(root)
+        }
+        let (s, ids) = Server::new(&[1, 2]);
+        let unit = std::slice::from_ref(&ids);
+        let done = submit_units_with(&s.root, &s.project, unit, Some(106), 1, given_up_first)
+            .await
+            .unwrap();
+        assert!(done.error.is_none() && done.units[0].bundles.is_empty());
+        assert!(s.calls().is_empty());
+        for id in &ids {
+            let r = load(&s.root, id).unwrap();
+            assert_eq!((r.stage, r.bundle), (Stage::Reserved, None));
+        }
     }
 
     /// A unit split at the byte limit: the error gives the first page of the bundle that

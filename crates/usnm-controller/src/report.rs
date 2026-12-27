@@ -46,6 +46,27 @@ const REFILLS: &str = "
         FROM first WHERE first.plan = h.plan))
     FROM h GROUP BY h.plan";
 
+/// Jobs that the BOINC host's checks refused for a lasting reason: those tried again, and those
+/// that ended so in that time. `refusals_paused`: the plan's last refill job ended because of them.
+const REFUSALS: &str = "
+    WITH counts AS (
+      SELECT plan, count(*) FILTER (WHERE ended IS NULL) AS refused,
+        count(*) FILTER (WHERE ended = 'given_up') AS given_up,
+        count(*) FILTER (WHERE ended = 'kept') AS kept,
+        (array_agg(reason ORDER BY last_at DESC))[1] AS reason
+      FROM usnm_controller.refill_refusals
+      WHERE ended IS NULL OR last_at > now() - make_interval(days => $1) GROUP BY plan),
+    last AS (
+      SELECT DISTINCT ON (plan) plan,
+        coalesce(result #>> '{refill,ended}' = 'refusals_paused', false) AS paused
+      FROM usnm_controller.jobs WHERE kind = 'refill' AND state = 'done'
+      ORDER BY plan, id DESC)
+    SELECT plan, json_build_object(
+      'refused_jobs', coalesce(refused, 0), 'given_up_jobs', coalesce(given_up, 0),
+      'kept_refused_jobs', coalesce(kept, 0), 'last_refusal', reason,
+      'refusals_paused', coalesce(paused, false))
+    FROM counts FULL JOIN last USING (plan) WHERE counts.plan IS NOT NULL OR paused";
+
 /// One JSON object per plan with a low period or a hold in the last `days`.
 ///
 /// `low_periods` counts the periods that began in that time, `still_low` those open now whenever
@@ -82,10 +103,18 @@ pub async fn lines(db: &Db, days: u16) -> anyhow::Result<Vec<String>> {
                 &[&i32::from(days)],
             )
             .await?;
+        // refill.sql may not have been run again since the table was added to it.
+        let table = "SELECT to_regclass('usnm_controller.refill_refusals') IS NOT NULL";
+        let refusals = if t.query_one(table, &[]).await?.get(0) {
+            t.query(REFUSALS, &[&i32::from(days)]).await?
+        } else {
+            Vec::new()
+        };
         let mut plans: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
         for row in rows
             .iter()
             .chain(&t.query(REFILLS, &[&i32::from(days)]).await?)
+            .chain(&refusals)
         {
             let Value::Object(found) = row.get(1) else {
                 continue;

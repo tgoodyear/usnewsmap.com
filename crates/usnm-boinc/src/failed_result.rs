@@ -169,13 +169,17 @@ pub async fn put(
     let workunit = format!("usnm_{id}");
     let no_output = if spool.join(format!("{workunit}_error")).try_exists()? {
         false
-    } else if spool
-        .join(format!("{workunit}_no_output_files"))
-        .try_exists()?
-    {
-        true
     } else {
-        return Ok(false);
+        let marker = spool.join(format!("{workunit}_no_output_files"));
+        if !marker.try_exists()? {
+            return Ok(false);
+        }
+        // A job refused for good had no unit, so no engine failed.
+        let note = crate::read(&marker, usnm_ocr_contract::boinc::MAX_JSON)?;
+        if crate::bundle::spool::refusal_reason(&note).is_some() {
+            return Ok(false);
+        }
+        true
     };
     let row = crate::read(row, MAX_ROW).unwrap_or_else(|e| {
         eprintln!("failed result row for {id} not read ({e:#}); going on without it");

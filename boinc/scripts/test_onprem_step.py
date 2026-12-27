@@ -219,6 +219,10 @@ class OnpremStep(unittest.TestCase):
                                "--var JOB_ID=" + "b" * 64 + " --var HANDOFF_SPOOL=/project/x --what-if")
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("BRIDGE_STEP=spool-out", ok.stdout)
+        ok = self.run_step(ssh="--env prod --target bridge --step submit-remote --what-if "
+                               "--var GIVE_UP_REFUSED=1 --var JOB_IDS=" + "b" * 64)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("GIVE_UP_REFUSED=1", ok.stdout)
         for command, message in (
             ("--env prod --step gold-prepare --var GOLD_CAMPAIGN=v1 --what-if", "not a controller bridge-step input"),
             ("--env prod --step submit --var 'JOB_ID=$(id)' --var BASH_ENV=/tmp/x --what-if", "steer the shell"),

@@ -3,7 +3,7 @@
 //! sends a small first batch, and opens once enough of it succeeded on two computers. A
 //! pairing whose jobs the worker refuses is stopped: new submits leave its jobs reserved. This
 //! never cancels a workunit; `usnm-boinc recall` does, on an operator's order.
-use super::{build_of, kind, workers, UNRECORDED};
+use super::{build_of, kind, workers, Why, UNRECORDED};
 use crate::{atomic, bundle::submit::bundle_dir, failed_result, load, Lock, Record};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -165,11 +165,25 @@ pub struct Sent {
     /// Computers whose result of it was accepted.
     #[serde(default)]
     pub succeeded_on: BTreeSet<u64>,
+    /// BOINC still waits for a result of it, or for the check of one. An entry from before this
+    /// was written down counts as unfinished until the next look at BOINC.
+    #[serde(default = "yes")]
+    pub unfinished: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Sent {
     fn out(&self) -> bool {
         !self.failed && self.succeeded_on.is_empty()
+    }
+
+    /// Whether a result to come can count towards opening the pairing. That can be the second
+    /// result of a workunit that has an accepted one: it may be from another computer.
+    fn can_prove(&self) -> bool {
+        !self.failed && (self.succeeded_on.is_empty() || self.unfinished)
     }
 }
 
@@ -311,13 +325,14 @@ pub(super) fn closed(
     version: Option<u32>,
     bundled: bool,
     preview: bool,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<Why>> {
     let mut entries = list(root)?;
     let mut counted = false;
     for pairing in of_unit(records, version, bundled)? {
         let at = place(&mut entries, pairing, now());
         let entry = &mut entries[at];
         let batch = &entry.first_batch;
+        let mut lasting = true;
         // A workunit already counted may go again: its submit failed, or its bundle did.
         let why = match entry.state {
             State::Open => continue,
@@ -325,9 +340,12 @@ pub(super) fn closed(
             State::Trial if preview => "is not open and could send a first batch only".to_owned(),
             State::Trial if batch.contains_key(workunit) => continue,
             State::Trial if batch.len() >= FIRST_BATCH_TOTAL => {
+                // A result still to come can open it.
+                lasting = !batch.values().any(Sent::can_prove);
                 format!("did not open after a first batch of {FIRST_BATCH_TOTAL}")
             }
             State::Trial if batch.values().filter(|s| s.out()).count() >= FIRST_BATCH => {
+                lasting = false;
                 "is new and waits for its first batch".to_owned()
             }
             State::Trial => {
@@ -335,13 +353,17 @@ pub(super) fn closed(
                     at: now(),
                     failed: false,
                     succeeded_on: BTreeSet::new(),
+                    unfinished: true,
                 };
                 entry.first_batch.insert(workunit.to_owned(), sent);
                 counted = true;
                 continue;
             }
         };
-        return Ok(Some(format!("{} {why}", entry.pairing)));
+        return Ok(Some(Why {
+            reason: format!("{} {why}", entry.pairing),
+            lasting,
+        }));
     }
     if counted {
         store(root, &entries)?;
@@ -426,8 +448,8 @@ fn refused_sql(after: (i64, u64), made_from: i64) -> String {
     )
 }
 
-/// Whether each first-batch workunit is of no use as a proof, and `host:version` of its good
-/// results. A bundle returns a valid result even when its pages failed, and its stderr has a
+/// Whether each first-batch workunit is of no use as a proof, `host:version` of its good results,
+/// and whether a result is still to come or to be checked. A bundle returns a valid result even when its pages failed, and its stderr has a
 /// `page <id> failed: <why>` line for each (`bundle::work`): one with such a line is no proof.
 fn first_batch_sql(names: &[&String]) -> anyhow::Result<String> {
     ensure!(
@@ -444,7 +466,8 @@ fn first_batch_sql(names: &[&String]) -> anyhow::Result<String> {
         "SELECT w.name, w.error_mask<>0 OR MAX(CASE WHEN {good} AND {pages_failed} \
          THEN 1 ELSE 0 END)=1, COALESCE(GROUP_CONCAT(DISTINCT CASE \
          WHEN {good} AND NOT ({pages_failed}) \
-         THEN CONCAT(r.hostid,':',v.version_num) END),'') \
+         THEN CONCAT(r.hostid,':',v.version_num) END),''), \
+         COALESCE(MAX(r.server_state<>5 OR (r.outcome=1 AND r.validate_state IN (0,4))),0) \
          FROM workunit w LEFT JOIN result r ON r.workunitid=w.id \
          LEFT JOIN app_version v ON v.id=r.app_version_id \
          WHERE w.name IN ({}) GROUP BY w.id, w.name, w.error_mask",
@@ -457,11 +480,12 @@ struct Back {
     failed: bool,
     /// The computer and worker version of each accepted result.
     good: Vec<(u64, u32)>,
+    unfinished: bool,
 }
 
 fn back(line: &str) -> anyhow::Result<(String, Back)> {
     let columns: Vec<&str> = line.split('\t').collect();
-    let [name, failed, good] = columns[..] else {
+    let [name, failed, good, unfinished] = columns[..] else {
         anyhow::bail!("unexpected first-batch row");
     };
     let good = good
@@ -472,8 +496,12 @@ fn back(line: &str) -> anyhow::Result<(String, Back)> {
             Ok((host.parse()?, version.parse()?))
         })
         .collect::<anyhow::Result<_>>()?;
-    let failed = failed == "1";
-    Ok((name.to_owned(), Back { failed, good }))
+    let back = Back {
+        failed: failed == "1",
+        good,
+        unfinished: unfinished == "1",
+    };
+    Ok((name.to_owned(), back))
 }
 
 /// One result the worker refused.
@@ -519,6 +547,22 @@ fn refused(root: &Path, line: &str) -> anyhow::Result<((i64, u64), Option<Refusa
     Ok((place, Some(refusal)))
 }
 
+/// The lock one look holds from before its first query to its end, or `None` while another has it.
+fn looking(root: &Path) -> anyhow::Result<Option<Lock>> {
+    let dir = root.join("gate");
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".observe.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).context("locking the look at BOINC"),
+    }
+}
+
 /// Reads what came back, opens each pairing whose first batch worked and stops each whose jobs
 /// the worker refuses. Returns the pairings that changed state.
 pub async fn observe<Q>(root: &Path, query: Q) -> anyhow::Result<Vec<Entry>>
@@ -526,7 +570,12 @@ where
     Q: AsyncFn(String) -> anyhow::Result<String>,
 {
     let now = now();
-    // The database is read before the lock is taken, so a slow query holds up no submit.
+    // One look at a time: an older answer must not replace what a newer one wrote down. The look
+    // under way does this one's work.
+    let Some(_looking) = looking(root)? else {
+        return Ok(vec![]);
+    };
+    // The database is read before the root's lock is taken, so a slow query holds up no submit.
     let before = list(root)?;
     let names: BTreeSet<&String> = before
         .iter()
@@ -534,8 +583,8 @@ where
         .flat_map(|e| e.first_batch.keys())
         .collect();
     let mut known: BTreeMap<String, Back> = BTreeMap::new();
-    let names: Vec<&String> = names.into_iter().collect();
-    for names in names.chunks(crate::recall::NAMES_PER_QUERY) {
+    let asked: Vec<&String> = names.iter().copied().collect();
+    for names in asked.chunks(crate::recall::NAMES_PER_QUERY) {
         for line in query(first_batch_sql(names)?).await?.lines() {
             known.extend([back(line)?]);
         }
@@ -583,11 +632,17 @@ where
         let version = entry.pairing.app_version_num;
         if entry.state == State::Trial {
             entry.first_batch.retain(|name, sent| {
+                if !names.contains(name) {
+                    return true; // sent since the look began, which says nothing about it
+                }
                 let Some(back) = known.get(name) else {
+                    // An accepted one was made, and BOINC has deleted it since: no more will come.
+                    sent.unfinished &= sent.succeeded_on.is_empty();
                     // Counted, then never made: give its place back.
                     return !sent.out() || now - sent.at < NEVER_MADE_SECS;
                 };
                 sent.failed |= back.failed;
+                sent.unfinished = back.unfinished;
                 let good = back.good.iter().filter(|(_, v)| *v == version);
                 sent.succeeded_on.extend(good.map(|(host, _)| *host));
                 true
@@ -661,6 +716,14 @@ mod tests {
     /// [`failed_at`] after everything the test did before.
     fn failed(workunit: &str, host: u64, stderr: &str) -> String {
         failed_at(now() + 1, workunit, host, stderr)
+    }
+
+    #[test]
+    fn a_workunit_written_down_without_its_end_is_unfinished() {
+        let sent: Sent = serde_json::from_str(r#"{"at":1}"#).unwrap();
+        assert!(sent.unfinished && !sent.failed);
+        let sent: Sent = serde_json::from_str(r#"{"at":1,"unfinished":false}"#).unwrap();
+        assert!(!sent.unfinished);
     }
 
     async fn see(s: &Server, first_batch: &str, refused: &str) -> Vec<Entry> {
@@ -764,22 +827,28 @@ mod tests {
         let waiting = refused_jobs(&s.root).unwrap();
         assert_eq!(waiting.len(), 3);
         assert!(waiting[0].reason.contains("waits for its first batch"));
+        // It is not lasting, so no one gives such a job up.
+        assert!(waiting.iter().all(|r| !r.lasting));
+        crate::gate::give_up(&s.root, &s.project, &waiting[0].job).unwrap();
+        assert_eq!(refused_jobs(&s.root).unwrap(), waiting);
         for id in &ids[FIRST_BATCH..] {
             assert_eq!(load(&s.root, id).unwrap().stage, Stage::Reserved);
         }
         // Three good jobs from one computer do not open it, nor do ones from another version.
         let page = pairing(&new, "page");
         let one = |host: &str| -> String {
-            let rows = ids[..3].iter().map(|id| format!("usnm_{id}\t0\t{host}\n"));
+            let rows = ids[..3]
+                .iter()
+                .map(|id| format!("usnm_{id}\t0\t{host}\t0\n"));
             rows.collect()
         };
         assert!(see(&s, &one("7:106"), "").await.is_empty());
         assert!(see(&s, &one("8:110"), "").await.is_empty());
         // Nor one with a good result that BOINC failed or cancelled for good.
-        let failed = format!("usnm_{}\t1\t8:106\n", ids[4]);
+        let failed = format!("usnm_{}\t1\t8:106\t0\n", ids[4]);
         assert!(see(&s, &failed, "").await.is_empty());
         assert_eq!(state(&s, &page), Some(State::Trial));
-        let rows = one("7:106") + &format!("usnm_{}\t0\t8:106\n", ids[3]);
+        let rows = one("7:106") + &format!("usnm_{}\t0\t8:106\t0\n", ids[3]);
         let changed = see(&s, &rows, "").await;
         assert_eq!(changed.len(), 1);
         assert_eq!(state(&s, &page), Some(State::Open));
@@ -814,9 +883,95 @@ mod tests {
         for n in 0..FIRST_BATCH_TOTAL {
             let name = format!("usnm_{n}");
             assert_eq!(one(&name), None, "{n}");
-            see(&s, &format!("{name}\t1\t\n"), "").await;
+            if n + 1 == FIRST_BATCH_TOTAL {
+                let why = one("usnm_x").unwrap();
+                assert!(why.reason.contains("did not open") && !why.lasting);
+            }
+            see(&s, &format!("{name}\t1\t\t0\n"), "").await;
         }
-        assert!(one("usnm_x").unwrap().contains("did not open"));
+        let why = one("usnm_x").unwrap();
+        assert!(why.reason.contains("did not open") && why.lasting);
+    }
+
+    /// A workunit can have a second result out when its first is accepted.
+    #[tokio::test]
+    async fn a_first_batch_with_a_result_still_to_come_is_not_over() {
+        let (s, ids) = Server::new(&[1]);
+        let record = load(&s.root, &ids[0]).unwrap();
+        let one = |name: &str| closed(&s.root, &[&record], name, Some(106), false, false).unwrap();
+        let mut rows = String::new();
+        for n in 0..FIRST_BATCH_TOTAL {
+            assert_eq!(one(&format!("usnm_{n}")), None, "{n}");
+            let good = if n < OPEN_AFTER { "7:106" } else { "" };
+            let failed = u8::from(good.is_empty());
+            let unfinished = u8::from(n == 0);
+            rows += &format!("usnm_{n}\t{failed}\t{good}\t{unfinished}\n");
+            assert!(see(&s, &rows, "").await.is_empty());
+        }
+        assert!(!one("usnm_x").unwrap().lasting);
+        let over = rows.replace("\t1\n", "\t0\n");
+        assert!(see(&s, &over, "").await.is_empty());
+        assert!(one("usnm_x").unwrap().lasting);
+        // The late one is from a second computer, and opens it.
+        let late = over.replacen("7:106", "7:106,8:106", 1);
+        assert_eq!(see(&s, &late, "").await.len(), 1);
+        assert_eq!(one("usnm_x"), None);
+    }
+
+    /// BOINC deletes a finished workunit's row in time, maybe before `unfinished` was cleared.
+    #[tokio::test]
+    async fn a_first_batch_whose_accepted_workunits_are_deleted_is_over() {
+        let (s, ids) = Server::new(&[1]);
+        let record = load(&s.root, &ids[0]).unwrap();
+        let one = |name: &str| closed(&s.root, &[&record], name, Some(106), false, false).unwrap();
+        let mut rows = String::new();
+        for n in 0..FIRST_BATCH_TOTAL {
+            assert_eq!(one(&format!("usnm_{n}")), None, "{n}");
+            let good = if n < OPEN_AFTER { "7:106" } else { "" };
+            let failed = u8::from(good.is_empty());
+            rows += &format!("usnm_{n}\t{failed}\t{good}\t{}\n", 1 - failed);
+            see(&s, &rows, "").await;
+        }
+        assert!(!one("usnm_x").unwrap().lasting);
+        see(&s, "", "").await;
+        assert!(one("usnm_x").unwrap().lasting);
+        let kept = list(&s.root).unwrap().remove(0).first_batch;
+        assert_eq!(kept.len(), FIRST_BATCH_TOTAL);
+        assert_eq!(
+            kept.values().filter(|b| !b.succeeded_on.is_empty()).count(),
+            OPEN_AFTER
+        );
+    }
+
+    /// A submit that runs while a look waits for the database, and a second look meanwhile.
+    #[tokio::test]
+    async fn a_look_says_nothing_about_a_workunit_sent_after_it_began() {
+        let (s, ids) = Server::new(&[1]);
+        let record = load(&s.root, &ids[0]).unwrap();
+        let one = |name: &str| closed(&s.root, &[&record], name, Some(106), false, false).unwrap();
+        assert_eq!(one("usnm_0"), None);
+        let begun = std::cell::Cell::new(false);
+        observe(&s.root, async |_sql: String| {
+            if !begun.replace(true) {
+                assert_eq!(one("usnm_1"), None);
+                // As a later look that knew of it could have left it.
+                let mut entries = list(&s.root).unwrap();
+                let sent = entries[0].first_batch.get_mut("usnm_1").unwrap();
+                sent.at = 1;
+                sent.succeeded_on.insert(7);
+                store(&s.root, &entries).unwrap();
+                let second = observe(&s.root, async |_sql: String| -> anyhow::Result<String> {
+                    panic!("a second look asked BOINC")
+                });
+                assert_eq!(Box::pin(second).await.unwrap(), vec![]);
+            }
+            Ok(String::new())
+        })
+        .await
+        .unwrap();
+        assert!(list(&s.root).unwrap()[0].first_batch["usnm_1"].unfinished);
+        see(&s, "", "").await;
+        assert!(!list(&s.root).unwrap()[0].first_batch["usnm_1"].unfinished);
     }
 
     #[tokio::test]
@@ -834,7 +989,7 @@ mod tests {
         let record = load(&s.root, &ids[7]).unwrap();
         set(&s.root, pairing(UNRECORDED, "page"), State::Stopped).unwrap();
         let said = closed(&s.root, &[&record], "usnm_x", Some(106), false, true).unwrap();
-        assert!(said.unwrap().contains("set by an operator"));
+        assert!(said.unwrap().reason.contains("set by an operator"));
         drop(_on);
         let _preview = Settings::for_test(Settings {
             pairings: Mode::Preview,
@@ -910,7 +1065,7 @@ mod tests {
         // What the worker writes for a page that failed, which the query looks for.
         let work = include_str!("../bundle/work.rs");
         assert!(work.contains("\"page {} failed: {}\""));
-        let (_, back) = back("usnm_ocrb_x\t1\t").unwrap();
+        let (_, back) = back("usnm_ocrb_x\t1\t\t0").unwrap();
         assert!(back.failed && back.good.is_empty());
     }
 
@@ -1050,7 +1205,7 @@ mod tests {
         assert!(refused_jobs(&s.root)
             .unwrap()
             .iter()
-            .any(|r| r.job == ids[7] && r.reason.contains("is stopped")));
+            .any(|r| r.job == ids[7] && r.lasting && r.reason.contains("is stopped")));
         // An open pairing is stopped by the same pattern: a fault that shows up late.
         set(&s.root, page.clone(), State::Open).unwrap();
         let three: String = (0..3)
