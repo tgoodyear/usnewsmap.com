@@ -421,6 +421,8 @@ fn server_skip_reason(root: &Path, id: &str) -> anyhow::Result<Option<&'static s
             Some("the BOINC server requeued it out of a bundle")
         } else if record.stage != Stage::Reserved {
             Some("the BOINC server has already submitted it")
+        } else if crate::gate::given_up(root, &record)? {
+            Some("it was given up and settled as failed on the BOINC server")
         } else {
             skip_reason(&record)
         },
@@ -1510,7 +1512,7 @@ mod tests {
         let controller = tempfile::tempdir().unwrap();
         let server = tempfile::tempdir().unwrap();
         let page = b"page bytes";
-        let r: Vec<Record> = (1..=6).map(|seq| record(page, seq, |_| {})).collect();
+        let r: Vec<Record> = (1..=7).map(|seq| record(page, seq, |_| {})).collect();
         for r in &r {
             stage(controller.path(), r, page);
         }
@@ -1520,7 +1522,7 @@ mod tests {
             stage(server.path(), &copy, page);
         };
         // 0 and 1 were requeued by the server's own code; 2 waits in a bundle; 3 was submitted
-        // alone; 4 was only pulled; the server has no record of 5.
+        // alone; 4 was only pulled; the server has no record of 5; 6 was given up.
         for i in 0..3 {
             on_server(i, &|r| {
                 r.stage = Stage::Submitted;
@@ -1532,13 +1534,25 @@ mod tests {
         }
         on_server(3, &|r| r.stage = Stage::Submitted);
         on_server(4, &|_| {});
+        on_server(6, &|r| {
+            r.ledger = Some(crate::LedgerRow::from_queued(&r.queued().unwrap()));
+        });
+        let on = crate::gate::Settings {
+            untested: crate::gate::Mode::On,
+            ..crate::gate::Settings::OFF
+        };
+        let given_up = load(server.path(), &r[6].job.id).unwrap();
+        assert!(crate::gate::refuse(server.path(), &given_up, Some(999), false, on).unwrap());
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("results")).unwrap();
+        crate::gate::give_up(server.path(), project.path(), &given_up.job.id).unwrap();
 
         let (s, base) = serve(Mock::default()).await;
-        // The controller's root alone shows six plain first attempts.
+        // The controller's root alone shows seven plain first attempts.
         let alone = run(&cfg(&base, 100, true), controller.path(), &[], true)
             .await
             .unwrap();
-        assert_eq!(alone.submitted, 6);
+        assert_eq!(alone.submitted, 7);
 
         let checked = cfg(&base, 100, false)
             .with_server_root(server.path())
@@ -1546,9 +1560,13 @@ mod tests {
         let report = run(&checked, controller.path(), &[], true).await.unwrap();
         assert_eq!(
             report.to_string(),
-            "submitted 2, already there 0, skipped 4, failed 0"
+            "submitted 2, already there 0, skipped 5, failed 0"
         );
         for (i, why) in [
+            (
+                6,
+                "it was given up and settled as failed on the BOINC server",
+            ),
             (0, "the BOINC server requeued it out of a bundle"),
             (1, "the BOINC server requeued it out of a bundle"),
             (2, "the BOINC server has already submitted it"),

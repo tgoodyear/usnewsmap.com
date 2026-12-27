@@ -2147,7 +2147,7 @@ class BridgeTests(unittest.TestCase):
     def test_a_job_given_up_without_a_workunit_is_archived(self):
         job, plan = job_id(5), "batch-test"
         record = journal(5, page_key(5), "reserved")
-        refusal = {"job": job, "plan": plan, "reason": "worker 9 is unknown", "lasting": True, "given_up": True}
+        refusal = {"job": job, "plan": plan, "stamp": record["stamp"], "reason": "worker 9 is unknown", "lasting": True, "given_up": True}
         journal_path = self.handoff / "jobs" / job / "record.json"
         gate = self.handoff / "gate/refused" / f"{job}.json"
         gate.parent.mkdir(parents=True)
@@ -2173,7 +2173,11 @@ class BridgeTests(unittest.TestCase):
             "can change": {"refusal": {**refusal, "lasting": False}},
             "another job": {"refusal": {**refusal, "job": job_id(6)}},
             "another plan": {"refusal": {**refusal, "plan": "other"}},
+            "another reservation": {"refusal": {**refusal, "stamp": "20261019T000000000000Z"}},
+            "no stamp": {"refusal": {key: value for key, value in refusal.items() if key != "stamp"}},
             "in a bundle": {"record": {**record, "bundle": "d" * 64}},
+            "requeued out of a bundle": {"record": {**record, "left_bundle": "d" * 64}},
+            "alone after a bundle": {"record": {**record, "unbundled": "d" * 64}},
             "a retry": {"record": {**record, "retry": {"previous_job": job_id(6)}}},
             "submitting": {"record": {**record, "stage": "submitting"}},
             "no marker": {"note": None},
@@ -2189,9 +2193,13 @@ class BridgeTests(unittest.TestCase):
         other.write_text("0x1")
         self.refused(job, "not drained")
         other.unlink()
-        code, receipt, errors = run(self.argv(*self.APPLY))
+        # Its outputs are looked up, and not every output held against every such job.
+        with mock.patch.object(archive, "is_output_of", wraps=archive.is_output_of) as asked:
+            code, receipt, errors = run(self.argv(*self.APPLY))
+        self.assertNotIn({job}, [call.args[1] for call in asked.call_args_list])
         self.assertEqual((code, receipt["spool"]["files"]), (0, 4), errors)
         self.assertFalse(journal_path.exists() or marker.exists())
+        self.assertTrue(gate.exists())
         self.assertEqual((self.batch / "spool/0" / marker.name).read_text(), note)
 
     def test_a_stale_partial_link_never_writes_through_to_the_source(self):

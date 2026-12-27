@@ -323,14 +323,17 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
     return found, count
 
 
-def refusal(root, job_id):
+def refusal(root, job_id, stamp):
     """What the inventory says of the server's checks last refusing the job a workunit: when, and
     for a reason that trying again can't change, that it lasts and what it is. Empty without one:
-    the mark goes away when a submit takes the job, so it may be gone by the time it is read."""
+    the mark goes away when a submit takes the job, so it may be gone by the time it is read. One
+    with another `stamp` than the job's record is of an earlier reservation under the same id."""
     path = root / "gate" / "refused" / f"{job_id}.json"
     try:
         refused = json.loads(path.read_text())
     except FileNotFoundError:
+        return {}
+    if refused.get("stamp") not in (None, stamp):
         return {}
     said = {"refused_at": refused["at"]}
     if refused.get("lasting") is True:
@@ -407,7 +410,7 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         jobs[job_id] = {"stage": record["stage"], "spool": None}
         # When the server's checks last refused it a workunit (docs/boinc/server/job-gate.md).
         if record["stage"] == "reserved":
-            jobs[job_id].update(refusal(root, job_id))
+            jobs[job_id].update(refusal(root, job_id, record.get("stamp")))
     # A bundle workunit counts as its pages, so the controller sees every page as it does a
     # single-page unit's.
     pending = list(pending_ids) + [j for b in pending_bundles for j in sorted(members.get(b, ()))]

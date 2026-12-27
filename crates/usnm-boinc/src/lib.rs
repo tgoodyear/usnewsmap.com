@@ -587,6 +587,11 @@ impl Record {
         self.retry.is_none() && self.ledger.is_some()
     }
 
+    /// Whether the job was taken out of a bundle, whose workunit was made and may have results.
+    pub(crate) fn was_bundled(&self) -> bool {
+        self.unbundled.is_some() || self.left_bundle.is_some()
+    }
+
     pub fn queued(&self) -> anyhow::Result<Queued> {
         let key = self.job.message.key()?;
         if let Some(row) = &self.ledger {

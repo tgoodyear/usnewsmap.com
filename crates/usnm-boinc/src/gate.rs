@@ -188,6 +188,10 @@ impl Settings {
 pub struct Refused {
     pub job: String,
     pub plan: String,
+    /// The record's [`Record::stamp`]. The file outlives the record, and a page reserved again can
+    /// get the same job id, so this says which of the two was refused. Absent in an older file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
     pub exporter_build: String,
     pub app_version_num: Option<u32>,
     pub kind: String,
@@ -202,6 +206,13 @@ pub struct Refused {
     pub at: String,
 }
 
+impl Refused {
+    /// Whether the refused job was an earlier reservation than `record`, under the same id.
+    fn is_stale(&self, record: &Record) -> bool {
+        self.stamp.as_ref().is_some_and(|s| *s != record.stamp)
+    }
+}
+
 /// Why a check refuses a job, and whether trying again can change it ([`Refused::lasting`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Why {
@@ -214,9 +225,9 @@ fn refused_path(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
     Ok(root.join("gate/refused").join(format!("{id}.json")))
 }
 
-/// Whether the last submit that looked at `id` refused it.
-pub(crate) fn is_refused(root: &Path, id: &str) -> anyhow::Result<bool> {
-    Ok(refused_path(root, id)?.try_exists()?)
+/// Whether the last submit that looked at `record` refused it.
+pub(crate) fn is_refused(root: &Path, record: &Record) -> anyhow::Result<bool> {
+    Ok(kept(root, &record.job.id)?.is_some_and(|r| !r.is_stale(record)))
 }
 
 /// Whether the checks refuse a workunit for `record`, for a caller that holds the root's lock.
@@ -232,9 +243,7 @@ pub(crate) fn refuse(
     settings: Settings,
 ) -> anyhow::Result<bool> {
     let id = &record.job.id;
-    if given_up(root, id)? {
-        eprintln!("job {id} refused: it was given up and settled as failed");
-        println!("refused {id}");
+    if refuse_given_up(root, record)? {
         return Ok(true);
     }
     if settings.untested != Mode::Off {
@@ -263,9 +272,23 @@ pub(crate) fn refuse(
     allow(root, id)
 }
 
-/// Whether the controller gave `id` up ([`give_up`]), for a caller that holds the root's lock.
-pub(crate) fn given_up(root: &Path, id: &str) -> anyhow::Result<bool> {
-    Ok(kept(root, id)?.is_some_and(|r| r.given_up))
+/// The part of [`refuse`] that no setting turns off and every app's units take: a job that was
+/// given up gets no workunit.
+pub(crate) fn refuse_given_up(root: &Path, record: &Record) -> anyhow::Result<bool> {
+    let given_up = given_up(root, record)?;
+    if given_up {
+        let id = &record.job.id;
+        eprintln!("job {id} refused: it was given up and settled as failed");
+        println!("refused {id}");
+    }
+    Ok(given_up)
+}
+
+/// Whether the controller gave `record` up ([`give_up`]), for a caller that holds the root's
+/// lock. A page reserved again under the same job id was not.
+pub(crate) fn given_up(root: &Path, record: &Record) -> anyhow::Result<bool> {
+    let kept = kept(root, &record.job.id)?;
+    Ok(kept.is_some_and(|r| r.given_up && !r.is_stale(record)))
 }
 
 /// [`refuse`] for the pairing of a whole bundle, `workunit`: its pages are refused together.
@@ -306,6 +329,7 @@ fn set_aside(
     let refused = Refused {
         job: id.clone(),
         plan: record.plan.clone(),
+        stamp: Some(record.stamp.clone()),
         exporter_build: build_of(record).to_owned(),
         app_version_num: version,
         kind: kind(&record.job, bundled)?.to_owned(),
@@ -346,8 +370,9 @@ fn kept(root: &Path, id: &str) -> anyhow::Result<Option<Refused>> {
 /// says `given-up <id>` on stdout: a page alone gets the marker an exact-only job gets, so it
 /// goes the way of a unit that returned no files (`bundle::spool::settle_refused`). A job that
 /// was submitted, or refused for a reason that can change, is left as it is, and so is one that
-/// its plan could not dead-letter. The refusal is marked first, so no submit can take the job
-/// once its marker is out; a run that stopped between the two is finished by the next.
+/// its plan could not dead-letter, or that was taken out of a bundle, which had a workunit. The
+/// refusal is marked first, so no submit can take the job once its marker is out; a run that
+/// stopped between the two is finished by the next.
 pub fn give_up(root: &Path, project: &Path, id: &str) -> anyhow::Result<()> {
     let _lock = crate::Lock::take(root)?;
     let record = load(root, id)?;
@@ -355,6 +380,14 @@ pub fn give_up(root: &Path, project: &Path, id: &str) -> anyhow::Result<()> {
         return Ok(());
     };
     if record.stage != Stage::Reserved || record.bundle.is_some() || !refused.lasting {
+        return Ok(());
+    }
+    // Its own submit has not refused this one.
+    if refused.is_stale(&record) {
+        return Ok(());
+    }
+    if record.was_bundled() {
+        eprintln!("job {id} had a workunit in a bundle; it is not given up");
         return Ok(());
     }
     if !record.settles_unsent() {
@@ -398,8 +431,9 @@ pub fn refused(root: &Path) -> anyhow::Result<Vec<Refused>> {
         }
         let refused: Refused = serde_json::from_slice(&std::fs::read(&path)?)
             .with_context(|| format!("reading {}", path.display()))?;
-        // A record that left the root or went on makes the refusal history.
-        if load(root, &refused.job).is_ok_and(|r| r.stage == Stage::Reserved) {
+        // A record that left the root or went on, or is a later one, makes the refusal history.
+        let current = |r: Record| r.stage == Stage::Reserved && !refused.is_stale(&r);
+        if load(root, &refused.job).is_ok_and(current) {
             out.push(refused);
         }
     }

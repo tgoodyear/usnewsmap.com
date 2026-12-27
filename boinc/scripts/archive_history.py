@@ -2449,15 +2449,17 @@ def bundle_refs(record):
 
 def given_up(handoff_dir, job, record):
     """Whether the server's checks refused this `reserved` job for good and it was given up (give_up in
-    usnm-boinc's gate.rs), so that no submit takes it any more. The refusal stays where it is."""
-    if record.get("stage") != "reserved" or record.get("bundle") or record.get("retry"):
+    usnm-boinc's gate.rs), so that no submit takes it any more. One that was taken out of a bundle
+    had a workunit. The refusal stays where it is: its stamp says which reservation of the job it is
+    of, so it does not count for a page that is reserved again under the same id."""
+    if record.get("stage") != "reserved" or record.get("retry") or bundle_refs(record):
         return False
     path = handoff_dir / "gate/refused" / f"{job}.json"
     if not present(path):
         return False
     refused = read_json(path)
-    return (refused.get("job"), refused.get("plan")) == (job, record.get("plan")) \
-        and refused.get("lasting") is True and refused.get("given_up") is True
+    return (refused.get("job"), refused.get("plan"), refused.get("stamp")) \
+        == (job, record.get("plan"), record.get("stamp")) and refused.get("lasting") is True and refused.get("given_up") is True
 
 
 def present(path):
@@ -2701,8 +2703,12 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
                 and not is_output_of(path.name, guard.seen, bundles | live_bundles):
             unowned.append(path)
     # A job given up has the server's marker for its only output. Any other means it had a workunit.
+    outputs = {}
+    for entry in spool if unsent else ():
+        if match := SPOOL_FILE.fullmatch(Path(entry["path"]).name):
+            outputs.setdefault(match[1], []).append(entry["path"])
     for job in sorted(unsent):
-        names = [entry["path"] for entry in spool if is_output_of(Path(entry["path"]).name, {job}, ())]
+        names = outputs.get(job, [])
         require([Path(name).name for name in names] == [f"usnm_{job}_no_output_files"]
                 and (results / names[0]).read_bytes().startswith(GIVEN_UP_NOTE),
                 f"job {job} is reserved on the server and was given up, but its outputs are not the one marker of "

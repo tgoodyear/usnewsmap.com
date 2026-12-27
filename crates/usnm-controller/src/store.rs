@@ -41,6 +41,17 @@ pub struct Refusal {
     pub reason: String,
 }
 
+/// The jobs that the BOINC host reports as refused so.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lasting {
+    /// The plan's own, by its journals.
+    pub found: Vec<Refusal>,
+    /// Every one, of any plan: the ledger keeps the rows it has of them.
+    pub reported: Vec<String>,
+    /// Those of them that the host settled as failed since.
+    pub settled: Vec<String>,
+}
+
 /// What the ledger has of a job refused so.
 #[derive(Clone, Copy, Debug)]
 pub struct Tried {
@@ -321,7 +332,9 @@ pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Resul
                     &[&fence.plan, &jobs, &ats, &reasons],
                 )
                 .await?;
-            // The first wait is 15 minutes, and each one after four times the last, up to a day.
+            // The first wait is 15 minutes, and each one after four times the last, up to a day. The
+            // host refuses a job that it gave up no second time: a new refusal is of a page that was
+            // reserved again under the same id, which starts afresh.
             t.execute(
                 "INSERT INTO usnm_controller.refill_refusals AS r
                    (plan, job, refused_at, reason, next_try)
@@ -329,9 +342,12 @@ pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Resul
                    now() + interval '15 minutes'
                  FROM unnest($2::text[], $3::text[], $4::text[]) AS s(job, at, reason)
                  ON CONFLICT (plan, job) DO UPDATE SET reason=EXCLUDED.reason,
-                   refused_at=EXCLUDED.refused_at, tries=r.tries + 1, last_at=now(),
-                   next_try=now() + least(interval '15 minutes' * power(4, least(r.tries, 4)),
-                     interval '1 day')
+                   refused_at=EXCLUDED.refused_at, last_at=now(),
+                   tries=CASE WHEN r.ended = 'given_up' THEN 1 ELSE r.tries + 1 END,
+                   ended=nullif(r.ended, 'given_up'),
+                   next_try=now() + CASE WHEN r.ended = 'given_up' THEN interval '15 minutes'
+                     ELSE least(interval '15 minutes' * power(4, least(r.tries, 4)),
+                       interval '1 day') END
                  WHERE r.refused_at <> EXCLUDED.refused_at",
                 &[&fence.plan, &jobs, &ats, &reasons],
             )
@@ -352,30 +368,27 @@ pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Resul
     Ok(())
 }
 
-/// Takes in the refusals that the inventory has: `found` are all of the plan's, and the host
-/// settled the jobs `settled`. A job that is no longer refused starts afresh. Returns the jobs
-/// that the worker may not simply submit.
+/// Takes in the refusals that the inventory has. A job that the host no longer reports as refused
+/// starts afresh. Returns the jobs that the worker may not simply submit.
 pub async fn refusals(
     db: &Db,
     fence: &Fence,
-    found: &[Refusal],
-    settled: &[&str],
+    lasting: &Lasting,
 ) -> anyhow::Result<BTreeMap<String, Tried>> {
-    refused(db, fence, found).await?;
-    let jobs: Vec<&str> = found.iter().map(|r| r.job.as_str()).collect();
+    refused(db, fence, &lasting.found).await?;
     db.transaction(async |t| {
         fenced(t, fence).await?;
         t.execute(
             "UPDATE usnm_controller.refill_refusals SET ended='given_up'
              WHERE plan=$1 AND job = ANY($2) AND ended IS DISTINCT FROM 'given_up'",
-            &[&fence.plan, &settled],
+            &[&fence.plan, &lasting.settled],
         )
         .await?;
         t.execute(
             "DELETE FROM usnm_controller.refill_refusals WHERE plan=$1
-             AND job <> ALL($2) AND job <> ALL($3)
+             AND job <> ALL($2)
              AND (ended IS DISTINCT FROM 'given_up' OR last_at < now() - interval '90 days')",
-            &[&fence.plan, &jobs, &settled],
+            &[&fence.plan, &lasting.reported],
         )
         .await?;
         Ok(t.query(

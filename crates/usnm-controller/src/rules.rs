@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::settings::Settings;
 use crate::status::AppCounts;
-use crate::store::Refusal;
+use crate::store::{Lasting, Refusal};
 
 /// Job ids or pages in one submit, push or read step.
 pub const STEP_IDS: usize = 100;
@@ -790,28 +790,28 @@ impl View<'_> {
         self.refused_at(journal).is_some()
     }
 
-    /// The plan's jobs that the host refuses for a reason that trying again can't change, and those
-    /// of them that it settled as failed since.
-    pub fn lasting<'j>(&self, journals: &'j Journals) -> (Vec<Refusal>, Vec<&'j str>) {
-        let (mut found, mut settled) = (Vec::new(), Vec::new());
-        for journal in journals.values().filter(|j| self.own(j) && !j.is_retry()) {
-            let job = &journal.job.id;
-            let Some(remote) = self.inventory.jobs.get(job) else {
-                continue;
-            };
+    /// The jobs that the host refuses for a reason that trying again can't change. Only those with a
+    /// journal of the plan are the plan's for certain: a journal can be archived before the host's.
+    pub fn lasting(&self, journals: &Journals) -> Lasting {
+        let mut lasting = Lasting::default();
+        for (job, remote) in &self.inventory.jobs {
             let (true, Some(at)) = (remote.refused_lasting, &remote.refused_at) else {
                 continue;
             };
-            found.push(Refusal {
-                job: job.clone(),
-                at: at.clone(),
-                reason: remote.refused_reason.clone().unwrap_or_default(),
-            });
+            lasting.reported.push(job.clone());
             if remote.spool_failed {
-                settled.push(job.as_str());
+                lasting.settled.push(job.clone());
+            }
+            let journal = journals.get(job);
+            if journal.is_some_and(|j| self.own(j) && !j.is_retry()) {
+                lasting.found.push(Refusal {
+                    job: job.clone(),
+                    at: at.clone(),
+                    reason: remote.refused_reason.clone().unwrap_or_default(),
+                });
             }
         }
-        (found, settled)
+        lasting
     }
 
     /// The host settled the job as failed without a workunit, and the tick has not collected it.
@@ -1594,7 +1594,7 @@ mod tests {
         assert_eq!(ids, [id(3), id(2), id(1)]);
         assert!(!view.refused(jobs[0]) && view.refused(jobs[1]));
         // An older image does not say which refusals last.
-        assert_eq!(view.lasting(&journals), (vec![], vec![]));
+        assert_eq!(view.lasting(&journals), Lasting::default());
     }
 
     #[test]
@@ -1620,10 +1620,10 @@ mod tests {
         let mut journals: Journals = (1..=3)
             .map(|n| journal(n, "plan-1", "reserved", json!({})))
             .collect();
-        let (found, settled) = view.lasting(&journals);
-        let jobs: Vec<_> = found.iter().map(|r| r.job.clone()).collect();
-        assert_eq!((jobs, settled), (vec![id(1), id(2)], vec![id(2).as_str()]));
-        assert_eq!(found[0].reason, "worker 9 is unknown");
+        let lasting = view.lasting(&journals);
+        let jobs: Vec<_> = lasting.found.iter().map(|r| r.job.clone()).collect();
+        assert_eq!((jobs, &lasting.settled), (vec![id(1), id(2)], &vec![id(2)]));
+        assert_eq!(lasting.found[0].reason, "worker 9 is unknown");
         // The host has settled job 2 as failed: the tick collects it, and it is not sent again.
         let mut claims = Claims::default();
         for n in 1..=3 {
@@ -1631,9 +1631,15 @@ mod tests {
         }
         let jobs = view.unsent(&journals, &claims, 0.0, None).unwrap();
         assert!(jobs.len() == 2 && jobs.iter().all(|j| j.job.id != id(2)));
-        // Another plan's jobs are not this worker's.
+        // Another plan's jobs are not this worker's. One without a journal may be: its journal was
+        // archived, and the host still reports it, so its row in the ledger stays.
         journals = [journal(1, "plan-2", "reserved", json!({}))].into();
-        assert_eq!(view.lasting(&journals), (vec![], vec![]));
+        let left = Lasting {
+            found: vec![],
+            ..lasting
+        };
+        assert_eq!(left.reported, [id(1), id(2)]);
+        assert_eq!(view.lasting(&journals), left);
     }
 
     #[test]

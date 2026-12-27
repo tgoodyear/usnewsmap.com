@@ -476,7 +476,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         not_sent: &NotSent,
         asked: &[String],
     ) -> anyhow::Result<()> {
-        store::refused(self.db, work.fence, &not_sent.lasting).await?;
+        // First, as the ledger can fail and the host has refused the jobs all the same.
         let before = self.all_refused(refill);
         let (taken, in_a_row) = not_sent.in_a_row(asked);
         if taken {
@@ -496,7 +496,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 "the BOINC host refused every job in a row: no refill until the worker is started again"
             );
         }
-        Ok(())
+        store::refused(self.db, work.fence, &not_sent.lasting).await
     }
 
     async fn hold(&self, refill: &Refill) -> anyhow::Result<Hold> {
@@ -712,8 +712,8 @@ impl<'a, R: Runner> Worker<'a, R> {
         work.view.consistent(&journals)?;
         self.reconcile(&work).await?;
         // Also those that an earlier worker did not come to write down.
-        let (found, given_up) = work.view.lasting(&journals);
-        work.refused = store::refusals(self.db, fence, &found, &given_up).await?;
+        let lasting = work.view.lasting(&journals);
+        work.refused = store::refusals(self.db, fence, &lasting).await?;
         let limits = work.view.limits(&journals, counts, self.refilling.get());
         self.refilling.set(limits.refilling);
         let settled = self.settle(&work).await?;

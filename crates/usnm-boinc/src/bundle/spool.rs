@@ -236,6 +236,11 @@ pub(crate) fn settle_refused(
         "job {} is a retry or came off no work queue; it is not settled",
         record.job.id
     );
+    ensure!(
+        !record.was_bundled(),
+        "job {} had a workunit in a bundle; it is not settled",
+        record.job.id
+    );
     let note = format!("{REFUSED_NOTE}{reason}{REFUSED_END}");
     settle_unsent(project, record, &note)
 }
@@ -1001,6 +1006,62 @@ mod tests {
             give_up(&s.root, &s.project, id).unwrap();
             assert!(!marker(id).exists());
         }
+        // Nor one that was taken out of a bundle, as the bundle's workunit was made.
+        sent.stage = Stage::Reserved;
+        for left_for_good in [true, false] {
+            let bundle = Some("b".repeat(64));
+            (sent.unbundled, sent.left_bundle) = match left_for_good {
+                true => (bundle, None),
+                false => (None, bundle),
+            };
+            save(&s.root, &sent).unwrap();
+            assert!(refuse(&s.root, &sent, Some(999), false, on).unwrap());
+            give_up(&s.root, &s.project, &ids[2]).unwrap();
+            assert!(!crate::gate::given_up(&s.root, &sent).unwrap());
+            assert!(super::settle_refused(&s.project, &sent, "no reason").is_err());
+            assert!(!marker(&ids[2]).exists());
+        }
+    }
+
+    /// The archive leaves the refusal where it is, and the job id says nothing of when the page
+    /// was reserved.
+    #[tokio::test]
+    async fn a_page_reserved_again_is_not_refused_by_its_old_refusal() {
+        use crate::gate::{give_up, given_up, is_refused, refuse, refused, Mode, Settings};
+        let (s, ids) = Server::new(&[1]);
+        let id = &ids[0];
+        std::fs::create_dir_all(s.project.join("results")).unwrap();
+        let marker = s
+            .project
+            .join(format!("results/0/usnm_{id}_no_output_files"));
+        let on = Settings {
+            untested: Mode::On,
+            ..Settings::OFF
+        };
+        let mut record = load(&s.root, id).unwrap();
+        record.ledger = Some(crate::LedgerRow::from_queued(&record.queued().unwrap()));
+        save(&s.root, &record).unwrap();
+        assert!(refuse(&s.root, &record, Some(999), false, on).unwrap());
+        give_up(&s.root, &s.project, id).unwrap();
+        assert!(given_up(&s.root, &record).unwrap() && is_refused(&s.root, &record).unwrap());
+        assert_eq!(refused(&s.root).unwrap().len(), 1);
+        // The archive took its record and its marker, and the page came again.
+        std::fs::remove_file(&marker).unwrap();
+        record.stamp = "20991231T000000000000Z".into();
+        save(&s.root, &record).unwrap();
+        assert!(!given_up(&s.root, &record).unwrap() && !is_refused(&s.root, &record).unwrap());
+        assert!(refused(&s.root).unwrap().is_empty());
+        give_up(&s.root, &s.project, id).unwrap();
+        assert!(!marker.exists());
+        // A refusal of its own counts, and it is not given up yet.
+        assert!(refuse(&s.root, &record, Some(999), false, on).unwrap());
+        assert!(is_refused(&s.root, &record).unwrap() && !given_up(&s.root, &record).unwrap());
+        // It goes out once the checks let it.
+        crate::submit::submit(&s.root, &s.project, id)
+            .await
+            .unwrap();
+        assert_eq!(s.calls().len(), 1);
+        assert_eq!(load(&s.root, id).unwrap().stage, Stage::Submitted);
     }
 
     #[tokio::test]

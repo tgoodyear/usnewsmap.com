@@ -265,7 +265,7 @@ fn drop_refused(root: &Path, plan: &mut Plan) -> anyhow::Result<()> {
     for group in std::mem::take(&mut plan.bundles) {
         let mut gone = vec![];
         for id in &group {
-            if crate::gate::given_up(root, id)? {
+            if crate::gate::given_up(root, &load(root, id)?)? {
                 gone.push(id);
             }
         }
@@ -404,7 +404,7 @@ pub(crate) async fn submit_units_with(
                 out.error = Some(named(error, at, units));
                 return Ok(out);
             }
-            if !crate::gate::is_refused(root, id)? {
+            if !crate::gate::is_refused(root, &load(root, id)?)? {
                 out.units[at].alone.push(id.clone());
             }
         }
@@ -1264,6 +1264,7 @@ pub(crate) mod tests {
             let refused = crate::gate::Refused {
                 job: job.clone(),
                 plan: "plan".into(),
+                stamp: Some(load(root, &job)?.stamp),
                 exporter_build: String::new(),
                 app_version_num: Some(999),
                 kind: "worker".into(),

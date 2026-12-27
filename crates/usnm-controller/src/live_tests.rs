@@ -981,6 +981,71 @@ async fn pg_controller_a_job_refused_for_good_is_given_up() {
     bench.all_done((1..=PAGES).filter(|n| *n != 3), "").await;
 }
 
+/// The plan's journals are archived before the host's records of the same jobs.
+#[tokio::test]
+async fn pg_controller_a_refusal_stays_while_the_host_reports_it() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.refuse = [3, 4].into();
+        world.lasting = Some(REASON);
+    }
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("given_up").await, (2, 1, 0));
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.journals.remove(&3);
+        world.journals.remove(&4);
+        world.given_up.insert(id(4));
+    }
+    // The tick is through with their claims.
+    bench.tick(bench.handover().last().unwrap()["seq"].as_i64().unwrap());
+    bench.waited().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("given_up").await, (2, 1, 1));
+    // Once the host has none either, only what it gave up is history.
+    bench.fake.world.borrow_mut().refused.clear();
+    bench.waited().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("given_up").await, (1, 1, 1));
+}
+
+/// A job that was given up and archived can be reserved again under the same id.
+#[tokio::test]
+async fn pg_controller_a_job_reserved_again_starts_afresh() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.refuse = [3].into();
+        world.lasting = Some(REASON);
+    }
+    for _ in 0..3 {
+        bench.waited().await;
+        bench.step("w1").await;
+    }
+    assert_eq!(bench.refusals("given_up").await, (1, 3, 1));
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.given_up.clear();
+        *world.refusals.get_mut(&id(3)).unwrap() += 1;
+    }
+    let submits = bench.ran("submit-remote");
+    bench.job().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("given_up").await, (1, 1, 0));
+    assert_eq!(bench.ran("submit-remote"), submits);
+    bench.fake.world.borrow_mut().refuse.clear();
+    bench.waited().await;
+    bench.step("w1").await;
+    bench.all_done(1..=PAGES, "").await;
+}
+
 /// The worker died before it wrote down what the host did, and the host does it only once.
 #[tokio::test]
 async fn pg_controller_a_death_amid_a_refusal_counts_it_once() {
@@ -1045,6 +1110,24 @@ async fn pg_controller_refusals_in_a_row_stop_the_worker() {
     bench.waited().await;
     bench.step("w2").await;
     bench.all_done(1..=PAGES, "").await;
+}
+
+#[tokio::test]
+async fn pg_controller_refusals_count_when_the_ledger_fails() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(5, Mode::Live, "").await else {
+        return;
+    };
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.refuse = (1..=5).collect();
+        // PostgreSQL takes no such text.
+        world.lasting = Some("a \0 reason");
+    }
+    bench.step("w1").await;
+    assert_eq!(bench.ran("submit-remote"), 1);
+    assert_eq!(bench.refusals("given_up").await, (0, 0, 0));
+    assert_eq!(bench.refusals.borrow()[bench.plan()].len(), 5);
 }
 
 /// A refusal that can change, a lock that is held and a failed step are no refusals for good.
