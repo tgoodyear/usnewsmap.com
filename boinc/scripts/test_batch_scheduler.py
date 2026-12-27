@@ -6593,6 +6593,10 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.state = {}
         self.fake = RenewFake([])
         self.feed = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+        # A failed renewal's retry time is read from the clock.
+        clock = patch.object(batch.time, "time", return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def claim(self, items):
         self.feed.record(items, len(items), now=NOW)
@@ -6714,6 +6718,18 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.assertEqual(len(self.fake.renewals), 3)  # the later steps still ran
         failed = [c for c in self.state["claims"].values() if "renew_retry_at" in c]
         self.assertEqual(len(failed), batch.RENEW_BATCH)
+
+    def test_the_retry_wait_starts_when_the_renewal_fails(self):
+        # The step waited 1,200 s for the hand-off lock after the tick's start.
+        self.held_due(1)
+
+        def fails(claims):
+            raise RuntimeError("renew step failed")
+        self.fake.renew = fails
+        with patch.object(batch.time, "time", return_value=NOW + 1200):
+            self.feed.renew_held({}, NOW)
+        retries = [c["renew_retry_at"] for c in self.state["claims"].values() if "renew_retry_at" in c]
+        self.assertEqual(retries, [NOW + 1200 + batch.RENEW_RETRY_SECS])
 
     def test_a_legacy_claim_learns_its_claimed_at_on_its_first_renewal(self):
         # Renewed once by its message alone, then as this claim only (#2146 review): another
@@ -7713,6 +7729,26 @@ class TimingsTests(unittest.TestCase):
         argv, _, _ = batch.Transport(cfg, directory, step_lock_wait_secs=1200)._step_argv("handoff", "collect", {})
         self.assertNotIn("--lock-wait-secs", argv)
 
+    def test_every_hand_off_step_that_writes_waits_out_a_held_lock(self):
+        # 27 Dec 2026: two holders in turn kept the hand-off lock past the host's 100 s default, so
+        # export failed the round after its claim and push, with nothing submitted.
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "boinc.example", "--"]
+        steps = ("claim", "renew", "export", "release", "retire-settled", "dead-letter")
+        transport = batch.Transport(cfg, directory, step_lock_wait_secs=1200,
+                                    onprem_handoff=tuple(batch.ONPREM_HANDOFF))
+        for step in steps:
+            with self.subTest(step=step):
+                argv, timeout, _ = transport._step_argv("handoff", step, {})
+                self.assertEqual(argv[:3], ["ssh", "boinc.example", "--"])
+                self.assertEqual(argv[argv.index("--lock-wait-secs") + 1], "1200")
+                self.assertEqual((argv[argv.index("--wait-mins") + 1], timeout), ("50", 2100 + 1260))
+        for step in ("lock-acquire", "lock-renew", "lock-release", "lock-status", "read-journals", "read-object"):
+            with self.subTest(step=step):
+                argv, _, _ = transport._step_argv("handoff", step, {})
+                self.assertNotIn("--lock-wait-secs", argv)
+
     def test_scan_route_records_the_actual_queue_destination(self):
         for choices, route in (((), "azure/scans"), (("export",), "onprem/scans")):
             with self.subTest(choices=choices):
@@ -8320,7 +8356,7 @@ class QueueTransportTests(unittest.TestCase):
         def step(target, name, **variables):
             sent.update(variables)
             steps.append(variables["CLAIM_MAX"])
-            clock[0] += step_seconds
+            clock[0] += step_seconds(len(steps)) if callable(step_seconds) else step_seconds
 
         def sleep(seconds):
             pauses.append(seconds)
@@ -8350,6 +8386,19 @@ class QueueTransportTests(unittest.TestCase):
         self.assertEqual(events, [False, True, True, False])
         # The export may go on: the lock was free at the last step.
         self.assertFalse(self.transport.sync_lock_busy)
+
+    def test_a_hand_off_lock_wait_is_not_counted_as_waiting_for_the_sync(self):
+        # 900 s for the hand-off lock, then 30 s of the sync: asked again, and the export goes on.
+        claims, steps, pauses, events = self.claim_past_sync_lock(
+            {1}, batch.WIDE_STEP_IDS, step_seconds=lambda n: 930 if n == 1 else 40)
+        self.assertEqual(len(claims), batch.WIDE_STEP_IDS)
+        self.assertEqual(events, [True, False])
+        self.assertFalse(self.transport.sync_lock_busy)
+        # Long waits for both locks at every step still end the claim.
+        claims, steps, pauses, events = self.claim_past_sync_lock(
+            range(1, 1000), batch.WIDE_STEP_IDS, step_seconds=930)
+        self.assertEqual((claims, len(steps)), ([], 2))
+        self.assertTrue(self.transport.sync_lock_busy)
 
     def test_a_claim_gives_up_on_a_sync_lock_that_stays_held(self):
         # Not a failure: the claims of the steps before it stay, and the event says why.

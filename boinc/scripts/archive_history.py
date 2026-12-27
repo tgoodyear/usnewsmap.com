@@ -134,8 +134,10 @@ LOCK_RETRY_SECS = 5
 HANDOFF_LOCK = "usnm-boinc-handoff.lock"
 GATE_RETRY_SECS = 0.5
 # How long a sliced bridge step (--slice-secs) lets the locks go before each slice, and the
-# longest slice: the host's other steps wait a few minutes at most for them.
-DEFAULT_SLICE_GAP_SECS = 5
+# longest slice: the host's other steps wait a few minutes at most for them. The gap is long because
+# the step holds the gate while it waits for the hand-off lock. With a short one it is back at the
+# gate before the next shared step has come, so an export and a collect run one after the other.
+DEFAULT_SLICE_GAP_SECS = 60
 MAX_SLICE_SECS = 60
 # In the directory of the batches: one bridge step at a time, held for the whole step.
 BRIDGE_RUN_LOCK = ".bridge.lock"
@@ -1194,13 +1196,32 @@ def staging_dir(archive):
     return staging
 
 
-def staged_etags(staging, job):
-    """{name: ETag} of the job's staged copies; empty when there is no readable index."""
+def staged_index(staging, job):
+    """{name: {"etag", "seen"}} of the job's staged copies; empty when there is no readable index.
+    An older tool's index holds the ETag alone: those copies are read again."""
     try:
         index = json.loads((staging / "index" / f"{job}.json").read_text())
     except (OSError, ValueError):
         return {}
-    return index if isinstance(index, dict) else {}
+    if not isinstance(index, dict):
+        return {}
+    return {name: entry if isinstance(entry, dict) else {"etag": entry} for name, entry in index.items()}
+
+
+def file_marks(*paths):
+    """What each file was when it was last read: any later write, or another file put in its place,
+    changes its ctime or its inode. None unless every one is a plain file, not a link."""
+    marks = []
+    for path in paths:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        marks.append([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+    return marks
+
+
+def staged_paths(staging, name):
+    return staging / "blobs" / name, staging / "sha256" / (name + ".sha256")
 
 
 def through_link(root, path):
@@ -1209,31 +1230,48 @@ def through_link(root, path):
     return any(part.is_symlink() for part in (path, *path.parents) if part.is_relative_to(root))
 
 
-def staged_copies(staging, blobs):
-    """The names among the planned `blobs` whose staged copy is that very blob: copied under the
+def staged_copies(staging, blobs, reread=True):
+    """{name: file marks} of the planned `blobs` whose staged copy is that very blob: copied under the
     same ETag, of the same size, and still what its sha256 (and Content-MD5, if any) says. A copy
-    or sha256 behind a link is left out."""
+    or sha256 behind a link is left out. Without `reread`, a copy the pre-copy has read back and
+    that is unchanged since by its file marks is not read again: 48,705 of them took eight minutes
+    with the controller paused."""
     if not staging.is_dir():
-        return set()
+        return {}
     jobs = sorted({JOB_BLOB.fullmatch(blob["name"])[1] for blob in blobs})
-    etags = {}
-    for index in in_parallel(lambda job: staged_etags(staging, job), jobs, FILE_WORKERS):
-        etags.update(index)
+    index = {}
+    for entries in in_parallel(lambda job: staged_index(staging, job), jobs, FILE_WORKERS):
+        index.update(entries)
+    linked = {}
+
+    def behind_link(path):
+        if path.parent not in linked:
+            linked[path.parent] = through_link(staging, path.parent)
+        return linked[path.parent] or path.is_symlink()
 
     def good(blob):
         name = blob["name"]
-        path, digest = staging / "blobs" / name, staging / "sha256" / (name + ".sha256")
+        path, digest = staged_paths(staging, name)
+        entry = index.get(name, {})
         try:
-            return etags.get(name) == blob["etag"] and not through_link(staging, path) \
-                and not through_link(staging, digest) and verified_copy(path, digest, blob)
+            if entry.get("etag") != blob["etag"] or behind_link(path) or behind_link(digest):
+                return None
+            marks = file_marks(path, digest)
+            if marks is None or marks[0][2] != blob["size"]:
+                return None
+            if not reread and entry.get("seen") == marks:
+                return marks
+            return marks if verified_copy(path, digest, blob) and file_marks(path, digest) == marks else None
         except (OSError, ValueError):
-            return False
+            return None
 
-    return {blob["name"] for blob, ok in zip(blobs, in_parallel(good, blobs, FILE_WORKERS)) if ok}
+    return {blob["name"]: marks for blob, marks in zip(blobs, in_parallel(good, blobs, FILE_WORKERS)) if marks}
 
 
 def adopt_staged(staging, batch, blobs):
     """Moves the staged copies that are the planned blobs into the batch, and returns their names.
+    A job's directory that holds nothing else is moved whole: a kernel renames between directories
+    one at a time for a whole filesystem, and 97,410 single files took eleven minutes.
     Anything wrong with one only leaves it out: that blob is then copied as always. The caller makes
     the renames durable (sync_tree) before it deletes any blob."""
     root, digests = batch / "handoff", batch / "handoff-sha256"
@@ -1250,8 +1288,42 @@ def adopt_staged(staging, batch, blobs):
             return False
         return True
 
-    names = sorted(staged_copies(staging, wanted))
-    return {name for name, moved in zip(names, in_parallel(move, names, FILE_WORKERS)) if moved}
+    def files_below(top):
+        """The files below `top`, as paths below it; None if there is a link or an empty
+        directory among them: that could be where a blob not staged yet goes. A directory that
+        cannot be read raises: what it holds would be moved unseen."""
+        def unreadable(error):
+            raise error
+
+        found = set()
+        for directory, names, files in os.walk(top, onerror=unreadable, followlinks=False):
+            if not (names or files) or any(os.path.islink(os.path.join(directory, name)) for name in (*names, *files)):
+                return None
+            found.update(os.path.relpath(os.path.join(directory, name), top) for name in files)
+        return found
+
+    def move_job(item):
+        """The names moved, of one job's directory in one place (dispatch/jobs, spool, ...)."""
+        directory, names = item
+        inside = {name[len(directory) + 1:] for name in names}
+        moves = ((staging / "sha256" / directory, digests / directory), (staging / "blobs" / directory, root / directory))
+        try:
+            whole = not any(os.path.lexists(target) for _, target in moves) \
+                and files_below(moves[0][0]) == {name + ".sha256" for name in inside} \
+                and files_below(moves[1][0]) == inside
+            if whole:
+                for source, target in moves:
+                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    os.rename(source, target)
+                return names
+        except OSError:
+            pass  # one by one: a file whose sha256 has moved already is copied again
+        return [name for name in names if move(name)]
+
+    directories = {}
+    for name in sorted(staged_copies(staging, wanted, reread=False)):
+        directories.setdefault(name[:JOB_BLOB.fullmatch(name).end(1)], []).append(name)
+    return {name for names in in_parallel(move_job, list(directories.items()), FILE_WORKERS) for name in names}
 
 
 def clean_staging(staging, keep):
@@ -1313,21 +1385,33 @@ def pre_copy(args, scheduler, config, container, archive):
             jobs.setdefault(JOB_BLOB.fullmatch(blob["name"])[1], []).append(blob["name"])
         removed = clean_staging(staging, {f"blobs/{name}" for name in there}
                                 | {f"sha256/{name}.sha256" for name in there}
-                                | {f"index/{job}.json" for job, names in jobs.items() if there & set(names)})
+                                | {f"index/{job}.json" for job, names in jobs.items()
+                                   if not there.keys().isdisjoint(names)})
         by_name = {blob["name"]: blob for blob in blobs}
         size = sum(blob["size"] for blob in blobs)
         # The dispatch asks for room for the whole batch, whatever is staged: leave it that.
         need = size * 2.1 - sum(by_name[name]["size"] for name in there) + (64 << 20)
         require(shutil.disk_usage(archive).free > need, "not enough free space in --archive-dir for a pre-copy")
-        staged, copied, failures = set(there), 0, 0
+        staged, copied, failures = dict(there), 0, 0
+
+        def write_index(job):
+            """After the job's files: a copy no index names is never used. "seen" is what the files were
+            when they were read back, so that the dispatch need not read them with the controller paused."""
+            write_json(staging / "index" / f"{job}.json",
+                       {name: {"etag": by_name[name]["etag"], "seen": staged[name]}
+                        for name in jobs[job] if name in staged})
 
         def stage(item):
             name, (data, etag) = item
             if etag != by_name[name]["etag"] or len(data) != by_name[name]["size"]:
-                return False  # it changed since it was planned: the dispatch looks at it again
-            write_atomic(staging / "blobs" / name, data)
-            write_atomic(staging / "sha256" / (name + ".sha256"), (sha256_bytes(data) + "\n").encode())
-            return True
+                return None  # it changed since it was planned: the dispatch looks at it again
+            path, digest = staged_paths(staging, name)
+            write_atomic(path, data)
+            write_atomic(digest, (sha256_bytes(data) + "\n").encode())
+            marks = file_marks(path, digest)
+            return marks if verified_copy(path, digest, by_name[name]) and file_marks(path, digest) == marks else None
+
+        in_parallel(write_index, sorted({JOB_BLOB.fullmatch(name)[1] for name in there}), FILE_WORKERS)
 
         todo = [names for names in ([name for name in names if name not in there] for names in jobs.values()) if names]
         for group in job_groups(todo, by_name):
@@ -1340,13 +1424,10 @@ def pre_copy(args, scheduler, config, container, archive):
                 require(failures < PRE_COPY_FAILURES, "too many reads failed; the pre-copy stops")
                 continue
             items = list(got.items())
-            new = {name for (name, _), ok in zip(items, in_parallel(stage, items, FILE_WORKERS)) if ok}
-            staged |= new
+            new = {name: marks for (name, _), marks in zip(items, in_parallel(stage, items, FILE_WORKERS)) if marks}
+            staged.update(new)
             copied += len(new)
-            # After the job's files: a copy no index names is never used.
-            in_parallel(lambda job: write_json(staging / "index" / f"{job}.json",
-                                               {name: by_name[name]["etag"] for name in jobs[job] if name in staged}),
-                        sorted({JOB_BLOB.fullmatch(name)[1] for name in new}), FILE_WORKERS)
+            in_parallel(write_index, sorted({JOB_BLOB.fullmatch(name)[1] for name in new}), FILE_WORKERS)
     emit({**result, "pages": len(manifest["pages"]), "jobs": len(manifest["jobs"]), "blobs": len(blobs),
           "bytes": size, "copied": copied, "reused": len(there), "not_staged": len(blobs) - len(staged),
           "stale_removed": removed, "seconds": round(time.monotonic() - started, 1)})
@@ -1394,8 +1475,10 @@ def handoff_step(manifest, container, batch, live=None, staging=None, resumed=Fa
         require(blob["etag"] == planned[name]["etag"],
                 f"{name} changed since the batch was planned; stop and reconcile")
     adopted = adopt_staged(staging, batch, [planned[name] for name in sorted(live)]) if staging else set()
-    if adopted or resumed:
-        # A resume may find copies a stopped run moved in but never made durable.
+    if staging or resumed:
+        # Also when nothing was adopted: a job whose first directory moved and whose second did not
+        # is copied into the first, and no copy syncs that directory's parent. A resume may find
+        # copies a stopped run moved in but never made durable.
         sync_tree(batch)
     root, digests = batch / "handoff", batch / "handoff-sha256"
     by_job = {}
