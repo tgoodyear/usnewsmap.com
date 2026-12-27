@@ -1271,6 +1271,43 @@ class SchedulerTests(unittest.TestCase):
         write("0584", "reserved")
         self.assertIsNone(batch.archived_run_of(archive, job_id))
 
+    def test_a_retry_with_the_job_id_of_an_archived_failed_retry_does_not_stop_the_tick(self):
+        # The page came back after the archive and failed again. Its retry gets the id of the
+        # archived one, whose workunit BOINC still has.
+        page = self.config["pages"][0]["page"]
+        parent, child = record(page, 1, "failed"), record(page, 2)
+        child["job"].update(v=2, attempt=1, retry_of=parent["job"]["id"])
+        child["retry"] = {"previous_job": parent["job"]["id"], "previous_attempt": 0, "app_version_num": 27}
+        job_id = child["job"]["id"]
+        self.config["pages"] = self.config["pages"][:1]
+        self.fake.rows, self.fake.extra_existing = [child, parent], {job_id}
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "batches/0581"
+            journal = run / "handoff/dispatch/jobs" / job_id / "record.json"
+            journal.parent.mkdir(parents=True)
+            (run / "receipts").mkdir()
+            (run / "manifest.json").write_text("{}")
+            digest = hashlib.sha256(b"{}").hexdigest()
+            for name in ("dispatch.json", "bridge.json"):
+                (run / "receipts" / name).write_text(json.dumps({"complete": True, "manifest_sha256": digest}))
+
+            def tick():
+                with contextlib.redirect_stderr(io.StringIO()):
+                    batch.tick(self.config, self.state, self.fake, lambda: None, NOW, archive_dir=Path(tmp))
+
+            # An archived retry that was published is no reason to go on.
+            journal.write_text(json.dumps({**child, "stage": "published"}))
+            with self.assertRaisesRegex((RuntimeError, ValueError), "SQL/journal mismatch"):
+                tick()
+            journal.write_text(json.dumps({**child, "stage": "failed"}))
+            for _ in range(2):
+                tick()
+                self.assertEqual(self.state["archived_failed_runs"], {job_id: "0581"})
+            self.assertEqual([a for a in self.fake.actions if a[0] in ("submit", "export")], [])
+            self.fake.extra_existing = set()
+            tick()
+            self.assertNotIn("archived_failed_runs", self.state)
+
     def test_foreign_assimilated_backlog_blocks_recovered_submissions(self):
         own = [record(self.config["pages"][0]["page"], 1), record(self.config["pages"][1]["page"], 2)]
         foreign = [record("foreign/page-1", 10), record("foreign/page-2", 11)]

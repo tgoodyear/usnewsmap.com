@@ -81,6 +81,11 @@ def claim(number):
 class FakeContainer:
     """The hand-off container: blobs with ETags, Content-MD5 and Last-Modified, and the lease."""
 
+    excludes_retries = True  # as SshHandoff, the only store that failed pages are archived from
+
+    def confirm_lock(self):
+        assert self.lease is not None
+
     def __init__(self):
         self.blobs = {}
         self.lease = None
@@ -1607,11 +1612,33 @@ class FailedTests(DispatchFixture):
         self.assertFalse(archive.RestContainer.excludes_retries)
         before = self.snapshot()
         store = getattr(self.container, "box", self.container)
-        with mock.patch.object(store, "excludes_retries", False, create=True):
+        with mock.patch.object(store, "excludes_retries", False):
             code, _, errors = self.apply("--include-failed")
         self.assertEqual(code, 1)
         self.assertIn("only from the hand-off root on the BOINC host", errors[-1]["error"])
         self.assertEqual(before, self.snapshot())
+
+    def test_no_claim_is_taken_out_once_the_lock_is_lost(self):
+        store = getattr(self.container, "box", self.container)
+        state = (self.state_dir / "state.json").read_bytes()
+        before = self.snapshot()
+        for _ in range(2):  # a new batch, then the same one resumed
+            with mock.patch.object(store, "confirm_lock", side_effect=RuntimeError("the lock was lost")):
+                code, _, errors = self.apply("--include-failed")
+            self.assertEqual(code, 1)
+            self.assertIn("the lock was lost", errors[-1]["error"])
+            self.assertEqual((self.state_dir / "state.json").read_bytes(), state)
+        self.assertEqual(before[0], self.snapshot()[0])
+        self.assertEqual(self.apply("--include-failed")[0], 0)
+
+    def test_failed_pages_of_a_plan_with_a_live_refill_worker_stay(self):
+        path = self.state_dir / "state.json"
+        handover = self.state_dir.parent / "handover.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "refill_worker_file": str(handover)}))
+        code, _, errors = run(self.argv("--include-failed"))
+        self.assertEqual(code, 1)
+        self.assertIn("refill worker is live", errors[-1]["error"])
+        self.assertEqual(run(self.argv())[0], 0)
 
     def test_a_stopped_batch_is_not_resumed_over_a_retry_begun_since(self):
         with self.damaged_write():

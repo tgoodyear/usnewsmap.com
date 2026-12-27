@@ -484,6 +484,20 @@ class HeldArchive(unittest.TestCase):
                 self.assertTrue([line for line in log if line.startswith("tool ") and "--apply" in line], log)
                 self.assertEqual(self.TICK in log, not failed, log)
 
+    def test_the_budget_does_not_skip_an_unfinished_batch_of_failed_pages(self):
+        batch = self.root / "archive/batches/0001"
+        batch.mkdir(parents=True)
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                shutil.rmtree(batch / "receipts", ignore_errors=True)
+                (batch / "manifest.json").write_text(json.dumps({"pages": [{"page": "a", "failed": failed}]}))
+                (self.root / "log").write_text("")
+                done = self.run_archive("--max-batches", "1", "--max-minutes", "1", "--batch-mins", "10")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                applied = [line for line in self.log() if line.startswith("tool ") and "--apply" in line]
+                self.assertEqual(len(applied), int(failed), self.log())
+                self.assertEqual(any("--step bridge" in line for line in self.log()), failed)
+
     def test_short_pause_goes_on_without_a_pre_copy_that_fails(self):
         done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1", FAKE_PRE_COPY_FAILS="1")
         self.assertEqual(done.returncode, 0, done.stderr)

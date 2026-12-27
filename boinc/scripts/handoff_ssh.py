@@ -81,6 +81,8 @@ class SshHandoff:
 
     # ssh sessions at once: the host's sshd starts unauthenticated connections a few at a time.
     parallel = 6
+    # An operator's retry waits for the holder of this lock (onprem-step.sh, `archive-free`).
+    excludes_retries = True
 
     def __init__(self, config, *, plan_scope=False, runner=run_command, clock=time.monotonic,
                  heartbeat_secs=LOCK_HEARTBEAT_SECS):
@@ -290,6 +292,16 @@ class SshHandoff:
                                         name="archive-lock-heartbeat", daemon=True)
         self._thread.start()
         return holder
+
+    def confirm_lock(self):
+        """Renews the lock now, on the host, and raises HandoffRefused if it was lost: moved on, or
+        expired, even if the heartbeat hasn't noticed yet (a process that was frozen). For a change
+        that no fenced step makes, such as one to the controller's own state (#2725)."""
+        if self.fence is None or self.lost is not None:
+            raise HandoffRefused(f"the controller lock was lost: {self.lost or 'none is held'}")
+        variables = {"LOCK_HOLDER": self.fence[0], "LOCK_GENERATION": self.fence[1], "LOCK_TTL": LOCK_TTL_SECS,
+                     **self._lock_vars()}
+        self.step("lock-renew", variables, wait_mins=2, timeout=120)
 
     def _heartbeat(self, holder, generation, stop):
         while not stop.wait(self.heartbeat_secs):

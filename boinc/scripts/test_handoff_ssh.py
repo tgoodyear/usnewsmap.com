@@ -289,6 +289,21 @@ class SshHandoffTests(unittest.TestCase):
         released = [call for call in self.host.calls if call[0] == "lock-release"][0]
         self.assertNotIn("LOCK_CLEAN", released[1])
 
+    def test_confirm_lock_asks_the_host_whether_the_lock_is_still_held(self):
+        for change in ({"expires_at": "2020-01-01T00:00:00Z"}, {"holder": "taken"}):
+            with self.subTest(change=change):
+                box = self.handoff()  # its heartbeat has not noticed anything yet
+                with self.assertRaisesRegex(S.HandoffRefused, "none is held"):
+                    box.confirm_lock()
+                lease = box.acquire("x")
+                box.confirm_lock()
+                record = json.loads((self.root / L.RECORD).read_text())
+                (self.root / L.RECORD).write_text(json.dumps({**record, **change}))
+                with self.assertRaisesRegex(S.HandoffRefused, "lock expired|lock moved on"):
+                    box.confirm_lock()
+                box.release("x", lease)
+                (self.root / L.RECORD).unlink()
+
     def test_a_transport_failure_is_tried_again_for_reads_but_never_for_a_change(self):
         box = self.handoff()
         attempts = []

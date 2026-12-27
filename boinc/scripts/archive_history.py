@@ -853,9 +853,9 @@ def list_retries(container):
     run's retry, begun too. On the BOINC host the listing waits for an operator's step that is
     running, and none starts while the archive has the controller's lock (onprem-step.sh), so read
     this before the journals and requests: they then have whatever such a step wrote."""
-    require(getattr(container, "excludes_retries", True),
-            "failed pages are archived only from the hand-off root on the BOINC host: nothing keeps an "
-            "operator's retry out of the Azure container meanwhile")
+    require(getattr(container, "excludes_retries", False),
+            "failed pages are archived only from the hand-off root on the BOINC host, with this version's "
+            "handoff_ssh.py: nothing keeps an operator's retry out of the Azure container meanwhile")
     intents, retried = {}, {}
     for entry in container.list(RETRIES_ROOT):
         if match := RETRY_BLOB.fullmatch(entry["name"] or ""):
@@ -1131,6 +1131,10 @@ def other_plans_pages(scheduler, args):
 def plan_batch(scheduler, config, state, container, now, args, moving=False):
     include_held = getattr(args, "include_held", False)
     include_failed = getattr(args, "include_failed", False)
+    # A live refill worker doesn't know a job the archive holds failed: it would export the page
+    # under the same job id, and stop until the next tick.
+    require(not include_failed or not state.get("refill_worker_file"),
+            "this plan's refill worker is live (--refill-worker): its failed pages can't be archived")
     retries = {"retries": list_retries(container)} if include_failed else {}  # before the journals
     blobs = list_job_blobs(container)
     records = read_records(container, blobs, moving)
@@ -1814,6 +1818,10 @@ def dispatch(args):
                 # Listed moments ago under this lock; every delete is still tied to the ETag.
                 live = {blob["name"]: blob for blob in manifest["blobs"]}
         manifest_sha = sha256_file(batch / "manifest.json")
+        if any(page.get("failed") for page in manifest["pages"]):
+            # The state is on this host, so no fenced step guards it. Without the lock an operator's
+            # retry may have started since the retries were listed.
+            container.confirm_lock()
         controller_result = controller_step(manifest, state_path, batch)
         progress(f"batch {batch.name}: controller state archived")
         if args.short_pause:

@@ -1123,7 +1123,9 @@ for i in $(seq 1 "$MAX_BATCHES"); do
       pause_controller
       if over_budget; then BUDGET_ENDED=true; break; fi
     fi
-    over_budget && break
+    # An unfinished batch of failed pages is resumed whatever the budget: the controller starts
+    # again when this run ends, and must not find it half done.
+    { [ -n "$FAILED_BATCH" ] && open_batch; } || { over_budget && break; }
     # No tick before a batch of failed pages is resumed: its claims and journals may be half gone.
     if $PRE_TICK && ! $ALONGSIDE && [ -z "$FAILED_BATCH" ]; then
       tick_before_batch

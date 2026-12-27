@@ -6806,7 +6806,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # A run the archive holds failed (#2725) is marked `archived_failed` instead: never submitted
     # while BOINC has the workunit, but no result, so its message is not deleted as already read.
     # It is kept in both state["archived_runs"], which the workers read as settled, and
-    # state["archived_failed_runs"], which tells the two apart.
+    # state["archived_failed_runs"], which tells the two apart. That goes for a retry too: a page
+    # that came back after the archive and failed again can get a retry with the id of its earlier
+    # one, whose workunit BOINC may still have.
     archived_runs = {}
     proven = state.get("archived_runs") if isinstance(state.get("archived_runs"), dict) else {}
     proven_failed = (state.get("archived_failed_runs")
@@ -6814,9 +6816,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
 
     def archived_run(record):
         job_id = record["job"]["id"]
-        if (archive_dir is None or record.get("stage") != "reserved" or record.get("retry")
+        if (archive_dir is None or record.get("stage") != "reserved"
                 or record.get("held") or job_id in pending_jobs or job_id in server):
             return None
+        if record.get("retry"):
+            run = archived_run_of(archive_dir, job_id) if job_id in existing_jobs else None
+            return run if run is not None and run[1] == "failed" else None
         if isinstance(proven.get(job_id), str) and job_id not in proven_failed:
             return proven[job_id], "published"
         if job_id not in existing_jobs:
