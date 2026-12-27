@@ -86,6 +86,25 @@ pub struct Issue {
     pub mets: String,
 }
 
+/// An issue whose date `BATCH.xml` gives isn't a day (`1918-03-38`, seen in
+/// `batch_pst_centrereporter4_ver01`). Nothing says which day was meant, or
+/// that it falls before the cutoff, so the issue is left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndatedIssue {
+    pub lccn: String,
+    /// The date as listed.
+    pub date: String,
+    /// Its METS, as a path in the bag.
+    pub mets: String,
+}
+
+/// The issues `BATCH.xml` lists.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BatchIssues {
+    pub dated: Vec<Issue>,
+    pub undated: Vec<UndatedIssue>,
+}
+
 /// What [`fetch_batch`] did.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Fetched {
@@ -95,6 +114,8 @@ pub struct Fetched {
     /// Copies left out because the batch lists their issue again
     /// ([`served_copies`]).
     pub issues_repeated: usize,
+    /// Issues left out because their listed date isn't a day.
+    pub issues_undated: usize,
     /// Pages in the archive.
     pub pages: usize,
     /// Pages whose METS lists no OCR file.
@@ -154,19 +175,19 @@ pub fn parse_manifest(text: &str) -> anyhow::Result<Vec<(String, String)>> {
         .collect()
 }
 
-/// The issues `BATCH.xml` lists.
-pub fn batch_issues(xml: &str) -> anyhow::Result<Vec<Issue>> {
+/// The issues `BATCH.xml` lists. It fails if none has a date that is a day:
+/// then the format isn't the one we know, and an empty list would read as a
+/// batch with nothing in scope.
+pub fn batch_issues(xml: &str) -> anyhow::Result<BatchIssues> {
     let mut reader = quick_xml::Reader::from_str(xml);
-    let mut issues = Vec::new();
-    let mut open: Option<(String, NaiveDate, u16)> = None;
+    let mut issues = BatchIssues::default();
+    let mut open: Option<(String, String, u16)> = None;
     let mut text = String::new();
     loop {
         match reader.read_event()? {
             Event::Start(e) if e.local_name().as_ref() == "issue" => {
                 let lccn = attr(&e, "lccn")?.context("an issue without its lccn")?;
                 let date = attr(&e, "issueDate")?.context("an issue without its date")?;
-                let date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-                    .with_context(|| format!("issue date `{date}`"))?;
                 let edition = attr(&e, "editionOrder")?
                     .context("an issue without its edition")?
                     .trim()
@@ -181,14 +202,22 @@ pub fn batch_issues(xml: &str) -> anyhow::Result<Vec<Issue>> {
             Event::End(e) if e.local_name().as_ref() == "issue" => {
                 let (lccn, date, edition) = open.take().context("unbalanced issue")?;
                 let mets = format!("data/{}", text.trim().trim_start_matches("./"));
-                issues.push(Issue {
-                    lccn,
-                    date,
-                    edition,
-                    mets,
-                });
+                match NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
+                    Ok(date) => issues.dated.push(Issue {
+                        lccn,
+                        date,
+                        edition,
+                        mets,
+                    }),
+                    Err(_) => issues.undated.push(UndatedIssue { lccn, date, mets }),
+                }
             }
-            Event::Eof => return Ok(issues),
+            Event::Eof => {
+                if let (true, Some(first)) = (issues.dated.is_empty(), issues.undated.first()) {
+                    anyhow::bail!("no issue has a valid date; the first is `{}`", first.date);
+                }
+                return Ok(issues);
+            }
             _ => {}
         }
     }
@@ -524,7 +553,10 @@ pub async fn fetch_batch(
             .get("data/BATCH.xml")
             .context("the bag's manifest doesn't list data/BATCH.xml")?;
         let xml = utf8(run.read("data/BATCH.xml", Some(batch_md5)).await?)?;
-        let issues = batch_issues(&xml)?;
+        let BatchIssues {
+            dated: issues,
+            undated,
+        } = batch_issues(&xml)?;
         let lccns: BTreeSet<String> = issues
             .iter()
             .filter(|i| i.date < opts.issued_before)
@@ -534,6 +566,7 @@ pub async fn fetch_batch(
             return Ok(None);
         }
         run.note_repeats(&issues, opts.issued_before);
+        run.note_undated(&undated);
         if run.scans_root.is_some() {
             run.materialize_stored_scans(&issues, opts.issued_before, &md5s)
                 .await?;
@@ -566,14 +599,24 @@ pub async fn fetch_batch(
             .with_context(|| format!("the bag's manifest doesn't list {path}"))
     };
     let batch_xml = "data/BATCH.xml";
-    let issues = batch_issues(&utf8(run.read(batch_xml, Some(md5(batch_xml)?)).await?)?)?;
+    let BatchIssues {
+        dated: issues,
+        undated,
+    } = batch_issues(&utf8(run.read(batch_xml, Some(md5(batch_xml)?)).await?)?)?;
     if !issues.iter().any(|i| i.date < opts.issued_before) {
         return Ok(None);
     }
     run.note_repeats(&issues, opts.issued_before);
+    run.note_undated(&undated);
     // Payload files by issue folder; the rest (reel METS, copies of
-    // BATCH.xml) now.
-    let issue_dirs: HashSet<&str> = issues.iter().map(|i| dir_of(&i.mets)).collect();
+    // BATCH.xml) now. The folders of undated issues count, so that their files
+    // aren't copied with the rest.
+    let issue_dirs: HashSet<&str> = issues
+        .iter()
+        .map(|i| &i.mets)
+        .chain(undated.iter().map(|i| &i.mets))
+        .map(|mets| dir_of(mets))
+        .collect();
     let mut by_dir: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for (path, md5) in &files {
         let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
@@ -800,6 +843,17 @@ impl Run<'_> {
                 self.done.issues_repeated += 1;
             }
         }
+    }
+
+    /// Log and count the issues left out because their date isn't a day.
+    fn note_undated(&mut self, undated: &[UndatedIssue]) {
+        for issue in undated {
+            tracing::warn!(
+                batch = %self.name, lccn = %issue.lccn, date = %issue.date, mets = %issue.mets,
+                "the batch lists this issue with an invalid date; issue left out"
+            );
+        }
+        self.done.issues_undated += undated.len();
     }
 
     async fn materialize_stored_scans(
@@ -1819,6 +1873,68 @@ mod tests {
             .unwrap()
             .iter()
             .any(|url| url.contains("/000002003/1861100801/")));
+    }
+
+    /// One impossible date leaves out that issue, not the batch, on the first
+    /// run and on a rerun.
+    #[tokio::test]
+    async fn an_issue_with_an_impossible_date_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("store");
+        let to = to.to_str().unwrap();
+        let store = usnm_store::open(to).unwrap();
+        let mut site = site();
+        let batch_path = format!("{BAG}/data/BATCH.xml");
+        let batch = String::from_utf8(site.files[&batch_path].clone()).unwrap();
+        let undated = r#"  <issue lccn="sn84035968" issueDate="1918-03-38" editionOrder="1">./sn84035968/000002003/1918033801/1918033801.xml</issue>
+</batch>"#;
+        site.files
+            .insert(batch_path, batch.replace("</batch>", undated).into_bytes());
+        let folder = format!("{BAG}/data/sn84035968/000002003/1918033801");
+        for (file, body) in [
+            ("1918033801.xml", mets().into_bytes()),
+            ("1024.jp2", b"undated page".to_vec()),
+            ("1024.xml", b"<alto/>".to_vec()),
+        ] {
+            site.files.insert(format!("{folder}/{file}"), body);
+        }
+        reseal_bag(&mut site);
+        let mut options = opts();
+        options.scans_root = Some(dir.path().join("scans"));
+
+        for _ in 0..2 {
+            let (_, fetched) = fetch_batch(
+                &site,
+                store.as_ref(),
+                to,
+                &options,
+                "batch_pst_test_ver01",
+                &dir.path().join("tmp"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(fetched.issues_undated, 1);
+        }
+        let catalog =
+            std::fs::read_to_string(dir.path().join("scans/catalog/psu_pst_test_ver01.jsonl"))
+                .unwrap();
+        assert_eq!(catalog.lines().count(), 2);
+        assert!(!catalog.contains("1918-03") && !catalog.contains("/1918033801/"));
+        // Nothing of the undated issue was asked for.
+        assert!(!site
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.contains("1918-03") || url.contains("/1918033801/")));
+    }
+
+    #[test]
+    fn a_batch_without_any_valid_date_is_an_error() {
+        let xml = r#"<batch><issue lccn="sn84035968" issueDate="8 Oct 1861" editionOrder="1">./a/b.xml</issue></batch>"#;
+        let error = batch_issues(xml).unwrap_err();
+        assert!(format!("{error:#}").contains("8 Oct 1861"));
     }
 
     #[tokio::test]
