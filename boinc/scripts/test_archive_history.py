@@ -2610,6 +2610,23 @@ class BridgeTests(unittest.TestCase):
                 self.assertRaises(TimeoutError, store.ask, {})
             self.assertEqual((len(store.children), store.idle), (1, []))
 
+    def test_no_question_is_asked_once_another_has_stopped_the_store(self):
+        with archive.KeptStore(["/kept"], [], "/stage", 50) as store, \
+                mock.patch.object(archive.os, "read", side_effect=AssertionError("a question was asked")):
+            store.stopped = "injected"
+            self.assertIsNone(store.ask({}))
+            self.assertEqual(store.idle, store.children)
+
+    def test_an_answer_that_comes_after_the_store_stopped_is_not_used(self):
+        with archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            def answer(_fd, _size):
+                store.stopped = "injected"
+                return b'{"path": "/kept/a"}\n'
+
+            with mock.patch.object(archive.select, "select", lambda read, *_args: (read, [], [])), \
+                    mock.patch.object(archive.os, "read", answer):
+                self.assertIsNone(store.ask({}))
+
     def test_a_record_changed_since_the_plan_leaves_no_page_out(self):
         with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
             self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
@@ -3545,6 +3562,7 @@ class SlicedBridgeTests(BridgeTests):
             return False
 
         with mock.patch.object(archive, "flocked", flocked), mock.patch.object(archive, "leave_kept", leave), \
+                mock.patch.object(archive, "KEPT_READERS", 1), \
                 mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(archive.time, "sleep"):
             code, _, errors = run(self.leave("--slice-secs", str(slice_secs), *self.APPLY))
@@ -3593,6 +3611,7 @@ class SlicedBridgeTests(BridgeTests):
             return False
 
         with mock.patch.object(archive, "flocked", flocked), mock.patch.object(archive, "leave_kept", leave), \
+                mock.patch.object(archive, "KEPT_READERS", 1), \
                 mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(archive.time, "sleep"):
             code, _, errors = run(self.leave("--slice-secs", "20", *self.APPLY))
@@ -3603,17 +3622,16 @@ class SlicedBridgeTests(BridgeTests):
     def test_several_pages_are_compared_at_a_time(self):
         for number in (1, 2, 3, 5):
             self.keep(number)
-        together, children = threading.Barrier(4, timeout=20), set()
-        real = archive.KeptStore.ask
+        together, children = threading.Barrier(4, timeout=20), []
+        real = subprocess.Popen
 
-        def ask(store, question):
-            together.wait()  # breaks, and fails the step, unless four questions are open at once
-            answer = real(store, question)
-            together.wait()
-            children.update(child.pid for child in store.children)
-            return answer
+        def start(command, *args, **kwargs):
+            if "kept-reader" in command:
+                together.wait()  # breaks, and stops the store, unless four questions are open at once
+                children.append(command)
+            return real(command, *args, **kwargs)
 
-        with mock.patch.object(archive.KeptStore, "ask", ask):
+        with mock.patch.object(archive.subprocess, "Popen", start):
             code, receipt, errors = run(self.leave(*self.APPLY))
         self.assertEqual(code, 0, errors)
         self.assertIsNone(receipt["left_out_pages"]["stopped"])
@@ -3622,13 +3640,16 @@ class SlicedBridgeTests(BridgeTests):
         self.assertEqual((len(lines), len({line["path"] for line in lines})), (4, 4))
 
     def test_no_more_pages_are_compared_at_a_time_than_there_are_readers(self):
-        guard, open_now, most = threading.Lock(), [0], [0]
+        guard, open_now, most, second = threading.Lock(), [0], [0], threading.Event()
 
         def leave(*_args):
             with guard:
                 open_now[0] += 1
                 most[0] = max(most[0], open_now[0])
-            threading.Event().wait(0.1)
+                if open_now[0] == 2:
+                    second.set()
+            second.wait(20)
+            threading.Event().wait(0.1)  # time for a third, which must not come
             with guard:
                 open_now[0] -= 1
             return False

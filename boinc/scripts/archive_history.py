@@ -3195,13 +3195,18 @@ class KeptStore:
     def ask(self, question):
         with self.guard:
             child = self.idle.pop() if self.idle else None
-            left = self.total - self.used()
         if child is None:
             child = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "kept-reader"],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, bufsize=0)
             with self.guard:
                 self.children.append(child)
+        with self.guard:
+            # Another question may have stopped the store since find() looked, or while the child started.
+            if self.stopped:
+                self.idle.append(child)
+                return None
+            left = self.total - self.used()
         child.stdin.write((json.dumps(question) + "\n").encode())
         deadline, line = time.monotonic() + min(KEPT_READ_SECS, self.read_secs, left), b""
         while not line.endswith(b"\n"):
@@ -3215,6 +3220,8 @@ class KeptStore:
         # Only after a whole answer: one that failed still owes it, and the next question would get it.
         with self.guard:
             self.idle.append(child)
+            if self.stopped:
+                return None  # stopped while this one was read: its page is archived like the others
         return json.loads(line)
 
     def stop(self, why):
