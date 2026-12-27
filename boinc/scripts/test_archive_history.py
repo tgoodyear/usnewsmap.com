@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -2616,7 +2617,18 @@ class BridgeTests(unittest.TestCase):
             store.stop("injected")
             self.assertIsNone(store.ask({}))
             popen.return_value.stdin.write.assert_not_called()
-            self.assertEqual(store.idle, store.children)
+            self.assertEqual((len(store.children), store.idle), (1, []))
+            popen.return_value.kill.assert_called()  # started after the stop, which did not see it
+
+    def test_a_store_that_stops_ends_every_reader(self):
+        # One waits for a question and one is still answering, as when another's answer is late.
+        with archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            readers = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE) for _ in range(2)]
+            store.children, store.idle = list(readers), readers[:1]
+            store.stop("injected")
+            for reader in readers:
+                self.assertEqual(reader.wait(timeout=10), -signal.SIGKILL)
 
     def test_a_store_that_stops_as_a_question_is_written_does_not_wait_for_its_answer(self):
         # A pipe nothing is written to stands for a reader that does not answer.

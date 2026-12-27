@@ -3208,7 +3208,7 @@ class KeptStore:
         with self.guard:
             # Another question may have stopped the store since find() looked, or while the child started.
             if self.stopped:
-                self.idle.append(child)
+                child.kill()  # stop() has not seen a child that started since
                 return None
             left = self.total - self.used()
         child.stdin.write((json.dumps(question) + "\n").encode())
@@ -3236,6 +3236,10 @@ class KeptStore:
                 return
             self.stopped = why
             os.write(self.halt, b"x")
+            # After the write, so that no question takes its child's end for an answer. __exit__ waits
+            # for them: one left reading would compete with the rest of the batch.
+            for child in self.children:
+                child.kill()
         progress(f"{why}: the batch's other pages are archived")
 
 
