@@ -2302,6 +2302,81 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("not drained", errors[-1]["error"])
         self.assertEqual(before[:2], self.snapshot()[:2])
 
+    def test_a_job_given_up_without_a_workunit_is_archived(self):
+        job, plan = job_id(5), "batch-test"
+        record = journal(5, page_key(5), "reserved")
+        refusal = {"job": job, "plan": plan, "stamp": record["stamp"], "reason": "worker 9 is unknown", "lasting": True, "given_up": True}
+        journal_path = self.handoff / "jobs" / job / "record.json"
+        gate = self.handoff / "gate/refused" / f"{job}.json"
+        gate.parent.mkdir(parents=True)
+        marker = self.results / "0" / f"usnm_{job}_no_output_files"
+        other = self.results / "0" / f"usnm_{job}_error"
+        note = archive.GIVEN_UP_NOTE.decode() + "worker 9 is unknown" + archive.GIVEN_UP_END.format(record["stamp"])
+        # The text is the server's own.
+        source = Path(__file__).parents[2] / "crates/usnm-boinc/src/bundle/spool.rs"
+        self.assertIn(f'"{archive.GIVEN_UP_NOTE.decode()}"', source.read_text())
+        for part in archive.GIVEN_UP_END[:-1].split("{}"):
+            self.assertIn(f'"{part}', source.read_text())
+        for path in (self.results / "0").glob(f"usnm_{job}*"):
+            path.unlink()
+
+        def write(record=record, refusal=refusal, note=note):
+            journal_path.write_text(json.dumps(record))
+            for path, text in ((gate, refusal and json.dumps(refusal)), (marker, note)):
+                path.unlink(missing_ok=True)
+                if text is not None:
+                    path.write_text(text)
+
+        for what, changed in {
+            "no refusal": {"refusal": None},
+            "tried again": {"refusal": {**refusal, "given_up": False}},
+            "can change": {"refusal": {**refusal, "lasting": False}},
+            "another job": {"refusal": {**refusal, "job": job_id(6)}},
+            "another plan": {"refusal": {**refusal, "plan": "other"}},
+            "another reservation": {"refusal": {**refusal, "stamp": "20261019T000000000000Z"}},
+            "no stamp": {"refusal": {key: value for key, value in refusal.items() if key != "stamp"}},
+            "in a bundle": {"record": {**record, "bundle": "d" * 64}},
+            "requeued out of a bundle": {"record": {**record, "left_bundle": "d" * 64}},
+            "alone after a bundle": {"record": {**record, "unbundled": "d" * 64}},
+            "a retry": {"record": {**record, "retry": {"previous_job": job_id(6)}}},
+            "submitting": {"record": {**record, "stage": "submitting"}},
+            "no marker": {"note": None},
+            "a unit's marker": {"note": ""},
+            "the marker of another reservation": {"note": note.replace(record["stamp"], "20261019T000000000000Z")},
+            "a marker without a reservation": {"note": note.replace(f"; reservation {record['stamp']}", "")},
+        }.items():
+            with self.subTest(what):
+                write(**changed)
+                before = self.snapshot()
+                self.refused(job, "not drained")
+                self.assertEqual(before[:2], self.snapshot()[:2])
+                self.assertFalse((self.batch / "bridge-plan.json").exists())
+        write()
+        other.write_text("0x1")
+        self.refused(job, "not drained")
+        other.unlink()
+        # The marker goes just before the journal, in the same lock hold: a job with neither can be
+        # reserved again. A run that stops between the two is taken up again.
+        move, moved = archive.move, []
+
+        def stop_at_the_journal(source, *rest):
+            if source == journal_path and not moved:
+                moved.append(marker.exists())
+                raise OSError("stopped here")
+            return move(source, *rest)
+
+        with mock.patch.object(archive, "move", stop_at_the_journal):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        self.assertEqual((moved, journal_path.exists(), marker.exists()), ([False], True, False))
+        # Its outputs are looked up, and not every output held against every such job.
+        with mock.patch.object(archive, "is_output_of", wraps=archive.is_output_of) as asked:
+            code, receipt, errors = run(self.argv(*self.APPLY))
+        self.assertNotIn({job}, [call.args[1] for call in asked.call_args_list])
+        self.assertEqual((code, receipt["spool"]["files"]), (0, 4), errors)
+        self.assertFalse(journal_path.exists() or marker.exists())
+        self.assertTrue(gate.exists())
+        self.assertEqual((self.batch / "spool/0" / marker.name).read_text(), note)
+
     def test_a_stale_partial_link_never_writes_through_to_the_source(self):
         source = self.handoff / "jobs" / job_id(1) / "page"
         target = self.batch / "bridge/jobs" / job_id(1) / "page"

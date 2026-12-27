@@ -221,6 +221,66 @@ pub(crate) fn settle_exact_only(project: &Path, record: &crate::Record) -> anyho
         record.settles_exact_only()?,
         "job {id} is not an exact-only job off the work queues; it is not settled"
     );
+    settle_unsent(project, record, EXACT_ONLY_NOTE)
+}
+
+/// [`settle_exact_only`] for a job off the work queues that the server's checks refuse for a
+/// lasting `reason` and the controller gave up (`gate::give_up`).
+pub(crate) fn settle_refused(
+    project: &Path,
+    record: &crate::Record,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    ensure!(
+        record.settles_unsent(),
+        "job {} is a retry or came off no work queue; it is not settled",
+        record.job.id
+    );
+    ensure!(
+        !record.was_bundled(),
+        "job {} had a workunit in a bundle; it is not settled",
+        record.job.id
+    );
+    let stamp = &record.stamp;
+    let note = format!("{REFUSED_NOTE}{reason}{REFUSED_STAMP}{stamp}{REFUSED_END}");
+    settle_unsent(project, record, &note)
+}
+
+/// The text of the `_no_output_files` marker of a job that was given up ([`settle_refused`]),
+/// around the reason of the last refusal. The journal's error comes from it
+/// ([`refusal_reason`]), and `archive_history.py` knows the marker by its start.
+const REFUSED_NOTE: &str =
+    "written by usnm-boinc on the server: its job checks refused the job every time, last because ";
+const REFUSED_STAMP: &str = "; reservation ";
+const REFUSED_END: &str = "; settled as failed without a workunit\n";
+
+/// Why the server's checks refused a job, from the text of its `_no_output_files` marker. None
+/// for the marker of a job that had a workunit, or of an exact-only one.
+pub(crate) fn refusal_reason(marker: &[u8]) -> Option<String> {
+    Some(refusal(marker)?.0.replace(char::is_control, " "))
+}
+
+/// The reason in the marker of a job that was given up, and the stamp of the reservation that was
+/// refused.
+fn refusal(marker: &[u8]) -> Option<(&str, Option<&str>)> {
+    let text = std::str::from_utf8(marker)
+        .ok()?
+        .strip_prefix(REFUSED_NOTE)?;
+    let text = text.strip_suffix(REFUSED_END).unwrap_or(text);
+    Some(match text.rsplit_once(REFUSED_STAMP) {
+        Some((reason, stamp)) => (reason, Some(stamp)),
+        None => (text, None),
+    })
+}
+
+/// Whether the marker is of a job that was given up under another reservation than `record`'s. A
+/// page reserved again can get the same job id, while the server still has the old marker.
+pub(crate) fn refused_before(marker: &[u8], record: &crate::Record) -> bool {
+    refusal(marker).is_some_and(|(_, stamp)| stamp.is_some_and(|s| s != record.stamp))
+}
+
+fn settle_unsent(project: &Path, record: &crate::Record, note: &str) -> anyhow::Result<bool> {
+    let id = &record.job.id;
     ensure!(
         record.stage == Stage::Reserved && record.bundle.is_none(),
         "job {id} is not a reserved page out of any bundle"
@@ -237,7 +297,7 @@ pub(crate) fn settle_exact_only(project: &Path, record: &crate::Record) -> anyho
     if marker.try_exists()? {
         return Ok(false);
     }
-    crate::atomic(&marker, EXACT_ONLY_NOTE.as_bytes())?;
+    crate::atomic(&marker, note.as_bytes())?;
     Ok(true)
 }
 
@@ -901,6 +961,138 @@ mod tests {
         for id in [&alone, &requeued, &more] {
             collected_as_no_output(&s, &spool, id).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_page_that_is_given_up_goes_as_a_unit_without_output() {
+        use crate::gate::{give_up, refuse, Mode, Settings};
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        std::fs::create_dir_all(s.project.join("results")).unwrap();
+        let spool = s.project.join("results/0");
+        let marker = |id: &str| spool.join(format!("usnm_{id}_no_output_files"));
+        let on = Settings {
+            untested: Mode::On,
+            ..Settings::OFF
+        };
+        // Jobs off a work queue, as the refill worker's are.
+        for id in [&ids[0], &ids[2]] {
+            let mut r = load(&s.root, id).unwrap();
+            r.ledger = Some(crate::LedgerRow::from_queued(&r.queued().unwrap()));
+            save(&s.root, &r).unwrap();
+        }
+        // A job no check refused is left alone.
+        give_up(&s.root, &s.project, &ids[0]).unwrap();
+        assert!(!spool.exists());
+        let record = load(&s.root, &ids[0]).unwrap();
+        assert!(refuse(&s.root, &record, Some(999), false, on).unwrap());
+        // Twice, as after a run that stopped before its caller wrote it down.
+        for _ in 0..2 {
+            give_up(&s.root, &s.project, &ids[0]).unwrap();
+            let note = std::fs::read_to_string(marker(&ids[0])).unwrap();
+            assert!(note.contains("worker 999"), "{note}");
+            assert_eq!(load(&s.root, &ids[0]).unwrap().stage, Stage::Reserved);
+        }
+        // No submit takes it any more, even one the checks would let through.
+        assert!(refuse(&s.root, &record, Some(106), false, Settings::OFF).unwrap());
+        // Its journal, and so its dead letter, has the reason, and no engine is said to have failed.
+        for _ in 0..2 {
+            collected_as_no_output(&s, &spool, &ids[0]).await;
+            let error = load(&s.root, &ids[0]).unwrap().error.unwrap();
+            assert!(
+                error.starts_with("refused by the server's job checks")
+                    && error.contains("worker 999"),
+                "{error}"
+            );
+            assert!(error.chars().count() <= usnm_ocr_contract::message::MAX_ERROR_CHARS);
+        }
+        // A later reservation under the same id does not get that marker as its own result.
+        let failed = load(&s.root, &ids[0]).unwrap();
+        let mut again = failed.clone();
+        (again.stage, again.error, again.terminal) = (Stage::Reserved, None, None);
+        again.stamp = "a later reservation".to_owned();
+        save(&s.root, &again).unwrap();
+        let note = std::fs::read(marker(&ids[0])).unwrap();
+        assert!(super::refused_before(&note, &again) && !super::refused_before(&note, &failed));
+        let store = usnm_store::open(s.project.join("curated").to_str().unwrap()).unwrap();
+        let error = crate::collect(&s.root, &spool, &ids[0], store.as_ref(), store.as_ref());
+        let error = error.await.unwrap_err().to_string();
+        assert!(error.contains("an earlier reservation"), "{error}");
+        assert_eq!(load(&s.root, &ids[0]).unwrap().stage, Stage::Reserved);
+        save(&s.root, &failed).unwrap();
+        let out = usnm_store::open(s.project.join("out").to_str().unwrap()).unwrap();
+        let no_row = s.project.join("no-row");
+        let put = crate::failed_result::put(out.as_ref(), &spool, &ids[0], &no_row).await;
+        assert!(!put.unwrap());
+        // One its plan could not dead-letter stays reserved, and so does one that went out.
+        let mut cohort = load(&s.root, &ids[1]).unwrap();
+        cohort.ledger = None;
+        let mut sent = load(&s.root, &ids[2]).unwrap();
+        for record in [&cohort, &sent] {
+            save(&s.root, record).unwrap();
+            assert!(refuse(&s.root, record, Some(999), false, on).unwrap());
+        }
+        sent.stage = Stage::Submitted;
+        save(&s.root, &sent).unwrap();
+        for id in &ids[1..] {
+            give_up(&s.root, &s.project, id).unwrap();
+            assert!(!marker(id).exists());
+        }
+        // Nor one that was taken out of a bundle, as the bundle's workunit was made.
+        sent.stage = Stage::Reserved;
+        for left_for_good in [true, false] {
+            let bundle = Some("b".repeat(64));
+            (sent.unbundled, sent.left_bundle) = match left_for_good {
+                true => (bundle, None),
+                false => (None, bundle),
+            };
+            save(&s.root, &sent).unwrap();
+            assert!(refuse(&s.root, &sent, Some(999), false, on).unwrap());
+            give_up(&s.root, &s.project, &ids[2]).unwrap();
+            assert!(!crate::gate::given_up(&s.root, &sent).unwrap());
+            assert!(super::settle_refused(&s.project, &sent, "no reason").is_err());
+            assert!(!marker(&ids[2]).exists());
+        }
+    }
+
+    /// The archive leaves the refusal where it is, and the job id says nothing of when the page
+    /// was reserved.
+    #[tokio::test]
+    async fn a_page_reserved_again_is_not_refused_by_its_old_refusal() {
+        use crate::gate::{give_up, given_up, is_refused, refuse, refused, Mode, Settings};
+        let (s, ids) = Server::new(&[1]);
+        let id = &ids[0];
+        std::fs::create_dir_all(s.project.join("results")).unwrap();
+        let marker = s
+            .project
+            .join(format!("results/0/usnm_{id}_no_output_files"));
+        let on = Settings {
+            untested: Mode::On,
+            ..Settings::OFF
+        };
+        let mut record = load(&s.root, id).unwrap();
+        record.ledger = Some(crate::LedgerRow::from_queued(&record.queued().unwrap()));
+        save(&s.root, &record).unwrap();
+        assert!(refuse(&s.root, &record, Some(999), false, on).unwrap());
+        give_up(&s.root, &s.project, id).unwrap();
+        assert!(given_up(&s.root, &record).unwrap() && is_refused(&s.root, &record).unwrap());
+        assert_eq!(refused(&s.root).unwrap().len(), 1);
+        // The archive took its record and its marker, and the page came again.
+        std::fs::remove_file(&marker).unwrap();
+        record.stamp = "20991231T000000000000Z".into();
+        save(&s.root, &record).unwrap();
+        assert!(!given_up(&s.root, &record).unwrap() && !is_refused(&s.root, &record).unwrap());
+        assert!(refused(&s.root).unwrap().is_empty());
+        give_up(&s.root, &s.project, id).unwrap();
+        assert!(!marker.exists());
+        // A refusal of its own counts, and it is not given up yet.
+        assert!(refuse(&s.root, &record, Some(999), false, on).unwrap());
+        assert!(is_refused(&s.root, &record).unwrap() && !given_up(&s.root, &record).unwrap());
+        // It goes out once the checks let it.
+        crate::submit::submit(&s.root, &s.project, id)
+            .await
+            .unwrap();
+        assert_eq!(s.calls().len(), 1);
+        assert_eq!(load(&s.root, id).unwrap().stage, Stage::Submitted);
     }
 
     #[tokio::test]

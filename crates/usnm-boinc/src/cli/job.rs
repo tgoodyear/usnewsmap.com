@@ -343,6 +343,10 @@ pub struct SubmitArgs {
     /// deprecated): a native unit is pinned to the newest of them that packages its build.
     #[arg(long, value_delimiter = ',')]
     native_versions: Vec<u32>,
+    /// If the server's checks refuse the job for a reason that lasts, settle it as failed
+    /// instead of keeping it reserved (docs/boinc/server/job-gate.md).
+    #[arg(long, conflicts_with = "target_host")]
+    give_up_refused: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -368,6 +372,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         app,
         trust,
         native_versions,
+        give_up_refused,
     } = args;
     if app == SubmitApp::UsnmOcrNative {
         anyhow::ensure!(
@@ -486,6 +491,9 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         target_host,
     )
     .await?;
+    if give_up_refused {
+        crate::gate::give_up(&root, &project, &job)?;
+    }
     Ok(())
 }
 

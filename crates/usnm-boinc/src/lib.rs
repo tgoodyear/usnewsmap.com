@@ -578,7 +578,18 @@ impl Record {
     /// would stop its plan's tick, and not a retry: every child has a ledger row, even one of a
     /// cohort, so its ledger says nothing about its plan. Their submit fails instead.
     pub fn settles_exact_only(&self) -> anyhow::Result<bool> {
-        Ok(self.retry.is_none() && self.ledger.is_some() && self.job.exact_only()?)
+        Ok(self.settles_unsent() && self.job.exact_only()?)
+    }
+
+    /// Whether the plan can dead-letter this job when it fails without a workunit
+    /// ([`Self::settles_exact_only`]).
+    pub(crate) fn settles_unsent(&self) -> bool {
+        self.retry.is_none() && self.ledger.is_some()
+    }
+
+    /// Whether the job was taken out of a bundle, whose workunit was made and may have results.
+    pub(crate) fn was_bundled(&self) -> bool {
+        self.unbundled.is_some() || self.left_bundle.is_some()
     }
 
     pub fn queued(&self) -> anyhow::Result<Queued> {
@@ -2181,6 +2192,19 @@ fn terminal_mask(marker: Option<&[u8]>) -> Option<u32> {
         .and_then(|s| u32::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok())
 }
 
+/// Why a job without an `_error` marker failed, from its `_no_output_files` marker `note`: a job
+/// that the server's checks refused for good never had a workunit, and the reason says so. At most
+/// a dead letter's length.
+pub fn no_output_reason(note: &[u8], timeout_secs: u32) -> String {
+    match bundle::spool::refusal_reason(note) {
+        Some(reason) => format!("refused by the server's job checks, no workunit made: {reason}")
+            .chars()
+            .take(usnm_ocr_contract::message::MAX_ERROR_CHARS)
+            .collect(),
+        None => terminal_reason(None, timeout_secs),
+    }
+}
+
 pub fn terminal_reason(marker: Option<&[u8]>, timeout_secs: u32) -> String {
     let Some(mask) = terminal_mask(marker) else {
         return if marker.is_some() {
@@ -2342,16 +2366,24 @@ pub(crate) async fn collect_with(
     } else {
         None
     };
-    if marker.is_some()
-        || spool
-            .join(format!("{workunit}_no_output_files"))
-            .try_exists()?
-    {
+    let no_output = spool.join(format!("{workunit}_no_output_files"));
+    if marker.is_some() || no_output.try_exists()? {
         let _lock = Lock::take(root)?;
         let mut record = load(root, id)?;
         ensure!(record.stage != Stage::Published, "already published");
         let terminal = TerminalFailure::from_marker(marker.as_deref());
-        let error = terminal_reason(marker.as_deref(), job.engine.timeout_secs);
+        let error = match &marker {
+            Some(_) => terminal_reason(marker.as_deref(), job.engine.timeout_secs),
+            None => {
+                let note =
+                    read(&no_output, boinc::MAX_JSON).context("reading the no-output marker")?;
+                ensure!(
+                    !bundle::spool::refused_before(&note, &record),
+                    "the marker is of an earlier reservation of the job, which was given up"
+                );
+                no_output_reason(&note, job.engine.timeout_secs)
+            }
+        };
         ensure!(
             record
                 .terminal

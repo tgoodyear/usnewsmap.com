@@ -43,9 +43,17 @@ The kinds are `page`, `page-score` (a score whose exact and legacy readings give
 A refused job:
 
 - has no workunit, and stays `reserved`, so nothing is lost and the page keeps its place;
-- is written to `gate/refused/<job id>.json` under the hand-off root, with its build, worker version, kind and reason;
+- is written to `gate/refused/<job id>.json` under the hand-off root, with its build, worker version, kind and reason, and the reservation it is of (the record's `stamp`);
 - is reported on the submit's stderr with the reason, and as `refused <job id>` on its stdout. The step still succeeds, so the rest of the plan's jobs go on;
 - is tried again by a later submit of its plan: the inventory reports when it was refused (`refused_at`), and a tick takes such jobs after all others, the one refused longest ago first, so they do not hold up the rest. Once the list covers its kind, or the setting is off, it is sent and its file is removed.
+
+Some reasons last: trying again can't change them (`refused_lasting`, `refused_stamp` and `refused_reason` in the inventory, `refused-lasting <job id> <when> <stamp> <reason>` on the submit's stdout). A submit with `GIVE_UP_REFUSED=1` settles such a job as failed instead of leaving it `reserved`, and prints `given-up <job id>`. The job's record on the server stays `reserved`: the marker among its results and `given_up` in its refusal file say that it is settled. The next collect finds it as it finds any failed job. Only the refill worker sets that, on a job's last try; see [its design](controller-workers-design.md). The result it writes names the reservation it is of (the record's `stamp`). No submit takes a job that was given up, and that includes native and cloud submits. If the page is reserved again under the same job id, the new job is neither sent nor collected as the old one's failure: it stays `reserved` until the old result is moved away. The archive has no route for failed jobs yet (issue #2725), so that is done by hand.
+
+Three kinds of job are never given up: a retry, a job that came off no work queue, and a job that was taken out of a bundle, because the bundle had a workunit.
+
+A submit prints `taken <job id>` for each job that got its workunit. These lines and the refusals are in the order in which the host handled the jobs, so the refill worker can tell which refusals came after the last job taken.
+
+The archive leaves `gate/refused/<job id>.json` where it is. It then counts for nothing: a page that is reserved again can get the same job id, but its record has another `stamp`. The next submit of the new job writes the file anew, or removes it when the job passes.
 
 A refused job still counts as pending for its plan, so many of them slow the plan's refill. List them with:
 
@@ -139,5 +147,5 @@ Afterwards the collect step finds the cancelled units as it finds any other:
 ## What is not here
 
 - **The worker's own acceptance check** (the rest of check 2) and **ending a job on its second refusal** (check 5) both need a new worker release. Until version 106 is retired, the refusals above cover the known mismatch and untested kinds, and do not prove that a worker accepts a given job.
-- **An alert** on the first refused job or a stopped pairing. Both are in the submit log and the `gate` step only.
+- **An alert** on the first refused job or a stopped pairing. With the tick, both are in the submit log and the `gate` step only. The refill worker logs `boinc_refill_refused` and `boinc_refill_paused`, and its report has the counts, but no alert reads them yet.
 - Native units (`usnm_ocr_native`), the cloud submit path, and the gold and spot-check replays are not checked: the CI set does not cover their workers.

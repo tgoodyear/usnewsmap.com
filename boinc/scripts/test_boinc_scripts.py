@@ -3253,6 +3253,12 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         r = run(BUNDLE_APP_VERSION="1;2")
         self.assertIn("BUNDLE_APP_VERSION is a usnm_ocr version_num", r.stderr)
         self.assertEqual(self.calls(), [])
+        # A controller gives a refused job up; not one that goes to a host of its own.
+        self.assertIn(" --give-up-refused", (run(GIVE_UP_REFUSED="1"), self.calls()[0])[1])
+        for extra in ({"GIVE_UP_REFUSED": "yes"}, {"GIVE_UP_REFUSED": "1", "NATIVE_TARGET_HOST": "13"}):
+            r = run(**extra)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(self.calls(), [])
         r = run(NATIVE_TARGET_HOST="13")
         self.assertEqual(r.returncode, 1)
         self.assertIn("needs the trust list", r.stderr)

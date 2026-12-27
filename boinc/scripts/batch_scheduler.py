@@ -4902,6 +4902,15 @@ def rebuilt_failed_first_attempt(record, remote):
             and bool(remote.get("spool")))
 
 
+def given_up_before(record, remote):
+    """The server settled an earlier reservation under this job id as failed (GIVE_UP_REFUSED,
+    docs/boinc/server/job-gate.md), and its entry is still there. That marker is not this record's
+    result. The job is neither collected nor submitted until the archive removes the entry."""
+    return (record["stage"] == "reserved" and bool(remote) and remote.get("stage") == "reserved"
+            and remote.get("spool_failed") is True and bool(remote.get("refused_stamp"))
+            and bool(record.get("stamp")) and remote["refused_stamp"] != record["stamp"])
+
+
 def archived_published_run(archive, job_id):
     """The archive batch that holds a published run of `job_id`, or None (#2340 follow-up).
 
@@ -6674,7 +6683,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 and (job.get("spool") is None or isinstance(job["spool"], str))
                 and ("spool_failed" not in job
                      or (job["spool_failed"] is True and isinstance(job.get("spool"), str)))
-                and isinstance(job.get("refused_at", ""), str),
+                and isinstance(job.get("refused_at", ""), str)
+                and isinstance(job.get("refused_stamp", ""), str),
                 "invalid server job record")
     warn_near_cap("bridge_journals", len(server), MAX_JOBS, now)
     # Bundles whose journals are gone count as rows but add no pages, so warn on the larger.
@@ -7031,6 +7041,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             continue  # its scope is held (#835): collected again only by hand, once lifted
         if job_id in kept_out:
             continue  # a cross-build spot pair is out of its limits: not imported until settled
+        if given_up_before(record, remote):
+            continue
         if record["stage"] != "published" and remote and remote["spool"] and not collect_worker:
             if len(to_collect) >= collect_limit:
                 collect_truncated = True  # the rest is backlog, for the next tick
@@ -7538,7 +7550,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                       and not kept_by_policy(record)
                       and record["job"]["id"] not in existing_jobs
                       and record["job"]["id"] not in submitted_jobs
-                      and server.get(record["job"]["id"], {}).get("stage") in (None, "reserved")}
+                      and server.get(record["job"]["id"], {}).get("stage") in (None, "reserved")
+                      and not given_up_before(record, server.get(record["job"]["id"]))}
         backlog = sum(not settled(record) and
                       record["job"]["id"] not in pending_jobs | candidates for record in records)
         # Selected pages that still need a job. One that can't get it until its held message is
@@ -7570,6 +7583,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if not record.get("retry") and record["stage"] == "reserved" and \
                     not settled(record) and job_id not in submitted_jobs and \
                     server.get(job_id, {}).get("stage") in (None, "reserved") and \
+                    not given_up_before(record, server.get(job_id)) and \
                     (native or len(to_submit) < submit_limit):
                 if not native:
                     require(job_id not in existing_jobs,

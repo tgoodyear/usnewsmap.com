@@ -13,7 +13,7 @@ use usnm_controller::db::Db;
 use usnm_controller::host::Commands;
 use usnm_controller::lease::{self, Taken};
 use usnm_controller::ledger::{self, Mode};
-use usnm_controller::refill::{self, Live, Step};
+use usnm_controller::refill::{self, Live, Refusals, Step};
 use usnm_controller::report;
 use usnm_controller::restore::{self, Input};
 use usnm_controller::scheduler;
@@ -199,9 +199,11 @@ async fn refill(worker: &Worker, shadow: bool, settle: bool) -> anyhow::Result<(
     let stopping = Cell::new(false);
     let bell = tokio::sync::Notify::new();
     let runner = |refill: &Refill| Commands::new(refill.repo.clone());
+    let refusals = Refusals::default();
     let live = Live {
         runner: &runner,
         stopping: &stopping,
+        refusals: &refusals,
     };
     let work = async {
         if settle {

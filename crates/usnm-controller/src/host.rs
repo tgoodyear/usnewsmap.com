@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{ensure, Context};
+use anyhow::{bail, ensure, Context};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::rules::{self, hex64, stop, Inventory, Journals};
 use crate::settings::Settings;
+use crate::store::Refusal;
 
 /// The lock record's length, and how long before its end no step may start any more.
 const LOCK_TTL: Duration = Duration::from_secs(300);
@@ -168,34 +169,86 @@ pub fn tail(text: &str) -> &str {
 fn nothing_ran(stderr: &str) -> bool {
     stderr.contains("error: another bridge step still holds the lock after ")
         || stderr.contains("error: another bridge step is running on this host")
+        || stderr.contains(NO_GIVE_UP)
         || stderr
             .lines()
             .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
 }
 
-/// The jobs of a submit step that got no workunit.
+/// What an older `onprem-step.sh` says of the variable, before it runs anything.
+const NO_GIVE_UP: &str = "GIVE_UP_REFUSED is not a controller bridge-step input";
+
+#[derive(Debug)]
+struct NoGiveUp;
+
+impl std::fmt::Display for NoGiveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NO_GIVE_UP)
+    }
+}
+
+impl std::error::Error for NoGiveUp {}
+
+/// What a submit step said of its jobs, above all of those that got no workunit.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct NotSent {
     /// `refused <job id>`: the host's checks refused them. They may be submitted again.
     pub refused: Vec<String>,
     /// `exact-only <job id>`: the host settled them as failed, for the tick to collect.
     pub settled: Vec<String>,
+    /// `refused-lasting <job id> <when> <stamp> <reason>`: those of `refused` that the checks
+    /// refuse again. An older image has no such line.
+    pub lasting: Vec<Refusal>,
+    /// `given-up <job id>`: those of `refused` that the host settled as failed.
+    pub given_up: Vec<String>,
+    /// `taken <job id>`: a job that got its workunit. How many of `lasting` the host had refused
+    /// by the last such line, or None without one. An older image has none.
+    pub before_taken: Option<usize>,
 }
 
 impl NotSent {
+    /// Whether any of the `asked` jobs went out, and those refused for good after the last one
+    /// that did, in the order of the host's checks: it takes a step's single pages before its
+    /// bundles. When the host does not say which it took, a step with such a job has no row.
+    pub fn in_a_row(&self, asked: &[String]) -> (bool, &[Refusal]) {
+        if let Some(before) = self.before_taken {
+            return (true, &self.lasting[before..]);
+        }
+        let taken = |id| !self.refused.contains(id) && !self.settled.contains(id);
+        match asked.iter().any(taken) {
+            true => (true, &[]),
+            false => (false, &self.lasting),
+        }
+    }
+
     /// One job on a line.
     fn parse(said: &str) -> Self {
-        let of = |what: &str| {
-            said.lines()
-                .filter_map(|line| line.trim().strip_prefix(what))
-                .filter(|id| hex64(id))
-                .map(str::to_owned)
-                .collect()
-        };
-        Self {
-            refused: of("refused "),
-            settled: of("exact-only "),
+        let mut not_sent = Self::default();
+        for line in said.lines() {
+            let Some((what, rest)) = line.trim().split_once(' ') else {
+                continue;
+            };
+            let mut words = rest.splitn(4, ' ').map(str::to_owned);
+            let Some(job) = words.next().filter(|id| hex64(id)) else {
+                continue;
+            };
+            match (what, words.next(), words.next(), words.next()) {
+                ("refused", None, ..) => not_sent.refused.push(job),
+                ("exact-only", None, ..) => not_sent.settled.push(job),
+                ("given-up", None, ..) => not_sent.given_up.push(job),
+                ("taken", None, ..) => not_sent.before_taken = Some(not_sent.lasting.len()),
+                ("refused-lasting", Some(at), Some(stamp), Some(reason)) => {
+                    not_sent.lasting.push(Refusal {
+                        job,
+                        at,
+                        stamp,
+                        reason,
+                    });
+                }
+                _ => {}
+            }
         }
+        not_sent
     }
 }
 
@@ -404,6 +457,9 @@ impl<'a, R: Runner> Host<'a, R> {
                 stderr = tail(&done.stderr),
                 "a step on the BOINC host failed"
             );
+            if done.stderr.contains(NO_GIVE_UP) {
+                bail!(NoGiveUp);
+            }
             anyhow::bail!("{target}/{step} failed");
         }
         Ok(done.stdout)
@@ -611,15 +667,32 @@ impl<'a, R: Runner> Host<'a, R> {
                 ("BUNDLE_APP_VERSION", pin.to_string()),
             ]
         } else {
-            // Pages alone of a plan that sends bundles are pinned to the bundles' version too.
-            let mut vars = vec![("JOB_IDS", units.concat().join(","))];
-            if let Some(pin) = pin.filter(|_| self.settings.controller.sends_bundles()) {
-                vars.push(("BUNDLE_APP_VERSION", pin.to_string()));
-            }
-            vars
+            self.alone(&units.concat())
         };
         let said = self.step("bridge", "submit-remote", &vars).await?;
         Ok(NotSent::parse(&said))
+    }
+
+    /// Submits each of these jobs alone, and has the host settle those as failed that its checks
+    /// refuse again for a lasting reason. None when the host can't yet: then nothing ran.
+    pub async fn submit_or_give_up(&self, jobs: &[String]) -> anyhow::Result<Option<NotSent>> {
+        let mut vars = self.alone(jobs);
+        vars.push(("GIVE_UP_REFUSED", "1".into()));
+        match self.step("bridge", "submit-remote", &vars).await {
+            Ok(said) => Ok(Some(NotSent::parse(&said))),
+            Err(error) if error.is::<NoGiveUp>() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Pages alone of a plan that sends bundles are pinned to the bundles' version too.
+    fn alone(&self, jobs: &[String]) -> Vec<(&'static str, String)> {
+        let c = &self.settings.controller;
+        let mut vars = vec![("JOB_IDS", jobs.join(","))];
+        if let Some(pin) = c.bundle_app_version.filter(|_| c.sends_bundles()) {
+            vars.push(("BUNDLE_APP_VERSION", pin.to_string()));
+        }
+        vars
     }
 
     /// Copies these jobs' results (job, spool) from the BOINC host to the hand-off store.
@@ -740,13 +813,59 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
     #[test]
     fn a_submit_names_the_jobs_without_a_workunit() {
         let [a, b, c] = ["a", "b", "c"].map(|x| x.repeat(64));
-        let said = format!("submitted {a}\nrefused {b}\nrefused something else\nexact-only {c}\n");
+        let said = format!(
+            "submitted {a}\nrefused {b}\nrefused something else\nexact-only {c}\n\
+             refused-lasting {b} 2026-12-26T01:00:00Z s1 worker 9 is unknown\n\
+             refused-lasting {b}\ngiven-up {b}\n"
+        );
         let expected = NotSent {
-            refused: vec![b],
+            refused: vec![b.clone()],
+            lasting: vec![Refusal {
+                job: b.clone(),
+                at: "2026-12-26T01:00:00Z".into(),
+                stamp: "s1".into(),
+                reason: "worker 9 is unknown".into(),
+            }],
+            given_up: vec![b],
             settled: vec![c],
+            before_taken: None,
         };
         assert_eq!(NotSent::parse(&said), expected);
         assert_eq!(NotSent::parse(""), NotSent::default());
+    }
+
+    #[test]
+    fn a_job_that_goes_out_ends_only_the_refusals_before_it() {
+        let asked: Vec<String> = (0..100).map(|n| format!("{n:064x}")).collect();
+        let said = |taken: usize, line: &str| -> String {
+            let one = |(n, id): (usize, &String)| match n == taken {
+                true => line.replace("ID", id),
+                false => format!("refused {id}\nrefused-lasting {id} now s1 worker 9 is unknown\n"),
+            };
+            asked.iter().enumerate().map(one).collect()
+        };
+        let row = |said: &str| {
+            let not_sent = NotSent::parse(said);
+            let (any, row) = not_sent.in_a_row(&asked);
+            (any, row.len())
+        };
+        let rows = [0, 40, 99].map(|taken| row(&said(taken, "taken ID\n")));
+        assert_eq!(rows, [(true, 99), (true, 59), (true, 0)]);
+        // The order is the host's and not the one asked for: single pages go before bundles.
+        let first = format!("taken {}\n{}", asked[99], said(99, ""));
+        assert_eq!(row(&first), (true, 99));
+        // An older image doesn't say which jobs went out.
+        assert_eq!(row(&said(40, "")), (true, 0));
+        // One refused for a reason that can change, or settled by the host, is neither.
+        let [a, b, c] = [0, 1, 2].map(|n| &asked[n]);
+        let said =
+            format!("refused {a}\nrefused-lasting {a} now s1 x\nrefused {b}\nexact-only {c}");
+        let not_sent = NotSent::parse(&said);
+        assert_eq!(
+            not_sent.in_a_row(&asked[..3]),
+            (false, &not_sent.lasting[..])
+        );
+        assert_eq!(not_sent.lasting[0].job, *a);
     }
 
     /// One lost record stops the steps of both.
@@ -768,6 +887,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
             "x\nerror: another bridge step still holds the lock after 90s\n",
             "error: another bridge step is running on this host; try again",
             "error: the controller lock is not this controller's; export not run\n",
+            "error: GIVE_UP_REFUSED is not a controller bridge-step input; nothing run",
         ] {
             assert!(nothing_ran(text), "{text}");
         }
