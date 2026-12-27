@@ -3678,6 +3678,10 @@ mod queue_feed {
     /// `ocr-sync` answers page `DOC` with an import, after its message was claimed.
     async fn answer_first_page(f: &Fed) {
         let at = f.queued.queued_at + chrono::Duration::minutes(1);
+        write_answer(f.fx.stores.curated.as_ref(), at).await;
+    }
+
+    async fn write_answer(curated: &dyn ObjectStore, at: chrono::DateTime<Utc>) {
         let imported = ledger::Outcome {
             doc_id: DOC.into(),
             outcome: ledger::IMPORTED.into(),
@@ -3688,7 +3692,7 @@ mod queue_feed {
             run: "pass".into(),
             message_sha256: None,
         };
-        ledger::write_outcomes(f.fx.stores.curated.as_ref(), &[imported], at, "pass")
+        ledger::write_outcomes(curated, &[imported], at, "pass")
             .await
             .unwrap();
     }
@@ -3758,10 +3762,88 @@ mod queue_feed {
         assert_eq!(export(reserved).await.unwrap(), ids);
     }
 
-    /// A job prepared for the page's earlier queued row is not covered by the check of the row
-    /// its new claim carries: the export refuses it, and reserves nothing.
+    /// The curated store, with page `DOC` answered between an export's first look at the ledger
+    /// and its second: when the ledger's outcomes are listed a second time.
+    #[derive(Debug)]
+    struct AnsweredBetween {
+        inner: Arc<dyn ObjectStore>,
+        listed: std::sync::atomic::AtomicUsize,
+        at: chrono::DateTime<Utc>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for AnsweredBetween {
+        async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+            self.inner.get(path).await
+        }
+        async fn put_new(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<bool, usnm_store::StoreError> {
+            self.inner.put_new(path, body, content_type).await
+        }
+        async fn put(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<(), usnm_store::StoreError> {
+            self.inner.put(path, body, content_type).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+            if prefix.contains("outcome")
+                && self
+                    .listed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 1
+            {
+                write_answer(self.inner.as_ref(), self.at).await;
+            }
+            self.inner.list(prefix).await
+        }
+    }
+
     #[tokio::test]
-    async fn export_refuses_a_job_prepared_for_an_earlier_queued_row() {
+    async fn export_drops_a_job_whose_page_is_answered_while_the_jobs_are_built() {
+        let mut f = fed(true).await;
+        let other = second_batch_page(&f).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        let batches = f.fx.tmp.path().join("page-batches.txt");
+        std::fs::write(&batches, format!("{PAGE} test_pilot\n{other} test_other\n")).unwrap();
+        std::fs::write(&f.fx.options.pages, format!("{PAGE}\n{other}\n")).unwrap();
+        f.fx.options.claims = Some(claims);
+        f.fx.options.page_batches = Some(batches);
+        f.fx.options.batch = String::new();
+        let curated = AnsweredBetween {
+            inner: f.fx.stores.curated.clone(),
+            listed: Default::default(),
+            at: f.queued.queued_at + chrono::Duration::minutes(1),
+        };
+        let ids = usnm_boinc::export(
+            &f.fx.options,
+            &f.fx.state,
+            &curated,
+            f.fx.stores.reference.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(curated.listed.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert_eq!(ids.len(), 1);
+        let record = usnm_boinc::load(&f.fx.options.root, &ids[0]).unwrap();
+        assert_eq!(record.job.message.page, other);
+        assert_eq!(record.stage, Stage::Reserved);
+        // The answered page's job was built, and is gone again.
+        let jobs = std::fs::read_dir(f.fx.options.root.join("jobs")).unwrap();
+        assert_eq!(jobs.count(), 1);
+    }
+
+    /// A job prepared for the page's earlier queued row is not covered by the check of the row
+    /// its new claim carries: the export passes it over, and it stays prepared.
+    #[tokio::test]
+    async fn export_leaves_a_job_prepared_for_an_earlier_queued_row_prepared() {
         let mut f = fed(true).await;
         let claims = f.fx.tmp.path().join("claims");
         pull(&f, &claims, Duration::from_secs(3600)).await;
@@ -3805,16 +3887,15 @@ mod queue_feed {
         let report = pull(&f, &claims, Duration::from_secs(3600)).await;
         assert_eq!(report.claims.len(), 1);
         f.fx.options.claims = Some(claims);
-        let err = usnm_boinc::export(
+        let exported = usnm_boinc::export(
             &f.fx.options,
             &f.fx.state,
             f.fx.stores.curated.as_ref(),
             f.fx.stores.reference.as_ref(),
         )
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("no longer outstanding"), "{err}");
+        .unwrap();
+        assert!(exported.is_empty());
         let record = usnm_boinc::load(&f.fx.options.root, &ids[0]).unwrap();
         assert_eq!(record.stage, Stage::Prepared);
     }
