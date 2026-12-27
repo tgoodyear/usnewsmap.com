@@ -1,6 +1,8 @@
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -234,6 +236,45 @@ class PushKeepPage(unittest.TestCase):
         self.assertTrue((stage / "keep").is_dir())
         self.assertTrue((self.tmp / "elsewhere/old.jp2").exists(), "a symbolic link is not followed")
         self.assertLess(time.time() - (stage / ".stage-scans.pruned").stat().st_mtime, 600)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads and deletes in any directory")
+    def test_prune_only_goes_on_past_a_failure_and_reports_it(self):
+        stage = self.tmp / "stage"
+        old = [stage / f"keep/nbu_{b}/sn1/1.jp2" for b in "abc"]
+        for f in old:
+            f.parent.mkdir(parents=True)
+            f.write_bytes(b"x")
+            os.utime(f, (time.time() - 5 * 86400,) * 2)
+        old[1].parent.chmod(0o555)  # its file cannot be deleted
+        self.addCleanup(old[1].parent.chmod, 0o755)
+        r = self.prune_only(stage)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pruned 2", r.stderr)
+        self.assertIn("warning: the prune failed at 1 places", r.stderr)
+        self.assertEqual([f.exists() for f in old], [False, True, False])
+        self.assertFalse((stage / ".stage-scans.pruned").exists())
+
+    def test_prune_only_takes_the_lock_for_one_line_box_page_at_a_time(self):
+        stage = self.tmp / "stage"
+        for page in range(3):
+            f = stage / f"line-boxes/ghn/p{page}/boxes.jsonl"
+            f.parent.mkdir(parents=True)
+            f.write_bytes(b"x")
+            os.utime(f, (time.time() - (5 if page else 3) * 86400,) * 2)
+        spec = importlib.util.spec_from_file_location("stage_scans", STAGE_SCANS)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        seen = []
+
+        @contextlib.contextmanager
+        def locked():
+            before = {p.name for p in (stage / "line-boxes/ghn").iterdir()}
+            yield
+            seen.append(len(before - {p.name for p in (stage / "line-boxes/ghn").iterdir()}))
+
+        self.assertEqual(module.Stage(str(stage)).prune(time.time(), locked), (2, True))
+        self.assertEqual(sorted(seen), [0, 0, 1, 1])
+        self.assertTrue((stage / "line-boxes/ghn/p0/boxes.jsonl").exists())
 
     def test_prune_only_waits_for_the_lock(self):
         stage = self.tmp / "stage"

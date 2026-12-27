@@ -53,7 +53,7 @@ WRITERS = 8
 PRUNE_AFTER = 4 * 86400
 # How old the last prune is before a push does one itself: the timer has stopped, or never ran.
 PUSH_PRUNES_AFTER = 6 * 3600
-# Between two directories of a --prune-only run the lock is free this long, for a waiting push.
+# The longest the lock stays free between two directories of a --prune-only run, for a waiting push.
 PRUNE_PAUSE = 0.05
 PRUNE_TOPS = ("keep", "loc-alto", "line-boxes", "manifests")
 LOCK = ".stage-scans.lock"
@@ -237,9 +237,49 @@ class Stage:
             pass
         return pruned
 
+    def prune_units(self, base, depth, cutoff, locked, unread):
+        """Prune what is in the open directory `base`, `depth` levels above the directories that
+        get the lock each. A directory that fails is noted, and the others are still pruned."""
+        try:
+            with os.scandir(base) as entries:
+                found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        except OSError as err:
+            unread.append(err)
+            return 0
+        pruned = 0
+        for name, is_dir in found:
+            if is_dir and depth:
+                try:
+                    below = os.open(name, DIRECTORY, dir_fd=base)
+                except FileNotFoundError:
+                    continue
+                except OSError as err:
+                    unread.append(err)
+                    continue
+                try:
+                    pruned += self.prune_units(below, depth - 1, cutoff, locked, unread)
+                finally:
+                    os.close(below)
+            # Not getting the lock ends the run: only the prune's own errors are noted.
+            with locked():
+                try:
+                    if not is_dir:
+                        pruned += self.prune_file(name, base, cutoff)
+                    elif not depth:
+                        pruned += self.prune_below(name, base, cutoff, unread)
+                    else:
+                        try:
+                            os.rmdir(name, dir_fd=base)
+                        except OSError:
+                            pass  # not empty
+                except OSError as err:
+                    unread.append(err)
+        return pruned
+
     def prune(self, now, locked=contextlib.nullcontext):
-        """Delete staged files older than 4 days; returns how many. `locked` is entered once for
-        each directory at the second level (a batch, under keep/)."""
+        """Delete staged files older than 4 days; returns how many, and whether all of the stage
+        was pruned. `locked` is entered once for each batch (under keep/) and each page (under
+        line-boxes/ghn/)."""
         cutoff = now - PRUNE_AFTER
         pruned = 0
         unread = []
@@ -252,23 +292,14 @@ class Stage:
                 unread.append(err)
                 continue
             try:
-                with os.scandir(base) as entries:
-                    found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
-                for name, is_dir in found:
-                    with locked():
-                        if is_dir:
-                            pruned += self.prune_below(name, base, cutoff, unread)
-                        else:
-                            pruned += self.prune_file(name, base, cutoff)
-            except OSError as err:
-                unread.append(err)
+                pruned += self.prune_units(base, 1 if top == "line-boxes" else 0, cutoff, locked, unread)
             finally:
                 os.close(base)
         # Stamped only when the walk read every directory, so one that left some out is tried
         # again by the next run. The scans are staged either way.
         if unread:
             first = unread[0]
-            print(f"warning: the prune could not read {len(unread)} directories, the first "
+            print(f"warning: the prune failed at {len(unread)} places, the first "
                   f"{first.filename}: {first.strerror}; the next run prunes again", file=sys.stderr)
         else:
             stamp = self.open_file(STAMP)
@@ -276,7 +307,7 @@ class Stage:
                 os.utime(stamp, (now, now))
             finally:
                 os.close(stamp)
-        return pruned
+        return pruned, not unread
 
 
 def read_pairs(lines):
@@ -319,13 +350,18 @@ def main():
         def locked():
             # Closing the file gives the lock back.
             held = stage.lock(args.wait_mins)
+            start = time.monotonic()
             try:
                 yield
             finally:
                 os.close(held)
-            time.sleep(PRUNE_PAUSE)
+            # As long as the lock was held, within bounds: there can be many small directories.
+            time.sleep(min(max(time.monotonic() - start, 0.002), PRUNE_PAUSE))
 
-        print(f"pruned {stage.prune(time.time(), locked)}", file=sys.stderr)
+        pruned, whole = stage.prune(time.time(), locked)
+        print(f"pruned {pruned}", file=sys.stderr)
+        if not whole:
+            sys.exit(1)
         return
     pairs = read_pairs(sys.stdin)
     stage = Stage(root)
@@ -351,7 +387,7 @@ def main():
     if failed:
         sys.exit(f"error: {len(failed)} of {len(jobs)} files were not staged, the first {sorted(failed)[0]}")
     now = time.time()
-    pruned = stage.prune(now) if not args.no_prune and stage.prune_due(now) else 0
+    pruned = stage.prune(now)[0] if not args.no_prune and stage.prune_due(now) else 0
     print(f"staged {len(jobs)} files ({total} bytes, {shared} by copy_file_range), pruned {pruned}",
           file=sys.stderr)
 

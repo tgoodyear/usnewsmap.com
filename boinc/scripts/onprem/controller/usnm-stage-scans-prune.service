@@ -1,6 +1,6 @@
 # Delete the staged scans no job needs any more, apart from the controller's rounds. The walk
 # reads the times of every staged file, which took 5 to 8 minutes of one round an hour while a
-# push did it. It holds the stage's lock for one batch directory at a time, so a push that runs
+# push did it. It holds the stage's lock for one batch or line-box page at a time, so a push that runs
 # meanwhile waits for one directory at most. Without this timer a push prunes once in 6 hours.
 # /etc/usnm/stage-scans-prune.env sets USNM_SCAN_STAGE, the plans' `scan_stage`.
 [Unit]
