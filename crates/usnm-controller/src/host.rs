@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{ensure, Context};
+use anyhow::{bail, ensure, Context};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::rules::{self, hex64, stop, Inventory, Journals};
 use crate::settings::Settings;
+use crate::store::Refusal;
 
 /// The lock record's length, and how long before its end no step may start any more.
 const LOCK_TTL: Duration = Duration::from_secs(300);
@@ -168,10 +169,25 @@ pub fn tail(text: &str) -> &str {
 fn nothing_ran(stderr: &str) -> bool {
     stderr.contains("error: another bridge step still holds the lock after ")
         || stderr.contains("error: another bridge step is running on this host")
+        || stderr.contains(NO_GIVE_UP)
         || stderr
             .lines()
             .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
 }
+
+/// What an older `onprem-step.sh` says of the variable, before it runs anything.
+const NO_GIVE_UP: &str = "GIVE_UP_REFUSED is not a controller bridge-step input";
+
+#[derive(Debug)]
+struct NoGiveUp;
+
+impl std::fmt::Display for NoGiveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NO_GIVE_UP)
+    }
+}
+
+impl std::error::Error for NoGiveUp {}
 
 /// The jobs of a submit step that got no workunit.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -180,6 +196,11 @@ pub struct NotSent {
     pub refused: Vec<String>,
     /// `exact-only <job id>`: the host settled them as failed, for the tick to collect.
     pub settled: Vec<String>,
+    /// `refused-lasting <job id> <when> <reason>`: those of `refused` that the checks refuse
+    /// again. An older image has no such line.
+    pub lasting: Vec<Refusal>,
+    /// `given-up <job id>`: those of `refused` that the host settled as failed.
+    pub given_up: Vec<String>,
 }
 
 impl NotSent {
@@ -194,6 +215,16 @@ impl NotSent {
         };
         Self {
             refused: of("refused "),
+            given_up: of("given-up "),
+            lasting: said
+                .lines()
+                .filter_map(|line| {
+                    let mut words = line.trim().strip_prefix("refused-lasting ")?.splitn(3, ' ');
+                    let mut next = || words.next().map(str::to_owned);
+                    let (job, at, reason) = (next()?, next()?, next()?);
+                    hex64(&job).then_some(Refusal { job, at, reason })
+                })
+                .collect(),
             settled: of("exact-only "),
         }
     }
@@ -404,6 +435,9 @@ impl<'a, R: Runner> Host<'a, R> {
                 stderr = tail(&done.stderr),
                 "a step on the BOINC host failed"
             );
+            if done.stderr.contains(NO_GIVE_UP) {
+                bail!(NoGiveUp);
+            }
             anyhow::bail!("{target}/{step} failed");
         }
         Ok(done.stdout)
@@ -611,15 +645,32 @@ impl<'a, R: Runner> Host<'a, R> {
                 ("BUNDLE_APP_VERSION", pin.to_string()),
             ]
         } else {
-            // Pages alone of a plan that sends bundles are pinned to the bundles' version too.
-            let mut vars = vec![("JOB_IDS", units.concat().join(","))];
-            if let Some(pin) = pin.filter(|_| self.settings.controller.sends_bundles()) {
-                vars.push(("BUNDLE_APP_VERSION", pin.to_string()));
-            }
-            vars
+            self.alone(&units.concat())
         };
         let said = self.step("bridge", "submit-remote", &vars).await?;
         Ok(NotSent::parse(&said))
+    }
+
+    /// Submits each of these jobs alone, and has the host settle those as failed that its checks
+    /// refuse again for a lasting reason. None when the host can't yet: then nothing ran.
+    pub async fn submit_or_give_up(&self, jobs: &[String]) -> anyhow::Result<Option<NotSent>> {
+        let mut vars = self.alone(jobs);
+        vars.push(("GIVE_UP_REFUSED", "1".into()));
+        match self.step("bridge", "submit-remote", &vars).await {
+            Ok(said) => Ok(Some(NotSent::parse(&said))),
+            Err(error) if error.is::<NoGiveUp>() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Pages alone of a plan that sends bundles are pinned to the bundles' version too.
+    fn alone(&self, jobs: &[String]) -> Vec<(&'static str, String)> {
+        let c = &self.settings.controller;
+        let mut vars = vec![("JOB_IDS", jobs.join(","))];
+        if let Some(pin) = c.bundle_app_version.filter(|_| c.sends_bundles()) {
+            vars.push(("BUNDLE_APP_VERSION", pin.to_string()));
+        }
+        vars
     }
 
     /// Copies these jobs' results (job, spool) from the BOINC host to the hand-off store.
@@ -740,9 +791,19 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
     #[test]
     fn a_submit_names_the_jobs_without_a_workunit() {
         let [a, b, c] = ["a", "b", "c"].map(|x| x.repeat(64));
-        let said = format!("submitted {a}\nrefused {b}\nrefused something else\nexact-only {c}\n");
+        let said = format!(
+            "submitted {a}\nrefused {b}\nrefused something else\nexact-only {c}\n\
+             refused-lasting {b} 2026-12-26T01:00:00Z worker 9 is unknown\n\
+             refused-lasting {b}\ngiven-up {b}\n"
+        );
         let expected = NotSent {
-            refused: vec![b],
+            refused: vec![b.clone()],
+            lasting: vec![Refusal {
+                job: b.clone(),
+                at: "2026-12-26T01:00:00Z".into(),
+                reason: "worker 9 is unknown".into(),
+            }],
+            given_up: vec![b],
             settled: vec![c],
         };
         assert_eq!(NotSent::parse(&said), expected);
@@ -768,6 +829,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
             "x\nerror: another bridge step still holds the lock after 90s\n",
             "error: another bridge step is running on this host; try again",
             "error: the controller lock is not this controller's; export not run\n",
+            "error: GIVE_UP_REFUSED is not a controller bridge-step input; nothing run",
         ] {
             assert!(nothing_ran(text), "{text}");
         }

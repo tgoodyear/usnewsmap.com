@@ -139,6 +139,9 @@
 #                               execution, stopping at the first failure (#932).
 #                               BUNDLE_APP_VERSION=<version_num> with JOB_ID or JOB_IDS pins
 #                               a page alone to its plan's worker, as JOB_UNITS pins bundles.
+#                               GIVE_UP_REFUSED=1 with JOB_IDS settles a job as failed that the
+#                               server's checks refuse again for a lasting reason, and prints
+#                               `given-up <id>` after its `refused <id>` (docs/boinc/server/job-gate.md).
 #                               A line job (#1621) needs LINE_APP_VERSION=<version_num>, the
 #                               docker_lines usnm_ocr version, and takes LINE_TARGET_HOST=<id>
 #                               to send it to one calibrated host; it goes in batch 1621.
@@ -983,6 +986,11 @@ submit_ocr_job() {
     [[ $BUNDLE_APP_VERSION =~ ^[1-9][0-9]{0,8}$ ]] || fail "BUNDLE_APP_VERSION is a usnm_ocr version_num"
     native_args+=(--page-app-version-num "$BUNDLE_APP_VERSION")
   fi
+  if [ -n "${GIVE_UP_REFUSED:-}" ]; then
+    [ "$GIVE_UP_REFUSED" = 1 ] && [ -z "${RETRY_TARGET_HOST:-}${NATIVE_TARGET_HOST:-}" ] ||
+      fail "GIVE_UP_REFUSED is 1, for container jobs that go to any host"
+    native_args+=(--give-up-refused)
+  fi
   if [ -n "${LINE_TARGET_HOST:-}" ]; then
     [ -n "${LINE_APP_VERSION:-}" ] || fail "LINE_TARGET_HOST goes with LINE_APP_VERSION"
     [[ $LINE_TARGET_HOST =~ ^[1-9][0-9]*$ ]] || fail "LINE_TARGET_HOST must be positive"
@@ -1032,7 +1040,7 @@ submit_ocr_job() {
     local submitted
     submitted=$(usnm-boinc submit --root "$HANDOFF_DIR" --project "$PROJ" --job "$JOB_ID" ${native_args[@]+"${native_args[@]}"}) || return $?
     [ -z "$submitted" ] || printf '%s\n' "$submitted"
-    case "$submitted" in "exact-only $JOB_ID" | "refused $JOB_ID") return 0 ;; esac
+    case "$submitted" in "exact-only $JOB_ID" | "refused $JOB_ID"*) return 0 ;; esac
     set_fail_for_good "usnm_$JOB_ID"
     return $?
   fi

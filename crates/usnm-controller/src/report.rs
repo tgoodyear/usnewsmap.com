@@ -46,6 +46,21 @@ const REFILLS: &str = "
         FROM first WHERE first.plan = h.plan))
     FROM h GROUP BY h.plan";
 
+/// Jobs that the BOINC host's checks refused for a lasting reason: those tried again, and those
+/// that ended so in that time. `refusals_paused`: the plan's last refill job ended because of them.
+const REFUSALS: &str = "
+    SELECT r.plan, json_build_object(
+      'refused_jobs', count(*) FILTER (WHERE ended IS NULL),
+      'given_up_jobs', count(*) FILTER (WHERE ended = 'given_up'),
+      'kept_refused_jobs', count(*) FILTER (WHERE ended = 'kept'),
+      'last_refusal', (array_agg(reason ORDER BY last_at DESC))[1],
+      'refusals_paused', coalesce((
+        SELECT j.result #>> '{refill,ended}' = 'refusals_paused' FROM usnm_controller.jobs j
+        WHERE j.plan = r.plan AND j.kind = 'refill' AND j.state = 'done'
+        ORDER BY j.id DESC LIMIT 1), false))
+    FROM usnm_controller.refill_refusals r
+    WHERE ended IS NULL OR last_at > now() - make_interval(days => $1) GROUP BY r.plan";
+
 /// One JSON object per plan with a low period or a hold in the last `days`.
 ///
 /// `low_periods` counts the periods that began in that time, `still_low` those open now whenever
@@ -82,10 +97,18 @@ pub async fn lines(db: &Db, days: u16) -> anyhow::Result<Vec<String>> {
                 &[&i32::from(days)],
             )
             .await?;
+        // refill.sql may not have been run again since the table was added to it.
+        let table = "SELECT to_regclass('usnm_controller.refill_refusals') IS NOT NULL";
+        let refusals = if t.query_one(table, &[]).await?.get(0) {
+            t.query(REFUSALS, &[&i32::from(days)]).await?
+        } else {
+            Vec::new()
+        };
         let mut plans: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
         for row in rows
             .iter()
             .chain(&t.query(REFILLS, &[&i32::from(days)]).await?)
+            .chain(&refusals)
         {
             let Value::Object(found) = row.get(1) else {
                 continue;

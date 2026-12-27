@@ -45,6 +45,8 @@ A refused job:
 - is reported on the submit's stderr with the reason, and as `refused <job id>` on its stdout. The step still succeeds, so the rest of the plan's jobs go on;
 - is tried again by a later submit of its plan: the inventory reports when it was refused (`refused_at`), and a tick takes such jobs after all others, the one refused longest ago first, so they do not hold up the rest. Once the list covers its kind, or the setting is off, it is sent and its file is removed.
 
+Some reasons last: trying again can't change them (`refused_lasting` and `refused_reason` in the inventory, `refused-lasting <job id> <when> <reason>` on the submit's stdout). A submit with `GIVE_UP_REFUSED=1` settles such a job as failed instead of leaving it `reserved`, and prints `given-up <job id>`. The next collect finds it as it finds any failed job. Only the refill worker sets that, on a job's last try; see [its design](controller-workers-design.md).
+
 A refused job still counts as pending for its plan, so many of them slow the plan's refill. List them with:
 
 ```sh
@@ -137,5 +139,5 @@ Afterwards the collect step finds the cancelled units as it finds any other:
 ## What is not here
 
 - **The worker's own acceptance check** (the rest of check 2) and **ending a job on its second refusal** (check 5) both need a new worker release. Until version 106 is retired, the refusals above cover the known mismatch and untested kinds, and do not prove that a worker accepts a given job.
-- **An alert** on the first refused job or a stopped pairing. Both are in the submit log and the `gate` step only.
+- **An alert** on the first refused job or a stopped pairing. With the tick, both are in the submit log and the `gate` step only. The refill worker logs `boinc_refill_refused` and `boinc_refill_paused`, and its report has the counts, but no alert reads them yet.
 - Native units (`usnm_ocr_native`), the cloud submit path, and the gold and spot-check replays are not checked: the CI set does not cover their workers.

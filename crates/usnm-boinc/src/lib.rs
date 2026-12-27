@@ -578,7 +578,13 @@ impl Record {
     /// would stop its plan's tick, and not a retry: every child has a ledger row, even one of a
     /// cohort, so its ledger says nothing about its plan. Their submit fails instead.
     pub fn settles_exact_only(&self) -> anyhow::Result<bool> {
-        Ok(self.retry.is_none() && self.ledger.is_some() && self.job.exact_only()?)
+        Ok(self.settles_unsent() && self.job.exact_only()?)
+    }
+
+    /// Whether the plan can dead-letter this job when it fails without a workunit
+    /// ([`Self::settles_exact_only`]).
+    pub(crate) fn settles_unsent(&self) -> bool {
+        self.retry.is_none() && self.ledger.is_some()
     }
 
     pub fn queued(&self) -> anyhow::Result<Queued> {

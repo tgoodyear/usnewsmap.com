@@ -75,6 +75,13 @@ class InventoryTests(unittest.TestCase):
         }))
         self.assertEqual(self.payload()["jobs"][self.job],
                          {"stage": "reserved", "spool": None, "refused_at": at})
+        # A reason that trying again can't change is given too; any other is not.
+        for lasting in (True, False):
+            (self.root / "gate/refused" / f"{self.job}.json").write_text(
+                json.dumps({"at": at, "lasting": lasting, "reason": "no such worker"}))
+            said = {"refused_lasting": True, "refused_reason": "no such worker"} if lasting else {}
+            self.assertEqual(self.payload()["jobs"][self.job],
+                             {"stage": "reserved", "spool": None, "refused_at": at, **said})
 
     def test_a_terminal_marker_is_reported_and_whole_outputs_alone_are_not(self):
         # #2340: the controller may collect a job whose bridge journal is at failed only when

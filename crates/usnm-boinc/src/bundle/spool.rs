@@ -221,6 +221,29 @@ pub(crate) fn settle_exact_only(project: &Path, record: &crate::Record) -> anyho
         record.settles_exact_only()?,
         "job {id} is not an exact-only job off the work queues; it is not settled"
     );
+    settle_unsent(project, record, EXACT_ONLY_NOTE)
+}
+
+/// [`settle_exact_only`] for a job off the work queues that the server's checks refuse for a
+/// lasting `reason` and the controller gave up (`gate::give_up`).
+pub(crate) fn settle_refused(
+    project: &Path,
+    record: &crate::Record,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    ensure!(
+        record.settles_unsent(),
+        "job {} is a retry or came off no work queue; it is not settled",
+        record.job.id
+    );
+    let note = format!(
+        "written by usnm-boinc on the server: its job checks refused the job every time, last because {reason}; settled as failed without a workunit\n"
+    );
+    settle_unsent(project, record, &note)
+}
+
+fn settle_unsent(project: &Path, record: &crate::Record, note: &str) -> anyhow::Result<bool> {
+    let id = &record.job.id;
     ensure!(
         record.stage == Stage::Reserved && record.bundle.is_none(),
         "job {id} is not a reserved page out of any bundle"
@@ -237,7 +260,7 @@ pub(crate) fn settle_exact_only(project: &Path, record: &crate::Record) -> anyho
     if marker.try_exists()? {
         return Ok(false);
     }
-    crate::atomic(&marker, EXACT_ONLY_NOTE.as_bytes())?;
+    crate::atomic(&marker, note.as_bytes())?;
     Ok(true)
 }
 
@@ -900,6 +923,54 @@ mod tests {
         // The hand-off collect then fails it for good, as a unit with no output files.
         for id in [&alone, &requeued, &more] {
             collected_as_no_output(&s, &spool, id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_page_that_is_given_up_goes_as_a_unit_without_output() {
+        use crate::gate::{give_up, refuse, Mode, Settings};
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        std::fs::create_dir_all(s.project.join("results")).unwrap();
+        let spool = s.project.join("results/0");
+        let marker = |id: &str| spool.join(format!("usnm_{id}_no_output_files"));
+        let on = Settings {
+            untested: Mode::On,
+            ..Settings::OFF
+        };
+        // Jobs off a work queue, as the refill worker's are.
+        for id in [&ids[0], &ids[2]] {
+            let mut r = load(&s.root, id).unwrap();
+            r.ledger = Some(crate::LedgerRow::from_queued(&r.queued().unwrap()));
+            save(&s.root, &r).unwrap();
+        }
+        // A job no check refused is left alone.
+        give_up(&s.root, &s.project, &ids[0]).unwrap();
+        assert!(!spool.exists());
+        let record = load(&s.root, &ids[0]).unwrap();
+        assert!(refuse(&s.root, &record, Some(999), false, on).unwrap());
+        // Twice, as after a run that stopped before its caller wrote it down.
+        for _ in 0..2 {
+            give_up(&s.root, &s.project, &ids[0]).unwrap();
+            let note = std::fs::read_to_string(marker(&ids[0])).unwrap();
+            assert!(note.contains("worker 999"), "{note}");
+            assert_eq!(load(&s.root, &ids[0]).unwrap().stage, Stage::Reserved);
+        }
+        // No submit takes it any more, even one the checks would let through.
+        assert!(refuse(&s.root, &record, Some(106), false, Settings::OFF).unwrap());
+        collected_as_no_output(&s, &spool, &ids[0]).await;
+        // One its plan could not dead-letter stays reserved, and so does one that went out.
+        let mut cohort = load(&s.root, &ids[1]).unwrap();
+        cohort.ledger = None;
+        let mut sent = load(&s.root, &ids[2]).unwrap();
+        for record in [&cohort, &sent] {
+            save(&s.root, record).unwrap();
+            assert!(refuse(&s.root, record, Some(999), false, on).unwrap());
+        }
+        sent.stage = Stage::Submitted;
+        save(&s.root, &sent).unwrap();
+        for id in &ids[1..] {
+            give_up(&s.root, &s.project, id).unwrap();
+            assert!(!marker(id).exists());
         }
     }
 

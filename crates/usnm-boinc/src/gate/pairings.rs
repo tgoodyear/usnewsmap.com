@@ -3,7 +3,7 @@
 //! sends a small first batch, and opens once enough of it succeeded on two computers. A
 //! pairing whose jobs the worker refuses is stopped: new submits leave its jobs reserved. This
 //! never cancels a workunit; `usnm-boinc recall` does, on an operator's order.
-use super::{build_of, kind, workers, UNRECORDED};
+use super::{build_of, kind, workers, Why, UNRECORDED};
 use crate::{atomic, bundle::submit::bundle_dir, failed_result, load, Lock, Record};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -311,13 +311,14 @@ pub(super) fn closed(
     version: Option<u32>,
     bundled: bool,
     preview: bool,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<Why>> {
     let mut entries = list(root)?;
     let mut counted = false;
     for pairing in of_unit(records, version, bundled)? {
         let at = place(&mut entries, pairing, now());
         let entry = &mut entries[at];
         let batch = &entry.first_batch;
+        let mut lasting = true;
         // A workunit already counted may go again: its submit failed, or its bundle did.
         let why = match entry.state {
             State::Open => continue,
@@ -325,9 +326,12 @@ pub(super) fn closed(
             State::Trial if preview => "is not open and could send a first batch only".to_owned(),
             State::Trial if batch.contains_key(workunit) => continue,
             State::Trial if batch.len() >= FIRST_BATCH_TOTAL => {
+                // One still out can open it.
+                lasting = !batch.values().any(Sent::out);
                 format!("did not open after a first batch of {FIRST_BATCH_TOTAL}")
             }
             State::Trial if batch.values().filter(|s| s.out()).count() >= FIRST_BATCH => {
+                lasting = false;
                 "is new and waits for its first batch".to_owned()
             }
             State::Trial => {
@@ -341,7 +345,10 @@ pub(super) fn closed(
                 continue;
             }
         };
-        return Ok(Some(format!("{} {why}", entry.pairing)));
+        return Ok(Some(Why {
+            reason: format!("{} {why}", entry.pairing),
+            lasting,
+        }));
     }
     if counted {
         store(root, &entries)?;
@@ -764,6 +771,10 @@ mod tests {
         let waiting = refused_jobs(&s.root).unwrap();
         assert_eq!(waiting.len(), 3);
         assert!(waiting[0].reason.contains("waits for its first batch"));
+        // It is not lasting, so no one gives such a job up.
+        assert!(waiting.iter().all(|r| !r.lasting));
+        crate::gate::give_up(&s.root, &s.project, &waiting[0].job).unwrap();
+        assert_eq!(refused_jobs(&s.root).unwrap(), waiting);
         for id in &ids[FIRST_BATCH..] {
             assert_eq!(load(&s.root, id).unwrap().stage, Stage::Reserved);
         }
@@ -814,9 +825,14 @@ mod tests {
         for n in 0..FIRST_BATCH_TOTAL {
             let name = format!("usnm_{n}");
             assert_eq!(one(&name), None, "{n}");
+            if n + 1 == FIRST_BATCH_TOTAL {
+                let why = one("usnm_x").unwrap();
+                assert!(why.reason.contains("did not open") && !why.lasting);
+            }
             see(&s, &format!("{name}\t1\t\n"), "").await;
         }
-        assert!(one("usnm_x").unwrap().contains("did not open"));
+        let why = one("usnm_x").unwrap();
+        assert!(why.reason.contains("did not open") && why.lasting);
     }
 
     #[tokio::test]
@@ -834,7 +850,7 @@ mod tests {
         let record = load(&s.root, &ids[7]).unwrap();
         set(&s.root, pairing(UNRECORDED, "page"), State::Stopped).unwrap();
         let said = closed(&s.root, &[&record], "usnm_x", Some(106), false, true).unwrap();
-        assert!(said.unwrap().contains("set by an operator"));
+        assert!(said.unwrap().reason.contains("set by an operator"));
         drop(_on);
         let _preview = Settings::for_test(Settings {
             pairings: Mode::Preview,
@@ -1050,7 +1066,7 @@ mod tests {
         assert!(refused_jobs(&s.root)
             .unwrap()
             .iter()
-            .any(|r| r.job == ids[7] && r.reason.contains("is stopped")));
+            .any(|r| r.job == ids[7] && r.lasting && r.reason.contains("is stopped")));
         // An open pairing is stopped by the same pattern: a fault that shows up late.
         set(&s.root, page.clone(), State::Open).unwrap();
         let three: String = (0..3)

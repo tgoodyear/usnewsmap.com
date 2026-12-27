@@ -61,9 +61,26 @@ CREATE INDEX IF NOT EXISTS refill_slices_hold ON usnm_controller.refill_slices (
 CREATE INDEX IF NOT EXISTS refill_slices_open ON usnm_controller.refill_slices (id)
   WHERE reconciled_at IS NULL;
 
+-- Jobs of the plan that the BOINC host's checks refused for a reason that trying again can't
+-- change. refused_at is the host's time of the last one counted, so reading it twice counts once.
+CREATE TABLE IF NOT EXISTS usnm_controller.refill_refusals (
+  plan       text NOT NULL CHECK (plan ~ '^[A-Za-z0-9_-]{1,80}$'),
+  job        text NOT NULL,
+  reason     text NOT NULL,
+  refused_at text NOT NULL,
+  tries      integer NOT NULL DEFAULT 1 CHECK (tries > 0),
+  next_try   timestamptz NOT NULL,
+  last_at    timestamptz NOT NULL DEFAULT now(),
+  -- given_up: the host settled the job as failed, for the tick to dead-letter. kept: the host
+  -- would not, and the job is an operator's. The worker submits neither again.
+  ended      text CHECK (ended IN ('given_up', 'kept')),
+  PRIMARY KEY (plan, job)
+);
+
 REVOKE ALL ON ALL TABLES IN SCHEMA usnm_controller FROM PUBLIC;
 GRANT SELECT, INSERT, UPDATE ON usnm_controller.refill_plans TO controller_service;
 GRANT SELECT, INSERT, UPDATE, DELETE ON usnm_controller.refill_entries,
-  usnm_controller.refill_holds, usnm_controller.refill_slices TO controller_service;
+  usnm_controller.refill_holds, usnm_controller.refill_slices,
+  usnm_controller.refill_refusals TO controller_service;
 
 COMMIT;

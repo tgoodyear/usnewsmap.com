@@ -59,6 +59,14 @@ pub struct Refill {
     /// Slices before the locks are given back.
     #[serde(default = "hold_slices")]
     pub hold_slices: usize,
+    /// So many refusals of a job by the BOINC host's checks, each for a reason that trying again
+    /// can't change, and the worker has the host settle it as failed.
+    #[serde(default = "refused_tries")]
+    pub refused_tries: i32,
+    /// So many different jobs refused so in a row, and the worker leaves the plan alone until it
+    /// is started again.
+    #[serde(default = "refusals_pause")]
+    pub refusals_pause: usize,
     /// Other plans' ticks let this plan take the admission lock first.
     #[serde(default)]
     pub priority: bool,
@@ -109,6 +117,12 @@ pub struct Collect {
 
 fn repo() -> PathBuf {
     "/opt/usnm".into()
+}
+fn refused_tries() -> i32 {
+    3
+}
+fn refusals_pause() -> usize {
+    20
 }
 fn slice_pages() -> usize {
     500
@@ -168,6 +182,11 @@ impl Refill {
             self.slice_pages * self.hold_slices > 1,
             "a hold needs room for two pages, one of them for a refused job"
         );
+        ensure!(
+            (2..=10).contains(&self.refused_tries),
+            "refused_tries is 2 to 10"
+        );
+        ensure!(self.refusals_pause > 0, "refusals_pause is 1 or more");
         for path in [
             &self.controller_config,
             &self.flags,
@@ -303,12 +322,15 @@ mod tests {
         let config = Config::parse(text).unwrap();
         let refill = config.plans[0].refill.as_ref().unwrap();
         assert!(!refill.live && !refill.bad_job_gate_live);
+        assert_eq!((refill.refused_tries, refill.refusals_pause), (3, 20));
         for (from, to) in [
             ("\"/c.json\"", "\"c.json\""),
             ("queue-1", "Queue-1"),
             ("\"flags\"", "\"slice_pages\":501,\"flags\""),
             ("\"flags\"", "\"slice_pages\":1,\"hold_slices\":1,\"flags\""),
             ("\"flags\"", "\"hold_slices\":0,\"flags\""),
+            ("\"flags\"", "\"refused_tries\":1,\"flags\""),
+            ("\"flags\"", "\"refusals_pause\":0,\"flags\""),
             ("\"flags\"", "\"alive\":true,\"flags\""),
         ] {
             assert!(Config::parse(&text.replace(from, to)).is_err(), "{to}");

@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::settings::Settings;
 use crate::status::AppCounts;
+use crate::store::Refusal;
 
 /// Job ids or pages in one submit, push or read step.
 pub const STEP_IDS: usize = 100;
@@ -72,6 +73,10 @@ struct Remote {
     spool_failed: bool,
     /// When the host's checks last refused the job a workunit. It stays `reserved`.
     refused_at: Option<String>,
+    /// Trying again won't change that, and why. An older image says neither.
+    #[serde(default)]
+    refused_lasting: bool,
+    refused_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -785,6 +790,36 @@ impl View<'_> {
         self.refused_at(journal).is_some()
     }
 
+    /// The plan's jobs that the host refuses for a reason that trying again can't change, and those
+    /// of them that it settled as failed since.
+    pub fn lasting<'j>(&self, journals: &'j Journals) -> (Vec<Refusal>, Vec<&'j str>) {
+        let (mut found, mut settled) = (Vec::new(), Vec::new());
+        for journal in journals.values().filter(|j| self.own(j) && !j.is_retry()) {
+            let job = &journal.job.id;
+            let Some(remote) = self.inventory.jobs.get(job) else {
+                continue;
+            };
+            let (true, Some(at)) = (remote.refused_lasting, &remote.refused_at) else {
+                continue;
+            };
+            found.push(Refusal {
+                job: job.clone(),
+                at: at.clone(),
+                reason: remote.refused_reason.clone().unwrap_or_default(),
+            });
+            if remote.spool_failed {
+                settled.push(job.as_str());
+            }
+        }
+        (found, settled)
+    }
+
+    /// The host settled the job as failed without a workunit, and the tick has not collected it.
+    fn settled_unsent(&self, job: &str) -> bool {
+        let remote = self.inventory.jobs.get(job);
+        remote.is_some_and(|r| r.stage.as_deref() == Some("reserved") && r.spool_failed)
+    }
+
     /// The BOINC host failed the job's bundle before any of it was submitted.
     pub fn never_submitted(&self, journal: &Journal) -> bool {
         journal.stage == "reserved"
@@ -1130,6 +1165,7 @@ impl View<'_> {
                 journal.stage == "reserved"
                     && among.is_none_or(|pages| pages.contains(*page))
                     && !self.sent(journals, &journal.job.id)
+                    && !self.settled_unsent(&journal.job.id)
                     && !self.settled(journal)
                     && !others.contains(page)
                     && claims.get(page).is_some_and(|c| c.usable(now))
@@ -1557,6 +1593,47 @@ mod tests {
         let ids: Vec<_> = jobs.iter().map(|j| j.job.id.clone()).collect();
         assert_eq!(ids, [id(3), id(2), id(1)]);
         assert!(!view.refused(jobs[0]) && view.refused(jobs[1]));
+        // An older image does not say which refusals last.
+        assert_eq!(view.lasting(&journals), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_job_refused_for_good_is_told_from_the_others() {
+        let s = settings(&config(), "").unwrap();
+        let state = State::default();
+        let lasting = |more: Value| {
+            let mut remote = json!({"stage": "reserved", "refused_at": "2026-12-25T01:00:00Z",
+                "refused_lasting": true, "refused_reason": "worker 9 is unknown"});
+            let more = more.as_object().unwrap().clone();
+            remote.as_object_mut().unwrap().extend(more);
+            remote
+        };
+        let i = inventory(json!({"jobs": {
+            id(1): lasting(json!({})),
+            id(2): lasting(json!({"spool": "results/0", "spool_failed": true})),
+            id(3): lasting(json!({"refused_lasting": false}))}}));
+        let view = View {
+            settings: &s,
+            inventory: &i,
+            state: &state,
+        };
+        let mut journals: Journals = (1..=3)
+            .map(|n| journal(n, "plan-1", "reserved", json!({})))
+            .collect();
+        let (found, settled) = view.lasting(&journals);
+        let jobs: Vec<_> = found.iter().map(|r| r.job.clone()).collect();
+        assert_eq!((jobs, settled), (vec![id(1), id(2)], vec![id(2).as_str()]));
+        assert_eq!(found[0].reason, "worker 9 is unknown");
+        // The host has settled job 2 as failed: the tick collects it, and it is not sent again.
+        let mut claims = Claims::default();
+        for n in 1..=3 {
+            claims.apply(&Entry::claimed(item(n, n)).unwrap()).unwrap();
+        }
+        let jobs = view.unsent(&journals, &claims, 0.0, None).unwrap();
+        assert!(jobs.len() == 2 && jobs.iter().all(|j| j.job.id != id(2)));
+        // Another plan's jobs are not this worker's.
+        journals = [journal(1, "plan-2", "reserved", json!({}))].into();
+        assert_eq!(view.lasting(&journals), (vec![], vec![]));
     }
 
     #[test]

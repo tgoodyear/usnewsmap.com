@@ -323,17 +323,21 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
     return found, count
 
 
-def refused_at(root, job_id):
-    """When the server's checks last refused the job a workunit, or None. The mark goes away when
-    a submit takes the job, so it may be gone by the time it is read."""
+def refusal(root, job_id):
+    """What the inventory says of the server's checks last refusing the job a workunit: when, and
+    for a reason that trying again can't change, that it lasts and what it is. Empty without one:
+    the mark goes away when a submit takes the job, so it may be gone by the time it is read."""
     path = root / "gate" / "refused" / f"{job_id}.json"
     try:
-        at = json.loads(path.read_text())["at"]
+        refused = json.loads(path.read_text())
     except FileNotFoundError:
-        return None
-    if not isinstance(at, str):
+        return {}
+    said = {"refused_at": refused["at"]}
+    if refused.get("lasting") is True:
+        said.update(refused_lasting=True, refused_reason=refused["reason"])
+    if any(not isinstance(said.get(key, ""), str) for key in ("refused_at", "refused_reason")):
         raise ValueError("invalid refused job")
-    return at
+    return said
 
 
 def _ids(values, message, limit=None):
@@ -402,8 +406,8 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
             members.setdefault(bundle, []).append(job_id)
         jobs[job_id] = {"stage": record["stage"], "spool": None}
         # When the server's checks last refused it a workunit (docs/boinc/server/job-gate.md).
-        if record["stage"] == "reserved" and (at := refused_at(root, job_id)):
-            jobs[job_id]["refused_at"] = at
+        if record["stage"] == "reserved":
+            jobs[job_id].update(refusal(root, job_id))
     # A bundle workunit counts as its pages, so the controller sees every page as it does a
     # single-page unit's.
     pending = list(pending_ids) + [j for b in pending_bundles for j in sorted(members.get(b, ()))]

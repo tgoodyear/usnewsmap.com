@@ -19,7 +19,7 @@ use crate::host::{self, Output, Runner};
 use crate::ledger::{self, Mode};
 use crate::ledger_pgtests::{opened, sql};
 use crate::pgtests::{page_of, ONE_AT_A_TIME};
-use crate::refill::{settle_plans, step_with, Decision, Live, Step};
+use crate::refill::{settle_plans, step_with, Decision, Live, Refusals, Step};
 use crate::report;
 use crate::scheduler::observe;
 use crate::settings::{self, Settings, Status};
@@ -82,6 +82,12 @@ struct World {
     /// Pages whose jobs the host's checks refuse, and the refused jobs.
     refuse: BTreeSet<usize>,
     refused: BTreeSet<String>,
+    /// Those refusals are for this reason, which lasts, and how many there were of each job.
+    lasting: Option<&'static str>,
+    refusals: BTreeMap<String, usize>,
+    /// The host's jobs that were given up, unless its `onprem-step.sh` can't yet.
+    given_up: BTreeSet<String>,
+    no_give_up: bool,
     /// The host's setting of its kind check, when it is not `1`.
     kind_gate: Option<&'static str>,
     /// Pages whose jobs the host settles as failed, and those jobs.
@@ -167,6 +173,12 @@ impl World {
         }
     }
 
+    /// The host's time of the job's last refusal.
+    fn at(&self, job: &str) -> String {
+        let n = self.refusals.get(job).copied().unwrap_or(0);
+        format!("2026-12-25T01:00:{n:02}Z")
+    }
+
     fn step(&mut self, step: &str, nth: usize, vars: &BTreeMap<String, String>) -> Output {
         let var = |key: &str| vars.get(key).cloned().unwrap_or_default();
         let fenced = !step.starts_with("lock-") && !step.starts_with("read-");
@@ -208,10 +220,16 @@ impl World {
                     );
                 }
                 for job in &self.refused {
-                    stages.insert(
-                        job,
-                        json!({"stage": "reserved", "refused_at": "2026-12-25T01:00:00Z"}),
-                    );
+                    let mut remote = json!({"stage": "reserved", "refused_at": self.at(job)});
+                    if let Some(reason) = self.lasting {
+                        remote["refused_lasting"] = json!(true);
+                        remote["refused_reason"] = json!(reason);
+                    }
+                    if self.given_up.contains(job) {
+                        remote["spool"] = json!("results/0");
+                        remote["spool_failed"] = json!(true);
+                    }
+                    stages.insert(job, remote);
                 }
                 self.inventory = json!({"schema_version": 1, "nonce": var("BATCH_NONCE"),
                     "created_at": host::now(), "pending_workunits": jobs.len(), "active_hosts": 5,
@@ -281,6 +299,12 @@ impl World {
                 }
             }
             "submit-remote" => {
+                let give_up = vars.contains_key("GIVE_UP_REFUSED");
+                if give_up && self.no_give_up {
+                    return failed(
+                        "error: GIVE_UP_REFUSED is not a controller bridge-step input; nothing run",
+                    );
+                }
                 let jobs = var("JOB_UNITS") + &var("JOB_IDS");
                 let mut said = String::new();
                 for job in jobs.split([',', '+']) {
@@ -290,6 +314,14 @@ impl World {
                     if self.refuse.contains(page) {
                         self.refused.insert(job.to_owned());
                         said += &format!("refused {job}\n");
+                        *self.refusals.entry(job.to_owned()).or_default() += 1;
+                        if let Some(reason) = self.lasting {
+                            said += &format!("refused-lasting {job} {} {reason}\n", self.at(job));
+                            if give_up {
+                                self.given_up.insert(job.to_owned());
+                                said += &format!("given-up {job}\n");
+                            }
+                        }
                         continue;
                     }
                     if self.exact_only.contains(page) {
@@ -361,6 +393,7 @@ struct Bench {
     dir: PathBuf,
     digest: String,
     stopping: Cell<bool>,
+    refusals: Refusals,
 }
 
 impl Drop for Bench {
@@ -428,6 +461,7 @@ impl Bench {
             dir,
             digest: settings.digest,
             stopping: Cell::new(false),
+            refusals: Refusals::default(),
         };
         bench.tick(0);
         let ttl = Duration::from_secs(600);
@@ -470,6 +504,7 @@ impl Bench {
         let live = Live {
             runner: &runner,
             stopping: &self.stopping,
+            refusals: &self.refusals,
         };
         let step = step_with(&self.db, &self.config, &self.page, who, Some(&live));
         tokio::time::timeout(Duration::from_secs(60), step)
@@ -484,6 +519,7 @@ impl Bench {
         let live = Live {
             runner: &runner,
             stopping: &self.stopping,
+            refusals: &self.refusals,
         };
         settle_plans(&self.db, &self.config, &self.page, "s", &live, all).await
     }
@@ -865,6 +901,169 @@ async fn pg_controller_a_refused_slice_ends_the_job() {
     assert_eq!(result["refill"]["ended"], "jobs_refused");
     assert_eq!(result["refill"]["submitted"], 10);
     assert_eq!(bench.ran("export"), 2);
+}
+
+const REASON: &str = "worker 999 is unknown";
+
+impl Bench {
+    /// The waits of the refused jobs are over, and there is a new refill job.
+    async fn waited(&self) {
+        sql(
+            &self.db,
+            "UPDATE usnm_controller.refill_refusals SET next_try = now()",
+        )
+        .await;
+        self.job().await;
+    }
+
+    /// The refused jobs in the ledger: how many, their most tries, and how many ended so.
+    async fn refusals(&self, ended: &str) -> (i64, i32, i64) {
+        let query = "SELECT count(*), coalesce(max(tries), 0), count(*) FILTER (WHERE ended = $2)
+             FROM usnm_controller.refill_refusals WHERE plan=$1";
+        self.db
+            .transaction(async |t| {
+                let row = t.query_one(query, &[&self.plan(), &ended]).await?;
+                Ok((row.get(0), row.get(1), row.get(2)))
+            })
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn pg_controller_a_job_refused_for_good_is_given_up() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.refuse = [3].into();
+        world.lasting = Some(REASON);
+    }
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("given_up").await, (1, 1, 0));
+    // Not before its time.
+    let submits = bench.ran("submit-remote");
+    bench.job().await;
+    bench.step("w1").await;
+    assert_eq!(bench.ran("submit-remote"), submits);
+    // An older `onprem-step.sh` can't give it up: that is no try, and nothing fails.
+    bench.waited().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("given_up").await, (1, 2, 0));
+    bench.fake.world.borrow_mut().no_give_up = true;
+    bench.waited().await;
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    assert_eq!(bench.refusals("given_up").await, (1, 2, 0));
+    assert!(bench.fake.world.borrow().given_up.is_empty());
+    // The third refusal is the last.
+    bench.fake.world.borrow_mut().no_give_up = false;
+    bench.waited().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("given_up").await, (1, 3, 1));
+    let line = report::lines(&bench.db, 1).await.unwrap().join("");
+    assert!(
+        line.contains(r#""given_up_jobs":1"#) && line.contains(REASON),
+        "{line}"
+    );
+    let submits = bench.ran("submit-remote");
+    bench.waited().await;
+    bench.step("w1").await;
+    assert_eq!(bench.ran("submit-remote"), submits);
+    bench.all_done((1..=PAGES).filter(|n| *n != 3), "").await;
+}
+
+/// The worker died before it wrote down what the host did, and the host does it only once.
+#[tokio::test]
+async fn pg_controller_a_death_amid_a_refusal_counts_it_once() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(5, Mode::Live, "").await else {
+        return;
+    };
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.refuse = [3].into();
+        world.lasting = Some(REASON);
+    }
+    assert!(bench.killed(("submit-remote", 1, true)).await);
+    assert_eq!(bench.refusals("given_up").await, (0, 0, 0));
+    for _ in 0..2 {
+        bench.step("w2").await;
+        assert_eq!(bench.refusals("given_up").await, (1, 1, 0));
+        bench.job().await;
+    }
+    bench.waited().await;
+    bench.step("w2").await;
+    // Now as the host has given it up.
+    bench.waited().await;
+    let next = bench.ran("submit-remote") + 1;
+    assert!(bench.killed(("submit-remote", next, true)).await);
+    assert_eq!(bench.refusals("given_up").await, (1, 2, 0));
+    bench.step("w3").await;
+    assert_eq!(bench.refusals("given_up").await, (1, 3, 1));
+    assert_eq!(bench.ran("submit-remote"), next);
+    bench.all_done([1, 2, 4, 5].into_iter(), "").await;
+}
+
+#[tokio::test]
+async fn pg_controller_refusals_in_a_row_stop_the_worker() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().refusals_pause = 10;
+    // One job in the first slice goes out, so the row begins after it.
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.refuse = (2..=PAGES).collect();
+        world.lasting = Some(REASON);
+    }
+    bench.step("w1").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["ended"], "refusals_paused", "{result}");
+    assert_eq!(bench.ran("export"), 2);
+    let line = report::lines(&bench.db, 1).await.unwrap().join("");
+    assert!(line.contains(r#""refusals_paused":true"#), "{line}");
+    // It stays so, though the host would take them now.
+    bench.fake.world.borrow_mut().refuse.clear();
+    let submits = bench.ran("submit-remote");
+    bench.waited().await;
+    bench.step("w1").await;
+    assert_eq!(bench.result().await["refill"]["ended"], "refusals_paused");
+    assert_eq!(bench.ran("submit-remote"), submits);
+    bench.settle(true).await.unwrap();
+    // Until a new start.
+    bench.refusals.borrow_mut().clear();
+    bench.waited().await;
+    bench.step("w2").await;
+    bench.all_done(1..=PAGES, "").await;
+}
+
+/// A refusal that can change, a lock that is held and a failed step are no refusals for good.
+#[tokio::test]
+async fn pg_controller_what_can_change_is_no_refusal_for_good() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().refusals_pause = 1;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.refuse = [3].into();
+        world.fail_export = Some(1);
+    }
+    for _ in 0..5 {
+        bench.expire().await;
+        bench.step("w1").await;
+        bench.job().await;
+    }
+    assert_eq!(bench.refusals("given_up").await, (0, 0, 0));
+    assert!(bench.refusals.borrow().is_empty());
+    bench.fake.world.borrow_mut().refuse.clear();
+    bench.expire().await;
+    bench.step("w1").await;
+    bench.all_done(1..=PAGES, "").await;
 }
 
 /// Such a job has no workunit, and is not to be submitted again.

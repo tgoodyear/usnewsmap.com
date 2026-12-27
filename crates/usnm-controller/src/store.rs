@@ -2,6 +2,8 @@
 //! tick has not taken over yet, a claim step under way, and each slice's submit. Every write goes
 //! through the plan's lease ([`fenced`]).
 
+use std::collections::BTreeMap;
+
 use anyhow::Context;
 use tokio_postgres::Transaction;
 
@@ -28,6 +30,23 @@ pub struct Slice {
     pub pages: Vec<String>,
     /// The jobs the submit steps named. None when no submit step was started.
     pub jobs: Option<Vec<String>>,
+}
+
+/// The BOINC host's checks refused a job for a reason that trying again can't change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub job: String,
+    /// The host's time of it.
+    pub at: String,
+    pub reason: String,
+}
+
+/// What the ledger has of a job refused so.
+#[derive(Clone, Copy, Debug)]
+pub struct Tried {
+    pub tries: i32,
+    /// It may be submitted once more now.
+    pub due: bool,
 }
 
 /// How long each wait of a hold took, in seconds.
@@ -275,6 +294,137 @@ pub async fn owes(db: &Db, plan: &str) -> anyhow::Result<bool> {
         )
         .await?
         .get(0))
+    })
+    .await
+}
+
+/// Counts these refusals, each once however often it is read, and says so for a reason that the
+/// plan did not have in the last day.
+pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Result<()> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    let of = |part: fn(&Refusal) -> &String| found.iter().map(part).collect::<Vec<_>>();
+    let (jobs, ats, reasons) = (of(|r| &r.job), of(|r| &r.at), of(|r| &r.reason));
+    let new = db
+        .transaction(async |t| {
+            fenced(t, fence).await?;
+            let new = t
+                .query(
+                    "SELECT s.reason, count(*)
+                     FROM unnest($2::text[], $3::text[], $4::text[]) AS s(job, at, reason)
+                     WHERE NOT EXISTS (
+                       SELECT FROM usnm_controller.refill_refusals r WHERE r.plan=$1
+                       AND (r.job = s.job AND r.refused_at = s.at
+                         OR r.reason = s.reason AND r.last_at > now() - interval '1 day'))
+                     GROUP BY s.reason",
+                    &[&fence.plan, &jobs, &ats, &reasons],
+                )
+                .await?;
+            // The first wait is 15 minutes, and each one after four times the last, up to a day.
+            t.execute(
+                "INSERT INTO usnm_controller.refill_refusals AS r
+                   (plan, job, refused_at, reason, next_try)
+                 SELECT DISTINCT ON (s.job) $1, s.job, s.at, s.reason,
+                   now() + interval '15 minutes'
+                 FROM unnest($2::text[], $3::text[], $4::text[]) AS s(job, at, reason)
+                 ON CONFLICT (plan, job) DO UPDATE SET reason=EXCLUDED.reason,
+                   refused_at=EXCLUDED.refused_at, tries=r.tries + 1, last_at=now(),
+                   next_try=now() + least(interval '15 minutes' * power(4, least(r.tries, 4)),
+                     interval '1 day')
+                 WHERE r.refused_at <> EXCLUDED.refused_at",
+                &[&fence.plan, &jobs, &ats, &reasons],
+            )
+            .await?;
+            Ok(new)
+        })
+        .await?;
+    for row in new {
+        let (reason, count): (String, i64) = (row.get(0), row.get(1));
+        tracing::warn!(
+            event = "boinc_refill_refused",
+            plan = fence.plan,
+            reason,
+            count,
+            "the BOINC host's checks refuse jobs, and trying again won't change that"
+        );
+    }
+    Ok(())
+}
+
+/// Takes in the refusals that the inventory has: `found` are all of the plan's, and the host
+/// settled the jobs `settled`. A job that is no longer refused starts afresh. Returns the jobs
+/// that the worker may not simply submit.
+pub async fn refusals(
+    db: &Db,
+    fence: &Fence,
+    found: &[Refusal],
+    settled: &[&str],
+) -> anyhow::Result<BTreeMap<String, Tried>> {
+    refused(db, fence, found).await?;
+    let jobs: Vec<&str> = found.iter().map(|r| r.job.as_str()).collect();
+    db.transaction(async |t| {
+        fenced(t, fence).await?;
+        t.execute(
+            "UPDATE usnm_controller.refill_refusals SET ended='given_up'
+             WHERE plan=$1 AND job = ANY($2) AND ended IS DISTINCT FROM 'given_up'",
+            &[&fence.plan, &settled],
+        )
+        .await?;
+        t.execute(
+            "DELETE FROM usnm_controller.refill_refusals WHERE plan=$1
+             AND (last_at < now() - interval '90 days'
+               OR ended IS DISTINCT FROM 'given_up' AND job <> ALL($2))",
+            &[&fence.plan, &jobs],
+        )
+        .await?;
+        Ok(t.query(
+            "SELECT job, tries, ended IS NULL AND next_try <= now()
+             FROM usnm_controller.refill_refusals WHERE plan=$1",
+            &[&fence.plan],
+        )
+        .await?
+        .iter()
+        .map(|row| {
+            let (tries, due) = (row.get(1), row.get(2));
+            (row.get(0), Tried { tries, due })
+        })
+        .collect())
+    })
+    .await
+}
+
+/// The worker submits these refused jobs no more.
+pub async fn end_refusals(
+    db: &Db,
+    fence: &Fence,
+    jobs: &[String],
+    ended: &str,
+) -> anyhow::Result<()> {
+    db.transaction(async |t| {
+        fenced(t, fence).await?;
+        t.execute(
+            "UPDATE usnm_controller.refill_refusals SET ended=$3
+             WHERE plan=$1 AND job = ANY($2) AND ended IS NULL",
+            &[&fence.plan, &jobs, &ended],
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The host can't give these jobs up yet: they wait, and it counts as no try.
+pub async fn put_off(db: &Db, fence: &Fence, jobs: &[String]) -> anyhow::Result<()> {
+    db.transaction(async |t| {
+        fenced(t, fence).await?;
+        t.execute(
+            "UPDATE usnm_controller.refill_refusals SET next_try=now() + interval '1 hour'
+             WHERE plan=$1 AND job = ANY($2)",
+            &[&fence.plan, &jobs],
+        )
+        .await?;
+        Ok(())
     })
     .await
 }
