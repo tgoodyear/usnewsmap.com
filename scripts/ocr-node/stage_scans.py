@@ -197,13 +197,16 @@ class Stage:
             return True
 
     @staticmethod
-    def prune_file(name, here, cutoff):
+    def prune_file(name, here, cutoff, unread):
+        """Delete one old file; returns how many. A failure is noted, so the files after it still go."""
         try:
             if os.stat(name, dir_fd=here, follow_symlinks=False).st_mtime < cutoff:
                 os.unlink(name, dir_fd=here)
                 return 1
         except FileNotFoundError:
             pass
+        except OSError as err:
+            unread.append(err)
         return 0
 
     def prune_below(self, name, base, cutoff, unread):
@@ -222,7 +225,7 @@ class Stage:
             for _root, dirs, files, here in os.fwalk(
                     ".", topdown=False, onerror=unread.append, follow_symlinks=False, dir_fd=top):
                 for file in files:
-                    pruned += self.prune_file(file, here, cutoff)
+                    pruned += self.prune_file(file, here, cutoff, unread)
                 # The directories below this one were walked first: the empty ones go.
                 for below in dirs:
                     try:
@@ -264,7 +267,7 @@ class Stage:
             with locked():
                 try:
                     if not is_dir:
-                        pruned += self.prune_file(name, base, cutoff)
+                        pruned += self.prune_file(name, base, cutoff, unread)
                     elif not depth:
                         pruned += self.prune_below(name, base, cutoff, unread)
                     else:

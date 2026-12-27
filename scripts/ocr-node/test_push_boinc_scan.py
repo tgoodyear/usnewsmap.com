@@ -240,18 +240,19 @@ class PushKeepPage(unittest.TestCase):
     @unittest.skipIf(os.geteuid() == 0, "root reads and deletes in any directory")
     def test_prune_only_goes_on_past_a_failure_and_reports_it(self):
         stage = self.tmp / "stage"
-        old = [stage / f"keep/nbu_{b}/sn1/1.jp2" for b in "abc"]
+        old = [stage / f"keep/nbu_{b}/1.jp2" for b in ("a/sn1", "b/sn0", "b/sn1", "b/sn2", "c/sn1")]
         for f in old:
             f.parent.mkdir(parents=True)
             f.write_bytes(b"x")
             os.utime(f, (time.time() - 5 * 86400,) * 2)
-        old[1].parent.chmod(0o555)  # its file cannot be deleted
-        self.addCleanup(old[1].parent.chmod, 0o755)
+        old[2].parent.chmod(0o555)  # its file cannot be deleted
+        self.addCleanup(old[2].parent.chmod, 0o755)
         r = self.prune_only(stage)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("pruned 2", r.stderr)
+        # The count holds the files deleted before the failure and after it, in the same batch too.
+        self.assertIn("pruned 4", r.stderr)
         self.assertIn("warning: the prune failed at 1 places", r.stderr)
-        self.assertEqual([f.exists() for f in old], [False, True, False])
+        self.assertEqual([f.exists() for f in old], [False, False, True, False, False])
         self.assertFalse((stage / ".stage-scans.pruned").exists())
 
     def test_prune_only_takes_the_lock_for_one_line_box_page_at_a_time(self):
