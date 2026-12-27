@@ -145,7 +145,7 @@ HANDOFF_RETRY_VARS=" RETRY_JOB RETRY_JOBS RETRY_IMAGE RETRY_APP_VERSION RETRY_RE
 HANDOFF_COLLECT_VARS=" JOB_ID JOB_IDS HOST_ID COLLECT_PARALLEL COLLECT_GROUP_JOBS "
 # The line jobs' check (#1621), as root on the host: it only reads.
 HANDOFF_LINE_REPORT_VARS=" JOB_IDS "
-HANDOFF_EXPORT_VARS=" HANDOFF_PAGES HANDOFF_BATCH HANDOFF_BATCHES EXPORT_TOGETHER HANDOFF_JOB_PAGES HANDOFF_PLAN HANDOFF_MANIFEST ENGINE_IMAGE HANDOFF_SCANS HANDOFF_JOBS HANDOFF_CLAIMS HANDOFF_DEADLINE_RETRIES HANDOFF_LINE_READ HANDOFF_LINE_WORDS HANDOFF_TIMEOUT_SECS HANDOFF_COLUMN_CUT HANDOFF_REREAD_PAGES HANDOFF_REREAD_LIST_SHA256 "
+HANDOFF_EXPORT_VARS=" HANDOFF_PAGES HANDOFF_BATCH HANDOFF_BATCHES EXPORT_TOGETHER HANDOFF_JOB_PAGES HANDOFF_PLAN HANDOFF_MANIFEST ENGINE_IMAGE HANDOFF_SCANS HANDOFF_SCANS_IN_PLACE HANDOFF_JOBS HANDOFF_CLAIMS HANDOFF_DEADLINE_RETRIES HANDOFF_LINE_READ HANDOFF_LINE_WORDS HANDOFF_TIMEOUT_SECS HANDOFF_COLUMN_CUT HANDOFF_REREAD_PAGES HANDOFF_REREAD_LIST_SHA256 "
 # handoff.env must set these, as the Azure job sets them (its AZURE_CLIENT_ID is Container
 # Apps' identity; the Arc identity needs none).
 HANDOFF_HOST_VARS=" HANDOFF_URL COSMOS_ENDPOINT CURATED_URL REFERENCE_URL OUT_URL QUEUE_URL IDENTITY_ENDPOINT IMDS_ENDPOINT "
@@ -964,7 +964,8 @@ if [ "$TARGET:$STEP" = handoff:retry ]; then
 fi
 
 # The kept-scans store (#2508), for a step that reads a job's scan after prune-job-pages freed
-# its page: a bridge step (the host retry, the spot-check replays) and the controller's retry.
+# its page: a bridge step (the host retry, the spot-check replays) and the controller's retry;
+# and for an export that reads the original scans (HANDOFF_SCANS_IN_PLACE=1, #2653).
 # $CONF/kept-scans, when the host has one, names its directories, one absolute path a line.
 # Each is mounted read-only at its own path, so that a link the cold mover left in one
 # directory still leads into another that is listed (list the cold directory too), and the
@@ -972,7 +973,14 @@ fi
 # mounted: the step then says so if it needs it. Without the file nothing changes.
 KEPT_MOUNTS=()
 KEPT_SCANS=""
-if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = handoff:retry ]; }; then
+SCANS_IN_PLACE=false
+for v in ${VARS[@]+"${VARS[@]}"}; do
+  [[ $TARGET:$STEP:$v != handoff:export:HANDOFF_SCANS_IN_PLACE=?* ]] || SCANS_IN_PLACE=true
+done
+! $SCANS_IN_PLACE || [ -f "$CONF/kept-scans" ] ||
+  die "HANDOFF_SCANS_IN_PLACE needs $CONF/kept-scans, which names the scan directories"
+if [ -f "$CONF/kept-scans" ] &&
+  { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = handoff:retry ] || $SCANS_IN_PLACE; }; then
   kept_mounted=:
   read_kept_scans
   for kept_dir in ${KEPT_DIRS[@]+"${KEPT_DIRS[@]}"}; do
@@ -985,11 +993,14 @@ if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = 
         [[ $kept_mounted != *":$kept_to:"* ]] || continue
         kept_mounted+="$kept_to:"
         KEPT_MOUNTS+=(-v "$kept_real:$kept_to:ro")
+        # In the container both names are plain directories: a reader that stays inside the
+        # directories it is given needs both (#2653).
+        KEPT_SCANS+="${KEPT_SCANS:+:}$kept_to"
       done
     else
       echo "warning: kept-scans directory $kept_dir is not there; not mounted" >&2
+      KEPT_SCANS+="${KEPT_SCANS:+:}$kept_dir"
     fi
-    KEPT_SCANS+="${KEPT_SCANS:+:}$kept_dir"
   done
 fi
 
@@ -1238,8 +1249,10 @@ if [ "$TARGET" = handoff ]; then
     tmpfs_max=${USNM_BOINC_EXPORT_TMPFS_MAX_MB:-16384}
     [[ $tmpfs_max =~ ^[0-9]{1,7}$ ]] || die "USNM_BOINC_EXPORT_TMPFS_MAX_MB is a number of MiB"
     if $queue_export && [ "$tmpfs_max" -gt 0 ]; then
+      originals=""
+      ! $SCANS_IN_PLACE || originals=$KEPT_SCANS
       tmpfs_mb=$(python3 - "$STAGE" "$tmpfs_max" "$EXPORT_TMPFS_SPARE_MB" \
-        "${USNM_BOINC_MEMINFO:-/proc/meminfo}" ${VARS[@]+"${VARS[@]}"} <<'PY'
+        "${USNM_BOINC_MEMINFO:-/proc/meminfo}" "$originals" ${VARS[@]+"${VARS[@]}"} <<'PY'
 import os
 import sys
 
@@ -1251,15 +1264,20 @@ try:
     most = min(most, available[0] >> 11)
 except (OSError, ValueError, IndexError):
     sys.exit(0)
-scans = [name for v in sys.argv[5:] if v.startswith("HANDOFF_SCANS=")
+roots = [root for root in sys.argv[5].split(":") if root]
+scans = [name for v in sys.argv[6:] if v.startswith("HANDOFF_SCANS=")
          for name in v.split("=", 1)[1].split(",") if name]
 total = 0
 try:
     for scan in scans:
         if not scan.startswith("keep/") or ".." in scan.split("/"):
             raise ValueError(scan)
-        for name in (scan, scan + ".json"):
-            total += os.lstat(os.path.join(stage, name)).st_size
+        # The original where the job reads that, by the same names in the same order.
+        places = [os.path.join(root, cache, scan[5:]) for cache in ("keep", "buffer") for root in roots]
+        place = next((p for p in places if os.path.isfile(p) and os.path.isfile(p + ".json")),
+                     os.path.join(stage, scan))
+        for name in (place, place + ".json"):
+            total += os.lstat(name).st_size
 except (OSError, ValueError):
     # The job says which scan is missing or misnamed.
     sys.exit(0)

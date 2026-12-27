@@ -16,7 +16,7 @@
 # set (buffer/<that path>, the same layout) is tried after keep: a page it fetched for a queued
 # OCR request is there (#1055). Either way the scan goes up as scans/keep/<that path>.<ext>,
 # the name the hand-off export takes, and the upload is a copy, so evicting the buffer scan later
-# can't take it from the hand-off. It pushes each one it finds, prints `pushed keep/<that
+# can't take it from the hand-off (except with --in-place, below). It pushes each one it finds, prints `pushed keep/<that
 # path>.<ext>` for it on stdout, prints `missing <page>` for
 # one with no cached scan, and then exits 3 if any was missing, so the caller can hand that
 # message back to the queue. It may be given with --scan.
@@ -41,6 +41,13 @@
 # the step command (no --onprem-step-arg is needed). Where the cache and the stage share a ZFS
 # pool the copy shares the scan's blocks, so nothing is read or written twice.
 #
+# --in-place <dir> (with --onprem-stage; one or more) names the scan directories, each holding
+# keep/ and buffer/, that the BOINC host also mounts read-only and lists in its kept-scans file
+# (#2653). A page whose scan and sidecar really are in one of them, whatever links lead there, is
+# not staged: the export reads the original. Its line is the same `pushed keep/<that path>.<ext>`.
+# Any other page is staged, and so is every Penn State page (psu_), whose cached file can change
+# under the same name.
+#
 # Each --scan goes up with its sidecar (<scan>.json) as scans/<path under --scans-root>, and
 # --manifest as manifests/<path under --manifests-root> (the hand-off job's HANDOFF_MANIFEST),
 # so each manifest snapshot keeps its own name. A blob already there with the same size is
@@ -49,7 +56,7 @@
 set -euo pipefail
 usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0" >&2; exit 2; }
 ACCOUNT="" MANIFEST="" SCANS_ROOT=/tank/ocr/scans MANIFESTS_ROOT=/tank/ocr/manifests WHAT_IF=false
-SCANS=() KEEP_PAGES=() TO_ONPREM=false ONPREM_ENV=prod STEP_CMD=() SKIP_TRUNCATED=false ONPREM_STAGE=""
+SCANS=() KEEP_PAGES=() TO_ONPREM=false ONPREM_ENV=prod STEP_CMD=() SKIP_TRUNCATED=false ONPREM_STAGE="" IN_PLACE=()
 while [ $# -gt 0 ]; do
   case $1 in
     --account) [ $# -ge 2 ] || usage; ACCOUNT=$2; shift 2 ;;
@@ -63,6 +70,7 @@ while [ $# -gt 0 ]; do
     --onprem-step-arg) [ $# -ge 2 ] || usage; STEP_CMD+=("$2"); shift 2 ;;
     --onprem-env) [ $# -ge 2 ] || usage; ONPREM_ENV=$2; shift 2 ;;
     --onprem-stage) [ $# -ge 2 ] || usage; ONPREM_STAGE=${2%/}; shift 2 ;;
+    --in-place) [ $# -ge 2 ] || usage; IN_PLACE+=("${2%/}"); shift 2 ;;
     --skip-truncated) SKIP_TRUNCATED=true; shift ;;
     -h | --help) usage ;;
     *) echo "error: unknown argument: $1" >&2; usage ;;
@@ -75,8 +83,12 @@ CONTAINER=boinc-handoff
 # Blob names are /-separated segments of [A-Za-z0-9._-], starting with a letter or digit
 # (usnm_store::validate_path), so the hand-off job can copy them.
 segments='^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$'
-uploads=() missing=() staged=() found_pages=() truncated=()
+uploads=() missing=() staged=() pushed=() found_pages=() truncated=()
 [ -z "$ONPREM_STAGE" ] || $TO_ONPREM || die "--onprem-stage goes with --to-onprem"
+[ ${#IN_PLACE[@]} -eq 0 ] || [ -n "$ONPREM_STAGE" ] || die "--in-place goes with --onprem-stage"
+for dir in ${IN_PLACE[@]+"${IN_PLACE[@]}"}; do
+  [[ $dir =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ $dir != *..* ]] || die "--in-place is an absolute directory"
+done
 if $TO_ONPREM; then
   if [ -n "$ONPREM_STAGE" ]; then
     [[ $ONPREM_STAGE =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ $ONPREM_STAGE != *..* ]] ||
@@ -131,12 +143,37 @@ for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
     fi
   fi
   if $TO_ONPREM; then
-    staged+=("$found" "$name")
+    staged+=("$found" "$name") pushed+=("$name")
   else
     uploads+=("$found" "scans/$name" "$found.json" "scans/$name.json")
     echo "pushed $name"
   fi
 done
+# Leaves in `staged` only the pages the export can't read where they are.
+if [ ${#IN_PLACE[@]} -gt 0 ] && [ ${#staged[@]} -gt 0 ]; then
+  roots=() files=() reals=() copies=()
+  for dir in "${IN_PLACE[@]}"; do
+    real=$(realpath -e -- "$dir" 2> /dev/null) && roots+=("$real") ||
+      echo "warning: --in-place $dir is not there" >&2
+  done
+  for ((i = 0; i < ${#staged[@]}; i += 2)); do files+=("${staged[i]}" "${staged[i]}.json"); done
+  mapfile -t reals < <(realpath -e -- "${files[@]}")
+  # A file that went away has no line here, and then every page is staged.
+  if [ ${#reals[@]} -eq ${#files[@]} ]; then
+    for ((i = 0; i < ${#staged[@]}; i += 2)); do
+      name=${staged[i + 1]} here=false
+      for root in ${roots[@]+"${roots[@]}"}; do
+        for set in keep buffer; do
+          f="$root/$set/${name#keep/}"
+          [ "${reals[i]}" != "$f" ] || [ "${reals[i + 1]}" != "$f.json" ] || here=true
+        done
+      done
+      if ! $here || [[ $name == keep/psu_* ]]; then copies+=("${staged[i]}" "$name"); fi
+    done
+    staged=(${copies[@]+"${copies[@]}"})
+  fi
+  echo "$((${#pushed[@]} - ${#staged[@]} / 2)) scans are read in place" >&2
+fi
 if $TO_ONPREM && [ -n "$ONPREM_STAGE" ]; then
   if [ ${#staged[@]} -gt 0 ]; then
     if $WHAT_IF; then
@@ -146,8 +183,8 @@ if $TO_ONPREM && [ -n "$ONPREM_STAGE" ]; then
         python3 "$(dirname "${BASH_SOURCE[0]}")/stage_scans.py" --stage "$ONPREM_STAGE" ||
         die "the scans were not all staged in $ONPREM_STAGE"
     fi
-    for ((i = 1; i < ${#staged[@]}; i += 2)); do echo "pushed ${staged[i]}"; done
   fi
+  for name in ${pushed[@]+"${pushed[@]}"}; do echo "pushed $name"; done
   for p in ${missing[@]+"${missing[@]}"}; do echo "missing $p"; done
   for t in ${truncated[@]+"${truncated[@]}"}; do echo "truncated $t"; done
   [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] || exit 3

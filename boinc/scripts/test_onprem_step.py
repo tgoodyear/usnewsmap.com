@@ -1699,6 +1699,49 @@ class OnpremStep(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("USNM_BOINC_EXPORT_TMPFS_MAX_MB is a number of MiB", done.stderr)
 
+    def test_an_export_that_reads_scans_in_place_gets_the_scan_directories(self):
+        # #2653: only with the variable, read-only, and the tmpfs is sized from the originals.
+        self.write_handoff_env()
+        conf = Path(self.conf.name)
+        stage, kept = conf / "stage", (conf / "kept").resolve()
+        page = "dlc_a/sn83020866/1828-03-06/1/1.jpg"
+        (stage / "keep").mkdir(parents=True)
+        (kept / "buffer" / page).parent.mkdir(parents=True)
+        (kept / "buffer" / page).write_bytes(b"s" * (6 << 20))
+        Path(f"{kept / 'buffer' / page}.json").write_text("{}")
+        alias = kept.parent / "kept-alias"
+        alias.symlink_to(kept)
+        (conf / "meminfo").write_text(f"MemAvailable: {8192 << 10} kB\n")
+
+        def export(*extra):
+            done, env = self.run_for_real(
+                "--env", "prod", "--target", "handoff", "--step", "export", "--wait-mins", "1",
+                "--var", "HANDOFF_PAGES=sn83020866/1828-03-06/ed-1/seq-1", "--var", "HANDOFF_BATCH=dlc_a",
+                "--var", "HANDOFF_PLAN=queue-feed-1", "--var", "HANDOFF_MANIFEST=queue-a/manifest.parquet",
+                "--var", "ENGINE_IMAGE=sha256:" + "c" * 64, "--var", "HANDOFF_SCANS=keep/" + page,
+                "--var", "HANDOFF_CLAIMS=1", *extra,
+                extra_env={"USNM_BOINC_SCAN_STAGE": str(stage), "USNM_BOINC_MEMINFO": str(conf / "meminfo")})
+            if done.returncode:
+                return done, []
+            return done, (conf / "podman-args").read_text().splitlines() + env.splitlines()
+
+        on = ("--var", "HANDOFF_SCANS_IN_PLACE=1")
+        done, _ = export(*on)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("HANDOFF_SCANS_IN_PLACE needs", done.stderr)
+        # The directory is mounted at the listed name and at its real one, and both are named.
+        (conf / "kept-scans").write_text(f"{alias}\n")
+        done, arguments = export(*on)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for name in (alias, kept):
+            self.assertIn(f"{kept}:{name}:ro", arguments)
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:{alias}", arguments)
+        self.assertIn("HANDOFF_SCANS_IN_PLACE=1", arguments)
+        self.assertIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m", arguments)
+        done, arguments = export()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse([a for a in arguments if str(kept) in a or "KEPT_SCANS" in a], arguments)
+
     def test_line_report_is_an_operators_step_taking_only_job_ids(self):
         self.write_handoff_env()
         ids = "a" * 64 + "," + "b" * 64

@@ -13,6 +13,11 @@
 //! later retry or spot-check replay reads the kept copy too, as for a page that was pruned, so a
 //! scan is shared only when the kept store holds the same bytes.
 //!
+//! A scan that was never staged, because the export read the original (`scan_in_place` in the
+//! controller's plan), is shared from the kept store itself: `scan.json` names the original. That
+//! needs no hold of its own, because nothing deletes or rewrites a cached scan, and submit's check
+//! of size and SHA-256 refuses one that did change.
+//!
 //! Whatever cannot be shared is copied as before, and the command says on stderr how many pages
 //! took each way and why ([`report`]).
 use crate::{atomic, atomic_download, kept, open_regular, read};
@@ -40,7 +45,7 @@ const MAX_REFERENCE: usize = 64 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct Reference {
     pub v: u32,
-    /// The staged file, as the server's steps see it.
+    /// The staged file or the original, as the server's steps see it.
     pub path: PathBuf,
     pub bytes: u64,
     pub sha256: String,
@@ -98,7 +103,8 @@ pub(crate) fn staged_paths(scans: &Path, job: &Job) -> anyhow::Result<[PathBuf; 
 
 /// Puts a reference to the staged scan in `job`'s folder `dir`, when sharing is on and the job
 /// can share. False means the caller copies the page. Of the staged file only the size is looked
-/// at, since submit checks its bytes. The kept copy is read and checked: it stands in for the
+/// at, since submit checks its bytes. With no staged file the reference names the original in the
+/// kept store. The kept copy is read and checked: it stands in for the
 /// job's own copy from here on.
 pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool> {
     if !scans.share {
@@ -126,15 +132,22 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
             })
             .map(|path| (root, path));
     }
-    let Some((root, path)) = staged else {
-        return copied("no staged scan");
+    let (wanted, kept) = (job.clone(), scans.kept.clone());
+    let (path, way) = if let Some((root, path)) = staged {
+        let file = path.clone();
+        match ask_kept(move || kept::holds(&wanted, &kept, &root, &file)) {
+            Some(true) => (path, "pull: shared"),
+            Some(false) => return copied("no kept copy to fall back to"),
+            None => return copied(NO_ANSWER),
+        }
+    } else {
+        let tree = scans.staged.clone();
+        match ask_kept(move || kept::original(&wanted, &kept, tree.as_deref())) {
+            Some(Ok(path)) => (path, "pull: shared, read in place"),
+            Some(Err(_)) => return copied("no staged scan and no original"),
+            None => return copied(NO_ANSWER),
+        }
     };
-    let (wanted, kept, file) = (job.clone(), scans.kept.clone(), path.clone());
-    match ask_kept(move || kept::holds(&wanted, &kept, &root, &file)) {
-        Some(true) => {}
-        Some(false) => return copied("no kept copy to fall back to"),
-        None => return copied(NO_ANSWER),
-    }
     Reference {
         v: 1,
         path,
@@ -143,7 +156,7 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
         refused: None,
     }
     .save(dir)?;
-    note("pull: shared".into(), job.scan.bytes);
+    note(way.into(), job.scan.bytes);
     Ok(true)
 }
 
@@ -167,7 +180,8 @@ fn ask_kept<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option
     answer
 }
 
-fn kept_scan(job: &Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>> {
+/// The kept copy of the job's scan, checked.
+pub(crate) fn kept_scan(job: &Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>> {
     let (job, roots) = (job.clone(), roots.to_vec());
     ask_kept(move || kept::kept_scan(&job, &roots)).context(NO_ANSWER)?
 }
@@ -496,11 +510,51 @@ mod tests {
         std::fs::remove_file(&f.kept).unwrap();
         std::fs::hard_link(&f.staged, &f.kept).unwrap();
         assert!(!f.refer());
-        // No staged scan, or a link in its place.
-        let f = fixture();
+        assert!(!f.dir.join(REFERENCE).exists());
+    }
+
+    #[test]
+    fn a_job_whose_scan_was_never_staged_refers_to_the_original() {
+        // Nothing is staged, or a link is in its place.
+        for link in [false, true] {
+            let f = fixture();
+            std::fs::remove_file(&f.staged).unwrap();
+            if link {
+                std::os::unix::fs::symlink(&f.kept, &f.staged).unwrap();
+            }
+            assert!(f.refer());
+            let reference = Reference::load(&f.dir).unwrap().unwrap();
+            assert_eq!(reference.path, f.kept.canonicalize().unwrap());
+            let input = f.open().unwrap();
+            assert!(input.shared());
+            assert_eq!(input.bytes, scan(1));
+            assert!(!f.dir.join("page").exists());
+            // One that changed is refused, and nothing is written to it.
+            std::fs::write(&f.kept, vec![9; scan(1).len()]).unwrap();
+            assert!(f.open().is_err());
+            assert_eq!(std::fs::read(&f.kept).unwrap(), vec![9; scan(1).len()]);
+        }
+        // Outside the store, in the staging tree, changed, or a Penn State page.
+        let mut f = fixture();
         std::fs::remove_file(&f.staged).unwrap();
+        let away = f._tmp.path().join("away");
+        let batch = f.scans.kept[0].join("keep").join(&f.job.message.batch);
+        std::fs::rename(&batch, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &batch).unwrap();
         assert!(!f.refer());
-        std::os::unix::fs::symlink(&f.kept, &f.staged).unwrap();
+        std::fs::remove_file(&batch).unwrap();
+        std::fs::rename(&away, &batch).unwrap();
+        f.scans.staged = Some(f.scans.kept[0].join("keep"));
+        assert!(!f.refer());
+        f.scans.staged = None;
+        std::fs::write(&f.kept, vec![9; scan(1).len()]).unwrap();
+        assert!(!f.refer());
+        std::fs::write(&f.kept, scan(1)).unwrap();
+        assert!(f.refer());
+        std::fs::remove_file(f.dir.join(REFERENCE)).unwrap();
+        f.job.message.batch = "psu_ada".into();
+        let psu = staged_paths(&f.scans.kept[0], &f.job).unwrap()[0].clone();
+        atomic(&psu, &scan(1)).unwrap();
         assert!(!f.refer());
         assert!(!f.dir.join(REFERENCE).exists());
     }

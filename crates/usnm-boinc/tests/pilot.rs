@@ -2907,6 +2907,33 @@ async fn an_onprem_export_leaves_the_page_out_of_the_container() {
         std::fs::remove_file(job.join("page")).unwrap();
     }
 
+    // A scan that was read in place was never staged (#2653): a sharing pull refers to the
+    // original, and any other pull copies it. Without the kept store there is nothing to pull.
+    let empty = fx.tmp.path().join("nothing-staged");
+    std::fs::create_dir_all(&empty).unwrap();
+    scans.staged = Some(empty);
+    for share in [true, false] {
+        scans.share = share;
+        let server = fx.tmp.path().join(format!("server-in-place-{share}"));
+        let mut bare = scans.clone();
+        bare.kept.clear();
+        assert!(handoff::pull_with(container.as_ref(), &server, &id, bare)
+            .await
+            .is_err());
+        assert_eq!(
+            handoff::pull_with(container.as_ref(), &server, &id, scans.clone())
+                .await
+                .unwrap(),
+            Pulled::Reserved
+        );
+        let job = server.join("jobs").join(&id);
+        assert_eq!(job.join("page").exists(), !share);
+        assert_eq!(job.join("scan.json").exists(), share);
+        if !share {
+            assert_eq!(std::fs::read(job.join("page")).unwrap(), page);
+        }
+    }
+
     // After the staged scan is pruned: a retry of the reserved job uses the server's own
     // copy, and a job past reservation needs no page at all.
     std::fs::remove_dir_all(&pushed).unwrap();

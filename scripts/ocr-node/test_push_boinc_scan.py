@@ -140,6 +140,68 @@ class PushKeepPage(unittest.TestCase):
         stage.mkdir(exist_ok=True)
         return stage, self.run_push(*pages, extra=["--to-onprem", "--onprem-stage", str(stage), *extra])
 
+    def in_place(self, *pages, roots=None):
+        extra = ["--skip-truncated"]
+        extra += [arg for root in roots or [self.root] for arg in ("--in-place", str(root))]
+        stage, r = self.stage_push(*pages, extra=extra)
+        files = sorted(str(f.relative_to(stage)) for f in stage.rglob("*.jp*") if f.is_file())
+        return files, r
+
+    def test_in_place_leaves_the_scans_where_they_are(self):
+        # #2653: the same lines and the same status, with nothing in the staging tree.
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", cache_set="buffer", data=b"buffer scan")
+        self.scan("nbu_gage/sn1/1890-05-03/1/8", "jpg", data=b"keep scan")
+        self.scan("nbu_gage/sn1/1890-05-03/1/10", "jp2", data=bytes.fromhex(JP2_VECTORS["cut short: no EOC"]["hex"]))
+        pages = [f"nbu_gage/sn1/1890-05-03/1/{n}" for n in (7, 8, 9, 10)]
+        before = {f: (f.read_bytes(), f.stat().st_ino) for f in self.root.rglob("*") if f.is_file()}
+        files, r = self.in_place(*pages)
+        self.assertEqual(files, [])
+        self.assertIn("2 scans are read in place", r.stderr)
+        _, staged = self.stage_push(*pages, extra=["--skip-truncated"])
+        self.assertEqual((r.returncode, r.stdout), (staged.returncode, staged.stdout))
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("pushed keep/nbu_gage/sn1/1890-05-03/1/7.jp2", r.stdout)
+        self.assertIn("missing nbu_gage/sn1/1890-05-03/1/9", r.stdout)
+        self.assertIn("truncated nbu_gage/sn1/1890-05-03/1/10", r.stdout)
+        self.assertEqual(before, {f: (f.read_bytes(), f.stat().st_ino)
+                                  for f in self.root.rglob("*") if f.is_file()})
+
+    def test_in_place_stages_what_the_boinc_host_cannot_read_there(self):
+        # A batch the cold mover moved is a link into the other root: read in place only when that
+        # root is named too. A Penn State page is always staged.
+        cold = self.tmp / "cold"
+        self.scan("dlc_cold/sn1/1890-05-03/1/7", "jp2", cache_set="buffer")
+        self.scan("dlc_here/sn1/1890-05-03/1/7", "jp2", cache_set="buffer")
+        self.scan("psu_ada/sn1/1890-05-03/1/7", "jp2")
+        (cold / "buffer").mkdir(parents=True)
+        (self.root / "buffer/dlc_cold").rename(cold / "buffer/dlc_cold")
+        (self.root / "buffer/dlc_cold").symlink_to(cold / "buffer/dlc_cold")
+        pages = [f"{batch}/sn1/1890-05-03/1/7" for batch in ("dlc_cold", "dlc_here", "psu_ada")]
+
+        def names(batch):
+            return [f"keep/{batch}/sn1/1890-05-03/1/7.jp2{end}" for end in ("", ".json")]
+        files, r = self.in_place(*pages, roots=[self.root, cold])
+        self.assertEqual((r.returncode, files), (0, names("psu_ada")), r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [f"pushed {names(b)[0]}" for b in ("dlc_cold", "dlc_here", "psu_ada")])
+        files, r = self.in_place(*pages, roots=[self.root, self.tmp / "gone"])
+        self.assertEqual((r.returncode, files), (0, names("dlc_cold") + names("psu_ada")), r.stderr)
+        self.assertIn("is not there", r.stderr)
+        # A link elsewhere, and a page whose link leads to another page, are staged as well.
+        other = self.root / "keep/dlc_link"
+        other.symlink_to(cold / "buffer/dlc_cold")
+        files, r = self.in_place("dlc_link/sn1/1890-05-03/1/7", roots=[self.root, cold])
+        self.assertIn(names("dlc_link")[0], files, r.stderr)
+
+    def test_in_place_needs_a_stage_and_absolute_directories(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        page = "nbu_gage/sn1/1890-05-03/1/7"
+        for root in ("scans", "/", "/a/../b", "/a b"):
+            with self.subTest(root=root):
+                files, r = self.in_place(page, roots=[root])
+                self.assertEqual((r.returncode, r.stdout, files), (1, "", []))
+        r = self.run_push(page, extra=["--to-onprem", "--onprem-step-arg", "true", "--in-place", str(self.root)])
+        self.assertIn("--in-place goes with --onprem-stage", r.stderr)
+
     def test_onprem_stage_copies_the_scans_here_and_sends_nothing(self):
         # The staging tree is a directory on this machine: no tar, no step command, no Azure.
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", cache_set="buffer", data=b"buffer scan")

@@ -280,9 +280,9 @@ async fn job_page(
         Some(dir) => match staged_page(dir, job) {
             Ok(page) => page,
             // A job that was sharing has no copy but the kept one.
-            Err(e) => match crate::scan_share::kept_page(target, job, scans)? {
-                Some(page) => Some(page),
-                None => return Err(e),
+            Err(e) => match crate::scan_share::kept_scan(job, &scans.kept) {
+                Ok(page) => Some(page),
+                Err(_) => return Err(e),
             },
         },
         None => None,
@@ -296,10 +296,12 @@ async fn job_page(
     let page = match page {
         Some(bytes) => bytes,
         None => {
-            let bytes = store
-                .get(&format!("{src}/page"))
-                .await?
-                .with_context(|| format!("{src}/page is not in the hand-off container"))?;
+            let bytes = match store.get(&format!("{src}/page")).await? {
+                Some(bytes) => bytes,
+                // An export that read the original in place left no copy anywhere (#2653).
+                None => crate::scan_share::kept_scan(job, &scans.kept)
+                    .with_context(|| format!("{src}/page is not in the hand-off container"))?,
+            };
             ensure!(
                 bytes.len() <= boinc::MAX_SCAN,
                 "{src}/page is over its size limit"

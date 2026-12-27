@@ -1022,6 +1022,26 @@ async fn pg_controller_a_plan_without_a_status_page_does_not_need_one() {
     bench.all_done(1..=PAGES, "").await;
 }
 
+/// The tick learns which scans were left in place (#2653), and the plan stays the same plan.
+#[tokio::test]
+async fn pg_controller_a_scan_read_in_place_is_handed_over_as_such() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    let path = bench.dir.join("tick.json");
+    let mut tick: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    tick["scan_in_place"] = json!(["/scans"]);
+    std::fs::write(&path, tick.to_string()).unwrap();
+    let pages = without_scans(&bench);
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    bench.all_done(pages, "").await;
+    for e in bench.handover() {
+        let in_place = e["entry"]["pushed_to"] == "in-place";
+        assert_eq!(in_place, !e["entry"]["scan"].is_null(), "{e}");
+    }
+}
+
 /// The smallest hold still has room for a refused job and for another.
 #[tokio::test]
 async fn pg_controller_the_smallest_hold_tries_a_refused_job_again() {

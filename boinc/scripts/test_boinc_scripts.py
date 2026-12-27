@@ -2134,6 +2134,82 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("among the scans pushed", r.stderr)
 
+    def test_handoff_export_reads_the_original_scans_in_place(self):
+        # #2653: each scan from the scan directories when it is there, else its staged copy.
+        mount, tank, cold, away = (os.path.join(self.tmp, n) for n in ("scans-mount", "tank", "cold", "away"))
+        for root in (mount, tank, cold, away):
+            os.makedirs(root)
+
+        def write(root, name, body):
+            os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+            Path(root, name).write_text(body)
+            Path(root, name + ".json").write_text(body + " sidecar")
+
+        def tail(batch):
+            return f"{batch}/sn83045462/1890-05-03/1/1.jp2"
+
+        write(tank, "buffer/" + tail("dlc_here"), "here")
+        write(cold, "buffer/" + tail("dlc_cold"), "cold")
+        os.symlink(os.path.join(cold, "buffer/dlc_cold"), os.path.join(tank, "buffer/dlc_cold"))
+        write(mount, "keep/" + tail("dlc_staged"), "staged")
+        # Both have it: a Penn State page, one whose link leaves the directories, and one with no
+        # sidecar beside the original are read from the staged copy.
+        write(tank, "keep/" + tail("psu_ada"), "original")
+        write(away, tail("dlc_out"), "original")
+        os.symlink(os.path.join(away, "dlc_out"), os.path.join(tank, "keep/dlc_out"))
+        write(tank, "keep/" + tail("dlc_bare"), "original")
+        os.remove(os.path.join(tank, "keep", tail("dlc_bare") + ".json"))
+        for batch in ("psu_ada", "dlc_out", "dlc_bare"):
+            write(mount, "keep/" + tail(batch), "staged")
+        self.stub(self.COPY_STUB + "\n" +
+                  'if [ "$1" = export ]; then\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
+                  f'  mkdir -p "$root/jobs/{"a" * 64}"\n'
+                  f'  for f in page request.json record.json; do echo x > "$root/jobs/{"a" * 64}/$f"; done\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --scans ] && j=$((i + 1)) && scans=${!j}; done\n'
+                  '  (cd "$scans" && grep -r . . | sort | sed "s/^/copied /") >> "$STUB_LOG"\n'
+                  'fi')
+
+        def export(batches, **env):
+            if os.path.exists(self.log):
+                os.remove(self.log)
+            return self.handoff("export", **{
+                "HANDOFF_MANIFEST": "pages-v1/manifest.parquet",
+                "HANDOFF_PAGES": "sn83045462/1890-05-03/ed-1/seq-1", "HANDOFF_BATCH": batches[0],
+                "HANDOFF_SCANS": ",".join("keep/" + tail(b) for b in batches), "HANDOFF_PLAN": "queue-feed",
+                "ENGINE_IMAGE": "sha256:" + "a" * 64, "HANDOFF_CLAIMS": "1", "HANDOFF_LOCAL_SCANS": "1",
+                "USNM_HANDOFF_SCANS_MOUNT": mount, "HANDOFF_SCANS_IN_PLACE": "1",
+                "USNM_KEPT_SCANS": f"{tank}:{cold}:/nowhere", **env})
+
+        want = {"dlc_here": "here", "dlc_cold": "cold", "dlc_staged": "staged", "psu_ada": "staged",
+                "dlc_out": "staged", "dlc_bare": "staged"}
+        r = export(list(want))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            sorted(c for c in self.calls() if c.startswith("copied ")),
+            sorted(f"copied ./keep/{tail(b)}{end}:{body}{more}" for b, body in want.items()
+                   for end, more in (("", ""), (".json", " sidecar"))))
+        self.assertIn("reading 2 of 6 scans in place", r.stdout + r.stderr)
+        # Without the setting only the staging tree is read, whatever is mounted.
+        r = export(["dlc_here"], HANDOFF_SCANS_IN_PLACE="")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("among the scans pushed", r.stderr)
+        # A scan in neither place stops the export before it runs.
+        r = export(["dlc_here", "dlc_none"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dlc_none/sn83045462/1890-05-03/1/1.jp2 among the scans pushed", r.stderr)
+        self.assertFalse(os.path.exists(self.log) and [c for c in self.calls() if c.startswith("export ")])
+        # With every scan read in place the prune may have emptied the staging tree.
+        shutil.rmtree(os.path.join(mount, "keep"))
+        self.assertEqual(export(["dlc_here"]).returncode, 0)
+        os.mkdir(os.path.join(mount, "keep"))
+        for env in ({"HANDOFF_SCANS_IN_PLACE": "yes"}, {"USNM_KEPT_SCANS": "/nowhere"}, {"USNM_KEPT_SCANS": ""},
+                    {"HANDOFF_CLAIMS": ""}):
+            with self.subTest(env=env):
+                r = export(["dlc_here"], **env)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("HANDOFF_SCANS_IN_PLACE", r.stderr)
+
     def test_handoff_line_export_reads_the_staged_pages_alto_and_manifest(self):
         # #1621: a line export's scans, LoC ALTO and manifest all come from the staging tree.
         mount = os.path.join(self.tmp, "scans-mount")

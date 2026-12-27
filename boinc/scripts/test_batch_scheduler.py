@@ -8698,6 +8698,59 @@ class QueueTransportTests(unittest.TestCase):
         # Export in the hand-off container takes its scans from the container, as before.
         self.assertNotIn("--onprem-stage", batch.Transport(cfg, Path("."), onprem_handoff=("claim",)).push_args())
 
+    def test_scan_in_place_leaves_scans_in_the_directories_it_names(self):
+        # #2653: the push gets the directories and the export says that it reads them.
+        cfg = {**queue_config(), "scan_stage": "/srv/stage", "step_command": ["ssh", "root@boinc.example", "--"]}
+        cfg["scans_root"] = "/tank/ocr/scans"
+        on = {**cfg, "scan_in_place": ["/tank/ocr/scans", "/cold/scans"]}
+        staging = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+        reading = batch.Transport(on, Path("."), onprem_handoff=("export",))
+        self.assertEqual(reading.push_args(), staging.push_args() +
+                         ["--in-place", "/tank/ocr/scans", "--in-place", "/cold/scans"])
+        base = "keep/dlc_aaa/sn1/1890-05-03/1/1"
+
+        def export(t, pushed_to):
+            page = {"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "pushed_to": pushed_to,
+                    "scan_base": base, "scan": f"/tank/ocr/scans/{base}.jp2"}
+            with patch.object(t, "push_pages", return_value=({base: f"{base}.jp2"}, [], {})) as push, \
+                    patch.object(t, "step") as step:
+                t.export([page], [])
+            return push.call_count, step.call_args.kwargs.get("HANDOFF_SCANS_IN_PLACE")
+
+        # Turning it on pushes nothing again; turning it off stages what was left in place.
+        self.assertEqual(export(reading, "in-place"), (0, "1"))
+        self.assertEqual(export(reading, "onprem"), (0, "1"))
+        self.assertEqual(export(reading, "container"), (1, "1"))
+        self.assertEqual(export(staging, "in-place"), (1, None))
+        self.assertEqual(export(staging, "onprem"), (0, None))
+        # The hand-off container has no scan directories.
+        away = batch.Transport(on, Path("."), onprem_handoff=("claim",))
+        self.assertEqual(away.push_destination, "container")
+        self.assertNotIn("--in-place", away.push_args())
+        # The refill worker's entry says which it was; one from an older worker was staged.
+        for entry, where in (({"scan": "s"}, "onprem"), ({"scan": "s", "pushed_to": "in-place"}, "in-place")):
+            claim = {}
+            batch.refill_worker_scan(claim, entry)
+            self.assertEqual(claim, {"scan": "s", "pushed_to": where})
+
+    def test_scan_in_place_is_a_list_of_directories_beside_scan_stage_and_not_allocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "config.json")
+
+            def load(**changes):
+                base = queue_config()
+                del base["pages"]
+                path.write_text(json.dumps({**base, **changes}))
+                return batch.load_config(path)
+
+            on = load(scan_stage="/srv/stage", scan_in_place=["/a/scans", "/b/scans"])
+            self.assertEqual(batch.digest(on), batch.digest(load()))
+            for roots in ([], "/a", None, ["a"], ["/"], ["/a/../b"], ["/a b"], [7], ["/a"] * 9):
+                with self.subTest(roots=roots), self.assertRaises(ValueError):
+                    load(scan_stage="/srv/stage", scan_in_place=roots)
+            with self.assertRaises(ValueError):
+                load(scan_in_place=["/a/scans"])
+
     def test_scan_stage_is_an_absolute_directory_of_a_queue_plan_and_not_allocation(self):
         directory = Path(tempfile.mkdtemp(prefix="scan-stage-test-"))
         path = directory / "config.json"

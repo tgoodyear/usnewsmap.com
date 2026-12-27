@@ -21,6 +21,9 @@
 #                         [HANDOFF_CLAIMS=1] the pages came off the work queues (step claim):
 #                         their claims/<doc_id>.json come down too and each job keeps its queue
 #                         message and ledger row (usnm-boinc export --claims)
+#                         [HANDOFF_SCANS_IN_PLACE=1] with HANDOFF_CLAIMS=1 on the BOINC host: a
+#                         listed scan is read from USNM_KEPT_SCANS' keep/ or buffer/ if it is
+#                         there, else from the staging tree (#2653)
 #                         [HANDOFF_DEADLINE_RETRIES=<id>[,...]] with HANDOFF_CLAIMS=1: dead-lettered
 #                         jobs whose page an operator retries with another deadline (step
 #                         deadline-retry, #1417): their journals and deadline-retry/ records come
@@ -514,24 +517,69 @@ case "${HANDOFF_STEP:-}" in
     scans_dir="$work/scans"
     local_scans=${USNM_HANDOFF_SCANS_MOUNT:-/scans}
     if [ "${HANDOFF_LOCAL_SCANS:-}" = 1 ]; then
-      [ -d "$local_scans/keep" ] || fail "HANDOFF_LOCAL_SCANS is set but $local_scans/keep isn't mounted"
+      [ -d "$local_scans/keep" ] || [ "${HANDOFF_SCANS_IN_PLACE:-}" = 1 ] ||
+        fail "HANDOFF_LOCAL_SCANS is set but $local_scans/keep isn't mounted"
       scans_dir=$local_scans
     fi
+    # The original scans' directories (#2653), when the export reads those: each name, and where
+    # it really is.
+    kept_roots=() kept_reals=()
+    case ${HANDOFF_SCANS_IN_PLACE:-} in
+      "") ;;
+      1)
+        [ "$scans_dir" = "$local_scans" ] && [ "${HANDOFF_CLAIMS:-}" = 1 ] ||
+          fail "HANDOFF_SCANS_IN_PLACE is for queue-fed pages on the BOINC host"
+        IFS=: read -r -a named <<< "${USNM_KEPT_SCANS:-}"
+        for root in ${named[@]+"${named[@]}"}; do
+          real=$(realpath -e -- "$root" 2> /dev/null) || continue
+          kept_roots+=("$root") kept_reals+=("$real")
+        done
+        [ "${#kept_roots[@]}" -gt 0 ] || fail "HANDOFF_SCANS_IN_PLACE is set but no scan directory is mounted" ;;
+      *) fail "HANDOFF_SCANS_IN_PLACE is 1 or unset" ;;
+    esac
+    # The original of a scan listed as keep/<page>.<ext>, if it is there with its sidecar and both
+    # really are in one of those directories, whatever links lead to them.
+    original_scan() {
+      local set root real f file side
+      for set in keep buffer; do
+        for root in "${kept_roots[@]}"; do
+          f=$root/$set/${1#keep/}
+          [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$f.json" ] && [ ! -L "$f.json" ] || continue
+          file=$(realpath -e -- "$f") && side=$(realpath -e -- "$f.json") || continue
+          for real in "${kept_reals[@]}"; do
+            if [[ $file == "$real"/* && $side == "$file.json" ]]; then
+              echo "$f"
+              return
+            fi
+          done
+        done
+      done
+    }
     if [ -n "${HANDOFF_SCANS:-}" ]; then
       IFS=, read -r -a scans <<< "$HANDOFF_SCANS"
       [ "${#scans[@]}" -le 500 ] || fail "HANDOFF_SCANS is at most 500 cached scans"
-      scan_copies=()
+      scan_copies=() in_place=0
       for scan in "${scans[@]}"; do
         [[ "$scan" =~ ^keep/[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] && [[ "$scan" != *..* ]] ||
           fail "HANDOFF_SCANS must name cached scans under keep/"
         if [ "$scans_dir" = "$local_scans" ]; then
           # Exactly the listed files, copied out of the staging tree: an older scan of the page
           # in another format there must not stand in for the one just pushed.
+          # A Penn State page is always read from its staged copy: the cached file can change
+          # under the same name.
+          from=""
+          if [ "${#kept_roots[@]}" -gt 0 ] && [[ $scan != keep/psu_* ]]; then from=$(original_scan "$scan"); fi
+          if [ -n "$from" ]; then
+            mkdir -p "$(dirname "$work/scans/$scan")"
+            scan_copies+=("$from" "$work/scans/$scan" "$from.json" "$work/scans/$scan.json")
+            in_place=$((in_place + 1))
+            continue
+          fi
           for suffix in "" .json; do
             [ -f "$local_scans/$scan$suffix" ] && [ ! -L "$local_scans/$scan$suffix" ] ||
               fail "no $scan$suffix among the scans pushed to this host"
             mkdir -p "$(dirname "$work/scans/$scan")"
-            scan_copies+=("$scan$suffix")
+            scan_copies+=("$local_scans/$scan$suffix" "$work/scans/$scan$suffix")
           done
           continue
         fi
@@ -543,9 +591,9 @@ case "${HANDOFF_STEP:-}" in
       if [ "${#scan_copies[@]}" -gt 0 ]; then
         # Eight copies at a time (#2387). One at a time, 500 scans took about 80 s of a 105 s
         # export: the staging tree read at about 50 MB/s, and at about 350 MB/s eight at a time.
-        # Every name passed the pattern above, so none holds a blank, a quote or an @.
+        [ "$in_place" -eq 0 ] || log "reading $in_place of ${#scans[@]} scans in place"
         printf '%s\0' "${scan_copies[@]}" |
-          xargs -0 -r -P "$STAGE_PARALLEL" -I@ cp "$local_scans/@" "$work/scans/@" ||
+          xargs -0 -r -P "$STAGE_PARALLEL" -n 2 cp ||
           fail "copying the staged scans failed"
       fi
       if [ -n "${HANDOFF_JOBS:-}" ]; then
