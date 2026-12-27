@@ -834,6 +834,8 @@ class Install(unittest.TestCase):
                     ONPREM / "usnm-boinc-held-archive@.timer": "usnm-boinc-held-archive@.timer",
                     ONPREM / "usnm-boinc-archive-report.service": "usnm-boinc-archive-report.service",
                     ONPREM / "usnm-boinc-archive-report.timer": "usnm-boinc-archive-report.timer",
+                    HERE / "usnm-stage-scans-prune.service": "usnm-stage-scans-prune.service",
+                    HERE / "usnm-stage-scans-prune.timer": "usnm-stage-scans-prune.timer",
                     **{path: path.name for path in RUST_UNITS}}
         self.assertEqual(sorted(p.name for p in self.units.iterdir()), sorted(expected.values()))
         for source, name in expected.items():

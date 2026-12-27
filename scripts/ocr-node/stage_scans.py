@@ -12,9 +12,13 @@ block cloning, when the cache and the stage are in one pool) stages a scan witho
 writing its data, and any other falls back to an ordinary copy. A staged file gets the time it
 was staged, not the scan's, because the prune goes by that time.
 
-Staged files older than 4 days are pruned at most once an hour, as the receive step does. The
-files and directories made here are given the stage directory's owner, so the receive step on
-the BOINC host can still prune them.
+Staged files older than 4 days are pruned by a run of its own, `--prune-only`, which
+usnm-stage-scans-prune.timer starts every hour. It holds the lock for one batch directory at a
+time, so a push waits for one directory at most. A push prunes only when no prune has finished a
+walk that began in the last 6 hours: the walk reads the times of every staged file, and took 5
+to 8 minutes of each controller round while a push did it hourly. The files and directories made
+here are given the stage directory's owner, so the receive step on the BOINC host can still
+prune them.
 
 The receive step and this helper write and prune one tree from two machines, so both hold one
 lock while they do: a POSIX lock (lockf) on `.stage-scans.lock` in the stage. An NFS server
@@ -29,6 +33,7 @@ symbolic link put where a directory or a file goes is refused or replaced, never
 
 import argparse
 import concurrent.futures
+import contextlib
 import errno
 import fcntl
 import os
@@ -46,6 +51,10 @@ SCAN_CAP = 64 * 1024 * 1024
 SIDECAR_CAP = 64 * 1024
 WRITERS = 8
 PRUNE_AFTER = 4 * 86400
+# How old the last prune is before a push does one itself: the timer has stopped, or never ran.
+PUSH_PRUNES_AFTER = 6 * 3600
+# Between two directories of a --prune-only run the lock is free this long, for a waiting push.
+PRUNE_PAUSE = 0.05
 PRUNE_TOPS = ("keep", "loc-alto", "line-boxes", "manifests")
 LOCK = ".stage-scans.lock"
 STAMP = ".stage-scans.pruned"
@@ -180,13 +189,57 @@ class Stage:
             os.close(src)
         return info.st_size, shared
 
-    def prune(self, now):
-        """Delete staged files older than 4 days, at most once an hour; returns how many."""
+    def prune_due(self, now):
+        """Whether the last whole prune is old enough for a push to do one."""
         try:
-            if 0 <= now - os.stat(STAMP, dir_fd=self.fd, follow_symlinks=False).st_mtime < 3600:
-                return 0
+            return not 0 <= now - os.stat(STAMP, dir_fd=self.fd, follow_symlinks=False).st_mtime < PUSH_PRUNES_AFTER
+        except FileNotFoundError:
+            return True
+
+    @staticmethod
+    def prune_file(name, here, cutoff):
+        try:
+            if os.stat(name, dir_fd=here, follow_symlinks=False).st_mtime < cutoff:
+                os.unlink(name, dir_fd=here)
+                return 1
         except FileNotFoundError:
             pass
+        return 0
+
+    def prune_below(self, name, base, cutoff, unread):
+        """Delete the old files and the empty directories in directory `name` of the open directory
+        `base`, and `name` itself once it is empty; returns how many files."""
+        pruned = 0
+        try:
+            top = os.open(name, DIRECTORY, dir_fd=base)
+        except FileNotFoundError:
+            return 0
+        except OSError as err:
+            unread.append(err)
+            return 0
+        try:
+            # fwalk hands over each directory open, and does not go into a symbolic link.
+            for _root, dirs, files, here in os.fwalk(
+                    ".", topdown=False, onerror=unread.append, follow_symlinks=False, dir_fd=top):
+                for file in files:
+                    pruned += self.prune_file(file, here, cutoff)
+                # The directories below this one were walked first: the empty ones go.
+                for below in dirs:
+                    try:
+                        os.rmdir(below, dir_fd=here)
+                    except OSError:
+                        pass
+        finally:
+            os.close(top)
+        try:
+            os.rmdir(name, dir_fd=base)
+        except OSError:
+            pass
+        return pruned
+
+    def prune(self, now, locked=contextlib.nullcontext):
+        """Delete staged files older than 4 days; returns how many. `locked` is entered once for
+        each directory at the second level (a batch, under keep/)."""
         cutoff = now - PRUNE_AFTER
         pruned = 0
         unread = []
@@ -199,22 +252,16 @@ class Stage:
                 unread.append(err)
                 continue
             try:
-                # fwalk hands over each directory open, and does not go into a symbolic link.
-                for _root, dirs, files, here in os.fwalk(
-                        ".", topdown=False, onerror=unread.append, follow_symlinks=False, dir_fd=base):
-                    for name in files:
-                        try:
-                            if os.stat(name, dir_fd=here, follow_symlinks=False).st_mtime < cutoff:
-                                os.unlink(name, dir_fd=here)
-                                pruned += 1
-                        except FileNotFoundError:
-                            pass
-                    # The directories below this one were walked first: the empty ones go.
-                    for name in dirs:
-                        try:
-                            os.rmdir(name, dir_fd=here)
-                        except OSError:
-                            pass
+                with os.scandir(base) as entries:
+                    found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+                for name, is_dir in found:
+                    with locked():
+                        if is_dir:
+                            pruned += self.prune_below(name, base, cutoff, unread)
+                        else:
+                            pruned += self.prune_file(name, base, cutoff)
+            except OSError as err:
+                unread.append(err)
             finally:
                 os.close(base)
         # Stamped only when the walk read every directory, so one that left some out is tried
@@ -252,7 +299,9 @@ def read_pairs(lines):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--stage", required=True, help="the staging tree the BOINC host's export reads")
-    parser.add_argument("--no-prune", action="store_true", help="leave the hourly prune to another run")
+    parser.add_argument("--no-prune", action="store_true", help="leave the prune to another run")
+    parser.add_argument("--prune-only", action="store_true",
+                        help="stage nothing (stdin is not read): prune, taking the lock for one directory at a time")
     parser.add_argument("--wait-mins", type=int, default=30,
                         help="how long to wait for the stage's lock (default 30)")
     args = parser.parse_args()
@@ -261,6 +310,23 @@ def main():
         sys.exit(f"error: --stage {args.stage} is not a directory here")
     if not 1 <= args.wait_mins <= 1440:
         sys.exit("error: --wait-mins is 1 to 1440")
+    if args.prune_only:
+        if args.no_prune:
+            sys.exit("error: --prune-only and --no-prune exclude each other")
+        stage = Stage(root)
+
+        @contextlib.contextmanager
+        def locked():
+            # Closing the file gives the lock back.
+            held = stage.lock(args.wait_mins)
+            try:
+                yield
+            finally:
+                os.close(held)
+            time.sleep(PRUNE_PAUSE)
+
+        print(f"pruned {stage.prune(time.time(), locked)}", file=sys.stderr)
+        return
     pairs = read_pairs(sys.stdin)
     stage = Stage(root)
     # One writer or prune at a time, here or on the BOINC host: a prune removes old files and
@@ -284,7 +350,8 @@ def main():
             shared += was_shared
     if failed:
         sys.exit(f"error: {len(failed)} of {len(jobs)} files were not staged, the first {sorted(failed)[0]}")
-    pruned = 0 if args.no_prune else stage.prune(time.time())
+    now = time.time()
+    pruned = stage.prune(now) if not args.no_prune and stage.prune_due(now) else 0
     print(f"staged {len(jobs)} files ({total} bytes, {shared} by copy_file_range), pruned {pruned}",
           file=sys.stderr)
 
