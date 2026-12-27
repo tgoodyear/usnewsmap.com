@@ -566,8 +566,28 @@ jq -r 'select(.plan == "chr-lines-1621") | "\(.job.id) \(.stage) \(.job.message.
 
 Each line is a job id, its stage and its page. Keep the jobs of this export's pages, including
 any still at `prepared`. Run the export again with the same variables plus `--var HANDOFF_JOBS=<those job ids>`, so the existing
-records load. If a write-back failed and the log has `USNM-HANDOFF-RECORD` lines, restore the
-records from them first.
+records load.
+
+If a write-back failed, first settle the jobs the store lost. The log has their records, on
+`USNM-HANDOFF-RECORD` lines, along with those of some jobs that were written after all. Hold the
+hand-off lock while you do it. For each job with such a line:
+
+- **The store has `jobs/<job id>/record.json`:** leave the job alone. A job's record is written
+  after its other files, so the job is complete. It may also have moved on since, and the log's
+  record would undo that.
+- **The store has no record:** that alone doesn't show that the write failed, because the archive
+  removes a finished job's record. Restore the record only if all of these are true:
+  - No later line of the log says the job was written.
+  - The controller's journal has no such job, and neither has any archive batch.
+  - BOINC has no workunit for it.
+  - Its scan is still in the staging area or the kept store, with the sha256 that the record names.
+    The log doesn't have the scan, and `HANDOFF_JOBS` doesn't stage it again.
+  - For a line job, its LoC ALTO and `line-read` files are in the store. The log doesn't have those
+    either.
+
+  Then write the job's last `USNM-HANDOFF-RECORD` line there as `record.json`, after its
+  `request.json` if that is missing. The request is the record's `job` field (`jq .job`). If any
+  of these is false or you can't tell, leave the job out and settle it by hand.
 
 ### 5. Submit, collect and check
 
