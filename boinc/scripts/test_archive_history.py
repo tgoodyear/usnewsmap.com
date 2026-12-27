@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -2672,6 +2673,69 @@ class BridgeTests(unittest.TestCase):
             self.assertRaises(TimeoutError, store.ask, {})
         self.assertLessEqual(waits[0], 2)
 
+    def test_time_with_several_questions_open_counts_once(self):
+        clock = [100.0]
+        with mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            with store.timed():
+                clock[0] += 3
+                with store.timed():
+                    clock[0] += 4
+                    self.assertEqual(store.used(), 7)
+                clock[0] += 2
+            clock[0] += 30
+            self.assertEqual(store.used(), 9)
+
+    def test_a_reader_that_did_not_answer_is_not_asked_again(self):
+        # Its late answer would be taken for the next page's.
+        with archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            with mock.patch.object(archive.select, "select", lambda *_args: ([], [], [])):
+                self.assertRaises(TimeoutError, store.ask, {})
+            self.assertEqual((len(store.children), store.idle), (1, []))
+
+    def test_no_question_is_asked_once_another_has_stopped_the_store(self):
+        with mock.patch.object(archive.subprocess, "Popen") as popen, \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            store.stop("injected")
+            self.assertIsNone(store.ask({}))
+            popen.return_value.stdin.write.assert_not_called()
+            self.assertEqual((len(store.children), store.idle), (1, []))
+            popen.return_value.kill.assert_called()  # started after the stop, which did not see it
+
+    def test_a_store_that_stops_ends_every_reader(self):
+        # One waits for a question and one is still answering, as when another's answer is late.
+        with archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            readers = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE) for _ in range(2)]
+            store.children, store.idle = list(readers), readers[:1]
+            store.stop("injected")
+            for reader in readers:
+                self.assertEqual(reader.wait(timeout=10), -signal.SIGKILL)
+
+    def test_a_store_that_stops_as_a_question_is_written_does_not_wait_for_its_answer(self):
+        # A pipe nothing is written to stands for a reader that does not answer.
+        silent, other = os.pipe()
+        self.addCleanup(os.close, other)
+        with mock.patch.object(archive.subprocess, "Popen") as popen, \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            popen.return_value.stdout = open(silent, "rb", buffering=0)
+            popen.return_value.stdin.write.side_effect = lambda _question: store.stop("injected")
+            started = time.monotonic()
+            self.assertIsNone(store.ask({}))
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual((len(store.children), store.idle), (1, []))
+
+    def test_an_answer_that_comes_after_the_store_stopped_is_not_used(self):
+        with mock.patch.object(archive.subprocess, "Popen"), \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            def answer(_fd, _size):
+                store.stopped = "injected"
+                return b'{"path": "/kept/a"}\n'
+
+            with mock.patch.object(archive.select, "select", lambda read, *_args: (read[:1], [], [])), \
+                    mock.patch.object(archive.os, "read", answer):
+                self.assertIsNone(store.ask({}))
+
     def test_a_record_changed_since_the_plan_leaves_no_page_out(self):
         with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
             self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
@@ -3607,6 +3671,7 @@ class SlicedBridgeTests(BridgeTests):
             return False
 
         with mock.patch.object(archive, "flocked", flocked), mock.patch.object(archive, "leave_kept", leave), \
+                mock.patch.object(archive, "KEPT_READERS", 1), \
                 mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(archive.time, "sleep"):
             code, _, errors = run(self.leave("--slice-secs", str(slice_secs), *self.APPLY))
@@ -3655,12 +3720,52 @@ class SlicedBridgeTests(BridgeTests):
             return False
 
         with mock.patch.object(archive, "flocked", flocked), mock.patch.object(archive, "leave_kept", leave), \
+                mock.patch.object(archive, "KEPT_READERS", 1), \
                 mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(archive.time, "sleep"):
             code, _, errors = run(self.leave("--slice-secs", "20", *self.APPLY))
         self.assertEqual(code, 0, errors)
         self.assertEqual(late, [False] * 4)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_several_pages_are_compared_at_a_time(self):
+        for number in (1, 2, 3, 5):
+            self.keep(number)
+        together, children = threading.Barrier(4, timeout=20), []
+        real = subprocess.Popen
+
+        def start(command, *args, **kwargs):
+            if "kept-reader" in command:
+                together.wait()  # breaks, and stops the store, unless four questions are open at once
+                children.append(command)
+            return real(command, *args, **kwargs)
+
+        with mock.patch.object(archive.subprocess, "Popen", start):
+            code, receipt, errors = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 0, errors)
+        self.assertIsNone(receipt["left_out_pages"]["stopped"])
+        self.assertEqual((self.archived_pages(), len(children)), ([], 4))
+        lines = [json.loads(line) for line in (self.batch / "bridge-left-out.jsonl").read_text().splitlines()]
+        self.assertEqual((len(lines), len({line["path"] for line in lines})), (4, 4))
+
+    def test_no_more_pages_are_compared_at_a_time_than_there_are_readers(self):
+        guard, open_now, most, second = threading.Lock(), [0], [0], threading.Event()
+
+        def leave(*_args):
+            with guard:
+                open_now[0] += 1
+                most[0] = max(most[0], open_now[0])
+                if open_now[0] == 2:
+                    second.set()
+            second.wait(20)
+            threading.Event().wait(0.1)  # time for a third, which must not come
+            with guard:
+                open_now[0] -= 1
+            return False
+
+        with mock.patch.object(archive, "KEPT_READERS", 2), mock.patch.object(archive, "leave_kept", leave):
+            code, _, errors = run(self.leave(*self.APPLY))
+        self.assertEqual((code, most[0]), (0, 2), errors)
 
     def test_the_slice_is_bounded(self):
         for bad in ("0", str(archive.MAX_SLICE_SECS + 1)):

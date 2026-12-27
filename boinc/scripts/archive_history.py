@@ -179,6 +179,9 @@ STAGE_MARKS = (".stage-scans.lock", ".stage-scans.pruned")
 # the batch's pages are archived, so a slow store does not hold the step's locks.
 KEPT_READ_SECS = 60
 KEPT_TOTAL_SECS = 900
+# Pages compared with their kept copies at a time, each by a child of its own. One at a time was
+# most of a bridge step: every other worker waited for it, slice after slice.
+KEPT_READERS = 4
 # The same limit in a sliced bridge step, or half a slice if that is less. A slice starts no read
 # with less time than this left, so a long limit would leave the end of every slice unused.
 SLICED_READ_SECS = 15
@@ -2905,6 +2908,7 @@ class Turn:
     def __init__(self, secs):
         self.deadline = time.monotonic() + secs
         self.started = self.finished = self.reads = 0
+        self.guard = threading.Lock()  # for `reads`
         self.ended = False
 
     def left(self):
@@ -2913,10 +2917,11 @@ class Turn:
     def may_read(self, secs):
         """Whether a read of the kept store of up to `secs` fits in what is left. The first one
         always does, when no item has finished: a turn gets something done."""
-        if self.left() < secs and (self.reads or self.finished):
-            return False
-        self.reads += 1
-        return True
+        with self.guard:
+            if self.left() < secs and (self.reads or self.finished):
+                return False
+            self.reads += 1
+            return True
 
     def may_go_on(self):
         """Whether an item that had to wait may still do its work: not when the time ran out
@@ -3138,28 +3143,56 @@ def kept_reader():
 
 
 class KeptStore:
-    """Asks a child process about kept copies. Every look at the kept store is made there, with a
-    time limit, since a network mount that stops answering must not hold this run and its locks.
-    The child does not inherit the locks. Once it has not answered in time, or the run's total
-    is spent, every later answer is None and those pages are archived."""
+    """Asks child processes about kept copies, one for each question under way. Every look at the
+    kept store is made there, with a time limit, since a network mount that stops answering must not
+    hold this run and its locks. The children do not inherit the locks. Once one has not answered in
+    time, or the run's total is spent, every later answer is None and those pages are archived. The
+    total counts the time in which any question is open, not each question's own. The caller holds
+    `readers` while it asks, which is what limits how many are open."""
 
     def __init__(self, roots, own, stage, total_secs=None, read_secs=KEPT_READ_SECS):
         self.roots, self.own, self.stage = roots, [str(path) for path in own], str(stage)
         self.total = KEPT_TOTAL_SECS if total_secs is None else min(KEPT_TOTAL_SECS, total_secs)
         self.read_secs = read_secs
-        self.child, self.stopped, self.spent = None, None, 0.0
+        self.stopped, self.spent = None, 0.0
+        self.readers = threading.BoundedSemaphore(KEPT_READERS)
+        self.guard = threading.Lock()  # for `spent`, `stopped` and what follows
+        self.children, self.idle = [], []
+        self.asking, self.since = 0, 0.0
+        # Readable once the store has stopped: it ends the wait of every question still open.
+        self.halted, self.halt = os.pipe()
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        if self.child:
-            self.child.kill()
-            self.child.stdin.close()
-            self.child.stdout.close()
+        for child in self.children:
+            child.kill()
+            child.stdin.close()
+            child.stdout.close()
+        for child in self.children:
             # A child stuck in the kernel may not die: give it a moment, then leave it.
             with contextlib.suppress(subprocess.TimeoutExpired):
-                self.child.wait(timeout=1)
+                child.wait(timeout=1)
+        os.close(self.halted)
+        os.close(self.halt)
+
+    def used(self):
+        """The seconds in which a question was open, up to now."""
+        return self.spent + (time.monotonic() - self.since if self.asking else 0)
+
+    @contextlib.contextmanager
+    def timed(self):
+        with self.guard:
+            if not self.asking:
+                self.since = time.monotonic()
+            self.asking += 1
+        try:
+            yield
+        finally:
+            with self.guard:
+                self.spent = self.used() if self.asking == 1 else self.spent
+                self.asking -= 1
 
     def find(self, page, entry, record, read=True):
         """The kept copy of the page at `page`, or None. `record` is the planned entry of the
@@ -3182,40 +3215,65 @@ class KeptStore:
             return None
         if not candidates:
             return None
-        if self.spent >= self.total:
+        with self.guard:
+            spent = self.used() >= self.total
+        if spent:
             return self.stop("the time for reading the kept store is spent")
         question = {"page": str(page), "size": entry["size"], "sha256": entry["sha256"] if read else None,
                     "own": self.own, "roots": self.roots, "stage": self.stage, "candidates": candidates}
-        started = time.monotonic()
         try:
-            # Its mount point can hold a mark too, written while the staging tree was not mounted.
-            if self.stage not in mount_points():
-                return self.stop("the scan staging tree is not a mount here")
-            return self.ask(question)
+            with self.timed():
+                # Its mount point can hold a mark too, written while the staging tree was not mounted.
+                if self.stage not in mount_points():
+                    return self.stop("the scan staging tree is not a mount here")
+                return self.ask(question)
         except (OSError, ValueError) as error:
             return self.stop(f"the kept store did not answer ({type(error).__name__})")
-        finally:
-            self.spent += time.monotonic() - started
 
     def ask(self, question):
-        if self.child is None:
-            self.child = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "kept-reader"],
-                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                          stderr=subprocess.DEVNULL, bufsize=0)
-        self.child.stdin.write((json.dumps(question) + "\n").encode())
-        deadline, line = time.monotonic() + min(KEPT_READ_SECS, self.read_secs, self.total - self.spent), b""
+        with self.guard:
+            child = self.idle.pop() if self.idle else None
+        if child is None:
+            child = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "kept-reader"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, bufsize=0)
+            with self.guard:
+                self.children.append(child)
+        with self.guard:
+            # Another question may have stopped the store since find() looked, or while the child started.
+            if self.stopped:
+                child.kill()  # stop() has not seen a child that started since
+                return None
+            left = self.total - self.used()
+        child.stdin.write((json.dumps(question) + "\n").encode())
+        deadline, line = time.monotonic() + min(KEPT_READ_SECS, self.read_secs, left), b""
         while not line.endswith(b"\n"):
-            ready, _, _ = select.select([self.child.stdout], [], [], max(0, deadline - time.monotonic()))
+            ready, _, _ = select.select([child.stdout, self.halted], [], [], max(0, deadline - time.monotonic()))
+            if self.halted in ready:
+                return None  # the child still owes its answer, so it is not asked again
             if not ready:
                 raise TimeoutError
-            chunk = os.read(self.child.stdout.fileno(), 1 << 16)
+            chunk = os.read(child.stdout.fileno(), 1 << 16)
             if not chunk:
                 raise ConnectionError
             line += chunk
+        # Only after a whole answer: one that failed still owes it, and the next question would get it.
+        with self.guard:
+            self.idle.append(child)
+            if self.stopped:
+                return None  # stopped while this one was read: its page is archived like the others
         return json.loads(line)
 
     def stop(self, why):
-        self.stopped = why
+        with self.guard:
+            if self.stopped:
+                return
+            self.stopped = why
+            os.write(self.halt, b"x")
+            # After the write, so that no question takes its child's end for an answer. __exit__ waits
+            # for them: one left reading would compete with the rest of the batch.
+            for child in self.children:
+                child.kill()
         progress(f"{why}: the batch's other pages are archived")
 
 
@@ -3224,7 +3282,7 @@ class LeftOut:
     before the page goes: a resumed step accepts a missing page only when it is here."""
 
     def __init__(self, path):
-        self.path, self.entries = path, {}
+        self.path, self.entries, self.guard = path, {}, threading.Lock()
         if path.exists():
             require(path.is_file() and not path.is_symlink(), f"{path} is not a regular file")
             lines = path.read_bytes().splitlines(keepends=True)
@@ -3241,12 +3299,13 @@ class LeftOut:
 
     def add(self, entry, kept):
         line = {**entry, "kept": kept}
-        with open(self.path, "ab") as out:
-            out.write((json.dumps(line, sort_keys=True) + "\n").encode())
-            out.flush()
-            os.fsync(out.fileno())
-        fsync_dir(self.path.parent)
-        self.entries[entry["path"]] = line
+        with self.guard:
+            with open(self.path, "ab") as out:
+                out.write((json.dumps(line, sort_keys=True) + "\n").encode())
+                out.flush()
+                os.fsync(out.fileno())
+            fsync_dir(self.path.parent)
+            self.entries[entry["path"]] = line
 
 
 def archive_gaps(wanted, entries, left_out=None):
@@ -3429,7 +3488,6 @@ def bridge(args):
                     "receipts/bridge.json is not the receipt of this batch's bridge plan")
         else:
             left_out = LeftOut(batch / "bridge-left-out.jsonl")
-            one_at_a_time = threading.Lock()  # the kept store's child and the left-out list
             failures = {match[1]: entry for entry in plan["spool"]
                         if (match := SPOOL_FILE.fullmatch(Path(entry["path"]).name)) and match[2] == "_no_output_files"}
 
@@ -3455,8 +3513,8 @@ def bridge(args):
                     source, target = handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"]
                     left = False
                     if is_page(job, entry) and (roots or left_out.entries):
-                        with one_at_a_time:
-                            # The wait for one_at_a_time counts, whether or not there is a read to come.
+                        with store.readers:
+                            # The wait for a reader counts, whether or not there is a read to come.
                             if turn and not (turn.may_read(read_secs) if roots and not store.stopped
                                              else turn.may_go_on()):
                                 return False
