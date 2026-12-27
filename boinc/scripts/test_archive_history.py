@@ -2590,6 +2590,26 @@ class BridgeTests(unittest.TestCase):
             self.assertRaises(TimeoutError, store.ask, {})
         self.assertLessEqual(waits[0], 2)
 
+    def test_time_with_several_questions_open_counts_once(self):
+        clock = [100.0]
+        with mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            with store.timed():
+                clock[0] += 3
+                with store.timed():
+                    clock[0] += 4
+                    self.assertEqual(store.used(), 7)
+                clock[0] += 2
+            clock[0] += 30
+            self.assertEqual(store.used(), 9)
+
+    def test_a_reader_that_did_not_answer_is_not_asked_again(self):
+        # Its late answer would be taken for the next page's.
+        with archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            with mock.patch.object(archive.select, "select", lambda *_args: ([], [], [])):
+                self.assertRaises(TimeoutError, store.ask, {})
+            self.assertEqual((len(store.children), store.idle), (1, []))
+
     def test_a_record_changed_since_the_plan_leaves_no_page_out(self):
         with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
             self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
@@ -3579,6 +3599,43 @@ class SlicedBridgeTests(BridgeTests):
         self.assertEqual(code, 0, errors)
         self.assertEqual(late, [False] * 4)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_several_pages_are_compared_at_a_time(self):
+        for number in (1, 2, 3, 5):
+            self.keep(number)
+        together, children = threading.Barrier(4, timeout=20), set()
+        real = archive.KeptStore.ask
+
+        def ask(store, question):
+            together.wait()  # breaks, and fails the step, unless four questions are open at once
+            answer = real(store, question)
+            together.wait()
+            children.update(child.pid for child in store.children)
+            return answer
+
+        with mock.patch.object(archive.KeptStore, "ask", ask):
+            code, receipt, errors = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 0, errors)
+        self.assertIsNone(receipt["left_out_pages"]["stopped"])
+        self.assertEqual((self.archived_pages(), len(children)), ([], 4))
+        lines = [json.loads(line) for line in (self.batch / "bridge-left-out.jsonl").read_text().splitlines()]
+        self.assertEqual((len(lines), len({line["path"] for line in lines})), (4, 4))
+
+    def test_no_more_pages_are_compared_at_a_time_than_there_are_readers(self):
+        guard, open_now, most = threading.Lock(), [0], [0]
+
+        def leave(*_args):
+            with guard:
+                open_now[0] += 1
+                most[0] = max(most[0], open_now[0])
+            threading.Event().wait(0.1)
+            with guard:
+                open_now[0] -= 1
+            return False
+
+        with mock.patch.object(archive, "KEPT_READERS", 2), mock.patch.object(archive, "leave_kept", leave):
+            code, _, errors = run(self.leave(*self.APPLY))
+        self.assertEqual((code, most[0]), (0, 2), errors)
 
     def test_the_slice_is_bounded(self):
         for bad in ("0", str(archive.MAX_SLICE_SECS + 1)):
