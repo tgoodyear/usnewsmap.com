@@ -8,6 +8,10 @@ aborts the task five minutes after its restart ("Process still present 5 min aft
 finish file"). With this patch the wrapper exits with status 0 and leaves no finish file when
 the request is there. The client deletes the request when it restarts the task.
 
+The wrapper itself kills the container when it can't get its status. It then leaves
+`usnm_wrapper_stopped` beside the request, so the worker doesn't take that for a kill of the
+page it was reading (crates/usnm-boinc/src/memgate.rs).
+
 Applied to the Linux build (boinc/images/base/Containerfile) and the Mac build
 (build-mac-wrapper.sh).
 """
@@ -33,6 +37,10 @@ REPLACEMENTS = (
      '            case JOB_FAIL:\n'
      '                container_op("kill");\n'
      '                cleanup();\n'
+     '                if (boinc_file_exists(TEMPORARY_EXIT_FILE)) {\n'
+     '                    FILE* stopped = fopen("usnm_wrapper_stopped", "w");\n'
+     '                    if (stopped) fclose(stopped);\n'
+     '                }\n'
      '                finish_or_postpone(1);\n'),
     ('                cleanup();\n'
      '                boinc_finish(container_exit_code);\n',

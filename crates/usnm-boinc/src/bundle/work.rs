@@ -2,7 +2,7 @@
 //! are read in order, and after each one its outputs and `ocr_checkpoint.json` are saved and
 //! `fraction_done` is written, so a restarted task resumes at the next page. A page that fails
 //! is returned as an error, and the rest still run.
-use crate::memgate::{Memory, SETUP};
+use crate::memgate::{Memory, ASSEMBLY, SETUP};
 use crate::{atomic, read};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 use usnm_ocr_contract::boinc::{
     bundle::{
         Bundle, Outcome, PageResult, Results, Slice, CHECKPOINT_FILE, JOB_FILE, LAYOUTS_FILE,
-        MAX_ERROR, MAX_JSON, MAX_LAYOUTS, MAX_PAGES_BYTES, MAX_TEXTS, PAGES_FILE, RESULTS_FILE,
-        TEXTS_FILE, VERSION,
+        MAX_ERROR, MAX_JSON, MAX_LAYOUTS, MAX_TEXTS, PAGES_FILE, RESULTS_FILE, TEXTS_FILE, VERSION,
     },
     sha256, Job, MAX_ALTO, MAX_TEXT,
 };
@@ -189,14 +188,11 @@ async fn run_in(
             std::fs::remove_file(p)?;
         }
     }
-    // Up to 512 MiB, enough to run a short VM out.
-    let load = async { read(&work.join(PAGES_FILE), MAX_PAGES_BYTES) };
-    let Some(pages) = memory.read(SETUP, load).await? else {
-        return Ok(());
-    };
-    let pages = pages?;
     ensure!(
-        pages.len() as u64 == bundle.bytes(),
+        std::fs::metadata(work.join(PAGES_FILE))
+            .context(PAGES_FILE)?
+            .len()
+            == bundle.bytes(),
         "input pages size differs from the bundle"
     );
     let mut cp = match Checkpoint::load_valid(work, bundle) {
@@ -225,12 +221,13 @@ async fn run_in(
         }
         let job = &bundle.pages[index].job;
         let read_page = async {
-            let scan = bundle.scan(index, &pages)?;
-            crate::worker::check_complete(scan)?;
+            let scan = scan_of(work, bundle, index)?;
+            crate::worker::check_complete(&scan)?;
             check(job)?;
             let scratch = tempfile::tempdir()?;
             let image = scratch.path().join("page");
-            std::fs::write(&image, scan)?;
+            std::fs::write(&image, &scan)?;
+            drop(scan);
             crate::worker::ocr_page(engine, job, &image).await
         };
         let Some(read) = memory.read(&job.id, read_page).await? else {
@@ -277,7 +274,35 @@ async fn run_in(
         let fraction = cp.pages.len() as f64 / total as f64;
         progress(work, &format!("{fraction:.6}\n"))?;
     }
-    // Assemble the outputs from the finished pages, in order.
+    let assembled = async { assemble(work, bundle, cp) };
+    let Some(assembled) = memory.read(ASSEMBLY, assembled).await? else {
+        return Ok(());
+    };
+    assembled?;
+    let _ = std::fs::remove_file(work.join(CHECKPOINT_FILE));
+    let _ = std::fs::remove_dir_all(work.join(DONE_DIR));
+    Ok(())
+}
+
+/// Page `index`'s scan, checked against its job. Only this page's: a bundle's scans together
+/// are up to 512 MiB, which a VM short of memory needs for its engines.
+fn scan_of(work: &Path, bundle: &Bundle, index: usize) -> anyhow::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let page = &bundle.pages[index];
+    let mut file = std::fs::File::open(work.join(PAGES_FILE)).context(PAGES_FILE)?;
+    file.seek(SeekFrom::Start(page.offset))?;
+    let mut scan = vec![0; usize::try_from(page.job.scan.bytes)?];
+    file.read_exact(&mut scan).context("reading the scan")?;
+    ensure!(
+        sha256(&scan) == page.job.scan.sha256,
+        "input scan checksum mismatch"
+    );
+    Ok(scan)
+}
+
+/// Writes the unit's outputs from the finished pages, in order. The checkpoint stays, so a
+/// container killed here only does this again.
+fn assemble(work: &Path, bundle: &Bundle, cp: Checkpoint) -> anyhow::Result<()> {
     let (mut texts, mut layouts) = (Vec::new(), Vec::new());
     for (index, entry) in cp.pages.iter().enumerate() {
         if entry.outcome == Outcome::Ok {
@@ -308,8 +333,6 @@ async fn run_in(
             std::fs::set_permissions(work.join(name), std::fs::Permissions::from_mode(0o644))?;
         }
     }
-    let _ = std::fs::remove_file(work.join(CHECKPOINT_FILE));
-    let _ = std::fs::remove_dir_all(work.join(DONE_DIR));
     Ok(())
 }
 
@@ -355,6 +378,8 @@ pub(crate) mod tests {
         /// Pages whose engine is killed (SIGKILL).
         #[cfg(unix)]
         pub killed: Vec<u8>,
+        /// A directory made at each call, where an output should go.
+        pub blocks: Option<PathBuf>,
         /// Pages that run past the engine's time limit, with the worker's own message.
         pub slow: Vec<u8>,
         pub calls: AtomicUsize,
@@ -376,6 +401,9 @@ pub(crate) mod tests {
             #[cfg(unix)]
             if self.killed.contains(&n) {
                 return Err(crate::memgate::tests::sigkilled().into());
+            }
+            if let Some(dir) = &self.blocks {
+                std::fs::create_dir_all(dir).map_err(anyhow::Error::from)?;
             }
             if self.fail.contains(&n) {
                 return Err(anyhow::anyhow!("tesseract exited 1 on page {n}").into());
@@ -601,10 +629,51 @@ pub(crate) mod tests {
         assert!(!tmp.path().join(RESULTS_FILE).exists());
     }
 
-    /// A bundle's scans, held by the worker itself, are no reason to wait: only the VM's memory
-    /// is checked between pages.
+    #[test]
+    fn each_scan_is_read_from_its_own_place_and_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = stage(tmp.path(), &[1, 2, 3]);
+        let path = tmp.path().join(PAGES_FILE);
+        let mut pages = std::fs::read(&path).unwrap();
+        let at = bundle.pages[1].offset as usize;
+        let end = at + bundle.pages[1].job.scan.bytes as usize;
+        assert_eq!(scan_of(tmp.path(), &bundle, 1).unwrap(), pages[at..end]);
+        pages[at] ^= 1;
+        std::fs::write(&path, pages).unwrap();
+        assert!(scan_of(tmp.path(), &bundle, 1).is_err());
+        assert!(scan_of(tmp.path(), &bundle, 2).is_ok());
+    }
+
+    /// A container killed while the outputs are written does only that again.
     #[tokio::test]
-    async fn the_bundles_own_scans_do_not_postpone_the_next_page() {
+    async fn assembly_asks_for_a_retry_and_starts_from_the_finished_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = stage(tmp.path(), &[1, 2]);
+        let memory = Memory::unreadable(tmp.path());
+        // Outputs can't be written over a directory, so the first run stops in the assembly.
+        let engine = Fake {
+            blocks: Some(tmp.path().join(TEXTS_FILE)),
+            ..Default::default()
+        };
+        run_in(tmp.path(), &bundle, &engine, &ok, &memory)
+            .await
+            .unwrap_err();
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 2);
+        assert!(tmp.path().join(CHECKPOINT_FILE).exists());
+        std::fs::remove_dir(tmp.path().join(TEXTS_FILE)).unwrap();
+        let again = Fake::default();
+        run_in(tmp.path(), &bundle, &again, &ok, &memory)
+            .await
+            .unwrap();
+        assert_eq!(again.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(outputs(tmp.path()).1, b"page1page2");
+        assert!(!tmp.path().join(CHECKPOINT_FILE).exists());
+    }
+
+    /// What the container itself holds is no reason to wait: only the VM's memory is checked
+    /// between pages.
+    #[tokio::test]
+    async fn the_containers_own_use_does_not_postpone_the_next_page() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle = stage(tmp.path(), &[1, 2, 3]);
         let figures = tempfile::tempdir().unwrap();

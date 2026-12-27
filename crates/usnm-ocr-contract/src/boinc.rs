@@ -538,7 +538,7 @@ impl ResultManifest {
 /// unit carries their scans back to back in `pages` and this manifest as `ocr_bundle.json`.
 pub mod bundle {
     #[cfg(feature = "pipeline")]
-    use super::{is_sha256, sha256, Job, ResultManifest, MAX_ALTO, MAX_TEXT};
+    use super::{is_sha256, Job, ResultManifest, MAX_ALTO, MAX_TEXT};
     #[cfg(feature = "pipeline")]
     use anyhow::{ensure, Context};
     use serde::{Deserialize, Serialize};
@@ -669,20 +669,6 @@ pub mod bundle {
                 "bundle scans over size limit"
             );
             Ok(())
-        }
-        /// Page `index`'s scan out of `pages`, checked against its job.
-        pub fn scan<'a>(&self, index: usize, pages: &'a [u8]) -> anyhow::Result<&'a [u8]> {
-            let page = self.pages.get(index).context("no such bundle page")?;
-            let slice = Slice {
-                offset: page.offset,
-                bytes: page.job.scan.bytes,
-            }
-            .of(pages)?;
-            ensure!(
-                sha256(slice) == page.job.scan.sha256,
-                "input scan checksum mismatch"
-            );
-            Ok(slice)
         }
     }
 
@@ -835,6 +821,7 @@ pub mod bundle {
 
     #[cfg(all(test, feature = "pipeline"))]
     mod tests {
+        use super::super::sha256;
         use super::*;
 
         pub(crate) fn job(n: u8) -> Job {
@@ -881,18 +868,8 @@ pub mod bundle {
             assert!(retry.validate().is_err());
         }
 
-        fn scans(b: &Bundle) -> Vec<u8> {
-            b.pages
-                .iter()
-                .flat_map(|p| {
-                    let n = (p.job.scan.bytes - 10) as u8;
-                    vec![n; p.job.scan.bytes as usize]
-                })
-                .collect()
-        }
-
         #[test]
-        fn bundles_lay_scans_out_back_to_back_and_check_them() {
+        fn bundles_lay_scans_out_back_to_back() {
             let b = Bundle::new(vec![job(1), job(2), job(3)]).unwrap();
             assert_eq!(
                 b.pages.iter().map(|p| p.offset).collect::<Vec<_>>(),
@@ -900,11 +877,6 @@ pub mod bundle {
             );
             assert_eq!(b.bytes(), 36);
             assert!(b.workunit().starts_with("usnm_ocrb_"));
-            let pages = scans(&b);
-            assert_eq!(b.scan(1, &pages).unwrap(), &[2u8; 12][..]);
-            let mut bad = pages.clone();
-            bad[12] ^= 1;
-            assert!(b.scan(1, &bad).is_err());
             // Order is identity; a single page is not a bundle; a page only once.
             let other = Bundle::new(vec![job(2), job(1), job(3)]).unwrap();
             assert_ne!(other.id, b.id);

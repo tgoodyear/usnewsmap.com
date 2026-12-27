@@ -35,6 +35,7 @@ use std::{
     fs,
     future::Future,
     path::{Path, PathBuf},
+    sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use usnm_ocr_worker::engine::{EngineFailure, KilledForMemory};
@@ -59,9 +60,15 @@ pub const MAX_PAGE_KILLS: u32 = 3;
 /// After this many kills in one task none is retried. With [`MAX_DEFERS`] that is at most 50
 /// temporary exits, half of what the client allows.
 pub const MAX_KILLS: u32 = 30;
-/// [`Memory::read`]'s name for loading a bundle's engine and scans, which is no page's fault:
-/// killed too often, it is tried once more without a request.
+/// [`Memory::read`]'s names for finding a bundle's engine and for writing its outputs. Neither
+/// is a page's fault: killed too often, it is tried once more without a request.
 pub const SETUP: &str = "setup";
+pub const ASSEMBLY: &str = "assembly";
+/// Left by our `docker_wrapper` when it killed the container itself, because it couldn't get the
+/// container's status (`boinc/scripts/patch-wrapper-temporary-exit.py`).
+const WRAPPER_STOPPED_FILE: &str = "usnm_wrapper_stopped";
+/// What such a stop is counted under: towards [`MAX_KILLS`], and not against a page.
+const WRAPPER: &str = "wrapper";
 /// How often a read looks whether its request is still in the slot.
 const REQUEST_CHECK: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 5000 });
 
@@ -434,7 +441,7 @@ impl Memory {
     }
 
     /// [`Memory::gate`] between two pages: only the machine's memory counts. What the container
-    /// uses by then is this worker's own, mostly the bundle's scans, and waiting frees none.
+    /// uses by then is this worker's own, and waiting frees none.
     pub fn gate_next(&self) -> anyhow::Result<bool> {
         let machine = meminfo_available(&self.sources).map(|bytes| Headroom {
             bytes,
@@ -450,23 +457,10 @@ impl Memory {
         )
     }
 
-    /// Puts the request back whenever it is gone: the client deletes it when it starts the task
-    /// again, also around a container that was only paused.
-    async fn keep_asking(&self) -> std::convert::Infallible {
-        loop {
-            tokio::time::sleep(REQUEST_CHECK).await;
-            if !self.work.join(TEMPORARY_EXIT_FILE).exists() {
-                if let Err(e) = temporary_exit(&self.work, retry_secs(), KILLED_WHOLE) {
-                    eprintln!("usnm memory check: {e:#}");
-                }
-            }
-        }
-    }
-
-    /// Runs `read`, the reading of the page `page` or [`SETUP`]. `None` means the engine was killed, the
-    /// client has been asked to retry the task later, and the worker must return at once without
-    /// recording the page. Otherwise the read's own result, where a kill for memory has the class
-    /// `memory` ([`usnm_ocr_worker::engine::EngineFailure`]).
+    /// Runs `read`, the reading of the page `page`, [`SETUP`] or [`ASSEMBLY`]. `None` means the
+    /// engine was killed, the client has been asked to retry the task later, and the worker must
+    /// return at once without recording the page. Otherwise the read's own result, where a kill
+    /// for memory has the class `memory` ([`usnm_ocr_worker::engine::EngineFailure`]).
     pub async fn read<T>(
         &self,
         page: &str,
@@ -474,10 +468,14 @@ impl Memory {
     ) -> anyhow::Result<Option<anyhow::Result<T>>> {
         let mut kills = Kills::load(&self.work);
         let boot = boot_id(&self.sources);
+        let stopped = fs::remove_file(self.work.join(WRAPPER_STOPPED_FILE)).is_ok();
         if let Some(last) = kills.reading.take() {
             let then = kills.boot.take();
             if then.is_some() && boot.is_some() && then != boot {
                 eprintln!("usnm memory check: the machine restarted while reading page {last}");
+            } else if stopped {
+                kills.add(WRAPPER);
+                eprintln!("usnm memory check: the wrapper stopped the last run, at page {last}");
             } else {
                 kills.add(&last);
                 eprintln!(
@@ -488,7 +486,7 @@ impl Memory {
             kills.save(&self.work)?;
         }
         let often = kills.of(page) >= MAX_PAGE_KILLS;
-        if often && page != SETUP {
+        if often && ![SETUP, ASSEMBLY].contains(&page) {
             return Ok(Some(Err(killed_whole(kills.of(page)))));
         }
         let asked = self.ask_first && !often && kills.total() < MAX_KILLS;
@@ -498,10 +496,8 @@ impl Memory {
             kills.boot = boot;
             kills.save(&self.work)?;
             temporary_exit(&self.work, retry_secs(), KILLED_WHOLE)?;
-            tokio::select! {
-                result = read => result,
-                never = self.keep_asking() => match never {},
-            }
+            let _asking = Asking::start(&self.work)?;
+            read.await
         } else {
             read.await
         };
@@ -544,6 +540,47 @@ impl Memory {
             "Tesseract was killed, probably for memory",
         )?;
         Ok(None)
+    }
+}
+
+/// Puts the request back whenever it is gone, until dropped: the client deletes it when it
+/// starts the task again, also around a container that was only paused. A thread of its own,
+/// because a read also does long work without yielding.
+struct Asking {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Asking {
+    fn start(work: &Path) -> anyhow::Result<Self> {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let work = work.to_owned();
+        let thread = std::thread::Builder::new()
+            .name("usnm-retry-request".into())
+            .spawn(move || {
+                while stopped.recv_timeout(REQUEST_CHECK) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    if !work.join(TEMPORARY_EXIT_FILE).exists() {
+                        if let Err(e) = temporary_exit(&work, retry_secs(), KILLED_WHOLE) {
+                            eprintln!("usnm memory check: {e:#}");
+                        }
+                    }
+                }
+            })
+            .context("starting the retry request's thread")?;
+        Ok(Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Asking {
+    /// Returns once the thread has ended, so it can't write the request after this.
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -964,14 +1001,36 @@ pub(crate) mod tests {
         let exit = work.path().join(TEMPORARY_EXIT_FILE);
         let read = async {
             fs::remove_file(&exit).unwrap();
-            while !exit.exists() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            // Without yielding, as while a scan is decoded.
+            for _ in 0..30_000 {
+                if exit.exists() {
+                    return anyhow::Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            anyhow::Ok(())
+            anyhow::bail!("the request was not put back")
         };
-        let done = tokio::time::timeout(Duration::from_secs(30), memory.read("p1", read));
-        assert!(done.await.unwrap().unwrap().unwrap().is_ok());
+        assert!(memory.read("p1", read).await.unwrap().unwrap().is_ok());
         assert!(!exit.exists());
+    }
+
+    /// `docker_wrapper` kills the container when it can't get its status: that isn't the page's.
+    #[tokio::test]
+    async fn a_run_the_wrapper_stopped_is_not_charged_to_the_page() {
+        let work = tempfile::tempdir().unwrap();
+        let memory = Memory::unreadable(work.path());
+        for _ in 0..=MAX_PAGE_KILLS {
+            let stopped = memory.read("p1", std::future::pending::<anyhow::Result<()>>());
+            assert!(tokio::time::timeout(Duration::from_millis(20), stopped)
+                .await
+                .is_err());
+            fs::write(work.path().join(WRAPPER_STOPPED_FILE), "").unwrap();
+        }
+        let read = async { anyhow::Ok(()) };
+        assert!(memory.read("p1", read).await.unwrap().unwrap().is_ok());
+        let kills = Kills::load(work.path());
+        assert_eq!((kills.of("p1"), kills.total()), (0, MAX_PAGE_KILLS + 1));
+        assert!(!work.path().join(WRAPPER_STOPPED_FILE).exists());
     }
 
     /// Loading a bundle that is killed too often goes on without a request: it fails no page.

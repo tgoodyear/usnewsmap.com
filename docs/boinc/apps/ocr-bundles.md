@@ -60,15 +60,17 @@ wrong scan, refused model) is returned as `error`, and the rest still run. Only 
 unit fails the whole task: a missing or short `pages`, an invalid manifest, or no Tesseract.
 
 A Tesseract killed with SIGKILL is the exception (#2732): the page is not recorded, and the
-worker asks the client to restart the task three to five minutes later, at that page. Free
-memory is checked when the task starts, and before each later page the machine's (or VM's)
-alone, because the bundle's own scans count against the container's limit and waiting doesn't
-free them. The request is the same when it is short. While the scans are loaded and while a
-page is read, the worker also keeps the request (`boinc_temporary_exit`) in the slot, so a
+worker asks the client to restart the task three to five minutes later, at that page. One kill
+is not retried: when cgroup v2 says the container went over its own limit, the page fails at
+once, because it would again. The worker also checks free memory, when the task starts and
+between pages, and too little of it makes the same request to restart later. Between pages it
+looks only at the machine's (or VM's) memory, because waiting frees nothing the container
+itself holds. Scans are read from `pages` one at a time. While the engine is looked up, while a
+page is read and while the outputs are written, the worker also keeps the request (`boinc_temporary_exit`) in the slot, so a
 container that is killed whole is restarted too instead of failing with exit code 137. It puts
 the file back if a restarted client deletes it. Kills are counted in
-`usnm_memory_kills.json` in the slot; a run that ended because the machine restarted isn't
-one. A page killed three times is returned as `error`, and after 30 kills in one task none is
+`usnm_memory_kills.json` in the slot; a run that ended because the machine restarted, or that
+`docker_wrapper` stopped because it couldn't get the container's status, isn't charged to a page. A page killed three times is returned as `error`, and after 30 kills in one task none is
 retried. When the engine caused a page's `error`, the text ends with a `usnm_engine_failure`
 line that has the class. The server keeps it in the note it writes for the page. The code is
 `crates/usnm-boinc/src/memgate.rs`; a single-page unit works the same way.

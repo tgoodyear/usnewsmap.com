@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use async_trait::async_trait;
 use usnm_core::ocr_engine::{Digest, Fields, OcrEngineTag, TagError};
 
@@ -202,15 +202,15 @@ async fn run(runner: &Runner, args: &[&str]) -> anyhow::Result<String> {
         None => false,
     };
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "tesseract {:?} ({}) exited with {}{}: {}",
-            args,
+        let exited = Exited {
+            status: out.status,
+            stderr: tail(&String::from_utf8_lossy(&out.stderr), 400),
+        };
+        return Err(anyhow::Error::new(exited).context(format!(
+            "tesseract {args:?} ({}) failed{}",
             runner.describe(),
-            out.status,
             if oom { ", killed for memory" } else { "" },
-            tail(&err, 400)
-        );
+        )));
     }
     Ok(format!(
         "{}\n{}",
@@ -1085,6 +1085,11 @@ esac
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(dir.join("mode"), mode).unwrap();
+        // A process another test starts can hold the script open for writing for a moment.
+        while let Err(e) = std::process::Command::new(&bin).arg("--version").output() {
+            assert_eq!(e.kind(), std::io::ErrorKind::ExecutableFileBusy, "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         Tesseract::detect(TesseractOptions {
             runner: Runner::Host(bin),
             psm: 13,
@@ -1092,6 +1097,22 @@ esac
         })
         .await
         .unwrap()
+    }
+
+    /// A SIGKILL while the engine is looked up is still a signal, so the unit can be retried.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_killed_while_it_is_detected_keeps_its_signal() {
+        let runner = Runner::Host("/bin/sh".into());
+        let error = run(&runner, &["-c", "echo last words >&2; kill -9 $$"])
+            .await
+            .unwrap_err();
+        let failure = crate::engine::EngineFailure::from_error(&error).unwrap();
+        assert_eq!(
+            (failure.class.as_str(), failure.signal),
+            ("signal", Some(9))
+        );
+        assert_eq!(failure.stderr_tail.as_deref(), Some("last words"));
     }
 
     #[cfg(unix)]

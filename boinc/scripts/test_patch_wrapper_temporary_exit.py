@@ -122,6 +122,8 @@ class TemporaryExit(unittest.TestCase):
                     request.write_text("180\nnot enough memory\n")
                 status = subprocess.run([root / binary, how, str(code)], cwd=slot, stderr=subprocess.DEVNULL).returncode
                 self.assertEqual(request.exists(), asked, "the client still has to read the request")
+                self.assertEqual((slot / "usnm_wrapper_stopped").exists(),
+                                 binary == "patched" and how == "failed" and asked)
                 return status, (slot / "boinc_finish_called").exists()
 
             self.assertEqual(end("stock", "ended", 0, True), (0, True))  # the fault
