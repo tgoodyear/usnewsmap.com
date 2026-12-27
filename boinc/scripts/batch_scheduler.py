@@ -7699,8 +7699,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     and not owned[page["page"]].get("retry")))]
         if journal_capped or sync_lock_busy:
             # No new journals at the soft cap: claimed pages wait for the next tick under it. Nor
-            # when the claim gave up on ocr-sync's lock (#2640): an export waits up to 15
-            # minutes for the same lock, with the hand-off lock held.
+            # when the claim gave up on ocr-sync's lock (#2640): the export of a server image
+            # that still takes the same lock waits up to 15 minutes for it, with the hand-off
+            # lock held.
             export = []
         if export:
             # Never past the high mark (#2131): an exported page adds at most one journal (a

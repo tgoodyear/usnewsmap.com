@@ -852,7 +852,7 @@ pub struct ExportOptions {
     /// With `claims`, each selected page's base batch, in place of `batch` (which is then
     /// empty): a text file of `<page key> <base batch>` lines, one for each page in `pages`
     /// and no other (#2387). Queued pages come about 2.5 to a base batch, and every export
-    /// run loads the ledger under the `ocr-sync` lock; with this, one run takes a tick's
+    /// run loads the whole ledger; with this, one run takes a tick's
     /// pages whatever their batches. Each page's claim must still name the batch given here.
     pub page_batches: Option<PathBuf>,
     /// Read only the page's lines in this language, one LoC ALTO line box at a time, with the

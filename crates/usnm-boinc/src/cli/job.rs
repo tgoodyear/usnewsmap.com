@@ -25,8 +25,8 @@ pub struct ExportArgs {
     batch: Option<String>,
     /// With --claims, in place of --batch: a text file of `<page key> <base batch>` lines, one
     /// for each page in --pages and no other (#2387). One run then takes queue-fed pages from
-    /// many base batches, with one ledger read under the `ocr-sync` lock for all of them. Each
-    /// page's claim must name the batch given here.
+    /// many base batches, with one ledger read for all of them. The run doesn't take the
+    /// `ocr-sync` lock. Each page's claim must name the batch given here.
     #[arg(long, requires = "claims", conflicts_with_all = ["batch", "line_read"])]
     page_batches: Option<PathBuf>,
     #[arg(long)]

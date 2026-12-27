@@ -6074,7 +6074,8 @@ class QueueModeTests(unittest.TestCase):
         self.assertTrue(saved)
 
     def test_a_claim_that_found_the_sync_lock_held_leaves_the_export_to_the_next_tick(self):
-        # #2640: the export waits for the same lock, so its pages keep their claims for a tick.
+        # #2640: an older server image's export waits for the same lock, so its pages keep
+        # their claims for a tick.
         claim = self.fake.claim
 
         def busy(count):
