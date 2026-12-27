@@ -132,8 +132,10 @@ LOCK_RETRY_SECS = 5
 HANDOFF_LOCK = "usnm-boinc-handoff.lock"
 GATE_RETRY_SECS = 0.5
 # How long a sliced bridge step (--slice-secs) lets the locks go before each slice, and the
-# longest slice: the host's other steps wait a few minutes at most for them.
-DEFAULT_SLICE_GAP_SECS = 5
+# longest slice: the host's other steps wait a few minutes at most for them. The gap is long because
+# the step holds the gate while it waits for the hand-off lock. With a short one it is back at the
+# gate before the next shared step has come, so an export and a collect run one after the other.
+DEFAULT_SLICE_GAP_SECS = 60
 MAX_SLICE_SECS = 60
 # In the directory of the batches: one bridge step at a time, held for the whole step.
 BRIDGE_RUN_LOCK = ".bridge.lock"
