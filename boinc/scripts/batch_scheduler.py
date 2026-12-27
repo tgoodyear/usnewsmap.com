@@ -984,7 +984,8 @@ class StepLockTimeout(RuntimeError):
 # dead-letter) wait for the same lock. On 27 Dec 2026 an archive's bridge step and the collect
 # worker's inventory held it in turn for about 107 s: export gave up after the 100 s default and
 # ended the round with nothing submitted, and retire-settled failed in the next one. The host's
-# default can't be raised for them, since it must stay under the 2 minutes of the shortest steps.
+# default can't be raised for them: it must stay under every step's --wait-mins, 2 minutes for the
+# lock steps and read-object.
 LONG_LOCK_STEPS = {("bridge", "submit-remote"), ("bridge", "gold-onboard"), ("bridge", "gold-promote"),
                    ("bridge", "spool-out"), ("bridge", "batch-inventory"),
                    ("handoff", "write-held-pages"), ("handoff", "collect"),
