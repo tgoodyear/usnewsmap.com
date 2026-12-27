@@ -194,6 +194,25 @@ class Stage:
             os.close(src)
         return info.st_size, shared
 
+    def has(self, name):
+        """Whether the stage has anything of this name. Makes no directory and follows no link: a
+        name behind a link, or below something that is no directory, is not in the stage."""
+        *parents, base = name.split("/")
+        fd = os.dup(self.fd)
+        try:
+            for part in parents:
+                below = os.open(part, DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = below
+            os.stat(base, dir_fd=fd, follow_symlinks=False)
+            return True
+        except OSError as err:
+            if err.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+            return False
+        finally:
+            os.close(fd)
+
     def prune_due(self, now):
         """Whether the last whole prune is old enough for a push to do one."""
         try:
@@ -383,7 +402,7 @@ def main():
     stage.lock(args.wait_mins)
     jobs = []
     for source, name, in_place in pairs:
-        if in_place and not any(os.path.lexists(os.path.join(root, n)) for n in (name, name + ".json")):
+        if in_place and not any(stage.has(n) for n in (name, name + ".json")):
             continue
         jobs.append((source, name, SCAN_CAP))
         jobs.append((source + ".json", name + ".json", SIDECAR_CAP))

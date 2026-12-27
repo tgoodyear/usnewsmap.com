@@ -214,6 +214,23 @@ class PushKeepPage(unittest.TestCase):
         files, r = self.in_place(page, roots=[self.root, cold])
         self.assertEqual((files, (stage / name).read_bytes()), ([name, name + ".json"], b"new scan"), r.stderr)
 
+    def test_in_place_looks_for_a_staged_copy_without_following_links(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2")
+        outside, stage = self.tmp / "outside", self.tmp / "stage"
+        there = outside / "sn1/1890-05-03/1/7.jp2.json"
+        there.parent.mkdir(parents=True)
+        there.write_bytes(b"not staged")
+        (stage / "keep").mkdir(parents=True)
+        (stage / "keep/dlc_a").symlink_to(outside)
+        _, r = self.in_place(page)
+        self.assertEqual((r.returncode, there.read_bytes()), (0, b"not staged"), r.stderr)
+        self.assertEqual([p.name for p in there.parent.iterdir()], ["7.jp2.json"])
+        # Looking makes no directory either.
+        (stage / "keep/dlc_a").unlink()
+        _, r = self.in_place(page)
+        self.assertEqual((r.returncode, list((stage / "keep").iterdir())), (0, []), r.stderr)
+
     def test_in_place_stages_a_page_that_another_run_was_staging(self):
         # The other run holds the lock and has not named its older copy yet when this push looks.
         page = "dlc_a/sn1/1890-05-03/1/7"
