@@ -1304,7 +1304,7 @@ if scans and need <= most:
     print(need)
 PY
       sizer=$! tmpfs_mb=""
-      sizer_ends=$((SECONDS + size_secs))
+      sizer_ends=$((SECONDS + 10#$size_secs))
       while kill -0 "$sizer" 2> /dev/null && [ "$SECONDS" -lt "$sizer_ends" ]; do sleep 0.05; done
       if kill -9 "$sizer" 2> /dev/null; then
         disown "$sizer" 2> /dev/null || true

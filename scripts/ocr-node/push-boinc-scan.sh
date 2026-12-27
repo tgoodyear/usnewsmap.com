@@ -86,7 +86,7 @@ CONTAINER=boinc-handoff
 # Blob names are /-separated segments of [A-Za-z0-9._-], starting with a letter or digit
 # (usnm_store::validate_path), so the hand-off job can copy them.
 segments='^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$'
-uploads=() missing=() staged=() pushed=() found_pages=() truncated=()
+uploads=() missing=() staged=() unstaged=() pushed=() found_pages=() truncated=()
 [ -z "$ONPREM_STAGE" ] || $TO_ONPREM || die "--onprem-stage goes with --to-onprem"
 [ ${#IN_PLACE[@]} -eq 0 ] || [ -n "$ONPREM_STAGE" ] || die "--in-place goes with --onprem-stage"
 for dir in ${IN_PLACE[@]+"${IN_PLACE[@]}"}; do
@@ -152,7 +152,8 @@ for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
     echo "pushed $name"
   fi
 done
-# Leaves in `staged` only the pages the export can't read where they are.
+# Leaves in `staged` only the pages the export can't read where they are, and puts the others in
+# `unstaged`: stage_scans.py stages one of those too if the stage turns out to have a copy of it.
 # The limits are stage_scans.py's, and handoff-job.sh has them too.
 SCAN_CAP=$((64 * 1024 * 1024)) SIDECAR_CAP=$((64 * 1024))
 if [ ${#IN_PLACE[@]} -gt 0 ] && [ ${#staged[@]} -gt 0 ]; then
@@ -187,6 +188,8 @@ if [ ${#IN_PLACE[@]} -gt 0 ] && [ ${#staged[@]} -gt 0 ]; then
       if [ "${sizes[i]}" -gt "$SCAN_CAP" ] || [ "${sizes[i + 1]}" -gt "$SIDECAR_CAP" ]; then other=true; fi
       if ! $here || $other || [ -e "$ONPREM_STAGE/$name" ] || [[ $name == keep/psu_* ]]; then
         copies+=("${staged[i]}" "$name")
+      else
+        unstaged+=("${staged[i]}" "$name")
       fi
     done
     staged=(${copies[@]+"${copies[@]}"})
@@ -199,7 +202,12 @@ if $TO_ONPREM && [ -n "$ONPREM_STAGE" ]; then
     if $WHAT_IF; then
       echo "would stage $((${#staged[@]} / 2)) scans in $ONPREM_STAGE"
     else
-      for ((i = 0; i < ${#staged[@]}; i += 2)); do printf '%s\t%s\n' "${staged[i]}" "${staged[i + 1]}"; done |
+      {
+        for ((i = 0; i < ${#staged[@]}; i += 2)); do printf '%s\t%s\n' "${staged[i]}" "${staged[i + 1]}"; done
+        for ((i = 0; i < ${#unstaged[@]}; i += 2)); do
+          printf '%s\t%s\tin-place\n' "${unstaged[i]}" "${unstaged[i + 1]}"
+        done
+      } |
         python3 "$(dirname "${BASH_SOURCE[0]}")/stage_scans.py" --stage "$ONPREM_STAGE" ||
         die "the scans were not all staged in $ONPREM_STAGE"
     fi

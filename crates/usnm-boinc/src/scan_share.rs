@@ -49,6 +49,9 @@ pub struct Reference {
     pub path: PathBuf,
     pub bytes: u64,
     pub sha256: String,
+    /// `path` is an original in the kept store, whose mount may stop answering.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub original: bool,
     /// Why submit could not use it: the next pull copies the page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
@@ -133,17 +136,17 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
             .map(|path| (root, path));
     }
     let (wanted, kept) = (job.clone(), scans.kept.clone());
-    let (path, way) = if let Some((root, path)) = staged {
+    let (path, original) = if let Some((root, path)) = staged {
         let file = path.clone();
         match ask_kept(move || kept::holds(&wanted, &kept, &root, &file)) {
-            Some(true) => (path, "pull: shared"),
+            Some(true) => (path, false),
             Some(false) => return copied("no kept copy to fall back to"),
             None => return copied(NO_ANSWER),
         }
     } else {
         let tree = scans.staged.clone();
         match ask_kept(move || kept::original(&wanted, &kept, tree.as_deref())) {
-            Some(Ok(path)) => (path, "pull: shared, read in place"),
+            Some(Ok(path)) => (path, true),
             Some(Err(_)) => return copied("no staged scan and no original"),
             None => return copied(NO_ANSWER),
         }
@@ -153,9 +156,14 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
         path,
         bytes: job.scan.bytes,
         sha256: job.scan.sha256.clone(),
+        original,
         refused: None,
     }
     .save(dir)?;
+    let way = match original {
+        true => "pull: shared, read in place",
+        false => "pull: shared",
+    };
     note(way.into(), job.scan.bytes);
     Ok(true)
 }
@@ -164,47 +172,20 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
 const KEPT_WAIT: Duration = Duration::from_secs(30);
 /// Set once the kept store kept this process waiting that long.
 static STALLED: AtomicBool = AtomicBool::new(false);
-/// The same for a reference that may be to either: a store that does not say which must not keep
-/// a staged scan from being read, nor hold up the step once for each job.
-static UNKNOWN_STALLED: AtomicBool = AtomicBool::new(false);
 const NO_ANSWER: &str = "the kept store did not answer";
 
 /// What `f` reads from the kept store, or None if the store does not answer. It is a mount of its
 /// own: one that stops answering must not hold up a step that holds the hand-off lock. After one
 /// wait the process does not ask again.
 fn ask_kept<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    ask(&STALLED, f)
-}
-
-/// `f`'s answer, unless it or an earlier one that shares `stalled` took too long.
-fn ask<T: Send + 'static>(
-    stalled: &AtomicBool,
-    f: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    if stalled.load(Ordering::Relaxed) {
+    if STALLED.load(Ordering::Relaxed) {
         return None;
     }
     let answer = bounded(KEPT_WAIT, f);
     if answer.is_none() {
-        stalled.store(true, Ordering::Relaxed);
+        STALLED.store(true, Ordering::Relaxed);
     }
     answer
-}
-
-/// Whether `path`, as a reference names it, is in the kept store. A reference to an original has
-/// its real path, and a root may be a link or a relative path, so the roots' real paths count too.
-/// None if the store does not say.
-fn in_kept(path: &Path, roots: &[PathBuf]) -> Option<bool> {
-    if roots.iter().any(|root| path.starts_with(root)) {
-        return Some(true);
-    }
-    let (path, roots) = (path.to_path_buf(), roots.to_vec());
-    ask_kept(move || {
-        roots
-            .iter()
-            .filter_map(|root| root.canonicalize().ok())
-            .any(|root| path.starts_with(root))
-    })
 }
 
 /// The kept copy of the job's scan, checked.
@@ -326,12 +307,10 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
         "{REFERENCE} names another scan than the job's request"
     );
     // An original is on the kept store's mount, which may stop answering; the staging tree is not.
-    let original = in_kept(&reference.path, roots);
     let (path, wanted) = (reference.path.clone(), job.clone());
-    let answer = match original {
-        Some(true) => ask_kept(move || read_staged(&path, &wanted)),
-        Some(false) => Some(read_staged(&path, &wanted)),
-        None => ask(&UNKNOWN_STALLED, move || read_staged(&path, &wanted)),
+    let answer = match reference.original {
+        true => ask_kept(move || read_staged(&path, &wanted)),
+        false => Some(read_staged(&path, &wanted)),
     };
     let staged = match answer {
         Some(Ok((bytes, source))) => {
@@ -339,7 +318,7 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
             return Ok(Look::Found(Input {
                 bytes,
                 path: reference.path,
-                source: (original == Some(false)).then_some(source),
+                source: (!reference.original).then_some(source),
                 shared: true,
             }));
         }
@@ -610,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn an_original_is_known_by_its_real_path() {
+    fn a_reference_says_whether_it_names_an_original() {
         let f = fixture();
         std::fs::remove_file(&f.staged).unwrap();
         let alias = f._tmp.path().join("alias");
@@ -619,12 +598,16 @@ mod tests {
         scans.kept = vec![alias];
         assert!(refer(&f.dir, &f.job, &scans).unwrap());
         // The reference has the real path, which does not start with the root's name.
-        let path = Reference::load(&f.dir).unwrap().unwrap().path;
-        assert!(!path.starts_with(&scans.kept[0]));
-        assert_eq!(in_kept(&path, &scans.kept), Some(true));
-        assert_eq!(in_kept(&f.staged, &scans.kept), Some(false));
+        let reference = Reference::load(&f.dir).unwrap().unwrap();
+        assert!(reference.original && !reference.path.starts_with(&scans.kept[0]));
         let input = open_from(&f.dir, &f.job, &scans.kept).unwrap();
         assert!(input.shared() && input.source.is_none());
+        // A staged scan's reference is written as before there were others.
+        let f = fixture();
+        assert!(f.refer());
+        let written = std::fs::read_to_string(f.dir.join(REFERENCE)).unwrap();
+        assert!(!written.contains("original"));
+        assert!(f.open().unwrap().source.is_some());
     }
 
     #[test]

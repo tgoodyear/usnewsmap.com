@@ -214,6 +214,29 @@ class PushKeepPage(unittest.TestCase):
         files, r = self.in_place(page, roots=[self.root, cold])
         self.assertEqual((files, (stage / name).read_bytes()), ([name, name + ".json"], b"new scan"), r.stderr)
 
+    def test_in_place_stages_a_page_that_another_run_was_staging(self):
+        # The other run holds the lock and has not named its older copy yet when this push looks.
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2", data=b"new scan")
+        self.scan("dlc_a/sn1/1890-05-03/1/8", "jp2")
+        stage = self.tmp / "stage"
+        stage.mkdir()
+        staged = stage / f"keep/{page}.jp2"
+        with open(stage / ".stage-scans.lock", "w") as held, \
+                concurrent.futures.ThreadPoolExecutor(1) as pool:
+            fcntl.lockf(held, fcntl.LOCK_EX)
+            push = pool.submit(self.in_place, page, "dlc_a/sn1/1890-05-03/1/8")
+            time.sleep(1.5)
+            self.assertFalse(push.done(), "the push went on while the stage was locked")
+            staged.parent.mkdir(parents=True)
+            staged.write_bytes(b"old scan")
+            Path(f"{staged}.json").write_text("{}")
+            fcntl.lockf(held, fcntl.LOCK_UN)
+            files, r = push.result(timeout=60)
+        self.assertEqual((r.returncode, files), (0, [f"keep/{page}.jp2", f"keep/{page}.jp2.json"]), r.stderr)
+        self.assertEqual(staged.read_bytes(), b"new scan")
+        self.assertEqual(Path(f"{staged}.json").read_bytes(), (self.root / f"keep/{page}.jp2.json").read_bytes())
+
     def test_in_place_stages_a_page_whose_second_sidecar_differs(self):
         # The same scan under two names, each with a sidecar of its own: the export refuses the two.
         page = "dlc_a/sn1/1890-05-03/1/7"
