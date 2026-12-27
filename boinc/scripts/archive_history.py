@@ -1287,14 +1287,15 @@ def adopt_staged(staging, batch, blobs):
         return True
 
     def files_below(top):
-        """The files below `top`, as paths below it; None if there is a link among them. A
-        directory that cannot be read raises: what it holds would be moved unseen."""
+        """The files below `top`, as paths below it; None if there is a link or an empty
+        directory among them: that could be where a blob not staged yet goes. A directory that
+        cannot be read raises: what it holds would be moved unseen."""
         def unreadable(error):
             raise error
 
         found = set()
         for directory, names, files in os.walk(top, onerror=unreadable, followlinks=False):
-            if any(os.path.islink(os.path.join(directory, name)) for name in (*names, *files)):
+            if not (names or files) or any(os.path.islink(os.path.join(directory, name)) for name in (*names, *files)):
                 return None
             found.update(os.path.relpath(os.path.join(directory, name), top) for name in files)
         return found

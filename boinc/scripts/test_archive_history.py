@@ -908,6 +908,20 @@ class ShortPauseTests(DispatchFixture):
                 self.assertEqual(self.finish()[0], 0)
                 self.assert_archived(before)
 
+    def test_an_empty_directory_where_a_missing_copy_goes_is_not_moved(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        name = next(name for name in sorted(before) if name.startswith(f"dispatch/jobs/{job_id(1)}/"))
+        copy, digest = archive.staged_paths(self.staging, name)
+        copy.unlink()
+        digest.unlink()
+        copy.mkdir()
+        code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (self.total - 1, self.total))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
     def test_a_job_whose_second_directory_cannot_be_moved_is_copied_again(self):
         before = self.blobs_before()
         self.pre_copy()
