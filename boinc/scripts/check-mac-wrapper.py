@@ -11,30 +11,38 @@ CPU = {"arm64-apple-darwin": 0x0100000C, "x86_64-apple-darwin": 0x01000007}
 PATCH_MARK = b"usnm_wrapper_stopped"
 
 
-def architectures(data: bytes) -> set[int]:
+def architectures(data: bytes) -> dict[int, bytes]:
+    """The bytes of each architecture's executable: one, or each slice of a universal file."""
     if len(data) < 8:
         raise ValueError("truncated Mach-O header")
     magic = data[:4]
     if magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
-        return {struct.unpack_from("<I" if magic[0] == 0xcf else ">I", data, 4)[0]}
-    formats = {b"\xca\xfe\xba\xbe": (">", 20), b"\xbe\xba\xfe\xca": ("<", 20),
-               b"\xca\xfe\xba\xbf": (">", 32), b"\xbf\xba\xfe\xca": ("<", 32)}
+        return {struct.unpack_from("<I" if magic[0] == 0xcf else ">I", data, 4)[0]: data}
+    formats = {b"\xca\xfe\xba\xbe": (">", "IIII", 20), b"\xbe\xba\xfe\xca": ("<", "IIII", 20),
+               b"\xca\xfe\xba\xbf": (">", "IIQQ", 32), b"\xbf\xba\xfe\xca": ("<", "IIQQ", 32)}
     if magic not in formats:
         raise ValueError("wrapper is not a supported Mach-O executable")
-    endian, stride = formats[magic]
+    endian, fields, stride = formats[magic]
     count = struct.unpack_from(endian + "I", data, 4)[0]
     if count > 16 or len(data) < 8 + count * stride:
         raise ValueError("invalid fat Mach-O header")
-    return {struct.unpack_from(endian + "I", data, 8 + i * stride)[0] for i in range(count)}
+    slices = {}
+    for i in range(count):
+        cpu, _, offset, size = struct.unpack_from(endian + fields, data, 8 + i * stride)
+        if offset + size > len(data):
+            raise ValueError("truncated Mach-O slice")
+        slices[cpu] = data[offset:offset + size]
+    return slices
 
 
 def check(wrapper: Path, platform: str, digest: str, source_pin: Path) -> None:
     data = wrapper.read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("wrapper SHA-256 mismatch")
-    if CPU[platform] not in architectures(data):
+    selected = architectures(data).get(CPU[platform])
+    if selected is None:
         raise ValueError("wrapper lacks the selected Mac architecture")
-    if PATCH_MARK not in data:
+    if PATCH_MARK not in selected:
         raise ValueError("wrapper was built without boinc/scripts/patch-wrapper-temporary-exit.py")
     root = Path(__file__).resolve().parents[2]
     pinned = [line.removeprefix("ARG BOINC_COMMIT=") for line in
