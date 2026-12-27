@@ -339,7 +339,8 @@ documented Linux multi-CPU and GPU pilot requirements or task resource limits.
    retry the task in three to five minutes and exits without starting. The
    client log then shows "postponed for ... seconds: not enough free memory to
    start Tesseract". Stderr has a one-line `usnm memory check:` record of each
-   decision. A postponed task isn't an error. After 20 postponements the task
+   decision. Between the pages of a bundle only the VM's memory counts. A postponed
+   task isn't an error. After 20 postponements the task
    starts anyway. The check can't see tasks that are starting at the same
    moment, so it softens an undersized VM but does not replace the sizing rule
    above. Version 1.11 checks only once, when a bundle starts or resumes, and

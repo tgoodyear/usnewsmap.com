@@ -2,7 +2,7 @@
 //! are read in order, and after each one its outputs and `ocr_checkpoint.json` are saved and
 //! `fraction_done` is written, so a restarted task resumes at the next page. A page that fails
 //! is returned as an error, and the rest still run.
-use crate::memgate::Memory;
+use crate::memgate::{Memory, SETUP};
 use crate::{atomic, read};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use usnm_ocr_contract::boinc::{
     },
     sha256, Job, MAX_ALTO, MAX_TEXT,
 };
-use usnm_ocr_worker::engine::Engine;
+use usnm_ocr_worker::engine::{Engine, EngineFailure};
 
 const FRACTION_FILE: &str = "fraction_done";
 /// Finished pages' outputs, until the unit is assembled.
@@ -49,7 +49,11 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     if !memory.gate()? {
         return Ok(());
     }
-    let engine = crate::worker::tesseract(&bundle.pages[0].job.engine).await?;
+    let engine = crate::worker::tesseract(&bundle.pages[0].job.engine);
+    let Some(engine) = memory.read(SETUP, engine).await? else {
+        return Ok(());
+    };
+    let engine = engine?;
     let check = |job: &Job| -> anyhow::Result<()> {
         crate::worker::check_models(&job.engine)?;
         crate::worker::check_route(&engine, job)
@@ -126,15 +130,26 @@ impl Checkpoint {
     }
 }
 
+/// A page's failure. When the engine caused it, the text ends with the same
+/// `usnm_engine_failure` line a unit's stderr does, so the class survives with the page: the
+/// text is cut before it. The engine's stderr is in the text already and not in the line.
 fn failed(job: &Job, error: &anyhow::Error) -> PageResult {
+    let line = EngineFailure::from_error(error)
+        .map(|failure| {
+            let failure = EngineFailure {
+                stderr_tail: None,
+                ..failure
+            };
+            format!(" {}", failure.line())
+        })
+        .unwrap_or_default();
     let mut why = format!("{error:#}");
-    if why.len() > MAX_ERROR {
-        let mut end = MAX_ERROR;
-        while !why.is_char_boundary(end) {
-            end -= 1;
-        }
-        why.truncate(end);
+    let mut end = why.len().min(MAX_ERROR.saturating_sub(line.len()));
+    while !why.is_char_boundary(end) {
+        end -= 1;
     }
+    why.truncate(end);
+    why.push_str(&line);
     PageResult {
         job_id: job.id.clone(),
         outcome: Outcome::Error,
@@ -174,7 +189,12 @@ async fn run_in(
             std::fs::remove_file(p)?;
         }
     }
-    let pages = read(&work.join(PAGES_FILE), MAX_PAGES_BYTES)?;
+    // Up to 512 MiB, enough to run a short VM out.
+    let load = async { read(&work.join(PAGES_FILE), MAX_PAGES_BYTES) };
+    let Some(pages) = memory.read(SETUP, load).await? else {
+        return Ok(());
+    };
+    let pages = pages?;
     ensure!(
         pages.len() as u64 == bundle.bytes(),
         "input pages size differs from the bundle"
@@ -200,7 +220,7 @@ async fn run_in(
     let first = cp.pages.len();
     for index in first..total {
         // `run` checked before the first one.
-        if index > first && !memory.gate()? {
+        if index > first && !memory.gate_next()? {
             return Ok(());
         }
         let job = &bundle.pages[index].job;
@@ -333,6 +353,7 @@ pub(crate) mod tests {
     pub(crate) struct Fake {
         pub fail: Vec<u8>,
         /// Pages whose engine is killed (SIGKILL).
+        #[cfg(unix)]
         pub killed: Vec<u8>,
         /// Pages that run past the engine's time limit, with the worker's own message.
         pub slow: Vec<u8>,
@@ -578,6 +599,36 @@ pub(crate) mod tests {
             1
         );
         assert!(!tmp.path().join(RESULTS_FILE).exists());
+    }
+
+    /// A bundle's scans, held by the worker itself, are no reason to wait: only the VM's memory
+    /// is checked between pages.
+    #[tokio::test]
+    async fn the_bundles_own_scans_do_not_postpone_the_next_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = stage(tmp.path(), &[1, 2, 3]);
+        let figures = tempfile::tempdir().unwrap();
+        let memory = crate::memgate::tests::vm_with(tmp.path(), figures.path(), 4000);
+        // 512 MiB of the container's 1536.
+        std::fs::write(figures.path().join("v2/memory.current"), "536870912\n").unwrap();
+        run_in(tmp.path(), &bundle, &Fake::default(), &ok, &memory)
+            .await
+            .unwrap();
+        assert!(tmp.path().join(RESULTS_FILE).exists());
+    }
+
+    /// The class of a page's failure is in its result, also when the text is cut.
+    #[test]
+    fn a_failed_pages_error_ends_with_the_engines_failure() {
+        let job = job(1);
+        for text in ["no memory".to_owned(), "é".repeat(MAX_ERROR)] {
+            let error = usnm_ocr_worker::engine::ReadFailed::error("failed", "engine_oom", text);
+            let why = failed(&job, &error).error.unwrap();
+            assert!(why.len() <= MAX_ERROR);
+            assert_eq!(EngineFailure::last_in(&why).unwrap().class, "memory");
+        }
+        let other = failed(&job, &anyhow::anyhow!("input scan checksum mismatch"));
+        assert_eq!(other.error.as_deref(), Some("input scan checksum mismatch"));
     }
 
     #[tokio::test]

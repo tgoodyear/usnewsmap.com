@@ -54,17 +54,17 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     if !memory.gate()? {
         return Ok(());
     }
-    let image = read(&work.join("page"), boinc::MAX_SCAN)?;
-    ensure!(
-        image.len() as u64 == job.scan.bytes && boinc::sha256(&image) == job.scan.sha256,
-        "input scan checksum mismatch"
-    );
-    check_complete(&image)?;
-    check_models(&job.engine)?;
-    let engine = tesseract(&job.engine).await?;
-    check_route(&engine, &job)?;
     let page = work.join("page");
     let reading = async {
+        let image = read(&page, boinc::MAX_SCAN)?;
+        ensure!(
+            image.len() as u64 == job.scan.bytes && boinc::sha256(&image) == job.scan.sha256,
+            "input scan checksum mismatch"
+        );
+        check_complete(&image)?;
+        check_models(&job.engine)?;
+        let engine = tesseract(&job.engine).await?;
+        check_route(&engine, &job)?;
         if job.lines.is_some() {
             crate::lines::ocr_lines(&engine, &job, &image).await
         } else {

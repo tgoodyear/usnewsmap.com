@@ -26,7 +26,8 @@
 //!   `memory.events` says whether it was a kill for memory (`oom_kill` rose) and whose memory:
 //!   the container's own limit (`oom` rose too), which a retry would only hit again, or the VM's.
 //! - The whole container is killed, so nothing in it can ask for anything: the request was already
-//!   in the slot, put there before the read and taken away after it.
+//!   in the slot, put there before the read and taken away after it. A client that quits and
+//!   starts again deletes it and goes on with the same container, so the worker puts it back.
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,9 +35,9 @@ use std::{
     fs,
     future::Future,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use usnm_ocr_worker::engine::{EngineFailure, ReadFailed};
+use usnm_ocr_worker::engine::{EngineFailure, KilledForMemory};
 
 /// The file the client reads for a temporary exit (`api/boinc_api.cpp`, `client/app_control.cpp`).
 pub const TEMPORARY_EXIT_FILE: &str = "boinc_temporary_exit";
@@ -58,6 +59,11 @@ pub const MAX_PAGE_KILLS: u32 = 3;
 /// After this many kills in one task none is retried. With [`MAX_DEFERS`] that is at most 50
 /// temporary exits, half of what the client allows.
 pub const MAX_KILLS: u32 = 30;
+/// [`Memory::read`]'s name for loading a bundle's engine and scans, which is no page's fault:
+/// killed too often, it is tried once more without a request.
+pub const SETUP: &str = "setup";
+/// How often a read looks whether its request is still in the slot.
+const REQUEST_CHECK: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 5000 });
 
 const MIB: u64 = 1 << 20;
 /// What one Tesseract page read needs: the decoded scan, the engine's working set and the worker
@@ -83,6 +89,8 @@ pub struct Sources {
     pub cgroup_v2: PathBuf,
     pub cgroup_v1: PathBuf,
     pub meminfo: PathBuf,
+    /// Another id after the machine (a Mac's VM) has restarted.
+    pub boot_id: PathBuf,
 }
 
 impl Sources {
@@ -91,6 +99,7 @@ impl Sources {
             cgroup_v2: "/sys/fs/cgroup".into(),
             cgroup_v1: "/sys/fs/cgroup/memory".into(),
             meminfo: "/proc/meminfo".into(),
+            boot_id: "/proc/sys/kernel/random/boot_id".into(),
         }
     }
 }
@@ -147,6 +156,11 @@ fn meminfo_available(s: &Sources) -> Option<u64> {
         let kb: u64 = rest.trim().strip_suffix("kB")?.trim().parse().ok()?;
         kb.checked_mul(1024)
     })
+}
+
+fn boot_id(s: &Sources) -> Option<String> {
+    let id = fs::read_to_string(&s.boot_id).ok()?.trim().to_owned();
+    (!id.is_empty()).then_some(id)
 }
 
 /// The headroom now, or `None` if neither source could be read.
@@ -237,9 +251,17 @@ pub fn check(
     required: u64,
     jitter_secs: u32,
 ) -> anyhow::Result<bool> {
-    let h = headroom(sources);
+    check_headroom(work, headroom(sources).as_ref(), required, jitter_secs)
+}
+
+fn check_headroom(
+    work: &Path,
+    headroom: Option<&Headroom>,
+    required: u64,
+    jitter_secs: u32,
+) -> anyhow::Result<bool> {
     let deferred = deferred_count(work);
-    match decide(h.as_ref(), required, deferred, jitter_secs) {
+    match decide(headroom, required, deferred, jitter_secs) {
         Decision::Start(line) => {
             eprintln!("{line}");
             Ok(true)
@@ -306,19 +328,19 @@ enum KilledBy {
     ContainerLimit,
     /// The machine the containers share (a Mac's VM) ran out.
     Machine,
+    /// Memory, but the cgroup (v1) doesn't count kills at its own limit apart.
+    Memory,
     /// SIGKILL, with nothing to say why.
     Unknown,
 }
 
 fn killed_by(before: Option<KillCounts>, after: Option<KillCounts>) -> KilledBy {
     match (before, after) {
-        (Some(b), Some(a)) if a.killed > b.killed => {
-            if a.at_limit > b.at_limit {
-                KilledBy::ContainerLimit
-            } else {
-                KilledBy::Machine
-            }
-        }
+        (Some(b), Some(a)) if a.killed > b.killed => match (b.at_limit, a.at_limit) {
+            (Some(b), Some(a)) if a > b => KilledBy::ContainerLimit,
+            (Some(_), Some(_)) => KilledBy::Machine,
+            _ => KilledBy::Memory,
+        },
         _ => KilledBy::Unknown,
     }
 }
@@ -326,11 +348,14 @@ fn killed_by(before: Option<KillCounts>, after: Option<KillCounts>) -> KilledBy 
 /// [`KILLS_FILE`].
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Kills {
-    /// The page being read, while it is: still set at a start, the last run was killed whole.
-    /// (Or its VM was shut down. A client that only quits pauses the container, and the same run
-    /// goes on after it.)
+    /// The page being read, while it is: still set at a start, the last run was killed whole,
+    /// unless the machine has restarted since. (A client that only quits pauses the container,
+    /// and the same run goes on after it.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reading: Option<String>,
+    /// The machine's boot while it was read ([`Sources::boot_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
     #[serde(default)]
     pages: BTreeMap<String, u32>,
 }
@@ -390,7 +415,8 @@ impl Memory {
             sources: Sources {
                 cgroup_v2: none.clone(),
                 cgroup_v1: none.clone(),
-                meminfo: none,
+                meminfo: none.clone(),
+                boot_id: none,
             },
             required: 0,
             ask_first: true,
@@ -407,7 +433,37 @@ impl Memory {
         )
     }
 
-    /// Runs `read`, the reading of the page `page`. `None` means the engine was killed, the
+    /// [`Memory::gate`] between two pages: only the machine's memory counts. What the container
+    /// uses by then is this worker's own, mostly the bundle's scans, and waiting frees none.
+    pub fn gate_next(&self) -> anyhow::Result<bool> {
+        let machine = meminfo_available(&self.sources).map(|bytes| Headroom {
+            bytes,
+            limited_by: "meminfo",
+            cgroup: None,
+            meminfo: Some(bytes),
+        });
+        check_headroom(
+            &self.work,
+            machine.as_ref(),
+            self.required,
+            jitter_from_clock(),
+        )
+    }
+
+    /// Puts the request back whenever it is gone: the client deletes it when it starts the task
+    /// again, also around a container that was only paused.
+    async fn keep_asking(&self) -> std::convert::Infallible {
+        loop {
+            tokio::time::sleep(REQUEST_CHECK).await;
+            if !self.work.join(TEMPORARY_EXIT_FILE).exists() {
+                if let Err(e) = temporary_exit(&self.work, retry_secs(), KILLED_WHOLE) {
+                    eprintln!("usnm memory check: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// Runs `read`, the reading of the page `page` or [`SETUP`]. `None` means the engine was killed, the
     /// client has been asked to retry the task later, and the worker must return at once without
     /// recording the page. Otherwise the read's own result, where a kill for memory has the class
     /// `memory` ([`usnm_ocr_worker::engine::EngineFailure`]).
@@ -417,27 +473,40 @@ impl Memory {
         read: impl Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<Option<anyhow::Result<T>>> {
         let mut kills = Kills::load(&self.work);
+        let boot = boot_id(&self.sources);
         if let Some(last) = kills.reading.take() {
-            kills.add(&last);
-            eprintln!(
-                "usnm memory check: the last run was killed whole while reading page {last} ({}/{MAX_PAGE_KILLS})",
-                kills.of(&last)
-            );
+            let then = kills.boot.take();
+            if then.is_some() && boot.is_some() && then != boot {
+                eprintln!("usnm memory check: the machine restarted while reading page {last}");
+            } else {
+                kills.add(&last);
+                eprintln!(
+                    "usnm memory check: the last run was killed whole while reading page {last} ({}/{MAX_PAGE_KILLS})",
+                    kills.of(&last)
+                );
+            }
             kills.save(&self.work)?;
         }
-        if kills.of(page) >= MAX_PAGE_KILLS {
+        let often = kills.of(page) >= MAX_PAGE_KILLS;
+        if often && page != SETUP {
             return Ok(Some(Err(killed_whole(kills.of(page)))));
         }
-        let asked = self.ask_first && kills.total() < MAX_KILLS;
-        if asked {
-            kills.reading = Some(page.to_owned());
-            kills.save(&self.work)?;
-            temporary_exit(&self.work, retry_secs(), "killed while reading a page")?;
-        }
+        let asked = self.ask_first && !often && kills.total() < MAX_KILLS;
         let before = kill_counts(&self.sources);
-        let result = read.await;
+        let result = if asked {
+            kills.reading = Some(page.to_owned());
+            kills.boot = boot;
+            kills.save(&self.work)?;
+            temporary_exit(&self.work, retry_secs(), KILLED_WHOLE)?;
+            tokio::select! {
+                result = read => result,
+                never = self.keep_asking() => match never {},
+            }
+        } else {
+            read.await
+        };
         if asked {
-            // Gone already if the client restarted the task around a paused container.
+            // Gone already if the client has just restarted the task around a paused container.
             match fs::remove_file(self.work.join(TEMPORARY_EXIT_FILE)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(e).context("removing the temporary exit")
@@ -445,6 +514,7 @@ impl Memory {
                 _ => {}
             }
             kills.reading = None;
+            kills.boot = None;
             kills.save(&self.work)?;
         }
         let error = match result {
@@ -453,8 +523,9 @@ impl Memory {
         };
         let by = killed_by(before, kill_counts(&self.sources));
         let error = match by {
-            KilledBy::ContainerLimit => out_of_memory("over the container's own limit", &error),
-            KilledBy::Machine => out_of_memory("the machine or VM ran out", &error),
+            KilledBy::ContainerLimit => out_of_memory("over the container's own limit", error),
+            KilledBy::Machine => out_of_memory("the machine or VM ran out", error),
+            KilledBy::Memory => out_of_memory("the container's or the machine's", error),
             KilledBy::Unknown => error,
         };
         kills.add(page);
@@ -481,13 +552,12 @@ fn sigkilled(error: &anyhow::Error) -> bool {
 }
 
 /// `error`, a SIGKILL, as the class `memory`.
-fn out_of_memory(whose: &str, error: &anyhow::Error) -> anyhow::Error {
-    ReadFailed::error(
-        "failed",
-        "engine_oom",
-        format!("tesseract was killed for memory ({whose}): {error:#}"),
-    )
+fn out_of_memory(whose: &'static str, source: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(KilledForMemory { whose, source })
 }
+
+/// The reason in a request made before a read: the client logs it when the container is killed.
+const KILLED_WHOLE: &str = "killed while reading a page";
 
 /// The error of a page whose reads ended with the whole container `times` times. SIGKILL is how
 /// it ended; that it was for memory is only likely, so it isn't given the class `memory`.
@@ -532,6 +602,7 @@ pub(crate) mod tests {
             cgroup_v2: root.join("v2"),
             cgroup_v1: root.join("v1"),
             meminfo: root.join("meminfo"),
+            boot_id: root.join("boot_id"),
         }
     }
 
@@ -772,6 +843,9 @@ pub(crate) mod tests {
         let error = memory.read("p1", read).await.unwrap().unwrap().unwrap_err();
         assert_eq!(class(&error), "memory");
         assert!(error.to_string().contains("own limit"), "{error}");
+        // The kill itself is still there, for the text and for the failure record.
+        assert!(format!("{error:#}").contains("signal: 9"), "{error:#}");
+        assert_eq!(EngineFailure::from_error(&error).unwrap().signal, Some(9));
         assert!(!work.path().join(TEMPORARY_EXIT_FILE).exists());
     }
 
@@ -830,6 +904,91 @@ pub(crate) mod tests {
         // The next page is read as usual.
         let read = async { anyhow::Ok(()) };
         assert!(memory.read("p2", read).await.unwrap().unwrap().is_ok());
+    }
+
+    /// cgroup v1 counts kills but not whose limit was hit: memory, and worth a retry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_kill_counted_by_cgroup_v1_is_memory_and_retried() {
+        let (figures, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let memory = vm_with(work.path(), figures.path(), 4000);
+        fs::remove_file(figures.path().join("v2/memory.events")).unwrap();
+        let control = |kills: u32| {
+            write(
+                figures.path(),
+                "v1/memory.oom_control",
+                &format!("oom_kill_disable 0\nunder_oom 0\noom_kill {kills}\n"),
+            );
+        };
+        control(0);
+        for run in 1..=MAX_PAGE_KILLS {
+            let read = async {
+                control(run);
+                Err::<(), _>(sigkilled())
+            };
+            let got = memory.read("p1", read).await.unwrap();
+            assert_eq!(got.is_none(), run < MAX_PAGE_KILLS, "run {run}");
+            if let Some(result) = got {
+                let error = result.unwrap_err();
+                assert_eq!(class(&error), "memory");
+                assert!(!error.to_string().contains("own limit"), "{error}");
+            }
+        }
+    }
+
+    /// A Mac shut down while a page is read has killed nothing for memory.
+    #[tokio::test]
+    async fn a_restarted_machine_is_not_counted_as_a_kill() {
+        let (figures, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let memory = vm_with(work.path(), figures.path(), 4000);
+        for boot in 0..=MAX_PAGE_KILLS {
+            write(figures.path(), "boot_id", &format!("boot-{boot}\n"));
+            let stopped = memory.read("p1", std::future::pending::<anyhow::Result<()>>());
+            assert!(tokio::time::timeout(Duration::from_millis(20), stopped)
+                .await
+                .is_err());
+        }
+        assert_eq!(Kills::load(work.path()).of("p1"), 0);
+        write(figures.path(), "boot_id", "last\n");
+        let read = async { anyhow::Ok(()) };
+        assert!(memory.read("p1", read).await.unwrap().unwrap().is_ok());
+        assert_eq!(Kills::load(work.path()), Kills::default());
+    }
+
+    /// The client quits and starts again during a page: it deletes the request and unpauses the
+    /// same container, whose read is still going on.
+    #[tokio::test]
+    async fn a_request_the_client_deleted_during_a_read_is_put_back() {
+        let work = tempfile::tempdir().unwrap();
+        let memory = Memory::unreadable(work.path());
+        let exit = work.path().join(TEMPORARY_EXIT_FILE);
+        let read = async {
+            fs::remove_file(&exit).unwrap();
+            while !exit.exists() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            anyhow::Ok(())
+        };
+        let done = tokio::time::timeout(Duration::from_secs(30), memory.read("p1", read));
+        assert!(done.await.unwrap().unwrap().unwrap().is_ok());
+        assert!(!exit.exists());
+    }
+
+    /// Loading a bundle that is killed too often goes on without a request: it fails no page.
+    #[tokio::test]
+    async fn setup_killed_too_often_is_tried_once_more_without_a_request() {
+        let work = tempfile::tempdir().unwrap();
+        let memory = Memory::unreadable(work.path());
+        let mut kills = Kills::default();
+        for _ in 0..MAX_PAGE_KILLS {
+            kills.add(SETUP);
+        }
+        kills.save(work.path()).unwrap();
+        let load = async {
+            assert!(!work.path().join(TEMPORARY_EXIT_FILE).exists());
+            anyhow::Ok(())
+        };
+        assert!(memory.read(SETUP, load).await.unwrap().unwrap().is_ok());
     }
 
     #[tokio::test]
