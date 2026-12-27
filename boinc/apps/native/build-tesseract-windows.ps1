@@ -75,7 +75,17 @@ $current = ''
 function Fetch([string]$name, [string]$url, [string]$tag, [string]$commit) {
     $dir = Join-Path $src $name
     Invoke-Native $null git @('-c', 'init.defaultBranch=pinned', 'init', '-q', $dir)
-    Invoke-Native $null git @('-C', $dir, 'fetch', '-q', '--depth', '1', $url, "refs/tags/$tag")
+    # A download that fails is tried again, as in build-tesseract-macos.sh.
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            Invoke-Native $null git @('-C', $dir, 'fetch', '-q', '--depth', '1', $url, "refs/tags/$tag")
+            break
+        } catch {
+            if ($attempt -ge 5) { throw }
+            Write-Host "$name ${tag}: attempt $attempt failed, trying again in $($attempt * 15) s"
+            Start-Sleep -Seconds ($attempt * 15)
+        }
+    }
     $got = (& git -C $dir rev-parse 'FETCH_HEAD^{commit}').Trim()
     if ($got -ne $commit) { throw "$name $tag is $got, the lock says $commit" }
     Invoke-Native $null git @('-C', $dir, '-c', 'advice.detachedHead=false', 'checkout', '-q', $commit)
