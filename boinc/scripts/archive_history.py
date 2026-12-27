@@ -1201,10 +1201,10 @@ def staged_etags(staging, job):
     return index if isinstance(index, dict) else {}
 
 
-def through_link(staging, path):
-    """Whether `path` below the staging is a link, or is reached through one: what it holds is then
-    not the staging's own, and a rename would move the link or another tree's file."""
-    return any(part.is_symlink() for part in (path, *path.parents) if part.is_relative_to(staging))
+def through_link(root, path):
+    """Whether `path` below `root` is a link, or is reached through one: what it holds is then
+    not the tree's own, and a rename would move the link or another tree's file."""
+    return any(part.is_symlink() for part in (path, *path.parents) if part.is_relative_to(root))
 
 
 def staged_copies(staging, blobs):
@@ -1361,6 +1361,10 @@ def verify_handoff(manifest, listed, batch):
     require({entry["path"]: entry["size"] for entry in entries}
             == {blob["name"]: blob["size"] for blob in manifest["blobs"]},
             "the archive does not hold every blob of the batch")
+    require(not any(in_parallel(lambda entry: through_link(batch, batch / "handoff" / entry["path"])
+                                or through_link(batch, batch / "handoff-sha256" / (entry["path"] + ".sha256")),
+                                entries, FILE_WORKERS)),
+            "an archived blob or its sha256 is a link, or is behind one")
     require(all(in_parallel(lambda entry: (batch / "handoff-sha256" / (entry["path"] + ".sha256")).read_text().strip()
                             == entry["sha256"], entries, FILE_WORKERS)),
             "an archived blob no longer matches the sha256 taken when it was copied")

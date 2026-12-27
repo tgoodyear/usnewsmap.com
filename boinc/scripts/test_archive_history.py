@@ -904,6 +904,24 @@ class ShortPauseTests(DispatchFixture):
                 self.assertEqual(self.finish()[0], 0)
                 self.assert_archived(before)
 
+    def test_a_finish_refuses_an_archived_blob_or_sha256_behind_a_link(self):
+        self.pre_copy()
+        code, _, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        for part in ("handoff", "handoff-sha256"):
+            file = next(path for path in sorted((self.batch / part).rglob("*")) if path.is_file())
+            for held in (file, file.parent):
+                with self.subTest(part=part, directory=held != file):
+                    elsewhere = Path(self.tmp.name) / "elsewhere"
+                    held.rename(elsewhere)
+                    held.symlink_to(elsewhere)
+                    code, _, errors = self.finish()
+                    self.assertNotEqual(code, 0)
+                    self.assertRegex(str(errors), "is a link|does not hold every blob")
+                    held.unlink()
+                    elsewhere.rename(held)
+        self.assertEqual(self.finish()[0], 0)
+
     def test_a_staging_lock_that_cannot_be_taken_leaves_every_blob_to_be_copied(self):
         before = self.blobs_before()
         self.pre_copy()
