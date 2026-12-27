@@ -595,7 +595,10 @@ case "${HANDOFF_STEP:-}" in
           fail "HANDOFF_SCANS_IN_PLACE is for queue-fed pages on the BOINC host"
         IFS=: read -r -a named <<< "${USNM_KEPT_SCANS:-}"
         for kept_dir in ${named[@]+"${named[@]}"}; do
-          if ! kept_real=$(realpath -e -- "$kept_dir" 2> /dev/null); then
+          # An unmounted cache can leave its empty directory behind: one of the two sets is there
+          # in every scan directory, as push-boinc-scan.sh asks too.
+          if ! kept_real=$(realpath -e -- "$kept_dir" 2> /dev/null) ||
+            { [ ! -d "$kept_real/keep" ] && [ ! -d "$kept_real/buffer" ]; }; then
             # It may hold another copy of a scan, and nothing here could tell. Only staged scans
             # are read then, and a page without one waits.
             log "warning: scan directory $kept_dir is not mounted; no scan is read in place"

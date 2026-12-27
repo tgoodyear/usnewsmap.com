@@ -2228,12 +2228,16 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         # Nor is an original read when a listed directory is away, which may hold another copy.
         # A staged page still goes.
         write(mount, "keep/" + tail("dlc_staged"), "staged")
-        for kept in (f"{tank}:{cold}:/nowhere", "/nowhere", ""):
+        # An empty mountpoint is away too.
+        empty = os.path.join(self.tmp, "empty")
+        os.mkdir(empty)
+        for kept, gone in ((f"{tank}:{cold}:/nowhere", "/nowhere"), ("/nowhere", "/nowhere"),
+                           (f"{tank}:{cold}:{empty}", empty), ("", "")):
             with self.subTest(kept=kept):
                 r = export(["dlc_here"], USNM_KEPT_SCANS=kept)
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("among the scans pushed", r.stderr)
-                self.assertEqual("/nowhere is not mounted" in r.stdout + r.stderr, bool(kept))
+                self.assertEqual(f"{gone} is not mounted" in r.stdout + r.stderr, bool(kept))
                 self.assertEqual(export(["dlc_staged"], USNM_KEPT_SCANS=kept).returncode, 0)
         # A copy behind a link in the staging tree is no staged copy.
         away = os.path.join(self.tmp, "away")

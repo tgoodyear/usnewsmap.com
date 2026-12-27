@@ -1758,6 +1758,25 @@ class OnpremStep(unittest.TestCase):
         done, arguments = export(*on)
         self.assertIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2067m", arguments)
         shutil.rmtree(stage / "keep" / "dlc_a")
+        # A copy behind a link in the staging tree is not one the job reads: the original counts.
+        behind = conf / "behind" / Path(page).relative_to("dlc_a")
+        behind.parent.mkdir(parents=True)
+        behind.write_bytes(b"s" * (9 << 20))
+        Path(f"{behind}.json").write_text("{}")
+        (stage / "keep" / "dlc_a").symlink_to(conf / "behind")
+        done, arguments = export(*on)
+        self.assertIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m", arguments)
+        (stage / "keep" / "dlc_a").unlink()
+        # With a listed directory missing, or an empty mountpoint, the job reads no original, so
+        # none is sized.
+        (conf / "empty").mkdir()
+        for other in ("nowhere", "empty"):
+            with self.subTest(other=other):
+                (conf / "kept-scans").write_text(f"{alias}\n{conf.resolve() / other}\n")
+                done, arguments = export(*on)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertFalse([a for a in arguments if a.startswith("/tmp:")], arguments)
+        (conf / "kept-scans").write_text(f"{alias}\n")
         # An original that is a link out of the directory is not one the job reads.
         original = kept / "buffer" / page
         original.rename(conf / "elsewhere.jpg")

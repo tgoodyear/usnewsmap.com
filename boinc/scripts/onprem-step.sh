@@ -1003,6 +1003,7 @@ fi
 # mounted: the step then says so if it needs it. Without the file nothing changes.
 KEPT_MOUNTS=()
 KEPT_SCANS=""
+KEPT_ALL_THERE=true  # false once a listed directory is not there or does not answer
 SCANS_IN_PLACE=false
 for v in ${VARS[@]+"${VARS[@]}"}; do
   [[ $TARGET:$STEP:$v != handoff:export:HANDOFF_SCANS_IN_PLACE=?* ]] || SCANS_IN_PLACE=true
@@ -1030,6 +1031,7 @@ if [ -f "$CONF/kept-scans" ] &&
       done
     else
       echo "warning: kept-scans directory $kept_dir is not there or does not answer; not mounted" >&2
+      KEPT_ALL_THERE=false
       KEPT_SCANS+="${KEPT_SCANS:+:}$kept_dir"
     fi
   done
@@ -1281,7 +1283,9 @@ if [ "$TARGET" = handoff ]; then
     [[ $tmpfs_max =~ ^[0-9]{1,7}$ ]] || die "USNM_BOINC_EXPORT_TMPFS_MAX_MB is a number of MiB"
     if $queue_export && [ "$tmpfs_max" -gt 0 ]; then
       originals=""
-      ! $SCANS_IN_PLACE || originals=$KEPT_SCANS
+      # With a directory missing the job reads staged scans only, and so does the sizing: it must
+      # not ask a mount that has just failed to answer.
+      if $SCANS_IN_PLACE && $KEPT_ALL_THERE; then originals=$KEPT_SCANS; fi
       # The originals are on a mount of their own, which may stop answering while this run holds
       # its locks. The reader gets a few seconds and none of the locks, and one that cannot even
       # be killed is left behind: the export then uses the disk. It has no stderr either, which would
@@ -1303,7 +1307,20 @@ try:
 except (OSError, ValueError, IndexError):
     sys.exit(0)
 roots = [root for root in sys.argv[5].split(":") if root]
+# One that is an empty mountpoint has neither set: the job reads no original then either.
+if not all(os.path.isdir(os.path.join(root, "keep")) or os.path.isdir(os.path.join(root, "buffer")) for root in roots):
+    roots = []
 reals = [os.path.realpath(root) for root in roots]
+
+
+def staged(name):
+    # A file of the staging tree with no link on the way, as staged_file in the job asks.
+    at = stage
+    for part in name.split("/"):
+        at = os.path.join(at, part)
+        if os.path.islink(at):
+            return False
+    return os.path.isfile(at)
 
 
 def original(path):
@@ -1322,7 +1339,7 @@ try:
             raise ValueError(scan)
         # The staged copy, else the original, as the job chooses (original_scan there).
         place = os.path.join(stage, scan)
-        if not scan.startswith("keep/psu_") and not (os.path.isfile(place) and os.path.isfile(place + ".json")):
+        if not scan.startswith("keep/psu_") and not (staged(scan) and staged(scan + ".json")):
             place = next((p for cache in ("keep", "buffer") for root in roots
                           for p in [os.path.join(root, cache, scan[5:])] if original(p)), place)
         for name in (place, place + ".json"):
