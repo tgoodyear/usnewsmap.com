@@ -1076,6 +1076,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 scan: None,
                 release: false,
                 source_truncated: None,
+                pushed_to: None,
             };
             let scan = scans
                 .remove(&claim.scan_base)
@@ -1084,6 +1085,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 Scan::Found(scan) => {
                     // As the tick's own claims have it.
                     entry.scan = Some(format!("{root}/{scan}"));
+                    entry.pushed_to = work.settings.controller.pushed_to();
                     made.ready.push(Ready {
                         page,
                         batch: claim.batch,

@@ -128,6 +128,26 @@ pub(crate) fn holds(job: &boinc::Job, roots: &[PathBuf], tree: &Path, staged: &P
     find(job, roots).is_ok_and(|(path, _)| own(&path).unwrap_or(false))
 }
 
+/// The job's original scan, for a job that reads it in place (#2653): read and checked as
+/// [`kept_scan`] does, by the name that no link is part of. It has to be inside one of `roots`
+/// and outside the staging tree. A Penn State page is not read in place: its file can change
+/// under the same name.
+pub(crate) fn original(
+    job: &boinc::Job,
+    roots: &[PathBuf],
+    tree: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    ensure!(!job.message.batch.starts_with("psu_"), "a Penn State page");
+    let path = find(job, roots)?.0.canonicalize()?;
+    let inside = |root: &Path| root.canonicalize().is_ok_and(|root| path.starts_with(root));
+    ensure!(
+        roots.iter().any(|root| inside(root)) && !tree.is_some_and(inside),
+        "{} is outside the kept-scans store",
+        path.display()
+    );
+    Ok(path)
+}
+
 /// `<batch>/<lccn>/<date>/<ed>/<seq>` for the job's page, from its queue message. Each part is
 /// checked: none can name a parent directory.
 fn relative(job: &boinc::Job) -> anyhow::Result<PathBuf> {

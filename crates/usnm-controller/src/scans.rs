@@ -31,6 +31,7 @@ pub trait ScanStore {
 
 /// The tick's `push_command` (`push_args` in `boinc/scripts/batch_scheduler.py`): it copies each
 /// scan into the BOINC host's staging tree (`scan_stage`), or sends it there over the step command.
+/// It leaves a scan that is in one of the `scan_in_place` directories where it is.
 pub struct Pushed<'a, R> {
     pub runner: &'a R,
     pub settings: &'a Settings,
@@ -53,7 +54,12 @@ impl<R: Runner> Pushed<'_, R> {
         }
         argv.extend(["--to-onprem".into(), "--onprem-env".into(), c.env.clone()]);
         match &c.scan_stage {
-            Some(stage) => argv.extend(["--onprem-stage".into(), stage.clone()]),
+            Some(stage) => {
+                argv.extend(["--onprem-stage".into(), stage.clone()]);
+                for root in &c.scan_in_place {
+                    argv.extend(["--in-place".into(), root.clone()]);
+                }
+            }
             None => {
                 for word in &c.step_command {
                     argv.extend(["--onprem-step-arg".into(), word.clone()]);
@@ -159,12 +165,19 @@ mod tests {
     #[test]
     fn the_push_has_the_ticks_arguments() {
         let runner = Commands::new("/".into());
-        for stage in [Some("/stage"), None] {
+        for (stage, in_place) in [
+            (Some("/stage"), false),
+            (Some("/stage"), true),
+            (None, false),
+        ] {
             let mut config = config();
             config["scan_stage"] = serde_json::json!(stage);
+            if in_place {
+                config["scan_in_place"] = serde_json::json!(["/scans-a", "/scans-b"]);
+            }
             let s = settings(&config, "--skip-truncated-scans").unwrap();
             let program = "import json,sys; import batch_scheduler as b; t=object.__new__(b.Transport); \
-                t.config=json.loads(sys.argv[1]); t.onprem_steps={'export'}; print(json.dumps(t.push_args(True)))";
+                t.config=json.loads(sys.argv[1]); t.onprem_steps={'export'}; print(json.dumps([t.push_args(True), t.push_destination]))";
             let out = std::process::Command::new("python3")
                 .args(["-c", program, &config.to_string()])
                 .env(
@@ -174,7 +187,11 @@ mod tests {
                 .env("PYTHONDONTWRITEBYTECODE", "1")
                 .output()
                 .unwrap();
-            let mut tick: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+            let (mut tick, destination): (Vec<String>, String) =
+                serde_json::from_slice(&out.stdout).unwrap();
+            // A page the worker pushed is not pushed again by the tick.
+            let pushed_to = s.controller.pushed_to();
+            assert_eq!(pushed_to.unwrap_or("onprem".into()), destination);
             tick.extend(["--keep-page".into(), "a/1".into()]);
             let push = Pushed {
                 runner: &runner,
@@ -182,6 +199,7 @@ mod tests {
                 go: &|| Ok(()),
             };
             assert_eq!(push.argv(&["keep/a/1".into()]).unwrap(), tick);
+            assert_eq!(tick.contains(&"--in-place".into()), in_place);
             assert!(push.argv(&["other/a/1".into()]).is_err());
         }
     }

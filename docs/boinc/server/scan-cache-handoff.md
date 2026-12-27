@@ -6,6 +6,11 @@ Part of the [BOINC batch pilot guide](../README.md).
 
 Status, 18 December 2026: since the Azure exit on 19 November 2026 (#1367), prod's `boinc-handoff` state, `ocr-out` and work queues are local (hand-off state on the BOINC host, `ocr-out` a local on-prem directory, PostgreSQL with pgmq), so the Azure containers, roles and identities below describe the original design, not what prod runs.
 
+Queue-fed plans on the BOINC host copy each scan into a staging tree there, or, with
+`scan_in_place`, make jobs straight from the cached scans with no copy
+([batch-scheduler.md](batch-scheduler.md#reading-the-original-scans-in-place-2653) has how to turn
+that on and undo it).
+
 This is the route for one page (#469) when the scan cache, the services that reserve and
 publish work (Cosmos, the lake, `ocr-out`) and the BOINC server share no filesystem. One
 blob container, `boinc-handoff`, sits between them. Nothing reads `/tank/ocr` except the scan

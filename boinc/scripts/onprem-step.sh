@@ -146,7 +146,7 @@ HANDOFF_RETRY_VARS=" RETRY_JOB RETRY_JOBS RETRY_IMAGE RETRY_APP_VERSION RETRY_RE
 HANDOFF_COLLECT_VARS=" JOB_ID JOB_IDS HOST_ID COLLECT_PARALLEL COLLECT_GROUP_JOBS "
 # The line jobs' check (#1621), as root on the host: it only reads.
 HANDOFF_LINE_REPORT_VARS=" JOB_IDS "
-HANDOFF_EXPORT_VARS=" HANDOFF_PAGES HANDOFF_BATCH HANDOFF_BATCHES EXPORT_TOGETHER HANDOFF_JOB_PAGES HANDOFF_PLAN HANDOFF_MANIFEST ENGINE_IMAGE HANDOFF_SCANS HANDOFF_JOBS HANDOFF_CLAIMS HANDOFF_DEADLINE_RETRIES HANDOFF_LINE_READ HANDOFF_LINE_WORDS HANDOFF_TIMEOUT_SECS HANDOFF_COLUMN_CUT HANDOFF_REREAD_PAGES HANDOFF_REREAD_LIST_SHA256 "
+HANDOFF_EXPORT_VARS=" HANDOFF_PAGES HANDOFF_BATCH HANDOFF_BATCHES EXPORT_TOGETHER HANDOFF_JOB_PAGES HANDOFF_PLAN HANDOFF_MANIFEST ENGINE_IMAGE HANDOFF_SCANS HANDOFF_SCANS_IN_PLACE HANDOFF_JOBS HANDOFF_CLAIMS HANDOFF_DEADLINE_RETRIES HANDOFF_LINE_READ HANDOFF_LINE_WORDS HANDOFF_TIMEOUT_SECS HANDOFF_COLUMN_CUT HANDOFF_REREAD_PAGES HANDOFF_REREAD_LIST_SHA256 "
 # handoff.env must set these, as the Azure job sets them (its AZURE_CLIENT_ID is Container
 # Apps' identity; the Arc identity needs none).
 HANDOFF_HOST_VARS=" HANDOFF_URL COSMOS_ENDPOINT CURATED_URL REFERENCE_URL OUT_URL QUEUE_URL IDENTITY_ENDPOINT IMDS_ENDPOINT "
@@ -628,6 +628,36 @@ read_kept_scans() {
   done < "$CONF/kept-scans"
 }
 
+# KEPT_REALS: the real path of each of KEPT_DIRS, empty for one that is not there or does not
+# answer in time. The directories are on mounts that can hang, and the caller may hold the locks:
+# so each is asked by a process of its own, without the lock descriptors or this run's output,
+# and one that cannot even be killed is left behind.
+find_kept_dirs() {
+  local secs=${USNM_BOINC_KEPT_SCANS_SECS:-10} answers i ends pid pids=()
+  [[ $secs =~ ^[0-9]{1,3}$ ]] || die "USNM_BOINC_KEPT_SCANS_SECS is a number of seconds"
+  KEPT_REALS=()
+  answers=$(mktemp -d)
+  for i in ${KEPT_DIRS[@]+"${!KEPT_DIRS[@]}"}; do
+    bash -c '[ -d "$1" ] && real=$(readlink -f -- "$1") && echo "$real" > "$2.new" && mv "$2.new" "$2"' \
+      _ "${KEPT_DIRS[i]}" "$answers/$i" < /dev/null > /dev/null 2>&1 7>&- 8>&- 9>&- &
+    pids+=($!)
+  done
+  ends=$((SECONDS + 10#$secs))
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    while kill -0 "$pid" 2> /dev/null && [ "$SECONDS" -lt "$ends" ]; do sleep 0.02; done
+    if kill -9 "$pid" 2> /dev/null; then
+      disown "$pid" 2> /dev/null || true
+    else
+      wait "$pid" || true
+    fi
+  done
+  for i in ${KEPT_DIRS[@]+"${!KEPT_DIRS[@]}"}; do
+    KEPT_REALS[i]=""
+    [ ! -f "$answers/$i" ] || KEPT_REALS[i]=$(< "$answers/$i")
+  done
+  rm -rf "${answers:?}"
+}
+
 ARCHIVE_ROOT=${USNM_BOINC_ARCHIVE_ROOT:-/srv/usnm-boinc/project/archive}
 if [ "$TARGET" = archive ]; then
   handoff_dir=${USNM_BOINC_ARCHIVE_HANDOFF_DIR:-/srv/usnm-boinc/project/handoff}
@@ -965,7 +995,8 @@ if [ "$TARGET:$STEP" = handoff:retry ]; then
 fi
 
 # The kept-scans store (#2508), for a step that reads a job's scan after prune-job-pages freed
-# its page: a bridge step (the host retry, the spot-check replays) and the controller's retry.
+# its page: a bridge step (the host retry, the spot-check replays) and the controller's retry;
+# and for an export that reads the original scans (HANDOFF_SCANS_IN_PLACE=1, #2653).
 # $CONF/kept-scans, when the host has one, names its directories, one absolute path a line.
 # Each is mounted read-only at its own path, so that a link the cold mover left in one
 # directory still leads into another that is listed (list the cold directory too), and the
@@ -973,24 +1004,37 @@ fi
 # mounted: the step then says so if it needs it. Without the file nothing changes.
 KEPT_MOUNTS=()
 KEPT_SCANS=""
-if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = handoff:retry ]; }; then
+KEPT_ALL_THERE=true  # false once a listed directory is not there or does not answer
+SCANS_IN_PLACE=false
+for v in ${VARS[@]+"${VARS[@]}"}; do
+  [[ $TARGET:$STEP:$v != handoff:export:HANDOFF_SCANS_IN_PLACE=?* ]] || SCANS_IN_PLACE=true
+done
+! $SCANS_IN_PLACE || [ -f "$CONF/kept-scans" ] ||
+  die "HANDOFF_SCANS_IN_PLACE needs $CONF/kept-scans, which names the scan directories"
+if [ -f "$CONF/kept-scans" ] &&
+  { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = handoff:retry ] || $SCANS_IN_PLACE; }; then
   kept_mounted=:
   read_kept_scans
-  for kept_dir in ${KEPT_DIRS[@]+"${KEPT_DIRS[@]}"}; do
-    if [ -d "$kept_dir" ]; then
+  find_kept_dirs
+  for kept_i in ${KEPT_DIRS[@]+"${!KEPT_DIRS[@]}"}; do
+    kept_dir=${KEPT_DIRS[kept_i]} kept_real=${KEPT_REALS[kept_i]}
+    if [ -n "$kept_real" ]; then
       # Its real path as well when the name is a link, so the name works in the container.
-      kept_real=$(readlink -f "$kept_dir")
       [[ ! $kept_real =~ $STEP_PATHS ]] ||
         die "$CONF/kept-scans: $kept_dir leads to $kept_real, a place the step's container uses itself"
       for kept_to in "$kept_real" "$kept_dir"; do
         [[ $kept_mounted != *":$kept_to:"* ]] || continue
         kept_mounted+="$kept_to:"
         KEPT_MOUNTS+=(-v "$kept_real:$kept_to:ro")
+        # In the container both names are plain directories: a reader that stays inside the
+        # directories it is given needs both (#2653).
+        KEPT_SCANS+="${KEPT_SCANS:+:}$kept_to"
       done
     else
-      echo "warning: kept-scans directory $kept_dir is not there; not mounted" >&2
+      echo "warning: kept-scans directory $kept_dir is not there or does not answer; not mounted" >&2
+      KEPT_ALL_THERE=false
+      KEPT_SCANS+="${KEPT_SCANS:+:}$kept_dir"
     fi
-    KEPT_SCANS+="${KEPT_SCANS:+:}$kept_dir"
   done
 fi
 
@@ -1239,8 +1283,19 @@ if [ "$TARGET" = handoff ]; then
     tmpfs_max=${USNM_BOINC_EXPORT_TMPFS_MAX_MB:-16384}
     [[ $tmpfs_max =~ ^[0-9]{1,7}$ ]] || die "USNM_BOINC_EXPORT_TMPFS_MAX_MB is a number of MiB"
     if $queue_export && [ "$tmpfs_max" -gt 0 ]; then
-      tmpfs_mb=$(python3 - "$STAGE" "$tmpfs_max" "$EXPORT_TMPFS_SPARE_MB" \
-        "${USNM_BOINC_MEMINFO:-/proc/meminfo}" ${VARS[@]+"${VARS[@]}"} <<'PY'
+      originals=""
+      # With a directory missing the job reads staged scans only, and so does the sizing: it must
+      # not ask a mount that has just failed to answer.
+      if $SCANS_IN_PLACE && $KEPT_ALL_THERE; then originals=$KEPT_SCANS; fi
+      # The originals are on a mount of their own, which may stop answering while this run holds
+      # its locks. The reader gets a few seconds and none of the locks, and one that cannot even
+      # be killed is left behind: the export then uses the disk. It has no stderr either, which would
+      # keep the caller's ssh session open.
+      size_secs=${USNM_BOINC_EXPORT_SIZE_SECS:-20}
+      [[ $size_secs =~ ^[0-9]{1,3}$ ]] || die "USNM_BOINC_EXPORT_SIZE_SECS is a number of seconds"
+      tmpfs_out=$(mktemp)
+      python3 - "$STAGE" "$tmpfs_max" "$EXPORT_TMPFS_SPARE_MB" \
+        "${USNM_BOINC_MEMINFO:-/proc/meminfo}" "$originals" ${VARS[@]+"${VARS[@]}"} > "$tmpfs_out" 2> /dev/null 7>&- 8>&- 9>&- <<'PY' &
 import os
 import sys
 
@@ -1252,15 +1307,44 @@ try:
     most = min(most, available[0] >> 11)
 except (OSError, ValueError, IndexError):
     sys.exit(0)
-scans = [name for v in sys.argv[5:] if v.startswith("HANDOFF_SCANS=")
+roots = [root for root in sys.argv[5].split(":") if root]
+# One that is an empty mountpoint has neither set: the job reads no original then either.
+if not all(os.path.isdir(os.path.join(root, "keep")) or os.path.isdir(os.path.join(root, "buffer")) for root in roots):
+    roots = []
+reals = [os.path.realpath(root) for root in roots]
+
+
+def staged(name):
+    # A file of the staging tree with no link on the way, as staged_file in the job asks.
+    at = stage
+    for part in name.split("/"):
+        at = os.path.join(at, part)
+        if os.path.islink(at):
+            return False
+    return os.path.isfile(at)
+
+
+def original(path):
+    if not all(os.path.isfile(p) and not os.path.islink(p) for p in (path, path + ".json")):
+        return False
+    real = os.path.realpath(path)
+    return any(real.startswith(root + "/") for root in reals)
+
+
+scans = [name for v in sys.argv[6:] if v.startswith("HANDOFF_SCANS=")
          for name in v.split("=", 1)[1].split(",") if name]
 total = 0
 try:
     for scan in scans:
         if not scan.startswith("keep/") or ".." in scan.split("/"):
             raise ValueError(scan)
-        for name in (scan, scan + ".json"):
-            total += os.lstat(os.path.join(stage, name)).st_size
+        # The staged copy, else the original, as the job chooses (original_scan there).
+        place = os.path.join(stage, scan)
+        if not scan.startswith("keep/psu_") and not (staged(scan) and staged(scan + ".json")):
+            place = next((p for cache in ("keep", "buffer") for root in roots
+                          for p in [os.path.join(root, cache, scan[5:])] if original(p)), place)
+        for name in (place, place + ".json"):
+            total += os.lstat(name).st_size
 except (OSError, ValueError):
     # The job says which scan is missing or misnamed.
     sys.exit(0)
@@ -1268,7 +1352,16 @@ need = (2 * total >> 20) + 1 + spare
 if scans and need <= most:
     print(need)
 PY
-      ) || tmpfs_mb=
+      sizer=$! tmpfs_mb=""
+      sizer_ends=$((SECONDS + 10#$size_secs))
+      while kill -0 "$sizer" 2> /dev/null && [ "$SECONDS" -lt "$sizer_ends" ]; do sleep 0.05; done
+      if kill -9 "$sizer" 2> /dev/null; then
+        disown "$sizer" 2> /dev/null || true
+        echo "warning: the scans' sizes were not read in time; the export uses the disk" >&2
+      elif wait "$sizer"; then
+        tmpfs_mb=$(cat "$tmpfs_out")
+      fi
+      rm -f "$tmpfs_out"
       if [ -n "$tmpfs_mb" ]; then
         # exec, as the container's own /tmp allows; podman's tmpfs default is noexec.
         run+=(--tmpfs "/tmp:rw,exec,nosuid,nodev,mode=1777,size=${tmpfs_mb}m")

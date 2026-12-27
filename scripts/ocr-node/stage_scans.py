@@ -7,6 +7,11 @@ is `<scan file><tab>keep/<batch>/<lccn>/<date>/<ed>/<seq>.<jp2|jpg>`. The scan a
 sidecar are copied to that name under --stage through a temporary name, as `--target scans
 --step receive` writes them, so export finds the same files either way.
 
+A line that ends in `<tab>in-place` is of a scan that the export can read where it is. It is
+staged only if the stage has a file of that name, because the export takes the staged copy
+first and that one may be older. The stage is looked at under the lock, so a copy that another
+run was still writing when this one started counts too.
+
 The copy is copy_file_range(2): a file system that can share blocks between two files (ZFS with
 block cloning, when the cache and the stage are in one pool) stages a scan without reading or
 writing its data, and any other falls back to an ordinary copy. A staged file gets the time it
@@ -189,6 +194,25 @@ class Stage:
             os.close(src)
         return info.st_size, shared
 
+    def has(self, name):
+        """Whether the stage has anything of this name. Makes no directory and follows no link: a
+        name behind a link, or below something that is no directory, is not in the stage."""
+        *parents, base = name.split("/")
+        fd = os.dup(self.fd)
+        try:
+            for part in parents:
+                below = os.open(part, DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = below
+            os.stat(base, dir_fd=fd, follow_symlinks=False)
+            return True
+        except OSError as err:
+            if err.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+            return False
+        finally:
+            os.close(fd)
+
     def prune_due(self, now):
         """Whether the last whole prune is old enough for a push to do one."""
         try:
@@ -321,12 +345,15 @@ def read_pairs(lines):
         if not line:
             continue
         source, tab, name = line.partition("\t")
+        name, mark, how = name.partition("\t")
+        if mark and how != "in-place":
+            sys.exit(f"error: {line!r} ends in something other than `in-place`")
         if not tab or not os.path.isabs(source) or not NAME.fullmatch(name):
             sys.exit(f"error: {line!r} is not `<scan file><tab>keep/<batch>/<lccn>/<date>/<ed>/<seq>.<jp2|jpg>`")
         if name in seen:
             sys.exit(f"error: {name} is listed twice")
         seen.add(name)
-        pairs.append((source, name))
+        pairs.append((source, name, bool(mark)))
     return pairs
 
 
@@ -368,13 +395,19 @@ def main():
         return
     pairs = read_pairs(sys.stdin)
     stage = Stage(root)
+    if not pairs and (args.no_prune or not stage.prune_due(time.time())):
+        return
     # One writer or prune at a time, here or on the BOINC host: a prune removes old files and
     # empty directories, and a run fills them. Held until this process ends.
     stage.lock(args.wait_mins)
     jobs = []
-    for source, name in pairs:
+    for source, name, in_place in pairs:
+        if in_place and not any(stage.has(n) for n in (name, name + ".json")):
+            continue
         jobs.append((source, name, SCAN_CAP))
         jobs.append((source + ".json", name + ".json", SIDECAR_CAP))
+    if not jobs and (args.no_prune or not stage.prune_due(time.time())):
+        return
     total = shared = 0
     failed = []
     with concurrent.futures.ThreadPoolExecutor(WRITERS) as pool:

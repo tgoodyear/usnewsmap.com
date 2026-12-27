@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -139,6 +140,171 @@ class PushKeepPage(unittest.TestCase):
         stage = self.tmp / "stage"
         stage.mkdir(exist_ok=True)
         return stage, self.run_push(*pages, extra=["--to-onprem", "--onprem-stage", str(stage), *extra])
+
+    def in_place(self, *pages, roots=None):
+        extra = ["--skip-truncated"]
+        extra += [arg for root in roots or [self.root] for arg in ("--in-place", str(root))]
+        stage, r = self.stage_push(*pages, extra=extra)
+        files = sorted(str(f.relative_to(stage)) for f in stage.rglob("*.jp*") if f.is_file())
+        return files, r
+
+    def test_in_place_leaves_the_scans_where_they_are(self):
+        # #2653: the same lines and the same status, with nothing in the staging tree.
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", cache_set="buffer", data=b"buffer scan")
+        self.scan("nbu_gage/sn1/1890-05-03/1/8", "jpg", data=b"keep scan")
+        self.scan("nbu_gage/sn1/1890-05-03/1/10", "jp2", data=bytes.fromhex(JP2_VECTORS["cut short: no EOC"]["hex"]))
+        pages = [f"nbu_gage/sn1/1890-05-03/1/{n}" for n in (7, 8, 9, 10)]
+        before = {f: (f.read_bytes(), f.stat().st_ino) for f in self.root.rglob("*") if f.is_file()}
+        files, r = self.in_place(*pages)
+        self.assertEqual(files, [])
+        self.assertIn("2 scans are read in place", r.stderr)
+        _, staged = self.stage_push(*pages, extra=["--skip-truncated"])
+        self.assertEqual((r.returncode, r.stdout), (staged.returncode, staged.stdout))
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("pushed keep/nbu_gage/sn1/1890-05-03/1/7.jp2", r.stdout)
+        self.assertIn("missing nbu_gage/sn1/1890-05-03/1/9", r.stdout)
+        self.assertIn("truncated nbu_gage/sn1/1890-05-03/1/10", r.stdout)
+        self.assertEqual(before, {f: (f.read_bytes(), f.stat().st_ino)
+                                  for f in self.root.rglob("*") if f.is_file()})
+
+    def test_in_place_stages_what_the_boinc_host_cannot_read_there(self):
+        # A batch the cold mover moved is a link into the other root: read in place only when that
+        # root is named too. A Penn State page is always staged.
+        cold = self.tmp / "cold"
+        self.scan("dlc_cold/sn1/1890-05-03/1/7", "jp2", cache_set="buffer")
+        self.scan("dlc_here/sn1/1890-05-03/1/7", "jp2", cache_set="buffer")
+        self.scan("psu_ada/sn1/1890-05-03/1/7", "jp2")
+        (cold / "buffer").mkdir(parents=True)
+        (self.root / "buffer/dlc_cold").rename(cold / "buffer/dlc_cold")
+        (self.root / "buffer/dlc_cold").symlink_to(cold / "buffer/dlc_cold")
+        pages = [f"{batch}/sn1/1890-05-03/1/7" for batch in ("dlc_cold", "dlc_here", "psu_ada")]
+
+        def names(batch):
+            return [f"keep/{batch}/sn1/1890-05-03/1/7.jp2{end}" for end in ("", ".json")]
+        files, r = self.in_place(*pages, roots=[self.root, cold])
+        self.assertEqual((r.returncode, files), (0, names("psu_ada")), r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [f"pushed {names(b)[0]}" for b in ("dlc_cold", "dlc_here", "psu_ada")])
+        # What a missing directory holds is not known, so every page is staged.
+        files, r = self.in_place(*pages, roots=[self.root, self.tmp / "gone"])
+        self.assertEqual((r.returncode, files), (0, sorted(sum(map(names, ("dlc_cold", "dlc_here", "psu_ada")), []))))
+        self.assertIn("is not there", r.stderr)
+        # A link elsewhere, and a page whose link leads to another page, are staged as well.
+        other = self.root / "keep/dlc_link"
+        other.symlink_to(cold / "buffer/dlc_cold")
+        files, r = self.in_place("dlc_link/sn1/1890-05-03/1/7", roots=[self.root, cold])
+        self.assertIn(names("dlc_link")[0], files, r.stderr)
+
+    def test_in_place_stages_a_page_with_a_staged_copy_or_a_second_original(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        self.scan(page, "jp2", data=b"new scan")
+        stage = self.tmp / "stage"
+        # The export reads a staged copy first, so an older one is replaced.
+        (stage / name).parent.mkdir(parents=True)
+        (stage / name).write_bytes(b"old scan")
+        (stage / f"{name}.json").write_text("{}")
+        _, r = self.in_place(page)
+        self.assertEqual((r.returncode, (stage / name).read_bytes()), (0, b"new scan"), r.stderr)
+        self.assertEqual((stage / f"{name}.json").read_bytes(), (self.root / f"{name}.json").read_bytes())
+        shutil.rmtree(stage / "keep")
+        self.assertEqual(self.in_place(page)[0], [])
+        cold = self.tmp / "cold"
+        (cold / "buffer" / page).parent.mkdir(parents=True)
+        (cold / f"buffer/{page}.jp2").write_bytes(b"other scan")
+        files, r = self.in_place(page, roots=[self.root, cold])
+        self.assertEqual((files, (stage / name).read_bytes()), ([name, name + ".json"], b"new scan"), r.stderr)
+
+    def test_in_place_looks_for_a_staged_copy_without_following_links(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2")
+        outside, stage = self.tmp / "outside", self.tmp / "stage"
+        there = outside / "sn1/1890-05-03/1/7.jp2.json"
+        there.parent.mkdir(parents=True)
+        there.write_bytes(b"not staged")
+        (stage / "keep").mkdir(parents=True)
+        (stage / "keep/dlc_a").symlink_to(outside)
+        _, r = self.in_place(page)
+        self.assertEqual((r.returncode, there.read_bytes()), (0, b"not staged"), r.stderr)
+        self.assertEqual([p.name for p in there.parent.iterdir()], ["7.jp2.json"])
+        # Looking makes no directory either.
+        (stage / "keep/dlc_a").unlink()
+        _, r = self.in_place(page)
+        self.assertEqual((r.returncode, list((stage / "keep").iterdir())), (0, []), r.stderr)
+
+    def test_in_place_stages_a_page_that_another_run_was_staging(self):
+        # The other run holds the lock and has not named its older copy yet when this push looks.
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2", data=b"new scan")
+        self.scan("dlc_a/sn1/1890-05-03/1/8", "jp2")
+        stage = self.tmp / "stage"
+        stage.mkdir()
+        staged = stage / f"keep/{page}.jp2"
+        with open(stage / ".stage-scans.lock", "w") as held, \
+                concurrent.futures.ThreadPoolExecutor(1) as pool:
+            fcntl.lockf(held, fcntl.LOCK_EX)
+            push = pool.submit(self.in_place, page, "dlc_a/sn1/1890-05-03/1/8")
+            time.sleep(1.5)
+            self.assertFalse(push.done(), "the push went on while the stage was locked")
+            staged.parent.mkdir(parents=True)
+            staged.write_bytes(b"old scan")
+            Path(f"{staged}.json").write_text("{}")
+            fcntl.lockf(held, fcntl.LOCK_UN)
+            files, r = push.result(timeout=60)
+        self.assertEqual((r.returncode, files), (0, [f"keep/{page}.jp2", f"keep/{page}.jp2.json"]), r.stderr)
+        self.assertEqual(staged.read_bytes(), b"new scan")
+        self.assertEqual(Path(f"{staged}.json").read_bytes(), (self.root / f"keep/{page}.jp2.json").read_bytes())
+
+    def test_in_place_stages_a_page_whose_second_sidecar_differs(self):
+        # The same scan under two names, each with a sidecar of its own: the export refuses the two.
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        self.scan(page, "jp2", data=b"scan")
+        cold = self.tmp / "cold"
+        second = cold / f"buffer/{page}.jp2"
+        second.parent.mkdir(parents=True)
+        os.link(self.root / name, second)
+        Path(f"{second}.json").write_text('{"other": 1}')
+        files, r = self.in_place(page, roots=[self.root, cold])
+        self.assertEqual((r.returncode, files), (0, [name, name + ".json"]), r.stderr)
+
+    def test_in_place_keeps_the_size_limits_of_staging(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        for over, size in ((name, (64 << 20) + 1), (name + ".json", (64 << 10) + 1)):
+            with self.subTest(over=over):
+                self.scan(page, "jp2", data=b"scan")
+                shutil.rmtree(self.tmp / "stage", ignore_errors=True)
+                os.truncate(self.root / over, size)
+                files, r = self.in_place(page)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertNotIn("pushed", r.stdout)
+                self.assertNotIn(over, files)
+
+    def test_in_place_still_prunes_when_nothing_is_staged(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2")
+        stage = self.tmp / "stage"
+        old = stage / "keep/dlc_old/sn1/1890-05-03/1/1.jp2"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"old")
+        long_ago = time.time() - 30 * 86400
+        os.utime(old, (long_ago, long_ago))
+        files, r = self.in_place(page)
+        self.assertEqual((r.returncode, files), (0, []), r.stderr)
+        self.assertIn("pruned 1", r.stderr)
+        # A recent prune is enough.
+        _, r = self.in_place(page)
+        self.assertNotIn("pruned", r.stderr)
+
+    def test_in_place_needs_a_stage_and_absolute_directories(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        page = "nbu_gage/sn1/1890-05-03/1/7"
+        for root in ("scans", "/", "/a/../b", "/a b"):
+            with self.subTest(root=root):
+                files, r = self.in_place(page, roots=[root])
+                self.assertEqual((r.returncode, r.stdout, files), (1, "", []))
+        r = self.run_push(page, extra=["--to-onprem", "--onprem-step-arg", "true", "--in-place", str(self.root)])
+        self.assertIn("--in-place goes with --onprem-stage", r.stderr)
 
     def test_onprem_stage_copies_the_scans_here_and_sends_nothing(self):
         # The staging tree is a directory on this machine: no tar, no step command, no Azure.

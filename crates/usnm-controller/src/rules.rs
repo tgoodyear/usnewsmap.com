@@ -564,6 +564,11 @@ pub struct Entry {
     #[serde(default)]
     pub release: bool,
     pub source_truncated: Option<String>,
+    /// `in-place:` and the directories' hash when the push may have left the scan where it was: the tick stages it if the
+    /// setting is gone or another by the time it exports the page itself. Left out otherwise, so a worker
+    /// that doesn't know the field can still read the entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_to: Option<String>,
 }
 
 impl Entry {
@@ -576,6 +581,7 @@ impl Entry {
             scan: None,
             release: false,
             source_truncated: None,
+            pushed_to: None,
         })
     }
 }
@@ -1334,6 +1340,9 @@ pub fn exports(
                 vars.push(("HANDOFF_BATCH", pages[0].batch.clone()));
             }
             vars.push(("HANDOFF_CLAIMS", "1".into()));
+            if !c.scan_in_place.is_empty() {
+                vars.push(("HANDOFF_SCANS_IN_PLACE", "1".into()));
+            }
             if let Some(secs) = c.page_deadline_secs {
                 vars.push(("HANDOFF_TIMEOUT_SECS", secs.to_string()));
             }
@@ -1927,6 +1936,7 @@ mod tests {
             scan: None,
             release: false,
             source_truncated: None,
+            pushed_to: None,
         };
         let lost = state(json!({"message": held, "lease_lost": "x"}));
         assert_eq!(left(lost.clone(), &[entry(&held, Some(json!({})))]), 0);
@@ -2265,5 +2275,50 @@ mod tests {
         let s = settings(&config(), "").unwrap();
         let many: Vec<Ready> = (0..45).map(|n| ready(n, &format!("dlc_b{n}"))).collect();
         assert_eq!(exports(&s, &journals, &many).len(), 3);
+    }
+
+    #[test]
+    fn an_export_reads_scans_in_place_only_when_the_plan_says_so() {
+        let ready = [Ready {
+            page: page(1),
+            batch: "dlc_a".into(),
+            scan: "keep/1.jp2".into(),
+            counted: false,
+        }];
+        let mut c = config();
+        for (roots, set) in [(json!(null), false), (json!(["/scans"]), true)] {
+            if set {
+                c["scan_in_place"] = roots;
+            }
+            let s = settings(&c, "").unwrap();
+            let vars = exports(&s, &Journals::new(), &ready);
+            let var = ("HANDOFF_SCANS_IN_PLACE", "1".to_string());
+            assert_eq!(vars[0].contains(&var), set);
+            assert_eq!(s.controller.pushed_to().is_some(), set);
+        }
+        let many: Vec<String> = (0..9).map(|n| format!("/scans-{n}")).collect();
+        for bad in [
+            json!([]),
+            json!(many),
+            json!(["scans"]),
+            json!(["/"]),
+            json!(["/a/../b"]),
+            json!(["/a b"]),
+            json!("/scans"),
+        ] {
+            c["scan_in_place"] = bad;
+            assert!(settings(&c, "").is_err(), "{}", c["scan_in_place"]);
+        }
+        c["scan_in_place"] = json!(many[..8]);
+        assert!(settings(&c, "").is_ok());
+        c["scan_stage"] = json!(null);
+        assert!(settings(&c, "").is_err());
+        // An entry names the place only then, so a worker without the field reads the others.
+        let mut entry = Entry::claimed(item(1, 1)).unwrap();
+        assert!(!serde_json::to_string(&entry).unwrap().contains("pushed_to"));
+        entry.pushed_to = Some("in-place:0a1b2c3d".into());
+        let line = serde_json::to_value(&entry).unwrap();
+        assert_eq!(line["pushed_to"], "in-place:0a1b2c3d");
+        assert_eq!(serde_json::from_value::<Entry>(line).unwrap(), entry);
     }
 }

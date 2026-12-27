@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// Kept out of the plan's digest, as the tick has it (`UNALLOCATED`).
-const UNALLOCATED: [&str; 11] = [
+const UNALLOCATED: [&str; 12] = [
     "gold_onboarding",
     "native_hosts",
     "native_spot_check",
@@ -18,6 +18,7 @@ const UNALLOCATED: [&str; 11] = [
     "pages_per_host_max",
     "page_deadline_secs",
     "scan_stage",
+    "scan_in_place",
     "retire_settled",
     "reread_list",
     "reread_pages",
@@ -68,6 +69,9 @@ pub struct Controller {
     pub push_command: Vec<String>,
     pub step_command: Vec<String>,
     pub scan_stage: Option<String>,
+    /// The scan directories the BOINC host reads too (#2653): a scan there is not staged.
+    #[serde(default, deserialize_with = "scan_directories")]
+    pub scan_in_place: Vec<String>,
     #[serde(default)]
     pub column_cut: bool,
     pub column_cut_app_version: Option<i64>,
@@ -319,7 +323,37 @@ fn word(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
 }
 
+/// `scan_in_place`, by the scheduler's rules: the host's `kept-scans` file has room for eight.
+fn scan_directories<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    let roots = Vec::<String>::deserialize(from)?;
+    let good = |root: &String| {
+        root.starts_with('/')
+            && root
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+            && !root.contains("..")
+            && !root.trim_matches(['/', '.']).is_empty()
+    };
+    if (1..=8).contains(&roots.len()) && roots.iter().all(good) {
+        return Ok(roots);
+    }
+    Err(serde::de::Error::custom(
+        "scan_in_place is a list of 1 to 8 absolute directories",
+    ))
+}
+
 impl Controller {
+    /// What a handed-over page says of its push ([`crate::rules::Entry`]): the scheduler's
+    /// `push_destination`, which pushes a page again if it says anything else.
+    pub fn pushed_to(&self) -> Option<String> {
+        if self.scan_in_place.is_empty() {
+            return None;
+        }
+        let hash = Sha256::digest(self.scan_in_place.join("\n"));
+        let hash: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!("in-place:{hash}"))
+    }
+
     /// Whether the plan makes units of more than one page, all pinned to `bundle_app_version`.
     pub fn sends_bundles(&self) -> bool {
         self.pages_per_unit.values().any(|n| *n > 1)
@@ -424,6 +458,10 @@ impl Settings {
         ensure!(
             !c.column_cut || c.column_cut_app_version.is_some(),
             "column_cut needs column_cut_app_version"
+        );
+        ensure!(
+            c.scan_in_place.is_empty() || c.scan_stage.is_some(),
+            "scan_in_place needs scan_stage"
         );
 
         let flags = flags(flag_text)?;

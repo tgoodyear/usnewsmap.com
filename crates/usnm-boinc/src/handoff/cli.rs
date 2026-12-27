@@ -64,8 +64,9 @@ pub enum HandoffCommands {
         scans: Option<PathBuf>,
         /// Refer to the staged scan (`scan.json`) instead of copying it into the job folder,
         /// when the kept store (USNM_KEPT_SCANS) also holds one (#2653). The other pages are
-        /// copied, and stderr says how many and why.
-        #[arg(long, requires = "scans")]
+        /// copied, and stderr says how many and why. Without --scans only an original in the
+        /// kept store is referred to.
+        #[arg(long)]
         share_scans: bool,
     },
     /// Server side: write a job's spool files, its host id and trust.json to the container.

@@ -213,7 +213,7 @@ OPTIONAL_FIELDS = {
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "unit_pages_now", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
-    "page_deadline_secs", "scan_stage", "column_cut", "column_cut_app_version",
+    "page_deadline_secs", "scan_stage", "scan_in_place", "column_cut", "column_cut_app_version",
     "reread_list", "reread_list_sha256",
 }
 # A re-read list (#2122) is at most this many bytes: one page key a line.
@@ -637,6 +637,14 @@ def load_config(path):
                 re.fullmatch(r"/[A-Za-z0-9_./-]+", config["scan_stage"]) and
                 ".." not in config["scan_stage"] and config["scan_stage"] != "/",
                 "scan_stage requires a queue plan and an absolute directory")
+    if "scan_in_place" in config:
+        # The scan directories the BOINC host's kept-scans file lists, as directories on the
+        # controller: a scan in one of them is read there and not staged (#2653).
+        roots = config["scan_in_place"]
+        require("scan_stage" in config and isinstance(roots, list) and 1 <= len(roots) <= 8 and
+                all(isinstance(root, str) and re.fullmatch(r"/[A-Za-z0-9_./-]+", root) and
+                    ".." not in root and root.strip("/.") for root in roots),
+                "scan_in_place requires scan_stage and is a list of 1 to 8 absolute directories")
     if "gold_onboarding" in config:
         _validate_gold_onboarding(config["gold_onboarding"])
     if "column_cut" in config:
@@ -778,11 +786,12 @@ def load_reread_list(path, sha256):
 # pages_per_host may be, and pages_per_host is allocation. page_deadline_secs is the deadline of
 # the pages exported from now on: a page the plan journaled already keeps its own (#1159).
 # scan_stage is how a scan reaches the BOINC host's staging tree, which holds the same files
-# under the same names either way. reread_list is where the re-read list is: its sha256 pins
+# under the same names either way, and scan_in_place is which of them are read where the fetcher
+# put them instead. reread_list is where the re-read list is: its sha256 pins
 # what it holds, and reread_pages is load_config's reading of it. unit_pages_now is the size of
 # the units made from now on: units already sent keep theirs, and admission counts pages.
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
-               "pages_per_host_max", "page_deadline_secs", "scan_stage", "retire_settled",
+               "pages_per_host_max", "page_deadline_secs", "scan_stage", "scan_in_place", "retire_settled",
                "reread_list", "reread_pages", "unit_pages_now")
 
 
@@ -2385,8 +2394,15 @@ class Transport:
     @property
     def push_destination(self):
         """Where a queue-fed page's scan goes: the BOINC host when export runs there (#1116),
-        else the hand-off container."""
-        return "onprem" if "export" in self.onprem_steps else "container"
+        else the hand-off container. With `scan_in_place` it may have been left where it was: a
+        name with the directories' hash, so that a page pushed so is pushed again once the setting
+        is gone or names other directories. The controller's `pushed_to` writes the same."""
+        if "export" not in self.onprem_steps:
+            return "container"
+        roots = self.config.get("scan_in_place")
+        if not roots:
+            return "onprem"
+        return "in-place:" + hashlib.sha256("\n".join(roots).encode()).hexdigest()[:8]
 
     def push_args(self, skip_truncated=False):
         argv = self.config["push_command"] + [
@@ -2394,7 +2410,7 @@ class Transport:
             "--manifests-root", self.config["manifests_root"],
             "--manifest", self.config["manifests_root"].rstrip("/") + "/" + self.config["manifest"],
         ]
-        if self.push_destination == "onprem" and self.config.get("source") == "queue":
+        if self.push_destination != "container" and self.config.get("source") == "queue":
             # Export runs on the BOINC host, so the scans go there over the step command
             # (onprem-step.sh --target scans), not to the hand-off container (#1116).
             argv += ["--to-onprem", "--onprem-env", self.config["env"]]
@@ -2402,6 +2418,8 @@ class Transport:
                 # The host's staging tree is a directory here too: the push copies each scan
                 # into it and nothing goes over the step command.
                 argv += ["--onprem-stage", self.config["scan_stage"]]
+                for root in self.config.get("scan_in_place", ()):
+                    argv += ["--in-place", root]
             else:
                 for word in self.config["step_command"]:
                     argv += ["--onprem-step-arg", word]
@@ -2425,14 +2443,16 @@ class Transport:
         if queue:
             # A page whose scan went to another destination (the export moved on-prem, or back,
             # after it was pushed) is pushed again where this export reads it.
+            # An export that reads scans in place still takes a staged one.
             dest = self.push_destination
+            readable = {dest, "onprem"} if dest.startswith("in-place:") else {dest}
             # A deadline retry's page (#1417) was pushed for its failed job, days or weeks ago:
             # neither the BOINC host's staged scans (4 days) nor the hand-off container's
             # scans/ (30 days) are kept that long for sure, so it goes again, wherever export
             # reads it. Only an operator's recorded retry names `supersedes`. A page whose job
             # vanished under a submission pause (`restage`) may be as old.
             stale = sorted({page["scan_base"] for page in pages
-                            if page.get("scan_base") and (page.get("pushed_to", "container") != dest
+                            if page.get("scan_base") and (page.get("pushed_to", "container") not in readable
                                                           or page.get("supersedes") or page.get("restage"))})
             if stale:
                 # Checked as a first push is (#1457): a scan that was cut short, or became so
@@ -2499,6 +2519,8 @@ class Transport:
                 variables["HANDOFF_BATCH"] = batch
             if queue:
                 variables["HANDOFF_CLAIMS"] = "1"
+                if self.push_destination.startswith("in-place:"):
+                    variables["HANDOFF_SCANS_IN_PLACE"] = "1"
             retried = sorted({page["supersedes"] for _, page in group if page.get("supersedes")})
             if retried:
                 variables["HANDOFF_DEADLINE_RETRIES"] = ",".join(retried)
@@ -3433,7 +3455,7 @@ def refill_worker_entries(state):
 def refill_worker_scan(claim, entry):
     """What the worker found of the claim's scan, as QueueFeed.fill records its own push."""
     if entry.get("scan"):
-        claim["scan"], claim["pushed_to"] = entry["scan"], "onprem"
+        claim["scan"], claim["pushed_to"] = entry["scan"], entry.get("pushed_to", "onprem")
     if entry.get("source_truncated"):
         claim["source_truncated"] = entry["source_truncated"]
     if entry.get("release"):

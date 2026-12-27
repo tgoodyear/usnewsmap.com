@@ -2136,6 +2136,122 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("among the scans pushed", r.stderr)
 
+    def test_handoff_export_reads_the_original_scans_in_place(self):
+        # #2653: each scan from its staged copy, else from the scan directories.
+        mount, tank, cold, away = (os.path.join(self.tmp, n) for n in ("scans-mount", "tank", "cold", "away"))
+        for root in (mount, tank, cold, away):
+            os.makedirs(root)
+
+        def write(root, name, body):
+            os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+            Path(root, name).write_text(body)
+            Path(root, name + ".json").write_text(body + " sidecar")
+
+        def tail(batch):
+            return f"{batch}/sn83045462/1890-05-03/1/1.jp2"
+
+        write(tank, "buffer/" + tail("dlc_here"), "here")
+        write(cold, "buffer/" + tail("dlc_cold"), "cold")
+        os.symlink(os.path.join(cold, "buffer/dlc_cold"), os.path.join(tank, "buffer/dlc_cold"))
+        write(mount, "keep/" + tail("dlc_staged"), "staged")
+        # Both have it: the staged copy is read, whatever the original is like.
+        write(tank, "keep/" + tail("psu_ada"), "original")
+        write(away, tail("dlc_out"), "original")
+        os.symlink(os.path.join(away, "dlc_out"), os.path.join(tank, "keep/dlc_out"))
+        write(tank, "keep/" + tail("dlc_bare"), "original")
+        os.remove(os.path.join(tank, "keep", tail("dlc_bare") + ".json"))
+        write(tank, "keep/" + tail("dlc_both"), "original")
+        for batch in ("psu_ada", "dlc_out", "dlc_bare", "dlc_both"):
+            write(mount, "keep/" + tail(batch), "staged")
+        # Two originals that are the same, and two that are not.
+        for root, body in ((tank, "one"), (cold, "other")):
+            write(root, "buffer/" + tail("dlc_twice"), "same")
+            write(root, "buffer/" + tail("dlc_differ"), body)
+        self.stub(self.COPY_STUB + "\n" +
+                  'if [ "$1" = export ]; then\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
+                  f'  mkdir -p "$root/jobs/{"a" * 64}"\n'
+                  f'  for f in page request.json record.json; do echo x > "$root/jobs/{"a" * 64}/$f"; done\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --scans ] && j=$((i + 1)) && scans=${!j}; done\n'
+                  '  (cd "$scans" && grep -r . . | sort | sed "s/^/copied /") >> "$STUB_LOG"\n'
+                  'fi')
+
+        def export(batches, **env):
+            if os.path.exists(self.log):
+                os.remove(self.log)
+            return self.handoff("export", **{
+                "HANDOFF_MANIFEST": "pages-v1/manifest.parquet",
+                "HANDOFF_PAGES": "sn83045462/1890-05-03/ed-1/seq-1", "HANDOFF_BATCH": batches[0],
+                "HANDOFF_SCANS": ",".join("keep/" + tail(b) for b in batches), "HANDOFF_PLAN": "queue-feed",
+                "ENGINE_IMAGE": "sha256:" + "a" * 64, "HANDOFF_CLAIMS": "1", "HANDOFF_LOCAL_SCANS": "1",
+                "USNM_HANDOFF_SCANS_MOUNT": mount, "HANDOFF_SCANS_IN_PLACE": "1",
+                "USNM_KEPT_SCANS": f"{tank}:{cold}", **env})
+
+        want = {"dlc_here": "here", "dlc_cold": "cold", "dlc_staged": "staged", "psu_ada": "staged",
+                "dlc_out": "staged", "dlc_bare": "staged", "dlc_both": "staged", "dlc_twice": "same"}
+        r = export(list(want))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            sorted(c for c in self.calls() if c.startswith("copied ")),
+            sorted(f"copied ./keep/{tail(b)}{end}:{body}{more}" for b, body in want.items()
+                   for end, more in (("", ""), (".json", " sidecar"))))
+        self.assertIn("reading 3 of 8 scans in place", r.stdout + r.stderr)
+        # The jobs are written to the dispatch directory, not to one of the scans'.
+        call = next(c for c in self.calls() if c.startswith("export ")).split()
+        root = call[call.index("--root") + 1]
+        self.assertFalse([d for d in (tank, cold, mount) if root.startswith(d)], root)
+        self.assertFalse([d for d in (tank, cold) if os.path.exists(os.path.join(d, "jobs"))])
+        r = export(["dlc_differ"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("different copies of keep/" + tail("dlc_differ"), r.stderr)
+        # The push's size limits hold for an original as well.
+        for name, size in ((tail("dlc_big"), (64 << 20) + 1), (tail("dlc_big") + ".json", (64 << 10) + 1)):
+            with self.subTest(over=name):
+                write(tank, "buffer/" + tail("dlc_big"), "big")
+                os.truncate(os.path.join(tank, "buffer", name), size)
+                r = export(["dlc_big"])
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("over the size limit", r.stderr)
+        # Without the setting only the staging tree is read, whatever is mounted.
+        r = export(["dlc_here"], HANDOFF_SCANS_IN_PLACE="")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("among the scans pushed", r.stderr)
+        # A scan in neither place stops the export before it runs.
+        r = export(["dlc_here", "dlc_none"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dlc_none/sn83045462/1890-05-03/1/1.jp2 among the scans pushed", r.stderr)
+        self.assertFalse(os.path.exists(self.log) and [c for c in self.calls() if c.startswith("export ")])
+        # With every scan read in place the prune may have emptied the staging tree.
+        shutil.rmtree(os.path.join(mount, "keep"))
+        self.assertEqual(export(["dlc_here"]).returncode, 0)
+        os.mkdir(os.path.join(mount, "keep"))
+        # Nor is an original read when a listed directory is away, which may hold another copy.
+        # A staged page still goes.
+        write(mount, "keep/" + tail("dlc_staged"), "staged")
+        # An empty mountpoint is away too.
+        empty = os.path.join(self.tmp, "empty")
+        os.mkdir(empty)
+        for kept, gone in ((f"{tank}:{cold}:/nowhere", "/nowhere"), ("/nowhere", "/nowhere"),
+                           (f"{tank}:{cold}:{empty}", empty), ("", "")):
+            with self.subTest(kept=kept):
+                r = export(["dlc_here"], USNM_KEPT_SCANS=kept)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("among the scans pushed", r.stderr)
+                self.assertEqual(f"{gone} is not mounted" in r.stdout + r.stderr, bool(kept))
+                self.assertEqual(export(["dlc_staged"], USNM_KEPT_SCANS=kept).returncode, 0)
+        # A copy behind a link in the staging tree is no staged copy.
+        away = os.path.join(self.tmp, "away")
+        write(away, tail("dlc_here").split("/", 1)[1], "linked")
+        os.symlink(away, os.path.join(mount, "keep", "dlc_here"))
+        self.assertEqual(export(["dlc_here"]).returncode, 0)
+        self.assertIn(f"copied ./keep/{tail('dlc_here')}:here", self.calls())
+        self.assertEqual(export(["dlc_here"], HANDOFF_SCANS_IN_PLACE="").returncode, 1)
+        for env in ({"HANDOFF_SCANS_IN_PLACE": "yes"}, {"HANDOFF_CLAIMS": ""}):
+            with self.subTest(env=env):
+                r = export(["dlc_here"], **env)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("HANDOFF_SCANS_IN_PLACE", r.stderr)
+
     def test_handoff_line_export_reads_the_staged_pages_alto_and_manifest(self):
         # #1621: a line export's scans, LoC ALTO and manifest all come from the staging tree.
         mount = os.path.join(self.tmp, "scans-mount")
@@ -3875,14 +3991,16 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         staged = os.path.join(self.tmp, "handoff-scans")
         os.makedirs(os.path.join(staged, "keep"))
         self.assertIn("/project/handoff-scans", text)
-        for share, scans, args in ((None, True, f"--scans {staged}"), ("0", True, f"--scans {staged}"),
-                                   ("1", True, f"--scans {staged} --share-scans"), ("1", False, ""), ("yes", True, None)):
-            with self.subTest(share=share, scans=scans):
+        for share, scans, kept, args in (
+                (None, True, "", f"--scans {staged}"), ("0", True, "/kept", f"--scans {staged}"),
+                ("1", True, "", f"--scans {staged} --share-scans"), ("1", False, "", ""),
+                ("1", False, "/kept", "--share-scans"), ("0", False, "/kept", ""), ("yes", True, "", None)):
+            with self.subTest(share=share, scans=scans, kept=kept):
                 with open(bridge, "w") as f:
                     f.write(text.replace("/project/handoff-scans", staged) if scans else text)
                 if os.path.exists(self.log):
                     os.remove(self.log)
-                setting = {} if share is None else {"USNM_SHARE_SCANS": share}
+                setting = {"USNM_KEPT_SCANS": kept, **({} if share is None else {"USNM_SHARE_SCANS": share})}
                 r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, **setting}, capture_output=True, text=True)
                 pulls = [c for c in self.calls() if c.startswith("handoff pull ")]
                 if args is None:
