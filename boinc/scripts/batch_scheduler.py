@@ -1007,6 +1007,11 @@ NATIVE_SPOT_STEP = ("bridge", "native-spot")
 # skips the tick when the lock stays held, and a time budget of its own.
 CONTAINER_SPOT_STEP = ("bridge", "container-spot")
 MAX_STEP_LOCK_WAIT_SECS = 1200
+# The round's own cleanups (retire_sweep and settle_claims) also run retire-settled, but a failure
+# there is logged and the next round asks again, so they shorten --step-lock-wait-secs to this (at
+# 0 the host's own wait applies, as for every step). On 27 Dec 2026 one waited 682 s behind another
+# worker's slow spool-out, with the round's claims behind it.
+CLEANUP_LOCK_WAIT_SECS = 60
 # Plans that tick side by side (#1836, --plan-scope): the BOINC host's steps that take the plan's
 # scope (onprem-step.sh PLAN_SCOPE). Its hand-off steps, spool-out and batch-inventory then share
 # the host's hand-off lock with other plans' and take one of the plan's own; batch-inventory, renew,
@@ -1026,8 +1031,9 @@ MAX_ADMISSION_WAIT_SECS = 3600
 # A native plan retries a submit that only timed out on the step lock this many ticks in a row
 # before it pauses like any other failed submit.
 NATIVE_LOCK_RETRY_LIMIT = 6
+# onprem-step.sh's take_lock ends both lines with the holders it knows of, in brackets.
 LOCK_TIMEOUT_LINE = re.compile(
-    r"error: another bridge step (still holds the lock after \d+s|is running on this host\b.*)")
+    r"error: another bridge step (still holds the lock after \d+s( \(.*\))?|is running on this host\b.*)")
 
 
 SSH_NOTICE_LINE = re.compile(r"Warning: Permanently added .*|Connection to .* closed\.?")
@@ -1668,7 +1674,7 @@ class Transport:
                 "missing or unsafe local handoff object")
         return path
 
-    def _step_argv(self, target, step, variables):
+    def _step_argv(self, target, step, variables, lock_wait_secs=None):
         # step_command runs the bridge steps somewhere other than the Azure bridge job, such as
         # the on-prem BOINC host's boinc/scripts/onprem-step.sh over ssh (#942), with the same
         # arguments. Hand-off steps stay on the Azure launcher unless chosen with
@@ -1726,9 +1732,11 @@ class Transport:
                 and (target, step) in LONG_LOCK_STEPS):
             # The wait comes out of --wait-mins, so it is added to it: the step keeps its 30
             # minutes after the lock is won. The command's own timeout follows.
-            wait_mins += -(-self.step_lock_wait_secs // 60)
-            timeout += self.step_lock_wait_secs + 60
-            extra = ["--lock-wait-secs", str(self.step_lock_wait_secs)]
+            # A caller that can do without the step asks for a shorter wait (lock_wait_secs).
+            lock_wait = min(self.step_lock_wait_secs, lock_wait_secs or self.step_lock_wait_secs)
+            wait_mins += -(-lock_wait // 60)
+            timeout += lock_wait + 60
+            extra = ["--lock-wait-secs", str(lock_wait)]
         argv = command + ["--env", self.config["env"],
                           "--target", target, "--step", step, "--wait-mins", str(wait_mins)] + extra
         for key, value in variables.items():
@@ -2023,14 +2031,14 @@ class Transport:
                 "--proposed-lease-id", lease, "-o", "none")
         return lease
 
-    def step(self, target, step, *, _stdin=None, **variables):
+    def step(self, target, step, *, _stdin=None, _lock_wait_secs=None, **variables):
         if self.lock_lost is not None and step not in ("lock-release", "lock-status"):
             raise RuntimeError(f"controller lock lost: {self.lock_lost}; the tick stops")
         if (self.lock_deadline is not None and step not in ("lock-release", "lock-status", "lock-renew")
                 and time.monotonic() >= self.lock_deadline):
             self.lock_lost = f"no lock renewal inside {LOCK_TTL_SECS - LOCK_DISPATCH_MARGIN_SECS} s"
             raise RuntimeError(f"controller lock lost: {self.lock_lost}; the tick stops")
-        argv, timeout, route = self._step_argv(target, step, variables)
+        argv, timeout, route = self._step_argv(target, step, variables, _lock_wait_secs)
         try:
             return self.run(argv, f"{target}/{step}", timeout=timeout, execution_route=route, stdin=_stdin)
         except StepLockTimeout:
@@ -2797,7 +2805,7 @@ class Transport:
         return summary
 
     @timed("retire-settled")
-    def retire_settled(self, claims, confirm, rereads=(), settled=()):
+    def retire_settled(self, claims, confirm, rereads=(), settled=(), lock_wait_secs=None):
         """Retire settled claims (stale-claim design, 13 Dec 2026), at most STEP_IDS: `claims`
         are (doc id, message sha256, job id). One hand-off retire-settled step, a dry run unless
         `confirm`; returns its summary, which lists each claim as retirable, retired or
@@ -2809,7 +2817,8 @@ class Transport:
         same form, are claims a journal of their page settled for good (settle_claims): each
         one the step finds so (the job published, or a first attempt; the ledger's latest
         outcome for the page an import) gets already_imported and its message deleted; the
-        summary's `settled_claims` lists each. A failed step raises."""
+        summary's `settled_claims` lists each. `lock_wait_secs` shortens the wait for the
+        hand-off lock. A failed step raises."""
         require(0 < len(claims) + len(settled) and len(claims) <= STEP_IDS,
                 "retire-settled takes 1 to STEP_IDS claims a step")
         require(len(rereads) <= STEP_IDS and (confirm or not rereads), "re-reads are settled only when confirmed")
@@ -2826,7 +2835,7 @@ class Transport:
         if rereads:
             variables["HANDOFF_REREAD"] = ",".join(f"{doc}:{message}:{claimed_at}:{job}"
                                                    for doc, message, claimed_at, job in rereads)
-        self.step("handoff", "retire-settled", **variables)
+        self.step("handoff", "retire-settled", _lock_wait_secs=lock_wait_secs, **variables)
         scoped = bool(self.plan_scope and "retire-settled" in self.onprem_steps and self.config.get("step_command"))
         name = (f"scheduler/plans/{self.config['plan']}/retire-settled.json" if scoped
                 else "scheduler/retire-settled.json")
@@ -3838,7 +3847,7 @@ class QueueFeed:
                 and claim is not None and isinstance(claim.get("message"), str) and ID.fullmatch(claim["message"])
                 and not claim.get("release") and "source_truncated" not in claim)
 
-    def retire_claims(self, pages, now, errors=None):
+    def retire_claims(self, pages, now, errors=None, lock_wait_secs=None):
         """Ask the retire-settled step about `pages` ([(page, its published journal)]) and mark
         each claim the step retired (`retired`: its job). Returns the pages retired, which is
         none in a dry run: a dry run only logs and notes when it asked (`retire_checked_at`).
@@ -3851,7 +3860,7 @@ class QueueFeed:
             by_doc = {self.claims[page]["doc_id"]: (page, record) for page, record in group}
             summary = self.transport.retire_settled(
                 [(self.claims[page]["doc_id"], self.claims[page]["message"], record["job"]["id"])
-                 for page, record in group], confirm)
+                 for page, record in group], confirm, lock_wait_secs=lock_wait_secs)
             settled, refused = summary.get("settled"), summary.get("refused")
             require(isinstance(settled, list) and isinstance(refused, list), "invalid retire-settled summary")
             if errors is not None:
@@ -3936,7 +3945,8 @@ class QueueFeed:
         if not due:
             return
         try:
-            self.retire_claims([(page, journals[page]) for page in due], now)
+            self.retire_claims([(page, journals[page]) for page in due], now,
+                               lock_wait_secs=CLEANUP_LOCK_WAIT_SECS)
         except (RuntimeError, ValueError, OSError) as error:
             try:
                 print(json.dumps({"event": "boinc_batch_retire_settled_failed", "schema_version": 1,
@@ -3985,7 +3995,8 @@ class QueueFeed:
             if mode == "confirm":
                 summary = self.transport.retire_settled(
                     [], True, settled=[(self.claims[page]["doc_id"], self.claims[page]["message"],
-                                        self.claims[page]["claimed_at"], job) for page, job, _ in due])
+                                        self.claims[page]["claimed_at"], job) for page, job, _ in due],
+                    lock_wait_secs=CLEANUP_LOCK_WAIT_SECS)
                 listed = summary.get("settled_claims")
                 require(isinstance(listed, list), "invalid retire-settled summary")
                 by_claim = {(self.claims[page]["doc_id"], self.claims[page]["message"],
