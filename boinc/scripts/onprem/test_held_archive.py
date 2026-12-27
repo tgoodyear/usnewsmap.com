@@ -55,7 +55,19 @@ if "--pre-copy" in args or "--finish" in args:
     log.open("a").write("%s: timer %s\n" % (mode, Path(os.environ["FAKE_TIMER"]).read_text().strip()))
     if mode == "pre-copy":
         import time
-        time.sleep(float(os.environ.get("FAKE_PRE_COPY_SLEEP", "0")))
+        # "beside N" sleeps only in a pre-copy that follows a dispatch: the one beside a bridge step.
+        beside, _, secs = os.environ.get("FAKE_PRE_COPY_SLEEP", "0").rpartition(" ")
+        try:
+            if not beside or "--apply" in log.read_text():
+                if beside:
+                    log.open("a").write("beside a bridge step\n")
+                time.sleep(float(secs))
+        except KeyboardInterrupt:
+            if os.environ.get("FAKE_PRE_COPY_ENDS"):
+                log.open("a").write("pre-copy stopped\n")
+            raise
+        if os.environ.get("FAKE_PRE_COPY_ENDS"):
+            log.open("a").write("pre-copy ended\n")
         if os.environ.get("FAKE_PRE_COPY_STOPS"):
             Path(os.environ["FAKE_TIMER"]).write_text("inactive\n")  # by an operator, meanwhile
         if os.environ.get("FAKE_PRE_COPY_FAILS"):
@@ -480,12 +492,12 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual(self.short_order(), ["pre-copy"])
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
 
-    def stop_during(self, said, **env):
+    def stop_during(self, said, *extra, **env):
         root = self.root
         run = subprocess.Popen(
             ["bash", str(SCRIPT), "--config", str(root / "config.json"), "--state-dir", str(root / "state"),
              "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--wait-mins", "1",
-             "--alongside", "--short-pause"],
+             "--alongside", "--short-pause", *extra],
             env={**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}", "FAKE_LOG": str(root / "log"),
                  "FAKE_TIMER": str(root / "timer"), "FAKE_LEFT": str(root / "left"),
                  "USNM_HELD_ARCHIVE_LOCK": str(root / "lock"), "USNM_HELD_ARCHIVE_TICK_LOCK": str(root / "tick"), **env},
@@ -496,6 +508,64 @@ class HeldArchive(unittest.TestCase):
             time.sleep(0.1)
         run.send_signal(signal.SIGTERM)
         return run.wait(timeout=15)
+
+    def test_copy_beside_bridge_copies_the_next_batch_while_the_bridge_step_runs(self):
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "2",
+                                "--pages", "7", FAKE_BRIDGE_SLEEP="2")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        order = self.short_order()
+        # Beside each bridge step, in either order as they start together, and again before the pause.
+        beside = ["bridge", "pre-copy"]
+        self.assertEqual(order[:5] + sorted(order[5:7]) + order[7:12] + sorted(order[12:]),
+                         (["pre-copy", "pause", "apply", "resume", "finish"] + beside) * 2)
+        self.assertEqual([line for line in self.log() if line.startswith("pre-copy: ")], ["pre-copy: timer active"] * 4)
+        self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+
+    def test_copy_beside_bridge_is_waited_for_before_the_next_pre_copy(self):
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "2",
+                                FAKE_PRE_COPY_SLEEP="1", FAKE_PRE_COPY_ENDS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        copies = [line for line in self.log() if line.startswith("pre-copy")]
+        self.assertEqual(copies, ["pre-copy: timer active", "pre-copy ended"] * 4)
+
+    def test_copy_beside_bridge_asks_for_the_next_batchs_size(self):
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "1",
+                                "--pages", "400", "--max-pause-mins", "20")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        asked = [line.split("--pages ")[1].split()[0] for line in self.log() if "--pre-copy" in line]
+        [size] = [json.loads(line) for line in done.stdout.splitlines() if "boinc_held_archive_batch_size" in line]
+        self.assertEqual(asked, ["100", str(size["next_pages"])])
+        self.assertNotEqual(size["next_pages"], 100)
+
+    def test_copy_beside_bridge_that_fails_is_a_warning(self):
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "1",
+                                FAKE_PRE_COPY_FAILS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr.count("warning: the pre-copy failed (status 1"), 2)
+        self.assertEqual(self.summary(done)["batches"], ["0001"])
+
+    def test_copy_beside_bridge_ends_with_a_bridge_step_that_fails(self):
+        started = time.monotonic()
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", FAKE_BRIDGE_FAILS="1",
+                                FAKE_BRIDGE_SLEEP="2", FAKE_PRE_COPY_SLEEP="beside 60", FAKE_PRE_COPY_ENDS="1")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertLess(time.monotonic() - started, 40)
+        self.assertIn("batch 0001's bridge step failed", done.stderr)
+        # The one before the pause ended by itself, the one beside the bridge step was ended.
+        self.assertEqual([line for line in self.log() if line.startswith("pre-copy")],
+                         ["pre-copy: timer active", "pre-copy ended", "pre-copy: timer active", "pre-copy stopped"])
+
+    def test_copy_beside_bridge_a_stop_reaches_both(self):
+        done = self.stop_during("beside a bridge step", "--copy-beside-bridge", FAKE_BRIDGE_SLEEP="30",
+                                FAKE_PRE_COPY_SLEEP="beside 30", FAKE_PRE_COPY_ENDS="1")
+        self.assertEqual(done, 143)
+        self.assertEqual(self.log()[-1], "pre-copy stopped")
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def test_copy_beside_bridge_is_refused_without_short_pause(self):
+        done = self.run_archive("--alongside", "--copy-beside-bridge")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--copy-beside-bridge needs --short-pause", done.stderr)
 
     def test_without_short_pause_the_tool_gets_todays_options(self):
         done = self.run_archive("--alongside", "--max-batches", "2")

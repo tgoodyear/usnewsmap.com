@@ -34,7 +34,7 @@
 #                   [--check-state-dir DIR]... [--check-state-family DIR] [--tick-lock FILE] [--gap-mins N]
 #                   [--max-minutes N] [--batch-mins N] [--pre-batch-tick] [--lock-wait-mins N]
 #                   [--max-pause-mins N] [--bridge-lock-wait-mins N]
-#                   [--skip-if-busy] [--skip-if-idle] [--alongside] [--short-pause]
+#                   [--skip-if-busy] [--skip-if-idle] [--alongside] [--short-pause] [--copy-beside-bridge]
 #                   [--yield-backlog N --yield-journals-under N]
 #
 # --alongside (default off) pauses the controller only while a batch is dispatched. The bridge step
@@ -71,6 +71,12 @@
 # everything itself. A finish that fails fails the run with the controller running, and the next
 # run finishes that batch before anything else. The pre-copy stays within --max-minutes, less the
 # time a batch is expected to take.
+#
+# --copy-beside-bridge (default off; only with --short-pause) also runs a pre-copy while a batch's
+# bridge step runs. The bridge step works on the BOINC host's journals of a batch whose dispatch has
+# its receipt, and the pre-copy on the hand-off blobs of the next one, so neither needs the other's
+# result. The pre-copy before the next pause, in this run or the next, then only copies what is new.
+# On 27 Dec 2026 the pre-copies of two batches took 795 s and 1,445 s with nothing beside them.
 #
 # --yield-backlog N with --yield-journals-under N (both or neither; default off; only with --alongside)
 # starts no batch while collection is behind and the journals have room. The bridge step and the
@@ -221,7 +227,7 @@ STATE_DIR=/var/lib/usnm-priority-controller
 ARCHIVE=/srv/usnm-archive
 PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
-SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false SHORT_PAUSE=false
+SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false SHORT_PAUSE=false COPY_BESIDE=false
 YIELD_BACKLOG=0 YIELD_JOURNALS=0
 # How old the state file's counts may be, in seconds, to hold a batch back.
 YIELD_STATE_SECS=10800
@@ -261,6 +267,7 @@ while [ $# -gt 0 ]; do
     --skip-if-idle) SKIP_IF_IDLE=true; shift ;;
     --alongside) ALONGSIDE=true; shift ;;
     --short-pause) SHORT_PAUSE=true; shift ;;
+    --copy-beside-bridge) COPY_BESIDE=true; shift ;;
     --lock-wait-mins) [ $# -ge 2 ] || usage; LOCK_WAIT_MINS=$2; shift 2 ;;
     --max-pause-mins) [ $# -ge 2 ] || usage; MAX_PAUSE_MINS=$2; shift 2 ;;
     --bridge-lock-wait-mins) [ $# -ge 2 ] || usage; BRIDGE_LOCK_WAIT_MINS=$2; shift 2 ;;
@@ -309,6 +316,7 @@ done
 [ $((YIELD_BACKLOG > 0)) -eq $((YIELD_JOURNALS > 0)) ] || die "--yield-backlog and --yield-journals-under go together"
 [ "$YIELD_BACKLOG" -eq 0 ] || $ALONGSIDE || die "--yield-backlog needs --alongside"
 ! $SHORT_PAUSE || $ALONGSIDE || die "--short-pause needs --alongside"
+! $COPY_BESIDE || $SHORT_PAUSE || die "--copy-beside-bridge needs --short-pause"
 # Base 10, so a leading zero is not read as octal.
 BRIDGE_LOCK_WAIT_MINS=$((10#$BRIDGE_LOCK_WAIT_MINS))
 [ "$BRIDGE_LOCK_WAIT_MINS" -le "$HOST_LOCK_WAIT_MAX_MINS" ] || die "--bridge-lock-wait-mins is at most $HOST_LOCK_WAIT_MAX_MINS"
@@ -591,11 +599,21 @@ start_controller() {
     record_pauses
   fi
 }
+# --copy-beside-bridge: the pre-copy running beside a bridge step (copy_beside), if any. It is ended
+# with the run, however that ends: it has its own on_stop, which stops the tool it waits for.
+copier=""
+stop_copier() {
+  [ -n "$copier" ] || return 0
+  kill -TERM "$copier" 2> /dev/null || true
+  wait "$copier" 2> /dev/null || true
+  copier=""
+}
 # Either failing fails the run, whatever its status was, so the alert sees a controller left stopped.
 # An --alongside run that has nothing paused starts nothing: a timer that is stopped then was stopped
 # by an operator.
 resume() {
   local status=${1:-$?}
+  stop_copier
   rm -f "$GAP_FILE"
   if $ALONGSIDE && [ -z "$PAUSE_START" ]; then exit "$status"; fi
   if ! start_controller; then
@@ -608,12 +626,14 @@ resume() {
 # SIGTERM, raised in it as KeyboardInterrupt, and is waited for: it then leaves its step resumable and releases the controller's
 # blob lease (archive_history.py's leased()) before the controller starts again.
 on_stop() {
+  [ -z "$copier" ] || kill -TERM "$copier" 2> /dev/null || true
   if [ -n "$child" ]; then
     # The job and what it runs (the tool's wrapper, or the bridge's tar and ssh).
     pkill -TERM -P "$child" 2> /dev/null || true
     kill -TERM "$child" 2> /dev/null || true
     wait "$child" 2> /dev/null || true
   fi
+  stop_copier
   exit 143
 }
 trap resume EXIT
@@ -929,7 +949,7 @@ pre_copy() {
   started=$SECONDS
   allowed=$(wait_secs)
   if [ "$MAX_MINUTES" -ne 0 ]; then
-    left=$((MAX_MINUTES * 60 - SECONDS - LONGEST - PRE_COPY_RESERVE))
+    left=$((MAX_MINUTES * 60 - SECONDS - ${1:-$LONGEST} - PRE_COPY_RESERVE))
     [ "$left" -ge "$allowed" ] || allowed=$left
   fi
   [ "$allowed" -gt 0 ] || return 0
@@ -940,6 +960,25 @@ pre_copy() {
   rm -f "$to"
   [ "$status" -eq 0 ] ||
     echo "warning: the pre-copy failed (status $status, $((SECONDS - started)) s); the batch copies what is missing itself" >&2
+}
+
+# --copy-beside-bridge: a pre-copy in the background while this batch's bridge step runs. The next
+# pre-copy, in this run or the next one, then only copies what is new. The next batch isn't expected
+# to fit in this run, so no time is kept back for it. Only one of the two uses the archive's
+# staging at a time: join_copier waits for this one first.
+copy_beside() {
+  $COPY_BESIDE || return 0
+  (
+    child="" copier=""
+    trap on_stop TERM INT
+    pre_copy 0
+  ) &
+  copier=$!
+}
+join_copier() {
+  [ -n "$copier" ] || return 0
+  wait "$copier" || true
+  copier=""
 }
 
 # --yield-backlog: whether the plan's last counts say to leave the locks to its collection. Any
@@ -1001,6 +1040,14 @@ size_next_batch() {
     echo "warning: could not keep the batch size in $PAGES_FILE" >&2
   printf '{"event": "boinc_held_archive_batch_size", "pages": %s, "seconds": %s, "next_pages": %s, "max_pause_mins": %s}\n' \
     "$done_pages" "$secs" "$next" "$MAX_PAUSE_MINS"
+}
+
+size_after_batch() {
+  if $resumed; then
+    printf '{"event": "boinc_held_archive_batch_size", "pages": %s, "resumed": true, "next_pages": %s}\n' "$batch_pages" "$BATCH_PAGES"
+  else
+    size_next_batch "$batch_pages" "$paused_secs"
+  fi
 }
 
 batches=() pages=0 held=0
@@ -1099,16 +1146,17 @@ print(sum(1 for p in json.load(open(sys.argv[1]))["pages"] if p.get("held")))
     start_controller || die "the controller did not start after batch $n's dispatch"
   fi
   ! $drained || finish_batch "$n"
+  # Sized before the bridge step where the pause is already over: a pre-copy beside it copies as
+  # many pages as the next batch takes.
+  ! $ALONGSIDE || size_after_batch
+  copy_beside
   bridge "$n"
   $ALONGSIDE || paused_secs=$((SECONDS - batch_start))
   # The longest batch so far is what the next one is expected to take.
   if ! $MEASURED || [ $((SECONDS - batch_start)) -gt "$LONGEST" ]; then LONGEST=$((SECONDS - batch_start)); fi
   MEASURED=true
-  if $resumed; then
-    printf '{"event": "boinc_held_archive_batch_size", "pages": %s, "resumed": true, "next_pages": %s}\n' "$batch_pages" "$BATCH_PAGES"
-  else
-    size_next_batch "$batch_pages" "$paused_secs"
-  fi
+  $ALONGSIDE || size_after_batch
+  join_copier
 done
 # After the last batch too, and when the budget ended the loop: with no pause of this run's own open,
 # a stopped timer is an operator's.
