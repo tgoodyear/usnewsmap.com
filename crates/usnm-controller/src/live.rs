@@ -884,7 +884,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 why = ended;
                 break;
             }
-            // An export would wait for the same lock, with all of the worker's. The next hold
+            // An older server image's export would wait for the same lock, with all of the worker's. The next hold
             // offers the claimed pages again.
             if next.busy {
                 why = CLAIMS_LOCKED;

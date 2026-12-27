@@ -422,7 +422,9 @@ pub async fn with_retry_reservation<T, F: std::future::Future<Output = anyhow::R
 ///
 /// It takes no lock. The ledger's files are create-only, so a load during an
 /// `ocr-sync` pass reads whole files, and a pass could always answer a row
-/// right after this returned: the import checks the row again under the lock.
+/// right after this returned. Collecting a job checks for this exact row again,
+/// also without the lock, and the import checks under the lock that the page is
+/// still outstanding with the same batch and reason.
 /// Waiting here for a pass (up to 19 minutes) held the host's hand-off lock,
 /// and collection and archiving with it.
 pub async fn adopt(

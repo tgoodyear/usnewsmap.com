@@ -18,7 +18,9 @@ one renewable `ocr-sync` lock. If another owner holds the lock (the hourly
 `ocr-sync` pickup usually holds it for a few minutes), export tries again every
 10 seconds for up to 15 minutes before it fails. An export of claimed pages writes
 nothing to the ledger, so it takes no lock: it checks that each page's row is still
-outstanding, and the import checks again under the lock. A claim tries for 30
+outstanding. Collecting the job checks for that exact row again, also without the
+lock, and the import checks under the lock that the page is still outstanding with
+the same batch and reason. A claim tries for 30
 seconds and then takes nothing, without failing the tick. Export reads the published metadata and native ledger
 once, validates the whole cohort, and writes one create-only queued part for
 fresh reservations. If any row conflicts, no new reservations are written. It
