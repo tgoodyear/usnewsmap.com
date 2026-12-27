@@ -121,16 +121,21 @@ class TemporaryExit(unittest.TestCase):
                 if asked:
                     request.write_text("180\nnot enough memory\n")
                 status = subprocess.run([root / binary, how, str(code)], cwd=slot, stderr=subprocess.DEVNULL).returncode
-                self.assertEqual(request.exists(), asked, "the client still has to read the request")
+                crashed = binary == "patched" and how == "ended" and code not in (0, 137, 143)
+                self.assertEqual(request.exists(), asked and not crashed, "the client reads the request")
                 self.assertEqual((slot / "usnm_wrapper_stopped").exists(),
                                  binary == "patched" and how == "failed" and asked)
                 return status, (slot / "boinc_finish_called").exists()
 
             self.assertEqual(end("stock", "ended", 0, True), (0, True))  # the fault
-            for how, code in [("ended", 0), ("ended", 137), ("failed", 0)]:
+            for how, code in [("ended", 0), ("ended", 137), ("ended", 143), ("failed", 0)]:
                 with self.subTest(how=how, code=code):
                     self.assertEqual(end("patched", how, code, True), (0, False))
                     self.assertEqual(end("patched", how, code, False), (1 if how == "failed" else code, True))
+            for code in (1, 101, 134, 139):  # the worker failed or crashed
+                for asked in (True, False):
+                    with self.subTest(code=code, asked=asked):
+                        self.assertEqual(end("patched", "ended", code, asked), (code, True))
 
 
 if __name__ == "__main__":

@@ -189,8 +189,8 @@ async fn run_in(
         }
     }
     ensure!(
-        std::fs::metadata(work.join(PAGES_FILE))
-            .context(PAGES_FILE)?
+        crate::open_regular(&work.join(PAGES_FILE))?
+            .metadata()?
             .len()
             == bundle.bytes(),
         "input pages size differs from the bundle"
@@ -289,7 +289,7 @@ async fn run_in(
 fn scan_of(work: &Path, bundle: &Bundle, index: usize) -> anyhow::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let page = &bundle.pages[index];
-    let mut file = std::fs::File::open(work.join(PAGES_FILE)).context(PAGES_FILE)?;
+    let mut file = crate::open_regular(&work.join(PAGES_FILE))?;
     file.seek(SeekFrom::Start(page.offset))?;
     let mut scan = vec![0; usize::try_from(page.job.scan.bytes)?];
     file.read_exact(&mut scan).context("reading the scan")?;
@@ -642,6 +642,13 @@ pub(crate) mod tests {
         std::fs::write(&path, pages).unwrap();
         assert!(scan_of(tmp.path(), &bundle, 1).is_err());
         assert!(scan_of(tmp.path(), &bundle, 2).is_ok());
+        #[cfg(unix)]
+        {
+            let moved = tmp.path().join("moved");
+            std::fs::rename(&path, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &path).unwrap();
+            assert!(scan_of(tmp.path(), &bundle, 2).is_err());
+        }
     }
 
     /// A container killed while the outputs are written does only that again.

@@ -547,6 +547,7 @@ impl Memory {
 /// starts the task again, also around a container that was only paused. A thread of its own,
 /// because a read also does long work without yielding.
 struct Asking {
+    request: PathBuf,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -555,6 +556,7 @@ impl Asking {
     fn start(work: &Path) -> anyhow::Result<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
         let work = work.to_owned();
+        let request = work.join(TEMPORARY_EXIT_FILE);
         let thread = std::thread::Builder::new()
             .name("usnm-retry-request".into())
             .spawn(move || {
@@ -568,6 +570,7 @@ impl Asking {
             })
             .context("starting the retry request's thread")?;
         Ok(Self {
+            request,
             stop: Some(stop),
             thread: Some(thread),
         })
@@ -575,11 +578,15 @@ impl Asking {
 }
 
 impl Drop for Asking {
-    /// Returns once the thread has ended, so it can't write the request after this.
+    /// Returns once the thread has ended, so it can't write the request after this. A read that
+    /// panics takes its request with it: that is this program's fault, not a kill to retry.
     fn drop(&mut self) {
         drop(self.stop.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        if std::thread::panicking() {
+            let _ = fs::remove_file(&self.request);
         }
     }
 }
@@ -1012,6 +1019,26 @@ pub(crate) mod tests {
         };
         assert!(memory.read("p1", read).await.unwrap().unwrap().is_ok());
         assert!(!exit.exists());
+    }
+
+    /// A crash of the worker is reported as one, not retried as a kill.
+    #[tokio::test]
+    async fn a_read_that_panics_leaves_no_request() {
+        let work = tempfile::tempdir().unwrap();
+        let slot = work.path().to_owned();
+        let run = tokio::spawn(async move {
+            let memory = Memory::unreadable(&slot);
+            let read = async {
+                assert!(slot.join(TEMPORARY_EXIT_FILE).exists());
+                panic!("a fault in the worker");
+                #[allow(unreachable_code)]
+                anyhow::Ok(())
+            };
+            memory.read("p1", read).await.map(|_| ())
+        });
+        let error = run.await.unwrap_err().into_panic();
+        assert_eq!(error.downcast_ref(), Some(&"a fault in the worker"));
+        assert!(!work.path().join(TEMPORARY_EXIT_FILE).exists());
     }
 
     /// `docker_wrapper` kills the container when it can't get its status: that isn't the page's.

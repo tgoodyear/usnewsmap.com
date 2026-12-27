@@ -8,6 +8,10 @@ aborts the task five minutes after its restart ("Process still present 5 min aft
 finish file"). With this patch the wrapper exits with status 0 and leaves no finish file when
 the request is there. The client deletes the request when it restarts the task.
 
+The worker keeps the request in the slot while it reads a page, in case the container is killed
+(exit 137, or 143 when it is stopped). A container that ends with any other error, such as a
+crash of the worker, isn't postponed: the wrapper removes the request and reports the exit code.
+
 The wrapper itself kills the container when it can't get its status. It then leaves
 `usnm_wrapper_stopped` beside the request, so the worker doesn't take that for a kill of the
 page it was reading (crates/usnm-boinc/src/memgate.rs).
@@ -45,6 +49,12 @@ REPLACEMENTS = (
     ('                cleanup();\n'
      '                boinc_finish(container_exit_code);\n',
      '                cleanup();\n'
+     '                // The worker asked and ended, or the container was killed or stopped.\n'
+     '                // Any other end is a failure of its own, reported with its exit code.\n'
+     '                if (container_exit_code != 0 && container_exit_code != 137\n'
+     '                    && container_exit_code != 143) {\n'
+     '                    remove(TEMPORARY_EXIT_FILE);\n'
+     '                }\n'
      '                finish_or_postpone(container_exit_code);\n'),
 )
 
