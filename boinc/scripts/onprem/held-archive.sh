@@ -90,6 +90,12 @@
 # interval. A state file that is missing, unreadable, without a count or not written for three hours
 # never holds a batch back. A batch under way is not stopped.
 #
+# --include-failed (#2725; default off) also archives the plan's pages whose job failed for good and
+# was dead-lettered. Without it their records never leave the BOINC server. The page can then not be
+# retried (#1328, #1417), so only jobs that failed at least --failed-min-age-hours N ago (default 168)
+# are taken; --min-age-hours does not count for them. Install the archive tool and the
+# batch_scheduler.py beside it that know the flag, on the controller host, before setting it.
+#
 # --bridge-lock-wait-mins N (#2118; default 0, off; 1 to 30) moves the wait for the BOINC host's
 # bridge step locks out of the pause. The bridge step takes the host's step lock, which a Qwen
 # ship or a quality collect holds for minutes, and waits for it for up to 30 minutes
@@ -229,6 +235,7 @@ PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
 SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false SHORT_PAUSE=false COPY_BESIDE=false
 YIELD_BACKLOG=0 YIELD_JOURNALS=0
+INCLUDE_FAILED=false FAILED_MIN_AGE=168
 # How old the state file's counts may be, in seconds, to hold a batch back.
 YIELD_STATE_SECS=10800
 # --alongside: how long the BOINC host's bridge step holds its locks at a time.
@@ -253,6 +260,8 @@ while [ $# -gt 0 ]; do
     --archive-dir) [ $# -ge 2 ] || usage; ARCHIVE=$2; shift 2 ;;
     --pages) [ $# -ge 2 ] || usage; PAGES=$2; shift 2 ;;
     --min-age-hours) [ $# -ge 2 ] || usage; MIN_AGE=$2; shift 2 ;;
+    --include-failed) INCLUDE_FAILED=true; shift ;;
+    --failed-min-age-hours) [ $# -ge 2 ] || usage; FAILED_MIN_AGE=$2; shift 2 ;;
     --max-batches) [ $# -ge 2 ] || usage; MAX_BATCHES=$2; shift 2 ;;
     --wait-mins) [ $# -ge 2 ] || usage; WAIT_MINS=$2; shift 2 ;;
     --tool) [ $# -ge 2 ] || usage; TOOL=$2; shift 2 ;;
@@ -277,6 +286,9 @@ while [ $# -gt 0 ]; do
     *) echo "error: unknown argument: $1" >&2; usage ;;
   esac
 done
+# What every dispatch call gets besides --include-held, dry runs and pre-copies included.
+FAILED_ARGS=()
+if $INCLUDE_FAILED; then FAILED_ARGS=(--include-failed --failed-min-age-hours "$FAILED_MIN_AGE"); fi
 # Without trailing slashes, so "$STATE_DIR".* names siblings, not entries inside it.
 while [ "${STATE_DIR%/}" != "$STATE_DIR" ] && [ "$STATE_DIR" != / ]; do STATE_DIR=${STATE_DIR%/}; done
 while [ "${CHECK_FAMILY%/}" != "$CHECK_FAMILY" ] && [ "$CHECK_FAMILY" != / ]; do CHECK_FAMILY=${CHECK_FAMILY%/}; done
@@ -458,7 +470,7 @@ if $SKIP_IF_IDLE; then
     [ -n "$QUEUED_MARKER" ] || mark_queued
     IDLE_OUT=$(mktemp)
     timeout "$IDLE_CHECK_SECS" python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
-      --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
+      ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
       ${CHECKS[@]+"${CHECKS[@]}"} > "$IDLE_OUT" &
     LOCK_WAITER=$!
     wait "$LOCK_WAITER" || idle=false
@@ -959,7 +971,7 @@ pre_copy() {
   [ "$allowed" -gt 0 ] || return 0
   to=$(mktemp) || { echo "warning: no temporary file for the pre-copy; the batch copies everything itself" >&2; return 0; }
   dispatch_tool "$allowed" "$to" --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
-    ${CHECKS[@]+"${CHECKS[@]}"} --pre-copy || status=$?
+    ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} ${CHECKS[@]+"${CHECKS[@]}"} --pre-copy || status=$?
   cat "$to"
   rm -f "$to"
   [ "$status" -eq 0 ] ||
@@ -1141,7 +1153,7 @@ for i in $(seq 1 "$MAX_BATCHES"); do
   ! $SHORT_PAUSE || mode+=(--short-pause)
   status=0
   dispatch_tool 0 "$out" --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
-    ${CHECKS[@]+"${CHECKS[@]}"} "${mode[@]}" || status=$?
+    ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} ${CHECKS[@]+"${CHECKS[@]}"} "${mode[@]}" || status=$?
   [ "$status" -eq 0 ] || { cat "$out"; die "the dispatch step failed; it resumes when run again"; }
   cat "$out"
   n=$(field "$out" batch)
@@ -1200,7 +1212,7 @@ if $ALONGSIDE && [ -n "$PAUSE_START" ]; then
   start_controller || die "the controller did not start before the closing dry run"
 fi
 python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
-  --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
+  ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
   ${CHECKS[@]+"${CHECKS[@]}"} > "$out" &
 child=$!
 status=0

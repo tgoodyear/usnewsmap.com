@@ -3324,8 +3324,11 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         # Superseded only when every other plan's journal of the page is an abandoned
         # reservation: one live, submitted or published journal elsewhere keeps the conflict.
         # An archived run is never abandoned: its run is published in the history archive, so
-        # the page is settled elsewhere, not superseded and exported again.
+        # the page is settled elsewhere, not superseded and exported again. A job the archive holds
+        # failed (`archived_failed`) is not superseded either, as this plan would build the same
+        # job, and it is no reading, so the conflict stays for an operator.
         if abandoned is not None and all(abandoned(record) and not record.get("archived_run")
+                                         and not record.get("archived_failed")
                                          for record in others):
             if superseded is not None:
                 superseded[page] = sorted(({"plan": str(record["plan"])[:64], "job": record["job"]["id"]}
@@ -4034,7 +4037,9 @@ class QueueFeed:
             if type(claim.get("renew_retry_at")) is int and now < claim["renew_retry_at"]:
                 continue
             journal = journals.get(page)
-            if journal is not None and settled(journal):
+            # The message of a rebuilt failed job (`archived_failed`) has no outcome yet: its claim
+            # is kept until an operator settles it, or the message would come back every lease.
+            if journal is not None and settled(journal) and not journal.get("archived_failed"):
                 continue
             start, until = claim.get("lease_from"), claim.get("lease_until")
             if type(start) is int and type(until) is int and now < start + (until - start) / 2:
@@ -4961,7 +4966,15 @@ def given_up_before(record, remote):
 
 
 def archived_published_run(archive, job_id):
-    """The archive batch that holds a published run of `job_id`, or None (#2340 follow-up).
+    """The archive batch that holds a published run of `job_id`, or None (archived_run_of)."""
+    found = archived_run_of(archive, job_id)
+    return found[0] if found is not None and found[1] == "published" else None
+
+
+def archived_run_of(archive, job_id):
+    """The archive batch that holds a run of `job_id` that is over, and how it ended, as (batch,
+    "published" or "failed"), or None (#2340 follow-up, #2725). A published run counts before a
+    failed one: a job refused for good and archived can run later under the same id.
 
     The history archive (archive_history.py, held-archive.sh) takes a published page's journal
     and spool out of the hand-off, and its bridge journal and spool out of the BOINC host. It
@@ -4972,17 +4985,19 @@ def archived_published_run(archive, job_id):
 
     A batch counts only when `archive` is given (--archive-dir), its dispatch and bridge
     receipts are both complete for the batch's manifest, and the archived journal is the
-    same job at `published`. Anything else, or any error reading them, is None, and the tick
-    stops on the mismatch as before."""
+    same job at `published` or `failed`. Anything else, or any error reading them, is None, and
+    the tick stops on the mismatch as before. A page whose job failed for good is archived the same way
+    (`archive_history.py dispatch --include-failed`), with its journal at `failed`."""
     if archive is None or not ID.fullmatch(job_id):
         return None
+    failed = None
     try:
         for path in sorted(archive.glob(f"batches/[0-9]*/handoff/dispatch/jobs/{job_id}/record.json")):
             batch = path.parents[4]
             if path.is_symlink() or path.stat().st_size > 131072:  # read_journal_cache's journal limit
                 continue
             record = json.loads(path.read_text())
-            if not (isinstance(record, dict) and record.get("stage") == "published"
+            if not (isinstance(record, dict) and record.get("stage") in ("published", "failed")
                     and isinstance(record.get("job"), dict) and record["job"].get("id") == job_id):
                 continue
             manifest = hashlib.sha256((batch / "manifest.json").read_bytes()).hexdigest()
@@ -4990,17 +5005,19 @@ def archived_published_run(archive, job_id):
                         for name in ("dispatch.json", "bridge.json")]
             if all(isinstance(receipt, dict) and receipt.get("complete") is True
                    and receipt.get("manifest_sha256") == manifest for receipt in receipts):
-                return batch.name
+                if record["stage"] == "published":
+                    return batch.name, "published"
+                failed = batch.name, "failed"
     except (OSError, ValueError):
         return None
-    return None
+    return failed
 
 
 def settled(record):
     """Nothing more for the controller to do with this job: published, failed for good, kept
-    by a held trust scope, or a run the archive holds published (archived_published_run)."""
+    by a held trust scope, or a run the archive holds, published or failed (archived_run_of)."""
     return (record["stage"] in ("published", "failed") or kept_by_policy(record)
-            or bool(record.get("archived_run")))
+            or bool(record.get("archived_run")) or bool(record.get("archived_failed")))
 
 
 def retained_backlog(config, records, owned, selected, pending_jobs, passed=()):
@@ -6761,20 +6778,28 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # changed. Another plan's too: the global backlog counts every plan's unsettled journals.
     # Once proven, the job is kept in state["archived_runs"] (job -> batch) while its journal
     # is reserved, so a later purge of the workunit row doesn't make it new work again.
+    # A run the archive holds failed (#2725) is marked `archived_failed` instead: never submitted
+    # while BOINC has the workunit, but no result, so its message is not deleted as already read.
+    # It is kept in both state["archived_runs"], which the workers read as settled, and
+    # state["archived_failed_runs"], which tells the two apart.
     archived_runs = {}
     proven = state.get("archived_runs") if isinstance(state.get("archived_runs"), dict) else {}
+    proven_failed = (state.get("archived_failed_runs")
+                     if isinstance(state.get("archived_failed_runs"), dict) else {})
 
     def archived_run(record):
         job_id = record["job"]["id"]
         if (archive_dir is None or record.get("stage") != "reserved" or record.get("retry")
                 or record.get("held") or job_id in pending_jobs or job_id in server):
             return None
-        if isinstance(proven.get(job_id), str):
-            return proven[job_id]
+        if isinstance(proven.get(job_id), str) and job_id not in proven_failed:
+            return proven[job_id], "published"
         if job_id not in existing_jobs:
             return None
+        if isinstance(proven_failed.get(job_id), str):
+            return proven_failed[job_id], "failed"
         if job_id not in archived_runs:
-            archived_runs[job_id] = archived_published_run(archive_dir, job_id)
+            archived_runs[job_id] = archived_run_of(archive_dir, job_id)
         return archived_runs[job_id]
 
     def read_records():
@@ -6784,18 +6809,22 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     and not record.get("held") and archived_elsewhere(record)):
                 record["held"] = "archived as held by another plan with the same worker"
                 elsewhere_held.add(record["job"]["id"])
-            batch = archived_run(record)
-            if batch is not None:
-                record["archived_run"] = batch
+            run = archived_run(record)
+            if run is not None:
+                record["archived_run" if run[1] == "published" else "archived_failed"] = run[0]
         if archive_dir is not None:
+            keep_failed = {record["job"]["id"]: record["archived_failed"] for record in found
+                           if record.get("archived_failed")}
             keep = {record["job"]["id"]: record["archived_run"] for record in found
-                    if record.get("archived_run")}
-            if keep:
-                state["archived_runs"] = keep
-            else:
-                state.pop("archived_runs", None)
-            proven.clear()
-            proven.update(keep)
+                    if record.get("archived_run")} | keep_failed
+            for key, kept, known in (("archived_runs", keep, proven),
+                                     ("archived_failed_runs", keep_failed, proven_failed)):
+                if kept:
+                    state[key] = kept
+                else:
+                    state.pop(key, None)
+                known.clear()
+                known.update(kept)
         if feed and "refill_worker_file" in state:
             # After the journals: the worker names a claim there before it exports the page.
             feed.take_over(found, now)
@@ -6916,6 +6945,14 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 sort_keys=True), file=sys.stderr, flush=True)
         except (OSError, ValueError):
             pass
+    archived_failed = sorted((page, record["job"]["id"], record["archived_failed"])
+                             for page, record in owned.items() if record.get("archived_failed"))
+    if archived_failed:
+        log_event({
+            "event": "boinc_batch_archived_failed_job", "schema_version": 1, "plan": config["plan"],
+            "pages": [{"page": page, "job": job_id, "batch": batch} for page, job_id, batch in archived_failed],
+            "message": "exported again under the job id of a job that failed for good and was archived: BOINC "
+                       "keeps its workunit, so it is never submitted. Settle the page by hand (#2725)"})
     rebuilt = sorted((page, record["job"]["id"]) for page, record in owned.items()
                      if rebuilt_failed_first_attempt(record, server.get(record["job"]["id"])))
     if rebuilt:

@@ -3,6 +3,7 @@ controller state directory, a bridge tree and a SQLite stand-in for the BOINC da
 
 import argparse
 import base64
+import collections
 import contextlib
 import email.utils
 import errno
@@ -1434,6 +1435,126 @@ class RereadCollisionTests(unittest.TestCase):
                          {page_key(1): True, page_key(2): False})
 
 
+class FailedTests(DispatchFixture):
+    """--include-failed (#2725): pages whose job failed for good and was dead-lettered."""
+
+    # Page: what keeps it from the batch, or None. Page 15 is a retry chain that ended failed.
+    PAGES = {8: None, 15: None, 9: "failed_not_dead_lettered", 10: "failed_too_recently",
+             11: "failed_retried_or_superseded", 12: "failed_retried_or_superseded",
+             13: "failed_retried_or_superseded", 14: "failed_retried_or_superseded",
+             21: "failed_for_another_plan"}
+
+    def setUp(self):
+        super().setUp()
+        now = time.time()
+        for number in self.PAGES:
+            page, modified = page_key(number), now - (2 if number == 10 else 9) * DAY
+            chain = [journal(number, page, "failed", plan="older-plan" if number == 21 else "batch-test")]
+            if number == 15:
+                chain.append(journal(150, page, "failed", parent=15))
+            for record in chain:
+                job = record["job"]["id"]
+                self.container.put(f"dispatch/jobs/{job}/record.json", json.dumps(record).encode(), modified)
+                self.container.put(f"dispatch/jobs/{job}/page", b"synthetic page " + job.encode(), modified)
+            last = chain[-1]["job"]["id"]
+            if number != 21:
+                self.state["claims"][page] = claim(number)
+                self.state["selected"][page] = int(now - 12 * DAY)
+            if number not in (9, 21):
+                self.state["dead_lettered"][last] = int(modified)
+        self.state["claims"][page_key(11)]["supersedes"] = {"job": job_id(11)}
+        self.state["deadline_retries"] = {job_id(12): int(now)}
+        self.container.put(f"dispatch/jobs/{job_id(13)}/superseding/letter.json", b"{}", now)
+        self.container.put(f"dispatch/jobs/{job_id(14)}/deadline-retry/request.json", b"{}", now)
+        (self.state_dir / "state.json").write_text(json.dumps(self.state, sort_keys=True) + "\n")
+
+    def test_failed_pages_stay_unless_asked_for(self):
+        code, summary, _ = run(self.argv())
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["pages"]["skipped"]["current_journal_failed"], len(self.PAGES))
+        self.assertEqual((summary["pages"]["eligible_failed"], summary["batch"]["failed_pages"]), (0, 0))
+
+    def test_dry_run_takes_only_jobs_that_failed_for_good(self):
+        before = self.snapshot()
+        code, summary, _ = run(self.argv("--include-failed"))
+        self.assertEqual(code, 0)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual((summary["pages"]["eligible_failed"], summary["batch"]["failed_pages"]), (2, 2))
+        self.assertEqual({why: n for why, n in summary["pages"]["skipped"].items() if why.startswith("failed_")},
+                         dict(collections.Counter(why for why in self.PAGES.values() if why)))
+        self.assertTrue(summary["outstanding_pages"]["unchanged"])
+        # Its own minimum age, not --min-age-hours.
+        code, summary, _ = run(self.argv("--include-failed", "--failed-min-age-hours", "24"))
+        self.assertEqual(summary["pages"]["eligible_failed"], 3)
+        code, summary, _ = run(self.argv("--include-failed", "--min-age-hours", "2400"))
+        self.assertEqual(summary["pages"]["eligible_failed"], 2)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            archive.main(self.argv("--include-failed", "--failed-min-age-hours", "-1"))
+
+    def test_a_failed_page_another_plan_claimed_stays(self):
+        other = self.state_dir.parent / "other-plan-state"
+        other.mkdir()
+        (other / "state.json").write_text(json.dumps({"claims": {page_key(8): claim(8)}, "selected": {}}))
+        code, summary, _ = run(self.argv("--include-failed", "--check-state-dir", str(other)))
+        self.assertEqual(code, 0)
+        self.assertEqual((summary["pages"]["skipped"]["claimed_by_another_plan"],
+                          summary["batch"]["failed_pages"]), (1, 1))
+
+    def test_apply_moves_the_records_and_the_state_out(self):
+        jobs = {job_id(8), job_id(15), job_id(150)}
+        originals = {name: data for name, (_, data) in self.container.snapshot()[0].items()
+                     if archive.JOB_BLOB.fullmatch(name) and archive.JOB_BLOB.fullmatch(name)[1] in jobs}
+        code, receipt, _ = self.apply("--include-failed")
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse(self.jobs_in_container() & jobs)
+        self.assertLessEqual({job_id(n) for n, why in self.PAGES.items() if why}, self.jobs_in_container())
+        batch = self.archive_dir / "batches/0001"
+        self.assertTrue(originals)
+        for name, data in originals.items():
+            self.assertEqual((batch / "handoff" / name).read_bytes(), data)
+        state = self.state_now()
+        gone = {page_key(8), page_key(15)}
+        self.assertFalse(gone & (set(state["claims"]) | set(state["selected"])))
+        self.assertFalse(jobs & set(state["dead_lettered"]))
+        self.assertIn(job_id(10), state["dead_lettered"])
+        # Never published, so the count only drops by the published pages archived.
+        self.assertEqual(state["published"], 1)
+        self.assertNotIn("archived_held", state)
+        manifest = json.loads((batch / "manifest.json").read_text())
+        self.assertEqual({page["page"] for page in manifest["pages"] if page.get("failed")}, gone)
+        self.assertEqual((manifest["include_failed"], manifest["failed_min_age_hours"], manifest["state"]["failed"]),
+                         (True, 168, 2))
+        # The controller accepts what is left, and a second run finds nothing more.
+        code, summary, _ = self.apply("--include-failed")
+        self.assertEqual(code, 0)
+        self.assertIsNone(summary["batch"])
+
+    def test_a_stopped_batch_is_finished_by_the_next_run(self):
+        with self.damaged_write():
+            code, _, _ = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        code, receipt, _ = self.apply("--include-failed")
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse(self.jobs_in_container() & {job_id(8), job_id(15), job_id(150)})
+        self.assertEqual(self.state_now()["published"], 1)
+
+    def test_an_older_controller_is_refused(self):
+        before, load_scheduler = self.snapshot(), archive.load_scheduler
+
+        def older(*args, **kwargs):
+            module = load_scheduler(*args, **kwargs)
+            del module.archived_run_of
+            return module
+
+        with mock.patch.object(archive, "load_scheduler", older):
+            code, _, errors = self.apply("--include-failed")
+            self.assertEqual(code, 1)
+            self.assertIn("predates --include-failed", errors[-1]["error"])
+            self.assertEqual(before[0], self.snapshot()[0])
+            self.assertEqual(self.state_now(), self.state)
+            self.assertEqual(run(self.argv())[0], 0)  # without the flag it works as before
+
+
 class HeldTests(DispatchFixture):
     """--include-held (#835): pages kept from publication by a held trust scope, archived with
     their kept result, and restore-held putting them back exactly."""
@@ -2012,6 +2133,10 @@ class OnpremScopedDispatchTests(OnpremMixin, DispatchTests):
 
 class OnpremShortPauseTests(OnpremMixin, ShortPauseTests):
     """The same over the step runner, several objects to a read and to a delete."""
+
+
+class OnpremFailedTests(OnpremMixin, FailedTests):
+    """--include-failed with the hand-off on the BOINC host."""
 
 
 class OnpremHeldTests(OnpremMixin, HeldTests):
