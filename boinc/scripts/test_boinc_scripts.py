@@ -2375,6 +2375,54 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         claims = [c for c in calls if "--path claims/" in c]
         self.assertEqual(len(claims), 3)
 
+    def export_of_jobs(self, jobs, extra_stub=""):
+        """One batch of three pages, whose export makes `jobs`."""
+        self.stub(extra_stub + self.COPY_STUB + "\n"
+                  'if [ "$1" = export ]; then root=""\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
+                  f'  for j in {" ".join(jobs)}; do\n'
+                  '    mkdir -p "$root/jobs/$j" && echo "{}" > "$root/jobs/$j/record.json"\n'
+                  '  done\n'
+                  'fi\n')
+        return self.handoff(
+            "export",
+            HANDOFF_MANIFEST="pages-v1/manifest.parquet",
+            HANDOFF_PAGES=",".join(f"sn1/1890-05-03/ed-1/seq-{n}" for n in (1, 2, 3)),
+            HANDOFF_BATCHES="dlc_aaa,dlc_aaa,dlc_aaa",
+            HANDOFF_SCANS=",".join(f"keep/dlc_aaa/sn1/1890-05-03/1/{n}.jp2" for n in (1, 2, 3)),
+            HANDOFF_PLAN="queue-feed",
+            ENGINE_IMAGE="sha256:" + "a" * 64,
+            HANDOFF_CLAIMS="1",
+        )
+
+    def job_puts(self):
+        return sorted(c.split("--prefix dispatch/jobs/")[1].split()[0] for c in self.calls()
+                      if c.startswith("handoff put") and "--prefix dispatch/jobs/" in c)
+
+    def test_handoff_export_writes_every_job_back_once(self):
+        jobs = [f"{n:064x}" for n in range(1, 21)]
+        r = self.export_of_jobs(jobs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.job_puts(), jobs)
+        claims = sorted(c.split("--path claims/")[1].split()[0] for c in self.calls() if "--path claims/" in c)
+        self.assertEqual(claims, [f"sn1_1890-05-03_ed-1_seq-{n}.json" for n in (1, 2, 3)])
+
+    def test_handoff_export_retries_a_job_whose_write_failed(self):
+        # One failed write among those running together is made again, and no other job is.
+        jobs, bad = [f"{n:064x}" for n in range(1, 21)], f"{7:064x}"
+        once = os.path.join(self.tmp, "failed-once")
+        r = self.export_of_jobs(jobs, f'case "$*" in "handoff put "*dispatch/jobs/{bad}*)\n'
+                                      f'  [ -e "{once}" ] || {{ : > "{once}"; exit 1; }} ;; esac\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.job_puts(), sorted(jobs + [bad]))
+
+    def test_handoff_export_stops_when_a_claim_cannot_be_read(self):
+        r = self.export_of_jobs(["1" * 64], 'case "$*" in *"--path claims/"*seq-2.json*) exit 1 ;; esac\n')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("copying the pages' claims failed", r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("export ")])
+        self.assertEqual(self.job_puts(), [])
+
     def test_handoff_export_batches_reads_each_batchs_own_journals(self):
         # 29 Nov: with HANDOFF_JOB_PAGES, each base batch's run reads only its own pages' journals.
         self.stub(self.COPY_STUB)

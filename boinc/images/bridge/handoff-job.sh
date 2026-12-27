@@ -168,7 +168,8 @@
 # (USNM-HANDOFF-RECORD lines) so it can be restored by hand: a lost reservation's record
 # can't be made again (its queued_at is in the ledger).
 set -euo pipefail
-# How many staged scans an export on the BOINC host copies at a time (#2387).
+# How many staged scans an export on the BOINC host copies at a time (#2387), and how many page
+# claims it reads and jobs it writes back at a time.
 STAGE_PARALLEL=8
 log() { echo "usnm-boinc-handoff: $*" >&2; }
 fail() { log "$*"; exit 1; }
@@ -449,6 +450,21 @@ put_back() {
     fail "could not write dispatch/$d back; its record is in this log"
   done
 }
+# put_back_jobs jobs/ID...: put_back for an export's jobs, STAGE_PARALLEL at a time. The export
+# holds the hand-off lock meanwhile, and every write is synced: one at a time, 500 jobs took
+# 30 s to 3 minutes. Each job that was written is listed. put_back then takes every other one,
+# so a write that failed, or was never started, is retried there and is never passed over.
+put_back_jobs() {
+  local d
+  local -A written=()
+  local left=()
+  while IFS= read -r d; do written[$d]=1; done < <(
+    [ "$#" -eq 0 ] || printf '%s\0' "$@" | xargs -0 -r -P "$STAGE_PARALLEL" -I@ \
+      sh -c 'usnm-boinc handoff put --from "$1/$2" --to-url "$3" --prefix "dispatch/$2" >&2 && printf "%s\n" "$2"' \
+      _ "$root" @ "$HANDOFF_URL")
+  for d in "$@"; do [ -n "${written[$d]:-}" ] || left+=("$d"); done
+  put_back ${left[@]+"${left[@]}"}
+}
 case "${HANDOFF_STEP:-}" in
   export)
     [[ ${HANDOFF_MANIFEST:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]] &&
@@ -620,10 +636,13 @@ case "${HANDOFF_STEP:-}" in
       IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
       [ "${#pages[@]}" -le 500 ] || fail "HANDOFF_PAGES is at most 500 queue-fed pages"
       for page in "${pages[@]}"; do
-        doc=${page//\//_}
-        usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "claims/$doc.json" \
-          --to "$work/claims/$doc.json"
+        # Checked before xargs reads the names: no blank, quote or @.
+        [[ $page =~ ^[A-Za-z0-9/_-]+$ ]] || fail "HANDOFF_PAGES is a comma-separated list of page keys"
       done
+      printf '%s\0' "${pages[@]//\//_}" |
+        xargs -0 -r -P "$STAGE_PARALLEL" -I@ usnm-boinc handoff get-file --from-url "$HANDOFF_URL" \
+          --path "claims/@.json" --to "$work/claims/@.json" ||
+        fail "copying the pages' claims failed"
       claim_args=(--claims "$work/claims")
     fi
     [ -z "${HANDOFF_TIMEOUT_SECS:-}" ] || claim_args+=(--timeout-secs "$HANDOFF_TIMEOUT_SECS")
@@ -710,7 +729,7 @@ case "${HANDOFF_STEP:-}" in
           --prefix "psu-pages/$HANDOFF_PLAN" || fail "writing down each page's job failed; run the same export again"
       fi
     fi
-    put_back ${touched[@]+"${touched[@]}"}
+    put_back_jobs ${touched[@]+"${touched[@]}"}
     exit "$rc" ;;
   claim)
     [ -n "${QUEUE_URL:-}" ] || fail "QUEUE_URL is not set (the job's own setting)"
