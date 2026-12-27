@@ -158,7 +158,7 @@ struct Cli {
     /// Rows in each list.
     #[arg(long, env = "USNM_OCRDASH_ROWS", default_value_t = 20)]
     rows: usize,
-    /// Seconds between reads of the files and the nodes.
+    /// Seconds between reads of the files and nodes, and of the queue counts.
     #[arg(long, env = "USNM_OCRDASH_POLL_SECS", default_value_t = 15)]
     poll_secs: u64,
     /// Seconds between the page's refreshes.
@@ -307,7 +307,21 @@ async fn main() -> anyhow::Result<()> {
                 if let Err(e) = tokio::task::spawn_blocking(move || a.poll_files()).await {
                     tracing::error!(error = %e, "reading the files panicked");
                 }
-                tokio::join!(app.poll_nodes(&client), app.poll_queues());
+                app.poll_nodes(&client).await;
+            }
+        });
+    }
+    {
+        // Its own loop: reading the files can take minutes when the disks are
+        // busy, and the feed monitor refuses queue counts older than 3 minutes.
+        let app = app.clone();
+        let every = Duration::from_secs(cli.poll_secs.max(5));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                app.poll_queues().await;
             }
         });
     }
