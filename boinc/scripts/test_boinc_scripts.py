@@ -2377,7 +2377,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         claims = [c for c in calls if "--path claims/" in c]
         self.assertEqual(len(claims), 3)
 
-    def export_of_jobs(self, jobs, extra_stub="", keeps="record.json"):
+    def export_of_jobs(self, jobs, extra_stub="", keeps="record.json", **env):
         """One batch of three pages, whose export makes `jobs`, each with a file `keeps`."""
         self.stub(extra_stub + self.COPY_STUB + "\n"
                   'if [ "$1" = export ]; then root=""\n'
@@ -2396,6 +2396,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             HANDOFF_PLAN="queue-feed",
             ENGINE_IMAGE="sha256:" + "a" * 64,
             HANDOFF_CLAIMS="1",
+            **env,
         )
 
     def job_puts(self):
@@ -2432,10 +2433,33 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("could not write 2 of 20 jobs back", r.stderr)
         self.assertEqual(set(self.job_puts()), set(jobs))
-        # Side by side once, then five tries for the first and one for the second.
-        self.assertEqual(sorted(self.job_puts().count(b) for b in bad), [2, 6])
+        # Side by side once, or not at all if the other had failed before it started, then five
+        # tries for the first and one for the second. The export names its jobs in no set order.
+        self.assertIn(sorted(self.job_puts().count(b) for b in bad), ([1, 5], [1, 6], [2, 5], [2, 6]))
         for b in bad:
             self.assertRegex(r.stdout + r.stderr, rf"USNM-HANDOFF-RECORD \S*{b}/record.json ")
+
+    def test_handoff_export_logs_the_unwritten_jobs_before_it_tries_them_again(self):
+        # The store is down, and the run's time limit ends it at the first try after the parallel one.
+        jobs = [f"{n:064x}" for n in range(1, 41)]
+        r = self.export_of_jobs(jobs, 'case "$*" in "handoff put "*dispatch/jobs/*)\n'
+                                      '  case "$(ps -o args= -p $PPID)" in *handoff-job.sh*) kill -9 $PPID ;; esac\n'
+                                      '  exit 1 ;; esac\n')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("back failed (attempt", r.stderr)
+        for job in jobs:
+            self.assertRegex(r.stdout, rf"USNM-HANDOFF-RECORD \S*/jobs/{job}/record.json \{{\}}")
+        self.assertLess(len(self.job_puts()), len(jobs))
+
+    def test_handoff_export_works_in_a_directory_with_an_at_sign(self):
+        # xargs puts the name in place of every @ in its command.
+        jobs, scratch = [f"{n:064x}" for n in range(1, 4)], os.path.join(self.tmp, "a@b")
+        os.mkdir(scratch)
+        r = self.export_of_jobs(jobs, TMPDIR=scratch)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.job_puts(), jobs)
+        work = [c.split(" --to ")[1].split()[0] for c in self.calls() if "--path claims/" in c]
+        self.assertTrue(len(work) == 3 and all(w.startswith(scratch + "/") for w in work), work)
 
     def test_handoff_export_writes_jobs_that_keep_their_scan_one_at_a_time(self):
         # A put holds its files in memory, so eight scans at once could pass the job's limit.

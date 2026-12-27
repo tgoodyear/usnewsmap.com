@@ -436,6 +436,11 @@ case "${COLLECT_PHASE:-}" in
   *) fail "COLLECT_PHASE is this script's own, for one job of JOB_IDS" ;;
 esac
 root="$work/dispatch"
+# log_records DIR...: the records of journal directories (relative to the root), in the log.
+log_records() {
+  (cd "$root" && find "$@" -name record.json -exec sh -c \
+    'for f; do printf "USNM-HANDOFF-RECORD %s %s\n" "$PWD/$f" "$(tr -d "\n" < "$f")"; done' _ {} +)
+}
 # put_back_one TRIES DIR: writes one journal directory (relative to the root) back. When every try
 # failed it puts the directory's record in the log and returns 1.
 put_back_one() {
@@ -446,7 +451,7 @@ put_back_one() {
     log "writing dispatch/$2 back failed (attempt $try)"
     [ "$try" -eq "$1" ] || sleep $((try * 10))
   done
-  find "$root/$2" -name record.json -exec sh -c 'printf "USNM-HANDOFF-RECORD %s %s\n" "$1" "$(tr -d "\n" < "$1")"' _ {} \;
+  log_records "$2"
   return 1
 }
 # put_back DIR...: writes each directory back in this order, and stops at the first it cannot write.
@@ -459,18 +464,23 @@ put_back() {
 # put_back_jobs jobs/ID...: writes an export's jobs back, STAGE_PARALLEL at a time. The export
 # holds the hand-off lock meanwhile, and every write is synced: one at a time, 500 jobs took
 # 30 s to 3 minutes. A put holds its files in memory, so jobs that keep their scan go one at a time.
-# Each job that was written is listed, and every other one is tried again here. Once one has failed
-# all its tries, the store is taken to be down and the rest get one try each, but each job is either
-# written or has its record in the log before the export fails.
+# After a write that failed no other is started side by side. The records of the jobs not written
+# yet then go in the log first: with the store down, the run's time limit can end the tries below.
+# Each of those jobs is tried again here. Once one has failed all its tries, the rest get one each.
 put_back_jobs() {
-  local d done_jobs width=$STAGE_PARALLEL tries=5 failed=0
+  local d done_jobs width=$STAGE_PARALLEL tries=5 failed=0 left=()
   [ "$#" -gt 0 ] || return 0
   for d in "$@"; do [ ! -e "$root/$d/page" ] || width=1; done
-  done_jobs=$(printf '%s\0' "$@" | xargs -0 -r -P "$width" -I@ \
-    sh -c 'usnm-boinc handoff put --from "$1/$2" --to-url "$3" --prefix "dispatch/$2" >&2 && printf "%s\n" "$2"' \
-    _ "$root" @ "$HANDOFF_URL") || true
+  # 255 is what stops xargs. The directory goes through the environment: xargs replaces every @.
+  done_jobs=$(printf '%s\0' "$@" | PUT_ROOT=$root xargs -0 -r -P "$width" -I@ \
+    sh -c 'usnm-boinc handoff put --from "$PUT_ROOT/$1" --to-url "$HANDOFF_URL" --prefix "dispatch/$1" >&2 || exit 255
+      printf "%s\n" "$1"' _ @) || true
   for d in "$@"; do
-    [[ $'\n'$done_jobs$'\n' != *$'\n'"$d"$'\n'* ]] || continue
+    [[ $'\n'$done_jobs$'\n' == *$'\n'"$d"$'\n'* ]] || left+=("$d")
+  done
+  [ "${#left[@]}" -gt 0 ] || return 0
+  log_records "${left[@]}" || true
+  for d in "${left[@]}"; do
     put_back_one "$tries" "$d" || { failed=$((failed + 1)); tries=1; }
   done
   [ "$failed" -eq 0 ] || fail "could not write $failed of $# jobs back; their records are in this log"
@@ -571,7 +581,8 @@ case "${HANDOFF_STEP:-}" in
         # export: the staging tree read at about 50 MB/s, and at about 350 MB/s eight at a time.
         # Every name passed the pattern above, so none holds a blank, a quote or an @.
         printf '%s\0' "${scan_copies[@]}" |
-          xargs -0 -r -P "$STAGE_PARALLEL" -I@ cp "$local_scans/@" "$work/scans/@" ||
+          SCANS_FROM=$local_scans SCANS_TO="$work/scans" xargs -0 -r -P "$STAGE_PARALLEL" -I@ \
+            sh -c 'cp "$SCANS_FROM/$1" "$SCANS_TO/$1"' _ @ ||
           fail "copying the staged scans failed"
       fi
       if [ -n "${HANDOFF_JOBS:-}" ]; then
@@ -650,8 +661,8 @@ case "${HANDOFF_STEP:-}" in
         [[ $page =~ ^[A-Za-z0-9/_-]+$ ]] || fail "HANDOFF_PAGES is a comma-separated list of page keys"
       done
       printf '%s\0' "${pages[@]//\//_}" |
-        xargs -0 -r -P "$STAGE_PARALLEL" -I@ usnm-boinc handoff get-file --from-url "$HANDOFF_URL" \
-          --path "claims/@.json" --to "$work/claims/@.json" ||
+        CLAIMS_TO="$work/claims" xargs -0 -r -P "$STAGE_PARALLEL" -I@ \
+          sh -c 'usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "claims/$1.json" --to "$CLAIMS_TO/$1.json"' _ @ ||
         fail "copying the pages' claims failed"
       claim_args=(--claims "$work/claims")
     fi
