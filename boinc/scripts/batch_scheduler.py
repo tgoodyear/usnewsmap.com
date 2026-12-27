@@ -1053,6 +1053,24 @@ def log_event(event):
         pass
 
 
+# What the job checks (docs/boinc/server/job-gate.md) say on a submit's stderr about one job or bundle.
+JOB_GATE_LINE = re.compile(r"^\S+(?: [0-9a-f]{64})? (would be refused \(preview\)|refused, no workunit made and still reserved): (.*)$",
+                           re.M)
+
+
+def log_job_gate(label, stderr):
+    """Log how many jobs the job checks refused, or in preview would refuse, by reason. The step passes
+    either way, and a passed step's stderr is not kept."""
+    counts = collections.Counter(
+        ("preview" if verdict.startswith("would") else "refused", re.sub(r"[0-9a-f]{64}", "<id>", reason)[:300])
+        for verdict, reason in JOB_GATE_LINE.findall(stderr or ""))
+    if counts:
+        log_event({"event": "boinc_batch_job_gate", "schema_version": 1, "step": label,
+                   "reasons": [{"verdict": verdict, "reason": reason, "count": count}
+                               for (verdict, reason), count in counts.most_common(20)],
+                   "total": sum(counts.values())})
+
+
 RFC3339 = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})")
 
 
@@ -1584,6 +1602,7 @@ class Transport:
             text = done.stderr.decode("utf-8", errors="replace") if isinstance(done.stderr, bytes) else done.stderr or ""
             failure.collect_failed_lines = "\n".join(re.findall(r"collect failed for (?:[0-9a-f]{64}\b|\d+ of \d+ jobs)", text))
             raise failure
+        log_job_gate(label, done.stderr)
         return done.stdout
 
     def az(self, *args, timeout=2100):
