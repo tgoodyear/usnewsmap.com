@@ -711,7 +711,8 @@ impl<'a, R: Runner> Worker<'a, R> {
 
         work.view.consistent(&journals)?;
         self.reconcile(&work).await?;
-        // Also those that an earlier worker did not come to write down.
+        // Also those of a step that failed, or whose worker did not come to write them down. They
+        // count as no try.
         let lasting = work.view.lasting(&journals);
         work.refused = store::refusals(self.db, fence, &lasting).await?;
         let limits = work.view.limits(&journals, counts, self.refilling.get());

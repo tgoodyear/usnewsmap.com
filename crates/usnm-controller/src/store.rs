@@ -311,9 +311,15 @@ pub async fn owes(db: &Db, plan: &str) -> anyhow::Result<bool> {
     .await
 }
 
-/// Counts these refusals, each once however often it is read, and says so for a reason that the
-/// plan did not have in the last day.
+/// Counts the refusals of a submit step that the worker saw through, each once however often it is
+/// read, and says so for a reason that the plan did not have in the last day.
 pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Result<()> {
+    note_refused(db, fence, found, 1).await
+}
+
+/// Writes these refusals down as so many `tries` each: none for one that only the inventory tells
+/// of, which can be of a step that failed or ran out of time.
+async fn note_refused(db: &Db, fence: &Fence, found: &[Refusal], tries: i32) -> anyhow::Result<()> {
     if found.is_empty() {
         return Ok(());
     }
@@ -335,25 +341,25 @@ pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Resul
                     &[&fence.plan, &jobs, &ats, &reasons],
                 )
                 .await?;
-            // The first wait is 15 minutes, and each one after four times the last, up to a day. A
-            // page that was reserved again under the same id starts afresh, however its last
+            // The first wait is 15 minutes, and each one after a counted try four times the last, up
+            // to a day. A page that was reserved again under the same id starts afresh, however its last
             // reservation ended.
             t.execute(
                 "INSERT INTO usnm_controller.refill_refusals AS r
-                   (plan, job, refused_at, reason, stamp, next_try)
-                 SELECT DISTINCT ON (s.job) $1, s.job, s.at, s.reason, s.stamp,
+                   (plan, job, refused_at, reason, stamp, tries, next_try)
+                 SELECT DISTINCT ON (s.job) $1, s.job, s.at, s.reason, s.stamp, $6::int,
                    now() + interval '15 minutes'
                  FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
                    AS s(job, at, reason, stamp)
                  ON CONFLICT (plan, job) DO UPDATE SET reason=EXCLUDED.reason,
                    refused_at=EXCLUDED.refused_at, stamp=EXCLUDED.stamp, last_at=now(),
-                   tries=CASE WHEN r.stamp <> EXCLUDED.stamp THEN 1 ELSE r.tries + 1 END,
+                   tries=CASE WHEN r.stamp <> EXCLUDED.stamp THEN $6 ELSE r.tries + $6 END,
                    ended=CASE WHEN r.stamp = EXCLUDED.stamp THEN r.ended END,
                    next_try=now() + CASE WHEN r.stamp <> EXCLUDED.stamp THEN interval '15 minutes'
-                     ELSE least(interval '15 minutes' * power(4, least(r.tries, 4)),
+                     ELSE least(interval '15 minutes' * power(4, least(greatest(r.tries + $6 - 1, 0), 4)),
                        interval '1 day') END
                  WHERE r.refused_at <> EXCLUDED.refused_at",
-                &[&fence.plan, &jobs, &ats, &reasons, &stamps],
+                &[&fence.plan, &jobs, &ats, &reasons, &stamps, &tries],
             )
             .await?;
             Ok(new)
@@ -372,8 +378,8 @@ pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Resul
     Ok(())
 }
 
-/// Takes in the refusals that the inventory has. A job that the host no longer reports as refused
-/// starts afresh, and one of another reservation under the same id is another job. Returns the jobs
+/// Takes in the refusals that the inventory has, which count as no try: a submit step that failed or
+/// ran out of time leaves them too. A job that the host no longer reports as refused starts afresh, and one of another reservation under the same id is another job. Returns the jobs
 /// that the worker may not simply submit: a job that was given up and is not reported now is
 /// history, and its id may be of a new reservation.
 pub async fn refusals(
@@ -381,7 +387,7 @@ pub async fn refusals(
     fence: &Fence,
     lasting: &Lasting,
 ) -> anyhow::Result<BTreeMap<String, Tried>> {
-    refused(db, fence, &lasting.found).await?;
+    note_refused(db, fence, &lasting.found, 0).await?;
     let parts = |all: &[(String, String)]| all.iter().cloned().unzip::<_, _, Vec<_>, Vec<_>>();
     let (settled, settled_stamps) = parts(&lasting.settled);
     let (reported, stamps) = parts(&lasting.reported);

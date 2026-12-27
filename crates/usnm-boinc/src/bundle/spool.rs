@@ -241,7 +241,8 @@ pub(crate) fn settle_refused(
         "job {} had a workunit in a bundle; it is not settled",
         record.job.id
     );
-    let note = format!("{REFUSED_NOTE}{reason}{REFUSED_END}");
+    let stamp = &record.stamp;
+    let note = format!("{REFUSED_NOTE}{reason}{REFUSED_STAMP}{stamp}{REFUSED_END}");
     settle_unsent(project, record, &note)
 }
 
@@ -250,16 +251,32 @@ pub(crate) fn settle_refused(
 /// ([`refusal_reason`]), and `archive_history.py` knows the marker by its start.
 const REFUSED_NOTE: &str =
     "written by usnm-boinc on the server: its job checks refused the job every time, last because ";
+const REFUSED_STAMP: &str = "; reservation ";
 const REFUSED_END: &str = "; settled as failed without a workunit\n";
 
 /// Why the server's checks refused a job, from the text of its `_no_output_files` marker. None
 /// for the marker of a job that had a workunit, or of an exact-only one.
 pub(crate) fn refusal_reason(marker: &[u8]) -> Option<String> {
-    let reason = std::str::from_utf8(marker)
+    Some(refusal(marker)?.0.replace(char::is_control, " "))
+}
+
+/// The reason in the marker of a job that was given up, and the stamp of the reservation that was
+/// refused.
+fn refusal(marker: &[u8]) -> Option<(&str, Option<&str>)> {
+    let text = std::str::from_utf8(marker)
         .ok()?
         .strip_prefix(REFUSED_NOTE)?;
-    let reason = reason.strip_suffix(REFUSED_END).unwrap_or(reason);
-    Some(reason.replace(char::is_control, " "))
+    let text = text.strip_suffix(REFUSED_END).unwrap_or(text);
+    Some(match text.rsplit_once(REFUSED_STAMP) {
+        Some((reason, stamp)) => (reason, Some(stamp)),
+        None => (text, None),
+    })
+}
+
+/// Whether the marker is of a job that was given up under another reservation than `record`'s. A
+/// page reserved again can get the same job id, while the server still has the old marker.
+pub(crate) fn refused_before(marker: &[u8], record: &crate::Record) -> bool {
+    refusal(marker).is_some_and(|(_, stamp)| stamp.is_some_and(|s| s != record.stamp))
 }
 
 fn settle_unsent(project: &Path, record: &crate::Record, note: &str) -> anyhow::Result<bool> {
@@ -988,6 +1005,20 @@ mod tests {
             );
             assert!(error.chars().count() <= usnm_ocr_contract::message::MAX_ERROR_CHARS);
         }
+        // A later reservation under the same id does not get that marker as its own result.
+        let failed = load(&s.root, &ids[0]).unwrap();
+        let mut again = failed.clone();
+        (again.stage, again.error, again.terminal) = (Stage::Reserved, None, None);
+        again.stamp = "a later reservation".to_owned();
+        save(&s.root, &again).unwrap();
+        let note = std::fs::read(marker(&ids[0])).unwrap();
+        assert!(super::refused_before(&note, &again) && !super::refused_before(&note, &failed));
+        let store = usnm_store::open(s.project.join("curated").to_str().unwrap()).unwrap();
+        let error = crate::collect(&s.root, &spool, &ids[0], store.as_ref(), store.as_ref());
+        let error = error.await.unwrap_err().to_string();
+        assert!(error.contains("an earlier reservation"), "{error}");
+        assert_eq!(load(&s.root, &ids[0]).unwrap().stage, Stage::Reserved);
+        save(&s.root, &failed).unwrap();
         let out = usnm_store::open(s.project.join("out").to_str().unwrap()).unwrap();
         let no_row = s.project.join("no-row");
         let put = crate::failed_result::put(out.as_ref(), &spool, &ids[0], &no_row).await;

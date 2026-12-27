@@ -1047,7 +1047,7 @@ async fn pg_controller_a_job_reserved_again_starts_afresh() {
     let submits = bench.ran("submit-remote");
     bench.job().await;
     bench.step("w1").await;
-    assert_eq!(bench.refusals("given_up").await, (1, 1, 0));
+    assert_eq!(bench.refusals("given_up").await, (1, 0, 0));
     assert_eq!(bench.ran("submit-remote"), submits);
     bench.fake.world.borrow_mut().refuse.clear();
     bench.waited().await;
@@ -1080,7 +1080,7 @@ async fn pg_controller_another_reservation_does_not_get_the_last_ones_tries() {
     again();
     bench.job().await;
     bench.step("w1").await;
-    assert_eq!(bench.refusals("kept").await, (1, 1, 0));
+    assert_eq!(bench.refusals("kept").await, (1, 0, 0));
     sql(
         &bench.db,
         "UPDATE usnm_controller.refill_refusals SET ended = 'kept'",
@@ -1096,11 +1096,11 @@ async fn pg_controller_another_reservation_does_not_get_the_last_ones_tries() {
         .unwrap() += 1;
     bench.waited().await;
     bench.step("w1").await;
-    assert_eq!(bench.refusals("kept").await, (1, 2, 1));
+    assert_eq!(bench.refusals("kept").await, (1, 0, 1));
     again();
     bench.job().await;
     bench.step("w1").await;
-    assert_eq!(bench.refusals("kept").await, (1, 1, 0));
+    assert_eq!(bench.refusals("kept").await, (1, 0, 0));
 }
 
 /// What the ledger keeps of a job that was given up is history once the host has no refusal of it.
@@ -1133,9 +1133,10 @@ async fn pg_controller_a_job_given_up_before_goes_out_when_reserved_again() {
     bench.all_done(1..=PAGES, "").await;
 }
 
-/// The worker died before it wrote down what the host did, and the host does it only once.
+/// The worker died before it saw the submit step's end: only the inventory tells of the refusal, so
+/// it is written down as no try. That the host gave the job up counts all the same.
 #[tokio::test]
-async fn pg_controller_a_death_amid_a_refusal_counts_it_once() {
+async fn pg_controller_a_death_amid_a_refusal_counts_no_try() {
     let _one = ONE_AT_A_TIME.lock().await;
     let Some(bench) = Bench::new(5, Mode::Live, "").await else {
         return;
@@ -1149,18 +1150,21 @@ async fn pg_controller_a_death_amid_a_refusal_counts_it_once() {
     assert_eq!(bench.refusals("given_up").await, (0, 0, 0));
     for _ in 0..2 {
         bench.step("w2").await;
-        assert_eq!(bench.refusals("given_up").await, (1, 1, 0));
+        assert_eq!(bench.refusals("given_up").await, (1, 0, 0));
         bench.job().await;
     }
-    bench.waited().await;
-    bench.step("w2").await;
+    for tries in 1..=2 {
+        bench.waited().await;
+        bench.step("w2").await;
+        assert_eq!(bench.refusals("given_up").await, (1, tries, 0));
+    }
     // Now as the host has given it up.
     bench.waited().await;
     let next = bench.ran("submit-remote") + 1;
     assert!(bench.killed(("submit-remote", next, true)).await);
     assert_eq!(bench.refusals("given_up").await, (1, 2, 0));
     bench.step("w3").await;
-    assert_eq!(bench.refusals("given_up").await, (1, 3, 1));
+    assert_eq!(bench.refusals("given_up").await, (1, 2, 1));
     assert_eq!(bench.ran("submit-remote"), next);
     bench.all_done([1, 2, 4, 5].into_iter(), "").await;
 }

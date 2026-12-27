@@ -678,6 +678,33 @@ class SchedulerTests(unittest.TestCase):
         run(refill_first_under=6, prepare=reserve)
         self.assertIn(("collect", marked), self.fake.actions)
 
+    def test_a_job_whose_id_was_given_up_before_waits_for_the_archive(self):
+        # The page was given back and reserved again under the same job id, and the server still
+        # has the marker of the reservation that it gave up.
+        for stamp, collected in (("s1", True), ("s2", False), (None, True)):
+            with self.subTest(stamp=stamp):
+                self.setUp()
+                run = self.waiting()
+                marked = sorted(self.fake.jobs)[0]
+
+                def reserve(fake, marked=marked, stamp=stamp):
+                    fake.jobs[marked].update(stage="reserved", spool_failed=True, refused_stamp="s1")
+                    row = next(row for row in fake.rows if row["job"]["id"] == marked)
+                    row["stage"] = "reserved"
+                    if stamp:
+                        row["stamp"] = stamp
+
+                    def submit(job_id):
+                        fake.actions.append(("submit", job_id))
+                        if job_id != marked:
+                            fake.jobs[job_id] = {"stage": "submitted", "spool": None}
+                    fake.submit = submit
+
+                run(refill_first_under=6, prepare=reserve)
+                self.assertEqual(("collect", marked) in self.fake.actions, collected)
+                if not collected:
+                    self.assertNotIn(("submit", marked), self.fake.actions)
+
     def test_a_refill_first_tick_saves_refilling_from_after_its_collect(self):
         # The two waiting results fill the target of 2 until the collect publishes them. Saved
         # before it, `refilling` would be False with nothing left out.

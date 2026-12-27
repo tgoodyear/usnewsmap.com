@@ -2374,10 +2374,15 @@ pub(crate) async fn collect_with(
         let terminal = TerminalFailure::from_marker(marker.as_deref());
         let error = match &marker {
             Some(_) => terminal_reason(marker.as_deref(), job.engine.timeout_secs),
-            None => no_output_reason(
-                &read(&no_output, boinc::MAX_JSON).context("reading the no-output marker")?,
-                job.engine.timeout_secs,
-            ),
+            None => {
+                let note =
+                    read(&no_output, boinc::MAX_JSON).context("reading the no-output marker")?;
+                ensure!(
+                    !bundle::spool::refused_before(&note, &record),
+                    "the marker is of an earlier reservation of the job, which was given up"
+                );
+                no_output_reason(&note, job.engine.timeout_secs)
+            }
         };
         ensure!(
             record

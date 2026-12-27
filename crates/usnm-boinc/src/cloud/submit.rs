@@ -426,7 +426,8 @@ fn server_skip_reason(root: &Path, job: &Record) -> anyhow::Result<Option<&'stat
             Some("the BOINC server requeued it out of a bundle")
         } else if record.stage != Stage::Reserved {
             Some("the BOINC server has already submitted it")
-        } else if crate::gate::given_up(root, &record)? {
+        } else if crate::gate::given_up(root, &record)? || crate::gate::given_up(root, job)? {
+            // Of the server's reservation, or of the older one in the controller's copy.
             Some(GIVEN_UP)
         } else {
             skip_reason(&record)
@@ -1592,6 +1593,15 @@ mod tests {
         want.sort_unstable();
         assert_eq!(sent, want);
         drop(m);
+
+        // The server has a later reservation, and the controller's record is a copy of the one that
+        // was given up. The later one itself may go.
+        let mut later = given_up.clone();
+        later.stamp = "a later reservation".to_owned();
+        save(server.path(), &later).unwrap();
+        let why = server_skip_reason(server.path(), &given_up).unwrap();
+        assert!(why.is_some_and(|w| w.contains("given up")), "{why:?}");
+        assert_eq!(server_skip_reason(server.path(), &later).unwrap(), None);
 
         // The archive removes the given-up job's entry. Its refusal still counts for that
         // reservation, and not for a later one.
