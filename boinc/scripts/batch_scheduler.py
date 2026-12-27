@@ -4233,7 +4233,10 @@ class QueueFeed:
         its claim (an `ocr-sync` pass can run meanwhile), and the export passed it over. Given back
         as a page whose scan is gone is, so its lease isn't renewed and it takes no export slot
         again; the next claim to receive the message deletes it, its page being answered. Returns
-        the pages given back. A page with any journal of this plan, or another plan's, stays."""
+        the pages given back. A page with any journal of this plan, or another plan's, stays. One whose
+        journal is still `prepared` was passed over too (an export that succeeds reserves the rest):
+        the journal would count as backlog for good, so the tick stops for an operator, as for a
+        prepared page found cut short, once the others are given back."""
         journaled = {record["job"]["message"]["page"] for record in records if record["plan"] == self.config["plan"]}
         skipped = sorted(page["page"] for page in exported
                          if page["page"] in self.claims and page["page"] not in journaled
@@ -4246,6 +4249,10 @@ class QueueFeed:
             except (OSError, ValueError):
                 pass
             self.settle_export_gone(skipped, selected, owned)
+        prepared = sorted(page["page"] for page in exported
+                          if owned.get(page["page"], {}).get("stage") == "prepared")
+        require(not prepared, f"export passed over {', '.join(prepared)}, answered since the claim, but the plan "
+                "holds a prepared journal for it; reconcile the journal before the next tick")
         return skipped
 
     def settle_export_truncated(self, truncated, selected, now, journaled=None):

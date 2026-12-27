@@ -3758,6 +3758,67 @@ mod queue_feed {
         assert_eq!(export(reserved).await.unwrap(), ids);
     }
 
+    /// A job prepared for the page's earlier queued row is not covered by the check of the row
+    /// its new claim carries: the export refuses it, and reserves nothing.
+    #[tokio::test]
+    async fn export_refuses_a_job_prepared_for_an_earlier_queued_row() {
+        let mut f = fed(true).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        f.fx.options.claims = Some(claims);
+        let ids = usnm_boinc::export(
+            &f.fx.options,
+            &f.fx.state,
+            f.fx.stores.curated.as_ref(),
+            f.fx.stores.reference.as_ref(),
+        )
+        .await
+        .unwrap();
+        let mut record = usnm_boinc::load(&f.fx.options.root, &ids[0]).unwrap();
+        record.stage = Stage::Prepared;
+        let path = f.fx.options.root.join("jobs").join(&ids[0]);
+        std::fs::write(
+            path.join("record.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        // Queued again, and claimed with the new message.
+        let at = f.queued.queued_at + chrono::Duration::seconds(1);
+        f.queued.queued_at = at;
+        f.queued.retry_message_at = Some(at);
+        f.queued.attempt += 1;
+        ledger::write_queued(
+            f.fx.stores.curated.as_ref(),
+            &[f.queued.clone()],
+            at,
+            "requeue",
+        )
+        .await
+        .unwrap();
+        f.message.queued_at = at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        f.fx.stores
+            .queue
+            .send(BULK, &f.message.encode())
+            .await
+            .unwrap();
+        let claims = f.fx.tmp.path().join("claims-again");
+        let report = pull(&f, &claims, Duration::from_secs(3600)).await;
+        assert_eq!(report.claims.len(), 1);
+        f.fx.options.claims = Some(claims);
+        let err = usnm_boinc::export(
+            &f.fx.options,
+            &f.fx.state,
+            f.fx.stores.curated.as_ref(),
+            f.fx.stores.reference.as_ref(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no longer outstanding"), "{err}");
+        let record = usnm_boinc::load(&f.fx.options.root, &ids[0]).unwrap();
+        assert_eq!(record.stage, Stage::Prepared);
+    }
+
     #[tokio::test]
     async fn ordinary_requeue_discards_old_delivery_but_claims_exact_new_message() {
         let mut f = fed(true).await;

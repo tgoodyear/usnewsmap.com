@@ -1152,7 +1152,7 @@ pub async fn export(
     // The queue-fed pages' ledger rows, checked together before any job is built. A page
     // answered since it was claimed (an `ocr-sync` pass can run meanwhile) is passed over, so it
     // doesn't hold up the others. A deadline retry is checked below, and refused.
-    let mut checked = BTreeSet::new();
+    let mut checked = BTreeMap::new();
     if let Some(claims) = &claims {
         let mut rows = Vec::new();
         for (page, row) in &chosen {
@@ -1170,7 +1170,7 @@ pub async fn export(
                     .await?
                     .into_iter()
                     .collect();
-            checked.extend(rows.into_iter().map(|row| row.doc_id));
+            checked.extend(rows.into_iter().map(|row| (row.doc_id.clone(), row)));
             chosen.retain(|page, row| {
                 let skip = answered.contains(&row.doc_id);
                 if skip {
@@ -1524,6 +1524,10 @@ pub async fn export(
         .iter()
         .filter(|r| r.stage == Stage::Prepared)
         .collect();
+    if pending.is_empty() && !checked.is_empty() {
+        // Every checked page was passed over: that answer holds only for the published snapshot.
+        snapshot.ensure_current(state).await?;
+    }
     if !pending.is_empty() {
         let rows = pending
             .iter()
@@ -1535,10 +1539,11 @@ pub async fn export(
             // their pages.
         } else if opts.claims.is_some() {
             // Their rows are in the ledger already: check, don't write. Those checked before
-            // the jobs were built only need the snapshot to be the published one still.
+            // the jobs were built only need the snapshot to be the published one still. A job
+            // prepared earlier for another queued row of the same page was not checked there.
             let rows: Vec<_> = rows
                 .into_iter()
-                .filter(|row| !checked.contains(&row.doc_id))
+                .filter(|row| checked.get(&row.doc_id) != Some(row))
                 .collect();
             if rows.is_empty() {
                 snapshot.ensure_current(state).await?;
