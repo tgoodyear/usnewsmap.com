@@ -833,6 +833,164 @@ class ShortPauseTests(DispatchFixture):
                 self.assertEqual(self.finish()[0], 0)
                 self.assert_archived(before)
 
+    @contextlib.contextmanager
+    def staged_reads(self):
+        """The staged copies that are read while this is open."""
+        real, read = archive.verified_copy, []
+
+        def verified(path, digest, blob):
+            if path.is_relative_to(self.staging):
+                read.append(blob["name"])
+            return real(path, digest, blob)
+
+        with mock.patch.object(archive, "verified_copy", verified):
+            yield read
+
+    def test_the_pause_neither_reads_the_copies_again_nor_moves_them_one_by_one(self):
+        before = self.blobs_before()
+        with self.staged_reads() as read:
+            self.assertEqual(self.pre_copy()[0], 0)
+        self.assertEqual(len(read), self.total)
+        job = f"dispatch/jobs/{job_id(1)}"
+        inode = (self.staging / "blobs" / job).stat().st_ino
+        with self.staged_reads() as read:
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((read, drained["staged"]), ([], self.total))
+        self.assertEqual((self.batch / "handoff" / job).stat().st_ino, inode)
+        self.assertFalse((self.staging / "blobs" / job).exists())
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_copy_written_since_it_was_read_back_is_not_used(self):
+        name = f"dispatch/jobs/{job_id(1)}/request.json"
+        before = self.blobs_before()
+        self.pre_copy()
+        path = self.staged_file(name)
+        times, data = path.stat(), path.read_bytes()
+        path.write_bytes(data[:-1] + b"!")
+        os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+        with self.staged_reads() as read:
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((read, drained["staged"]), ([name], self.total - 1))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_an_older_tools_index_has_its_copies_read_again(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        for path in (self.staging / "index").iterdir():
+            path.write_text(json.dumps({name: entry["etag"] for name, entry in json.loads(path.read_text()).items()}))
+        with self.staged_reads() as read:
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((len(read), drained["staged"]), (self.total, self.total))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_job_directory_with_anything_else_in_it_is_not_moved_whole(self):
+        outside = Path(self.tmp.name) / "outside"
+        for said, add in {
+            "a file": lambda directory: (directory / "other").write_bytes(b"other"),
+            "a link": lambda directory: (directory / "other").symlink_to(outside),
+        }.items():
+            with self.subTest(said):
+                self.doCleanups()
+                self.tearDown()
+                self.setUp()
+                before = self.blobs_before()
+                self.pre_copy()
+                add(self.staging / "blobs/dispatch/jobs" / job_id(1))
+                code, drained, errors = self.short()
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(drained["staged"], self.total)
+                self.assertEqual(self.finish()[0], 0)
+                self.assert_archived(before)
+
+    def test_an_empty_directory_where_a_missing_copy_goes_is_not_moved(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        name = next(name for name in sorted(before) if name.startswith(f"dispatch/jobs/{job_id(1)}/"))
+        copy, digest = archive.staged_paths(self.staging, name)
+        copy.unlink()
+        digest.unlink()
+        copy.mkdir()
+        code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (self.total - 1, self.total))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_job_whose_second_directory_cannot_be_moved_is_copied_again(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        job = f"dispatch/jobs/{job_id(1)}"
+        count = sum(1 for name in before if name.startswith(job + "/"))
+        real = os.rename
+
+        def rename(source, target):
+            if Path(source) == self.staging / "blobs" / job:
+                raise OSError("injected")
+            return real(source, target)
+
+        with mock.patch.object(archive.os, "rename", rename):
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (self.total - count, self.total))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_half_moved_job_is_made_durable_when_nothing_was_adopted(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        real, order = os.rename, []
+
+        def rename(source, target):
+            if Path(source).is_relative_to(self.staging / "blobs"):
+                raise OSError("injected")
+            return real(source, target)
+
+        def sync(path, sync_tree=archive.sync_tree):
+            order.append("sync")
+            return sync_tree(path)
+
+        def write(path, data, write_atomic=archive.write_atomic):
+            if "handoff" in Path(path).parts:
+                order.append("copy")
+            return write_atomic(path, data)
+
+        with mock.patch.object(archive.os, "rename", rename), \
+                mock.patch.object(archive, "sync_tree", sync), \
+                mock.patch.object(archive, "write_atomic", write):
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (0, self.total))
+        self.assertLess(order.index("sync"), order.index("copy"))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_job_directory_that_cannot_be_read_through_is_not_moved_whole(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        job = Path("dispatch/jobs") / job_id(1)
+        hidden = self.staging / "blobs" / job / "hidden"
+        hidden.mkdir()
+        (hidden / "other").write_bytes(b"other")
+        real = os.scandir
+
+        def scandir(path="."):
+            if Path(path) == hidden:
+                raise PermissionError("injected")
+            return real(path)
+
+        with mock.patch.object(archive.os, "scandir", scandir):
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(drained["staged"], self.total)
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
     def test_an_unreadable_index_leaves_the_job_to_be_copied(self):
         before = self.blobs_before()
         self.pre_copy()
