@@ -177,10 +177,11 @@ impl App {
             },
             now,
         );
-        self.queues
-            .lock()
-            .expect("queues lock")
-            .apply_to(&mut v.azure, now);
+        // The queue counts are read on their own loop, so they can be newer than
+        // `now` when building the view was slow. Take the time under the lock.
+        let queues = self.queues.lock().expect("queues lock");
+        queues.apply_to(&mut v.azure, Utc::now());
+        drop(queues);
         v
     }
 }
