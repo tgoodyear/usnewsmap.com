@@ -3673,16 +3673,16 @@ class QueueFeed:
             claim = self.claims.get(entry["page"])
             if claim is not None and claim.get("message") == entry.get("message"):
                 refill_worker_scan(claim, entry)
-                if ((entry.get("release") or entry.get("source_truncated"))
-                        and entry["page"] in self.state.get("selected", {})):
-                    # The tick selected it before the worker had it: no job of it will come. The
-                    # worker's export may have deleted a journal that `records` still has.
+                if entry.get("release") or entry.get("source_truncated"):
+                    # The tick may have selected it before the worker had it: no job of it will come.
+                    # The worker's export may have deleted a journal that `records` still has, and
+                    # by which this tick can still select the page.
                     if entry["page"] in journals:
                         given_up = self.state.setdefault("refill_worker_given_up", [])
                         if entry["page"] not in given_up:
                             given_up.append(entry["page"])
                     else:
-                        self.state["selected"].pop(entry["page"])
+                        self.state.get("selected", {}).pop(entry["page"], None)
         if fresh:
             record_fresh()
         self.state["refill_worker_seq"] = entries[-1]["seq"]

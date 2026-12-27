@@ -11432,9 +11432,16 @@ class RefillWorkerTests(unittest.TestCase):
         self.assertEqual(self.fake.released, [gone["doc_id"]])
 
     def test_a_journal_the_worker_deleted_since_it_was_read_keeps_no_page_selected(self):
+        for selected in (True, False):
+            with self.subTest(selected=selected):
+                self.setUp()
+                self.deleted_since_read(selected)
+
+    def deleted_since_read(self, selected):
         gone, kept = self.worker_job(1), self.worker_job(2)
         self.tick()
-        self.state["selected"] = {gone: NOW, kept: NOW}
+        # Selected before, or first selected by the stale reading itself.
+        self.state["selected"] = {gone: NOW, kept: NOW} if selected else {kept: NOW}
         self.state["refill_worker_given_up"] = [kept]
         self.add(page=gone, message=message(1)["message_sha256"], release=True)
         stale, reads = self.fake.records(), []
