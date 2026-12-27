@@ -19,6 +19,7 @@ use crate::{dir, load, read, scan_share::Scans, Lock, Stage};
 use anyhow::{ensure, Context};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use usnm_ocr_contract::boinc;
 use usnm_store::ObjectStore;
 
@@ -528,12 +529,61 @@ pub async fn put_spool(
             .await?;
     }
     if let Some(t) = trust {
-        crate::trust::Trust::load(t)?;
-        store
-            .put("gold/trust.json", read(t, MAX_TRUST)?, "application/json")
-            .await?;
+        put_trust(store, t).await?;
     }
     Ok(Spooled::Files(n))
+}
+
+async fn send_trust(store: &dyn ObjectStore, path: &Path) -> anyhow::Result<()> {
+    crate::trust::Trust::load(path)?;
+    store
+        .put(
+            "gold/trust.json",
+            read(path, MAX_TRUST)?,
+            "application/json",
+        )
+        .await?;
+    Ok(())
+}
+
+/// How long an upload of the trust list waits for the others before the job fails (and is
+/// tried again by its caller).
+const TRUST_UPLOAD_WAIT: Duration = Duration::from_secs(120);
+
+/// Copies the trust list at `path` to `gold/trust.json`. Jobs are handed off side by side, so
+/// each read and its upload hold one lock: otherwise an upload of an older read could finish
+/// last and take a new hold out of the hand-off's copy. The lock is the uploads' own, not the
+/// list's writers': they replace the file whole, and give up at once when theirs is held.
+async fn put_trust(store: &dyn ObjectStore, path: &Path) -> anyhow::Result<()> {
+    let lock_path = path.with_extension("json.upload-lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| lock_path.display().to_string())?;
+    let deadline = tokio::time::Instant::now() + TRUST_UPLOAD_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "another upload of the trust list held its lock for {} s",
+                    TRUST_UPLOAD_WAIT.as_secs()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| lock_path.display().to_string())
+            }
+        }
+    }
+    let sent = send_trust(store, path).await;
+    // Unlocked by name: a process forked meanwhile may still hold the descriptor.
+    let _ = lock.unlock();
+    sent
 }
 
 /// What the hand-off container holds for one job.

@@ -1031,8 +1031,9 @@ MAX_ADMISSION_WAIT_SECS = 3600
 # A native plan retries a submit that only timed out on the step lock this many ticks in a row
 # before it pauses like any other failed submit.
 NATIVE_LOCK_RETRY_LIMIT = 6
+# onprem-step.sh's take_lock ends both lines with the holders it knows of, in brackets.
 LOCK_TIMEOUT_LINE = re.compile(
-    r"error: another bridge step (still holds the lock after \d+s|is running on this host\b.*)")
+    r"error: another bridge step (still holds the lock after \d+s( \(.*\))?|is running on this host\b.*)")
 
 
 SSH_NOTICE_LINE = re.compile(r"Warning: Permanently added .*|Connection to .* closed\.?")

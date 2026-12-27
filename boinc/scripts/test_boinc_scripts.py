@@ -3959,6 +3959,20 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertEqual(sorted(r.stdout.split()[1::2]), ids)
         self.assertEqual(sorted(re.findall(r"spool-out ([0-9a-f]{64})", r.stderr)), ids)
 
+    def test_bridge_spool_out_batch_shares_one_token_cache(self):
+        body = '[ -d "$USNM_TOKEN_CACHE" ] || exit 4\necho "cache $USNM_TOKEN_CACHE"\nexit 0\n'
+        _, r = self.spool_batch(body, 6, USNM_TOKEN_CACHE="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("cache "), 6)
+        (cache,) = {line.split(" ", 1)[1] for line in r.stdout.splitlines() if line.startswith("cache ")}
+        self.assertFalse(os.path.exists(cache), "the batch removes its own cache")
+        # A cache the caller gave is used and left alone.
+        given = os.path.join(self.tmp, "tokens")
+        os.makedirs(given)
+        _, r = self.spool_batch(body, 2, USNM_TOKEN_CACHE=given)
+        self.assertEqual(r.stdout.splitlines(), [f"cache {given}"] * 2, r.stderr)
+        self.assertTrue(os.path.isdir(given))
+
     def test_bridge_spool_out_batch_tries_a_job_that_failed_beside_others_again(self):
         # put-spool requeues a page that failed in its bundle under a lock it doesn't wait for.
         lock = os.path.join(self.tmp, "requeue-lock")

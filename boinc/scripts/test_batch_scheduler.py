@@ -7693,8 +7693,16 @@ class TimingsTests(unittest.TestCase):
         self.assertIsInstance(error, batch.StepLockTimeout)
         error, _ = self.failing_step("Warning: Permanently added host\n" + self.LOCK_LINE + "Connection to host closed.\n")
         self.assertIsInstance(error, batch.StepLockTimeout)
-        error, _ = self.failing_step("error: another bridge step is running on this host - wait for it to end first\n")
-        self.assertIsInstance(error, batch.StepLockTimeout)
+        # As onprem-step.sh prints them, with the holders.
+        holders = " (usnm-boinc-handoff.lock held by spool-out as usnm-boinc-step-x (pid 7); usnm-boinc-step.lock holder unknown)\n"
+        for line in ("error: another bridge step is running on this host - wait for it to end first",
+                     self.LOCK_LINE.rstrip()):
+            for end in ("\n", holders):
+                with self.subTest(line=line, end=end):
+                    error, _ = self.failing_step(line + end)
+                    self.assertIsInstance(error, batch.StepLockTimeout)
+        error, _ = self.failing_step(self.LOCK_LINE.rstrip() + " and more\n")
+        self.assertNotIsInstance(error, batch.StepLockTimeout)
         for stderr, code in (
             (self.LOCK_LINE + "running submit-remote as usnm-boinc-step-x for up to 100 seconds\n", 1),
             ("running submit-remote as x for up to 9 seconds\n" + self.LOCK_LINE, 1),

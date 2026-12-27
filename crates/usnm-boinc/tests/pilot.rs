@@ -3184,6 +3184,47 @@ async fn remote_handoff_round_trip_through_the_container() {
         handoff::Spooled::Files(3)
     );
 
+    // An upload waits for the one before it and then sends the list as it is by then, so a
+    // hold recorded meanwhile is not lost to an older read.
+    let other = std::fs::File::create(fx.tmp.path().join("gold/trust.json.upload-lock")).unwrap();
+    other.lock().unwrap();
+    let mut held = trust.clone();
+    held.hosts
+        .get_mut(&record.job.engine.image)
+        .unwrap()
+        .insert(43);
+    let sent = handoff::put_spool(
+        container.as_ref(),
+        None,
+        &spool,
+        &id,
+        Some(42),
+        Some(&trust_path),
+    );
+    let newer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let there = container.get("gold/trust.json").await.unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<Trust>(&there).unwrap(), trust);
+        usnm_boinc::atomic(&trust_path, &serde_json::to_vec_pretty(&held).unwrap()).unwrap();
+        other.unlock().unwrap();
+    };
+    let (sent, ()) = tokio::join!(sent, newer);
+    assert_eq!(sent.unwrap(), handoff::Spooled::Files(3));
+    let there = container.get("gold/trust.json").await.unwrap().unwrap();
+    assert_eq!(serde_json::from_slice::<Trust>(&there).unwrap(), held);
+    // The rest of the test reads the first list.
+    usnm_boinc::atomic(&trust_path, &serde_json::to_vec_pretty(&trust).unwrap()).unwrap();
+    handoff::put_spool(
+        container.as_ref(),
+        None,
+        &spool,
+        &id,
+        Some(42),
+        Some(&trust_path),
+    )
+    .await
+    .unwrap();
+
     // Collection needs only this journal, never retained scans or unrelated jobs.
     let collect = fx.tmp.path().join("collect");
     handoff::get_file(

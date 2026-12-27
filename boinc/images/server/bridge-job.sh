@@ -425,6 +425,13 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
     [[ " $seen_jobs " != *" ${pair%%=*} "* ]] || fail "HANDOFF_SPOOLS names ${pair%%=*} twice"
     seen_jobs+=" ${pair%%=*}"
   done
+  # The jobs share one set of Azure access tokens, as a collect's do (handoff-job.sh, #1447):
+  # each fetching its own, side by side, draws HTTP 429 from the Arc agent.
+  if [ -z "${USNM_TOKEN_CACHE:-}" ]; then
+    token_cache=$(mktemp -d)
+    export USNM_TOKEN_CACHE=$token_cache
+    trap 'rm -rf "$token_cache"' EXIT
+  fi
   spool_one() { # <job id>=<spool>
     log "spool-out ${1%%=*}"
     JOB_ID=${1%%=*} HANDOFF_SPOOL=${1#*=} HANDOFF_SPOOLS="" "${BASH_SOURCE[0]}"
