@@ -416,8 +416,14 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   [ -z "${JOB_ID:-}" ] && [ -z "${HANDOFF_SPOOL:-}" ] || fail "set JOB_ID and HANDOFF_SPOOL, or HANDOFF_SPOOLS, not both"
   IFS=, read -r -a batch_spools <<< "$HANDOFF_SPOOLS"
   [ "${#batch_spools[@]}" -le 100 ] || fail "HANDOFF_SPOOLS holds at most 100 jobs"
+  seen_jobs=""
   for pair in "${batch_spools[@]}"; do
     [[ $pair =~ ^[0-9a-f]{64}=/[A-Za-z0-9_./-]+$ ]] || fail "HANDOFF_SPOOLS is <job id>=<spool>[,...]"
+    # The single-job checks on the folder and the id, here so nothing starts on a bad batch.
+    case "${pair#*=}" in "$PROJ"/results/*) ;; *) fail "HANDOFF_SPOOLS: every spool must be under $PROJ/results" ;; esac
+    [[ "$pair" != *..* ]] || fail "HANDOFF_SPOOLS: a spool must not contain .."
+    [[ " $seen_jobs " != *" ${pair%%=*} "* ]] || fail "HANDOFF_SPOOLS names ${pair%%=*} twice"
+    seen_jobs+=" ${pair%%=*}"
   done
   spool_one() { # <job id>=<spool>
     log "spool-out ${1%%=*}"

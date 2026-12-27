@@ -3906,7 +3906,7 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
 
     def test_bridge_spool_out_batch_goes_on_past_a_failed_job(self):
         j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
-        spools = {j: f"/project/usnmocr/results/{i}" for i, j in enumerate((j1, j2, j3))}
+        spools = {j: f"{self.tmp}/share/usnmocr/results/{i}" for i, j in enumerate((j1, j2, j3))}
         bridge, env = self.bridge_batch_copy(j2)
         r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "spool-out",
                                                     "HANDOFF_SPOOLS": ",".join(f"{j}={s}" for j, s in spools.items())},
@@ -3941,7 +3941,7 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         ids = [f"{i:064x}" for i in range(1, count + 1)]
         r = subprocess.run([bridge], cwd=ROOT, env={
             **env, "BRIDGE_STEP": "spool-out", **extra,
-            "HANDOFF_SPOOLS": ",".join(f"{j}=/project/usnmocr/results/b" for j in ids)},
+            "HANDOFF_SPOOLS": ",".join(f"{j}={self.tmp}/share/usnmocr/results/b" for j in ids)},
             capture_output=True, text=True, timeout=60)
         return ids, r
 
@@ -3977,12 +3977,18 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
                 self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
                 self.assertIn(why, r.stderr)
         bridge, env = self.bridge_batch_copy("none")
-        r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "spool-out",
-                                                    "HANDOFF_SPOOLS": "1" * 64 + "=/project/usnmocr/results/b,bad"},
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("HANDOFF_SPOOLS is <job id>=<spool>[,...]", r.stderr)
-        self.assertEqual([c for c in self.calls() if c.startswith("single ")], [])
+        good, results = (f"{digit * 64}={self.tmp}/share/usnmocr/results/b" for digit in "12")
+        for bad, why in (("bad", "HANDOFF_SPOOLS is <job id>=<spool>[,...]"),
+                         ("2" * 64 + "=/etc/passwd", "every spool must be under"),
+                         (results + "/../../outside", "must not contain .."),
+                         (good, "twice")):
+            with self.subTest(bad=bad):
+                r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "spool-out",
+                                                            "HANDOFF_SPOOLS": f"{good},{bad}"},
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(why, r.stderr)
+                self.assertEqual([c for c in self.calls() if c.startswith("single ")], [])
 
     def test_bridge_submit_remote_units_bundle_each_group(self):
         # #1059: JOB_UNITS submits each +-joined group as one OCR bundle; pages the server already

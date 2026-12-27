@@ -1008,8 +1008,9 @@ NATIVE_SPOT_STEP = ("bridge", "native-spot")
 CONTAINER_SPOT_STEP = ("bridge", "container-spot")
 MAX_STEP_LOCK_WAIT_SECS = 1200
 # The round's own cleanups (retire_sweep and settle_claims) also run retire-settled, but a failure
-# there is logged and the next round asks again, so they wait this long at most. On 27 Dec 2026
-# one waited 682 s behind another worker's slow spool-out, with the round's claims behind it.
+# there is logged and the next round asks again, so they shorten --step-lock-wait-secs to this (at
+# 0 the host's own wait applies, as for every step). On 27 Dec 2026 one waited 682 s behind another
+# worker's slow spool-out, with the round's claims behind it.
 CLEANUP_LOCK_WAIT_SECS = 60
 # Plans that tick side by side (#1836, --plan-scope): the BOINC host's steps that take the plan's
 # scope (onprem-step.sh PLAN_SCOPE). Its hand-off steps, spool-out and batch-inventory then share
