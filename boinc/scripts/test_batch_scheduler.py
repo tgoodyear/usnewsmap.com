@@ -6115,19 +6115,22 @@ class QueueModeTests(unittest.TestCase):
         self.assertTrue([a for a in self.fake.actions if a[0] == "submit"])
 
     def test_a_prepared_page_the_export_passed_over_stops_the_tick(self):
-        # Its journal would count as backlog for good, so an operator is told; nothing is given back.
+        # Its journal would count as backlog for good, so an operator is told. It keeps its claim, and
+        # a page passed over with no journal is given back first.
         self.tick()
         row = next(row for row in self.fake.rows if row["plan"] == self.config["plan"])
         page = row["job"]["message"]["page"]
         row["stage"] = "prepared"
         self.fake.jobs.pop(row["job"]["id"], None)
         self.fake.export = lambda pages, job_ids=(): {}
-        released = len([a for a in self.fake.actions if a[0] == "release"])
+        self.assertFalse([a for a in self.fake.actions if a[0] == "release"])
         with contextlib.redirect_stderr(io.StringIO()), \
                 self.assertRaisesRegex(ValueError, f"passed over {page}.*prepared journal"):
             self.tick()
         self.assertIn(page, self.state["claims"])
-        self.assertEqual(len([a for a in self.fake.actions if a[0] == "release"]), released)
+        released = [a for a in self.fake.actions if a[0] == "release"]
+        self.assertEqual(len(released), 1)
+        self.assertNotIn(page, str(released))
 
     def test_a_refill_first_tick_that_met_the_sync_lock_collects_briefly(self):
         # BOINC is short of work and the claim got none, so the next claim should come soon.
