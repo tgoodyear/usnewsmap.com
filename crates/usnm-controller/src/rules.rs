@@ -2167,6 +2167,21 @@ mod tests {
             assert_eq!(vars[0].contains(&var), set);
             assert_eq!(s.controller.pushed_to().is_some(), set);
         }
+        let many: Vec<String> = (0..9).map(|n| format!("/scans-{n}")).collect();
+        for bad in [
+            json!([]),
+            json!(many),
+            json!(["scans"]),
+            json!(["/"]),
+            json!(["/a/../b"]),
+            json!(["/a b"]),
+            json!("/scans"),
+        ] {
+            c["scan_in_place"] = bad;
+            assert!(settings(&c, "").is_err(), "{}", c["scan_in_place"]);
+        }
+        c["scan_in_place"] = json!(many[..8]);
+        assert!(settings(&c, "").is_ok());
         c["scan_stage"] = json!(null);
         assert!(settings(&c, "").is_err());
         // An entry names the place only then, so a worker without the field reads the others.

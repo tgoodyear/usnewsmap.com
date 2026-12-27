@@ -595,12 +595,28 @@ case "${HANDOFF_STEP:-}" in
           fail "HANDOFF_SCANS_IN_PLACE is for queue-fed pages on the BOINC host"
         IFS=: read -r -a named <<< "${USNM_KEPT_SCANS:-}"
         for kept_dir in ${named[@]+"${named[@]}"}; do
-          kept_real=$(realpath -e -- "$kept_dir" 2> /dev/null) || continue
+          if ! kept_real=$(realpath -e -- "$kept_dir" 2> /dev/null); then
+            # It may hold another copy of a scan, and nothing here could tell. Only staged scans
+            # are read then, and a page without one waits.
+            log "warning: scan directory $kept_dir is not mounted; no scan is read in place"
+            kept_roots=() kept_reals=()
+            break
+          fi
           kept_roots+=("$kept_dir") kept_reals+=("$kept_real")
-        done
-        [ "${#kept_roots[@]}" -gt 0 ] || fail "HANDOFF_SCANS_IN_PLACE is set but no scan directory is mounted" ;;
+        done ;;
       *) fail "HANDOFF_SCANS_IN_PLACE is 1 or unset" ;;
     esac
+    # Whether a file of this name is staged, with no link on the way (Stage.has in
+    # scripts/ocr-node/stage_scans.py follows none either).
+    staged_file() {
+      local at=$local_scans part parts
+      IFS=/ read -r -a parts <<< "$1"
+      for part in "${parts[@]}"; do
+        at+=/$part
+        [ ! -L "$at" ] || return 1
+      done
+      [ -f "$at" ]
+    }
     # The original of a scan listed as keep/<page>.<ext>, if it is there with its sidecar and both
     # really are in one of those directories, whatever links lead to them. Fails if two of them hold
     # different files under the name: nothing here says which one the push checked.
@@ -639,7 +655,7 @@ case "${HANDOFF_STEP:-}" in
           # from its staged copy: the cached file can change under the same name.
           from=""
           if [ "${#kept_roots[@]}" -gt 0 ] && [[ $scan != keep/psu_* ]] &&
-            { [ ! -f "$local_scans/$scan" ] || [ ! -f "$local_scans/$scan.json" ]; }; then
+            { ! staged_file "$scan" || ! staged_file "$scan.json"; }; then
             from=$(original_scan "$scan") || fail "the scan directories hold different copies of $scan"
           fi
           if [ -n "$from" ]; then
@@ -653,7 +669,7 @@ case "${HANDOFF_STEP:-}" in
             continue
           fi
           for suffix in "" .json; do
-            [ -f "$local_scans/$scan$suffix" ] && [ ! -L "$local_scans/$scan$suffix" ] ||
+            staged_file "$scan$suffix" ||
               fail "no $scan$suffix among the scans pushed to this host"
             mkdir -p "$(dirname "$work/scans/$scan")"
             scan_copies+=("$local_scans/$scan$suffix" "$work/scans/$scan$suffix")

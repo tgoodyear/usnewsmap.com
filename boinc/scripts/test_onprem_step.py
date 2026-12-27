@@ -38,8 +38,8 @@ class OnpremStep(unittest.TestCase):
     def tearDown(self):
         self.conf.cleanup()
 
-    def run_step(self, *args, ssh=None):
-        env = {"PATH": os.environ["PATH"], "USNM_BOINC_CONF": self.conf.name}
+    def run_step(self, *args, ssh=None, env=None):
+        env = {"PATH": os.environ["PATH"], "USNM_BOINC_CONF": self.conf.name, **(env or {})}
         argv = ["bash", str(SCRIPT)]
         if ssh is not None:
             env["SSH_ORIGINAL_COMMAND"] = ssh
@@ -992,6 +992,11 @@ class OnpremStep(unittest.TestCase):
         # At their own paths: a link the cold mover left still leads into a listed directory.
         self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept (1 mounted read-only", done.stdout)
         self.assertIn("/nowhere/kept is not there", done.stderr)
+        # One that does not answer in time is left out as well, and the step goes on.
+        done = self.run_step(*base, env={"USNM_BOINC_KEPT_SCANS_SECS": "0"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"{kept} is not there or does not answer", done.stderr)
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept (0 mounted", done.stdout)
         done = self.run_step("--env", "prod", "--step", "native-spot", "--what-if")
         self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept", done.stdout + done.stderr)
         done = self.run_step("--env", "prod", "--target", "handoff", "--step", "claim", "--what-if")

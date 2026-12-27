@@ -627,6 +627,36 @@ read_kept_scans() {
   done < "$CONF/kept-scans"
 }
 
+# KEPT_REALS: the real path of each of KEPT_DIRS, empty for one that is not there or does not
+# answer in time. The directories are on mounts that can hang, and the caller may hold the locks:
+# so each is asked by a process of its own, without the lock descriptors or this run's output,
+# and one that cannot even be killed is left behind.
+find_kept_dirs() {
+  local secs=${USNM_BOINC_KEPT_SCANS_SECS:-10} answers i ends pid pids=()
+  [[ $secs =~ ^[0-9]{1,3}$ ]] || die "USNM_BOINC_KEPT_SCANS_SECS is a number of seconds"
+  KEPT_REALS=()
+  answers=$(mktemp -d)
+  for i in ${KEPT_DIRS[@]+"${!KEPT_DIRS[@]}"}; do
+    bash -c '[ -d "$1" ] && real=$(readlink -f -- "$1") && echo "$real" > "$2.new" && mv "$2.new" "$2"' \
+      _ "${KEPT_DIRS[i]}" "$answers/$i" < /dev/null > /dev/null 2>&1 7>&- 8>&- 9>&- &
+    pids+=($!)
+  done
+  ends=$((SECONDS + 10#$secs))
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    while kill -0 "$pid" 2> /dev/null && [ "$SECONDS" -lt "$ends" ]; do sleep 0.02; done
+    if kill -9 "$pid" 2> /dev/null; then
+      disown "$pid" 2> /dev/null || true
+    else
+      wait "$pid" || true
+    fi
+  done
+  for i in ${KEPT_DIRS[@]+"${!KEPT_DIRS[@]}"}; do
+    KEPT_REALS[i]=""
+    [ ! -f "$answers/$i" ] || KEPT_REALS[i]=$(< "$answers/$i")
+  done
+  rm -rf "${answers:?}"
+}
+
 ARCHIVE_ROOT=${USNM_BOINC_ARCHIVE_ROOT:-/srv/usnm-boinc/project/archive}
 if [ "$TARGET" = archive ]; then
   handoff_dir=${USNM_BOINC_ARCHIVE_HANDOFF_DIR:-/srv/usnm-boinc/project/handoff}
@@ -983,10 +1013,11 @@ if [ -f "$CONF/kept-scans" ] &&
   { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = handoff:retry ] || $SCANS_IN_PLACE; }; then
   kept_mounted=:
   read_kept_scans
-  for kept_dir in ${KEPT_DIRS[@]+"${KEPT_DIRS[@]}"}; do
-    if [ -d "$kept_dir" ]; then
+  find_kept_dirs
+  for kept_i in ${KEPT_DIRS[@]+"${!KEPT_DIRS[@]}"}; do
+    kept_dir=${KEPT_DIRS[kept_i]} kept_real=${KEPT_REALS[kept_i]}
+    if [ -n "$kept_real" ]; then
       # Its real path as well when the name is a link, so the name works in the container.
-      kept_real=$(readlink -f "$kept_dir")
       [[ ! $kept_real =~ $STEP_PATHS ]] ||
         die "$CONF/kept-scans: $kept_dir leads to $kept_real, a place the step's container uses itself"
       for kept_to in "$kept_real" "$kept_dir"; do
@@ -998,7 +1029,7 @@ if [ -f "$CONF/kept-scans" ] &&
         KEPT_SCANS+="${KEPT_SCANS:+:}$kept_to"
       done
     else
-      echo "warning: kept-scans directory $kept_dir is not there; not mounted" >&2
+      echo "warning: kept-scans directory $kept_dir is not there or does not answer; not mounted" >&2
       KEPT_SCANS+="${KEPT_SCANS:+:}$kept_dir"
     fi
   done

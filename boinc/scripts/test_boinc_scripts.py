@@ -2185,7 +2185,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 "HANDOFF_SCANS": ",".join("keep/" + tail(b) for b in batches), "HANDOFF_PLAN": "queue-feed",
                 "ENGINE_IMAGE": "sha256:" + "a" * 64, "HANDOFF_CLAIMS": "1", "HANDOFF_LOCAL_SCANS": "1",
                 "USNM_HANDOFF_SCANS_MOUNT": mount, "HANDOFF_SCANS_IN_PLACE": "1",
-                "USNM_KEPT_SCANS": f"{tank}:{cold}:/nowhere", **env})
+                "USNM_KEPT_SCANS": f"{tank}:{cold}", **env})
 
         want = {"dlc_here": "here", "dlc_cold": "cold", "dlc_staged": "staged", "psu_ada": "staged",
                 "dlc_out": "staged", "dlc_bare": "staged", "dlc_both": "staged", "dlc_twice": "same"}
@@ -2225,8 +2225,24 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         shutil.rmtree(os.path.join(mount, "keep"))
         self.assertEqual(export(["dlc_here"]).returncode, 0)
         os.mkdir(os.path.join(mount, "keep"))
-        for env in ({"HANDOFF_SCANS_IN_PLACE": "yes"}, {"USNM_KEPT_SCANS": "/nowhere"}, {"USNM_KEPT_SCANS": ""},
-                    {"HANDOFF_CLAIMS": ""}):
+        # Nor is an original read when a listed directory is away, which may hold another copy.
+        # A staged page still goes.
+        write(mount, "keep/" + tail("dlc_staged"), "staged")
+        for kept in (f"{tank}:{cold}:/nowhere", "/nowhere", ""):
+            with self.subTest(kept=kept):
+                r = export(["dlc_here"], USNM_KEPT_SCANS=kept)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("among the scans pushed", r.stderr)
+                self.assertEqual("/nowhere is not mounted" in r.stdout + r.stderr, bool(kept))
+                self.assertEqual(export(["dlc_staged"], USNM_KEPT_SCANS=kept).returncode, 0)
+        # A copy behind a link in the staging tree is no staged copy.
+        away = os.path.join(self.tmp, "away")
+        write(away, tail("dlc_here").split("/", 1)[1], "linked")
+        os.symlink(away, os.path.join(mount, "keep", "dlc_here"))
+        self.assertEqual(export(["dlc_here"]).returncode, 0)
+        self.assertIn(f"copied ./keep/{tail('dlc_here')}:here", self.calls())
+        self.assertEqual(export(["dlc_here"], HANDOFF_SCANS_IN_PLACE="").returncode, 1)
+        for env in ({"HANDOFF_SCANS_IN_PLACE": "yes"}, {"HANDOFF_CLAIMS": ""}):
             with self.subTest(env=env):
                 r = export(["dlc_here"], **env)
                 self.assertEqual(r.returncode, 1)

@@ -70,7 +70,7 @@ pub struct Controller {
     pub step_command: Vec<String>,
     pub scan_stage: Option<String>,
     /// The scan directories the BOINC host reads too (#2653): a scan there is not staged.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "scan_directories")]
     pub scan_in_place: Vec<String>,
     #[serde(default)]
     pub column_cut: bool,
@@ -321,6 +321,25 @@ fn word(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+}
+
+/// `scan_in_place`, by the scheduler's rules: the host's `kept-scans` file has room for eight.
+fn scan_directories<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    let roots = Vec::<String>::deserialize(from)?;
+    let good = |root: &String| {
+        root.starts_with('/')
+            && root
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+            && !root.contains("..")
+            && !root.trim_matches(['/', '.']).is_empty()
+    };
+    if (1..=8).contains(&roots.len()) && roots.iter().all(good) {
+        return Ok(roots);
+    }
+    Err(serde::de::Error::custom(
+        "scan_in_place is a list of 1 to 8 absolute directories",
+    ))
 }
 
 impl Controller {

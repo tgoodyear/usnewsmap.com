@@ -186,7 +186,8 @@ if [ ${#IN_PLACE[@]} -gt 0 ] && [ ${#staged[@]} -gt 0 ]; then
       done
       # stage_scans.py refuses a file over its limits, so such a page still goes to it.
       if [ "${sizes[i]}" -gt "$SCAN_CAP" ] || [ "${sizes[i + 1]}" -gt "$SIDECAR_CAP" ]; then other=true; fi
-      if ! $here || $other || [ -e "$ONPREM_STAGE/$name" ] || [[ $name == keep/psu_* ]]; then
+      # Whether an older copy is staged is for stage_scans.py to say: it looks under its lock.
+      if ! $here || $other || [[ $name == keep/psu_* ]]; then
         copies+=("${staged[i]}" "$name")
       else
         unstaged+=("${staged[i]}" "$name")

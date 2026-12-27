@@ -512,8 +512,8 @@ To go back, remove `scan_in_place`. Pages claimed but not yet exported are then 
 
 Before a rollback to versions without this change, remove the key first, then:
 
-- **Controller binary.** An older one can't read a handover entry that has `pushed_to`, and an entry stays in the table after the tick has taken it, until the worker next writes. Let the current worker run on without the key until `SELECT count(*) FROM usnm_controller.refill_entries WHERE entry ? 'pushed_to'` gives 0.
-- **Server image.** An older one refuses a `scan.json` with `original`. It is read again when a bundle's pages go back to single jobs, so wait until every job made in place has finished, not only until it is submitted.
+- **Controller.** An older worker can't read a handover entry that has `pushed_to`. Entries are in two places, and both keep them after the tick has taken them. Let the current worker run on without the key until neither has any: `SELECT count(*) FROM usnm_controller.refill_entries WHERE entry ? 'pushed_to'` gives 0, and `grep -l pushed_to` finds none of the plan's handover files.
+- **Server image.** An older one refuses a `scan.json` with `original`, and with scan sharing on, new jobs still get such a file without the key. Turn off scan sharing first (`USNM_SHARE_SCANS` in the host's `bridge.env`). A job's `scan.json` is read again when a bundle's pages go back to single jobs, so then wait until every job made before that has finished, those requeued out of a bundle too. A submitted job is not finished.
 
 ### A column-cut plan (#2122)
 
