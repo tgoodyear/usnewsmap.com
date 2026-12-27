@@ -82,6 +82,8 @@ struct World {
     /// Pages whose jobs the host's checks refuse, and the refused jobs.
     refuse: BTreeSet<usize>,
     refused: BTreeSet<String>,
+    /// The host's setting of its kind check, when it is not `1`.
+    kind_gate: Option<&'static str>,
     /// Pages whose jobs the host settles as failed, and those jobs.
     exact_only: BTreeSet<usize>,
     failed: BTreeSet<String>,
@@ -216,7 +218,9 @@ impl World {
                     "pending_ocr_workunits": jobs.len(), "pending_jobs": jobs,
                     "existing_jobs": existing, "jobs": stages,
                     "ocr_app_versions": {"min_version": 0, "versions": [
-                        {"platform": "l", "plan_class": "", "version_num": 7}]}});
+                        {"platform": "l", "plan_class": "", "version_num": 7}]},
+                    "job_gates": {"untested_kinds": self.kind_gate.unwrap_or("1"),
+                        "pairings": "1"}});
                 ok("")
             }
             "read-object" if var("OBJECT").ends_with("claims.json") => ok(&self.claims),
@@ -677,10 +681,13 @@ async fn pg_controller_an_uncertain_submit_waits_for_the_host() {
 async fn pg_controller_a_plan_that_may_not_refill_runs_no_step() {
     let _one = ONE_AT_A_TIME.lock().await;
     type Change = fn(&mut Bench);
-    let cases: [(&str, Mode, &str, Change); 6] = [
+    let cases: [(&str, Mode, &str, Change); 7] = [
         ("", Mode::Live, "", |b| b.refill().live = false),
         ("no_bad_job_gate", Mode::Live, "", |b| {
             b.refill().bad_job_gate_live = false;
+        }),
+        ("host_gate_off", Mode::Live, "", |b| {
+            b.fake.world.borrow_mut().kind_gate = Some("preview");
         }),
         ("draining", Mode::Live, "--drain", |_| ()),
         ("timers_paused", Mode::Live, "", |b| {

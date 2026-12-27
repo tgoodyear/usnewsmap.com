@@ -666,6 +666,11 @@ impl<'a, R: Runner> Worker<'a, R> {
         if self.job.is_none() {
             return Ok(Hold::Nothing(SETTLED));
         }
+        // `bad_job_gate_live` is an operator's word. The host says how its checks are set.
+        if let Some(off) = inventory.gates_off() {
+            tracing::warn!(plan = fence.plan, off, "nothing is refilled");
+            return Ok(Hold::Nothing("host_gate_off"));
+        }
         tracing::info!(plan = fence.plan, ?limits, "refill");
         // The ledger takes what was settled under this ticket off once more, though this
         // inventory counts it.

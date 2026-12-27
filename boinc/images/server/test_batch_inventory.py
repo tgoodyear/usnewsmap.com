@@ -231,6 +231,17 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "per-app"):
             inventory.inventory(self.root, self.results, [3, 2], "b" * 32, pending_by_app={"usnm_qwen": -1})
 
+    def test_says_how_the_submit_steps_checks_are_set(self):
+        for env, gates in (({}, ("0", "0")),
+                           ({"USNM_REFUSE_UNTESTED_KINDS": "preview", "USNM_PAIRING_GATE": ""}, ("preview", "0")),
+                           ({"USNM_REFUSE_UNTESTED_KINDS": "1", "USNM_PAIRING_GATE": "1"}, ("1", "1"))):
+            with patch.dict(inventory.os.environ, env):
+                for name in ("USNM_REFUSE_UNTESTED_KINDS", "USNM_PAIRING_GATE"):
+                    if name not in env:
+                        inventory.os.environ.pop(name, None)
+                self.assertEqual(self.run_main("2\n")["job_gates"],
+                                 dict(zip(("untested_kinds", "pairings"), gates)))
+
     def test_reports_units_assigned_to_a_host_with_no_result_after_their_deadline(self):
         # #1944: by app, apps with none and units of no known app left out; the rows come last.
         payload = self.run_main(f"2\napp\tusnm_ocr\t3\nusnm_{self.job}\t0\n"
