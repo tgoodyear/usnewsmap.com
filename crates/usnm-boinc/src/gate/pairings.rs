@@ -612,6 +612,8 @@ where
         if entry.state == State::Trial {
             entry.first_batch.retain(|name, sent| {
                 let Some(back) = known.get(name) else {
+                    // An accepted one was made, and BOINC has deleted it since: no more will come.
+                    sent.unfinished &= sent.succeeded_on.is_empty();
                     // Counted, then never made: give its place back.
                     return !sent.out() || now - sent.at < NEVER_MADE_SECS;
                 };
@@ -890,6 +892,31 @@ mod tests {
         let late = over.replacen("7:106", "7:106,8:106", 1);
         assert_eq!(see(&s, &late, "").await.len(), 1);
         assert_eq!(one("usnm_x"), None);
+    }
+
+    /// BOINC deletes a finished workunit's row in time, maybe before `unfinished` was cleared.
+    #[tokio::test]
+    async fn a_first_batch_whose_accepted_workunits_are_deleted_is_over() {
+        let (s, ids) = Server::new(&[1]);
+        let record = load(&s.root, &ids[0]).unwrap();
+        let one = |name: &str| closed(&s.root, &[&record], name, Some(106), false, false).unwrap();
+        let mut rows = String::new();
+        for n in 0..FIRST_BATCH_TOTAL {
+            assert_eq!(one(&format!("usnm_{n}")), None, "{n}");
+            let good = if n < OPEN_AFTER { "7:106" } else { "" };
+            let failed = u8::from(good.is_empty());
+            rows += &format!("usnm_{n}\t{failed}\t{good}\t{}\n", 1 - failed);
+            see(&s, &rows, "").await;
+        }
+        assert!(!one("usnm_x").unwrap().lasting);
+        see(&s, "", "").await;
+        assert!(one("usnm_x").unwrap().lasting);
+        let kept = list(&s.root).unwrap().remove(0).first_batch;
+        assert_eq!(kept.len(), FIRST_BATCH_TOTAL);
+        assert_eq!(
+            kept.values().filter(|b| !b.succeeded_on.is_empty()).count(),
+            OPEN_AFTER
+        );
     }
 
     #[tokio::test]

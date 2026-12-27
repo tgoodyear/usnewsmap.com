@@ -405,14 +405,19 @@ fn skip_reason(record: &Record) -> Option<&'static str> {
     }
 }
 
-/// Why the BOINC server's own record of job `id` under `root` keeps it from being sent. The
-/// server marks a page it submitted, bundled or requeued out of a bundle there only: collection
+/// Why the BOINC server's own record of `job`, the controller's record, keeps it from being sent.
+/// The server marks a page it submitted, bundled or requeued out of a bundle there only: collection
 /// leaves the controller's record as it was, a plain first attempt (#2651).
-fn server_skip_reason(root: &Path, id: &str) -> anyhow::Result<Option<&'static str>> {
+fn server_skip_reason(root: &Path, job: &Record) -> anyhow::Result<Option<&'static str>> {
+    const GIVEN_UP: &str = "it was given up and settled as failed on the BOINC server";
+    let id = &job.job.id;
     // Only a job with no entry at all is new to the server. Any entry, a dangling symlink too,
-    // must hold a record that loads.
+    // must hold a record that loads. The archive removes a given-up job's entry and leaves its
+    // refusal, and the controller's record can be a copy from before that.
     match std::fs::symlink_metadata(dir(root, id)?) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(crate::gate::given_up(root, job)?.then_some(GIVEN_UP));
+        }
         entry => entry.context("looking for the BOINC server's record")?,
     };
     let record = load(root, id).context("reading the BOINC server's record")?;
@@ -422,7 +427,7 @@ fn server_skip_reason(root: &Path, id: &str) -> anyhow::Result<Option<&'static s
         } else if record.stage != Stage::Reserved {
             Some("the BOINC server has already submitted it")
         } else if crate::gate::given_up(root, &record)? {
-            Some("it was given up and settled as failed on the BOINC server")
+            Some(GIVEN_UP)
         } else {
             skip_reason(&record)
         },
@@ -907,8 +912,8 @@ pub async fn run(cfg: &Config, root: &Path, ids: &[String], all: bool) -> anyhow
             }
         };
         let mut skip = item.skip_reason();
-        if let (None, Item::Ocr(_), Some(server)) = (skip, &item, &cfg.server_root) {
-            skip = match server_skip_reason(server, &id) {
+        if let (None, Item::Ocr(job), Some(server)) = (skip, &item, &cfg.server_root) {
+            skip = match server_skip_reason(server, job) {
                 Ok(why) => why,
                 Err(e) => {
                     report.failed += 1;
@@ -1586,6 +1591,16 @@ mod tests {
         let mut want = [r[4].job.workunit(), r[5].job.workunit()];
         want.sort_unstable();
         assert_eq!(sent, want);
+        drop(m);
+
+        // The archive removes the given-up job's entry. Its refusal still counts for that
+        // reservation, and not for a later one.
+        std::fs::remove_dir_all(server.path().join("jobs").join(&r[6].job.id)).unwrap();
+        let why = server_skip_reason(server.path(), &r[6]).unwrap();
+        assert!(why.is_some_and(|w| w.contains("given up")), "{why:?}");
+        let mut again = r[6].clone();
+        again.stamp = "a later reservation".to_owned();
+        assert_eq!(server_skip_reason(server.path(), &again).unwrap(), None);
     }
 
     #[tokio::test]
