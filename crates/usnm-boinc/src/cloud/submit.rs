@@ -429,6 +429,9 @@ fn server_skip_reason(root: &Path, job: &Record) -> anyhow::Result<Option<&'stat
         } else if crate::gate::given_up(root, &record)? || crate::gate::given_up(root, job)? {
             // Of the server's reservation, or of the older one in the controller's copy.
             Some(GIVEN_UP)
+        } else if record.stamp != job.stamp {
+            // A later refusal replaces the one that says the older reservation was given up.
+            Some("the BOINC server has another reservation of it")
         } else {
             skip_reason(&record)
         },
@@ -1602,6 +1605,17 @@ mod tests {
         let why = server_skip_reason(server.path(), &given_up).unwrap();
         assert!(why.is_some_and(|w| w.contains("given up")), "{why:?}");
         assert_eq!(server_skip_reason(server.path(), &later).unwrap(), None);
+        // Nor when the later one is refused too, which replaces the refusal of the first.
+        let refusal = server.path().join("gate/refused");
+        let refusal = refusal.join(format!("{}.json", r[6].job.id));
+        let first = std::fs::read(&refusal).unwrap();
+        assert!(crate::gate::refuse(server.path(), &later, Some(999), false, on).unwrap());
+        let why = server_skip_reason(server.path(), &given_up).unwrap();
+        assert!(
+            why.is_some_and(|w| w.contains("another reservation")),
+            "{why:?}"
+        );
+        std::fs::write(&refusal, first).unwrap();
 
         // The archive removes the given-up job's entry. Its refusal still counts for that
         // reservation, and not for a later one.

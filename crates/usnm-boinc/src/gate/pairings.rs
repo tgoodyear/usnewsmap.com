@@ -547,6 +547,22 @@ fn refused(root: &Path, line: &str) -> anyhow::Result<((i64, u64), Option<Refusa
     Ok((place, Some(refusal)))
 }
 
+/// The lock one look holds from before its first query to its end, or `None` while another has it.
+fn looking(root: &Path) -> anyhow::Result<Option<Lock>> {
+    let dir = root.join("gate");
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".observe.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).context("locking the look at BOINC"),
+    }
+}
+
 /// Reads what came back, opens each pairing whose first batch worked and stops each whose jobs
 /// the worker refuses. Returns the pairings that changed state.
 pub async fn observe<Q>(root: &Path, query: Q) -> anyhow::Result<Vec<Entry>>
@@ -554,7 +570,12 @@ where
     Q: AsyncFn(String) -> anyhow::Result<String>,
 {
     let now = now();
-    // The database is read before the lock is taken, so a slow query holds up no submit.
+    // One look at a time: an older answer must not replace what a newer one wrote down. The look
+    // under way does this one's work.
+    let Some(_looking) = looking(root)? else {
+        return Ok(vec![]);
+    };
+    // The database is read before the root's lock is taken, so a slow query holds up no submit.
     let before = list(root)?;
     let names: BTreeSet<&String> = before
         .iter()
@@ -562,8 +583,8 @@ where
         .flat_map(|e| e.first_batch.keys())
         .collect();
     let mut known: BTreeMap<String, Back> = BTreeMap::new();
-    let names: Vec<&String> = names.into_iter().collect();
-    for names in names.chunks(crate::recall::NAMES_PER_QUERY) {
+    let asked: Vec<&String> = names.iter().copied().collect();
+    for names in asked.chunks(crate::recall::NAMES_PER_QUERY) {
         for line in query(first_batch_sql(names)?).await?.lines() {
             known.extend([back(line)?]);
         }
@@ -611,6 +632,9 @@ where
         let version = entry.pairing.app_version_num;
         if entry.state == State::Trial {
             entry.first_batch.retain(|name, sent| {
+                if !names.contains(name) {
+                    return true; // sent since the look began, which says nothing about it
+                }
                 let Some(back) = known.get(name) else {
                     // An accepted one was made, and BOINC has deleted it since: no more will come.
                     sent.unfinished &= sent.succeeded_on.is_empty();
@@ -917,6 +941,37 @@ mod tests {
             kept.values().filter(|b| !b.succeeded_on.is_empty()).count(),
             OPEN_AFTER
         );
+    }
+
+    /// A submit that runs while a look waits for the database, and a second look meanwhile.
+    #[tokio::test]
+    async fn a_look_says_nothing_about_a_workunit_sent_after_it_began() {
+        let (s, ids) = Server::new(&[1]);
+        let record = load(&s.root, &ids[0]).unwrap();
+        let one = |name: &str| closed(&s.root, &[&record], name, Some(106), false, false).unwrap();
+        assert_eq!(one("usnm_0"), None);
+        let begun = std::cell::Cell::new(false);
+        observe(&s.root, async |_sql: String| {
+            if !begun.replace(true) {
+                assert_eq!(one("usnm_1"), None);
+                // As a later look that knew of it could have left it.
+                let mut entries = list(&s.root).unwrap();
+                let sent = entries[0].first_batch.get_mut("usnm_1").unwrap();
+                sent.at = 1;
+                sent.succeeded_on.insert(7);
+                store(&s.root, &entries).unwrap();
+                let second = observe(&s.root, async |_sql: String| -> anyhow::Result<String> {
+                    panic!("a second look asked BOINC")
+                });
+                assert_eq!(Box::pin(second).await.unwrap(), vec![]);
+            }
+            Ok(String::new())
+        })
+        .await
+        .unwrap();
+        assert!(list(&s.root).unwrap()[0].first_batch["usnm_1"].unfinished);
+        see(&s, "", "").await;
+        assert!(!list(&s.root).unwrap()[0].first_batch["usnm_1"].unfinished);
     }
 
     #[tokio::test]
