@@ -63,11 +63,13 @@ CREATE INDEX IF NOT EXISTS refill_slices_open ON usnm_controller.refill_slices (
 
 -- Jobs of the plan that the BOINC host's checks refused for a reason that trying again can't
 -- change. refused_at is the host's time of the last one counted, so reading it twice counts once.
+-- stamp is the host's reservation of the job: a page reserved again can get the same job id.
 CREATE TABLE IF NOT EXISTS usnm_controller.refill_refusals (
   plan       text NOT NULL CHECK (plan ~ '^[A-Za-z0-9_-]{1,80}$'),
   job        text NOT NULL,
   reason     text NOT NULL,
   refused_at text NOT NULL,
+  stamp      text NOT NULL,
   tries      integer NOT NULL DEFAULT 1 CHECK (tries > 0),
   next_try   timestamptz NOT NULL,
   last_at    timestamptz NOT NULL DEFAULT now(),

@@ -85,6 +85,8 @@ struct World {
     /// Those refusals are for this reason, which lasts, and how many there were of each job.
     lasting: Option<&'static str>,
     refusals: BTreeMap<String, usize>,
+    /// How often the jobs were reserved again under the same ids.
+    reserved_again: usize,
     /// The host's jobs that were given up, unless its `onprem-step.sh` can't yet.
     given_up: BTreeSet<String>,
     no_give_up: bool,
@@ -179,6 +181,10 @@ impl World {
         format!("2026-12-25T01:00:{n:02}Z")
     }
 
+    fn stamp(&self) -> String {
+        format!("s{}", self.reserved_again)
+    }
+
     fn step(&mut self, step: &str, nth: usize, vars: &BTreeMap<String, String>) -> Output {
         let var = |key: &str| vars.get(key).cloned().unwrap_or_default();
         let fenced = !step.starts_with("lock-") && !step.starts_with("read-");
@@ -224,6 +230,7 @@ impl World {
                     if let Some(reason) = self.lasting {
                         remote["refused_lasting"] = json!(true);
                         remote["refused_reason"] = json!(reason);
+                        remote["refused_stamp"] = json!(self.stamp());
                     }
                     if self.given_up.contains(job) {
                         remote["spool"] = json!("results/0");
@@ -316,7 +323,8 @@ impl World {
                         said += &format!("refused {job}\n");
                         *self.refusals.entry(job.to_owned()).or_default() += 1;
                         if let Some(reason) = self.lasting {
-                            said += &format!("refused-lasting {job} {} {reason}\n", self.at(job));
+                            let (at, stamp) = (self.at(job), self.stamp());
+                            said += &format!("refused-lasting {job} {at} {stamp} {reason}\n");
                             if give_up {
                                 self.given_up.insert(job.to_owned());
                                 said += &format!("given-up {job}\n");
@@ -1033,6 +1041,7 @@ async fn pg_controller_a_job_reserved_again_starts_afresh() {
     {
         let mut world = bench.fake.world.borrow_mut();
         world.given_up.clear();
+        world.reserved_again += 1;
         *world.refusals.get_mut(&id(3)).unwrap() += 1;
     }
     let submits = bench.ran("submit-remote");
@@ -1043,6 +1052,84 @@ async fn pg_controller_a_job_reserved_again_starts_afresh() {
     bench.fake.world.borrow_mut().refuse.clear();
     bench.waited().await;
     bench.step("w1").await;
+    bench.all_done(1..=PAGES, "").await;
+}
+
+/// The archive can take a job that the worker kept, or one with tries left, and the page be reserved
+/// and refused again before an inventory is read.
+#[tokio::test]
+async fn pg_controller_another_reservation_does_not_get_the_last_ones_tries() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.refuse = [3].into();
+        world.lasting = Some(REASON);
+    }
+    let again = || {
+        let mut world = bench.fake.world.borrow_mut();
+        world.reserved_again += 1;
+        *world.refusals.get_mut(&id(3)).unwrap() += 1;
+    };
+    bench.step("w1").await;
+    bench.waited().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("kept").await, (1, 2, 0));
+    again();
+    bench.job().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("kept").await, (1, 1, 0));
+    sql(
+        &bench.db,
+        "UPDATE usnm_controller.refill_refusals SET ended = 'kept'",
+    )
+    .await;
+    // The same reservation stays kept.
+    *bench
+        .fake
+        .world
+        .borrow_mut()
+        .refusals
+        .get_mut(&id(3))
+        .unwrap() += 1;
+    bench.waited().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("kept").await, (1, 2, 1));
+    again();
+    bench.job().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("kept").await, (1, 1, 0));
+}
+
+/// What the ledger keeps of a job that was given up is history once the host has no refusal of it.
+#[tokio::test]
+async fn pg_controller_a_job_given_up_before_goes_out_when_reserved_again() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.refuse = [3].into();
+        world.lasting = Some(REASON);
+    }
+    for _ in 0..3 {
+        bench.waited().await;
+        bench.step("w1").await;
+    }
+    assert_eq!(bench.refusals("given_up").await, (1, 3, 1));
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.given_up.clear();
+        world.refused.clear();
+        world.refuse.clear();
+        world.reserved_again += 1;
+    }
+    bench.job().await;
+    bench.step("w1").await;
+    assert_eq!(bench.refusals("given_up").await, (1, 3, 1));
     bench.all_done(1..=PAGES, "").await;
 }
 

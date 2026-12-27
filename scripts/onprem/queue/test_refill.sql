@@ -6,8 +6,8 @@ INSERT INTO usnm_controller.refill_plans(plan) VALUES ('p');
 INSERT INTO usnm_controller.refill_entries(plan, seq, entry) VALUES ('p', 1, '{}');
 INSERT INTO usnm_controller.refill_holds(plan) VALUES ('p');
 INSERT INTO usnm_controller.refill_slices(hold, pages) SELECT id, '{a}' FROM usnm_controller.refill_holds;
-INSERT INTO usnm_controller.refill_refusals(plan, job, reason, refused_at, next_try)
-  VALUES ('p', 'j', 'r', 't', now());
+INSERT INTO usnm_controller.refill_refusals(plan, job, reason, refused_at, stamp, next_try)
+  VALUES ('p', 'j', 'r', 't', 's', now());
 DO $$
 BEGIN
   BEGIN

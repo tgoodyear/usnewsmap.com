@@ -325,7 +325,7 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
 
 def refusal(root, job_id, stamp):
     """What the inventory says of the server's checks last refusing the job a workunit: when, and
-    for a reason that trying again can't change, that it lasts and what it is. Empty without one:
+    for a reason that trying again can't change, that it lasts, what it is and the `stamp`. Empty without one:
     the mark goes away when a submit takes the job, so it may be gone by the time it is read. One
     with another `stamp` than the job's record is of an earlier reservation under the same id."""
     path = root / "gate" / "refused" / f"{job_id}.json"
@@ -337,8 +337,8 @@ def refusal(root, job_id, stamp):
         return {}
     said = {"refused_at": refused["at"]}
     if refused.get("lasting") is True:
-        said.update(refused_lasting=True, refused_reason=refused["reason"])
-    if any(not isinstance(said.get(key, ""), str) for key in ("refused_at", "refused_reason")):
+        said.update(refused_lasting=True, refused_reason=refused["reason"], refused_stamp=stamp or "")
+    if any(not isinstance(said.get(key, ""), str) for key in ("refused_at", "refused_reason", "refused_stamp")):
         raise ValueError("invalid refused job")
     return said
 

@@ -38,6 +38,8 @@ pub struct Refusal {
     pub job: String,
     /// The host's time of it.
     pub at: String,
+    /// The host's reservation of the job. A page reserved again can get the same job id.
+    pub stamp: String,
     pub reason: String,
 }
 
@@ -317,6 +319,7 @@ pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Resul
     }
     let of = |part: fn(&Refusal) -> &String| found.iter().map(part).collect::<Vec<_>>();
     let (jobs, ats, reasons) = (of(|r| &r.job), of(|r| &r.at), of(|r| &r.reason));
+    let stamps = of(|r| &r.stamp);
     let new = db
         .transaction(async |t| {
             fenced(t, fence).await?;
@@ -332,24 +335,25 @@ pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Resul
                     &[&fence.plan, &jobs, &ats, &reasons],
                 )
                 .await?;
-            // The first wait is 15 minutes, and each one after four times the last, up to a day. The
-            // host refuses a job that it gave up no second time: a new refusal is of a page that was
-            // reserved again under the same id, which starts afresh.
+            // The first wait is 15 minutes, and each one after four times the last, up to a day. A
+            // page that was reserved again under the same id starts afresh, however its last
+            // reservation ended.
             t.execute(
                 "INSERT INTO usnm_controller.refill_refusals AS r
-                   (plan, job, refused_at, reason, next_try)
-                 SELECT DISTINCT ON (s.job) $1, s.job, s.at, s.reason,
+                   (plan, job, refused_at, reason, stamp, next_try)
+                 SELECT DISTINCT ON (s.job) $1, s.job, s.at, s.reason, s.stamp,
                    now() + interval '15 minutes'
-                 FROM unnest($2::text[], $3::text[], $4::text[]) AS s(job, at, reason)
+                 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
+                   AS s(job, at, reason, stamp)
                  ON CONFLICT (plan, job) DO UPDATE SET reason=EXCLUDED.reason,
-                   refused_at=EXCLUDED.refused_at, last_at=now(),
-                   tries=CASE WHEN r.ended = 'given_up' THEN 1 ELSE r.tries + 1 END,
-                   ended=nullif(r.ended, 'given_up'),
-                   next_try=now() + CASE WHEN r.ended = 'given_up' THEN interval '15 minutes'
+                   refused_at=EXCLUDED.refused_at, stamp=EXCLUDED.stamp, last_at=now(),
+                   tries=CASE WHEN r.stamp <> EXCLUDED.stamp THEN 1 ELSE r.tries + 1 END,
+                   ended=CASE WHEN r.stamp = EXCLUDED.stamp THEN r.ended END,
+                   next_try=now() + CASE WHEN r.stamp <> EXCLUDED.stamp THEN interval '15 minutes'
                      ELSE least(interval '15 minutes' * power(4, least(r.tries, 4)),
                        interval '1 day') END
                  WHERE r.refused_at <> EXCLUDED.refused_at",
-                &[&fence.plan, &jobs, &ats, &reasons],
+                &[&fence.plan, &jobs, &ats, &reasons, &stamps],
             )
             .await?;
             Ok(new)
@@ -369,7 +373,8 @@ pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Resul
 }
 
 /// Takes in the refusals that the inventory has. A job that the host no longer reports as refused
-/// starts afresh. Returns the jobs that the worker may not simply submit.
+/// starts afresh. Returns the jobs that the worker may not simply submit: a job that was given up
+/// and is not reported now is history, and its id may be of a new reservation.
 pub async fn refusals(
     db: &Db,
     fence: &Fence,
@@ -393,8 +398,8 @@ pub async fn refusals(
         .await?;
         Ok(t.query(
             "SELECT job, tries, ended IS NULL AND next_try <= now()
-             FROM usnm_controller.refill_refusals WHERE plan=$1",
-            &[&fence.plan],
+             FROM usnm_controller.refill_refusals WHERE plan=$1 AND job = ANY($2)",
+            &[&fence.plan, &lasting.reported],
         )
         .await?
         .iter()

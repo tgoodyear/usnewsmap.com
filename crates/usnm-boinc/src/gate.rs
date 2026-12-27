@@ -232,7 +232,7 @@ pub(crate) fn is_refused(root: &Path, record: &Record) -> anyhow::Result<bool> {
 
 /// Whether the checks refuse a workunit for `record`, for a caller that holds the root's lock.
 /// A refused job stays reserved, its reason is written down, stderr has it and stdout says
-/// `refused <id>`, and `refused-lasting <id> <when> <reason>` too for a reason that lasts. A job
+/// `refused <id>`, and `refused-lasting <id> <when> <stamp> <reason>` too for a reason that lasts. A job
 /// that passes drops an earlier refusal, unless it was given up. A page that is to go in a bundle
 /// (`bundled`) has its pairing checked with the whole bundle's ([`refuse_bundle`]).
 pub(crate) fn refuse(
@@ -349,7 +349,10 @@ fn set_aside(
     println!("refused {id}");
     // For the controller. An older one takes no notice of the line.
     if refused.lasting {
-        println!("refused-lasting {id} {} {}", refused.at, refused.reason);
+        println!(
+            "refused-lasting {id} {} {} {}",
+            refused.at, record.stamp, refused.reason
+        );
     }
     Ok(true)
 }

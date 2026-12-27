@@ -196,8 +196,8 @@ pub struct NotSent {
     pub refused: Vec<String>,
     /// `exact-only <job id>`: the host settled them as failed, for the tick to collect.
     pub settled: Vec<String>,
-    /// `refused-lasting <job id> <when> <reason>`: those of `refused` that the checks refuse
-    /// again. An older image has no such line.
+    /// `refused-lasting <job id> <when> <stamp> <reason>`: those of `refused` that the checks
+    /// refuse again. An older image has no such line.
     pub lasting: Vec<Refusal>,
     /// `given-up <job id>`: those of `refused` that the host settled as failed.
     pub given_up: Vec<String>,
@@ -230,10 +230,15 @@ impl NotSent {
             lasting: said
                 .lines()
                 .filter_map(|line| {
-                    let mut words = line.trim().strip_prefix("refused-lasting ")?.splitn(3, ' ');
+                    let mut words = line.trim().strip_prefix("refused-lasting ")?.splitn(4, ' ');
                     let mut next = || words.next().map(str::to_owned);
-                    let (job, at, reason) = (next()?, next()?, next()?);
-                    hex64(&job).then_some(Refusal { job, at, reason })
+                    let (job, at, stamp, reason) = (next()?, next()?, next()?, next()?);
+                    hex64(&job).then_some(Refusal {
+                        job,
+                        at,
+                        stamp,
+                        reason,
+                    })
                 })
                 .collect(),
             settled: of("exact-only "),
@@ -804,7 +809,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
         let [a, b, c] = ["a", "b", "c"].map(|x| x.repeat(64));
         let said = format!(
             "submitted {a}\nrefused {b}\nrefused something else\nexact-only {c}\n\
-             refused-lasting {b} 2026-12-26T01:00:00Z worker 9 is unknown\n\
+             refused-lasting {b} 2026-12-26T01:00:00Z s1 worker 9 is unknown\n\
              refused-lasting {b}\ngiven-up {b}\n"
         );
         let expected = NotSent {
@@ -812,6 +817,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
             lasting: vec![Refusal {
                 job: b.clone(),
                 at: "2026-12-26T01:00:00Z".into(),
+                stamp: "s1".into(),
                 reason: "worker 9 is unknown".into(),
             }],
             given_up: vec![b],
@@ -827,7 +833,9 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
         let row = |taken: usize| {
             let refused = asked.iter().filter(|id| **id != asked[taken]);
             let said: String = refused
-                .map(|id| format!("refused {id}\nrefused-lasting {id} now worker 9 is unknown\n"))
+                .map(|id| {
+                    format!("refused {id}\nrefused-lasting {id} now s1 worker 9 is unknown\n")
+                })
                 .collect();
             let (any, row) = NotSent::parse(&said).in_a_row(&asked);
             (any, row.len())
@@ -835,7 +843,8 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
         assert_eq!([0, 40, 99].map(row), [(true, 99), (true, 59), (true, 0)]);
         // One refused for a reason that can change, or settled by the host, is neither.
         let [a, b, c] = [0, 1, 2].map(|n| &asked[n]);
-        let said = format!("refused {a}\nrefused-lasting {a} now x\nrefused {b}\nexact-only {c}");
+        let said =
+            format!("refused {a}\nrefused-lasting {a} now s1 x\nrefused {b}\nexact-only {c}");
         let not_sent = NotSent::parse(&said);
         assert_eq!(not_sent.in_a_row(&asked[..3]), (false, vec![a]));
     }

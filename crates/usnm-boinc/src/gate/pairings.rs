@@ -165,11 +165,20 @@ pub struct Sent {
     /// Computers whose result of it was accepted.
     #[serde(default)]
     pub succeeded_on: BTreeSet<u64>,
+    /// BOINC still waits for a result of it, or for the check of one.
+    #[serde(default)]
+    pub unfinished: bool,
 }
 
 impl Sent {
     fn out(&self) -> bool {
         !self.failed && self.succeeded_on.is_empty()
+    }
+
+    /// Whether a result to come can count towards opening the pairing. That can be the second
+    /// result of a workunit that has an accepted one: it may be from another computer.
+    fn can_prove(&self) -> bool {
+        !self.failed && (self.succeeded_on.is_empty() || self.unfinished)
     }
 }
 
@@ -326,8 +335,8 @@ pub(super) fn closed(
             State::Trial if preview => "is not open and could send a first batch only".to_owned(),
             State::Trial if batch.contains_key(workunit) => continue,
             State::Trial if batch.len() >= FIRST_BATCH_TOTAL => {
-                // One still out can open it.
-                lasting = !batch.values().any(Sent::out);
+                // A result still to come can open it.
+                lasting = !batch.values().any(Sent::can_prove);
                 format!("did not open after a first batch of {FIRST_BATCH_TOTAL}")
             }
             State::Trial if batch.values().filter(|s| s.out()).count() >= FIRST_BATCH => {
@@ -339,6 +348,7 @@ pub(super) fn closed(
                     at: now(),
                     failed: false,
                     succeeded_on: BTreeSet::new(),
+                    unfinished: true,
                 };
                 entry.first_batch.insert(workunit.to_owned(), sent);
                 counted = true;
@@ -433,8 +443,8 @@ fn refused_sql(after: (i64, u64), made_from: i64) -> String {
     )
 }
 
-/// Whether each first-batch workunit is of no use as a proof, and `host:version` of its good
-/// results. A bundle returns a valid result even when its pages failed, and its stderr has a
+/// Whether each first-batch workunit is of no use as a proof, `host:version` of its good results,
+/// and whether a result is still to come or to be checked. A bundle returns a valid result even when its pages failed, and its stderr has a
 /// `page <id> failed: <why>` line for each (`bundle::work`): one with such a line is no proof.
 fn first_batch_sql(names: &[&String]) -> anyhow::Result<String> {
     ensure!(
@@ -451,7 +461,8 @@ fn first_batch_sql(names: &[&String]) -> anyhow::Result<String> {
         "SELECT w.name, w.error_mask<>0 OR MAX(CASE WHEN {good} AND {pages_failed} \
          THEN 1 ELSE 0 END)=1, COALESCE(GROUP_CONCAT(DISTINCT CASE \
          WHEN {good} AND NOT ({pages_failed}) \
-         THEN CONCAT(r.hostid,':',v.version_num) END),'') \
+         THEN CONCAT(r.hostid,':',v.version_num) END),''), \
+         COALESCE(MAX(r.server_state<>5 OR (r.outcome=1 AND r.validate_state IN (0,4))),0) \
          FROM workunit w LEFT JOIN result r ON r.workunitid=w.id \
          LEFT JOIN app_version v ON v.id=r.app_version_id \
          WHERE w.name IN ({}) GROUP BY w.id, w.name, w.error_mask",
@@ -464,11 +475,12 @@ struct Back {
     failed: bool,
     /// The computer and worker version of each accepted result.
     good: Vec<(u64, u32)>,
+    unfinished: bool,
 }
 
 fn back(line: &str) -> anyhow::Result<(String, Back)> {
     let columns: Vec<&str> = line.split('\t').collect();
-    let [name, failed, good] = columns[..] else {
+    let [name, failed, good, unfinished] = columns[..] else {
         anyhow::bail!("unexpected first-batch row");
     };
     let good = good
@@ -479,8 +491,12 @@ fn back(line: &str) -> anyhow::Result<(String, Back)> {
             Ok((host.parse()?, version.parse()?))
         })
         .collect::<anyhow::Result<_>>()?;
-    let failed = failed == "1";
-    Ok((name.to_owned(), Back { failed, good }))
+    let back = Back {
+        failed: failed == "1",
+        good,
+        unfinished: unfinished == "1",
+    };
+    Ok((name.to_owned(), back))
 }
 
 /// One result the worker refused.
@@ -595,6 +611,7 @@ where
                     return !sent.out() || now - sent.at < NEVER_MADE_SECS;
                 };
                 sent.failed |= back.failed;
+                sent.unfinished = back.unfinished;
                 let good = back.good.iter().filter(|(_, v)| *v == version);
                 sent.succeeded_on.extend(good.map(|(host, _)| *host));
                 true
@@ -781,16 +798,18 @@ mod tests {
         // Three good jobs from one computer do not open it, nor do ones from another version.
         let page = pairing(&new, "page");
         let one = |host: &str| -> String {
-            let rows = ids[..3].iter().map(|id| format!("usnm_{id}\t0\t{host}\n"));
+            let rows = ids[..3]
+                .iter()
+                .map(|id| format!("usnm_{id}\t0\t{host}\t0\n"));
             rows.collect()
         };
         assert!(see(&s, &one("7:106"), "").await.is_empty());
         assert!(see(&s, &one("8:110"), "").await.is_empty());
         // Nor one with a good result that BOINC failed or cancelled for good.
-        let failed = format!("usnm_{}\t1\t8:106\n", ids[4]);
+        let failed = format!("usnm_{}\t1\t8:106\t0\n", ids[4]);
         assert!(see(&s, &failed, "").await.is_empty());
         assert_eq!(state(&s, &page), Some(State::Trial));
-        let rows = one("7:106") + &format!("usnm_{}\t0\t8:106\n", ids[3]);
+        let rows = one("7:106") + &format!("usnm_{}\t0\t8:106\t0\n", ids[3]);
         let changed = see(&s, &rows, "").await;
         assert_eq!(changed.len(), 1);
         assert_eq!(state(&s, &page), Some(State::Open));
@@ -829,10 +848,35 @@ mod tests {
                 let why = one("usnm_x").unwrap();
                 assert!(why.reason.contains("did not open") && !why.lasting);
             }
-            see(&s, &format!("{name}\t1\t\n"), "").await;
+            see(&s, &format!("{name}\t1\t\t0\n"), "").await;
         }
         let why = one("usnm_x").unwrap();
         assert!(why.reason.contains("did not open") && why.lasting);
+    }
+
+    /// A workunit can have a second result out when its first is accepted.
+    #[tokio::test]
+    async fn a_first_batch_with_a_result_still_to_come_is_not_over() {
+        let (s, ids) = Server::new(&[1]);
+        let record = load(&s.root, &ids[0]).unwrap();
+        let one = |name: &str| closed(&s.root, &[&record], name, Some(106), false, false).unwrap();
+        let mut rows = String::new();
+        for n in 0..FIRST_BATCH_TOTAL {
+            assert_eq!(one(&format!("usnm_{n}")), None, "{n}");
+            let good = if n < OPEN_AFTER { "7:106" } else { "" };
+            let failed = u8::from(good.is_empty());
+            let unfinished = u8::from(n == 0);
+            rows += &format!("usnm_{n}\t{failed}\t{good}\t{unfinished}\n");
+            assert!(see(&s, &rows, "").await.is_empty());
+        }
+        assert!(!one("usnm_x").unwrap().lasting);
+        let over = rows.replace("\t1\n", "\t0\n");
+        assert!(see(&s, &over, "").await.is_empty());
+        assert!(one("usnm_x").unwrap().lasting);
+        // The late one is from a second computer, and opens it.
+        let late = over.replacen("7:106", "7:106,8:106", 1);
+        assert_eq!(see(&s, &late, "").await.len(), 1);
+        assert_eq!(one("usnm_x"), None);
     }
 
     #[tokio::test]
@@ -926,7 +970,7 @@ mod tests {
         // What the worker writes for a page that failed, which the query looks for.
         let work = include_str!("../bundle/work.rs");
         assert!(work.contains("\"page {} failed: {}\""));
-        let (_, back) = back("usnm_ocrb_x\t1\t").unwrap();
+        let (_, back) = back("usnm_ocrb_x\t1\t\t0").unwrap();
         assert!(back.failed && back.good.is_empty());
     }
 

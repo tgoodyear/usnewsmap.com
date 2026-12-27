@@ -77,6 +77,8 @@ struct Remote {
     #[serde(default)]
     refused_lasting: bool,
     refused_reason: Option<String>,
+    /// The reservation of the job that it refused.
+    refused_stamp: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -807,6 +809,7 @@ impl View<'_> {
                 lasting.found.push(Refusal {
                     job: job.clone(),
                     at: at.clone(),
+                    stamp: remote.refused_stamp.clone().unwrap_or_default(),
                     reason: remote.refused_reason.clone().unwrap_or_default(),
                 });
             }
@@ -1603,7 +1606,8 @@ mod tests {
         let state = State::default();
         let lasting = |more: Value| {
             let mut remote = json!({"stage": "reserved", "refused_at": "2026-12-25T01:00:00Z",
-                "refused_lasting": true, "refused_reason": "worker 9 is unknown"});
+                "refused_lasting": true, "refused_reason": "worker 9 is unknown",
+                "refused_stamp": "s1"});
             let more = more.as_object().unwrap().clone();
             remote.as_object_mut().unwrap().extend(more);
             remote
@@ -1624,6 +1628,7 @@ mod tests {
         let jobs: Vec<_> = lasting.found.iter().map(|r| r.job.clone()).collect();
         assert_eq!((jobs, &lasting.settled), (vec![id(1), id(2)], &vec![id(2)]));
         assert_eq!(lasting.found[0].reason, "worker 9 is unknown");
+        assert_eq!(lasting.found[0].stamp, "s1");
         // The host has settled job 2 as failed: the tick collects it, and it is not sent again.
         let mut claims = Claims::default();
         for n in 1..=3 {
