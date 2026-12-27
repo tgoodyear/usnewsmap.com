@@ -454,6 +454,23 @@ class HeldArchive(unittest.TestCase):
                 self.assertIn(message, done.stderr)
                 self.assertEqual(self.log(), [])
 
+    def test_alongside_leaves_an_unfinished_batch_of_failed_pages_to_a_paused_run(self):
+        batch = self.root / "archive/batches/0001"
+        (batch / "receipts").mkdir(parents=True)
+        (batch / "manifest.json").write_text(json.dumps({"pages": [{"page": "a"}, {"page": "b", "failed": True}]}))
+        for dispatched in (False, True):
+            with self.subTest(dispatched=dispatched):
+                if dispatched:
+                    (batch / "receipts/dispatch.json").write_text("{}")
+                (self.root / "log").write_text("")
+                done = self.run_archive("--alongside")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("batch 0001 has failed pages and is not finished", done.stderr)
+                self.assertEqual(self.order(), [])
+        (batch / "receipts/bridge.json").write_text("{}")
+        done = self.run_archive("--alongside", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_short_pause_goes_on_without_a_pre_copy_that_fails(self):
         done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1", FAKE_PRE_COPY_FAILS="1")
         self.assertEqual(done.returncode, 0, done.stderr)

@@ -1538,8 +1538,9 @@ class FailedTests(DispatchFixture):
         self.assertFalse(self.jobs_in_container() & {job_id(8), job_id(15), job_id(150)})
         self.assertEqual(self.state_now()["published"], 1)
 
-    def put_retry(self, number, intent=False):
-        self.container.put(f"dispatch/retries/{job_id(number)}{'.intent' if intent else ''}.json", b"{}", time.time())
+    def put_retry(self, number, intent=False, modified=None):
+        self.container.put(f"dispatch/retries/{job_id(number)}{'.intent' if intent else ''}.json", b"{}",
+                           modified or time.time())
 
     def test_a_page_the_retry_step_has_begun_with_stays(self):
         def failed():
@@ -1558,6 +1559,16 @@ class FailedTests(DispatchFixture):
         self.assertEqual(failed(), 0)
         self.assertEqual(run(self.argv())[0], 0)
 
+    def test_a_retry_of_an_earlier_run_under_the_same_job_id_does_not_count(self):
+        exported = archive.reserved_at(journal(8, page_key(8), "failed")["stamp"])
+        for modified, eligible in ((exported - 60, 2), (exported, 1), (exported + 60, 1)):
+            self.put_retry(8, modified=modified)
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, eligible))
+        retries = (frozenset(), {job_id(8): exported - 60})
+        self.assertTrue(archive.retry_under_way([job_id(8)], "no time", retries))
+        self.assertTrue(archive.retry_under_way([job_id(8)], None, retries))
+
     def test_a_request_beside_an_earlier_job_of_the_chain_keeps_the_page(self):
         self.container.put(f"dispatch/jobs/{job_id(15)}/superseding/letter.json", b"{}", time.time())
         code, summary, _ = run(self.argv("--include-failed"))
@@ -1570,7 +1581,42 @@ class FailedTests(DispatchFixture):
         before = self.snapshot()
         code, _, errors = self.apply("--include-failed")
         self.assertEqual(code, 1)
-        self.assertIn("were retried since it was planned", errors[-1]["error"])
+        self.assertIn("were retried or superseded since it was planned", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_a_stopped_batch_is_not_resumed_over_an_operators_request(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        path, now = self.state_dir / "state.json", time.time()
+        saved = path.read_text()
+        state = json.loads(saved)
+
+        def refused():
+            before = self.snapshot()
+            code, _, errors = self.apply("--include-failed")
+            self.assertEqual(code, 1)
+            self.assertIn("were retried or superseded since it was planned", errors[-1]["error"])
+            self.assertEqual(before, self.snapshot())
+
+        for change in ({"deadline_retries": {job_id(8): int(now)}},
+                       {"claims": {**state["claims"], page_key(8): {**claim(8), "supersedes": {"job": job_id(8)}}}}):
+            path.write_text(json.dumps({**state, **change}))
+            refused()
+        path.write_text(saved)
+        for root in ("superseding", "deadline-retry"):
+            name = f"dispatch/jobs/{job_id(15)}/{root}/request.json"
+            self.container.put(name, b"{}", now)
+            refused()
+            del self.container.blobs[name]
+        self.assertEqual(self.apply("--include-failed")[0], 0)
+
+    def test_a_stopped_batch_is_not_resumed_with_a_short_pause(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        before = self.snapshot()
+        code, _, errors = self.apply("--short-pause")
+        self.assertEqual(code, 1)
+        self.assertIn("--short-pause can't resume it", errors[-1]["error"])
         self.assertEqual(before, self.snapshot())
 
     def test_a_stopped_batch_is_not_resumed_beside_an_older_controller(self):

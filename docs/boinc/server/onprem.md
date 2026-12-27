@@ -364,6 +364,10 @@ review naming it. `--out-url` is required (the published-ALTO check is never ski
 Storage the check lists the names that start `alto/<doc id>.`; a local store lists a directory,
 so there it lists `alto/` and filters.
 
+**Not beside an archive.** The step stops while a history archive holds the controller's lock, or a
+plan's (#2725). Run it again when the archive has ended. After an archive that was killed, that can
+take up to five minutes. The `deadline-retry` step does the same.
+
 **Dry run.** `RETRY_DRY_RUN=1` (`--dry-run`) runs everything above and the checks
 `retry::prepare` makes under the native lease, without reserving: a queue-fed parent's claim is
 conclusively `dead_lettered`, the page's batch and title are still published, and the parent's

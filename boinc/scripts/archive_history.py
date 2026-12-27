@@ -76,6 +76,7 @@ import collections
 import concurrent.futures
 import contextlib
 import ctypes
+import datetime
 import email.utils
 import fcntl
 import hashlib
@@ -846,38 +847,67 @@ def list_retries(container):
     """The jobs the controller's retry step (`usnm-boinc controller-retry`) has worked on, as
     (begun, retried). It writes dispatch/retries/<parent>.intent.json before it reserves the child
     and dispatch/retries/<parent>.json once the child is exported: `begun` has only the first, so
-    its child may exist nowhere else yet."""
-    intents, retried = set(), set()
+    its child may exist nowhere else yet. `retried` is job -> when its index was written: the index
+    is never removed. On the BOINC host the listing waits for a retry that is running, and none
+    starts while the archive has the controller's lock (onprem-step.sh)."""
+    intents, retried = set(), {}
     for entry in container.list(RETRIES_ROOT):
         if match := RETRY_BLOB.fullmatch(entry["name"] or ""):
-            (intents if match[2] else retried).add(match[1])
-    return frozenset(intents - retried), frozenset(retried)
+            if match[2]:
+                intents.add(match[1])
+            else:
+                retried[match[1]] = modified_at(entry)
+    return frozenset(intents - retried.keys()), retried
 
 
-def retry_under_way(jobs, retries):
+def reserved_at(stamp):
+    """When a journal's job was exported, from its `stamp`, or None."""
+    try:
+        return datetime.datetime.strptime(stamp, "%Y%m%dT%H%M%S%fZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def retry_under_way(jobs, stamp, retries):
     """Whether a chain of failed jobs has a retry the journals don't show: one begun for any of its
-    jobs, or a finished one of its last job, whose child would be the chain's end."""
+    jobs, or a finished one of its last job, whose child would be the chain's end. An index written
+    before the last job was exported (`stamp`) is about an earlier run under the same job id; one
+    whose time or stamp can't be read counts."""
     begun, retried = retries
-    return not begun.isdisjoint(jobs) or jobs[-1] in retried
+    if not begun.isdisjoint(jobs):
+        return True
+    if jobs[-1] not in retried:
+        return False
+    written, exported = retried[jobs[-1]], reserved_at(stamp)
+    # The listing's times are in whole seconds.
+    return written is None or exported is None or written >= int(exported)
 
 
-def failed_for_good(state, page, chain, retried, retries):
+def asked_again(state, page, jobs, stamp, requested, retries):
+    """Whether an operator asked for a failed page's job to run again: `supersedes` on its claim,
+    a deadline retry in the state, a request beside a record (retry_requested) or the retry step."""
+    claim = state.get("claims", {}).get(page)
+    return bool((isinstance(claim, dict) and claim.get("supersedes")) or not requested.isdisjoint(jobs)
+                or any(job in state.get("deadline_retries", {}) for job in jobs)
+                or retry_under_way(jobs, stamp, retries))
+
+
+def failed_for_good(state, page, chain, requested, retries):
     """Why a chain that ends `failed` can't be archived yet, or None (#2725). The controller
     records a job in `dead_lettered` only once its queue message was ended, so nothing of the
     page is still to be done unless an operator asked for a retry."""
     jobs = [record["job"]["id"] for record in chain]
-    claim = state.get("claims", {}).get(page)
     if jobs[-1] not in state.get("dead_lettered", {}):
         return "failed_not_dead_lettered"
-    if (isinstance(claim, dict) and claim.get("supersedes")) or not retried.isdisjoint(jobs) \
-            or any(job in state.get("deadline_retries", {}) for job in jobs) or retry_under_way(jobs, retries):
+    if asked_again(state, page, jobs, chain[-1].get("stamp"), requested, retries):
         return "failed_retried_or_superseded"
     return None
 
 
 def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_held=False,
            include_failed=False, failed_min_age_hours=DEFAULT_FAILED_MIN_AGE_HOURS,
-           others=frozenset(), passed=frozenset(), retries=(frozenset(), frozenset())):
+           others=frozenset(), passed=frozenset(), retries=(frozenset(), {})):
     """The oldest fully published pages, up to `pages`, as (chosen, summary). A page qualifies
     when every journal it has forms one retry chain that ends `published`, the last write of
     that journal is at least min_age_hours old, and the controller's state agrees: a page of
@@ -895,7 +925,7 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     claim in state.json, which the batch moves out, changes at the next tick."""
     queue = config.get("source") == "queue"
     kept = kept_result(blobs) if include_held else set()
-    retried = retry_requested(blobs) if include_failed else set()
+    requested = retry_requested(blobs) if include_failed else set()
     claims, selected = state.get("claims", {}), state.get("selected", {})
     pending = frozenset(state.get("refill_worker_pending", ()))
     # A fixed plan's configured pages are allocated whether or not they are selected yet.
@@ -936,7 +966,7 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
             # Only its own plan's state says whether the job was dead-lettered.
             skip("failed_for_another_plan")
             continue
-        if failed and (reason := failed_for_good(state, page, chain, retried, retries)):
+        if failed and (reason := failed_for_good(state, page, chain, requested, retries)):
             skip(reason)
             continue
         blob = blobs[f"dispatch/jobs/{current['job']['id']}/record.json"]
@@ -1737,11 +1767,15 @@ def dispatch(args):
                                  "reconcile before resuming")
             failed = [page for page in manifest["pages"] if page.get("failed")]
             if failed:
+                require(not args.short_pause, f"batch {batch.name} has failed pages, so --short-pause can't resume "
+                                              "it: keep the controller paused until its bridge step has ended")
                 # The controller may have run since it was planned.
-                retries = list_retries(container)
-                begun = sorted(page["page"] for page in failed if retry_under_way(page["jobs"], retries))
-                require(not begun, f"{len(begun)} of batch {batch.name}'s failed pages were retried since it was "
-                                   f"planned (first: {begun[0] if begun else ''}); reconcile before resuming")
+                requested, retries = retry_requested(list_job_blobs(container)), list_retries(container)
+                again = sorted(page["page"] for page in failed
+                               if asked_again(state, page["page"], page["jobs"], page["stamp"], requested, retries))
+                require(not again, f"{len(again)} of batch {batch.name}'s failed pages were retried or superseded "
+                                   f"since it was planned (first: {again[0] if again else ''}); reconcile before "
+                                   "resuming")
             progress(f"resuming batch {batch.name}")
         else:
             manifest, summary = plan_batch(scheduler, config, state, container, now, args)

@@ -14,6 +14,7 @@ import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 import importlib.util
@@ -333,6 +334,57 @@ class StepTests(unittest.TestCase):
         done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("expired while waiting", done.stderr)
+
+    def fake_podman(self):
+        """The hand-off settings and a podman that only leaves a file; returns that file."""
+        url = "https://example.blob.core.windows.net/boinc-handoff"
+        (self.root / "handoff.env").write_text("".join(f"{k}={v}\n" for k, v in {
+            "HANDOFF_URL": url, "COSMOS_ENDPOINT": "https://c.documents.azure.com:443/",
+            "CURATED_URL": "https://l.blob.core.windows.net/curated",
+            "REFERENCE_URL": "https://l.blob.core.windows.net/reference",
+            "OUT_URL": "https://e.blob.core.windows.net/ocr-out", "QUEUE_URL": "https://e.queue.core.windows.net",
+            "IDENTITY_ENDPOINT": "http://localhost:1/t", "IMDS_ENDPOINT": "http://localhost:1"}.items()))
+        binaries, ran = self.root / "bin", self.root / "ran"
+        binaries.mkdir()
+        (binaries / "podman").write_text(f"#!/bin/sh\ntouch {ran}\nexit 0\n")
+        (binaries / "podman").chmod(0o755)
+        path = mock.patch.dict(os.environ, {"PATH": f"{binaries}:{os.environ['PATH']}"})
+        path.start()
+        self.addCleanup(path.stop)
+        return url, ran
+
+    def test_an_operators_retry_waits_for_the_archive_to_end(self):
+        url, ran = self.fake_podman()
+        retry = ("deadline-retry", f"EXPECTED_HANDOFF_URL={url}", "SUPERSEDES_FAILED_JOB=" + "a" * 64)
+        for plan in (None, "plan-a"):
+            with self.subTest(plan=plan):
+                held = lock.acquire(self.state, "archive-main-1", "h", 1, plan=plan)
+                done = self.step(*retry)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("a history archive holds the controller lock", done.stderr)
+                self.assertFalse(ran.exists())
+                lock.release(self.state, "archive-main-1", held["generation"], plan=plan)
+        lock.acquire(self.state, "main-1", "h", 1)  # a tick doesn't stop it
+        done = self.step(*retry)
+        self.assertNotIn("a history archive", done.stderr)
+        self.assertTrue(ran.exists(), done.stderr)
+
+    def test_the_archive_lists_retries_after_a_running_step(self):
+        (self.state / "dispatch/retries").mkdir(parents=True, mode=0o700)
+        name = f"dispatch/retries/{'a' * 64}.intent.json"
+        found = []
+        with open(self.root / "usnm-boinc-handoff.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            listing = threading.Thread(
+                target=lambda: found.append(self.step("archive-list", "ARCHIVE_PREFIX=dispatch/retries/")))
+            listing.start()
+            other = self.step("archive-list", "ARCHIVE_PREFIX=dispatch/jobs/")  # doesn't wait
+            self.assertEqual(other.returncode, 0, other.stderr)
+            self.assertEqual(found, [])
+            (self.state / name).write_text("{}")
+        listing.join(timeout=30)
+        self.assertEqual(found[0].returncode, 0, found[0].stderr)
+        self.assertEqual([entry["name"] for entry in json.loads(found[0].stdout)["entries"]], [name])
 
     def test_deadline_retry_is_not_fenced(self):
         done = self.step("deadline-retry", "LOCK_HOLDER=a", "LOCK_GENERATION=1")

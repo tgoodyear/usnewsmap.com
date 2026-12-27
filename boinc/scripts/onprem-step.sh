@@ -416,6 +416,14 @@ case $TARGET:$STEP in
       archive-write) [ ${#archive_args[@]} -ge 2 ] || die "--step archive-write needs ARCHIVE_OBJECT" ;;
     esac
     $WHAT_IF && { echo "would run $ARCHIVE_TOOL $archive_name on $HANDOFF_LOCK_ROOT"; exit 0; }
+    if [ "$STEP" = archive-list ] && [[ " ${archive_args[*]} " == *" --prefix dispatch/retries/"* ]]; then
+      # An operator's retry holds the hand-off lock while it works, and none starts once an archive
+      # has the controller's lock (below). So the archive, which has it, sees every retry's files (#2725).
+      exec 9> "$RUN_DIR/usnm-boinc-handoff.lock"
+      list_wait=$((${WAIT_MINS:-2} * 60 - 10))
+      [ "$list_wait" -ge 0 ] || list_wait=0
+      flock -s -w "$list_wait" 9 || die "a step still holds the hand-off lock; dispatch/retries/ not listed"
+    fi
     case $STEP in
       archive-list | archive-read | archive-read-many)
         exec python3 "$ARCHIVE_TOOL" --root "$HANDOFF_LOCK_ROOT" "$archive_name" ${archive_args[@]+"${archive_args[@]}"} ;;
@@ -1201,6 +1209,13 @@ if [ -n "${fence_holder:-}" ]; then
   python3 "$LOCK_TOOL" --root "$HANDOFF_LOCK_ROOT" ${fence_plan[@]+"${fence_plan[@]}"} fence --holder "$fence_holder" \
     --generation "$fence_generation" > /dev/null || die "the controller lock expired while waiting for the step lock; $STEP not run"
 fi
+# With the hand-off lock in hand: an archive that takes the controller's lock after this waits for
+# this step to end before it looks for retries (archive-list, above).
+case $TARGET:$STEP in
+  handoff:retry | handoff:deadline-retry)
+    [ ! -d "$HANDOFF_LOCK_ROOT" ] || python3 "$LOCK_TOOL" --root "$HANDOFF_LOCK_ROOT" archive-free > /dev/null ||
+      die "a history archive holds the controller lock; run $STEP again when it has ended" ;;
+esac
 if [ -n "$held_stdin" ]; then
   # Still holding the step lock (fd 9): the write, then out.
   rc=0

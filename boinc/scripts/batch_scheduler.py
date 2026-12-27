@@ -4973,8 +4973,9 @@ def archived_published_run(archive, job_id):
 
 def archived_run_of(archive, job_id):
     """The archive batch that holds a run of `job_id` that is over, and how it ended, as (batch,
-    "published" or "failed"), or None (#2340 follow-up, #2725). The latest batch counts: a job can
-    run again under the same id once BOINC has purged its workunit.
+    "published" or "failed"), or None (#2340 follow-up, #2725). Only the latest batch with the job
+    counts: a job can run again under the same id once BOINC has purged its workunit, so an
+    earlier batch says nothing about a later run whose own batch isn't proven.
 
     The history archive (archive_history.py, held-archive.sh) takes a published page's journal
     and spool out of the hand-off, and its bridge journal and spool out of the BOINC host. It
@@ -4991,21 +4992,21 @@ def archived_run_of(archive, job_id):
     if archive is None or not ID.fullmatch(job_id):
         return None
     try:
-        for path in sorted(archive.glob(f"batches/[0-9]*/handoff/dispatch/jobs/{job_id}/record.json"),
-                           reverse=True):
-            batch = path.parents[4]
-            if path.is_symlink() or path.stat().st_size > 131072:  # read_journal_cache's journal limit
-                continue
-            record = json.loads(path.read_text())
-            if not (isinstance(record, dict) and record.get("stage") in ("published", "failed")
-                    and isinstance(record.get("job"), dict) and record["job"].get("id") == job_id):
-                continue
-            manifest = hashlib.sha256((batch / "manifest.json").read_bytes()).hexdigest()
-            receipts = [json.loads((batch / "receipts" / name).read_text())
-                        for name in ("dispatch.json", "bridge.json")]
-            if all(isinstance(receipt, dict) and receipt.get("complete") is True
-                   and receipt.get("manifest_sha256") == manifest for receipt in receipts):
-                return batch.name, record["stage"]
+        path = max(archive.glob(f"batches/[0-9]*/handoff/dispatch/jobs/{job_id}/record.json"),
+                   key=lambda found: int(found.parents[4].name), default=None)
+        if path is None or path.is_symlink() or path.stat().st_size > 131072:  # read_journal_cache's journal limit
+            return None
+        batch = path.parents[4]
+        record = json.loads(path.read_text())
+        if not (isinstance(record, dict) and record.get("stage") in ("published", "failed")
+                and isinstance(record.get("job"), dict) and record["job"].get("id") == job_id):
+            return None
+        manifest = hashlib.sha256((batch / "manifest.json").read_bytes()).hexdigest()
+        receipts = [json.loads((batch / "receipts" / name).read_text())
+                    for name in ("dispatch.json", "bridge.json")]
+        if all(isinstance(receipt, dict) and receipt.get("complete") is True
+               and receipt.get("manifest_sha256") == manifest for receipt in receipts):
+            return batch.name, record["stage"]
     except (OSError, ValueError):
         return None
     return None

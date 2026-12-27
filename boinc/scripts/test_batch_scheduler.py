@@ -1209,8 +1209,8 @@ class SchedulerTests(unittest.TestCase):
         def write(number, stage):
             run = archive / "batches" / number
             journal = run / "handoff" / "dispatch" / "jobs" / job_id / "record.json"
-            journal.parent.mkdir(parents=True)
-            (run / "receipts").mkdir()
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            (run / "receipts").mkdir(exist_ok=True)
             (run / "manifest.json").write_text(json.dumps({"plan": "batch-test", "pages": 1}))
             digest = hashlib.sha256((run / "manifest.json").read_bytes()).hexdigest()
             journal.write_text(json.dumps(record(page, 1, stage)))
@@ -1257,9 +1257,19 @@ class SchedulerTests(unittest.TestCase):
         write("0583", "failed")
         self.assertEqual(batch.archived_run_of(archive, job_id), ("0583", "failed"))
         self.assertIsNone(batch.archived_published_run(archive, job_id))
-        # A batch whose bridge step hasn't ended doesn't count yet.
-        write("0584", "published")
-        (archive / "batches/0584/receipts/bridge.json").unlink()
+        # Nothing is known while the latest batch isn't proven, whatever an earlier one holds.
+        for name in ("bridge.json", "dispatch.json"):
+            write("0584", "published")
+            receipt = archive / "batches/0584/receipts" / name
+            saved = json.loads(receipt.read_text())
+            for text in (json.dumps({**saved, "complete": False}),
+                         json.dumps({**saved, "manifest_sha256": "0" * 64}), None):
+                with self.subTest(receipt=name, text=text):
+                    receipt.unlink() if text is None else receipt.write_text(text)
+                    self.assertIsNone(batch.archived_run_of(archive, job_id))
+                    self.assertIsNone(batch.archived_published_run(archive, job_id))
+        write("0584", "reserved")
+        self.assertIsNone(batch.archived_run_of(archive, job_id))
 
     def test_foreign_assimilated_backlog_blocks_recovered_submissions(self):
         own = [record(self.config["pages"][0]["page"], 1), record(self.config["pages"][1]["page"], 2)]

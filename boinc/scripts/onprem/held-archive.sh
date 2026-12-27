@@ -920,6 +920,18 @@ finish_batch() {
     { rm -f "$to"; die "batch $1's closing checks failed; the next run does them again before anything else"; }
   rm -f "$to"
 }
+# A batch of --include-failed pages an earlier run left between its steps: the controller has to stay
+# paused until its bridge step has ended, whatever this run's own flags are (#2725).
+if $ALONGSIDE; then
+  for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do
+    [ -f "$dir/manifest.json" ] && [ ! -f "$dir/receipts/bridge.json" ] || continue
+    has_failed=$(python3 -c 'import json, sys
+print(any(page.get("failed") for page in json.load(open(sys.argv[1])).get("pages") or []))' "$dir/manifest.json") ||
+      die "cannot read the manifest of batch $(basename "$dir")"
+    [ "$has_failed" = False ] ||
+      die "batch $(basename "$dir") has failed pages and is not finished: run once without --alongside first"
+  done
+fi
 # A batch an earlier run left at that point. Any run finishes it, with or without the flag:
 # the next batch can't start before it. Without --alongside the dispatch step does so itself.
 if $ALONGSIDE; then
