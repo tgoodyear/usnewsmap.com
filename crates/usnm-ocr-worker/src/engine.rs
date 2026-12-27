@@ -236,6 +236,13 @@ impl EngineFailure {
                     _ => None,
                 };
             }
+            if let Some(killed) = cause.downcast_ref::<KilledForMemory>() {
+                let how = Self::from_error(&killed.source);
+                return Some(Self {
+                    class: "memory".to_owned(),
+                    ..how.unwrap_or_else(|| Self::of_class("memory"))
+                });
+            }
             match cause.downcast_ref::<EngineError>() {
                 Some(EngineError::Failed(inner)) => Self::from_error(inner),
                 _ => None,
@@ -326,6 +333,15 @@ fn one_line(s: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The engine's kill, `source`, when the kernel's own count says it was for memory.
+#[derive(Debug, thiserror::Error)]
+#[error("tesseract was killed for memory ({whose})")]
+pub struct KilledForMemory {
+    /// Whose memory ran out.
+    pub whose: &'static str,
+    pub source: anyhow::Error,
 }
 
 /// A failed read's status and error kind as 13 §13.4.6 names them, for
@@ -772,6 +788,19 @@ mod tests {
         assert_eq!(of(&timeout), EngineFailure::of_class("timeout"));
         let oom = ReadFailed::error("failed", "engine_oom", "ran out of memory".into());
         assert_eq!(of(&oom), EngineFailure::of_class("memory"));
+        // A kill known to be for memory keeps the signal and the engine's last words.
+        let killed = anyhow::Error::new(KilledForMemory {
+            whose: "the machine",
+            source: EngineError::Failed(exited(9, "reading page\n")).into(),
+        });
+        assert_eq!(
+            of(&killed),
+            EngineFailure {
+                signal: Some(9),
+                stderr_tail: Some("reading page".into()),
+                ..EngineFailure::of_class("memory")
+            }
+        );
         // Found under the worker's context, and inside an EngineError::Failed.
         let failed = EngineError::Failed(exited(2 << 8, ""));
         let wrapped = anyhow::Error::new(failed).context("reading the page");

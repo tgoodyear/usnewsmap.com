@@ -50,23 +50,32 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     );
     // Before the scan is read and the engine started: if the VM can't hold the task, the client
     // retries it later (#1934).
-    if !crate::memgate::gate(&work, job.engine.kind)? {
+    let memory = crate::memgate::Memory::system(&work, job.engine.kind);
+    if !memory.gate()? {
         return Ok(());
     }
-    let image = read(&work.join("page"), boinc::MAX_SCAN)?;
-    ensure!(
-        image.len() as u64 == job.scan.bytes && boinc::sha256(&image) == job.scan.sha256,
-        "input scan checksum mismatch"
-    );
-    check_complete(&image)?;
-    check_models(&job.engine)?;
-    let engine = tesseract(&job.engine).await?;
-    check_route(&engine, &job)?;
-    let (result, text, alto) = if job.lines.is_some() {
-        crate::lines::ocr_lines(&engine, &job, &image).await?
-    } else {
-        ocr_page(&engine, &job, &work.join("page")).await?
+    let page = work.join("page");
+    let reading = async {
+        let image = read(&page, boinc::MAX_SCAN)?;
+        ensure!(
+            image.len() as u64 == job.scan.bytes && boinc::sha256(&image) == job.scan.sha256,
+            "input scan checksum mismatch"
+        );
+        check_complete(&image)?;
+        check_models(&job.engine)?;
+        let engine = tesseract(&job.engine).await?;
+        check_route(&engine, &job)?;
+        if job.lines.is_some() {
+            crate::lines::ocr_lines(&engine, &job, &image).await
+        } else {
+            ocr_page(&engine, &job, &page).await
+        }
     };
+    // Killed for the VM's memory: the client retries it later (#2732).
+    let Some(read) = memory.read(&job.id, reading).await? else {
+        return Ok(());
+    };
+    let (result, text, alto) = read?;
     atomic(&work.join("text.txt"), text.as_bytes())?;
     atomic(&work.join("layout.xml"), &alto)?;
     atomic(

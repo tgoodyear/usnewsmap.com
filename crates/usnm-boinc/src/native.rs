@@ -5,7 +5,7 @@
 //! read and a stop reaches everything at once:
 //!
 //! - [`run_slot`], which the client starts, checks the build and the unit, keeps the channel,
-//!   and writes `boinc_finish_called` when the unit is done.
+//!   and writes `boinc_finish_called` when the unit is done (not when it asked for a retry).
 //! - [`run_unit`], in its own process group, is `usnm-boinc work`: the same [`crate::worker`]
 //!   code, so a page, a bundle and a gold unit read and write what they do in the container.
 //! - [`exec_engine`] is what `tesseract` resolves to in the unit. It sets the limits the
@@ -834,12 +834,22 @@ pub fn run_slot(work: &Path) -> anyhow::Result<()> {
         Ended::Finished => {
             let _ = std::fs::remove_dir_all(work.join(ENGINE_DIR));
             let _ = std::fs::remove_dir_all(&tmp);
-            let finish = work.join(FINISH_FILE);
-            write_atomic(&finish, b"0\n")
-                .with_context(|| format!("writing {}", finish.display()))?;
+            finish(&work)?;
         }
     }
     Ok(())
+}
+
+/// Tells the client the task is done, unless the unit asked it to run the task again later
+/// ([`crate::memgate`]). The client never deletes a finish file: one left by a postponed task
+/// makes it abort the task five minutes after the restart (#2732).
+fn finish(work: &Path) -> anyhow::Result<()> {
+    if work.join(crate::memgate::TEMPORARY_EXIT_FILE).exists() {
+        eprintln!("the unit asked for a retry later: not marking the task as finished");
+        return Ok(());
+    }
+    let finish = work.join(FINISH_FILE);
+    write_atomic(&finish, b"0\n").with_context(|| format!("writing {}", finish.display()))
 }
 
 /// The unit, in the child [`run_slot`] starts: what `usnm-boinc work` does in the container.
