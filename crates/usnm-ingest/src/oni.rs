@@ -213,8 +213,16 @@ pub fn batch_issues(xml: &str) -> anyhow::Result<BatchIssues> {
                 }
             }
             Event::Eof => {
-                if let (true, Some(first)) = (issues.dated.is_empty(), issues.undated.first()) {
-                    anyhow::bail!("no issue has a valid date; the first is `{}`", first.date);
+                if issues.dated.is_empty() {
+                    match issues.undated.first() {
+                        Some(first) => {
+                            anyhow::bail!(
+                                "no issue has a valid date; the first is `{}`",
+                                first.date
+                            )
+                        }
+                        None => anyhow::bail!("BATCH.xml lists no issues"),
+                    }
                 }
                 return Ok(issues);
             }
@@ -1935,6 +1943,13 @@ mod tests {
         let xml = r#"<batch><issue lccn="sn84035968" issueDate="8 Oct 1861" editionOrder="1">./a/b.xml</issue></batch>"#;
         let error = batch_issues(xml).unwrap_err();
         assert!(format!("{error:#}").contains("8 Oct 1861"));
+        for xml in [
+            "<batch/>",
+            r#"<batch><paper issueDate="1861-10-08"/></batch>"#,
+        ] {
+            let error = batch_issues(xml).unwrap_err();
+            assert!(format!("{error:#}").contains("lists no issues"));
+        }
     }
 
     #[tokio::test]
