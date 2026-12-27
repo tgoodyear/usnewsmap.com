@@ -336,8 +336,8 @@ fi
 # the end so the controller sees it.
 # EXPORT_TOGETHER=1 (#2387), for queue-fed pages (HANDOFF_CLAIMS=1): one export run takes all
 # the pages first, each with its own batch (usnm-boinc export --page-batches). Every run loads
-# the ledger under the ocr-sync lock, about 2 s of a batch's 3.6 s, and requested pages come
-# about 2.5 to a batch. One bad page fails that whole run, so if it fails each batch is then
+# the whole ledger, about 2 s of a batch's 3.6 s, and requested pages come about 2.5 to a
+# batch. One bad page fails that whole run, so if it fails each batch is then
 # exported on its own, as without EXPORT_TOGETHER. The failed run reserved nothing (it checks
 # every page's ledger row before it marks one job reserved), and a batch's own run builds the
 # same job ids again.
