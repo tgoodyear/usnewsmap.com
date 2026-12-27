@@ -1082,6 +1082,16 @@ step_timeout=$((WAIT_MINS * 60))
 [ "$lock_wait" -lt "$step_timeout" ] || die "lock wait must be shorter than --wait-mins"
 lock_file=usnm-boinc-step.lock
 plan_lock=""
+# An operator's step for a failed job: a retry, or a letter that supersedes it. A history archive
+# may be taking that job's files out (#2725).
+operator_retry=false
+case $TARGET:$STEP in
+  handoff:retry | handoff:deadline-retry) operator_retry=true ;;
+  handoff:dead-letter)
+    for v in ${VARS[@]+"${VARS[@]}"}; do
+      case $v in SUPERSEDES_FAILED_JOB=?*) operator_retry=true ;; esac
+    done ;;
+esac
 case $TARGET:$STEP in
   bridge:quality-stage) lock_file=usnm-boinc-stage.lock ;;
   handoff:* | bridge:spool-out | bridge:batch-inventory)
@@ -1098,7 +1108,9 @@ case $TARGET:$STEP in
       for v in ${VARS[@]+"${VARS[@]}"}; do
         case $v in HANDOFF_BATCH=psu_?*) plan_lock="" ;; esac
       done
-    fi ;;
+    fi
+    # The archive waits for the hand-off lock before it looks for these (#2725).
+    ! $operator_retry || plan_lock="" ;;
 esac
 lock_started=$SECONDS
 # Who holds a lock, for the failure text: the sidecar files handoff_lock.py note-holder writes.
@@ -1211,11 +1223,10 @@ if [ -n "${fence_holder:-}" ]; then
 fi
 # With the hand-off lock in hand: an archive that takes the controller's lock after this waits for
 # this step to end before it looks for retries (archive-list, above).
-case $TARGET:$STEP in
-  handoff:retry | handoff:deadline-retry)
-    [ ! -d "$HANDOFF_LOCK_ROOT" ] || python3 "$LOCK_TOOL" --root "$HANDOFF_LOCK_ROOT" archive-free > /dev/null ||
-      die "a history archive holds the controller lock; run $STEP again when it has ended" ;;
-esac
+if $operator_retry && [ -d "$HANDOFF_LOCK_ROOT" ]; then
+  python3 "$LOCK_TOOL" --root "$HANDOFF_LOCK_ROOT" archive-free > /dev/null ||
+    die "a history archive holds the controller lock; run $STEP again when it has ended"
+fi
 if [ -n "$held_stdin" ]; then
   # Still holding the step lock (fd 9): the write, then out.
   rc=0

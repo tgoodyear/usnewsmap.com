@@ -1574,6 +1574,45 @@ class FailedTests(DispatchFixture):
         code, summary, _ = run(self.argv("--include-failed"))
         self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, 1))
 
+    def test_a_retry_begun_again_beside_an_earlier_runs_index_keeps_the_page(self):
+        exported = archive.reserved_at(journal(8, page_key(8), "failed")["stamp"])
+        self.put_retry(8, modified=exported - 60)
+        for modified, eligible in ((exported - 90, 2), (exported + 60, 1)):
+            self.put_retry(8, intent=True, modified=modified)
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, eligible))
+
+    def test_a_request_made_while_the_listing_waits_is_seen(self):
+        # The listing of dispatch/retries/ waits for a running step, which may write one.
+        store = getattr(self.container, "box", self.container)
+        listing, name = store.list, f"dispatch/jobs/{job_id(8)}/deadline-retry/request.json"
+
+        def waits(prefix):
+            if prefix == archive.RETRIES_ROOT:
+                self.container.put(name, b"{}", time.time())
+            return listing(prefix)
+
+        with mock.patch.object(store, "list", waits):
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, 1))
+        del self.container.blobs[name]
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        with mock.patch.object(store, "list", waits):
+            code, _, errors = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        self.assertIn("were retried or superseded since it was planned", errors[-1]["error"])
+
+    def test_failed_pages_are_not_taken_from_the_azure_container(self):
+        self.assertFalse(archive.RestContainer.excludes_retries)
+        before = self.snapshot()
+        store = getattr(self.container, "box", self.container)
+        with mock.patch.object(store, "excludes_retries", False, create=True):
+            code, _, errors = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        self.assertIn("only from the hand-off root on the BOINC host", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
     def test_a_stopped_batch_is_not_resumed_over_a_retry_begun_since(self):
         with self.damaged_write():
             self.assertEqual(self.apply("--include-failed")[0], 1)

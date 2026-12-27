@@ -922,16 +922,16 @@ finish_batch() {
 }
 # A batch of --include-failed pages an earlier run left between its steps: the controller has to stay
 # paused until its bridge step has ended, whatever this run's own flags are (#2725).
-if $ALONGSIDE; then
-  for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do
-    [ -f "$dir/manifest.json" ] && [ ! -f "$dir/receipts/bridge.json" ] || continue
-    has_failed=$(python3 -c 'import json, sys
+FAILED_BATCH=""
+for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do
+  [ -f "$dir/manifest.json" ] && [ ! -f "$dir/receipts/bridge.json" ] || continue
+  has_failed=$(python3 -c 'import json, sys
 print(any(page.get("failed") for page in json.load(open(sys.argv[1])).get("pages") or []))' "$dir/manifest.json") ||
-      die "cannot read the manifest of batch $(basename "$dir")"
-    [ "$has_failed" = False ] ||
-      die "batch $(basename "$dir") has failed pages and is not finished: run once without --alongside first"
-  done
-fi
+    die "cannot read the manifest of batch $(basename "$dir")"
+  [ "$has_failed" = False ] || FAILED_BATCH=$(basename "$dir")
+done
+! $ALONGSIDE || [ -z "$FAILED_BATCH" ] ||
+  die "batch $FAILED_BATCH has failed pages and is not finished: run once without --alongside first"
 # A batch an earlier run left at that point. Any run finishes it, with or without the flag:
 # the next batch can't start before it. Without --alongside the dispatch step does so itself.
 if $ALONGSIDE; then
@@ -1124,7 +1124,8 @@ for i in $(seq 1 "$MAX_BATCHES"); do
       if over_budget; then BUDGET_ENDED=true; break; fi
     fi
     over_budget && break
-    if $PRE_TICK && ! $ALONGSIDE; then
+    # No tick before a batch of failed pages is resumed: its claims and journals may be half gone.
+    if $PRE_TICK && ! $ALONGSIDE && [ -z "$FAILED_BATCH" ]; then
       tick_before_batch
       over_budget && break
     fi

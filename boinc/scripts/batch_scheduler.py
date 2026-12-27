@@ -3630,16 +3630,32 @@ class QueueFeed:
         self.retry_truncated(now)
         self.restore()
 
+    def own_journals(self, records):
+        """This plan's journals in `records`, by page."""
+        journals = {}
+        for record in records:
+            if record.get("plan") == self.config["plan"]:
+                journals.setdefault(record["job"]["message"]["page"], []).append(record)
+        return journals
+
+    def drop_given_up(self, records):
+        """Of the pages whose journal take_over could not trust, those without one in `records`, read
+        since then, are no longer selected. A journal that is still there keeps its page selected."""
+        given_up = self.state.pop("refill_worker_given_up", None)
+        if given_up:
+            journals = self.own_journals(records)
+            for page in given_up:
+                if page not in journals:
+                    self.state.get("selected", {}).pop(page, None)
+            self.persist()
+
     def take_over(self, records, now):
         """Takes in what the plan's refill worker claimed since the last tick (--refill-worker), as if
         this tick had claimed it. Taking an entry in twice changes nothing."""
         entries = refill_worker_entries(self.state)
         if not entries:
             return
-        journals = {}
-        for record in records:
-            if record.get("plan") == self.config["plan"]:
-                journals.setdefault(record["job"]["message"]["page"], []).append(record)
+        journals = self.own_journals(records)
         owned = {page: found[0] for page, found in journals.items() if len(found) == 1}
         errors, fresh = [], []
 
@@ -3660,6 +3676,16 @@ class QueueFeed:
             claim = self.claims.get(entry["page"])
             if claim is not None and claim.get("message") == entry.get("message"):
                 refill_worker_scan(claim, entry)
+                if entry.get("release") or entry.get("source_truncated"):
+                    # The tick may have selected it before the worker had it: no job of it will come.
+                    # The worker's export may have deleted a journal that `records` still has, and
+                    # by which this tick can still select the page.
+                    if entry["page"] in journals:
+                        given_up = self.state.setdefault("refill_worker_given_up", [])
+                        if entry["page"] not in given_up:
+                            given_up.append(entry["page"])
+                    else:
+                        self.state.get("selected", {}).pop(entry["page"], None)
         if fresh:
             record_fresh()
         self.state["refill_worker_seq"] = entries[-1]["seq"]
@@ -6824,6 +6850,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     state.pop(key, None)
                 known.clear()
                 known.update(kept)
+        if feed:
+            feed.drop_given_up(found)
         if feed and "refill_worker_file" in state:
             # After the journals: the worker names a claim there before it exports the page.
             feed.take_over(found, now)

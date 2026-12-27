@@ -543,6 +543,7 @@ class RestContainer:
     is logged in with (as the controller's --rest-journals). The token never leaves a header."""
 
     parallel = REQUESTS
+    excludes_retries = False  # nothing keeps an operator's retry out while an archive runs (list_retries)
 
     def __init__(self, account):
         self.base = f"https://{account}.blob.core.windows.net/{CONTAINER}"
@@ -847,17 +848,27 @@ def list_retries(container):
     """The jobs the controller's retry step (`usnm-boinc controller-retry`) has worked on, as
     (begun, retried). It writes dispatch/retries/<parent>.intent.json before it reserves the child
     and dispatch/retries/<parent>.json once the child is exported: `begun` has only the first, so
-    its child may exist nowhere else yet. `retried` is job -> when its index was written: the index
-    is never removed. On the BOINC host the listing waits for a retry that is running, and none
-    starts while the archive has the controller's lock (onprem-step.sh)."""
-    intents, retried = set(), {}
+    its child may exist nowhere else yet. `retried` is job -> when its index was written: a later
+    run's retry replaces it, nothing removes it. An intent written after the index is of a later
+    run's retry, begun too. On the BOINC host the listing waits for an operator's step that is
+    running, and none starts while the archive has the controller's lock (onprem-step.sh), so read
+    this before the journals and requests: they then have whatever such a step wrote."""
+    require(getattr(container, "excludes_retries", True),
+            "failed pages are archived only from the hand-off root on the BOINC host: nothing keeps an "
+            "operator's retry out of the Azure container meanwhile")
+    intents, retried = {}, {}
     for entry in container.list(RETRIES_ROOT):
         if match := RETRY_BLOB.fullmatch(entry["name"] or ""):
             if match[2]:
-                intents.add(match[1])
+                intents[match[1]] = modified_at(entry)
             else:
                 retried[match[1]] = modified_at(entry)
-    return frozenset(intents - retried.keys()), retried
+
+    def begun(job):
+        intent, index = intents[job], retried.get(job)
+        return job not in retried or intent is None or index is None or intent > index
+
+    return frozenset(filter(begun, intents)), retried
 
 
 def reserved_at(stamp):
@@ -1118,13 +1129,14 @@ def other_plans_pages(scheduler, args):
 
 
 def plan_batch(scheduler, config, state, container, now, args, moving=False):
+    include_held = getattr(args, "include_held", False)
+    include_failed = getattr(args, "include_failed", False)
+    retries = {"retries": list_retries(container)} if include_failed else {}  # before the journals
     blobs = list_job_blobs(container)
     records = read_records(container, blobs, moving)
     stages = {}
     for record in records:
         stages[record["stage"]] = stages.get(record["stage"], 0) + 1
-    include_held = getattr(args, "include_held", False)
-    include_failed = getattr(args, "include_failed", False)
     # A page exported again under the job id of an archived failed job would stop every tick
     # with an SQL/journal mismatch, unless the controller knows to look for it here.
     require(not include_failed or hasattr(scheduler, "archived_run_of"),
@@ -1144,7 +1156,7 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
                            include_failed=include_failed,
                            failed_min_age_hours=args.failed_min_age_hours if include_failed else 0,
                            others=other_plans_pages(scheduler, args), passed=frozenset(conflicts_before),
-                           **({"retries": list_retries(container)} if include_failed else {}))
+                           **retries)
     jobs = sorted(job for page in chosen for job in page["jobs"])
     require(len(set(jobs)) == len(jobs), "a job belongs to two pages; reconcile the journals first")
     entries = state_entries(config, state, chosen, now)
@@ -1770,7 +1782,8 @@ def dispatch(args):
                 require(not args.short_pause, f"batch {batch.name} has failed pages, so --short-pause can't resume "
                                               "it: keep the controller paused until its bridge step has ended")
                 # The controller may have run since it was planned.
-                requested, retries = retry_requested(list_job_blobs(container)), list_retries(container)
+                retries = list_retries(container)  # before the requests
+                requested = retry_requested(list_job_blobs(container))
                 again = sorted(page["page"] for page in failed
                                if asked_again(state, page["page"], page["jobs"], page["stamp"], requested, retries))
                 require(not again, f"{len(again)} of batch {batch.name}'s failed pages were retried or superseded "

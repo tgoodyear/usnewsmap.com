@@ -364,6 +364,17 @@ class StepTests(unittest.TestCase):
                 self.assertIn("a history archive holds the controller lock", done.stderr)
                 self.assertFalse(ran.exists())
                 lock.release(self.state, "archive-main-1", held["generation"], plan=plan)
+        # So does a letter that supersedes a failed job, with its plan's scope too, but no other letter.
+        letter = ("dead-letter", f"EXPECTED_HANDOFF_URL={url}", "JOB_IDS=" + "b" * 64)
+        operator = (*letter, "SUPERSEDES_FAILED_JOB=" + "a" * 64)
+        held = lock.acquire(self.state, "archive-main-1", "h", 1)
+        for step in (operator, (*operator, "PLAN_SCOPE=plan-a")):
+            self.assertIn("a history archive holds the controller lock", self.step(*step).stderr)
+            self.assertFalse(ran.exists())
+        self.step(*letter)
+        self.assertTrue(ran.exists())
+        ran.unlink()
+        lock.release(self.state, "archive-main-1", held["generation"])
         lock.acquire(self.state, "main-1", "h", 1)  # a tick doesn't stop it
         done = self.step(*retry)
         self.assertNotIn("a history archive", done.stderr)

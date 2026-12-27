@@ -471,6 +471,19 @@ class HeldArchive(unittest.TestCase):
         done = self.run_archive("--alongside", "--max-batches", "1")
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_no_tick_runs_before_an_unfinished_batch_of_failed_pages(self):
+        batch = self.root / "archive/batches/0001"
+        batch.mkdir(parents=True)
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                shutil.rmtree(batch / "receipts", ignore_errors=True)
+                (batch / "manifest.json").write_text(json.dumps({"pages": [{"page": "a", "failed": failed}]}))
+                (self.root / "log").write_text("")
+                self.run_archive("--max-batches", "1", "--pre-batch-tick")
+                log = self.log()
+                self.assertTrue([line for line in log if line.startswith("tool ") and "--apply" in line], log)
+                self.assertEqual(self.TICK in log, not failed, log)
+
     def test_short_pause_goes_on_without_a_pre_copy_that_fails(self):
         done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1", FAKE_PRE_COPY_FAILS="1")
         self.assertEqual(done.returncode, 0, done.stderr)
