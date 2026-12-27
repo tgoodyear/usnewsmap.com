@@ -136,7 +136,7 @@ marks the job failed. Each run writes back only the journal entries it touched; 
 execution at a time all the same. If a write-back keeps failing, the job's log carries the
 record (`USNM-HANDOFF-RECORD` lines), since a lost reservation's record can't be made again.
 An export can log records of jobs it wrote later, and with `HANDOFF_BATCHES` its last message
-names no jobs. Restore a record only where the store has none, as
+names no jobs. Restore a record only as
 [the export's recovery steps](../apps/ocr-bundles.md) describe.
 
 For pages taken off the Azure work queues, the controller runs two more steps, `claim`

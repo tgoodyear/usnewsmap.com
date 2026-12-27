@@ -468,7 +468,7 @@ put_back() {
 # records of the jobs not written yet in the log at once: with the store down, the run's time limit
 # can end it while the other writers or the tries below still wait. So the log can hold a record of
 # a job that was written, by this run or a later one, and a write that failed may still have reached
-# the store: a record is only restored where the store has none (docs/boinc/apps/ocr-bundles.md).
+# the store: docs/boinc/apps/ocr-bundles.md says which records may be restored.
 # Each job left is tried again here. Once one has failed all its tries, the rest get one each.
 put_back_jobs() {
   local d width=$STAGE_PARALLEL tries=5 left=() unwritten=()
@@ -476,7 +476,10 @@ put_back_jobs() {
   for d in "$@"; do [ ! -e "$root/$d/page" ] || width=1; done
   printf '%s\n' "$@" > "$work/put-all"
   : > "$work/put-done"
-  # 255 is what stops xargs. The names go through the environment: xargs replaces every @.
+  # After a failure the writers not started yet do nothing (put_one_of_many). None returns 255 to
+  # stop xargs: with several of those, findutils 4.9 can end before its other writers do, and the
+  # tries below would write a job that is still being written. The names go through the
+  # environment: xargs replaces every @.
   printf '%s\0' "$@" | PUT_ROOT=$root PUT_WORK=$work xargs -0 -r -P "$width" -I@ \
     bash -c 'root=$PUT_ROOT work=$PUT_WORK; put_one_of_many "$1"' _ @ || true
   while IFS= read -r d; do left+=("$d"); done < <(jobs_to_put)
@@ -489,7 +492,7 @@ put_back_jobs() {
     fi
   done
   [ "${#unwritten[@]}" -eq 0 ] ||
-    fail "could not write ${#unwritten[@]} of $# jobs back; restore a record from this log only where the store has none: ${unwritten[*]}"
+    fail "could not write ${#unwritten[@]} of $# jobs back; docs/boinc/apps/ocr-bundles.md says which records in this log may be restored: ${unwritten[*]}"
 }
 # jobs_to_put: the jobs of put_back_jobs that are not written yet.
 jobs_to_put() { grep -vxFf "$work/put-done" "$work/put-all" || true; }
@@ -497,8 +500,7 @@ jobs_to_put() { grep -vxFf "$work/put-done" "$work/put-all" || true; }
 # is read, and a finished write is listed before the mark is looked for, so no job is missed by both.
 put_one_of_many() {
   local left=() d
-  # 255 reaches xargs only when a writer ends, so xargs may start others after the first failure.
-  [ ! -d "$work/put-failed" ] || return 255
+  [ ! -d "$work/put-failed" ] || return 1
   if usnm-boinc handoff put --from "$root/$1" --to-url "$HANDOFF_URL" --prefix "dispatch/$1"; then
     printf '%s\n' "$1" >> "$work/put-done"
     [ ! -d "$work/put-failed" ] || log "wrote dispatch/$1 back after all"
@@ -508,7 +510,7 @@ put_one_of_many() {
     while IFS= read -r d; do left+=("$d"); done < <(jobs_to_put)
     log_records "${left[@]}" || true
   fi
-  return 255
+  return 1
 }
 export -f log log_records jobs_to_put put_one_of_many
 case "${HANDOFF_STEP:-}" in

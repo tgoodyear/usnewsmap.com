@@ -2469,6 +2469,20 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         # Eight at most had started: the rest were written one by one afterwards.
         self.assertGreaterEqual(r.stderr.count("back after all"), len(jobs) - 8)
 
+    def test_handoff_export_tries_no_job_again_before_every_writer_ended(self):
+        # All writers but one fail while that one still writes. xargs may not end before it does.
+        jobs = [f"{n:064x}" for n in range(1, 21)]
+        slow, ended, early = (os.path.join(self.tmp, name) for name in ("slow", "ended", "early"))
+        r = self.export_of_jobs(jobs, 'case "$*" in "handoff put "*dispatch/jobs/*)\n'
+                                      '  case "$(ps -o args= -p $PPID)" in\n'
+                                      f'    *put_one_of_many*) mkdir "{slow}" 2>/dev/null || {{ sleep 0.2; exit 1; }}\n'
+                                      f'      sleep 2; : > "{ended}" ;;\n'
+                                      f'    *) [ -e "{ended}" ] || : > "{early}" ;; esac ;; esac\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(ended), r.stderr)
+        self.assertFalse(os.path.exists(early), r.stderr)
+        self.assertEqual(set(self.job_puts()), set(jobs))
+
     def test_handoff_export_logs_the_records_while_other_writes_still_wait(self):
         # One write fails at once. Another starts with it and ends only when it sees the records.
         jobs = [f"{n:064x}" for n in range(1, 21)]
