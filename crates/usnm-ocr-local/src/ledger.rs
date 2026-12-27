@@ -29,6 +29,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
@@ -717,6 +718,10 @@ pub async fn load_cached(
     Ok(tracked.ledger)
 }
 
+/// How many ledger files a load reads at a time. They are many small files, so read one by one
+/// nearly all the time goes in waiting for each answer.
+const FILE_READS: usize = 32;
+
 /// A ledger that remembers which files it was read from, so it can be brought up to date
 /// without reading them again. A process that looks pages up over some time (a group of BOINC
 /// collects) keeps one and refreshes it before each lookup.
@@ -745,15 +750,21 @@ impl Tracked {
 
     /// [`Tracked::refresh`] with the cache directory of [`load_cached`]. A refresh that fails
     /// keeps the files it had merged, and the next one reads the rest. It is [`list_files`],
-    /// [`Tracked::unseen`], [`read_file`] and [`Tracked::merge`] in turn.
+    /// [`Tracked::unseen`], [`read_file`] and [`Tracked::merge`] in turn, reading
+    /// `FILE_READS` files at a time and merging them in the order listed: two rows of one
+    /// page with the same time keep the one a load reading them one by one would.
     pub async fn refresh_cached(
         &mut self,
         curated: &dyn ObjectStore,
         cache: Option<&Path>,
     ) -> anyhow::Result<usize> {
         let mut new = 0;
-        for listed in self.unseen(list_files(curated).await?) {
-            if self.merge(read_file(curated, listed, cache).await?) {
+        let unseen = self.unseen(list_files(curated).await?);
+        let mut files = futures::stream::iter(unseen)
+            .map(|listed| read_file(curated, listed, cache))
+            .buffered(FILE_READS);
+        while let Some(file) = files.try_next().await? {
+            if self.merge(file) {
                 new += 1;
             }
         }
