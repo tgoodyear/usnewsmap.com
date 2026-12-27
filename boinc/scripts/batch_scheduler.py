@@ -980,9 +980,16 @@ class StepLockTimeout(RuntimeError):
 # when the next collect gave up after the 100 s default and failed the tick), so it waits as
 # long too. The fence is checked again after the wait, so a wait that outlasts the controller's
 # lock ends the step unrun.
+# The other hand-off steps that write (claim, renew, export, release, retire-settled and
+# dead-letter) wait for the same lock. On 27 Dec 2026 an archive's bridge step and the collect
+# worker's inventory held it in turn for about 107 s: export gave up after the 100 s default and
+# ended the round with nothing submitted, and retire-settled failed in the next one. The host's
+# default can't be raised for them, since it must stay under the 2 minutes of the shortest steps.
 LONG_LOCK_STEPS = {("bridge", "submit-remote"), ("bridge", "gold-onboard"), ("bridge", "gold-promote"),
                    ("bridge", "spool-out"), ("bridge", "batch-inventory"),
-                   ("handoff", "write-held-pages"), ("handoff", "collect")}
+                   ("handoff", "write-held-pages"), ("handoff", "collect"),
+                   ("handoff", "claim"), ("handoff", "renew"), ("handoff", "export"), ("handoff", "release"),
+                   ("handoff", "retire-settled"), ("handoff", "dead-letter")}
 # The native spot-check step (#1919) is never one of them: it always asks for its plan's short
 # wait (native_spot_check.lock_wait_secs), and a busy lock skips it for the tick.
 NATIVE_SPOT_STEP = ("bridge", "native-spot")

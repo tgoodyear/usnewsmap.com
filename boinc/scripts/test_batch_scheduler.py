@@ -7686,6 +7686,26 @@ class TimingsTests(unittest.TestCase):
         argv, _, _ = batch.Transport(cfg, directory, step_lock_wait_secs=1200)._step_argv("handoff", "collect", {})
         self.assertNotIn("--lock-wait-secs", argv)
 
+    def test_every_hand_off_step_that_writes_waits_out_a_held_lock(self):
+        # 27 Dec 2026: two holders in turn kept the hand-off lock past the host's 100 s default, so
+        # export failed the round after its claim and push, with nothing submitted.
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "boinc.example", "--"]
+        steps = ("claim", "renew", "export", "release", "retire-settled", "dead-letter")
+        transport = batch.Transport(cfg, directory, step_lock_wait_secs=1200,
+                                    onprem_handoff=tuple(batch.ONPREM_HANDOFF))
+        for step in steps:
+            with self.subTest(step=step):
+                argv, timeout, _ = transport._step_argv("handoff", step, {})
+                self.assertEqual(argv[:3], ["ssh", "boinc.example", "--"])
+                self.assertEqual(argv[argv.index("--lock-wait-secs") + 1], "1200")
+                self.assertEqual((argv[argv.index("--wait-mins") + 1], timeout), ("50", 2100 + 1260))
+        for step in ("lock-acquire", "lock-renew", "lock-release", "lock-status", "read-journals", "read-object"):
+            with self.subTest(step=step):
+                argv, _, _ = transport._step_argv("handoff", step, {})
+                self.assertNotIn("--lock-wait-secs", argv)
+
     def test_scan_route_records_the_actual_queue_destination(self):
         for choices, route in (((), "azure/scans"), (("export",), "onprem/scans")):
             with self.subTest(choices=choices):

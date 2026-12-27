@@ -331,7 +331,7 @@ impl<'a, R: Runner> Host<'a, R> {
         if let (false, false, Some(lock_secs)) =
             (locking, reading, self.settings.step_lock_wait_secs)
         {
-            if (target == "bridge" || step == "collect") && lock_secs > 0 {
+            if lock_secs > 0 {
                 mins += lock_secs.div_ceil(60);
                 secs += lock_secs + 60;
                 wait = vec!["--lock-wait-secs".into(), lock_secs.to_string()];
