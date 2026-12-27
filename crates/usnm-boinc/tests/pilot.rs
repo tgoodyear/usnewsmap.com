@@ -3169,6 +3169,22 @@ async fn remote_handoff_round_trip_through_the_container() {
         v: usnm_boinc::trust::TRUST_VERSION,
     };
     let trust_path = fx.tmp.path().join("gold/trust.json");
+    // A trust list that can't be sent leaves nothing for the collector to take.
+    usnm_boinc::atomic(&trust_path, b"not a trust list").unwrap();
+    let before = container.list(&format!("spool/{id}")).await.unwrap();
+    assert!(before.is_empty(), "{before:?}");
+    assert!(handoff::put_spool(
+        container.as_ref(),
+        None,
+        &spool,
+        &id,
+        Some(42),
+        Some(&trust_path)
+    )
+    .await
+    .is_err());
+    let after = container.list(&format!("spool/{id}")).await.unwrap();
+    assert!(after.is_empty(), "{after:?}");
     usnm_boinc::atomic(&trust_path, &serde_json::to_vec_pretty(&trust).unwrap()).unwrap();
     assert_eq!(
         handoff::put_spool(

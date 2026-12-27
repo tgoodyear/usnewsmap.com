@@ -420,8 +420,9 @@ pub enum Spooled {
 
 /// Server side: writes job `id`'s spool files from `spool` to `spool/<id>/`, the canonical
 /// result's host id (when known) to `spool/<id>/host_id`, and `trust` (when given) to
-/// `gold/trust.json`. With the server's hand-off `root`, a page submitted in an OCR bundle
-/// (#1059) gets its own share of the bundle's result, under the names a single-page unit's
+/// `gold/trust.json`. The trust list goes first: the collector takes any job whose spool files
+/// are there, so a job whose trust list could not be sent must leave none. With the server's
+/// hand-off `root`, a page submitted in an OCR bundle (#1059) gets its own share of the bundle's result, under the names a single-page unit's
 /// would have; or, if it failed in the bundle, it is requeued.
 pub async fn put_spool(
     store: &dyn ObjectStore,
@@ -451,6 +452,7 @@ pub async fn put_spool(
         };
         match output {
             PageOutput::Ok { result, text, alto } => {
+                put_trust(store, trust).await?;
                 let wu = format!("usnm_{id}");
                 for (name, bytes) in [
                     (format!("{wu}__file_result.json"), result),
@@ -470,6 +472,7 @@ pub async fn put_spool(
             // An exact-only page (#2600) would fail alone as it did in the bundle: it is
             // settled as failed with no output files, for an exact-identity retry, instead.
             PageOutput::Failed(why) if load(root, id)?.settles_exact_only()? => {
+                put_trust(store, trust).await?;
                 let note = format!(
                     "{}failed in its bundle: {}\n",
                     crate::bundle::spool::EXACT_ONLY_NOTE,
@@ -499,6 +502,7 @@ pub async fn put_spool(
             }
         }
     } else {
+        put_trust(store, trust).await?;
         for (name, max) in spool_names(&format!("usnm_{id}")) {
             let path = spool.join(&name);
             if path.exists() {
@@ -528,9 +532,6 @@ pub async fn put_spool(
             )
             .await?;
     }
-    if let Some(t) = trust {
-        put_trust(store, t).await?;
-    }
     Ok(Spooled::Files(n))
 }
 
@@ -550,13 +551,14 @@ async fn send_trust(store: &dyn ObjectStore, path: &Path) -> anyhow::Result<()> 
 /// tried again by its caller).
 const TRUST_UPLOAD_WAIT: Duration = Duration::from_secs(120);
 
-/// Copies the trust list at `path` to `gold/trust.json`. Jobs are handed off side by side, so
-/// each read and its upload hold one lock: otherwise an upload of an older read could finish
+/// Copies the trust list at `path` (when given) to `gold/trust.json`. Jobs are handed off side
+/// by side, so each read and its upload hold one lock: otherwise an upload of an older read could finish
 /// last and take a new hold out of the hand-off's copy. The lock is on the list's directory,
 /// opened for reading, so a list that is mounted read-only works too. It is the uploads' own,
 /// not the `.lock` file of the list's writers: they replace the list whole, and give up at
 /// once when theirs is held.
-async fn put_trust(store: &dyn ObjectStore, path: &Path) -> anyhow::Result<()> {
+async fn put_trust(store: &dyn ObjectStore, path: Option<&Path>) -> anyhow::Result<()> {
+    let Some(path) = path else { return Ok(()) };
     let lock_path = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
