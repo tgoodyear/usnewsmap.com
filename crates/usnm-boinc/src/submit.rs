@@ -710,7 +710,10 @@ async fn submit_unit(
             Ok(()) => {
                 record.stage = Stage::Submitted;
                 record.error = None;
-                save(root, &record)
+                save(root, &record)?;
+                // A caller that counts refusals in a row has to know when a job went out.
+                println!("taken {}", record.job.id);
+                Ok(())
             }
             Err(e) => {
                 record.error=Some("submission uncertain; inspect BOINC by deterministic workunit name before reconciling".into());

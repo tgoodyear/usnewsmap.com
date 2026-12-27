@@ -468,7 +468,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         row.is_some_and(|jobs| jobs.len() >= refill.refusals_pause)
     }
 
-    /// Notes what became of a step's jobs, given in the order they were `asked` for.
+    /// Notes what became of the jobs a step was `asked` for.
     async fn note(
         &self,
         refill: &Refill,
@@ -485,7 +485,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         if !in_a_row.is_empty() {
             let mut refusals = self.refusals.borrow_mut();
             let row = refusals.entry(self.plan.plan.clone()).or_default();
-            row.extend(in_a_row.into_iter().cloned());
+            row.extend(in_a_row.iter().map(|r| r.job.clone()));
         }
         if let (true, Some(last)) = (!before && self.all_refused(refill), not_sent.lasting.last()) {
             tracing::warn!(

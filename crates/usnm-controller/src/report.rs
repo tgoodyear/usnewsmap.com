@@ -49,17 +49,23 @@ const REFILLS: &str = "
 /// Jobs that the BOINC host's checks refused for a lasting reason: those tried again, and those
 /// that ended so in that time. `refusals_paused`: the plan's last refill job ended because of them.
 const REFUSALS: &str = "
-    SELECT r.plan, json_build_object(
-      'refused_jobs', count(*) FILTER (WHERE ended IS NULL),
-      'given_up_jobs', count(*) FILTER (WHERE ended = 'given_up'),
-      'kept_refused_jobs', count(*) FILTER (WHERE ended = 'kept'),
-      'last_refusal', (array_agg(reason ORDER BY last_at DESC))[1],
-      'refusals_paused', coalesce((
-        SELECT j.result #>> '{refill,ended}' = 'refusals_paused' FROM usnm_controller.jobs j
-        WHERE j.plan = r.plan AND j.kind = 'refill' AND j.state = 'done'
-        ORDER BY j.id DESC LIMIT 1), false))
-    FROM usnm_controller.refill_refusals r
-    WHERE ended IS NULL OR last_at > now() - make_interval(days => $1) GROUP BY r.plan";
+    WITH counts AS (
+      SELECT plan, count(*) FILTER (WHERE ended IS NULL) AS refused,
+        count(*) FILTER (WHERE ended = 'given_up') AS given_up,
+        count(*) FILTER (WHERE ended = 'kept') AS kept,
+        (array_agg(reason ORDER BY last_at DESC))[1] AS reason
+      FROM usnm_controller.refill_refusals
+      WHERE ended IS NULL OR last_at > now() - make_interval(days => $1) GROUP BY plan),
+    last AS (
+      SELECT DISTINCT ON (plan) plan,
+        coalesce(result #>> '{refill,ended}' = 'refusals_paused', false) AS paused
+      FROM usnm_controller.jobs WHERE kind = 'refill' AND state = 'done'
+      ORDER BY plan, id DESC)
+    SELECT plan, json_build_object(
+      'refused_jobs', coalesce(refused, 0), 'given_up_jobs', coalesce(given_up, 0),
+      'kept_refused_jobs', coalesce(kept, 0), 'last_refusal', reason,
+      'refusals_paused', coalesce(paused, false))
+    FROM counts FULL JOIN last USING (plan) WHERE counts.plan IS NOT NULL OR paused";
 
 /// One JSON object per plan with a low period or a hold in the last `days`.
 ///

@@ -615,6 +615,7 @@ pub(super) async fn submit_bundle_locked(
                 record.stage = Stage::Submitted;
                 record.error = None;
                 save(root, record)?;
+                println!("taken {}", record.job.id);
             }
             Ok(bundle.id)
         }

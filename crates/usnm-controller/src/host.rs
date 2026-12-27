@@ -189,7 +189,7 @@ impl std::fmt::Display for NoGiveUp {
 
 impl std::error::Error for NoGiveUp {}
 
-/// The jobs of a submit step that got no workunit.
+/// What a submit step said of its jobs, above all of those that got no workunit.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct NotSent {
     /// `refused <job id>`: the host's checks refused them. They may be submitted again.
@@ -201,48 +201,54 @@ pub struct NotSent {
     pub lasting: Vec<Refusal>,
     /// `given-up <job id>`: those of `refused` that the host settled as failed.
     pub given_up: Vec<String>,
+    /// `taken <job id>`: a job that got its workunit. How many of `lasting` the host had refused
+    /// by the last such line, or None without one. An older image has none.
+    pub before_taken: Option<usize>,
 }
 
 impl NotSent {
-    /// Whether any of a step's jobs went out, and those refused for good after the last one that
-    /// did, in the order they were `asked` for.
-    pub fn in_a_row<'a>(&self, asked: &'a [String]) -> (bool, Vec<&'a String>) {
-        let last = asked
-            .iter()
-            .rposition(|id| !self.refused.contains(id) && !self.settled.contains(id));
-        let after = &asked[last.map_or(0, |at| at + 1)..];
-        let lasting = |id: &&String| self.lasting.iter().any(|r| r.job == **id);
-        (last.is_some(), after.iter().filter(lasting).collect())
+    /// Whether any of the `asked` jobs went out, and those refused for good after the last one
+    /// that did, in the order of the host's checks: it takes a step's single pages before its
+    /// bundles. When the host does not say which it took, a step with such a job has no row.
+    pub fn in_a_row(&self, asked: &[String]) -> (bool, &[Refusal]) {
+        if let Some(before) = self.before_taken {
+            return (true, &self.lasting[before..]);
+        }
+        let taken = |id| !self.refused.contains(id) && !self.settled.contains(id);
+        match asked.iter().any(taken) {
+            true => (true, &[]),
+            false => (false, &self.lasting),
+        }
     }
 
     /// One job on a line.
     fn parse(said: &str) -> Self {
-        let of = |what: &str| {
-            said.lines()
-                .filter_map(|line| line.trim().strip_prefix(what))
-                .filter(|id| hex64(id))
-                .map(str::to_owned)
-                .collect()
-        };
-        Self {
-            refused: of("refused "),
-            given_up: of("given-up "),
-            lasting: said
-                .lines()
-                .filter_map(|line| {
-                    let mut words = line.trim().strip_prefix("refused-lasting ")?.splitn(4, ' ');
-                    let mut next = || words.next().map(str::to_owned);
-                    let (job, at, stamp, reason) = (next()?, next()?, next()?, next()?);
-                    hex64(&job).then_some(Refusal {
+        let mut not_sent = Self::default();
+        for line in said.lines() {
+            let Some((what, rest)) = line.trim().split_once(' ') else {
+                continue;
+            };
+            let mut words = rest.splitn(4, ' ').map(str::to_owned);
+            let Some(job) = words.next().filter(|id| hex64(id)) else {
+                continue;
+            };
+            match (what, words.next(), words.next(), words.next()) {
+                ("refused", None, ..) => not_sent.refused.push(job),
+                ("exact-only", None, ..) => not_sent.settled.push(job),
+                ("given-up", None, ..) => not_sent.given_up.push(job),
+                ("taken", None, ..) => not_sent.before_taken = Some(not_sent.lasting.len()),
+                ("refused-lasting", Some(at), Some(stamp), Some(reason)) => {
+                    not_sent.lasting.push(Refusal {
                         job,
                         at,
                         stamp,
                         reason,
-                    })
-                })
-                .collect(),
-            settled: of("exact-only "),
+                    });
+                }
+                _ => {}
+            }
         }
+        not_sent
     }
 }
 
@@ -822,6 +828,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
             }],
             given_up: vec![b],
             settled: vec![c],
+            before_taken: None,
         };
         assert_eq!(NotSent::parse(&said), expected);
         assert_eq!(NotSent::parse(""), NotSent::default());
@@ -830,23 +837,35 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
     #[test]
     fn a_job_that_goes_out_ends_only_the_refusals_before_it() {
         let asked: Vec<String> = (0..100).map(|n| format!("{n:064x}")).collect();
-        let row = |taken: usize| {
-            let refused = asked.iter().filter(|id| **id != asked[taken]);
-            let said: String = refused
-                .map(|id| {
-                    format!("refused {id}\nrefused-lasting {id} now s1 worker 9 is unknown\n")
-                })
-                .collect();
-            let (any, row) = NotSent::parse(&said).in_a_row(&asked);
+        let said = |taken: usize, line: &str| -> String {
+            let one = |(n, id): (usize, &String)| match n == taken {
+                true => line.replace("ID", id),
+                false => format!("refused {id}\nrefused-lasting {id} now s1 worker 9 is unknown\n"),
+            };
+            asked.iter().enumerate().map(one).collect()
+        };
+        let row = |said: &str| {
+            let not_sent = NotSent::parse(said);
+            let (any, row) = not_sent.in_a_row(&asked);
             (any, row.len())
         };
-        assert_eq!([0, 40, 99].map(row), [(true, 99), (true, 59), (true, 0)]);
+        let rows = [0, 40, 99].map(|taken| row(&said(taken, "taken ID\n")));
+        assert_eq!(rows, [(true, 99), (true, 59), (true, 0)]);
+        // The order is the host's and not the one asked for: single pages go before bundles.
+        let first = format!("taken {}\n{}", asked[99], said(99, ""));
+        assert_eq!(row(&first), (true, 99));
+        // An older image doesn't say which jobs went out.
+        assert_eq!(row(&said(40, "")), (true, 0));
         // One refused for a reason that can change, or settled by the host, is neither.
         let [a, b, c] = [0, 1, 2].map(|n| &asked[n]);
         let said =
             format!("refused {a}\nrefused-lasting {a} now s1 x\nrefused {b}\nexact-only {c}");
         let not_sent = NotSent::parse(&said);
-        assert_eq!(not_sent.in_a_row(&asked[..3]), (false, vec![a]));
+        assert_eq!(
+            not_sent.in_a_row(&asked[..3]),
+            (false, &not_sent.lasting[..])
+        );
+        assert_eq!(not_sent.lasting[0].job, *a);
     }
 
     /// One lost record stops the steps of both.

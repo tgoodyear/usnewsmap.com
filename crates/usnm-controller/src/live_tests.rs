@@ -339,6 +339,7 @@ impl World {
                     }
                     self.refused.remove(job);
                     *self.submitted.entry(job.to_owned()).or_default() += 1;
+                    said += &format!("taken {job}\n");
                 }
                 ok(said)
             }
@@ -1188,6 +1189,18 @@ async fn pg_controller_refusals_in_a_row_stop_the_worker() {
     assert_eq!(bench.ran("export"), 2);
     let line = report::lines(&bench.db, 1).await.unwrap().join("");
     assert!(line.contains(r#""refusals_paused":true"#), "{line}");
+    // The report says so too when the plan has no rows of refusals.
+    for (from, to) in [(bench.plan(), "elsewhere"), ("elsewhere", bench.plan())] {
+        let sql =
+            format!("UPDATE usnm_controller.refill_refusals SET plan='{to}' WHERE plan='{from}'");
+        bench
+            .db
+            .transaction(async |t| Ok(t.batch_execute(&sql).await?))
+            .await
+            .unwrap();
+        let line = report::lines(&bench.db, 1).await.unwrap().join("");
+        assert!(line.contains(r#""refusals_paused":true"#), "{line}");
+    }
     // It stays so, though the host would take them now.
     bench.fake.world.borrow_mut().refuse.clear();
     let submits = bench.ran("submit-remote");
