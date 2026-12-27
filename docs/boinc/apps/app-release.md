@@ -1205,7 +1205,9 @@ maintainer publishes and signs from the merged commit.
 
    The script checks out exactly the BOINC commit pinned by the server Containerfile,
    applies `boinc/scripts/patch-mac-wrapper.py` to fix the `Run_Podman` `--format` pipe
-   quoting bug in `samples/docker_wrapper/docker_wrapper.cpp` (`get_container_state`),
+   quoting bug in `samples/docker_wrapper/docker_wrapper.cpp` (`get_container_state`)
+   and `boinc/scripts/patch-wrapper-temporary-exit.py` so a task short of memory can be
+   retried later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)),
    builds both Mach-O executables and records checksums. The artifact is a BOINC
    code-signing candidate, not an Apple-notarized installer. The checksum file and the
    source-pin file check integrity and consistency; use artifacts from a trusted, reviewed

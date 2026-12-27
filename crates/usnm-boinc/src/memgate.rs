@@ -8,17 +8,35 @@
 //!
 //! The ask is BOINC's temporary exit: a `boinc_temporary_exit` file in the slot (the first line
 //! the delay in seconds, the second the reason). The client reads it from the slot directory
-//! whenever the task's process exits, whatever the exit code, and on Unix before it looks at the
-//! exit status, so `docker_wrapper` passes it through without knowing about it: the slot is
-//! mounted at `/work` in the container, and the wrapper ends with the container's exit code. The
-//! client deletes the file when it restarts the task. (The client's Windows path looks at the
-//! finish file first, which `docker_wrapper` always writes; container tasks don't run there.)
+//! when the task's process exits, on Unix before it looks at the exit status, and deletes it when
+//! it restarts the task. The slot is mounted at `/work` in the container.
+//!
+//! The process that ends the task must not leave a finish file (`boinc_finish_called`) beside the
+//! request. The client never deletes that one, and aborts a task that still runs five minutes
+//! after it was seen, so a postponed task would be lost soon after its restart. The stock
+//! `docker_wrapper` writes it whenever the container ends, so both wrapper builds apply
+//! `boinc/scripts/patch-wrapper-temporary-exit.py`; `native::finish` does the same for native
+//! tasks.
+//!
+//! The check can't see tasks that start at the same moment, or other containers that grow later,
+//! so an engine can still be killed (#2732). [`Memory::read`] handles that:
+//!
+//! - The engine is killed and the worker lives (it marks the engine as the kernel's first choice):
+//!   the worker asks for the same temporary exit instead of failing the page. The cgroup's
+//!   `memory.events` says whether it was a kill for memory (`oom_kill` rose) and whose memory:
+//!   the container's own limit (`oom` rose too), which a retry would only hit again, or the VM's.
+//! - The whole container is killed, so nothing in it can ask for anything: the request was already
+//!   in the slot, put there before the read and taken away after it.
 use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
+    future::Future,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+use usnm_ocr_worker::engine::{EngineFailure, ReadFailed};
 
 /// The file the client reads for a temporary exit (`api/boinc_api.cpp`, `client/app_control.cpp`).
 pub const TEMPORARY_EXIT_FILE: &str = "boinc_temporary_exit";
@@ -32,6 +50,14 @@ pub const MAX_DEFERS: u32 = 20;
 /// don't all start together.
 pub const BACKOFF_SECS: u32 = 180;
 pub const BACKOFF_JITTER_SECS: u32 = 120;
+
+/// Kills while reading, per page, and the page being read; kept in the slot across restarts.
+pub const KILLS_FILE: &str = "usnm_memory_kills.json";
+/// A page killed this many times is returned as failed.
+pub const MAX_PAGE_KILLS: u32 = 3;
+/// After this many kills in one task none is retried. With [`MAX_DEFERS`] that is at most 50
+/// temporary exits, half of what the client allows.
+pub const MAX_KILLS: u32 = 30;
 
 const MIB: u64 = 1 << 20;
 /// What one Tesseract page read needs: the decoded scan, the engine's working set and the worker
@@ -225,34 +251,262 @@ pub fn check(
                 format!("{}\n", deferred + 1).as_bytes(),
             )
             .context("recording the deferral")?;
-            // Readable by the host client, which may run as another user than the container.
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                Some(fs::Permissions::from_mode(0o644))
-            };
-            #[cfg(not(unix))]
-            let mode = None;
-            crate::atomic_with_permissions(
-                &work.join(TEMPORARY_EXIT_FILE),
-                format!("{secs}\nnot enough free memory to start Tesseract\n").as_bytes(),
-                mode,
-            )
-            .context("writing the temporary exit")?;
+            temporary_exit(work, secs, "not enough free memory to start Tesseract")?;
             Ok(false)
         }
     }
 }
 
-/// [`check`] for a job of `kind` against this system's memory: what a worker calls before it
-/// starts its engine. `false` means it has deferred and must return at once.
-pub fn gate(work: &Path, kind: usnm_ocr_worker::engine::EngineKind) -> anyhow::Result<bool> {
-    check(
-        work,
-        &Sources::system(),
-        required_bytes(kind),
-        jitter_from_clock(),
+/// Asks the client to end this run of the task and start it again in `secs` seconds.
+fn temporary_exit(work: &Path, secs: u32, reason: &str) -> anyhow::Result<()> {
+    // Readable by the host client, which may run as another user than the container.
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(0o644))
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    crate::atomic_with_permissions(
+        &work.join(TEMPORARY_EXIT_FILE),
+        format!("{secs}\n{reason}\n").as_bytes(),
+        mode,
     )
+    .context("writing the temporary exit")
+}
+
+/// The cgroup's counts of kills for memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KillCounts {
+    /// Processes of this container killed for memory, whoever ran out.
+    killed: u64,
+    /// Times the container itself ran out at its own limit; `None` on cgroup v1.
+    at_limit: Option<u64>,
+}
+
+fn kill_counts(s: &Sources) -> Option<KillCounts> {
+    let events = s.cgroup_v2.join("memory.events");
+    if let Some(killed) = stat_field(&events, "oom_kill") {
+        return Some(KillCounts {
+            killed,
+            at_limit: stat_field(&events, "oom"),
+        });
+    }
+    let killed = stat_field(&s.cgroup_v1.join("memory.oom_control"), "oom_kill")?;
+    Some(KillCounts {
+        killed,
+        at_limit: None,
+    })
+}
+
+/// What killed the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KilledBy {
+    /// The container went over its own limit.
+    ContainerLimit,
+    /// The machine the containers share (a Mac's VM) ran out.
+    Machine,
+    /// SIGKILL, with nothing to say why.
+    Unknown,
+}
+
+fn killed_by(before: Option<KillCounts>, after: Option<KillCounts>) -> KilledBy {
+    match (before, after) {
+        (Some(b), Some(a)) if a.killed > b.killed => {
+            if a.at_limit > b.at_limit {
+                KilledBy::ContainerLimit
+            } else {
+                KilledBy::Machine
+            }
+        }
+        _ => KilledBy::Unknown,
+    }
+}
+
+/// [`KILLS_FILE`].
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Kills {
+    /// The page being read, while it is: still set at a start, the last run was killed whole.
+    /// (Or its VM was shut down. A client that only quits pauses the container, and the same run
+    /// goes on after it.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reading: Option<String>,
+    #[serde(default)]
+    pages: BTreeMap<String, u32>,
+}
+
+impl Kills {
+    /// None saved, or one cut short, counts from zero.
+    fn load(work: &Path) -> Self {
+        crate::read(&work.join(KILLS_FILE), 1 << 20)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self, work: &Path) -> anyhow::Result<()> {
+        crate::atomic(&work.join(KILLS_FILE), &serde_json::to_vec(self)?)
+            .context("recording the kills")
+    }
+    fn of(&self, page: &str) -> u32 {
+        self.pages.get(page).copied().unwrap_or(0)
+    }
+    fn add(&mut self, page: &str) {
+        *self.pages.entry(page.to_owned()).or_default() += 1;
+    }
+    fn total(&self) -> u32 {
+        self.pages.values().sum()
+    }
+}
+
+/// The memory a job's reads run in: what a worker checks before each one, and what it does when
+/// one is killed.
+#[derive(Debug, Clone)]
+pub struct Memory {
+    work: PathBuf,
+    sources: Sources,
+    required: u64,
+    /// Whether to leave a request to retry in the slot during each read. Only in a container:
+    /// a native task's parent outlives its unit and restarts or fails it itself.
+    ask_first: bool,
+}
+
+impl Memory {
+    /// This system's, for a job of `kind` in the slot `work`.
+    pub fn system(work: &Path, kind: usnm_ocr_worker::engine::EngineKind) -> Self {
+        Self {
+            work: work.to_owned(),
+            sources: Sources::system(),
+            required: required_bytes(kind),
+            ask_first: cfg!(unix) && std::env::var_os(crate::worker::CPU_DEADLINE_ENV).is_none(),
+        }
+    }
+
+    /// One whose figures can't be read.
+    #[cfg(test)]
+    pub(crate) fn unreadable(work: &Path) -> Self {
+        let none = work.join("no-such-figures");
+        Self {
+            work: work.to_owned(),
+            sources: Sources {
+                cgroup_v2: none.clone(),
+                cgroup_v1: none.clone(),
+                meminfo: none,
+            },
+            required: 0,
+            ask_first: true,
+        }
+    }
+
+    /// [`check`]: `false` means it has deferred and the worker must return at once.
+    pub fn gate(&self) -> anyhow::Result<bool> {
+        check(
+            &self.work,
+            &self.sources,
+            self.required,
+            jitter_from_clock(),
+        )
+    }
+
+    /// Runs `read`, the reading of the page `page`. `None` means the engine was killed, the
+    /// client has been asked to retry the task later, and the worker must return at once without
+    /// recording the page. Otherwise the read's own result, where a kill for memory has the class
+    /// `memory` ([`usnm_ocr_worker::engine::EngineFailure`]).
+    pub async fn read<T>(
+        &self,
+        page: &str,
+        read: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<Option<anyhow::Result<T>>> {
+        let mut kills = Kills::load(&self.work);
+        if let Some(last) = kills.reading.take() {
+            kills.add(&last);
+            eprintln!(
+                "usnm memory check: the last run was killed whole while reading page {last} ({}/{MAX_PAGE_KILLS})",
+                kills.of(&last)
+            );
+            kills.save(&self.work)?;
+        }
+        if kills.of(page) >= MAX_PAGE_KILLS {
+            return Ok(Some(Err(killed_whole(kills.of(page)))));
+        }
+        let asked = self.ask_first && kills.total() < MAX_KILLS;
+        if asked {
+            kills.reading = Some(page.to_owned());
+            kills.save(&self.work)?;
+            temporary_exit(&self.work, retry_secs(), "killed while reading a page")?;
+        }
+        let before = kill_counts(&self.sources);
+        let result = read.await;
+        if asked {
+            // Gone already if the client restarted the task around a paused container.
+            match fs::remove_file(self.work.join(TEMPORARY_EXIT_FILE)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).context("removing the temporary exit")
+                }
+                _ => {}
+            }
+            kills.reading = None;
+            kills.save(&self.work)?;
+        }
+        let error = match result {
+            Err(e) if sigkilled(&e) => e,
+            other => return Ok(Some(other)),
+        };
+        let by = killed_by(before, kill_counts(&self.sources));
+        let error = match by {
+            KilledBy::ContainerLimit => out_of_memory("over the container's own limit", &error),
+            KilledBy::Machine => out_of_memory("the machine or VM ran out", &error),
+            KilledBy::Unknown => error,
+        };
+        kills.add(page);
+        kills.save(&self.work)?;
+        let (n, total) = (kills.of(page), kills.total());
+        if by == KilledBy::ContainerLimit || n >= MAX_PAGE_KILLS || total >= MAX_KILLS {
+            return Ok(Some(Err(error)));
+        }
+        let secs = retry_secs();
+        eprintln!(
+            "usnm memory check: page {page}: {error:#}; deferring {secs}s via boinc_temporary_exit ({n}/{MAX_PAGE_KILLS})"
+        );
+        temporary_exit(
+            &self.work,
+            secs,
+            "Tesseract was killed, probably for memory",
+        )?;
+        Ok(None)
+    }
+}
+
+fn sigkilled(error: &anyhow::Error) -> bool {
+    EngineFailure::from_error(error).is_some_and(|f| f.class == "signal" && f.signal == Some(9))
+}
+
+/// `error`, a SIGKILL, as the class `memory`.
+fn out_of_memory(whose: &str, error: &anyhow::Error) -> anyhow::Error {
+    ReadFailed::error(
+        "failed",
+        "engine_oom",
+        format!("tesseract was killed for memory ({whose}): {error:#}"),
+    )
+}
+
+/// The error of a page whose reads ended with the whole container `times` times. SIGKILL is how
+/// it ended; that it was for memory is only likely, so it isn't given the class `memory`.
+fn killed_whole(times: u32) -> anyhow::Error {
+    let what = format!("the container was killed while reading this page, {times} times");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        anyhow::Error::new(usnm_ocr_worker::engine::Exited {
+            status: std::process::ExitStatus::from_raw(9),
+            stderr: what,
+        })
+    }
+    #[cfg(not(unix))]
+    anyhow::anyhow!(what)
+}
+
+fn retry_secs() -> u32 {
+    BACKOFF_SECS + jitter_from_clock() % (BACKOFF_JITTER_SECS + 1)
 }
 
 /// Spreads the retries of tasks that deferred together.
@@ -264,7 +518,7 @@ pub fn jitter_from_clock() -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn write(dir: &Path, rel: &str, body: &str) {
@@ -439,5 +693,158 @@ mod tests {
             required_bytes(usnm_ocr_worker::engine::EngineKind::Tesseract),
             (TESSERACT_NEED_MIB + MARGIN_MIB) * MIB
         );
+    }
+
+    /// A VM with `mib` MiB available, for a Tesseract job in the slot `work`.
+    pub(crate) fn vm_with(work: &Path, figures: &Path, mib: u64) -> Memory {
+        write(figures, "v2/memory.max", "1610612736\n");
+        write(figures, "v2/memory.current", "0\n");
+        events(figures, 0, 0);
+        meminfo(figures, mib * 1024);
+        Memory {
+            work: work.to_owned(),
+            sources: sources(figures),
+            required: required_bytes(usnm_ocr_worker::engine::EngineKind::Tesseract),
+            ask_first: true,
+        }
+    }
+
+    fn events(figures: &Path, oom: u64, oom_kill: u64) {
+        write(
+            figures,
+            "v2/memory.events",
+            &format!("low 0\nhigh 0\nmax 0\noom {oom}\noom_kill {oom_kill}\n"),
+        );
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn sigkilled() -> anyhow::Error {
+        use std::os::unix::process::ExitStatusExt;
+        anyhow::Error::new(usnm_ocr_worker::engine::Exited {
+            status: std::process::ExitStatus::from_raw(9),
+            stderr: String::new(),
+        })
+    }
+
+    #[cfg(unix)]
+    fn class(error: &anyhow::Error) -> String {
+        EngineFailure::from_error(error).unwrap().class
+    }
+
+    /// The counts are the ones a kernel left when a VM ran out with each container inside its
+    /// limit: `oom_kill` rises and `oom` doesn't.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_killed_for_the_vms_memory_is_retried_then_fails_as_memory() {
+        let (figures, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let memory = vm_with(work.path(), figures.path(), 4000);
+        let exit = work.path().join(TEMPORARY_EXIT_FILE);
+        for run in 1..=u64::from(MAX_PAGE_KILLS) {
+            let read = async {
+                events(figures.path(), 0, run);
+                Err::<(), _>(sigkilled())
+            };
+            let got = memory.read("p1", read).await.unwrap();
+            if run < u64::from(MAX_PAGE_KILLS) {
+                assert!(got.is_none(), "run {run}");
+                let secs = fs::read_to_string(&exit).unwrap();
+                let secs: u32 = secs.lines().next().unwrap().parse().unwrap();
+                assert!((BACKOFF_SECS..=BACKOFF_SECS + BACKOFF_JITTER_SECS).contains(&secs));
+                fs::remove_file(&exit).unwrap();
+            } else {
+                assert_eq!(class(&got.unwrap().unwrap_err()), "memory");
+                assert!(!exit.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_over_the_containers_own_limit_fails_at_once_as_memory() {
+        let (figures, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let memory = vm_with(work.path(), figures.path(), 4000);
+        let read = async {
+            events(figures.path(), 2, 1);
+            // As a read's error arrives: inside the engine's own.
+            let e: usnm_ocr_worker::engine::EngineError = sigkilled().into();
+            Err::<(), _>(e.into())
+        };
+        let error = memory.read("p1", read).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(class(&error), "memory");
+        assert!(error.to_string().contains("own limit"), "{error}");
+        assert!(!work.path().join(TEMPORARY_EXIT_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_kill_the_kernel_did_not_count_stays_a_signal() {
+        let (figures, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let memory = vm_with(work.path(), figures.path(), 4000);
+        for _ in 1..MAX_PAGE_KILLS {
+            let read = async { Err::<(), _>(sigkilled()) };
+            assert!(memory.read("p1", read).await.unwrap().is_none());
+        }
+        let read = async { Err::<(), _>(sigkilled()) };
+        let error = memory.read("p1", read).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(class(&error), "signal");
+    }
+
+    #[tokio::test]
+    async fn other_results_pass_through_and_leave_no_request() {
+        let work = tempfile::tempdir().unwrap();
+        let memory = Memory::unreadable(work.path());
+        let exit = work.path().join(TEMPORARY_EXIT_FILE);
+        let read = async {
+            assert!(exit.exists(), "asked before the read");
+            Ok(7)
+        };
+        assert_eq!(memory.read("p1", read).await.unwrap().unwrap().unwrap(), 7);
+        assert!(!exit.exists());
+        let read = async { Err::<(), _>(anyhow::anyhow!("bad ALTO")) };
+        let error = memory.read("p1", read).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "bad ALTO");
+        assert!(!exit.exists());
+        assert_eq!(Kills::load(work.path()), Kills::default());
+    }
+
+    /// A run killed whole never returns from its read: the request is in the slot, and the next
+    /// run counts it.
+    #[tokio::test]
+    async fn a_container_killed_whole_is_retried_then_the_page_fails() {
+        let work = tempfile::tempdir().unwrap();
+        let memory = Memory::unreadable(work.path());
+        let exit = work.path().join(TEMPORARY_EXIT_FILE);
+        for run in 1..=MAX_PAGE_KILLS {
+            let killed = memory.read("p1", std::future::pending::<anyhow::Result<()>>());
+            let ended = tokio::time::timeout(std::time::Duration::from_millis(20), killed).await;
+            assert!(ended.is_err(), "run {run}");
+            assert!(exit.exists(), "run {run}");
+            fs::remove_file(&exit).unwrap();
+        }
+        let read = async { anyhow::Ok(()) };
+        let error = memory.read("p1", read).await.unwrap().unwrap().unwrap_err();
+        assert!(error.to_string().contains("killed"), "{error}");
+        #[cfg(unix)]
+        assert_eq!(class(&error), "signal");
+        assert!(!exit.exists());
+        // The next page is read as usual.
+        let read = async { anyhow::Ok(()) };
+        assert!(memory.read("p2", read).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn after_the_tasks_cap_a_kill_is_no_longer_retried() {
+        let work = tempfile::tempdir().unwrap();
+        let memory = Memory::unreadable(work.path());
+        let mut kills = Kills::default();
+        for page in 0..MAX_KILLS {
+            kills.add(&format!("p{page}"));
+        }
+        kills.save(work.path()).unwrap();
+        let read = async {
+            assert!(!work.path().join(TEMPORARY_EXIT_FILE).exists());
+            anyhow::Ok(())
+        };
+        assert!(memory.read("new", read).await.unwrap().unwrap().is_ok());
     }
 }

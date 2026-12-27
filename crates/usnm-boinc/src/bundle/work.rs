@@ -2,6 +2,7 @@
 //! are read in order, and after each one its outputs and `ocr_checkpoint.json` are saved and
 //! `fraction_done` is written, so a restarted task resumes at the next page. A page that fails
 //! is returned as an error, and the rest still run.
+use crate::memgate::Memory;
 use crate::{atomic, read};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -44,7 +45,8 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     let bundle = load(work)?;
     // Before the engine and the pages are loaded; a deferral writes nothing else, so a restart
     // resumes from the checkpoint (#1934).
-    if !crate::memgate::gate(work, bundle.pages[0].job.engine.kind)? {
+    let memory = Memory::system(work, bundle.pages[0].job.engine.kind);
+    if !memory.gate()? {
         return Ok(());
     }
     let engine = crate::worker::tesseract(&bundle.pages[0].job.engine).await?;
@@ -52,7 +54,7 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
         crate::worker::check_models(&job.engine)?;
         crate::worker::check_route(&engine, job)
     };
-    run_with(work, &bundle, &engine, &check).await
+    run_in(work, &bundle, &engine, &check, &memory).await
 }
 
 /// The pages done so far.
@@ -143,12 +145,28 @@ fn failed(job: &Job, error: &anyhow::Error) -> PageResult {
     }
 }
 
-/// [`run`] with the engine and the per-page model and route check given, for tests.
+/// [`run`] with the engine and the per-page model and route check given, for tests: on a system
+/// whose memory can't be read, so nothing is deferred.
+#[cfg(test)]
 pub(crate) async fn run_with(
     work: &Path,
     bundle: &Bundle,
     engine: &dyn Engine,
     check: &(dyn Fn(&Job) -> anyhow::Result<()> + Sync),
+) -> anyhow::Result<()> {
+    let memory = Memory::unreadable(work);
+    run_in(work, bundle, engine, check, &memory).await
+}
+
+/// Reads the bundle's pages. Returns early, with the finished pages checkpointed and no
+/// outputs, when memory is short before a page or the engine was killed for it: the client
+/// then restarts the task later, at that page (#2732).
+async fn run_in(
+    work: &Path,
+    bundle: &Bundle,
+    engine: &dyn Engine,
+    check: &(dyn Fn(&Job) -> anyhow::Result<()> + Sync),
+    memory: &Memory,
 ) -> anyhow::Result<()> {
     for name in OUTPUTS {
         let p = work.join(name);
@@ -179,7 +197,12 @@ pub(crate) async fn run_with(
         }
     };
     let total = bundle.pages.len();
-    for index in cp.pages.len()..total {
+    let first = cp.pages.len();
+    for index in first..total {
+        // `run` checked before the first one.
+        if index > first && !memory.gate()? {
+            return Ok(());
+        }
         let job = &bundle.pages[index].job;
         let read_page = async {
             let scan = bundle.scan(index, &pages)?;
@@ -190,7 +213,10 @@ pub(crate) async fn run_with(
             std::fs::write(&image, scan)?;
             crate::worker::ocr_page(engine, job, &image).await
         };
-        let entry = match read_page.await {
+        let Some(read) = memory.read(&job.id, read_page).await? else {
+            return Ok(());
+        };
+        let entry = match read {
             Ok((result, text, alto)) => {
                 let (t, a) = (text.len() as u64, alto.len() as u64);
                 if cp.texts + t > MAX_TEXTS as u64 || cp.layouts + a > MAX_LAYOUTS as u64 {
@@ -306,6 +332,8 @@ pub(crate) mod tests {
     #[derive(Debug, Default)]
     pub(crate) struct Fake {
         pub fail: Vec<u8>,
+        /// Pages whose engine is killed (SIGKILL).
+        pub killed: Vec<u8>,
         /// Pages that run past the engine's time limit, with the worker's own message.
         pub slow: Vec<u8>,
         pub calls: AtomicUsize,
@@ -323,6 +351,10 @@ pub(crate) mod tests {
             let n = std::fs::read(image).map_err(anyhow::Error::from)?[0];
             if self.slow.contains(&n) {
                 return Err(anyhow::anyhow!("tesseract took over 1800s").into());
+            }
+            #[cfg(unix)]
+            if self.killed.contains(&n) {
+                return Err(crate::memgate::tests::sigkilled().into());
             }
             if self.fail.contains(&n) {
                 return Err(anyhow::anyhow!("tesseract exited 1 on page {n}").into());
@@ -473,6 +505,79 @@ pub(crate) mod tests {
         let fresh = Fake::default();
         run_with(tmp.path(), &bundle, &fresh, &ok).await.unwrap();
         assert_eq!(fresh.calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// #2732: the VM's kernel kills the engine on page 2. The page isn't recorded as failed;
+    /// the client restarts the task, which reads on from page 2 and returns every page.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_killed_for_memory_is_read_again_after_a_restart() {
+        use crate::memgate::{MAX_PAGE_KILLS, TEMPORARY_EXIT_FILE};
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = stage(tmp.path(), &[1, 2, 3]);
+        let memory = Memory::unreadable(tmp.path());
+        let short = Fake {
+            killed: vec![2],
+            ..Default::default()
+        };
+        let exit = tmp.path().join(TEMPORARY_EXIT_FILE);
+        run_in(tmp.path(), &bundle, &short, &ok, &memory)
+            .await
+            .unwrap();
+        assert!(exit.exists());
+        assert!(!tmp.path().join(RESULTS_FILE).exists());
+        std::fs::remove_file(&exit).unwrap(); // as the client does when it restarts the task
+        let enough = Fake::default();
+        run_in(tmp.path(), &bundle, &enough, &ok, &memory)
+            .await
+            .unwrap();
+        assert_eq!(enough.calls.load(Ordering::SeqCst), 2);
+        assert!(!exit.exists());
+        let (results, texts, _) = outputs(tmp.path());
+        assert_eq!(texts, b"page1page2page3");
+        assert!(results.pages.iter().all(|p| p.outcome == Outcome::Ok));
+
+        // A page that is killed every time fails alone in the end.
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = stage(tmp.path(), &[1, 2, 3]);
+        let memory = Memory::unreadable(tmp.path());
+        let exit = tmp.path().join(TEMPORARY_EXIT_FILE);
+        for run in 1..=MAX_PAGE_KILLS {
+            run_in(tmp.path(), &bundle, &short, &ok, &memory)
+                .await
+                .unwrap();
+            assert_eq!(exit.exists(), run < MAX_PAGE_KILLS, "run {run}");
+            let _ = std::fs::remove_file(&exit);
+        }
+        let (results, texts, _) = outputs(tmp.path());
+        assert_eq!(texts, b"page1page3");
+        assert_eq!(results.pages[1].outcome, Outcome::Error);
+    }
+
+    /// Memory that runs short between two pages stops the unit there, with page 1 kept.
+    #[tokio::test]
+    async fn a_bundle_checks_memory_again_before_each_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = stage(tmp.path(), &[1, 2, 3]);
+        let figures = tempfile::tempdir().unwrap();
+        let memory = crate::memgate::tests::vm_with(tmp.path(), figures.path(), 200);
+        let engine = Fake::default();
+        run_in(tmp.path(), &bundle, &engine, &ok, &memory)
+            .await
+            .unwrap();
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+        assert!(tmp
+            .path()
+            .join(crate::memgate::TEMPORARY_EXIT_FILE)
+            .exists());
+        assert_eq!(
+            Checkpoint::load_valid(tmp.path(), &bundle)
+                .unwrap()
+                .pages
+                .len(),
+            1
+        );
+        assert!(!tmp.path().join(RESULTS_FILE).exists());
     }
 
     #[tokio::test]

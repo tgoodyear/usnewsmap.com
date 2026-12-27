@@ -258,10 +258,8 @@ documented Linux multi-CPU and GPU pilot requirements or task resource limits.
    "/Library/Application Support/BOINC Data/Run_Podman" "$(command -v podman)" machine start
    ```
 
-   Do not reinitialize an existing machine. To resize one, first finish and
-   report all tasks and stop the client, then use the helper's `machine stop`,
-   `machine set --cpus 2 --memory 4096`, and `machine start` commands before
-   reopening Manager. Never stop the VM under running tasks.
+   Do not reinitialize an existing machine. To change its size, see
+   [Raise the VM's memory](#raise-the-vms-memory) below.
 
    Budget **1.5 GiB per concurrent ordinary OCR task plus VM overhead**; the
    scheduler sees the Mac's host RAM, not just the VM allocation. A conservative
@@ -285,20 +283,49 @@ documented Linux multi-CPU and GPU pilot requirements or task resource limits.
    | 16 GiB | 10            |
    | 24 GiB | 15            |
 
-   Pick one of two ways to make the numbers agree: raise the VM's RAM with
-   `machine set --memory` as described above, or lower the task count with
-   `<project_max_concurrent>` (or BOINC's "Use at most N% of the CPUs"). The
-   scheduler cannot do this for you, because it sees the Mac's host RAM, not the
-   VM's.
+   Pick one of two ways to make the numbers agree: raise the VM's RAM as
+   described next, or lower the task count with `<project_max_concurrent>` (or
+   BOINC's "Use at most N% of the CPUs"). The scheduler cannot do this for you,
+   because it sees the Mac's host RAM, not the VM's. Other containers in the same
+   VM use its memory too, so leave room for them.
 
-   If the VM runs out of memory, its kernel is the likely cause of Tesseract
-   being killed. The task log then shows `tesseract exited with signal: 9 (SIGKILL)`,
-   and the VM's kernel log shows `Out of memory: Killed process`. Pages finished
-   before the kill stay checkpointed, and the task resumes at the next page.
-   Observed on two Macs: an 8-CPU Mac ran up to 4 tasks at once with no kills,
-   and a 14-CPU Mac ran up to 21 at once and hit SIGKILLs, probably for that
-   reason. If you see the SIGKILL lines, lower the task count or raise the VM's
-   RAM.
+   <a id="raise-the-vms-memory"></a>**Raise the VM's memory.** Do this if a task
+   log shows `tesseract exited with signal: 9 (SIGKILL)` or
+   `tesseract was killed for memory`, or if tasks end with exit code 137. Leave
+   macOS enough memory of its own: a VM of half the Mac's RAM is a cautious
+   upper limit.
+
+   1. In Manager, select the project and click **No new tasks**. Wait until its
+      tasks have finished and reported. Never stop the VM under running tasks.
+   2. Quit BOINC Manager and let it stop the running tasks, so that the client
+      stops too.
+   3. In Terminal, look at the VM's current memory, then set the new one. The
+      number is in MiB: 8192 is 8 GiB, enough for 4 tasks at once.
+
+      ```sh
+      "/Library/Application Support/BOINC Data/Run_Podman" "$(command -v podman)" machine list
+      "/Library/Application Support/BOINC Data/Run_Podman" "$(command -v podman)" machine stop
+      "/Library/Application Support/BOINC Data/Run_Podman" "$(command -v podman)" machine set --memory 8192
+      "/Library/Application Support/BOINC Data/Run_Podman" "$(command -v podman)" machine start
+      "/Library/Application Support/BOINC Data/Run_Podman" "$(command -v podman)" machine list
+      ```
+
+      The last command should show the new memory.
+
+   4. Open BOINC Manager and click **Allow new tasks**.
+
+   **When the VM runs out of memory** its kernel kills a process, even though
+   every task is inside its own limit. The VM's kernel log then shows
+   `Out of memory: Killed process`. In a week of results from an 8-CPU Mac in
+   December 2026, none of the 88 tasks that ran with 4 or fewer at once had a
+   kill, and 31 of the 158 that ran 8 at once did. If the kernel kills Tesseract, the worker
+   asks BOINC to retry the task in three to five minutes, and the task resumes
+   at the same page. If it kills the whole container, the task is retried the same
+   way. After three kills on one page, that page is returned as failed and the
+   rest of the task goes on. A page that needs more than the container's own
+   1.5 GiB is not retried. Versions up to 1.11 don't retry: a killed page is
+   returned as failed, and a killed container fails the task with exit code 137
+   ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)).
 
    This small OCR profile is **not** a Surya profile: the current Surya CPU job
    requires **12 GiB**, so the previous 8 GiB example was insufficient. Separate
@@ -315,7 +342,8 @@ documented Linux multi-CPU and GPU pilot requirements or task resource limits.
    decision. A postponed task isn't an error. After 20 postponements the task
    starts anyway. The check can't see tasks that are starting at the same
    moment, so it softens an undersized VM but does not replace the sizing rule
-   above.
+   above. Version 1.11 checks only once, when a bundle starts or resumes, and
+   earlier versions may not check at all.
 
 3. **Verify `Run_Podman` pause and resume**: upstream `docker_wrapper` release 22 failed to resume paused containers on macOS because `Run_Podman` re-joins its arguments into a second shell command, so the unquoted `|` in `--format "{{.Names}}|{{.Status}}"` was parsed as a shell pipe (`client/Run_Podman.cpp`, `docker_wrapper.cpp` `get_container_state`). Our Mac app versions build `docker_wrapper` from the pinned BOINC commit with `boinc/scripts/patch-mac-wrapper.py` applied so `--format` pipe quoting survives `Run_Podman` and pause and resume work ([details](../../notes/2026-10-15-boinc-cross-platform-distribution.md)). This is a project application fix, not a replacement for the installed BOINC client or helper. After attaching, verify in Activity Monitor and the helper's `podman ps` output that suspending and resuming a task in BOINC Manager pauses and unpauses the container cleanly without duplicate-name errors.
 4. **Status**: runtime readiness was measured on a macOS Apple Silicon host (M1/16 GiB) with the unmodified stable **BOINC 8.2.11**, Homebrew **Podman 6.1.4**, and the BOINC-owned ARM VM above. Live client RPC reported that runtime after an idle-client restart. The pinned ARM OCR worker enforced `cpu.max=100000 100000`, `memory.max=1610612736`, `memory.swap.max=0`, `pids.max=64`, `NoNewPrivs=1`, and only `DAC_OVERRIDE`. This is **not** end-to-end acceptance: a reserved server cohort must still complete signed download, execution, client-controlled pause and resume, upload, validation, and bridge collection; Intel Mac acceptance remains unverified.

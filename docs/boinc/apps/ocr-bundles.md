@@ -59,6 +59,15 @@ saved outputs changed. A page that fails (Tesseract error, output over its limit
 wrong scan, refused model) is returned as `error`, and the rest still run. Only an unusable
 unit fails the whole task: a missing or short `pages`, an invalid manifest, or no Tesseract.
 
+A Tesseract killed with SIGKILL is the exception (#2732): the page is not recorded, and the
+worker asks the client to restart the task three to five minutes later, at that page. Free
+memory is checked before each page, with the same request when it is short. Before each page
+the worker also leaves the request (`boinc_temporary_exit`) in the slot, and removes it after
+the page, so a container that is killed whole is restarted too instead of failing with exit
+code 137. Kills are counted in `usnm_memory_kills.json` in the slot. A page killed three times
+is returned as `error`, and after 30 kills in one task none is retried. The code is
+`crates/usnm-boinc/src/memgate.rs`; a single-page unit works the same way.
+
 ## The server
 
 - **Submission.** `submit-remote` takes `JOB_UNITS=<id>+<id>...,<id>` and
