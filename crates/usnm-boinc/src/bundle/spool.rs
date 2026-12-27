@@ -225,7 +225,8 @@ pub(crate) fn settle_exact_only(project: &Path, record: &crate::Record) -> anyho
 }
 
 /// [`settle_exact_only`] for a job off the work queues that the server's checks refuse for a
-/// lasting `reason` and the controller gave up (`gate::give_up`).
+/// lasting `reason` and the controller gave up (`gate::give_up`). The marker an earlier reservation
+/// under the same id left is replaced: collect refuses it, so the job would never settle.
 pub(crate) fn settle_refused(
     project: &Path,
     record: &crate::Record,
@@ -243,7 +244,15 @@ pub(crate) fn settle_refused(
     );
     let stamp = &record.stamp;
     let note = format!("{REFUSED_NOTE}{reason}{REFUSED_STAMP}{stamp}{REFUSED_END}");
-    settle_unsent(project, record, &note)
+    if settle_unsent(project, record, &note)? {
+        return Ok(true);
+    }
+    let marker = unsent_marker(project, &record.job.id);
+    let old = refused_before(&std::fs::read(&marker)?, record);
+    if old {
+        crate::atomic(&marker, note.as_bytes())?;
+    }
+    Ok(old)
 }
 
 /// The text of the `_no_output_files` marker of a job that was given up ([`settle_refused`]),
@@ -279,6 +288,10 @@ pub(crate) fn refused_before(marker: &[u8], record: &crate::Record) -> bool {
     refusal(marker).is_some_and(|(_, stamp)| stamp.is_some_and(|s| s != record.stamp))
 }
 
+fn unsent_marker(project: &Path, id: &str) -> std::path::PathBuf {
+    project.join(format!("results/0/usnm_{id}_no_output_files"))
+}
+
 fn settle_unsent(project: &Path, record: &crate::Record, note: &str) -> anyhow::Result<bool> {
     let id = &record.job.id;
     ensure!(
@@ -291,9 +304,8 @@ fn settle_unsent(project: &Path, record: &crate::Record, note: &str) -> anyhow::
         "no results directory in {}",
         project.display()
     );
-    let spool = results.join("0");
-    std::fs::create_dir_all(&spool)?;
-    let marker = spool.join(format!("usnm_{id}_no_output_files"));
+    std::fs::create_dir_all(results.join("0"))?;
+    let marker = unsent_marker(project, id);
     if marker.try_exists()? {
         return Ok(false);
     }
@@ -1018,6 +1030,19 @@ mod tests {
         let error = error.await.unwrap_err().to_string();
         assert!(error.contains("an earlier reservation"), "{error}");
         assert_eq!(load(&s.root, &ids[0]).unwrap().stage, Stage::Reserved);
+        // Given up too, it gets a marker of its own, and is collected. A unit's marker is left.
+        assert!(super::settle_refused(&s.project, &again, "another reason").unwrap());
+        assert!(!super::settle_refused(&s.project, &again, "a third reason").unwrap());
+        let own = std::fs::read(marker(&ids[0])).unwrap();
+        assert!(!super::refused_before(&own, &again));
+        assert_eq!(
+            super::refusal_reason(&own).as_deref(),
+            Some("another reason")
+        );
+        collected_as_no_output(&s, &spool, &ids[0]).await;
+        std::fs::write(marker(&ids[0]), "no output files for the unit").unwrap();
+        assert!(!super::settle_refused(&s.project, &again, "no reason").unwrap());
+        std::fs::write(marker(&ids[0]), &note).unwrap();
         save(&s.root, &failed).unwrap();
         let out = usnm_store::open(s.project.join("out").to_str().unwrap()).unwrap();
         let no_row = s.project.join("no-row");
