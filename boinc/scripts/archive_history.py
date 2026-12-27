@@ -1380,7 +1380,8 @@ def pre_copy(args, scheduler, config, container, archive):
             (staging / part).mkdir(parents=True, exist_ok=True, mode=0o700)
         require(staging.stat().st_dev == (archive / "batches").stat().st_dev,
                 "the staging and the batches are on different filesystems: a copy could not be moved over")
-        there = staged_copies(staging, blobs)
+        # A copy unchanged since an earlier pre-copy read it back is trusted, as the dispatch does.
+        there = staged_copies(staging, blobs, reread=False)
         jobs = {}
         for blob in blobs:
             jobs.setdefault(JOB_BLOB.fullmatch(blob["name"])[1], []).append(blob["name"])

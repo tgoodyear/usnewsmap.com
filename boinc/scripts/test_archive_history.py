@@ -1001,6 +1001,13 @@ class ShortPauseTests(DispatchFixture):
         self.assertEqual(self.finish()[0], 0)
         self.assert_archived(before)
 
+    def test_a_second_pre_copy_does_not_read_unchanged_copies_again(self):
+        self.pre_copy()
+        with self.staged_reads() as read:
+            code, summary, errors = self.pre_copy()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((summary["copied"], summary["reused"], read), (0, self.total, []))
+
     def test_a_pre_copy_keeps_good_copies_and_removes_stale_ones_inside_the_staging_only(self):
         self.pre_copy()
         outside = Path(self.tmp.name) / "outside"
