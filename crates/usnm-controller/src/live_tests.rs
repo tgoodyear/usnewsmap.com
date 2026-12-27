@@ -874,6 +874,45 @@ fn given_back(bench: &Bench) -> BTreeSet<String> {
         .collect()
 }
 
+/// The jobs whose room was given back unused.
+async fn unused(bench: &Bench) -> i64 {
+    bench
+        .one(
+            "SELECT coalesce(sum(c.units), 0)::int8 FROM usnm_controller.room_charges c
+             JOIN usnm_controller.reservations r ON r.id = c.reservation
+             WHERE r.plan=$1 AND c.state='unused' AND c.resource='workunits'",
+        )
+        .await
+}
+
+/// The same hold fills the cap: it uses the room of the pages that got no job for others.
+#[tokio::test]
+async fn pg_controller_room_of_pages_given_back_is_used_again() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    // Slices of 10, 2 and 4 pages: one hold has room for them, or it ends after the second.
+    for (slices, holds) in [(3, vec![12]), (2, vec![8, 4])] {
+        let Some(mut bench) = Bench::new(PAGES, Mode::Live, "--max-global-pending 12").await else {
+            return;
+        };
+        bench.config.plans[0].refill.as_mut().unwrap().hold_slices = slices;
+        bench.fake.world.borrow_mut().answered = (1..=4).collect();
+        bench.step("w1").await;
+        assert_eq!(given_back(&bench), (1..=4).map(page).collect());
+        assert_eq!(unused(&bench).await, 4);
+        let submitted: Vec<i64> = bench
+            .one(
+                "SELECT array_agg(n ORDER BY hold) FROM (
+                     SELECT s.hold, sum(s.submitted)::int8 AS n
+                     FROM usnm_controller.refill_slices s
+                     JOIN usnm_controller.refill_holds h ON h.id = s.hold
+                     WHERE h.plan = $1 GROUP BY s.hold HAVING sum(s.submitted) > 0) x",
+            )
+            .await;
+        assert_eq!(submitted, holds, "hold_slices {slices}");
+        bench.all_done(5..=16, "").await;
+    }
+}
+
 #[tokio::test]
 async fn pg_controller_pages_answered_since_their_claim_are_given_back() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -895,6 +934,7 @@ async fn pg_controller_pages_answered_since_their_claim_are_given_back() {
             .one("SELECT count(*) FROM usnm_controller.page_owners WHERE plan=$1")
             .await;
         assert_eq!(owned, 0);
+        assert_eq!(unused(&bench).await, answered.len() as i64);
 
         // The next hold leaves them alone.
         let exports = bench.fake.world.borrow().ran["export"];

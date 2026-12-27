@@ -11416,6 +11416,51 @@ class RefillWorkerTests(unittest.TestCase):
         self.tick()
         self.assertEqual((self.state["claims"], len(self.fake.released)), ({}, 1))
 
+    def test_what_the_worker_gives_up_is_no_longer_selected(self):
+        # The tick selected them before the plan got its worker, which then found no job to make.
+        gone, short, kept = message(1), message(2), message(3)
+        for item in (gone, short, kept):
+            self.claim(item)
+        self.tick()
+        self.state["selected"] = {item["page"]: NOW for item in (gone, short, kept)}
+        self.add(page=gone["page"], message=gone["message_sha256"], release=True)
+        self.add(page=short["page"], message=short["message_sha256"], source_truncated="ends early")
+        self.add(page=kept["page"], message=f"{99:064x}", release=True)
+        self.tick()
+        self.assertEqual(list(self.state["selected"]), [kept["page"]])
+        self.assertEqual(list(self.state["claims"]), [kept["page"]])
+        self.assertEqual(self.fake.released, [gone["doc_id"]])
+
+    def test_a_journal_the_worker_deleted_since_it_was_read_keeps_no_page_selected(self):
+        for selected in (True, False):
+            with self.subTest(selected=selected):
+                self.setUp()
+                self.deleted_since_read(selected)
+
+    def deleted_since_read(self, selected):
+        gone, kept = self.worker_job(1), self.worker_job(2)
+        self.tick()
+        # Selected before, or first selected by the stale reading itself.
+        self.state["selected"] = {gone: NOW, kept: NOW} if selected else {kept: NOW}
+        self.state["refill_worker_given_up"] = [kept]
+        self.add(page=gone, message=message(1)["message_sha256"], release=True)
+        stale, reads = self.fake.records(), []
+        self.fake.rows = [row for row in self.fake.rows if row["job"]["message"]["page"] != gone]
+        fresh = self.fake.records
+
+        def records():
+            # The tick's first reading is from just before the worker's export deleted the journal.
+            reads.append(1)
+            return copy.deepcopy(stale) if len(reads) == 1 else fresh()
+
+        self.fake.records = records
+        self.tick()
+        self.assertIn([gone], [state.get("refill_worker_given_up") for state in self.saved])
+        self.tick()
+        self.assertNotIn("refill_worker_given_up", self.state)
+        # The page whose journal is still there stays selected.
+        self.assertEqual(self.state["selected"], {kept: NOW})
+
     def test_a_tick_killed_before_it_saved_the_number_takes_the_same_entries_again(self):
         page = self.worker_job(1)
         self.tick()
