@@ -271,6 +271,8 @@ struct Sent {
     settled: usize,
     /// Jobs left out, as their claims came too near their end.
     left: usize,
+    /// New pages that the export passed over: the room reserved for them is free again.
+    unused: usize,
     /// Why the hold ends with this slice.
     ends: Option<&'static str>,
 }
@@ -890,7 +892,8 @@ impl<'a, R: Runner> Worker<'a, R> {
                 why = CLAIMS_LOCKED;
                 break;
             }
-            if last || (more && next.taken == 0) {
+            // Without room nothing was claimed, and this slice may have given some back.
+            if last || (more && next.taken == 0 && sent.unused == 0) {
                 break;
             }
             // A room is only as good as its ticket, and the locks have others waiting. A slice
@@ -904,7 +907,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 last = true;
             }
             most = most.saturating_sub(next.taken);
-            room = room.saturating_sub(next.new);
+            room = room.saturating_sub(next.new) + sent.unused;
             if !next.ready.is_empty() {
                 queue.push_back(Out::Ready(next.ready));
             }
@@ -1178,12 +1181,12 @@ impl<'a, R: Runner> Worker<'a, R> {
         }
         let all = ready.len();
         let pages: Vec<String> = ready.iter().map(|r| r.page.clone()).collect();
-        let new: BTreeSet<&String> = ready
+        let new: BTreeSet<String> = ready
             .iter()
             .filter(|r| !r.counted)
-            .map(|r| &r.page)
+            .map(|r| r.page.clone())
             .collect();
-        let (slice, mine, full) = self
+        let (slice, mine, reservation, full) = self
             .db
             .transaction(async |t| {
                 // The room's lock goes before the pages', as the ledger has it.
@@ -1225,7 +1228,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 } else {
                     Some(store::add_slice(t, work.hold, reservation, &mine).await?)
                 };
-                Ok((slice, mine, !over.is_empty()))
+                Ok((slice, mine, reservation, !over.is_empty()))
             })
             .await?;
         let ends = full.then_some("ledger_full");
@@ -1260,7 +1263,9 @@ impl<'a, R: Runner> Worker<'a, R> {
             Ok(()) => rules::passed_over(&journals, &among),
             Err(_) => rules::PassedOver::default(),
         };
-        self.give_back(refill, work, &passed.pages).await?;
+        let unused = passed.pages.iter().filter(|p| new.contains(*p)).count();
+        self.give_back(refill, work, &passed.pages, reservation, unused)
+            .await?;
         let whole = exported.is_ok() && jobs.len() + passed.pages.len() == among.len();
         let mut sent = self
             .submit(refill, work, slice, &jobs, whole, false)
@@ -1277,6 +1282,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             if passed.pages.len() == among.len() {
                 // The next pages may well have jobs.
                 sent.settled = passed.pages.len();
+                sent.unused = unused;
                 sent.ends = ends;
                 return Ok(sent);
             }
@@ -1289,17 +1295,21 @@ impl<'a, R: Runner> Worker<'a, R> {
             ends
         };
         sent.settled += passed.pages.len();
+        sent.unused = unused;
         Ok(sent)
     }
 
     /// Gives back pages that the export passed over, as `prepare` does those without a scan: each was
     /// answered in the ledger after its claim. The tick no longer renews their leases, and the next
-    /// claim that gets such a message deletes it.
+    /// claim that gets such a message deletes it. `unused` of them are new, with room in the
+    /// `reservation`: the export has ended, so no job can use it any more.
     async fn give_back(
         &self,
         refill: &Refill,
         work: &Work<'_, R>,
         pages: &[String],
+        reservation: Option<i64>,
+        unused: usize,
     ) -> anyhow::Result<()> {
         if pages.is_empty() {
             return Ok(());
@@ -1326,7 +1336,15 @@ impl<'a, R: Runner> Worker<'a, R> {
         self.record(work, entries, false).await?;
         write_handover(&refill.handover, &work.fence.plan, &work.entries.borrow())?;
         self.db
-            .transaction(async |t| ledger::give_pages(t, work.fence, pages).await)
+            .transaction(async |t| {
+                if let Some(reservation) = reservation.filter(|_| unused > 0) {
+                    let units = unused as i64;
+                    let units =
+                        Amounts::from([(Resource::Workunits, units), (Resource::Journals, units)]);
+                    ledger::unused(t, work.fence, reservation, &units).await?;
+                }
+                ledger::give_pages(t, work.fence, pages).await
+            })
             .await?;
         Ok(())
     }
@@ -1428,6 +1446,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             pages: taken,
             settled: settled_now,
             left: left.len(),
+            unused: 0,
             ends: None,
         })
     }

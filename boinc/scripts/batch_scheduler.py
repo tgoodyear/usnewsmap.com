@@ -3657,6 +3657,9 @@ class QueueFeed:
             claim = self.claims.get(entry["page"])
             if claim is not None and claim.get("message") == entry.get("message"):
                 refill_worker_scan(claim, entry)
+                if (entry.get("release") or entry.get("source_truncated")) and entry["page"] not in journals:
+                    # The tick may have selected it before the worker had it: no job of it will come.
+                    self.state.get("selected", {}).pop(entry["page"], None)
         if fresh:
             record_fresh()
         self.state["refill_worker_seq"] = entries[-1]["seq"]

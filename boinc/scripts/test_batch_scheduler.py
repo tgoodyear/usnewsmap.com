@@ -11416,6 +11416,21 @@ class RefillWorkerTests(unittest.TestCase):
         self.tick()
         self.assertEqual((self.state["claims"], len(self.fake.released)), ({}, 1))
 
+    def test_what_the_worker_gives_up_is_no_longer_selected(self):
+        # The tick selected them before the plan got its worker, which then found no job to make.
+        gone, short, kept = message(1), message(2), message(3)
+        for item in (gone, short, kept):
+            self.claim(item)
+        self.tick()
+        self.state["selected"] = {item["page"]: NOW for item in (gone, short, kept)}
+        self.add(page=gone["page"], message=gone["message_sha256"], release=True)
+        self.add(page=short["page"], message=short["message_sha256"], source_truncated="ends early")
+        self.add(page=kept["page"], message=f"{99:064x}", release=True)
+        self.tick()
+        self.assertEqual(list(self.state["selected"]), [kept["page"]])
+        self.assertEqual(list(self.state["claims"]), [kept["page"]])
+        self.assertEqual(self.fake.released, [gone["doc_id"]])
+
     def test_a_tick_killed_before_it_saved_the_number_takes_the_same_entries_again(self):
         page = self.worker_job(1)
         self.tick()
