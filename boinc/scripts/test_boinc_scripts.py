@@ -2431,7 +2431,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         r = self.export_of_jobs(jobs, 'case "$*" in ' + "|".join(f'"handoff put "*dispatch/jobs/{b}*' for b in bad)
                                 + ') exit 1 ;; esac\n')
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("could not write 2 of 20 jobs back", r.stderr)
+        last = r.stderr.split("could not write 2 of 20 jobs back")[1].splitlines()[0]
+        self.assertEqual(set(re.findall(r"[0-9a-f]{64}", last)), set(bad))
         self.assertEqual(set(self.job_puts()), set(jobs))
         # Side by side once, or not at all if the other had failed before it started, then five
         # tries for the first and one for the second. The export names its jobs in no set order.
@@ -2450,6 +2451,33 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         for job in jobs:
             self.assertRegex(r.stdout, rf"USNM-HANDOFF-RECORD \S*/jobs/{job}/record.json \{{\}}")
         self.assertLess(len(self.job_puts()), len(jobs))
+
+    def test_handoff_export_logs_the_records_while_other_writes_still_wait(self):
+        # One write fails at once. Another starts with it and ends only when it sees the records.
+        jobs = [f"{n:064x}" for n in range(1, 21)]
+        bad, slow = jobs[0], jobs[1]
+        out, seen = os.path.join(self.tmp, "stdout"), os.path.join(self.tmp, "seen")
+        wait = (f'  for i in $(seq 100); do grep -q "{slow}/record.json" "{out}" && : > "{seen}" && break\n'
+                '    sleep 0.1; done ;;\n')
+        once = os.path.join(self.tmp, "failed-once")
+        real = subprocess.run
+
+        def run(*a, **kw):
+            with open(out, "w") as f:
+                kw.pop("capture_output", None)
+                r = real(*a, **{**kw, "stdout": f, "stderr": subprocess.PIPE})
+            with open(out) as f:
+                r.stdout = f.read()
+            return r
+
+        with mock.patch.object(subprocess, "run", run):
+            r = self.export_of_jobs(jobs, f'case "$*" in "handoff put "*dispatch/jobs/{bad}*)\n'
+                                          f'  [ -e "{once}" ] || {{ sleep 0.5; : > "{once}"; exit 1; }} ;;\n'
+                                          f'"handoff put "*dispatch/jobs/{slow}*)\n' + wait + 'esac\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(seen), r.stdout + r.stderr)
+        for job in (bad, slow):
+            self.assertIn(f"wrote dispatch/jobs/{job} back after all", r.stderr)
 
     def test_handoff_export_works_in_a_directory_with_an_at_sign(self):
         # xargs puts the name in place of every @ in its command.

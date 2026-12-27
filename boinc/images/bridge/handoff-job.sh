@@ -464,27 +464,50 @@ put_back() {
 # put_back_jobs jobs/ID...: writes an export's jobs back, STAGE_PARALLEL at a time. The export
 # holds the hand-off lock meanwhile, and every write is synced: one at a time, 500 jobs took
 # 30 s to 3 minutes. A put holds its files in memory, so jobs that keep their scan go one at a time.
-# After a write that failed no other is started side by side. The records of the jobs not written
-# yet then go in the log first: with the store down, the run's time limit can end the tries below.
-# Each of those jobs is tried again here. Once one has failed all its tries, the rest get one each.
+# After a write that failed no other is started side by side. The writer that failed first puts the
+# records of the jobs not written yet in the log at once: with the store down, the run's time limit
+# can end it while the other writers or the tries below still wait. A job written after that gets a
+# line that says so, for whoever restores the records. Each job left is tried again here. Once one
+# has failed all its tries, the rest get one each.
 put_back_jobs() {
-  local d done_jobs width=$STAGE_PARALLEL tries=5 failed=0 left=()
+  local d width=$STAGE_PARALLEL tries=5 left=() unwritten=()
   [ "$#" -gt 0 ] || return 0
   for d in "$@"; do [ ! -e "$root/$d/page" ] || width=1; done
-  # 255 is what stops xargs. The directory goes through the environment: xargs replaces every @.
-  done_jobs=$(printf '%s\0' "$@" | PUT_ROOT=$root xargs -0 -r -P "$width" -I@ \
-    sh -c 'usnm-boinc handoff put --from "$PUT_ROOT/$1" --to-url "$HANDOFF_URL" --prefix "dispatch/$1" >&2 || exit 255
-      printf "%s\n" "$1"' _ @) || true
-  for d in "$@"; do
-    [[ $'\n'$done_jobs$'\n' == *$'\n'"$d"$'\n'* ]] || left+=("$d")
+  printf '%s\n' "$@" > "$work/put-all"
+  : > "$work/put-done"
+  # 255 is what stops xargs. The names go through the environment: xargs replaces every @.
+  printf '%s\0' "$@" | PUT_ROOT=$root PUT_WORK=$work xargs -0 -r -P "$width" -I@ \
+    bash -c 'root=$PUT_ROOT work=$PUT_WORK; put_one_of_many "$1"' _ @ || true
+  while IFS= read -r d; do left+=("$d"); done < <(jobs_to_put)
+  for d in ${left[@]+"${left[@]}"}; do
+    if put_back_one "$tries" "$d"; then
+      log "wrote dispatch/$d back after all"
+    else
+      unwritten+=("${d#jobs/}")
+      tries=1
+    fi
   done
-  [ "${#left[@]}" -gt 0 ] || return 0
-  log_records "${left[@]}" || true
-  for d in "${left[@]}"; do
-    put_back_one "$tries" "$d" || { failed=$((failed + 1)); tries=1; }
-  done
-  [ "$failed" -eq 0 ] || fail "could not write $failed of $# jobs back; their records are in this log"
+  [ "${#unwritten[@]}" -eq 0 ] ||
+    fail "could not write ${#unwritten[@]} of $# jobs back; restore the records of these from this log, and of no others: ${unwritten[*]}"
 }
+# jobs_to_put: the jobs of put_back_jobs that are not written yet.
+jobs_to_put() { grep -vxFf "$work/put-done" "$work/put-all" || true; }
+# put_one_of_many jobs/ID: one writer of put_back_jobs. The mark comes before the list of jobs left
+# is read, and a finished write is listed before the mark is looked for, so no job is missed by both.
+put_one_of_many() {
+  local left=() d
+  if usnm-boinc handoff put --from "$root/$1" --to-url "$HANDOFF_URL" --prefix "dispatch/$1"; then
+    printf '%s\n' "$1" >> "$work/put-done"
+    [ ! -d "$work/put-failed" ] || log "wrote dispatch/$1 back after all"
+    return 0
+  fi
+  if mkdir "$work/put-failed" 2> /dev/null; then
+    while IFS= read -r d; do left+=("$d"); done < <(jobs_to_put)
+    log_records "${left[@]}" || true
+  fi
+  return 255
+}
+export -f log log_records jobs_to_put put_one_of_many
 case "${HANDOFF_STEP:-}" in
   export)
     [[ ${HANDOFF_MANIFEST:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]] &&

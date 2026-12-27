@@ -135,6 +135,7 @@ dispatch root's `quarantine/<job>/` and the job marked held. Stop there: `ocr-sy
 marks the job failed. Each run writes back only the journal entries it touched; run one
 execution at a time all the same. If a write-back keeps failing, the job's log carries the
 record (`USNM-HANDOFF-RECORD` lines), since a lost reservation's record can't be made again.
+An export can log records of jobs it wrote later; restore only the ones its last message names.
 
 For pages taken off the Azure work queues, the controller runs two more steps, `claim`
 (`CLAIM_NONCE`, `HANDOFF_MANIFEST`, optionally `CLAIM_MAX`, `CLAIM_QUEUES`,

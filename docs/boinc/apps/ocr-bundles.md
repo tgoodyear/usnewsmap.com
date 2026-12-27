@@ -566,8 +566,12 @@ jq -r 'select(.plan == "chr-lines-1621") | "\(.job.id) \(.stage) \(.job.message.
 
 Each line is a job id, its stage and its page. Keep the jobs of this export's pages, including
 any still at `prepared`. Run the export again with the same variables plus `--var HANDOFF_JOBS=<those job ids>`, so the existing
-records load. If a write-back failed and the log has `USNM-HANDOFF-RECORD` lines, restore the
-records from them first.
+records load. If a write-back failed, first restore the records of the jobs that were not written,
+from the log's `USNM-HANDOFF-RECORD` lines. The last message, `could not write … jobs back`, names
+those jobs. The log also has records of jobs that were written later. Don't restore those: the
+job may have moved on, and the old record would undo that. If the run was ended before that
+message, leave out every job with a `wrote dispatch/jobs/<job id> back after all` line, and every
+job whose record is in the store.
 
 ### 5. Submit, collect and check
 
