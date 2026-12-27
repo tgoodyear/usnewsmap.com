@@ -93,7 +93,9 @@
 # --include-failed (#2725; default off) also archives the plan's pages whose job failed for good and
 # was dead-lettered. Without it their records never leave the BOINC server. The page can then not be
 # retried (#1328, #1417), so only jobs that failed at least --failed-min-age-hours N ago (default 168)
-# are taken; --min-age-hours does not count for them. Install the archive tool and the
+# are taken; --min-age-hours does not count for them. Not with --alongside: the controller would run
+# during the bridge step, when neither the hand-off nor a finished batch shows such a job, and could
+# export its page again under the same id. Run it by itself, with the controller paused. Install the archive tool and the
 # batch_scheduler.py beside it that know the flag, on the controller host, before setting it.
 #
 # --bridge-lock-wait-mins N (#2118; default 0, off; 1 to 30) moves the wait for the BOINC host's
@@ -286,9 +288,6 @@ while [ $# -gt 0 ]; do
     *) echo "error: unknown argument: $1" >&2; usage ;;
   esac
 done
-# What every dispatch call gets besides --include-held, dry runs and pre-copies included.
-FAILED_ARGS=()
-if $INCLUDE_FAILED; then FAILED_ARGS=(--include-failed --failed-min-age-hours "$FAILED_MIN_AGE"); fi
 # Without trailing slashes, so "$STATE_DIR".* names siblings, not entries inside it.
 while [ "${STATE_DIR%/}" != "$STATE_DIR" ] && [ "$STATE_DIR" != / ]; do STATE_DIR=${STATE_DIR%/}; done
 while [ "${CHECK_FAMILY%/}" != "$CHECK_FAMILY" ] && [ "$CHECK_FAMILY" != / ]; do CHECK_FAMILY=${CHECK_FAMILY%/}; done
@@ -319,14 +318,18 @@ refresh_checks() {
   for dir in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do CHECKS+=(--check-state-dir "$dir"); done
 }
 refresh_checks
-for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS"; do
-  [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins and --bridge-lock-wait-mins are numbers"
+for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS" "$FAILED_MIN_AGE"; do
+  [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins, --bridge-lock-wait-mins and --failed-min-age-hours are numbers"
 done
+# What every dispatch call gets besides --include-held, dry runs included.
+FAILED_ARGS=()
+if $INCLUDE_FAILED; then FAILED_ARGS=(--include-failed --failed-min-age-hours "$FAILED_MIN_AGE"); fi
 for n in "$YIELD_BACKLOG" "$YIELD_JOURNALS"; do
   [[ $n =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "--yield-backlog and --yield-journals-under are numbers"
 done
 [ $((YIELD_BACKLOG > 0)) -eq $((YIELD_JOURNALS > 0)) ] || die "--yield-backlog and --yield-journals-under go together"
 [ "$YIELD_BACKLOG" -eq 0 ] || $ALONGSIDE || die "--yield-backlog needs --alongside"
+! $INCLUDE_FAILED || ! $ALONGSIDE || die "--include-failed does not go with --alongside"
 ! $SHORT_PAUSE || $ALONGSIDE || die "--short-pause needs --alongside"
 ! $COPY_BESIDE || $SHORT_PAUSE || die "--copy-beside-bridge needs --short-pause"
 # Base 10, so a leading zero is not read as octal.
@@ -971,7 +974,7 @@ pre_copy() {
   [ "$allowed" -gt 0 ] || return 0
   to=$(mktemp) || { echo "warning: no temporary file for the pre-copy; the batch copies everything itself" >&2; return 0; }
   dispatch_tool "$allowed" "$to" --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
-    ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} ${CHECKS[@]+"${CHECKS[@]}"} --pre-copy || status=$?
+    ${CHECKS[@]+"${CHECKS[@]}"} --pre-copy || status=$?
   cat "$to"
   rm -f "$to"
   [ "$status" -eq 0 ] ||

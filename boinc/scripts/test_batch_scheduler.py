@@ -1250,11 +1250,16 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(submitted(), self.fake.actions)
         self.assertNotIn("archived_failed_runs", self.state)
         self.assertNotIn("archived_runs", self.state)
-        # A published run of the same job counts before the failed one, whichever is older.
+        # The latest run of the same job counts, however an earlier one ended.
         write("0582", "published")
-        write("0583", "failed")
         self.assertEqual(batch.archived_run_of(archive, job_id), ("0582", "published"))
         self.assertEqual(batch.archived_published_run(archive, job_id), "0582")
+        write("0583", "failed")
+        self.assertEqual(batch.archived_run_of(archive, job_id), ("0583", "failed"))
+        self.assertIsNone(batch.archived_published_run(archive, job_id))
+        # A batch whose bridge step hasn't ended doesn't count yet.
+        write("0584", "published")
+        (archive / "batches/0584/receipts/bridge.json").unlink()
 
     def test_foreign_assimilated_backlog_blocks_recovered_submissions(self):
         own = [record(self.config["pages"][0]["page"], 1), record(self.config["pages"][1]["page"], 2)]

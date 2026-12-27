@@ -425,7 +425,7 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual((summary["batches"], summary["pages"]), (["0001", "0002"], 10))
 
     def test_include_failed_reaches_every_dispatch_call_and_is_off_by_default(self):
-        args = ("--alongside", "--short-pause", "--skip-if-idle", "--max-batches", "1", "--pages", "7")
+        args = ("--skip-if-idle", "--max-batches", "1", "--pages", "7")
         for extra, wanted in (((), None), (("--include-failed",), "168"),
                               (("--include-failed", "--failed-min-age-hours", "48"), "48")):
             with self.subTest(extra=extra):
@@ -434,15 +434,25 @@ class HeldArchive(unittest.TestCase):
                 done = self.run_archive(*args, *extra)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 calls = [line for line in self.log() if line.startswith("tool dispatch") and "--finish" not in line]
-                self.assertTrue([line for line in calls if "--pre-copy" in line])
                 self.assertTrue([line for line in calls if "--apply" in line])
-                self.assertTrue([line for line in calls if "--pre-copy" not in line and "--apply" not in line])
+                self.assertTrue([line for line in calls if "--apply" not in line])
                 for line in calls:
                     self.assertIn("--include-held --min-age-hours 1 --pages 7", line)
                     if wanted is None:
                         self.assertNotIn("failed", line)
                     else:
                         self.assertIn(f"--include-failed --failed-min-age-hours {wanted}", line)
+
+    def test_include_failed_is_refused_beside_a_running_controller_or_with_a_bad_age(self):
+        (self.root / "log").write_text("")
+        for extra, message in ((("--include-failed", "--alongside"), "does not go with --alongside"),
+                               (("--include-failed", "--failed-min-age-hours", "week"), "are numbers"),
+                               (("--include-failed", "--failed-min-age-hours", "-1"), "are numbers")):
+            with self.subTest(extra=extra):
+                done = self.run_archive(*extra)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(message, done.stderr)
+                self.assertEqual(self.log(), [])
 
     def test_short_pause_goes_on_without_a_pre_copy_that_fails(self):
         done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1", FAKE_PRE_COPY_FAILS="1")

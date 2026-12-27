@@ -4973,8 +4973,8 @@ def archived_published_run(archive, job_id):
 
 def archived_run_of(archive, job_id):
     """The archive batch that holds a run of `job_id` that is over, and how it ended, as (batch,
-    "published" or "failed"), or None (#2340 follow-up, #2725). A published run counts before a
-    failed one: a job refused for good and archived can run later under the same id.
+    "published" or "failed"), or None (#2340 follow-up, #2725). The latest batch counts: a job can
+    run again under the same id once BOINC has purged its workunit.
 
     The history archive (archive_history.py, held-archive.sh) takes a published page's journal
     and spool out of the hand-off, and its bridge journal and spool out of the BOINC host. It
@@ -4990,9 +4990,9 @@ def archived_run_of(archive, job_id):
     (`archive_history.py dispatch --include-failed`), with its journal at `failed`."""
     if archive is None or not ID.fullmatch(job_id):
         return None
-    failed = None
     try:
-        for path in sorted(archive.glob(f"batches/[0-9]*/handoff/dispatch/jobs/{job_id}/record.json")):
+        for path in sorted(archive.glob(f"batches/[0-9]*/handoff/dispatch/jobs/{job_id}/record.json"),
+                           reverse=True):
             batch = path.parents[4]
             if path.is_symlink() or path.stat().st_size > 131072:  # read_journal_cache's journal limit
                 continue
@@ -5005,12 +5005,10 @@ def archived_run_of(archive, job_id):
                         for name in ("dispatch.json", "bridge.json")]
             if all(isinstance(receipt, dict) and receipt.get("complete") is True
                    and receipt.get("manifest_sha256") == manifest for receipt in receipts):
-                if record["stage"] == "published":
-                    return batch.name, "published"
-                failed = batch.name, "failed"
+                return batch.name, record["stage"]
     except (OSError, ValueError):
         return None
-    return failed
+    return None
 
 
 def settled(record):

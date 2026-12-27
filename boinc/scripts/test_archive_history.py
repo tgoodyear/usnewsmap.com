@@ -1538,6 +1538,63 @@ class FailedTests(DispatchFixture):
         self.assertFalse(self.jobs_in_container() & {job_id(8), job_id(15), job_id(150)})
         self.assertEqual(self.state_now()["published"], 1)
 
+    def put_retry(self, number, intent=False):
+        self.container.put(f"dispatch/retries/{job_id(number)}{'.intent' if intent else ''}.json", b"{}", time.time())
+
+    def test_a_page_the_retry_step_has_begun_with_stays(self):
+        def failed():
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual(code, 0)
+            return summary["pages"]["eligible_failed"]
+
+        # The finished retry 15 -> 150 is the chain itself.
+        self.put_retry(15, intent=True)
+        self.assertEqual(failed(), 1)
+        self.put_retry(15)
+        self.assertEqual(failed(), 2)
+        self.put_retry(8, intent=True)  # its child is reserved at most
+        self.assertEqual(failed(), 1)
+        self.put_retry(150)  # its child's journal is missing
+        self.assertEqual(failed(), 0)
+        self.assertEqual(run(self.argv())[0], 0)
+
+    def test_a_request_beside_an_earlier_job_of_the_chain_keeps_the_page(self):
+        self.container.put(f"dispatch/jobs/{job_id(15)}/superseding/letter.json", b"{}", time.time())
+        code, summary, _ = run(self.argv("--include-failed"))
+        self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, 1))
+
+    def test_a_stopped_batch_is_not_resumed_over_a_retry_begun_since(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        self.put_retry(8, intent=True)
+        before = self.snapshot()
+        code, _, errors = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        self.assertIn("were retried since it was planned", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_a_stopped_batch_is_not_resumed_beside_an_older_controller(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        before, load_scheduler = self.snapshot(), archive.load_scheduler
+
+        def older(*args, **kwargs):
+            module = load_scheduler(*args, **kwargs)
+            del module.archived_run_of
+            return module
+
+        with mock.patch.object(archive, "load_scheduler", older):
+            code, _, errors = self.apply()  # the batch's own manifest says what it holds
+        self.assertEqual(code, 1)
+        self.assertIn("predates --include-failed", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_it_is_refused_with_a_pause_that_ends_before_the_bridge_step(self):
+        for extra in (("--apply", "--short-pause"), ("--pre-copy",)):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as errors:
+                archive.main(self.argv("--include-failed", "--archive-dir", str(self.archive_dir), *extra))
+            self.assertIn("--include-failed does not go with", errors.getvalue())
+
     def test_an_older_controller_is_refused(self):
         before, load_scheduler = self.snapshot(), archive.load_scheduler
 

@@ -107,6 +107,8 @@ LEASE_BLOB = "scheduler/controller.lock"
 JOB_ROOTS = ("dispatch/jobs/", "dispatch/quarantine/", "spool/")
 JOB_BLOB = re.compile(r"(?:dispatch/jobs|dispatch/quarantine|spool)/([0-9a-f]{64})/[^/].*")
 RECORD_BLOB = re.compile(r"dispatch/jobs/([0-9a-f]{64})/record\.json")
+RETRIES_ROOT = "dispatch/retries/"
+RETRY_BLOB = re.compile(r"dispatch/retries/([0-9a-f]{64})(\.intent)?\.json")
 REQUESTS = 16
 DEFAULT_PAGES = 1000
 MAX_PAGES = 5000
@@ -840,7 +842,26 @@ def retry_requested(blobs):
     return {blob["job"] for name, blob in blobs.items() if "/superseding/" in name or "/deadline-retry/" in name}
 
 
-def failed_for_good(state, page, chain, retried):
+def list_retries(container):
+    """The jobs the controller's retry step (`usnm-boinc controller-retry`) has worked on, as
+    (begun, retried). It writes dispatch/retries/<parent>.intent.json before it reserves the child
+    and dispatch/retries/<parent>.json once the child is exported: `begun` has only the first, so
+    its child may exist nowhere else yet."""
+    intents, retried = set(), set()
+    for entry in container.list(RETRIES_ROOT):
+        if match := RETRY_BLOB.fullmatch(entry["name"] or ""):
+            (intents if match[2] else retried).add(match[1])
+    return frozenset(intents - retried), frozenset(retried)
+
+
+def retry_under_way(jobs, retries):
+    """Whether a chain of failed jobs has a retry the journals don't show: one begun for any of its
+    jobs, or a finished one of its last job, whose child would be the chain's end."""
+    begun, retried = retries
+    return not begun.isdisjoint(jobs) or jobs[-1] in retried
+
+
+def failed_for_good(state, page, chain, retried, retries):
     """Why a chain that ends `failed` can't be archived yet, or None (#2725). The controller
     records a job in `dead_lettered` only once its queue message was ended, so nothing of the
     page is still to be done unless an operator asked for a retry."""
@@ -848,15 +869,15 @@ def failed_for_good(state, page, chain, retried):
     claim = state.get("claims", {}).get(page)
     if jobs[-1] not in state.get("dead_lettered", {}):
         return "failed_not_dead_lettered"
-    if (isinstance(claim, dict) and claim.get("supersedes")) or jobs[-1] in retried \
-            or any(job in state.get("deadline_retries", {}) for job in jobs):
+    if (isinstance(claim, dict) and claim.get("supersedes")) or not retried.isdisjoint(jobs) \
+            or any(job in state.get("deadline_retries", {}) for job in jobs) or retry_under_way(jobs, retries):
         return "failed_retried_or_superseded"
     return None
 
 
 def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_held=False,
            include_failed=False, failed_min_age_hours=DEFAULT_FAILED_MIN_AGE_HOURS,
-           others=frozenset(), passed=frozenset()):
+           others=frozenset(), passed=frozenset(), retries=(frozenset(), frozenset())):
     """The oldest fully published pages, up to `pages`, as (chosen, summary). A page qualifies
     when every journal it has forms one retry chain that ends `published`, the last write of
     that journal is at least min_age_hours old, and the controller's state agrees: a page of
@@ -865,7 +886,7 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     scope kept from publication (#835): a page of this plan, claimed with a message, whose
     kept result is in the container. With include_failed, a chain of this plan may also end in
     a job that failed for good and was dead-lettered, at least failed_min_age_hours ago
-    (#2725, failed_for_good). A page that a checked plan has claimed or selected
+    (#2725, failed_for_good, with `retries` from list_retries). A page that a checked plan has claimed or selected
     (`others`, from --check-state-dir) stays, whichever plan's journals it has: once they are
     gone, that plan would export it again under the same deterministic job id, whose workunit
     row still exists, and every tick would refuse with an SQL/journal mismatch (#1713). A page
@@ -915,7 +936,7 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
             # Only its own plan's state says whether the job was dead-lettered.
             skip("failed_for_another_plan")
             continue
-        if failed and (reason := failed_for_good(state, page, chain, retried)):
+        if failed and (reason := failed_for_good(state, page, chain, retried, retries)):
             skip(reason)
             continue
         blob = blobs[f"dispatch/jobs/{current['job']['id']}/record.json"]
@@ -1092,7 +1113,8 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
                            min_age_hours=args.min_age_hours, include_held=include_held,
                            include_failed=include_failed,
                            failed_min_age_hours=args.failed_min_age_hours if include_failed else 0,
-                           others=other_plans_pages(scheduler, args), passed=frozenset(conflicts_before))
+                           others=other_plans_pages(scheduler, args), passed=frozenset(conflicts_before),
+                           **({"retries": list_retries(container)} if include_failed else {}))
     jobs = sorted(job for page in chosen for job in page["jobs"])
     require(len(set(jobs)) == len(jobs), "a job belongs to two pages; reconcile the journals first")
     entries = state_entries(config, state, chosen, now)
@@ -1623,6 +1645,10 @@ def batch_manifest(batch, scheduler, config):
     require(manifest["account"] == config["account"] and manifest["plan"] == config["plan"]
             and manifest["config_sha256"] == scheduler.digest(config),
             f"batch {batch.name} was planned for another allocation")
+    # Planned with a newer batch_scheduler.py than the one here now: see plan_batch.
+    require(not manifest.get("include_failed") or hasattr(scheduler, "archived_run_of"),
+            f"batch {batch.name} has failed jobs and the batch_scheduler.py beside this tool predates "
+            "--include-failed; update it first")
     return manifest
 
 
@@ -1709,6 +1735,13 @@ def dispatch(args):
             require(not claimed, f"{len(claimed)} of batch {batch.name}'s pages are claimed or selected by a "
                                  f"checked plan since it was planned (first: {claimed[0] if claimed else ''}); "
                                  "reconcile before resuming")
+            failed = [page for page in manifest["pages"] if page.get("failed")]
+            if failed:
+                # The controller may have run since it was planned.
+                retries = list_retries(container)
+                begun = sorted(page["page"] for page in failed if retry_under_way(page["jobs"], retries))
+                require(not begun, f"{len(begun)} of batch {batch.name}'s failed pages were retried since it was "
+                                   f"planned (first: {begun[0] if begun else ''}); reconcile before resuming")
             progress(f"resuming batch {batch.name}")
         else:
             manifest, summary = plan_batch(scheduler, config, state, container, now, args)
@@ -4133,6 +4166,9 @@ def main(argv=None):
             parser.error("--apply, --pre-copy and --finish are three separate runs")
         if args.short_pause and not args.apply:
             parser.error("--short-pause goes with --apply")
+        if args.include_failed and (args.short_pause or args.pre_copy):
+            # Both leave the controller running until the bridge step has ended.
+            parser.error("--include-failed does not go with --short-pause or --pre-copy")
         if (args.pre_copy or args.finish) and args.archive_dir is None:
             parser.error("--pre-copy and --finish need --archive-dir")
     if args.step == "dispatch" and args.min_age_hours < 0:
