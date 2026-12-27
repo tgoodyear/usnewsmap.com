@@ -12,6 +12,8 @@ Everything here is off until its setting is there. With no setting, submits do w
 | `USNM_PAIRING_GATE=preview`          | `bridge.env`                | A submit says in its log which jobs the next setting would refuse, and sends them |
 | `USNM_PAIRING_GATE=1`                | `bridge.env`                | A new pairing sends a first batch only, and one the worker refuses is stopped     |
 
+The inventory reports both checks' settings as `job_gates`. The refill worker of `usnm-controller` sends nothing unless both are `1`; the Python tick does not look at them.
+
 The refusal of exact-identity jobs ([onprem.md](onprem.md#exact-identity-retries-2600)) is separate and always on.
 
 ## The exporter build

@@ -253,6 +253,14 @@ def ocr_app_versions(rows):
     return {"min_version": int(minver[0][1]), "versions": entries}
 
 
+def job_gates(env):
+    """How the submit step's checks are set (docs/boinc/server/job-gate.md), from the same
+    bridge.env: "1" refuses, "preview" only reports, "0" is off. The refill worker of
+    usnm-controller sends nothing unless both are "1"."""
+    return {"untested_kinds": env.get("USNM_REFUSE_UNTESTED_KINDS") or "0",
+            "pairings": env.get("USNM_PAIRING_GATE") or "0"}
+
+
 SPOOL_FILE = re.compile(
     r"usnm_([0-9a-f]{64})(__file_(result\.json|text\.txt|layout\.xml)|_error|_no_output_files)")
 # An OCR bundle's result (#1059): one workunit, usnm_ocrb_<bundle>, for several pages.
@@ -541,6 +549,7 @@ def main():
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # App -> its units assigned to one host with no result after their deadline (#1944).
     payload["assigned_no_result_by_app"] = stale_assigned(stale)
+    payload["job_gates"] = job_gates(os.environ)
     args.out.write_text(json.dumps(payload, sort_keys=True) + "\n")
 
 

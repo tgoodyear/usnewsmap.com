@@ -52,6 +52,15 @@ pub struct Inventory {
     pending_workunits_by_app: Option<BTreeMap<String, i64>>,
     jobs: BTreeMap<String, Remote>,
     ocr_app_versions: Option<Versions>,
+    job_gates: Option<JobGates>,
+}
+
+/// How the BOINC host's checks before a workunit are set (docs/boinc/server/job-gate.md): `1`
+/// refuses, `preview` and `0` let the job through.
+#[derive(Clone, Debug, Deserialize)]
+struct JobGates {
+    untested_kinds: String,
+    pairings: String,
 }
 
 /// A job as the BOINC host's own journal has it.
@@ -124,6 +133,23 @@ impl Inventory {
             .min(self.pending_workunits)
     }
 
+    /// The host's checks that would not refuse a bad job, or None when all of them do. A server
+    /// image that does not report its settings has none on.
+    pub fn gates_off(&self) -> Option<String> {
+        let Some(gates) = &self.job_gates else {
+            return Some("the inventory does not say how the host's job checks are set".into());
+        };
+        let off: Vec<String> = [
+            ("USNM_REFUSE_UNTESTED_KINDS", &gates.untested_kinds),
+            ("USNM_PAIRING_GATE", &gates.pairings),
+        ]
+        .into_iter()
+        .filter(|(_, mode)| *mode != "1")
+        .map(|(name, mode)| format!("{name} is {mode}"))
+        .collect();
+        (!off.is_empty()).then(|| off.join(", "))
+    }
+
     fn stage(&self, job: &str) -> Option<&str> {
         self.jobs.get(job).and_then(|r| r.stage.as_deref())
     }
@@ -158,10 +184,13 @@ impl Inventory {
         Some(served)
     }
 
-    /// Bundles pinned to a version the scheduler does not send would wait for ever.
+    /// Bundles pinned to a version the scheduler does not send would wait for ever. The tick only
+    /// logs an inventory without the versions; the worker does not submit on one.
     fn pinned(&self, pin: i64) -> anyhow::Result<()> {
         let Some(served) = self.served() else {
-            return Ok(());
+            return stop(format!(
+                "the inventory does not say whether BOINC sends bundle_app_version {pin}"
+            ));
         };
         if served
             .values()
@@ -2002,6 +2031,21 @@ mod tests {
     }
 
     #[test]
+    fn only_checks_that_refuse_count_as_on() {
+        let off = |kinds: &str, pairings: &str| {
+            let gates = json!({"untested_kinds": kinds, "pairings": pairings});
+            inventory(json!({"job_gates": gates})).gates_off()
+        };
+        assert_eq!(off("1", "1"), None);
+        assert_eq!(
+            off("preview", "1").unwrap(),
+            "USNM_REFUSE_UNTESTED_KINDS is preview"
+        );
+        assert_eq!(off("1", "0").unwrap(), "USNM_PAIRING_GATE is 0");
+        assert!(inventory(json!({})).gates_off().is_some());
+    }
+
+    #[test]
     fn units_hold_one_queue_and_deadline_and_no_step_splits_one() {
         let s = settings(&config(), "").unwrap();
         let state = State::default();
@@ -2044,6 +2088,14 @@ mod tests {
             assert!(alone.units(&jobs[..1]).is_err());
             assert!(alone.units(&[]).unwrap().is_empty());
         }
+
+        // Nothing is submitted on a pin that could not be checked.
+        let i = inventory(json!({}));
+        let unknown = View {
+            inventory: &i,
+            ..view
+        };
+        assert!(unknown.units(&jobs).is_err());
 
         let units: Vec<Vec<String>> = (0..7).map(|n| vec![id(n); 32]).collect();
         let sizes: Vec<usize> = steps(&units).iter().map(Vec::len).collect();

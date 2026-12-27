@@ -294,7 +294,7 @@ In `/etc/usnm/boinc-controller.json`, for the plan:
 | Setting             | Default | Meaning                                                                                            |
 | ------------------- | ------- | -------------------------------------------------------------------------------------------------- |
 | `live`              | `false` | Refill the plan. Otherwise the worker only records what it would do.                               |
-| `bad_job_gate_live` | `false` | Section 4's checks 1 to 4 run on the BOINC host. Without it the worker claims and submits nothing. |
+| `bad_job_gate_live` | `false` | Section 4's checks 1 to 4 run on the BOINC host. Without it the worker claims and submits nothing. The worker also reads from the inventory how the host's checks are set, and submits only when both are `1`. |
 | `handover`          |         | The file the plan's tick reads with `--refill-worker`. The paths must be the same.                 |
 | `slice_pages`       | 500     | Pages in one export, at most 500. The first job is submitted sooner with less.                     |
 | `hold_slices`       | 4       | Slices before the locks are given back, at most 20. Times `slice_pages`, at least two pages.       |
@@ -304,14 +304,14 @@ In `/etc/usnm/boinc-controller.json`, for the plan:
 
 ### Taking a plan over
 
-Before this: stages 2 and 3 are installed, the bad-job checks are live on the BOINC host, and the ticks run side by side. Leave `gold_onboarding` in the plan's configuration.
+Before this: stages 2 and 3 are installed, the bad-job checks are live on the BOINC host (`USNM_REFUSE_UNTESTED_KINDS=1` and `USNM_PAIRING_GATE=1` in `bridge.env`, [job-gate.md](job-gate.md)), its server image reports them in the inventory, and the ticks run side by side. Leave `gold_onboarding` in the plan's configuration.
 
 1. As the database's owner, run [`refill.sql`](../../../scripts/onprem/queue/refill.sql) after `controller.sql`, before the new binary is installed: its `report` reads these tables too. Install the binary, move the checkout, and run `install.sh`. It places `usnm-controller-refill-live.service` and does not enable it.
 2. Open the ledger in `live` as section 10 says, with `usnm-controller-hold.service` running.
 3. Add the `refill` settings with `live` still `false`, set `bad_job_gate_live` to `true`, and restart the three services.
 4. Add `--refill-worker /var/lib/usnm-controller-refill/main.json` to the plan's flags file. From its next tick on, the tick claims, exports and submits nothing new for the plan. Wait for one such tick to end well: until then the worker stops with "no tick has run with --refill-worker yet".
 5. Set `live` to `true`. Then run `systemctl disable --now usnm-controller-refill.service` and `systemctl enable --now usnm-controller-refill-live.service`.
-6. Look at `usnm-controller report` and the service's journal.
+6. Look at `usnm-controller report` and the service's journal. A refill that ends with `host_gate_off` claimed and sent nothing because a check on the host is off or in `preview`, or the server image is too old to say; the journal names it.
 
 Between steps 4 and 5 nobody refills the plan, so keep that time short or start with a full queue.
 
