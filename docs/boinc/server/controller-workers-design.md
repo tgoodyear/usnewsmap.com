@@ -294,11 +294,13 @@ In `/etc/usnm/boinc-controller.json`, for the plan:
 | Setting             | Default | Meaning                                                                                            |
 | ------------------- | ------- | -------------------------------------------------------------------------------------------------- |
 | `live`              | `false` | Refill the plan. Otherwise the worker only records what it would do.                               |
-| `bad_job_gate_live` | `false` | Section 4's checks 1 to 4 run on the BOINC host. Without it the worker claims and submits nothing. The worker also reads from the inventory how the host's checks are set, and submits only when both are `1`. |
+| `bad_job_gate_live` | `false` | Section 4's checks 1 to 4 run on the BOINC host. Without it the worker claims and submits nothing. |
 | `handover`          |         | The file the plan's tick reads with `--refill-worker`. The paths must be the same.                 |
 | `slice_pages`       | 500     | Pages in one export, at most 500. The first job is submitted sooner with less.                     |
 | `hold_slices`       | 4       | Slices before the locks are given back, at most 20. Times `slice_pages`, at least two pages.       |
 | `priority`          | `false` | Take the admission lock before other plans' ticks do, as the main plan's tick does.                |
+
+The worker also reads from the inventory how the host's checks are set, and submits only when both are `1`.
 
 `repo`, `admission_lock`, `tick_lock`, `side_by_side` and `paused` have the paths of the installed units as defaults.
 
