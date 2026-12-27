@@ -6073,9 +6073,8 @@ class QueueModeTests(unittest.TestCase):
         self.assertTrue(self.state["claims"][page]["other_message"])
         self.assertTrue(saved)
 
-    def test_a_claim_that_found_the_sync_lock_held_leaves_the_export_to_the_next_tick(self):
-        # #2640: an older server image's export waits for the same lock, so its pages keep
-        # their claims for a tick.
+    def test_a_claim_that_found_the_sync_lock_held_still_exports_the_claimed_pages(self):
+        # The export does not take ocr-sync's lock (#2729), so claimed pages need not wait for it.
         claim = self.fake.claim
 
         def busy(count):
@@ -6084,14 +6083,11 @@ class QueueModeTests(unittest.TestCase):
 
         self.fake.claim = busy
         self.tick()
-        self.assertNotIn("export", [action[0] for action in self.fake.actions])
         page = "sn12345678/1900-01-01/ed-1/seq-1"
         self.assertEqual(list(self.state["claims"]), [page])
-        self.assertNotIn(page, self.state["selected"])
-        self.fake.claim, self.fake.sync_lock_busy = claim, False
-        self.tick()
+        self.assertIn(page, self.state["selected"])
         exported = [name for action in self.fake.actions if action[0] == "export" for name in action[2]]
-        self.assertIn(page, exported)
+        self.assertEqual(exported, [page])
 
     def test_a_refill_first_tick_that_met_the_sync_lock_collects_briefly(self):
         # BOINC is short of work and the claim got none, so the next claim should come soon.

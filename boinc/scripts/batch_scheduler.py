@@ -7672,7 +7672,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 owned = own(records)
             fresh = [page for page in config["pages"]
                      if page["page"] not in selected and not page.get("other_message")][
-                :min(refill, free, journal_room())] if not sync_lock_busy else []
+                :min(refill, free, journal_room())]
             for page in fresh:
                 selected[page["page"]] = now
             persist()
@@ -7697,11 +7697,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                   (page["page"] not in owned or retried(page) or
                    (owned[page["page"]]["stage"] == "prepared"
                     and not owned[page["page"]].get("retry")))]
-        if journal_capped or sync_lock_busy:
-            # No new journals at the soft cap: claimed pages wait for the next tick under it. Nor
-            # when the claim gave up on ocr-sync's lock (#2640): the export of a server image
-            # that still takes the same lock waits up to 15 minutes for it, with the hand-off
-            # lock held.
+        if journal_capped:
+            # No new journals at the soft cap: claimed pages wait for the next tick under it. A
+            # claim that gave up on ocr-sync's lock holds no export back: the export does not
+            # take that lock (#2729).
             export = []
         if export:
             # Never past the high mark (#2131): an exported page adds at most one journal (a
