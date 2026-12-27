@@ -1039,12 +1039,19 @@ pub async fn export(
     #[allow(clippy::type_complexity)]
     let mut kept: BTreeMap<String, (Option<chrono::DateTime<chrono::FixedOffset>>, u32, bool)> =
         BTreeMap::new();
+    // The (page, `queued_at`) of each message this plan has a job for past `prepared`: its
+    // ledger row was checked before the job was reserved.
+    let mut reserved = BTreeSet::new();
     if let Ok(entries) = std::fs::read_dir(opts.root.join("jobs")) {
         for entry in entries.flatten() {
             let id = entry.file_name().to_string_lossy().into_owned();
             if let Ok(old) = load(&opts.root, &id) {
                 let at = chrono::DateTime::parse_from_rfc3339(&old.job.message.queued_at).ok();
                 if old.plan == opts.plan {
+                    if old.stage != Stage::Prepared {
+                        let message = &old.job.message;
+                        reserved.insert((message.page.clone(), message.queued_at.clone()));
+                    }
                     let this = (at, old.job.engine.timeout_secs, old.job.engine.column_cut);
                     let latest = kept.entry(old.job.message.page.clone()).or_insert(this);
                     if this > *latest {
@@ -1142,6 +1149,39 @@ pub async fn export(
     let retried = deadline_retries(opts, &selected, claims.as_ref())?;
     let installed = installed_models();
     let snapshot = ocr_local::boinc::Snapshot::load(state, reference).await?;
+    // The queue-fed pages' ledger rows, checked together before any job is built. A page
+    // answered since it was claimed (an `ocr-sync` pass can run meanwhile) is passed over, so it
+    // doesn't hold up the others. A deadline retry is checked below, and refused.
+    let mut checked = BTreeSet::new();
+    if let Some(claims) = &claims {
+        let mut rows = Vec::new();
+        for (page, row) in &chosen {
+            let claim = claims
+                .get(&row.doc_id)
+                .context("no claim for a selected page")?;
+            let message = (page.clone(), claim.message()?.queued_at);
+            if !retried.contains_key(page) && !reserved.contains(&message) {
+                rows.push(claim.ledger.to_queued(&row.doc_id, &row.batch)?);
+            }
+        }
+        if !rows.is_empty() {
+            let answered: BTreeSet<String> =
+                ocr_local::boinc::adopt(state, curated, &snapshot, &rows)
+                    .await?
+                    .into_iter()
+                    .collect();
+            checked.extend(rows.into_iter().map(|row| row.doc_id));
+            chosen.retain(|page, row| {
+                let skip = answered.contains(&row.doc_id);
+                if skip {
+                    eprintln!(
+                        "skipped {page}: its queued row is no longer outstanding in the ledger"
+                    );
+                }
+                !skip
+            });
+        }
+    }
     let mut records = Vec::new();
     for (page, row) in chosen {
         let listed = reread
@@ -1494,8 +1534,22 @@ pub async fn export(
             // ledger row would give them a bare id there: nothing is reserved. `import` holds
             // their pages.
         } else if opts.claims.is_some() {
-            // Their rows are in the ledger already: check, don't write.
-            ocr_local::boinc::adopt(state, curated, &snapshot, &rows).await?;
+            // Their rows are in the ledger already: check, don't write. Those checked before
+            // the jobs were built only need the snapshot to be the published one still.
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter(|row| !checked.contains(&row.doc_id))
+                .collect();
+            if rows.is_empty() {
+                snapshot.ensure_current(state).await?;
+            } else {
+                let answered = ocr_local::boinc::adopt(state, curated, &snapshot, &rows).await?;
+                ensure!(
+                    answered.is_empty(),
+                    "the queued page is no longer outstanding in the ledger: {}",
+                    answered.join(", ")
+                );
+            }
         } else {
             // Deterministic cohort name from full IDs; request times remain in
             // the persisted records. A retry can contain already-written

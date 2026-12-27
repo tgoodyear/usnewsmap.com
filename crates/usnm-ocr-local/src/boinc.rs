@@ -99,7 +99,7 @@ impl Snapshot {
     }
 
     /// Fails if another index version was published since this one was read.
-    pub(crate) async fn ensure_current(&self, state: &State) -> anyhow::Result<()> {
+    pub async fn ensure_current(&self, state: &State) -> anyhow::Result<()> {
         anyhow::ensure!(
             state.current_version().await?.as_deref() == Some(&self.version),
             "published snapshot changed during export; repeat export"
@@ -417,8 +417,9 @@ pub async fn with_retry_reservation<T, F: std::future::Future<Output = anyhow::R
 /// Check that every page's ledger row is still the outstanding one a queue
 /// message carried, and write nothing: the row was written when the message was
 /// queued (`ocr-enqueue`, the seeder or the requests step), and the page's
-/// result will be imported against it. A row that has since been answered,
-/// replaced or never existed is refused.
+/// result will be imported against it. Returns the doc ids of the pages whose
+/// row has since been answered or replaced, or never existed, for the caller to
+/// skip or refuse. Every other problem is an error for the whole call.
 ///
 /// It takes no lock. The ledger's files are create-only, so a load during an
 /// `ocr-sync` pass reads whole files, and a pass could always answer a row
@@ -432,7 +433,7 @@ pub async fn adopt(
     curated: &dyn ObjectStore,
     snapshot: &Snapshot,
     rows: &[ledger::Queued],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     anyhow::ensure!(
         !rows.is_empty() && rows.len() <= MAX_COHORT_PAGES,
         "adopt 1 to {MAX_COHORT_PAGES} pages"
@@ -440,6 +441,7 @@ pub async fn adopt(
     snapshot.ensure_current(state).await?;
     let ledger = ledger::load(curated).await?;
     let mut seen = HashSet::new();
+    let mut answered = Vec::new();
     for row in rows {
         anyhow::ensure!(seen.insert(&row.doc_id), "duplicate cohort page");
         anyhow::ensure!(
@@ -455,12 +457,11 @@ pub async fn adopt(
             !snapshot.is_japanese(&key.lccn),
             "Japanese titles use the existing Japanese OCR pipeline"
         );
-        anyhow::ensure!(
-            ledger.outstanding(&row.doc_id) == Some(row),
-            "the queued page is no longer outstanding in the ledger"
-        );
+        if ledger.outstanding(&row.doc_id) != Some(row) {
+            answered.push(row.doc_id.clone());
+        }
     }
-    Ok(())
+    Ok(answered)
 }
 
 /// The `ocr-sync` lock held across a pass. Every producer writes a
@@ -575,7 +576,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adopt_does_not_wait_for_a_pass_and_still_refuses_an_answered_page() {
+    async fn adopt_does_not_wait_for_a_pass_and_names_an_answered_page() {
         let s = state();
         s.set_current_version("v1").await.unwrap();
         // The hourly pass has the lock for longer than any test waits.
@@ -618,9 +619,9 @@ mod tests {
                     .expect("adopt waited for the ocr-sync lock")
             }
         };
-        adopt(rows.clone()).await.unwrap();
+        assert!(adopt(rows.clone()).await.unwrap().is_empty());
 
-        // The pass answers page 1 meanwhile: page 2 is still adopted, page 1 no longer.
+        // The pass answers page 1 meanwhile: page 2 is still adopted, page 1 is named.
         let later = at + chrono::Duration::minutes(1);
         let imported = ledger::Outcome {
             doc_id: rows[0].doc_id.clone(),
@@ -635,9 +636,13 @@ mod tests {
         ledger::write_outcomes(curated.as_ref(), &[imported], later, "pass")
             .await
             .unwrap();
-        adopt(rows[1..].to_vec()).await.unwrap();
+        assert!(adopt(rows[1..].to_vec()).await.unwrap().is_empty());
+        let answered = rows[0].doc_id.clone();
+        assert_eq!(adopt(rows.clone()).await.unwrap(), [answered]);
+        // Any other problem still refuses the whole call, an answered page in it or not.
+        rows[1].batch_version += 1;
         let refused = adopt(rows).await.unwrap_err().to_string();
-        assert!(refused.contains("no longer outstanding"), "{refused}");
+        assert!(refused.contains("not published"), "{refused}");
 
         // The pass still has its lock.
         assert!(Held::take_within(&s, Duration::ZERO)

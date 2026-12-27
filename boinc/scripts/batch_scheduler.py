@@ -4228,6 +4228,26 @@ class QueueFeed:
         self.retry_releases()
         self.restore()
 
+    def settle_export_skipped(self, exported, records, selected, owned, conflicts):
+        """Claimed pages a finished export made no job for: each was answered in the ledger after
+        its claim (an `ocr-sync` pass can run meanwhile), and the export passed it over. Given back
+        as a page whose scan is gone is, so its lease isn't renewed and it takes no export slot
+        again; the next claim to receive the message deletes it, its page being answered. Returns
+        the pages given back. A page with any journal of this plan, or another plan's, stays."""
+        journaled = {record["job"]["message"]["page"] for record in records if record["plan"] == self.config["plan"]}
+        skipped = sorted(page["page"] for page in exported
+                         if page["page"] in self.claims and page["page"] not in journaled
+                         and page["page"] not in owned and page["page"] not in conflicts)
+        if skipped:
+            try:
+                print(json.dumps({"event": "boinc_batch_export_skipped", "schema_version": 1, "pages": skipped,
+                                  "message": "answered since they were claimed: not exported, given back"},
+                                 sort_keys=True), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+            self.settle_export_gone(skipped, selected, owned)
+        return skipped
+
     def settle_export_truncated(self, truncated, selected, now, journaled=None):
         """Pages whose scan export found cut short when it pushed them again (#1457), `truncated`
         being {page: reason}: dead-lettered and listed as a first push's are, and dropped from
@@ -7752,6 +7772,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # caps above keep the count the room was worked out from.
             state["journal_count"] = len(records)
             owned = own(records)
+            if feed:
+                skipped = feed.settle_export_skipped(export, records, selected, owned, conflicts)
+                export = [page for page in export if page["page"] not in skipped]
             stuck = sorted(page["page"] for page in export if retried(page))
             require(not stuck, f"the deadline retry of {', '.join(stuck)} exported no job of its own; "
                     "reconcile it before the next tick")

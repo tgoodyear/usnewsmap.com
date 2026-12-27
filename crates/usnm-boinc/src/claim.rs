@@ -13,7 +13,8 @@
 //!    been answered already, or whose held result is settled, is deleted.
 //! 2. `usnm-boinc export --claims` turns the claim into a job whose message
 //!    is the queue's own, and checks, without writing, that the page's ledger
-//!    row is still the outstanding one ([`ocr_local::boinc::adopt`]).
+//!    row is still the outstanding one ([`ocr_local::boinc::adopt`]). A page
+//!    answered since it was claimed gets no job, and the others go on.
 //! 3. After `collect` publishes the page, [`finish`] deletes the message.
 //!    A job that fails, or is never collected, leaves the message hidden
 //!    until the lease runs out; then it is visible to the nodes again. A
