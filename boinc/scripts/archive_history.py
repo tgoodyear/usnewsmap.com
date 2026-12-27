@@ -1287,9 +1287,13 @@ def adopt_staged(staging, batch, blobs):
         return True
 
     def files_below(top):
-        """The files below `top`, as paths below it; None if there is a link among them."""
+        """The files below `top`, as paths below it; None if there is a link among them. A
+        directory that cannot be read raises: what it holds would be moved unseen."""
+        def unreadable(error):
+            raise error
+
         found = set()
-        for directory, names, files in os.walk(top, followlinks=False):
+        for directory, names, files in os.walk(top, onerror=unreadable, followlinks=False):
             if any(os.path.islink(os.path.join(directory, name)) for name in (*names, *files)):
                 return None
             found.update(os.path.relpath(os.path.join(directory, name), top) for name in files)
@@ -1468,8 +1472,10 @@ def handoff_step(manifest, container, batch, live=None, staging=None, resumed=Fa
         require(blob["etag"] == planned[name]["etag"],
                 f"{name} changed since the batch was planned; stop and reconcile")
     adopted = adopt_staged(staging, batch, [planned[name] for name in sorted(live)]) if staging else set()
-    if adopted or resumed:
-        # A resume may find copies a stopped run moved in but never made durable.
+    if staging or resumed:
+        # Also when nothing was adopted: a job whose first directory moved and whose second did not
+        # is copied into the first, and no copy syncs that directory's parent. A resume may find
+        # copies a stopped run moved in but never made durable.
         sync_tree(batch)
     root, digests = batch / "handoff", batch / "handoff-sha256"
     by_job = {}

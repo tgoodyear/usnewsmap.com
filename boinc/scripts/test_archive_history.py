@@ -927,6 +927,56 @@ class ShortPauseTests(DispatchFixture):
         self.assertEqual(self.finish()[0], 0)
         self.assert_archived(before)
 
+    def test_a_half_moved_job_is_made_durable_when_nothing_was_adopted(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        real, order = os.rename, []
+
+        def rename(source, target):
+            if Path(source).is_relative_to(self.staging / "blobs"):
+                raise OSError("injected")
+            return real(source, target)
+
+        def sync(path, sync_tree=archive.sync_tree):
+            order.append("sync")
+            return sync_tree(path)
+
+        def write(path, data, write_atomic=archive.write_atomic):
+            if "handoff" in Path(path).parts:
+                order.append("copy")
+            return write_atomic(path, data)
+
+        with mock.patch.object(archive.os, "rename", rename), \
+                mock.patch.object(archive, "sync_tree", sync), \
+                mock.patch.object(archive, "write_atomic", write):
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (0, self.total))
+        self.assertLess(order.index("sync"), order.index("copy"))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_job_directory_that_cannot_be_read_through_is_not_moved_whole(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        job = Path("dispatch/jobs") / job_id(1)
+        hidden = self.staging / "blobs" / job / "hidden"
+        hidden.mkdir()
+        (hidden / "other").write_bytes(b"other")
+        real = os.scandir
+
+        def scandir(path="."):
+            if Path(path) == hidden:
+                raise PermissionError("injected")
+            return real(path)
+
+        with mock.patch.object(archive.os, "scandir", scandir):
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(drained["staged"], self.total)
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
     def test_an_unreadable_index_leaves_the_job_to_be_copied(self):
         before = self.blobs_before()
         self.pre_copy()
