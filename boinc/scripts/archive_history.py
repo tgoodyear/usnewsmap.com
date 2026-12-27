@@ -115,6 +115,7 @@ STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "faile
 DRAINED_SERVER_STAGES = {"submitted", "published", "failed"}
 # How the marker begins of a job given up without a workunit (REFUSED_NOTE in usnm-boinc's bundle/spool.rs).
 GIVEN_UP_NOTE = b"written by usnm-boinc on the server: its job checks refused the job every time, last because "
+GIVEN_UP_END = "; reservation {}; settled as failed without a workunit\n"
 STATE_KEYS = ("claims", "selected", "held_since", "dead_lettered")
 # Pages archived while held (#835), kept in the controller state (batch_scheduler.QueueFeed).
 ARCHIVED_HELD = "archived_held"
@@ -2744,7 +2745,7 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
     jobs_root = handoff_dir / "jobs"
     require(jobs_root.is_dir() and not jobs_root.is_symlink() and results.is_dir(),
             "--handoff-dir must hold jobs/ and --results must be a directory")
-    planned, absent, bundles, live_bundles, unsent, total = {}, [], set(), set(), set(), 0
+    planned, absent, bundles, live_bundles, unsent, total = {}, [], set(), set(), {}, 0
     for record_path in sorted(jobs_root.glob("*/record.json")):
         total += 1
         job = record_path.parent.name
@@ -2762,7 +2763,7 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
         guard.marks[record_path] = mark
         require(record.get("job", {}).get("id") == job, f"{record_path} names another job")
         if given_up(handoff_dir, job, record):
-            unsent.add(job)
+            unsent[job] = record["stamp"]
         require(record.get("stage") in DRAINED_SERVER_STAGES or job in unsent,
                 f"job {job} is {record.get('stage')} on the server, not drained; stop and reconcile")
         bundles |= refs
@@ -2785,17 +2786,19 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
         elif (SPOOL_FILE.fullmatch(path.name) or BUNDLE_SPOOL_FILE.fullmatch(path.name)) \
                 and not is_output_of(path.name, guard.seen, bundles | live_bundles):
             unowned.append(path)
-    # A job given up has the server's marker for its only output. Any other means it had a workunit.
+    # A job given up has the server's marker for its only output. Any other means it had a workunit,
+    # and the marker of another reservation says nothing of this one.
     outputs = {}
     for entry in spool if unsent else ():
         if match := SPOOL_FILE.fullmatch(Path(entry["path"]).name):
             outputs.setdefault(match[1], []).append(entry["path"])
-    for job in sorted(unsent):
+    for job, stamp in sorted(unsent.items()):
         names = outputs.get(job, [])
+        marker = (results / names[0]).read_bytes() if names else b""
         require([Path(name).name for name in names] == [f"usnm_{job}_no_output_files"]
-                and (results / names[0]).read_bytes().startswith(GIVEN_UP_NOTE),
+                and marker.startswith(GIVEN_UP_NOTE) and marker.endswith(GIVEN_UP_END.format(stamp).encode()),
                 f"job {job} is reserved on the server and was given up, but its outputs are not the one marker of "
-                "such a job, so it is not drained; stop and reconcile")
+                "that reservation, so it is not drained; stop and reconcile")
     # A lost mount leaves an empty directory. Journals and outputs each say that the other was there.
     require(entries or not planned, f"{results} is empty, but the batch has journals; is a mount missing?")
     require(not (spool or unowned) or not is_empty(jobs_root),
@@ -3426,6 +3429,8 @@ def bridge(args):
         else:
             left_out = LeftOut(batch / "bridge-left-out.jsonl")
             one_at_a_time = threading.Lock()  # the kept store's child and the left-out list
+            failures = {match[1]: entry for entry in plan["spool"]
+                        if (match := SPOOL_FILE.fullmatch(Path(entry["path"]).name)) and match[2] == "_no_output_files"}
 
             read_secs = min(SLICED_READ_SECS, args.slice_secs / 2) if sliced else KEPT_READ_SECS
 
@@ -3441,6 +3446,11 @@ def bridge(args):
                 record = record_of(job, files)
                 # The page first: where its kept copy is comes from the record beside it.
                 for entry in sorted(files, key=lambda entry: not is_page(job, entry)):
+                    if job in failures and not is_page(job, entry):
+                        # The marker goes before the journal, in the same lock hold. Without its
+                        # journal the job can be reserved again under its id, and then a marker still
+                        # in the results would count for the new reservation.
+                        archive_spool(failures[job])
                     source, target = handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"]
                     left = False
                     if is_page(job, entry) and (roots or left_out.entries):
