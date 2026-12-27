@@ -77,6 +77,8 @@ struct World {
     page_fails: Option<Arc<StdMutex<Option<u64>>>>,
     /// The export that fails after its first pages.
     fail_export: Option<usize>,
+    /// Pages answered since their claim, which an export passes over.
+    answered: BTreeSet<usize>,
     /// Journals that an export left unfinished.
     prepared: BTreeSet<usize>,
     /// Pages whose jobs the host's checks refuse, and the refused jobs.
@@ -295,6 +297,7 @@ impl World {
                 if fails {
                     pages.truncate(3);
                 }
+                pages.retain(|page| !self.answered.contains(page));
                 for page in pages {
                     self.prepared.remove(&page);
                     self.journals.insert(page);
@@ -860,6 +863,67 @@ async fn pg_controller_a_journal_without_a_scan_keeps_its_claim() {
     let entries = bench.handover();
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0]["entry"]["page"], page(2));
+}
+
+/// The pages whose claims the worker gave back.
+fn given_back(bench: &Bench) -> BTreeSet<String> {
+    let entries = bench.handover();
+    let released = entries.iter().filter(|e| e["entry"]["release"] == true);
+    released
+        .map(|e| e["entry"]["page"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn pg_controller_pages_answered_since_their_claim_are_given_back() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    // Some of the pages, and all of them.
+    for answered in [vec![4, 9], (1..=PAGES).collect()] {
+        let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+            return;
+        };
+        bench.fake.world.borrow_mut().answered = answered.iter().copied().collect();
+        assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+        let others = || (1..=PAGES).filter(|n| !answered.contains(n));
+        bench.all_done(others(), "").await;
+        let pages: BTreeSet<String> = answered.iter().map(|n| page(*n)).collect();
+        assert_eq!(given_back(&bench), pages);
+        let result = bench.result().await;
+        assert_eq!(result["refill"]["submitted"], others().count());
+        assert_eq!(result["refill"]["ended"], "dry");
+        let owned: i64 = bench
+            .one("SELECT count(*) FROM usnm_controller.page_owners WHERE plan=$1")
+            .await;
+        assert_eq!(owned, 0);
+
+        // The next hold leaves them alone.
+        let exports = bench.fake.world.borrow().ran["export"];
+        bench.job().await;
+        bench.step("w1").await;
+        assert_eq!(bench.fake.world.borrow().ran["export"], exports);
+    }
+}
+
+#[tokio::test]
+async fn pg_controller_a_prepared_journal_that_was_passed_over_stops_the_worker() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(0, Mode::Live, "").await else {
+        return;
+    };
+    claimed_by_the_tick(&bench, &[1, 2, 3]);
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.journals = [1].into();
+        world.prepared = [1].into();
+        world.answered = [1, 2].into();
+    }
+    bench.step("w1").await;
+    assert_eq!(bench.submitted(), BTreeMap::from([(id(3), 1)]));
+    assert_eq!(given_back(&bench), [page(2)].into());
+    let error: String = bench
+        .one("SELECT coalesce(last_error, '') FROM usnm_controller.jobs WHERE plan=$1 ORDER BY id DESC LIMIT 1")
+        .await;
+    assert!(error.contains("has a prepared journal"), "{error}");
 }
 
 #[tokio::test]

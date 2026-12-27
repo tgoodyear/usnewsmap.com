@@ -743,6 +743,31 @@ impl Claims {
     }
 }
 
+/// Pages that an export which ended well made no job for.
+#[derive(Debug, Default, PartialEq)]
+pub struct PassedOver {
+    /// Those without any plan's journal.
+    pub pages: Vec<String>,
+    /// Those whose journal is still `prepared`: the export reserves every one that it doesn't pass
+    /// over.
+    pub prepared: Vec<String>,
+}
+
+/// What the export of the pages `among` passed over, by the journals read after it.
+pub fn passed_over(journals: &Journals, among: &BTreeSet<String>) -> PassedOver {
+    let journaled: BTreeSet<&str> = journals.values().map(Journal::page).collect();
+    let prepared: BTreeSet<&str> = journals
+        .values()
+        .filter(|j| j.stage == "prepared")
+        .map(Journal::page)
+        .collect();
+    let of = |wanted: &dyn Fn(&str) -> bool| among.iter().filter(|p| wanted(p)).cloned().collect();
+    PassedOver {
+        pages: of(&|page| !journaled.contains(page)),
+        prepared: of(&|page| prepared.contains(page)),
+    }
+}
+
 /// How much more may be made ready and submitted.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Limits {

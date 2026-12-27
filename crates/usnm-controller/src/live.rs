@@ -1254,13 +1254,32 @@ impl<'a, R: Runner> Worker<'a, R> {
             .view
             .unsent(&journals, &work.claims.borrow(), now, Some(&among))?;
         tracing::info!(slice, asked = all, exported = jobs.len(), "exported");
-        // A page without a job may still get its journal: the next hold looks it up.
-        let whole = exported.is_ok() && jobs.len() == among.len();
+        // After a failed export a page without a job may still get its journal: the next hold looks
+        // it up.
+        let passed = match exported {
+            Ok(()) => rules::passed_over(&journals, &among),
+            Err(_) => rules::PassedOver::default(),
+        };
+        self.give_back(refill, work, &passed.pages).await?;
+        let whole = exported.is_ok() && jobs.len() + passed.pages.len() == among.len();
         let mut sent = self
             .submit(refill, work, slice, &jobs, whole, false)
             .await?;
         exported?;
+        if !passed.prepared.is_empty() {
+            // The tick stops for these too: such a journal would count as backlog for good.
+            return stop(format!(
+                "the export passed over {}, which has a prepared journal: reconcile the journal",
+                passed.prepared.join(", ")
+            ));
+        }
         if jobs.is_empty() {
+            if passed.pages.len() == among.len() {
+                // The next pages may well have jobs.
+                sent.settled = passed.pages.len();
+                sent.ends = ends;
+                return Ok(sent);
+            }
             return stop("an export made no job");
         }
         // More of the same would only fill the journals.
@@ -1269,7 +1288,47 @@ impl<'a, R: Runner> Worker<'a, R> {
         } else {
             ends
         };
+        sent.settled += passed.pages.len();
         Ok(sent)
+    }
+
+    /// Gives back pages that the export passed over, as `prepare` does those without a scan: each was
+    /// answered in the ledger after its claim. The tick no longer renews their leases, and the next
+    /// claim that gets such a message deletes it.
+    async fn give_back(
+        &self,
+        refill: &Refill,
+        work: &Work<'_, R>,
+        pages: &[String],
+    ) -> anyhow::Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(?pages, "answered since they were claimed: given back");
+        let entries = {
+            let claims = work.claims.borrow();
+            pages
+                .iter()
+                .map(|page| {
+                    let claim = claims.get(page).context("a page without its claim")?;
+                    Ok(Entry {
+                        page: page.clone(),
+                        message: claim.message.clone(),
+                        item: None,
+                        scan: None,
+                        release: true,
+                        source_truncated: None,
+                        pushed_to: None,
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+        };
+        self.record(work, entries, false).await?;
+        write_handover(&refill.handover, &work.fence.plan, &work.entries.borrow())?;
+        self.db
+            .transaction(async |t| ledger::give_pages(t, work.fence, pages).await)
+            .await?;
+        Ok(())
     }
 
     /// Submits the slice's jobs, and says what became of them. After an error, and when the slice

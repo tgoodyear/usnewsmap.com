@@ -4039,8 +4039,9 @@ class QueueModeTests(unittest.TestCase):
                         feed.record([{**held, "message_sha256": "e" * 64}], 1, {}, now=NOW)
                 self.state["selected"] = {held["page"]: NOW}
                 self.fake.rows.append(record(ready["page"], 2))
-                # Without the message back, nothing can be exported for page 1 in this tick.
-                self.fake.export = lambda pages, job_ids=(): None
+                if not blocked:
+                    # Its scan isn't pushed yet, so it waits for the export with its claim.
+                    self.state["claims"][held["page"]]["scan"] = None
                 batch.tick(self.config, self.state, self.fake, lambda: None, NOW, max_global_pending=1)
                 self.assertEqual(len([a for a in self.fake.actions if a[0] == "submit"]), submitted)
 
@@ -4403,12 +4404,13 @@ class QueueModeTests(unittest.TestCase):
                          (batch.MAX_JOBS * 9 // 10, batch.MAX_JOBS * 85 // 100))
 
     def test_journal_soft_cap_holds_back_an_unexported_claim_until_it_clears(self):
-        # A claimed page whose export added no journal is exported by a later tick: not while
+        # A claimed page whose export was interrupted is exported by a later tick: not while
         # capped, and as soon as the cap clears.
         self.journal_soft_cap_setup()
         export = self.fake.export
-        self.fake.export = lambda pages, job_ids=(): self.fake.actions.append(("export-lost",))
-        batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=1)
+        self.fake.export = mock.Mock(side_effect=RuntimeError("interrupted export"))
+        with self.assertRaisesRegex(RuntimeError, "interrupted export"):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=1)
         self.fake.export = export
         waiting = [page for page in self.fake.claimed
                    if not any(row["job"]["message"]["page"] == page for row in self.fake.rows)]
@@ -6073,9 +6075,8 @@ class QueueModeTests(unittest.TestCase):
         self.assertTrue(self.state["claims"][page]["other_message"])
         self.assertTrue(saved)
 
-    def test_a_claim_that_found_the_sync_lock_held_leaves_the_export_to_the_next_tick(self):
-        # #2640: an older server image's export waits for the same lock, so its pages keep
-        # their claims for a tick.
+    def test_a_claim_that_found_the_sync_lock_held_still_exports_the_claimed_pages(self):
+        # The export does not take ocr-sync's lock (#2729), so claimed pages need not wait for it.
         claim = self.fake.claim
 
         def busy(count):
@@ -6084,14 +6085,52 @@ class QueueModeTests(unittest.TestCase):
 
         self.fake.claim = busy
         self.tick()
-        self.assertNotIn("export", [action[0] for action in self.fake.actions])
         page = "sn12345678/1900-01-01/ed-1/seq-1"
         self.assertEqual(list(self.state["claims"]), [page])
-        self.assertNotIn(page, self.state["selected"])
-        self.fake.claim, self.fake.sync_lock_busy = claim, False
-        self.tick()
+        self.assertIn(page, self.state["selected"])
         exported = [name for action in self.fake.actions if action[0] == "export" for name in action[2]]
-        self.assertIn(page, exported)
+        self.assertEqual(exported, [page])
+
+    def test_a_claimed_page_the_export_skipped_as_answered_is_given_back(self):
+        # `ocr-sync` answered it after the claim: the export makes no job for it and succeeds.
+        export, skipped = self.fake.export, []
+
+        def without_the_first(pages, job_ids=()):
+            if not skipped:
+                skipped.append(pages[0]["page"])
+            return export([page for page in pages if page["page"] not in skipped], job_ids)
+
+        self.fake.export = without_the_first
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        self.assertNotIn(skipped[0], self.state["claims"])
+        self.assertNotIn(skipped[0], self.state["selected"])
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "release"]), 1)
+        events = [json.loads(line) for line in log.getvalue().splitlines() if "boinc_batch_export_skipped" in line]
+        self.assertEqual([event["pages"] for event in events], [skipped])
+        # The rest are exported and submitted in the same tick, and keep their claims.
+        exported = {row["job"]["message"]["page"] for row in self.fake.rows}
+        self.assertTrue(exported)
+        self.assertEqual(set(self.state["claims"]), exported)
+        self.assertTrue([a for a in self.fake.actions if a[0] == "submit"])
+
+    def test_a_prepared_page_the_export_passed_over_stops_the_tick(self):
+        # Its journal would count as backlog for good, so an operator is told. It keeps its claim, and
+        # a page passed over with no journal is given back first.
+        self.tick()
+        row = next(row for row in self.fake.rows if row["plan"] == self.config["plan"])
+        page = row["job"]["message"]["page"]
+        row["stage"] = "prepared"
+        self.fake.jobs.pop(row["job"]["id"], None)
+        self.fake.export = lambda pages, job_ids=(): {}
+        self.assertFalse([a for a in self.fake.actions if a[0] == "release"])
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, f"passed over {page}.*prepared journal"):
+            self.tick()
+        self.assertIn(page, self.state["claims"])
+        released = [a for a in self.fake.actions if a[0] == "release"]
+        self.assertEqual(len(released), 1)
+        self.assertNotIn(page, str(released))
 
     def test_a_refill_first_tick_that_met_the_sync_lock_collects_briefly(self):
         # BOINC is short of work and the claim got none, so the next claim should come soon.

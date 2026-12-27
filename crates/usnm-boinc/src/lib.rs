@@ -1039,12 +1039,19 @@ pub async fn export(
     #[allow(clippy::type_complexity)]
     let mut kept: BTreeMap<String, (Option<chrono::DateTime<chrono::FixedOffset>>, u32, bool)> =
         BTreeMap::new();
+    // The (page, `queued_at`) of each message this plan has a job for past `prepared`: its
+    // ledger row was checked before the job was reserved.
+    let mut reserved = BTreeSet::new();
     if let Ok(entries) = std::fs::read_dir(opts.root.join("jobs")) {
         for entry in entries.flatten() {
             let id = entry.file_name().to_string_lossy().into_owned();
             if let Ok(old) = load(&opts.root, &id) {
                 let at = chrono::DateTime::parse_from_rfc3339(&old.job.message.queued_at).ok();
                 if old.plan == opts.plan {
+                    if old.stage != Stage::Prepared {
+                        let message = &old.job.message;
+                        reserved.insert((message.page.clone(), message.queued_at.clone()));
+                    }
                     let this = (at, old.job.engine.timeout_secs, old.job.engine.column_cut);
                     let latest = kept.entry(old.job.message.page.clone()).or_insert(this);
                     if this > *latest {
@@ -1142,7 +1149,44 @@ pub async fn export(
     let retried = deadline_retries(opts, &selected, claims.as_ref())?;
     let installed = installed_models();
     let snapshot = ocr_local::boinc::Snapshot::load(state, reference).await?;
+    // The queue-fed pages' ledger rows, checked together before any job is built. A page
+    // answered since it was claimed (an `ocr-sync` pass can run meanwhile) is passed over, so it
+    // doesn't hold up the others. All are checked again once their jobs are built.
+    let mut checked = false;
+    // The ledger as the last check read it.
+    let mut tracked = ledger::Tracked::default();
+    if let Some(claims) = &claims {
+        let mut rows = Vec::new();
+        for (page, row) in &chosen {
+            let claim = claims
+                .get(&row.doc_id)
+                .context("no claim for a selected page")?;
+            let message = (page.clone(), claim.message()?.queued_at);
+            if !retried.contains_key(page) && !reserved.contains(&message) {
+                rows.push(claim.ledger.to_queued(&row.doc_id, &row.batch)?);
+            }
+        }
+        if !rows.is_empty() {
+            let answered: BTreeSet<String> =
+                ocr_local::boinc::adopt(state, curated, &snapshot, &mut tracked, &rows)
+                    .await?
+                    .into_iter()
+                    .collect();
+            checked = true;
+            chosen.retain(|page, row| {
+                let skip = answered.contains(&row.doc_id);
+                if skip {
+                    eprintln!(
+                        "skipped {page}: its queued row is no longer outstanding in the ledger"
+                    );
+                }
+                !skip
+            });
+        }
+    }
     let mut records = Vec::new();
+    // The jobs this export journals itself: nothing has left this host for them yet.
+    let mut built = BTreeSet::new();
     for (page, row) in chosen {
         let listed = reread
             .as_ref()
@@ -1476,14 +1520,47 @@ pub async fn export(
                 exporter_build: gate::exporter_build(),
             };
             save(&opts.root, &record)?;
+            built.insert(record.job.id.clone());
             record
         };
         records.push(record);
+    }
+    if claims.is_some() {
+        // Their rows are in the ledger already: check, don't write. A pass can have answered one
+        // while the jobs were built, and a job prepared earlier can be for another queued row.
+        let rows = records
+            .iter()
+            .filter(|r| r.stage == Stage::Prepared)
+            .map(|r| r.queued())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if !rows.is_empty() {
+            let answered = ocr_local::boinc::adopt(state, curated, &snapshot, &mut tracked, &rows)
+                .await?
+                .iter()
+                .map(|id| PageKey::from_doc_id(id).map(|key| key.to_string()))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            // The failed job's journal waits for its retry.
+            let retries: Vec<_> = answered
+                .iter()
+                .filter(|page| retried.contains_key(*page))
+                .cloned()
+                .collect();
+            ensure!(
+                retries.is_empty(),
+                "the queued page is no longer outstanding in the ledger: {}",
+                retries.join(", ")
+            );
+            records = pass_over_answered(&opts.root, records, &answered, &built)?;
+        }
     }
     let pending: Vec<_> = records
         .iter()
         .filter(|r| r.stage == Stage::Prepared)
         .collect();
+    if pending.is_empty() && checked {
+        // Every checked page was passed over: that answer holds only for the published snapshot.
+        snapshot.ensure_current(state).await?;
+    }
     if !pending.is_empty() {
         let rows = pending
             .iter()
@@ -1494,8 +1571,7 @@ pub async fn export(
             // ledger row would give them a bare id there: nothing is reserved. `import` holds
             // their pages.
         } else if opts.claims.is_some() {
-            // Their rows are in the ledger already: check, don't write.
-            ocr_local::boinc::adopt(state, curated, &snapshot, &rows).await?;
+            // Checked just above.
         } else {
             // Deterministic cohort name from full IDs; request times remain in
             // the persisted records. A retry can contain already-written
@@ -1513,6 +1589,33 @@ pub async fn export(
     }
     let ids = records.into_iter().map(|r| r.job.id).collect();
     Ok(ids)
+}
+
+/// An export's records without the prepared ones whose page is in `answered`: its queued row is no
+/// longer outstanding in the ledger. A job in `built`, which this export journaled, is removed, for
+/// nothing has been sent for it. One prepared by an earlier export keeps its journal, still
+/// `prepared`, to be reconciled.
+fn pass_over_answered(
+    root: &Path,
+    records: Vec<Record>,
+    answered: &BTreeSet<String>,
+    built: &BTreeSet<String>,
+) -> anyhow::Result<Vec<Record>> {
+    let (gone, kept): (Vec<_>, Vec<_>) = records
+        .into_iter()
+        .partition(|r| r.stage == Stage::Prepared && answered.contains(&r.job.message.page));
+    for record in &gone {
+        let own = built.contains(&record.job.id);
+        if own {
+            std::fs::remove_dir_all(dir(root, &record.job.id)?)?;
+        }
+        eprintln!(
+            "skipped {}: its queued row is no longer outstanding in the ledger{}",
+            record.job.message.page,
+            if own { "" } else { "; its job stays prepared" }
+        );
+    }
+    Ok(kept)
 }
 
 /// A returned result's `text.txt` as a job's page is stored: normalized for the
