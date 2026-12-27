@@ -1738,6 +1738,21 @@ class OnpremStep(unittest.TestCase):
         self.assertIn(f"USNM_KEPT_SCANS={kept}:{alias}", arguments)
         self.assertIn("HANDOFF_SCANS_IN_PLACE=1", arguments)
         self.assertIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m", arguments)
+        # A staged copy is what the job reads, so its size counts and not the original's.
+        (stage / "keep" / page).parent.mkdir(parents=True)
+        (stage / "keep" / page).write_bytes(b"s" * (9 << 20))
+        Path(f"{stage / 'keep' / page}.json").write_text("{}")
+        done, arguments = export(*on)
+        self.assertIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2067m", arguments)
+        shutil.rmtree(stage / "keep" / "dlc_a")
+        # An original that is a link out of the directory is not one the job reads.
+        original = kept / "buffer" / page
+        original.rename(conf / "elsewhere.jpg")
+        original.symlink_to(conf / "elsewhere.jpg")
+        done, arguments = export(*on)
+        self.assertNotIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m", arguments)
+        original.unlink()
+        (conf / "elsewhere.jpg").rename(original)
         done, arguments = export()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse([a for a in arguments if str(kept) in a or "KEPT_SCANS" in a], arguments)

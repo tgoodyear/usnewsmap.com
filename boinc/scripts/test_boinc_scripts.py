@@ -2135,7 +2135,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertIn("among the scans pushed", r.stderr)
 
     def test_handoff_export_reads_the_original_scans_in_place(self):
-        # #2653: each scan from the scan directories when it is there, else its staged copy.
+        # #2653: each scan from its staged copy, else from the scan directories.
         mount, tank, cold, away = (os.path.join(self.tmp, n) for n in ("scans-mount", "tank", "cold", "away"))
         for root in (mount, tank, cold, away):
             os.makedirs(root)
@@ -2152,15 +2152,19 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         write(cold, "buffer/" + tail("dlc_cold"), "cold")
         os.symlink(os.path.join(cold, "buffer/dlc_cold"), os.path.join(tank, "buffer/dlc_cold"))
         write(mount, "keep/" + tail("dlc_staged"), "staged")
-        # Both have it: a Penn State page, one whose link leaves the directories, and one with no
-        # sidecar beside the original are read from the staged copy.
+        # Both have it: the staged copy is read, whatever the original is like.
         write(tank, "keep/" + tail("psu_ada"), "original")
         write(away, tail("dlc_out"), "original")
         os.symlink(os.path.join(away, "dlc_out"), os.path.join(tank, "keep/dlc_out"))
         write(tank, "keep/" + tail("dlc_bare"), "original")
         os.remove(os.path.join(tank, "keep", tail("dlc_bare") + ".json"))
-        for batch in ("psu_ada", "dlc_out", "dlc_bare"):
+        write(tank, "keep/" + tail("dlc_both"), "original")
+        for batch in ("psu_ada", "dlc_out", "dlc_bare", "dlc_both"):
             write(mount, "keep/" + tail(batch), "staged")
+        # Two originals that are the same, and two that are not.
+        for root, body in ((tank, "one"), (cold, "other")):
+            write(root, "buffer/" + tail("dlc_twice"), "same")
+            write(root, "buffer/" + tail("dlc_differ"), body)
         self.stub(self.COPY_STUB + "\n" +
                   'if [ "$1" = export ]; then\n'
                   '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
@@ -2182,14 +2186,22 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 "USNM_KEPT_SCANS": f"{tank}:{cold}:/nowhere", **env})
 
         want = {"dlc_here": "here", "dlc_cold": "cold", "dlc_staged": "staged", "psu_ada": "staged",
-                "dlc_out": "staged", "dlc_bare": "staged"}
+                "dlc_out": "staged", "dlc_bare": "staged", "dlc_both": "staged", "dlc_twice": "same"}
         r = export(list(want))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(
             sorted(c for c in self.calls() if c.startswith("copied ")),
             sorted(f"copied ./keep/{tail(b)}{end}:{body}{more}" for b, body in want.items()
                    for end, more in (("", ""), (".json", " sidecar"))))
-        self.assertIn("reading 2 of 6 scans in place", r.stdout + r.stderr)
+        self.assertIn("reading 3 of 8 scans in place", r.stdout + r.stderr)
+        # The jobs are written to the dispatch directory, not to one of the scans'.
+        call = next(c for c in self.calls() if c.startswith("export ")).split()
+        root = call[call.index("--root") + 1]
+        self.assertFalse([d for d in (tank, cold, mount) if root.startswith(d)], root)
+        self.assertFalse([d for d in (tank, cold) if os.path.exists(os.path.join(d, "jobs"))])
+        r = export(["dlc_differ"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("different copies of keep/" + tail("dlc_differ"), r.stderr)
         # Without the setting only the staging tree is read, whatever is mounted.
         r = export(["dlc_here"], HANDOFF_SCANS_IN_PLACE="")
         self.assertEqual(r.returncode, 1)
@@ -3781,14 +3793,16 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         staged = os.path.join(self.tmp, "handoff-scans")
         os.makedirs(os.path.join(staged, "keep"))
         self.assertIn("/project/handoff-scans", text)
-        for share, scans, args in ((None, True, f"--scans {staged}"), ("0", True, f"--scans {staged}"),
-                                   ("1", True, f"--scans {staged} --share-scans"), ("1", False, ""), ("yes", True, None)):
-            with self.subTest(share=share, scans=scans):
+        for share, scans, kept, args in (
+                (None, True, "", f"--scans {staged}"), ("0", True, "/kept", f"--scans {staged}"),
+                ("1", True, "", f"--scans {staged} --share-scans"), ("1", False, "", ""),
+                ("1", False, "/kept", "--share-scans"), ("0", False, "/kept", ""), ("yes", True, "", None)):
+            with self.subTest(share=share, scans=scans, kept=kept):
                 with open(bridge, "w") as f:
                     f.write(text.replace("/project/handoff-scans", staged) if scans else text)
                 if os.path.exists(self.log):
                     os.remove(self.log)
-                setting = {} if share is None else {"USNM_SHARE_SCANS": share}
+                setting = {"USNM_KEPT_SCANS": kept, **({} if share is None else {"USNM_SHARE_SCANS": share})}
                 r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, **setting}, capture_output=True, text=True)
                 pulls = [c for c in self.calls() if c.startswith("handoff pull ")]
                 if args is None:

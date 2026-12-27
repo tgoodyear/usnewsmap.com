@@ -8717,18 +8717,23 @@ class QueueTransportTests(unittest.TestCase):
                 t.export([page], [])
             return push.call_count, step.call_args.kwargs.get("HANDOFF_SCANS_IN_PLACE")
 
-        # Turning it on pushes nothing again; turning it off stages what was left in place.
-        self.assertEqual(export(reading, "in-place"), (0, "1"))
+        # Turning it on pushes nothing again; turning it off stages what was left in place, and a
+        # page left in other directories than these is pushed again.
+        here = reading.push_destination
+        self.assertRegex(here, "^in-place:[0-9a-f]{8}$")
+        moved = batch.Transport({**on, "scan_in_place": ["/tank/ocr/scans"]}, Path("."), onprem_handoff=("export",))
+        self.assertEqual(export(reading, here), (0, "1"))
+        self.assertEqual(export(moved, here), (1, "1"))
         self.assertEqual(export(reading, "onprem"), (0, "1"))
         self.assertEqual(export(reading, "container"), (1, "1"))
-        self.assertEqual(export(staging, "in-place"), (1, None))
+        self.assertEqual(export(staging, here), (1, None))
         self.assertEqual(export(staging, "onprem"), (0, None))
         # The hand-off container has no scan directories.
         away = batch.Transport(on, Path("."), onprem_handoff=("claim",))
         self.assertEqual(away.push_destination, "container")
         self.assertNotIn("--in-place", away.push_args())
         # The refill worker's entry says which it was; one from an older worker was staged.
-        for entry, where in (({"scan": "s"}, "onprem"), ({"scan": "s", "pushed_to": "in-place"}, "in-place")):
+        for entry, where in (({"scan": "s"}, "onprem"), ({"scan": "s", "pushed_to": here}, here)):
             claim = {}
             batch.refill_worker_scan(claim, entry)
             self.assertEqual(claim, {"scan": "s", "pushed_to": where})

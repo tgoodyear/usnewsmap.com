@@ -2364,10 +2364,14 @@ class Transport:
     def push_destination(self):
         """Where a queue-fed page's scan goes: the BOINC host when export runs there (#1116),
         else the hand-off container. With `scan_in_place` it may have been left where it was: a
-        name of its own, so that a page pushed so is staged first once the setting is gone."""
+        name with the directories' hash, so that a page pushed so is pushed again once the setting
+        is gone or names other directories. The controller's `pushed_to` writes the same."""
         if "export" not in self.onprem_steps:
             return "container"
-        return "in-place" if self.config.get("scan_in_place") else "onprem"
+        roots = self.config.get("scan_in_place")
+        if not roots:
+            return "onprem"
+        return "in-place:" + hashlib.sha256("\n".join(roots).encode()).hexdigest()[:8]
 
     def push_args(self, skip_truncated=False):
         argv = self.config["push_command"] + [
@@ -2410,7 +2414,7 @@ class Transport:
             # after it was pushed) is pushed again where this export reads it.
             # An export that reads scans in place still takes a staged one.
             dest = self.push_destination
-            readable = {dest, "onprem"} if dest == "in-place" else {dest}
+            readable = {dest, "onprem"} if dest.startswith("in-place:") else {dest}
             # A deadline retry's page (#1417) was pushed for its failed job, days or weeks ago:
             # neither the BOINC host's staged scans (4 days) nor the hand-off container's
             # scans/ (30 days) are kept that long for sure, so it goes again, wherever export
@@ -2484,7 +2488,7 @@ class Transport:
                 variables["HANDOFF_BATCH"] = batch
             if queue:
                 variables["HANDOFF_CLAIMS"] = "1"
-                if self.push_destination == "in-place":
+                if self.push_destination.startswith("in-place:"):
                     variables["HANDOFF_SCANS_IN_PLACE"] = "1"
             retried = sorted({page["supersedes"] for _, page in group if page.get("supersedes")})
             if retried:

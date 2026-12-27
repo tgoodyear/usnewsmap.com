@@ -22,8 +22,8 @@
 #                         their claims/<doc_id>.json come down too and each job keeps its queue
 #                         message and ledger row (usnm-boinc export --claims)
 #                         [HANDOFF_SCANS_IN_PLACE=1] with HANDOFF_CLAIMS=1 on the BOINC host: a
-#                         listed scan is read from USNM_KEPT_SCANS' keep/ or buffer/ if it is
-#                         there, else from the staging tree (#2653)
+#                         listed scan that is not in the staging tree is read from
+#                         USNM_KEPT_SCANS' keep/ or buffer/ (#2653)
 #                         [HANDOFF_DEADLINE_RETRIES=<id>[,...]] with HANDOFF_CLAIMS=1: dead-lettered
 #                         jobs whose page an operator retries with another deadline (step
 #                         deadline-retry, #1417): their journals and deadline-retry/ records come
@@ -530,30 +530,35 @@ case "${HANDOFF_STEP:-}" in
         [ "$scans_dir" = "$local_scans" ] && [ "${HANDOFF_CLAIMS:-}" = 1 ] ||
           fail "HANDOFF_SCANS_IN_PLACE is for queue-fed pages on the BOINC host"
         IFS=: read -r -a named <<< "${USNM_KEPT_SCANS:-}"
-        for root in ${named[@]+"${named[@]}"}; do
-          real=$(realpath -e -- "$root" 2> /dev/null) || continue
-          kept_roots+=("$root") kept_reals+=("$real")
+        for kept_dir in ${named[@]+"${named[@]}"}; do
+          kept_real=$(realpath -e -- "$kept_dir" 2> /dev/null) || continue
+          kept_roots+=("$kept_dir") kept_reals+=("$kept_real")
         done
         [ "${#kept_roots[@]}" -gt 0 ] || fail "HANDOFF_SCANS_IN_PLACE is set but no scan directory is mounted" ;;
       *) fail "HANDOFF_SCANS_IN_PLACE is 1 or unset" ;;
     esac
     # The original of a scan listed as keep/<page>.<ext>, if it is there with its sidecar and both
-    # really are in one of those directories, whatever links lead to them.
+    # really are in one of those directories, whatever links lead to them. Fails if two of them hold
+    # different files under the name: nothing here says which one the push checked.
     original_scan() {
-      local set root real f file side
+      local set dir real f file side found=""
       for set in keep buffer; do
-        for root in "${kept_roots[@]}"; do
-          f=$root/$set/${1#keep/}
+        for dir in "${kept_roots[@]}"; do
+          f=$dir/$set/${1#keep/}
           [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$f.json" ] && [ ! -L "$f.json" ] || continue
           file=$(realpath -e -- "$f") && side=$(realpath -e -- "$f.json") || continue
           for real in "${kept_reals[@]}"; do
-            if [[ $file == "$real"/* && $side == "$file.json" ]]; then
-              echo "$f"
-              return
+            [[ $file == "$real"/* && $side == "$file.json" ]] || continue
+            if [ -z "$found" ]; then
+              found=$file
+            elif [ "$found" != "$file" ]; then
+              cmp -s -- "$found" "$file" && cmp -s -- "$found.json" "$side" || return 1
             fi
+            break
           done
         done
       done
+      echo "$found"
     }
     if [ -n "${HANDOFF_SCANS:-}" ]; then
       IFS=, read -r -a scans <<< "$HANDOFF_SCANS"
@@ -565,10 +570,14 @@ case "${HANDOFF_STEP:-}" in
         if [ "$scans_dir" = "$local_scans" ]; then
           # Exactly the listed files, copied out of the staging tree: an older scan of the page
           # in another format there must not stand in for the one just pushed.
-          # A Penn State page is always read from its staged copy: the cached file can change
-          # under the same name.
+          # A staged copy comes first: the push stages a page again when it can't vouch for the
+          # original, or when an older copy is in the tree. A Penn State page is only ever read
+          # from its staged copy: the cached file can change under the same name.
           from=""
-          if [ "${#kept_roots[@]}" -gt 0 ] && [[ $scan != keep/psu_* ]]; then from=$(original_scan "$scan"); fi
+          if [ "${#kept_roots[@]}" -gt 0 ] && [[ $scan != keep/psu_* ]] &&
+            { [ ! -f "$local_scans/$scan" ] || [ ! -f "$local_scans/$scan.json" ]; }; then
+            from=$(original_scan "$scan") || fail "the scan directories hold different copies of $scan"
+          fi
           if [ -n "$from" ]; then
             mkdir -p "$(dirname "$work/scans/$scan")"
             scan_copies+=("$from" "$work/scans/$scan" "$from.json" "$work/scans/$scan.json")

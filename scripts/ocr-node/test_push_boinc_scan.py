@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -183,14 +184,51 @@ class PushKeepPage(unittest.TestCase):
         files, r = self.in_place(*pages, roots=[self.root, cold])
         self.assertEqual((r.returncode, files), (0, names("psu_ada")), r.stderr)
         self.assertEqual(r.stdout.splitlines(), [f"pushed {names(b)[0]}" for b in ("dlc_cold", "dlc_here", "psu_ada")])
+        # What a missing directory holds is not known, so every page is staged.
         files, r = self.in_place(*pages, roots=[self.root, self.tmp / "gone"])
-        self.assertEqual((r.returncode, files), (0, names("dlc_cold") + names("psu_ada")), r.stderr)
+        self.assertEqual((r.returncode, files), (0, sorted(sum(map(names, ("dlc_cold", "dlc_here", "psu_ada")), []))))
         self.assertIn("is not there", r.stderr)
         # A link elsewhere, and a page whose link leads to another page, are staged as well.
         other = self.root / "keep/dlc_link"
         other.symlink_to(cold / "buffer/dlc_cold")
         files, r = self.in_place("dlc_link/sn1/1890-05-03/1/7", roots=[self.root, cold])
         self.assertIn(names("dlc_link")[0], files, r.stderr)
+
+    def test_in_place_stages_a_page_with_a_staged_copy_or_a_second_original(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        self.scan(page, "jp2", data=b"new scan")
+        stage = self.tmp / "stage"
+        # The export reads a staged copy first, so an older one is replaced.
+        (stage / name).parent.mkdir(parents=True)
+        (stage / name).write_bytes(b"old scan")
+        (stage / f"{name}.json").write_text("{}")
+        _, r = self.in_place(page)
+        self.assertEqual((r.returncode, (stage / name).read_bytes()), (0, b"new scan"), r.stderr)
+        self.assertEqual((stage / f"{name}.json").read_bytes(), (self.root / f"{name}.json").read_bytes())
+        shutil.rmtree(stage / "keep")
+        self.assertEqual(self.in_place(page)[0], [])
+        cold = self.tmp / "cold"
+        (cold / "buffer" / page).parent.mkdir(parents=True)
+        (cold / f"buffer/{page}.jp2").write_bytes(b"other scan")
+        files, r = self.in_place(page, roots=[self.root, cold])
+        self.assertEqual((files, (stage / name).read_bytes()), ([name, name + ".json"], b"new scan"), r.stderr)
+
+    def test_in_place_still_prunes_when_nothing_is_staged(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2")
+        stage = self.tmp / "stage"
+        old = stage / "keep/dlc_old/sn1/1890-05-03/1/1.jp2"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"old")
+        long_ago = time.time() - 30 * 86400
+        os.utime(old, (long_ago, long_ago))
+        files, r = self.in_place(page)
+        self.assertEqual((r.returncode, files), (0, []), r.stderr)
+        self.assertIn("pruned 1", r.stderr)
+        # A recent prune is enough.
+        _, r = self.in_place(page)
+        self.assertNotIn("pruned", r.stderr)
 
     def test_in_place_needs_a_stage_and_absolute_directories(self):
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")

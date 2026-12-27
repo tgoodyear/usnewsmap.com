@@ -289,7 +289,10 @@ SHARE_SCANS=${USNM_SHARE_SCANS:-0}
 scan_args=()
 if [ -d /project/handoff-scans/keep ]; then
   scan_args=(--scans /project/handoff-scans)
-  [ "$SHARE_SCANS" = 0 ] || scan_args+=(--share-scans)
+fi
+# With a kept store a job can refer to its original, staging tree or not.
+if [ "$SHARE_SCANS" = 1 ] && { [ -d /project/handoff-scans/keep ] || [ -n "${USNM_KEPT_SCANS:-}" ]; }; then
+  scan_args+=(--share-scans)
 fi
 if [ "$step" = submit-remote ] && { [ -n "${JOB_IDS:-}" ] || [ -n "${JOB_UNITS:-}" ] || [ -n "${NATIVE_UNITS:-}" ]; }; then
   fetch_secrets

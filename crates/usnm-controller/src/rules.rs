@@ -549,8 +549,8 @@ pub struct Entry {
     #[serde(default)]
     pub release: bool,
     pub source_truncated: Option<String>,
-    /// `in-place` when the push may have left the scan where it was: the tick stages it if the
-    /// setting is gone by the time it exports the page itself. Left out otherwise, so a worker
+    /// `in-place:` and the directories' hash when the push may have left the scan where it was: the tick stages it if the
+    /// setting is gone or another by the time it exports the page itself. Left out otherwise, so a worker
     /// that doesn't know the field can still read the entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed_to: Option<String>,
@@ -2172,9 +2172,9 @@ mod tests {
         // An entry names the place only then, so a worker without the field reads the others.
         let mut entry = Entry::claimed(item(1, 1)).unwrap();
         assert!(!serde_json::to_string(&entry).unwrap().contains("pushed_to"));
-        entry.pushed_to = Some("in-place".into());
+        entry.pushed_to = Some("in-place:0a1b2c3d".into());
         let line = serde_json::to_value(&entry).unwrap();
-        assert_eq!(line["pushed_to"], "in-place");
+        assert_eq!(line["pushed_to"], "in-place:0a1b2c3d");
         assert_eq!(serde_json::from_value::<Entry>(line).unwrap(), entry);
     }
 }

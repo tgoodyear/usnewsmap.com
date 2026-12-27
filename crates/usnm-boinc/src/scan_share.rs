@@ -210,8 +210,10 @@ pub(crate) struct Input {
     pub bytes: Vec<u8>,
     /// The file the bytes were read from.
     pub path: PathBuf,
-    /// The staged file, still open, when the job shares it.
+    /// The staged file, still open, when the job shares that and not an original.
     source: Option<File>,
+    /// The job folder holds no copy.
+    shared: bool,
 }
 
 /// The scan of the job in `dir`: its own `page` if it has one, else the file `scan.json` names.
@@ -232,7 +234,7 @@ fn peek_from(
 ) -> anyhow::Result<(Vec<u8>, Option<PathBuf>)> {
     Ok(match look(dir, job, roots)? {
         Look::Found(input) => {
-            let own = input.source.is_none().then_some(input.path);
+            let own = (!input.shared).then_some(input.path);
             (input.bytes, own)
         }
         Look::Kept(bytes) => (bytes, None),
@@ -254,6 +256,7 @@ fn open_from(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Input> 
                 bytes,
                 path: page,
                 source: None,
+                shared: false,
             })
         }
         Look::Lost(mut reference, why) => {
@@ -288,21 +291,34 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
             bytes,
             path: page,
             source: None,
+            shared: false,
         }));
     };
     ensure!(
         reference.bytes == job.scan.bytes && reference.sha256 == job.scan.sha256,
         "{REFERENCE} names another scan than the job's request"
     );
-    let staged = match read_staged(&reference.path, job) {
-        Ok((bytes, source)) => {
+    // An original is on the kept store's mount, which may stop answering; the staging tree is not.
+    let original = roots.iter().any(|root| reference.path.starts_with(root));
+    let answer = match original {
+        true => {
+            let (path, wanted) = (reference.path.clone(), job.clone());
+            ask_kept(move || read_staged(&path, &wanted))
+        }
+        false => Some(read_staged(&reference.path, job)),
+    };
+    let staged = match answer {
+        Some(Ok((bytes, source))) => {
+            // The bytes of an original are here already: publishing doesn't read the mount again.
             return Ok(Look::Found(Input {
                 bytes,
                 path: reference.path,
-                source: Some(source),
-            }))
+                source: (!original).then_some(source),
+                shared: true,
+            }));
         }
-        Err(e) => e,
+        Some(Err(e)) => e,
+        None => anyhow::anyhow!("no answer"),
     };
     Ok(match kept_scan(job, roots) {
         Ok(bytes) => Look::Kept(bytes),
@@ -333,11 +349,11 @@ fn read_staged(path: &Path, job: &Job) -> anyhow::Result<(Vec<u8>, File)> {
 impl Input {
     /// True when the job folder holds no copy of the scan.
     pub(crate) fn shared(&self) -> bool {
-        self.source.is_some()
+        self.shared
     }
 
     /// Publishes the scan as the download file `path`: the same bytes, mode and name whichever
-    /// way they get there. A shared scan goes by `copy_file_range`; if that fails for any
+    /// way they get there. A staged scan goes by `copy_file_range`; if that fails for any
     /// reason the bytes already read are written, as for a job with its own copy.
     pub(crate) fn publish(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(source) = &self.source {
@@ -529,6 +545,14 @@ mod tests {
             assert!(input.shared());
             assert_eq!(input.bytes, scan(1));
             assert!(!f.dir.join("page").exists());
+            // It is published from the bytes read, with no second read of the original, and a
+            // caller that only looks gets no path of the job's own.
+            assert!(input.source.is_none());
+            let download = f.dir.join("download/x");
+            input.publish(&download).unwrap();
+            assert_eq!(std::fs::read(&download).unwrap(), scan(1));
+            let (bytes, own) = peek_from(&f.dir, &f.job, &f.scans.kept).unwrap();
+            assert_eq!((bytes, own), (scan(1), None));
             // One that changed is refused, and nothing is written to it.
             std::fs::write(&f.kept, vec![9; scan(1).len()]).unwrap();
             assert!(f.open().is_err());

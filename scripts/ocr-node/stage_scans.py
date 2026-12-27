@@ -368,6 +368,8 @@ def main():
         return
     pairs = read_pairs(sys.stdin)
     stage = Stage(root)
+    if not pairs and (args.no_prune or not stage.prune_due(time.time())):
+        return
     # One writer or prune at a time, here or on the BOINC host: a prune removes old files and
     # empty directories, and a run fills them. Held until this process ends.
     stage.lock(args.wait_mins)

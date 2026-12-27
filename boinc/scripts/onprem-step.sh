@@ -1265,6 +1265,16 @@ try:
 except (OSError, ValueError, IndexError):
     sys.exit(0)
 roots = [root for root in sys.argv[5].split(":") if root]
+reals = [os.path.realpath(root) for root in roots]
+
+
+def original(path):
+    if not all(os.path.isfile(p) and not os.path.islink(p) for p in (path, path + ".json")):
+        return False
+    real = os.path.realpath(path)
+    return any(real.startswith(root + "/") for root in reals)
+
+
 scans = [name for v in sys.argv[6:] if v.startswith("HANDOFF_SCANS=")
          for name in v.split("=", 1)[1].split(",") if name]
 total = 0
@@ -1272,10 +1282,11 @@ try:
     for scan in scans:
         if not scan.startswith("keep/") or ".." in scan.split("/"):
             raise ValueError(scan)
-        # The original where the job reads that, by the same names in the same order.
-        places = [os.path.join(root, cache, scan[5:]) for cache in ("keep", "buffer") for root in roots]
-        place = next((p for p in places if os.path.isfile(p) and os.path.isfile(p + ".json")),
-                     os.path.join(stage, scan))
+        # The staged copy, else the original, as the job chooses (original_scan there).
+        place = os.path.join(stage, scan)
+        if not scan.startswith("keep/psu_") and not (os.path.isfile(place) and os.path.isfile(place + ".json")):
+            place = next((p for cache in ("keep", "buffer") for root in roots
+                          for p in [os.path.join(root, cache, scan[5:])] if original(p)), place)
         for name in (place, place + ".json"):
             total += os.lstat(name).st_size
 except (OSError, ValueError):

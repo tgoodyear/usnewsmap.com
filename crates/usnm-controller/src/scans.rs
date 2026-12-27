@@ -177,7 +177,7 @@ mod tests {
             }
             let s = settings(&config, "--skip-truncated-scans").unwrap();
             let program = "import json,sys; import batch_scheduler as b; t=object.__new__(b.Transport); \
-                t.config=json.loads(sys.argv[1]); t.onprem_steps={'export'}; print(json.dumps(t.push_args(True)))";
+                t.config=json.loads(sys.argv[1]); t.onprem_steps={'export'}; print(json.dumps([t.push_args(True), t.push_destination]))";
             let out = std::process::Command::new("python3")
                 .args(["-c", program, &config.to_string()])
                 .env(
@@ -187,7 +187,11 @@ mod tests {
                 .env("PYTHONDONTWRITEBYTECODE", "1")
                 .output()
                 .unwrap();
-            let mut tick: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+            let (mut tick, destination): (Vec<String>, String) =
+                serde_json::from_slice(&out.stdout).unwrap();
+            // A page the worker pushed is not pushed again by the tick.
+            let pushed_to = s.controller.pushed_to();
+            assert_eq!(pushed_to.unwrap_or("onprem".into()), destination);
             tick.extend(["--keep-page".into(), "a/1".into()]);
             let push = Pushed {
                 runner: &runner,

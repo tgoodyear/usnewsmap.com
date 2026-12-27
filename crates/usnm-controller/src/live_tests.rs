@@ -1037,7 +1037,9 @@ async fn pg_controller_a_scan_read_in_place_is_handed_over_as_such() {
     assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
     bench.all_done(pages, "").await;
     for e in bench.handover() {
-        let in_place = e["entry"]["pushed_to"] == "in-place";
+        let in_place = e["entry"]["pushed_to"]
+            .as_str()
+            .is_some_and(|to| to.starts_with("in-place:"));
         assert_eq!(in_place, !e["entry"]["scan"].is_null(), "{e}");
     }
 }

@@ -324,9 +324,15 @@ fn word(text: &str) -> bool {
 }
 
 impl Controller {
-    /// What a handed-over page says of its push ([`crate::rules::Entry`]).
+    /// What a handed-over page says of its push ([`crate::rules::Entry`]): the scheduler's
+    /// `push_destination`, which pushes a page again if it says anything else.
     pub fn pushed_to(&self) -> Option<String> {
-        (!self.scan_in_place.is_empty()).then(|| "in-place".into())
+        if self.scan_in_place.is_empty() {
+            return None;
+        }
+        let hash = Sha256::digest(self.scan_in_place.join("\n"));
+        let hash: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!("in-place:{hash}"))
     }
 
     /// Whether the plan makes units of more than one page, all pinned to `bundle_app_version`.

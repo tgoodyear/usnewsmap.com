@@ -45,8 +45,11 @@
 # keep/ and buffer/, that the BOINC host also mounts read-only and lists in its kept-scans file
 # (#2653). A page whose scan and sidecar really are in one of them, whatever links lead there, is
 # not staged: the export reads the original. Its line is the same `pushed keep/<that path>.<ext>`.
-# Any other page is staged, and so is every Penn State page (psu_), whose cached file can change
-# under the same name.
+# Any other page is staged, and so is:
+#   - a page with a staged copy already, which the export takes first and which may be older;
+#   - a page with more than one original in the directories;
+#   - every page while one of the directories is not there, since it may hold another original;
+#   - every Penn State page (psu_), whose cached file can change under the same name.
 #
 # Each --scan goes up with its sidecar (<scan>.json) as scans/<path under --scans-root>, and
 # --manifest as manifests/<path under --manifests-root> (the hand-off job's HANDOFF_MANIFEST),
@@ -151,31 +154,42 @@ for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
 done
 # Leaves in `staged` only the pages the export can't read where they are.
 if [ ${#IN_PLACE[@]} -gt 0 ] && [ ${#staged[@]} -gt 0 ]; then
-  roots=() files=() reals=() copies=()
+  roots=() files=() reals=() copies=() all_there=true
   for dir in "${IN_PLACE[@]}"; do
-    real=$(realpath -e -- "$dir" 2> /dev/null) && roots+=("$real") ||
-      echo "warning: --in-place $dir is not there" >&2
+    if real=$(realpath -e -- "$dir" 2> /dev/null) && { [ -d "$real/keep" ] || [ -d "$real/buffer" ]; }; then
+      roots+=("$real")
+    else
+      echo "warning: --in-place $dir is not there: every scan is staged" >&2
+      all_there=false
+    fi
   done
   for ((i = 0; i < ${#staged[@]}; i += 2)); do files+=("${staged[i]}" "${staged[i]}.json"); done
   mapfile -t reals < <(realpath -e -- "${files[@]}")
   # A file that went away has no line here, and then every page is staged.
-  if [ ${#reals[@]} -eq ${#files[@]} ]; then
+  if $all_there && [ ${#reals[@]} -eq ${#files[@]} ]; then
     for ((i = 0; i < ${#staged[@]}; i += 2)); do
-      name=${staged[i + 1]} here=false
-      for root in ${roots[@]+"${roots[@]}"}; do
+      name=${staged[i + 1]} here=false other=false
+      for root in "${roots[@]}"; do
         for set in keep buffer; do
           f="$root/$set/${name#keep/}"
-          [ "${reals[i]}" != "$f" ] || [ "${reals[i + 1]}" != "$f.json" ] || here=true
+          if [ "${reals[i]}" = "$f" ] && [ "${reals[i + 1]}" = "$f.json" ]; then
+            here=true
+          elif [ -e "$f" ] && ! [ "$f" -ef "${reals[i]}" ]; then
+            other=true
+          fi
         done
       done
-      if ! $here || [[ $name == keep/psu_* ]]; then copies+=("${staged[i]}" "$name"); fi
+      if ! $here || $other || [ -e "$ONPREM_STAGE/$name" ] || [[ $name == keep/psu_* ]]; then
+        copies+=("${staged[i]}" "$name")
+      fi
     done
     staged=(${copies[@]+"${copies[@]}"})
   fi
   echo "$((${#pushed[@]} - ${#staged[@]} / 2)) scans are read in place" >&2
 fi
 if $TO_ONPREM && [ -n "$ONPREM_STAGE" ]; then
-  if [ ${#staged[@]} -gt 0 ]; then
+  # With nothing to stage the helper still does the prune if that is overdue.
+  if [ ${#pushed[@]} -gt 0 ]; then
     if $WHAT_IF; then
       echo "would stage $((${#staged[@]} / 2)) scans in $ONPREM_STAGE"
     else
