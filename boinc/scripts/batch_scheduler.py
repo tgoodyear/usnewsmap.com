@@ -1169,6 +1169,10 @@ CLAIM_SECONDS = 1200
 # off its whole export, 3,500 freshly claimed pages in the last case.
 SYNC_LOCK_PAUSE_SECONDS = 30
 SYNC_LOCK_WAIT_SECONDS = 900
+# The most of one such step that counts as waiting for the sync: claim pull's own wait (30 s)
+# and the step's start-up. A longer step was waiting for the hand-off lock (--step-lock-wait-secs), and
+# that part counts toward CLAIM_SECONDS instead.
+SYNC_BUSY_STEP_SECONDS = 120
 # The most a refill-first tick's collect takes after a claim that gave up on that lock. BOINC is
 # short of work and got none, so the next tick should claim again soon: on 26 Dec 2026 a sync held
 # the lock for 32 minutes, and the 30-minute collect after the claim put the next one off long past its release.
@@ -2499,7 +2503,8 @@ class Transport:
         stopping early once a step takes fewer than it asked for (the queues ran dry). A later
         step's failure keeps the claims the earlier ones made (ClaimFailed carries them all).
         A step that found ocr-sync's lock held is asked again; none starts once those steps and
-        the pauses between them have taken SYNC_LOCK_WAIT_SECONDS. A SIGTERM in a later step or
+        the pauses between them have taken SYNC_LOCK_WAIT_SECONDS, not counting a wait for the
+        hand-off lock, or once the claim has taken CLAIM_SECONDS besides. A SIGTERM in a later step or
         a pause carries the earlier steps' claims out as `claims` on Terminated."""
         claims = []
         self.sync_lock_busy = False
@@ -2525,8 +2530,9 @@ class Transport:
             claims += got
             before, last = last, time.monotonic()
             if (self.last_claim_summary or {}).get("sync_lock_busy") is True:
-                waited += last - before
-                if waited + SYNC_LOCK_PAUSE_SECONDS >= SYNC_LOCK_WAIT_SECONDS:
+                waited += min(last - before, SYNC_BUSY_STEP_SECONDS)
+                if (waited + SYNC_LOCK_PAUSE_SECONDS >= SYNC_LOCK_WAIT_SECONDS
+                        or last - started - waited > CLAIM_SECONDS):
                     self.sync_lock_busy = True
                     break
                 try:
@@ -4025,6 +4031,12 @@ class QueueFeed:
                        "interval_secs": int(interval), "lease_hours": lease // 3600})
         return RENEW_BATCH * steps
 
+    @staticmethod
+    def renew_retry_at(now):
+        """When a renewal that failed just now may be tried again. `now` is the tick's start: a
+        step can wait for the hand-off lock longer than RENEW_RETRY_SECS after it."""
+        return int(max(now, time.time())) + RENEW_RETRY_SECS
+
     def renew_step(self, renew, pages, now):
         """One renew step of at most RENEW_BATCH claims. A failure marks its claims to wait
         RENEW_RETRY_SECS and is logged."""
@@ -4032,8 +4044,9 @@ class QueueFeed:
             summary = renew([(self.claims[page]["doc_id"], self.claims[page]["message"],
                               self.claims[page].get("claimed_at")) for page in pages])
         except (RuntimeError, ValueError, OSError) as error:
+            retry_at = self.renew_retry_at(now)
             for page in pages:
-                self.claims[page]["renew_retry_at"] = int(now) + RENEW_RETRY_SECS
+                self.claims[page]["renew_retry_at"] = retry_at
             self.persist()
             log_event({"event": "boinc_batch_claim_renew_failed", "schema_version": 1,
                        "plan": self.config["plan"], "claims": len(pages), "error": str(error)[:500]})
@@ -4076,10 +4089,11 @@ class QueueFeed:
             self.claims[page]["lease_lost"] = {"at": int(now), "why": why[:64]}
             lost.append({"page": page, "why": why[:64]})
         failed = summary.get("failed") or []
+        retry_at = self.renew_retry_at(now)
         for entry in failed if isinstance(failed, list) else []:
             page = by_doc.get(entry.get("doc_id")) if isinstance(entry, dict) else None
             if page is not None:
-                self.claims[page]["renew_retry_at"] = int(now) + RENEW_RETRY_SECS
+                self.claims[page]["renew_retry_at"] = retry_at
         self.persist()
         log_event({"event": "boinc_batch_claim_renew", "schema_version": 1, "plan": self.config["plan"],
                    "asked": len(pages), "renewed": len(renewed), "lost": lost,
