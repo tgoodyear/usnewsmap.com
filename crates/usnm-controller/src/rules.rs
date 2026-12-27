@@ -800,16 +800,17 @@ impl View<'_> {
             let (true, Some(at)) = (remote.refused_lasting, &remote.refused_at) else {
                 continue;
             };
-            lasting.reported.push(job.clone());
+            let stamp = remote.refused_stamp.clone().unwrap_or_default();
+            lasting.reported.push((job.clone(), stamp.clone()));
             if remote.spool_failed {
-                lasting.settled.push(job.clone());
+                lasting.settled.push((job.clone(), stamp.clone()));
             }
             let journal = journals.get(job);
             if journal.is_some_and(|j| self.own(j) && !j.is_retry()) {
                 lasting.found.push(Refusal {
                     job: job.clone(),
                     at: at.clone(),
-                    stamp: remote.refused_stamp.clone().unwrap_or_default(),
+                    stamp,
                     reason: remote.refused_reason.clone().unwrap_or_default(),
                 });
             }
@@ -1626,7 +1627,8 @@ mod tests {
             .collect();
         let lasting = view.lasting(&journals);
         let jobs: Vec<_> = lasting.found.iter().map(|r| r.job.clone()).collect();
-        assert_eq!((jobs, &lasting.settled), (vec![id(1), id(2)], &vec![id(2)]));
+        let of = |n| (id(n), "s1".to_owned());
+        assert_eq!((jobs, &lasting.settled), (vec![id(1), id(2)], &vec![of(2)]));
         assert_eq!(lasting.found[0].reason, "worker 9 is unknown");
         assert_eq!(lasting.found[0].stamp, "s1");
         // The host has settled job 2 as failed: the tick collects it, and it is not sent again.
@@ -1643,7 +1645,7 @@ mod tests {
             found: vec![],
             ..lasting
         };
-        assert_eq!(left.reported, [id(1), id(2)]);
+        assert_eq!(left.reported, [of(1), of(2)]);
         assert_eq!(view.lasting(&journals), left);
     }
 

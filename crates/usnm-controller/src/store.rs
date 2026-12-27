@@ -48,10 +48,10 @@ pub struct Refusal {
 pub struct Lasting {
     /// The plan's own, by its journals.
     pub found: Vec<Refusal>,
-    /// Every one, of any plan: the ledger keeps the rows it has of them.
-    pub reported: Vec<String>,
+    /// Every one, of any plan, with its stamp: the ledger keeps the rows it has of them.
+    pub reported: Vec<(String, String)>,
     /// Those of them that the host settled as failed since.
-    pub settled: Vec<String>,
+    pub settled: Vec<(String, String)>,
 }
 
 /// What the ledger has of a job refused so.
@@ -373,33 +373,39 @@ pub async fn refused(db: &Db, fence: &Fence, found: &[Refusal]) -> anyhow::Resul
 }
 
 /// Takes in the refusals that the inventory has. A job that the host no longer reports as refused
-/// starts afresh. Returns the jobs that the worker may not simply submit: a job that was given up
-/// and is not reported now is history, and its id may be of a new reservation.
+/// starts afresh, and one of another reservation under the same id is another job. Returns the jobs
+/// that the worker may not simply submit: a job that was given up and is not reported now is
+/// history, and its id may be of a new reservation.
 pub async fn refusals(
     db: &Db,
     fence: &Fence,
     lasting: &Lasting,
 ) -> anyhow::Result<BTreeMap<String, Tried>> {
     refused(db, fence, &lasting.found).await?;
+    let parts = |all: &[(String, String)]| all.iter().cloned().unzip::<_, _, Vec<_>, Vec<_>>();
+    let (settled, settled_stamps) = parts(&lasting.settled);
+    let (reported, stamps) = parts(&lasting.reported);
     db.transaction(async |t| {
         fenced(t, fence).await?;
         t.execute(
             "UPDATE usnm_controller.refill_refusals SET ended='given_up'
-             WHERE plan=$1 AND job = ANY($2) AND ended IS DISTINCT FROM 'given_up'",
-            &[&fence.plan, &lasting.settled],
+             WHERE plan=$1 AND ended IS DISTINCT FROM 'given_up'
+             AND (job, stamp) IN (SELECT * FROM unnest($2::text[], $3::text[]))",
+            &[&fence.plan, &settled, &settled_stamps],
         )
         .await?;
         t.execute(
             "DELETE FROM usnm_controller.refill_refusals WHERE plan=$1
-             AND job <> ALL($2)
+             AND (job, stamp) NOT IN (SELECT * FROM unnest($2::text[], $3::text[]))
              AND (ended IS DISTINCT FROM 'given_up' OR last_at < now() - interval '90 days')",
-            &[&fence.plan, &lasting.reported],
+            &[&fence.plan, &reported, &stamps],
         )
         .await?;
         Ok(t.query(
             "SELECT job, tries, ended IS NULL AND next_try <= now()
-             FROM usnm_controller.refill_refusals WHERE plan=$1 AND job = ANY($2)",
-            &[&fence.plan, &lasting.reported],
+             FROM usnm_controller.refill_refusals WHERE plan=$1
+             AND (job, stamp) IN (SELECT * FROM unnest($2::text[], $3::text[]))",
+            &[&fence.plan, &reported, &stamps],
         )
         .await?
         .iter()

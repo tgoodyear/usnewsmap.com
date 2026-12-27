@@ -165,9 +165,14 @@ pub struct Sent {
     /// Computers whose result of it was accepted.
     #[serde(default)]
     pub succeeded_on: BTreeSet<u64>,
-    /// BOINC still waits for a result of it, or for the check of one.
-    #[serde(default)]
+    /// BOINC still waits for a result of it, or for the check of one. An entry from before this
+    /// was written down counts as unfinished until the next look at BOINC.
+    #[serde(default = "yes")]
     pub unfinished: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Sent {
@@ -685,6 +690,14 @@ mod tests {
     /// [`failed_at`] after everything the test did before.
     fn failed(workunit: &str, host: u64, stderr: &str) -> String {
         failed_at(now() + 1, workunit, host, stderr)
+    }
+
+    #[test]
+    fn a_workunit_written_down_without_its_end_is_unfinished() {
+        let sent: Sent = serde_json::from_str(r#"{"at":1}"#).unwrap();
+        assert!(sent.unfinished && !sent.failed);
+        let sent: Sent = serde_json::from_str(r#"{"at":1,"unfinished":false}"#).unwrap();
+        assert!(!sent.unfinished);
     }
 
     async fn see(s: &Server, first_batch: &str, refused: &str) -> Vec<Entry> {

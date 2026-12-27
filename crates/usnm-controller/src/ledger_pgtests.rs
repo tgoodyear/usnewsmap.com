@@ -11,6 +11,7 @@ use crate::ledger::{
 };
 use crate::pgtests::{location, ONE_AT_A_TIME};
 use crate::restore::{self, Input};
+use crate::store::{refusals, Lasting, Refusal};
 
 const TTL: Duration = Duration::from_secs(60);
 const WU: Resource = Resource::Workunits;
@@ -623,6 +624,58 @@ async fn pg_controller_a_ledger_behind_the_holders_file_is_closed() {
         assert!(!look().await);
     }
     std::fs::remove_file(&file).unwrap();
+}
+
+/// A job whose journal the tick archived can be refused under a new reservation: that says nothing
+/// of the last one.
+#[tokio::test]
+async fn pg_controller_a_refusal_of_another_reservation_leaves_the_last_ones_row() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(db) = opened(Mode::Live).await else {
+        return;
+    };
+    let plan = "refused-again";
+    sql(
+        &db,
+        "DELETE FROM usnm_controller.refill_refusals WHERE plan='refused-again'",
+    )
+    .await;
+    let fence = worker(&db, plan).await;
+    let job = |name: &str, stamp: &str| (name.to_owned(), stamp.to_owned());
+    let found = |name: &str| Refusal {
+        job: name.to_owned(),
+        at: "t1".to_owned(),
+        stamp: "s1".to_owned(),
+        reason: "r".to_owned(),
+    };
+    let first = Lasting {
+        found: vec![found("a"), found("b")],
+        reported: vec![job("a", "s1"), job("b", "s1")],
+        settled: vec![job("b", "s1")],
+    };
+    let tried = refusals(&db, &fence, &first).await.unwrap();
+    assert_eq!(tried.keys().collect::<Vec<_>>(), ["a", "b"]);
+    let again = Lasting {
+        found: Vec::new(),
+        reported: vec![job("a", "s2"), job("b", "s2")],
+        settled: vec![job("a", "s2")],
+    };
+    assert!(refusals(&db, &fence, &again).await.unwrap().is_empty());
+    // What was given up is history. The other starts afresh, and is not given up.
+    let left: Vec<(String, String, Option<String>)> = db
+        .transaction(async |t| {
+            let query =
+                "SELECT job, stamp, ended FROM usnm_controller.refill_refusals WHERE plan=$1";
+            let rows = t.query(query, &[&plan]).await?;
+            Ok(rows
+                .iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect())
+        })
+        .await
+        .unwrap();
+    let given_up = Some("given_up".to_owned());
+    assert_eq!(left, [("b".to_owned(), "s1".to_owned(), given_up)]);
 }
 
 #[test]
