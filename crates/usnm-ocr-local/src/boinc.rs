@@ -428,10 +428,14 @@ pub async fn with_retry_reservation<T, F: std::future::Future<Output = anyhow::R
 /// still outstanding with the same batch and reason.
 /// Waiting here for a pass (up to 19 minutes) held the host's hand-off lock,
 /// and collection and archiving with it.
+///
+/// `tracked` is refreshed here. A caller that checks again later passes the same one, and only the
+/// files written since are read.
 pub async fn adopt(
     state: &State,
     curated: &dyn ObjectStore,
     snapshot: &Snapshot,
+    tracked: &mut ledger::Tracked,
     rows: &[ledger::Queued],
 ) -> anyhow::Result<Vec<String>> {
     anyhow::ensure!(
@@ -439,7 +443,7 @@ pub async fn adopt(
         "adopt 1 to {MAX_COHORT_PAGES} pages"
     );
     snapshot.ensure_current(state).await?;
-    let ledger = ledger::load(curated).await?;
+    tracked.refresh(curated).await?;
     let mut seen = HashSet::new();
     let mut answered = Vec::new();
     for row in rows {
@@ -457,7 +461,7 @@ pub async fn adopt(
             !snapshot.is_japanese(&key.lccn),
             "Japanese titles use the existing Japanese OCR pipeline"
         );
-        if ledger.outstanding(&row.doc_id) != Some(row) {
+        if tracked.ledger.outstanding(&row.doc_id) != Some(row) {
             answered.push(row.doc_id.clone());
         }
     }
@@ -566,10 +570,16 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            let adopted = adopt(&s, curated.as_ref(), &snapshot, &rows)
-                .await
-                .unwrap_err()
-                .to_string();
+            let adopted = adopt(
+                &s,
+                curated.as_ref(),
+                &snapshot,
+                &mut Default::default(),
+                &rows,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert_eq!(reserved == "reserve 1 to 500 pages", cap, "{n}: {reserved}");
             assert_eq!(adopted == "adopt 1 to 500 pages", cap, "{n}: {adopted}");
         }
@@ -614,9 +624,13 @@ mod tests {
         let adopt = |rows: Vec<ledger::Queued>| {
             let (s, curated, snapshot) = (&s, curated.as_ref(), &snapshot);
             async move {
-                tokio::time::timeout(Duration::from_secs(5), adopt(s, curated, snapshot, &rows))
-                    .await
-                    .expect("adopt waited for the ocr-sync lock")
+                let mut tracked = ledger::Tracked::default();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    adopt(s, curated, snapshot, &mut tracked, &rows),
+                )
+                .await
+                .expect("adopt waited for the ocr-sync lock")
             }
         };
         assert!(adopt(rows.clone()).await.unwrap().is_empty());

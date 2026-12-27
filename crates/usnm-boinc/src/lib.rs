@@ -1153,6 +1153,8 @@ pub async fn export(
     // answered since it was claimed (an `ocr-sync` pass can run meanwhile) is passed over, so it
     // doesn't hold up the others. All are checked again once their jobs are built.
     let mut checked = false;
+    // The ledger as the last check read it.
+    let mut tracked = ledger::Tracked::default();
     if let Some(claims) = &claims {
         let mut rows = Vec::new();
         for (page, row) in &chosen {
@@ -1166,7 +1168,7 @@ pub async fn export(
         }
         if !rows.is_empty() {
             let answered: BTreeSet<String> =
-                ocr_local::boinc::adopt(state, curated, &snapshot, &rows)
+                ocr_local::boinc::adopt(state, curated, &snapshot, &mut tracked, &rows)
                     .await?
                     .into_iter()
                     .collect();
@@ -1532,7 +1534,7 @@ pub async fn export(
             .map(|r| r.queued())
             .collect::<anyhow::Result<Vec<_>>>()?;
         if !rows.is_empty() {
-            let answered = ocr_local::boinc::adopt(state, curated, &snapshot, &rows)
+            let answered = ocr_local::boinc::adopt(state, curated, &snapshot, &mut tracked, &rows)
                 .await?
                 .iter()
                 .map(|id| PageKey::from_doc_id(id).map(|key| key.to_string()))
