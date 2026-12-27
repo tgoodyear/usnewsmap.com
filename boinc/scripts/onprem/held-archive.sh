@@ -34,7 +34,7 @@
 #                   [--check-state-dir DIR]... [--check-state-family DIR] [--tick-lock FILE] [--gap-mins N]
 #                   [--max-minutes N] [--batch-mins N] [--pre-batch-tick] [--lock-wait-mins N]
 #                   [--max-pause-mins N] [--bridge-lock-wait-mins N]
-#                   [--skip-if-busy] [--skip-if-idle] [--alongside]
+#                   [--skip-if-busy] [--skip-if-idle] [--alongside] [--short-pause]
 #                   [--yield-backlog N --yield-journals-under N]
 #
 # --alongside (default off) pauses the controller only while a batch is dispatched. The bridge step
@@ -58,6 +58,19 @@
 # know ARCHIVE_SLICE_SECS, and its steps must wait for a held lock for longer than a slice
 # (USNM_BOINC_STEP_LOCK_WAIT_SECS, 0 by default). Not with --bridge-lock-wait-mins, whose wait
 # is for a bridge step under the pause.
+#
+# --short-pause (default off; only with --alongside) takes most of the dispatch step's copying and
+# checking out of the pause. A batch of 48,909 blobs (6 GB) held the controller for 1,042 s on
+# 26 Dec 2026: about 100 s planning, 410 s copying and 510 s of deletes and closing checks. With
+# the flag, just before each pause and with the controller ticking, `archive_history.py dispatch --pre-copy`
+# copies the blobs the next batch will probably hold to <archive dir>/staging. Under the pause
+# `dispatch --apply --short-pause` plans again from the live state, takes each staged copy that is
+# still the planned blob and matches its sha256, copies the rest, and deletes. The controller is then
+# started, and `dispatch --finish` checks the whole batch and writes its receipt before the
+# bridge step. A pre-copy that fails or runs out of time is a warning: the batch copies
+# everything itself. A finish that fails fails the run with the controller running, and the next
+# run finishes that batch before anything else. The pre-copy stays within --max-minutes, less the
+# time a batch is expected to take.
 #
 # --yield-backlog N with --yield-journals-under N (both or neither; default off; only with --alongside)
 # starts no batch while collection is behind and the journals have room. The bridge step and the
@@ -208,7 +221,7 @@ STATE_DIR=/var/lib/usnm-priority-controller
 ARCHIVE=/srv/usnm-archive
 PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
-SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false
+SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false SHORT_PAUSE=false
 YIELD_BACKLOG=0 YIELD_JOURNALS=0
 # How old the state file's counts may be, in seconds, to hold a batch back.
 YIELD_STATE_SECS=10800
@@ -247,6 +260,7 @@ while [ $# -gt 0 ]; do
     --skip-if-busy) SKIP_IF_BUSY=true; shift ;;
     --skip-if-idle) SKIP_IF_IDLE=true; shift ;;
     --alongside) ALONGSIDE=true; shift ;;
+    --short-pause) SHORT_PAUSE=true; shift ;;
     --lock-wait-mins) [ $# -ge 2 ] || usage; LOCK_WAIT_MINS=$2; shift 2 ;;
     --max-pause-mins) [ $# -ge 2 ] || usage; MAX_PAUSE_MINS=$2; shift 2 ;;
     --bridge-lock-wait-mins) [ $# -ge 2 ] || usage; BRIDGE_LOCK_WAIT_MINS=$2; shift 2 ;;
@@ -294,6 +308,7 @@ for n in "$YIELD_BACKLOG" "$YIELD_JOURNALS"; do
 done
 [ $((YIELD_BACKLOG > 0)) -eq $((YIELD_JOURNALS > 0)) ] || die "--yield-backlog and --yield-journals-under go together"
 [ "$YIELD_BACKLOG" -eq 0 ] || $ALONGSIDE || die "--yield-backlog needs --alongside"
+! $SHORT_PAUSE || $ALONGSIDE || die "--short-pause needs --alongside"
 # Base 10, so a leading zero is not read as octal.
 BRIDGE_LOCK_WAIT_MINS=$((10#$BRIDGE_LOCK_WAIT_MINS))
 [ "$BRIDGE_LOCK_WAIT_MINS" -le "$HOST_LOCK_WAIT_MAX_MINS" ] || die "--bridge-lock-wait-mins is at most $HOST_LOCK_WAIT_MAX_MINS"
@@ -832,6 +847,50 @@ bridge() {
   rm -f "$out"
 }
 
+# Runs one mode of the archive tool's dispatch step, its output in $2, for at most $1 seconds
+# (0: no limit). The other arguments go to the tool.
+# In the background, so a stop can reach it. A background job starts with SIGINT ignored,
+# so the wrapper turns SIGTERM into KeyboardInterrupt: the tool's finally blocks then run.
+dispatch_tool() {
+  local limit=() secs=$1 to=$2 status=0
+  shift 2
+  [ "$secs" -eq 0 ] || limit=(timeout -k 60 "$secs")
+  ${limit[@]+"${limit[@]}"} python3 -c '
+import runpy, signal, sys
+def stop(*_):
+    raise KeyboardInterrupt
+signal.signal(signal.SIGTERM, stop)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+' "$TOOL" dispatch --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" \
+    --controller-unit "$UNIT" "$@" > "$to" &
+  child=$!
+  wait "$child" || status=$?
+  child=""
+  return "$status"
+}
+
+# --short-pause: checks a batch whose blobs are all archived and deleted, and writes its dispatch
+# receipt, with nothing paused. $1 is the batch.
+finish_batch() {
+  local to status=0
+  to=$(mktemp)
+  dispatch_tool 0 "$to" --finish || status=$?
+  cat "$to"
+  [ "$status" -eq 0 ] && [ "$(field "$to" complete)" = true ] && [ "$(field "$to" batch)" = "$1" ] ||
+    { rm -f "$to"; die "batch $1's closing checks failed; the next run does them again before anything else"; }
+  rm -f "$to"
+}
+# A batch an earlier run left at that point. Any run finishes it, with or without the flag:
+# the next batch can't start before it. Without --alongside the dispatch step does so itself.
+if $ALONGSIDE; then
+  newest=""
+  for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do [ -d "$dir" ] && newest=$dir; done
+  if [ -n "$newest" ] && [ -f "$newest/dispatch-drained.json" ] && [ ! -f "$newest/receipts/dispatch.json" ]; then
+    finish_batch "$(basename "$newest")"
+  fi
+fi
+
 # Batches dispatched but not bridged yet (a run that stopped between the steps).
 for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do
   [ -f "$dir/receipts/dispatch.json" ] && [ ! -f "$dir/receipts/bridge.json" ] || continue
@@ -854,6 +913,29 @@ open_batch() {
   local dir newest=""
   for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do [ -d "$dir" ] && newest=$dir; done
   [ -n "$newest" ] && [ -f "$newest/manifest.json" ] && [ ! -f "$newest/receipts/dispatch.json" ]
+}
+
+# --short-pause, before each pause: copies the next batch's blobs to the archive's staging directory
+# while the controller ticks. Whatever goes wrong only makes the pause longer, so nothing here ends
+# the run. Not for a batch to resume, whose plan and copies are already there. It may take what
+# is left of the run's time after a batch's expected share.
+pre_copy() {
+  $SHORT_PAUSE || return 0
+  ! open_batch || return 0
+  local allowed to status=0 started=$SECONDS
+  allowed=$(wait_secs)
+  if [ "$MAX_MINUTES" -ne 0 ] && [ $((MAX_MINUTES * 60 - SECONDS - LONGEST)) -lt "$allowed" ]; then
+    allowed=$((MAX_MINUTES * 60 - SECONDS - LONGEST))
+  fi
+  [ "$allowed" -gt 0 ] || return 0
+  refresh_checks
+  to=$(mktemp) || { echo "warning: no temporary file for the pre-copy; the batch copies everything itself" >&2; return 0; }
+  dispatch_tool "$allowed" "$to" --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
+    ${CHECKS[@]+"${CHECKS[@]}"} --pre-copy || status=$?
+  cat "$to"
+  rm -f "$to"
+  [ "$status" -eq 0 ] ||
+    echo "warning: the pre-copy failed (status $status, $((SECONDS - started)) s); the batch copies what is missing itself" >&2
 }
 
 # --yield-backlog: whether the plan's last counts say to leave the locks to its collection. Any
@@ -935,6 +1017,13 @@ for i in $(seq 1 "$MAX_BATCHES"); do
       if over_budget; then BUDGET_ENDED=true; break; fi
       if operator_paused; then OPERATOR_PAUSED=true; break; fi
       if yields_to_collect; then YIELDED=true; break; fi
+      if $SHORT_PAUSE; then
+        pre_copy
+        # It can take minutes, so everything is asked again.
+        if over_budget; then BUDGET_ENDED=true; break; fi
+        if operator_paused; then OPERATOR_PAUSED=true; break; fi
+        if yields_to_collect; then YIELDED=true; break; fi
+      fi
       pause_controller
       if over_budget; then BUDGET_ENDED=true; break; fi
     fi
@@ -956,6 +1045,13 @@ for i in $(seq 1 "$MAX_BATCHES"); do
       if over_budget; then BUDGET_ENDED=true; break; fi
       if operator_paused; then OPERATOR_PAUSED=true; break; fi
       if yields_to_collect; then YIELDED=true; break; fi
+      if $SHORT_PAUSE; then
+        pre_copy
+        # It can take minutes, so everything is asked again.
+        if over_budget; then BUDGET_ENDED=true; break; fi
+        if operator_paused; then OPERATOR_PAUSED=true; break; fi
+        if yields_to_collect; then YIELDED=true; break; fi
+      fi
       pause_controller
       if over_budget; then BUDGET_ENDED=true; break; fi
     elif [ "$GAP_MINS" -ne 0 ]; then
@@ -972,27 +1068,20 @@ for i in $(seq 1 "$MAX_BATCHES"); do
   resumed=false
   if open_batch; then resumed=true; fi
   refresh_checks
-  # In the background, so a stop can reach it. A background job starts with SIGINT ignored,
-  # so the wrapper turns SIGTERM into KeyboardInterrupt: the tool's finally blocks then run.
-  python3 -c '
-import runpy, signal, sys
-def stop(*_):
-    raise KeyboardInterrupt
-signal.signal(signal.SIGTERM, stop)
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-' "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
-    --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
-    ${CHECKS[@]+"${CHECKS[@]}"} --apply --confirm-controller-paused > "$out" &
-  child=$!
+  mode=(--apply --confirm-controller-paused)
+  ! $SHORT_PAUSE || mode+=(--short-pause)
   status=0
-  wait "$child" || status=$?
-  child=""
+  dispatch_tool 0 "$out" --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
+    ${CHECKS[@]+"${CHECKS[@]}"} "${mode[@]}" || status=$?
   [ "$status" -eq 0 ] || { cat "$out"; die "the dispatch step failed; it resumes when run again"; }
   cat "$out"
   n=$(field "$out" batch)
   [ "$n" != null ] || break
-  [[ $n =~ ^[0-9]{4}$ ]] && [ "$(field "$out" complete)" = true ] || die "the dispatch step gave no complete receipt"
+  [[ $n =~ ^[0-9]{4}$ ]] && { [ "$(field "$out" complete)" = true ] || { $SHORT_PAUSE && [ "$(field "$out" drained)" = true ]; }; } ||
+    die "the dispatch step gave no complete receipt"
+  # --short-pause: every blob is archived and deleted; the closing checks follow the pause.
+  drained=false
+  if [ "$(field "$out" complete)" != true ]; then drained=true; fi
   batch_pages=$(field "$out" pages)
   pages=$((pages + batch_pages))
   held=$((held + $(python3 -c '
@@ -1005,6 +1094,7 @@ print(sum(1 for p in json.load(open(sys.argv[1]))["pages"] if p.get("held")))
     let_locks_go
     start_controller || die "the controller did not start after batch $n's dispatch"
   fi
+  ! $drained || finish_batch "$n"
   bridge "$n"
   $ALONGSIDE || paused_secs=$((SECONDS - batch_start))
   # The longest batch so far is what the next one is expected to take.

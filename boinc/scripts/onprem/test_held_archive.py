@@ -49,6 +49,26 @@ left = Path(os.environ["FAKE_LEFT"])
 n = int(left.read_text())
 if os.environ.get("FAKE_DISPATCH_FAILS") and "--apply" in args:
     sys.exit(1)
+if "--pre-copy" in args or "--finish" in args:
+    # --short-pause: both run with the controller ticking.
+    mode = "pre-copy" if "--pre-copy" in args else "finish"
+    log.open("a").write("%s: timer %s\n" % (mode, Path(os.environ["FAKE_TIMER"]).read_text().strip()))
+    if mode == "pre-copy":
+        import time
+        time.sleep(float(os.environ.get("FAKE_PRE_COPY_SLEEP", "0")))
+        if os.environ.get("FAKE_PRE_COPY_STOPS"):
+            Path(os.environ["FAKE_TIMER"]).write_text("inactive\n")  # by an operator, meanwhile
+        if os.environ.get("FAKE_PRE_COPY_FAILS"):
+            sys.exit(1)
+        print(json.dumps({"event": "boinc_archive_pre_copy", "copied": 5}))
+        sys.exit(0)
+    if os.environ.get("FAKE_FINISH_FAILS"):
+        sys.exit(1)
+    batch = sorted((archive / "batches").iterdir())[-1]
+    receipt = {**json.loads((batch / "dispatch-drained.json").read_text()), "complete": True}
+    (batch / "receipts/dispatch.json").write_text(json.dumps(receipt))
+    print(json.dumps({"event": "boinc_archive_dispatch", "apply": True, **receipt}))
+    sys.exit(0)
 if "--apply" not in args:
     if os.environ.get("FAKE_DRY_PROBE"):
         # What a plan's tick would see while the dry run reads (--skip-if-idle).
@@ -90,7 +110,11 @@ if os.environ.get("FAKE_SECS_PER_PAGE"):
     time.sleep(pages * float(os.environ["FAKE_SECS_PER_PAGE"]))
 receipt = {"step": "dispatch", "batch": name, "complete": True, "pages": pages,
            "manifest_sha256": hashlib.sha256(manifest).hexdigest()}
-(batch / "receipts/dispatch.json").write_text(json.dumps(receipt))
+if "--short-pause" in args:
+    receipt.update(complete=False, drained=True)
+    (batch / "dispatch-drained.json").write_text(json.dumps(receipt))
+else:
+    (batch / "receipts/dispatch.json").write_text(json.dumps(receipt))
 print(json.dumps({"event": "boinc_archive_dispatch", "apply": True, **receipt}))
 '''
 
@@ -358,6 +382,125 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
         self.assertFalse((self.root / "lock.gap").exists())
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def short_order(self):
+        """order(), with the pre-copies and the finishes of --short-pause."""
+        names = {f"systemctl stop {self.TIMER}": "pause", f"systemctl start {self.TIMER}": "resume"}
+        found = []
+        for line in self.log():
+            if line in names:
+                found.append(names[line])
+            elif line.startswith("step "):
+                found.append("bridge")
+            elif line.startswith("tool dispatch"):
+                found += [mode for mode in ("pre-copy", "finish", "apply") if f"--{mode}" in line.split()]
+        return found
+
+    def test_short_pause_copies_before_the_pause_and_finishes_after_it(self):
+        done = self.run_archive("--alongside", "--short-pause", "--max-batches", "2", "--pages", "7")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume", "finish", "bridge"] * 2)
+        log = self.log()
+        self.assertEqual([line for line in log if line.startswith(("pre-copy: ", "finish: "))],
+                         ["pre-copy: timer active", "finish: timer active"] * 2)
+        for line in log:
+            if "--pre-copy" in line or "--apply" in line:
+                # The pre-copy plans what the dispatch will.
+                self.assertIn("--include-held --min-age-hours 1 --pages 7", line)
+            self.assertEqual("--short-pause" in line, "--apply" in line, line)
+        summary = self.summary(done)
+        self.assertEqual((summary["batches"], summary["pages"]), (["0001", "0002"], 10))
+
+    def test_short_pause_goes_on_without_a_pre_copy_that_fails(self):
+        done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1", FAKE_PRE_COPY_FAILS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("warning: the pre-copy failed (status 1", done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume", "finish", "bridge"])
+        self.assertEqual(self.summary(done)["batches"], ["0001"])
+
+    def test_short_pause_a_pre_copy_leaves_the_batch_its_time(self):
+        # Five minutes in all, four of them a batch's: the pre-copy may take the one left. The fake
+        # timeout says what it was given and answers as when that has run out.
+        timeout = self.root / "bin/timeout"
+        timeout.write_text('#!/bin/sh\necho "timeout $1 $2 $3" >> "$FAKE_LOG"\nexit 124\n')
+        timeout.chmod(0o755)
+        done = self.run_archive("--alongside", "--short-pause", "--max-minutes", "5", "--batch-mins", "4",
+                                "--wait-mins", "60", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("warning: the pre-copy failed (status 124", done.stderr)
+        [limit] = [int(line.split()[-1]) for line in self.log() if line.startswith("timeout -k 60 ")]
+        self.assertTrue(40 <= limit <= 60, limit)
+        self.assertEqual(self.short_order(), ["pause", "apply", "resume", "finish", "bridge"])
+
+    def test_short_pause_an_operators_stop_in_the_pre_copy_ends_the_run(self):
+        done = self.run_archive("--alongside", "--short-pause", FAKE_PRE_COPY_STOPS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy"])
+        self.assertTrue(self.summary(done)["operator_paused"])
+        self.assertEqual((self.root / "timer").read_text().strip(), "inactive")
+
+    def test_short_pause_a_failed_finish_is_done_first_by_the_next_run(self):
+        done = self.run_archive("--alongside", "--short-pause", FAKE_FINISH_FAILS="1")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("batch 0001's closing checks failed", done.stderr)
+        # Nothing is bridged without a receipt, and the controller runs.
+        self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume", "finish"])
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+        for flags in ((), ("--short-pause",)):
+            # Still failing, whether or not the flag is still set: nothing is paused.
+            (self.root / "log").write_text("")
+            done = self.run_archive("--alongside", *flags, FAKE_FINISH_FAILS="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertEqual(self.short_order(), ["finish"])
+        (self.root / "log").write_text("")
+        done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(),
+                         ["finish", "bridge", "pre-copy", "pause", "apply", "resume", "finish", "bridge"])
+        self.assertEqual(self.summary(done)["batches"], ["0002"])
+
+    def test_short_pause_does_not_copy_ahead_of_a_batch_to_resume(self):
+        batch = self.root / "archive/batches/0001"
+        (batch / "receipts").mkdir(parents=True)
+        (batch / "manifest.json").write_text("{}")
+        done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pause", "apply", "resume", "finish", "bridge"])
+
+    def test_short_pause_a_stop_reaches_the_pre_copy(self):
+        done = self.stop_during("pre-copy: ", FAKE_PRE_COPY_SLEEP="30")
+        self.assertEqual(done, 143)
+        self.assertEqual(self.short_order(), ["pre-copy"])
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def stop_during(self, said, **env):
+        root = self.root
+        run = subprocess.Popen(
+            ["bash", str(SCRIPT), "--config", str(root / "config.json"), "--state-dir", str(root / "state"),
+             "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--wait-mins", "1",
+             "--alongside", "--short-pause"],
+            env={**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}", "FAKE_LOG": str(root / "log"),
+                 "FAKE_TIMER": str(root / "timer"), "FAKE_LEFT": str(root / "left"),
+                 "USNM_HELD_ARCHIVE_LOCK": str(root / "lock"), "USNM_HELD_ARCHIVE_TICK_LOCK": str(root / "tick"), **env},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(run.kill)
+        until = time.time() + 20
+        while time.time() < until and not ((root / "log").exists() and any(l.startswith(said) for l in self.log())):
+            time.sleep(0.1)
+        run.send_signal(signal.SIGTERM)
+        return run.wait(timeout=15)
+
+    def test_without_short_pause_the_tool_gets_todays_options(self):
+        done = self.run_archive("--alongside", "--max-batches", "2")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pause", "apply", "resume", "bridge"] * 2)
+        self.assertFalse(any("--short-pause" in line for line in self.log()))
+
+    def test_short_pause_is_refused_without_alongside(self):
+        done = self.run_archive("--short-pause")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--short-pause needs --alongside", done.stderr)
+        self.assertFalse((self.root / "log").exists())
 
     def test_alongside_bridges_an_earlier_batch_before_it_pauses(self):
         tick = str(self.root / "tick")
