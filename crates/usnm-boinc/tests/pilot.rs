@@ -3186,7 +3186,7 @@ async fn remote_handoff_round_trip_through_the_container() {
 
     // An upload waits for the one before it and then sends the list as it is by then, so a
     // hold recorded meanwhile is not lost to an older read.
-    let other = std::fs::File::create(fx.tmp.path().join("gold/trust.json.upload-lock")).unwrap();
+    let other = std::fs::File::open(fx.tmp.path().join("gold")).unwrap();
     other.lock().unwrap();
     let mut held = trust.clone();
     held.hosts
@@ -3212,6 +3212,15 @@ async fn remote_handoff_round_trip_through_the_container() {
     assert_eq!(sent.unwrap(), handoff::Spooled::Files(3));
     let there = container.get("gold/trust.json").await.unwrap().unwrap();
     assert_eq!(serde_json::from_slice::<Trust>(&there).unwrap(), held);
+    // Uploads leave nothing beside the list, which may be mounted read-only.
+    assert_eq!(
+        std::fs::read_dir(trust_path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().contains("trust"))
+            .collect::<Vec<_>>(),
+        ["trust.json"]
+    );
     // The rest of the test reads the first list.
     usnm_boinc::atomic(&trust_path, &serde_json::to_vec_pretty(&trust).unwrap()).unwrap();
     handoff::put_spool(

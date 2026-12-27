@@ -31,6 +31,9 @@ RUN echo "security refresh $SECURITY_REFRESH" \
  && apache_version="$(dpkg-query -W -f='${Version}' apache2)" \
  && if ! dpkg --compare-versions "$apache_version" ge "$APACHE_FLOOR"; then \
       echo "apache2 $apache_version is older than $APACHE_FLOOR" >&2; exit 1; fi
+# The binary stays the base image's, and an older one doesn't lock its trust list uploads
+# against each other. So jobs are handed off one at a time here.
+ENV USNM_SPOOL_PARALLEL=1
 COPY boinc/images/server/bridge-job.sh /usr/local/bin/bridge-job
 COPY boinc/images/bridge/handoff-job.sh /usr/local/lib/usnm-boinc/handoff-job.sh
 COPY boinc/images/server/batch-inventory.py /usr/local/lib/usnm-boinc/batch-inventory.py

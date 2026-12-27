@@ -552,17 +552,16 @@ const TRUST_UPLOAD_WAIT: Duration = Duration::from_secs(120);
 
 /// Copies the trust list at `path` to `gold/trust.json`. Jobs are handed off side by side, so
 /// each read and its upload hold one lock: otherwise an upload of an older read could finish
-/// last and take a new hold out of the hand-off's copy. The lock is the uploads' own, not the
-/// list's writers': they replace the file whole, and give up at once when theirs is held.
+/// last and take a new hold out of the hand-off's copy. The lock is on the list's directory,
+/// opened for reading, so a list that is mounted read-only works too. It is the uploads' own,
+/// not the `.lock` file of the list's writers: they replace the list whole, and give up at
+/// once when theirs is held.
 async fn put_trust(store: &dyn ObjectStore, path: &Path) -> anyhow::Result<()> {
-    let lock_path = path.with_extension("json.upload-lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| lock_path.display().to_string())?;
+    let lock_path = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let lock = std::fs::File::open(lock_path).with_context(|| lock_path.display().to_string())?;
     let deadline = tokio::time::Instant::now() + TRUST_UPLOAD_WAIT;
     loop {
         match lock.try_lock() {
