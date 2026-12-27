@@ -431,7 +431,14 @@ impl Settings {
         let values = |name: &str| flags.get(name).cloned().unwrap_or_default();
         let (needed, steps): (&[&str], &[&str]) = match duty {
             Duty::Refill => (
-                &["--batch-export", "--batch-submit", "--refill-worker"],
+                // The jobs that the worker gives up fail, and without --dead-letter-failed a
+                // failed job stops the plan's tick.
+                &[
+                    "--batch-export",
+                    "--batch-submit",
+                    "--refill-worker",
+                    "--dead-letter-failed",
+                ],
                 &["claim", "export"],
             ),
             Duty::Collect => (
@@ -638,7 +645,7 @@ pub(crate) mod tests {
     pub(crate) const FLAGS: &str =
         "# the plan's flags\n@kind main\n--batch-export --batch-submit\n\
         --ssh-reads --local-lock --onprem-handoff claim --onprem-handoff export\n\
-        --refill-worker /var/lib/handover/plan-1.json --max-global-pending 5000\n";
+        --refill-worker /var/lib/handover/plan-1.json --dead-letter-failed --max-global-pending 5000\n";
 
     pub(crate) fn config() -> Value {
         serde_json::json!({
@@ -887,6 +894,15 @@ pub(crate) mod tests {
             }
             assert_eq!(settings(&config, flags).unwrap().status, expected);
         }
+    }
+
+    /// Without it the tick stops at a job that was given up.
+    #[test]
+    fn a_plan_whose_tick_keeps_failed_claims_is_refused() {
+        let flags = FLAGS.replace("--dead-letter-failed", "");
+        let parsed = Settings::parse("plan-1", "usnm_ocr", &config().to_string(), &flags);
+        let error = format!("{:#}", parsed.unwrap_err());
+        assert!(error.contains("--dead-letter-failed"), "{error}");
     }
 
     #[test]

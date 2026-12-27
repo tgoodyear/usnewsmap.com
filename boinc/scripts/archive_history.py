@@ -113,6 +113,8 @@ STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "faile
 # The bridge's copy of a job stays `submitted` once its result is spooled out; `published` is
 # the hand-off's word. Anything earlier means the server has not finished with the job.
 DRAINED_SERVER_STAGES = {"submitted", "published", "failed"}
+# How the marker begins of a job given up without a workunit (REFUSED_NOTE in usnm-boinc's bundle/spool.rs).
+GIVEN_UP_NOTE = b"written by usnm-boinc on the server: its job checks refused the job every time, last because "
 STATE_KEYS = ("claims", "selected", "held_since", "dead_lettered")
 # Pages archived while held (#835), kept in the controller state (batch_scheduler.QueueFeed).
 ARCHIVED_HELD = "archived_held"
@@ -2445,6 +2447,19 @@ def bundle_refs(record):
             if isinstance(value, str)}
 
 
+def given_up(handoff_dir, job, record):
+    """Whether the server's checks refused this `reserved` job for good and it was given up (give_up in
+    usnm-boinc's gate.rs), so that no submit takes it any more. The refusal stays where it is."""
+    if record.get("stage") != "reserved" or record.get("bundle") or record.get("retry"):
+        return False
+    path = handoff_dir / "gate/refused" / f"{job}.json"
+    if not present(path):
+        return False
+    refused = read_json(path)
+    return (refused.get("job"), refused.get("plan")) == (job, record.get("plan")) \
+        and refused.get("lasting") is True and refused.get("given_up") is True
+
+
 def present(path):
     """Whether anything is at `path`, a dangling link too. An error other than it not being there
     raises: a file that can't be looked up must not pass for one that is gone."""
@@ -2644,7 +2659,7 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
     jobs_root = handoff_dir / "jobs"
     require(jobs_root.is_dir() and not jobs_root.is_symlink() and results.is_dir(),
             "--handoff-dir must hold jobs/ and --results must be a directory")
-    planned, absent, bundles, live_bundles, total = {}, [], set(), set(), 0
+    planned, absent, bundles, live_bundles, unsent, total = {}, [], set(), set(), set(), 0
     for record_path in sorted(jobs_root.glob("*/record.json")):
         total += 1
         job = record_path.parent.name
@@ -2661,7 +2676,9 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
             continue
         guard.marks[record_path] = mark
         require(record.get("job", {}).get("id") == job, f"{record_path} names another job")
-        require(record.get("stage") in DRAINED_SERVER_STAGES,
+        if given_up(handoff_dir, job, record):
+            unsent.add(job)
+        require(record.get("stage") in DRAINED_SERVER_STAGES or job in unsent,
                 f"job {job} is {record.get('stage')} on the server, not drained; stop and reconcile")
         bundles |= refs
         planned[job] = None
@@ -2683,6 +2700,13 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
         elif (SPOOL_FILE.fullmatch(path.name) or BUNDLE_SPOOL_FILE.fullmatch(path.name)) \
                 and not is_output_of(path.name, guard.seen, bundles | live_bundles):
             unowned.append(path)
+    # A job given up has the server's marker for its only output. Any other means it had a workunit.
+    for job in sorted(unsent):
+        names = [entry["path"] for entry in spool if is_output_of(Path(entry["path"]).name, {job}, ())]
+        require([Path(name).name for name in names] == [f"usnm_{job}_no_output_files"]
+                and (results / names[0]).read_bytes().startswith(GIVEN_UP_NOTE),
+                f"job {job} is reserved on the server and was given up, but its outputs are not the one marker of "
+                "such a job, so it is not drained; stop and reconcile")
     # A lost mount leaves an empty directory. Journals and outputs each say that the other was there.
     require(entries or not planned, f"{results} is empty, but the batch has journals; is a mount missing?")
     require(not (spool or unowned) or not is_empty(jobs_root),

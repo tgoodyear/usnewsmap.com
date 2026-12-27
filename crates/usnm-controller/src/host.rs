@@ -204,6 +204,17 @@ pub struct NotSent {
 }
 
 impl NotSent {
+    /// Whether any of a step's jobs went out, and those refused for good after the last one that
+    /// did, in the order they were `asked` for.
+    pub fn in_a_row<'a>(&self, asked: &'a [String]) -> (bool, Vec<&'a String>) {
+        let last = asked
+            .iter()
+            .rposition(|id| !self.refused.contains(id) && !self.settled.contains(id));
+        let after = &asked[last.map_or(0, |at| at + 1)..];
+        let lasting = |id: &&String| self.lasting.iter().any(|r| r.job == **id);
+        (last.is_some(), after.iter().filter(lasting).collect())
+    }
+
     /// One job on a line.
     fn parse(said: &str) -> Self {
         let of = |what: &str| {
@@ -808,6 +819,25 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
         };
         assert_eq!(NotSent::parse(&said), expected);
         assert_eq!(NotSent::parse(""), NotSent::default());
+    }
+
+    #[test]
+    fn a_job_that_goes_out_ends_only_the_refusals_before_it() {
+        let asked: Vec<String> = (0..100).map(|n| format!("{n:064x}")).collect();
+        let row = |taken: usize| {
+            let refused = asked.iter().filter(|id| **id != asked[taken]);
+            let said: String = refused
+                .map(|id| format!("refused {id}\nrefused-lasting {id} now worker 9 is unknown\n"))
+                .collect();
+            let (any, row) = NotSent::parse(&said).in_a_row(&asked);
+            (any, row.len())
+        };
+        assert_eq!([0, 40, 99].map(row), [(true, 99), (true, 59), (true, 0)]);
+        // One refused for a reason that can change, or settled by the host, is neither.
+        let [a, b, c] = [0, 1, 2].map(|n| &asked[n]);
+        let said = format!("refused {a}\nrefused-lasting {a} now x\nrefused {b}\nexact-only {c}");
+        let not_sent = NotSent::parse(&said);
+        assert_eq!(not_sent.in_a_row(&asked[..3]), (false, vec![a]));
     }
 
     /// One lost record stops the steps of both.

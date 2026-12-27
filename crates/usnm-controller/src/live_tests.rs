@@ -967,9 +967,16 @@ async fn pg_controller_a_job_refused_for_good_is_given_up() {
         line.contains(r#""given_up_jobs":1"#) && line.contains(REASON),
         "{line}"
     );
+    // It stays so for as long as the host reports the job.
+    sql(
+        &bench.db,
+        "UPDATE usnm_controller.refill_refusals SET last_at = now() - interval '91 days'",
+    )
+    .await;
     let submits = bench.ran("submit-remote");
     bench.waited().await;
     bench.step("w1").await;
+    assert_eq!(bench.refusals("given_up").await, (1, 3, 1));
     assert_eq!(bench.ran("submit-remote"), submits);
     bench.all_done((1..=PAGES).filter(|n| *n != 3), "").await;
 }

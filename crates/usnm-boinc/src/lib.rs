@@ -2187,6 +2187,19 @@ fn terminal_mask(marker: Option<&[u8]>) -> Option<u32> {
         .and_then(|s| u32::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok())
 }
 
+/// Why a job without an `_error` marker failed, from its `_no_output_files` marker `note`: a job
+/// that the server's checks refused for good never had a workunit, and the reason says so. At most
+/// a dead letter's length.
+pub fn no_output_reason(note: &[u8], timeout_secs: u32) -> String {
+    match bundle::spool::refusal_reason(note) {
+        Some(reason) => format!("refused by the server's job checks, no workunit made: {reason}")
+            .chars()
+            .take(usnm_ocr_contract::message::MAX_ERROR_CHARS)
+            .collect(),
+        None => terminal_reason(None, timeout_secs),
+    }
+}
+
 pub fn terminal_reason(marker: Option<&[u8]>, timeout_secs: u32) -> String {
     let Some(mask) = terminal_mask(marker) else {
         return if marker.is_some() {
@@ -2348,16 +2361,19 @@ pub(crate) async fn collect_with(
     } else {
         None
     };
-    if marker.is_some()
-        || spool
-            .join(format!("{workunit}_no_output_files"))
-            .try_exists()?
-    {
+    let no_output = spool.join(format!("{workunit}_no_output_files"));
+    if marker.is_some() || no_output.try_exists()? {
         let _lock = Lock::take(root)?;
         let mut record = load(root, id)?;
         ensure!(record.stage != Stage::Published, "already published");
         let terminal = TerminalFailure::from_marker(marker.as_deref());
-        let error = terminal_reason(marker.as_deref(), job.engine.timeout_secs);
+        let error = match &marker {
+            Some(_) => terminal_reason(marker.as_deref(), job.engine.timeout_secs),
+            None => no_output_reason(
+                &read(&no_output, boinc::MAX_JSON).context("reading the no-output marker")?,
+                job.engine.timeout_secs,
+            ),
+        };
         ensure!(
             record
                 .terminal

@@ -2144,6 +2144,56 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("not drained", errors[-1]["error"])
         self.assertEqual(before[:2], self.snapshot()[:2])
 
+    def test_a_job_given_up_without_a_workunit_is_archived(self):
+        job, plan = job_id(5), "batch-test"
+        record = journal(5, page_key(5), "reserved")
+        refusal = {"job": job, "plan": plan, "reason": "worker 9 is unknown", "lasting": True, "given_up": True}
+        journal_path = self.handoff / "jobs" / job / "record.json"
+        gate = self.handoff / "gate/refused" / f"{job}.json"
+        gate.parent.mkdir(parents=True)
+        marker = self.results / "0" / f"usnm_{job}_no_output_files"
+        other = self.results / "0" / f"usnm_{job}_error"
+        note = archive.GIVEN_UP_NOTE.decode() + "worker 9 is unknown; settled as failed without a workunit\n"
+        # The text is the server's own.
+        source = Path(__file__).parents[2] / "crates/usnm-boinc/src/bundle/spool.rs"
+        self.assertIn(f'"{archive.GIVEN_UP_NOTE.decode()}"', source.read_text())
+        for path in (self.results / "0").glob(f"usnm_{job}*"):
+            path.unlink()
+
+        def write(record=record, refusal=refusal, note=note):
+            journal_path.write_text(json.dumps(record))
+            for path, text in ((gate, refusal and json.dumps(refusal)), (marker, note)):
+                path.unlink(missing_ok=True)
+                if text is not None:
+                    path.write_text(text)
+
+        for what, changed in {
+            "no refusal": {"refusal": None},
+            "tried again": {"refusal": {**refusal, "given_up": False}},
+            "can change": {"refusal": {**refusal, "lasting": False}},
+            "another job": {"refusal": {**refusal, "job": job_id(6)}},
+            "another plan": {"refusal": {**refusal, "plan": "other"}},
+            "in a bundle": {"record": {**record, "bundle": "d" * 64}},
+            "a retry": {"record": {**record, "retry": {"previous_job": job_id(6)}}},
+            "submitting": {"record": {**record, "stage": "submitting"}},
+            "no marker": {"note": None},
+            "a unit's marker": {"note": ""},
+        }.items():
+            with self.subTest(what):
+                write(**changed)
+                before = self.snapshot()
+                self.refused(job, "not drained")
+                self.assertEqual(before[:2], self.snapshot()[:2])
+                self.assertFalse((self.batch / "bridge-plan.json").exists())
+        write()
+        other.write_text("0x1")
+        self.refused(job, "not drained")
+        other.unlink()
+        code, receipt, errors = run(self.argv(*self.APPLY))
+        self.assertEqual((code, receipt["spool"]["files"]), (0, 4), errors)
+        self.assertFalse(journal_path.exists() or marker.exists())
+        self.assertEqual((self.batch / "spool/0" / marker.name).read_text(), note)
+
     def test_a_stale_partial_link_never_writes_through_to_the_source(self):
         source = self.handoff / "jobs" / job_id(1) / "page"
         target = self.batch / "bridge/jobs" / job_id(1) / "page"

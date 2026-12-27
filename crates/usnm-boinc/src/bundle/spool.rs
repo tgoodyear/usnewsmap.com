@@ -236,10 +236,25 @@ pub(crate) fn settle_refused(
         "job {} is a retry or came off no work queue; it is not settled",
         record.job.id
     );
-    let note = format!(
-        "written by usnm-boinc on the server: its job checks refused the job every time, last because {reason}; settled as failed without a workunit\n"
-    );
+    let note = format!("{REFUSED_NOTE}{reason}{REFUSED_END}");
     settle_unsent(project, record, &note)
+}
+
+/// The text of the `_no_output_files` marker of a job that was given up ([`settle_refused`]),
+/// around the reason of the last refusal. The journal's error comes from it
+/// ([`refusal_reason`]), and `archive_history.py` knows the marker by its start.
+const REFUSED_NOTE: &str =
+    "written by usnm-boinc on the server: its job checks refused the job every time, last because ";
+const REFUSED_END: &str = "; settled as failed without a workunit\n";
+
+/// Why the server's checks refused a job, from the text of its `_no_output_files` marker. None
+/// for the marker of a job that had a workunit, or of an exact-only one.
+pub(crate) fn refusal_reason(marker: &[u8]) -> Option<String> {
+    let reason = std::str::from_utf8(marker)
+        .ok()?
+        .strip_prefix(REFUSED_NOTE)?;
+    let reason = reason.strip_suffix(REFUSED_END).unwrap_or(reason);
+    Some(reason.replace(char::is_control, " "))
 }
 
 fn settle_unsent(project: &Path, record: &crate::Record, note: &str) -> anyhow::Result<bool> {
@@ -957,7 +972,21 @@ mod tests {
         }
         // No submit takes it any more, even one the checks would let through.
         assert!(refuse(&s.root, &record, Some(106), false, Settings::OFF).unwrap());
-        collected_as_no_output(&s, &spool, &ids[0]).await;
+        // Its journal, and so its dead letter, has the reason, and no engine is said to have failed.
+        for _ in 0..2 {
+            collected_as_no_output(&s, &spool, &ids[0]).await;
+            let error = load(&s.root, &ids[0]).unwrap().error.unwrap();
+            assert!(
+                error.starts_with("refused by the server's job checks")
+                    && error.contains("worker 999"),
+                "{error}"
+            );
+            assert!(error.chars().count() <= usnm_ocr_contract::message::MAX_ERROR_CHARS);
+        }
+        let out = usnm_store::open(s.project.join("out").to_str().unwrap()).unwrap();
+        let no_row = s.project.join("no-row");
+        let put = crate::failed_result::put(out.as_ref(), &spool, &ids[0], &no_row).await;
+        assert!(!put.unwrap());
         // One its plan could not dead-letter stays reserved, and so does one that went out.
         let mut cohort = load(&s.root, &ids[1]).unwrap();
         cohort.ledger = None;

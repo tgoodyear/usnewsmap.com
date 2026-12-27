@@ -468,22 +468,24 @@ impl<'a, R: Runner> Worker<'a, R> {
         row.is_some_and(|jobs| jobs.len() >= refill.refusals_pause)
     }
 
-    /// Notes what became of a step's jobs, `taken` of which went out.
+    /// Notes what became of a step's jobs, given in the order they were `asked` for.
     async fn note(
         &self,
         refill: &Refill,
         work: &Work<'_, R>,
         not_sent: &NotSent,
-        taken: usize,
+        asked: &[String],
     ) -> anyhow::Result<()> {
         store::refused(self.db, work.fence, &not_sent.lasting).await?;
         let before = self.all_refused(refill);
-        if taken > 0 {
+        let (taken, in_a_row) = not_sent.in_a_row(asked);
+        if taken {
             self.refusals.borrow_mut().remove(&self.plan.plan);
-        } else if !not_sent.lasting.is_empty() {
+        }
+        if !in_a_row.is_empty() {
             let mut refusals = self.refusals.borrow_mut();
             let row = refusals.entry(self.plan.plan.clone()).or_default();
-            row.extend(not_sent.lasting.iter().map(|r| r.job.clone()));
+            row.extend(in_a_row.into_iter().cloned());
         }
         if let (true, Some(last)) = (!before && self.all_refused(refill), not_sent.lasting.last()) {
             tracing::warn!(
@@ -1325,10 +1327,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 } else {
                     work.host.submit(&step).await?
                 };
-                let without =
-                    |id: &&String| not_sent.refused.contains(id) || not_sent.settled.contains(id);
-                let taken = ids.len() - ids.iter().filter(without).count();
-                self.note(refill, work, &not_sent, taken).await?;
+                self.note(refill, work, &not_sent, &ids).await?;
                 if last_try {
                     let given_up = &not_sent.given_up;
                     store::end_refusals(self.db, work.fence, given_up, "given_up").await?;

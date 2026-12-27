@@ -232,7 +232,7 @@ pub(crate) fn refuse(
     settings: Settings,
 ) -> anyhow::Result<bool> {
     let id = &record.job.id;
-    if kept(root, id)?.is_some_and(|r| r.given_up) {
+    if given_up(root, id)? {
         eprintln!("job {id} refused: it was given up and settled as failed");
         println!("refused {id}");
         return Ok(true);
@@ -261,6 +261,11 @@ pub(crate) fn refuse(
         }
     }
     allow(root, id)
+}
+
+/// Whether the controller gave `id` up ([`give_up`]), for a caller that holds the root's lock.
+pub(crate) fn given_up(root: &Path, id: &str) -> anyhow::Result<bool> {
+    Ok(kept(root, id)?.is_some_and(|r| r.given_up))
 }
 
 /// [`refuse`] for the pairing of a whole bundle, `workunit`: its pages are refused together.

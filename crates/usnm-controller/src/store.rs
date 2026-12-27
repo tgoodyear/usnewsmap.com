@@ -373,9 +373,9 @@ pub async fn refusals(
         .await?;
         t.execute(
             "DELETE FROM usnm_controller.refill_refusals WHERE plan=$1
-             AND (last_at < now() - interval '90 days'
-               OR ended IS DISTINCT FROM 'given_up' AND job <> ALL($2))",
-            &[&fence.plan, &jobs],
+             AND job <> ALL($2) AND job <> ALL($3)
+             AND (ended IS DISTINCT FROM 'given_up' OR last_at < now() - interval '90 days')",
+            &[&fence.plan, &jobs, &settled],
         )
         .await?;
         Ok(t.query(
