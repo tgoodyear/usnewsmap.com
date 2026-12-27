@@ -633,7 +633,9 @@ on_stop() {
     kill -TERM "$child" 2> /dev/null || true
     wait "$child" 2> /dev/null || true
   fi
-  stop_copier
+  # Already signalled above: a second signal would cut its closing work short.
+  [ -z "$copier" ] || wait "$copier" 2> /dev/null || true
+  copier=""
   exit 143
 }
 trap resume EXIT
@@ -878,6 +880,8 @@ dispatch_tool() {
   ${limit[@]+"${limit[@]}"} python3 -c '
 import runpy, signal, sys
 def stop(*_):
+    # Once: on_stop signals both timeout and this, and timeout passes its own on.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise KeyboardInterrupt
 signal.signal(signal.SIGTERM, stop)
 sys.argv = sys.argv[1:]
@@ -963,9 +967,9 @@ pre_copy() {
 }
 
 # --copy-beside-bridge: a pre-copy in the background while this batch's bridge step runs. The next
-# pre-copy, in this run or the next one, then only copies what is new. The next batch isn't expected
-# to fit in this run, so no time is kept back for it. Only one of the two uses the archive's
-# staging at a time: join_copier waits for this one first.
+# pre-copy, in this run or the next one, then only copies what is new. It keeps no time back for the
+# next batch: join_copier does that. Only one of the two uses the archive's staging at a time, so
+# join_copier waits for this one first.
 copy_beside() {
   $COPY_BESIDE || return 0
   (
@@ -975,8 +979,22 @@ copy_beside() {
   ) &
   copier=$!
 }
+# After a batch, with whether this run may start another. If it may and the time allows one, the copy
+# is ended once waiting longer would cost that batch its place in --max-minutes. What it copied stays
+# staged, and the batch copies the rest itself.
 join_copier() {
   [ -n "$copier" ] || return 0
+  if $1 && [ "$MAX_MINUTES" -ne 0 ] && ! over_budget; then
+    local until=$((MAX_MINUTES * 60 - LONGEST - PRE_COPY_RESERVE))
+    while kill -0 "$copier" 2> /dev/null; do
+      if [ "$SECONDS" -ge "$until" ]; then
+        echo "warning: the pre-copy beside the bridge step was ended to leave time for the next batch" >&2
+        stop_copier
+        return 0
+      fi
+      sleep 1
+    done
+  fi
   wait "$copier" || true
   copier=""
 }
@@ -1156,7 +1174,7 @@ print(sum(1 for p in json.load(open(sys.argv[1]))["pages"] if p.get("held")))
   if ! $MEASURED || [ $((SECONDS - batch_start)) -gt "$LONGEST" ]; then LONGEST=$((SECONDS - batch_start)); fi
   MEASURED=true
   $ALONGSIDE || size_after_batch
-  join_copier
+  if [ "$i" -lt "$MAX_BATCHES" ]; then join_copier true; else join_copier false; fi
 done
 # After the last batch too, and when the budget ended the loop: with no pause of this run's own open,
 # a stopped timer is an operator's.

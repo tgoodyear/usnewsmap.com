@@ -63,6 +63,7 @@ if "--pre-copy" in args or "--finish" in args:
                     log.open("a").write("beside a bridge step\n")
                 time.sleep(float(secs))
         except KeyboardInterrupt:
+            time.sleep(float(os.environ.get("FAKE_PRE_COPY_CLEANUP", "0")))  # a second signal would end this
             if os.environ.get("FAKE_PRE_COPY_ENDS"):
                 log.open("a").write("pre-copy stopped\n")
             raise
@@ -561,6 +562,21 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual(done, 143)
         self.assertEqual(self.log()[-1], "pre-copy stopped")
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def test_copy_beside_bridge_a_stop_leaves_the_copy_time_to_close(self):
+        done = self.stop_during("beside a bridge step", "--copy-beside-bridge", FAKE_BRIDGE_SLEEP="30",
+                                FAKE_PRE_COPY_SLEEP="beside 30", FAKE_PRE_COPY_ENDS="1", FAKE_PRE_COPY_CLEANUP="3")
+        self.assertEqual(done, 143)
+        self.assertEqual(self.log().count("pre-copy stopped"), 1)
+
+    def test_copy_beside_bridge_is_cut_short_to_keep_the_next_batchs_place(self):
+        # 85 s are left. The 75 s reserve and the 4 s and more of a batch end the wait before the copy's own limit does.
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "2",
+                                "--max-minutes", "2", "--batch-mins", "0", SECONDS="35", FAKE_PRE_COPY_SLEEP="beside 60",
+                                FAKE_PRE_COPY_ENDS="1", FAKE_BRIDGE_SLEEP="4")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+        self.assertIn("was ended to leave time for the next batch", done.stderr)
 
     def test_copy_beside_bridge_is_refused_without_short_pause(self):
         done = self.run_archive("--alongside", "--copy-beside-bridge")
