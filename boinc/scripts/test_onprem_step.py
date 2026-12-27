@@ -1677,6 +1677,13 @@ class OnpremStep(unittest.TestCase):
         self.assertEqual(mounts, ["/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m"])
         self.assertIn("in memory (up to 2061 MiB)", stderr)
         self.assertEqual(export("--var", "HANDOFF_CLAIMS=1", USNM_BOINC_EXPORT_TMPFS_MAX_MB="2061")[0], mounts)
+        # A read that never ends, as from a mount that stopped answering, is given up on.
+        stuck = Path(self.conf.name, "stuck")
+        os.mkfifo(stuck)
+        mounts, stderr = export("--var", "HANDOFF_CLAIMS=1", USNM_BOINC_MEMINFO=str(stuck),
+                                USNM_BOINC_EXPORT_SIZE_SECS="1")
+        self.assertEqual(mounts, [])
+        self.assertIn("sizes were not read in time", stderr)
         for extra, env in ((("--var", "HANDOFF_LINE_READ=chr"), {}),
                            (("--var", "HANDOFF_CLAIMS=1"), {"USNM_BOINC_EXPORT_TMPFS_MAX_MB": "2060"}),
                            (("--var", "HANDOFF_CLAIMS=1"), {"USNM_BOINC_EXPORT_TMPFS_MAX_MB": "0"})):

@@ -214,6 +214,32 @@ class PushKeepPage(unittest.TestCase):
         files, r = self.in_place(page, roots=[self.root, cold])
         self.assertEqual((files, (stage / name).read_bytes()), ([name, name + ".json"], b"new scan"), r.stderr)
 
+    def test_in_place_stages_a_page_whose_second_sidecar_differs(self):
+        # The same scan under two names, each with a sidecar of its own: the export refuses the two.
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        self.scan(page, "jp2", data=b"scan")
+        cold = self.tmp / "cold"
+        second = cold / f"buffer/{page}.jp2"
+        second.parent.mkdir(parents=True)
+        os.link(self.root / name, second)
+        Path(f"{second}.json").write_text('{"other": 1}')
+        files, r = self.in_place(page, roots=[self.root, cold])
+        self.assertEqual((r.returncode, files), (0, [name, name + ".json"]), r.stderr)
+
+    def test_in_place_keeps_the_size_limits_of_staging(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        for over, size in ((name, (64 << 20) + 1), (name + ".json", (64 << 10) + 1)):
+            with self.subTest(over=over):
+                self.scan(page, "jp2", data=b"scan")
+                shutil.rmtree(self.tmp / "stage", ignore_errors=True)
+                os.truncate(self.root / over, size)
+                files, r = self.in_place(page)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertNotIn("pushed", r.stdout)
+                self.assertNotIn(over, files)
+
     def test_in_place_still_prunes_when_nothing_is_staged(self):
         page = "dlc_a/sn1/1890-05-03/1/7"
         self.scan(page, "jp2")

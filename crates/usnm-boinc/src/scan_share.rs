@@ -164,20 +164,47 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
 const KEPT_WAIT: Duration = Duration::from_secs(30);
 /// Set once the kept store kept this process waiting that long.
 static STALLED: AtomicBool = AtomicBool::new(false);
+/// The same for a reference that may be to either: a store that does not say which must not keep
+/// a staged scan from being read, nor hold up the step once for each job.
+static UNKNOWN_STALLED: AtomicBool = AtomicBool::new(false);
 const NO_ANSWER: &str = "the kept store did not answer";
 
 /// What `f` reads from the kept store, or None if the store does not answer. It is a mount of its
 /// own: one that stops answering must not hold up a step that holds the hand-off lock. After one
 /// wait the process does not ask again.
 fn ask_kept<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    if STALLED.load(Ordering::Relaxed) {
+    ask(&STALLED, f)
+}
+
+/// `f`'s answer, unless it or an earlier one that shares `stalled` took too long.
+fn ask<T: Send + 'static>(
+    stalled: &AtomicBool,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if stalled.load(Ordering::Relaxed) {
         return None;
     }
     let answer = bounded(KEPT_WAIT, f);
     if answer.is_none() {
-        STALLED.store(true, Ordering::Relaxed);
+        stalled.store(true, Ordering::Relaxed);
     }
     answer
+}
+
+/// Whether `path`, as a reference names it, is in the kept store. A reference to an original has
+/// its real path, and a root may be a link or a relative path, so the roots' real paths count too.
+/// None if the store does not say.
+fn in_kept(path: &Path, roots: &[PathBuf]) -> Option<bool> {
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return Some(true);
+    }
+    let (path, roots) = (path.to_path_buf(), roots.to_vec());
+    ask_kept(move || {
+        roots
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .any(|root| path.starts_with(root))
+    })
 }
 
 /// The kept copy of the job's scan, checked.
@@ -299,13 +326,12 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
         "{REFERENCE} names another scan than the job's request"
     );
     // An original is on the kept store's mount, which may stop answering; the staging tree is not.
-    let original = roots.iter().any(|root| reference.path.starts_with(root));
+    let original = in_kept(&reference.path, roots);
+    let (path, wanted) = (reference.path.clone(), job.clone());
     let answer = match original {
-        true => {
-            let (path, wanted) = (reference.path.clone(), job.clone());
-            ask_kept(move || read_staged(&path, &wanted))
-        }
-        false => Some(read_staged(&reference.path, job)),
+        Some(true) => ask_kept(move || read_staged(&path, &wanted)),
+        Some(false) => Some(read_staged(&path, &wanted)),
+        None => ask(&UNKNOWN_STALLED, move || read_staged(&path, &wanted)),
     };
     let staged = match answer {
         Some(Ok((bytes, source))) => {
@@ -313,7 +339,7 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
             return Ok(Look::Found(Input {
                 bytes,
                 path: reference.path,
-                source: (!original).then_some(source),
+                source: (original == Some(false)).then_some(source),
                 shared: true,
             }));
         }
@@ -581,6 +607,24 @@ mod tests {
         atomic(&psu, &scan(1)).unwrap();
         assert!(!f.refer());
         assert!(!f.dir.join(REFERENCE).exists());
+    }
+
+    #[test]
+    fn an_original_is_known_by_its_real_path() {
+        let f = fixture();
+        std::fs::remove_file(&f.staged).unwrap();
+        let alias = f._tmp.path().join("alias");
+        std::os::unix::fs::symlink(&f.scans.kept[0], &alias).unwrap();
+        let mut scans = f.scans.clone();
+        scans.kept = vec![alias];
+        assert!(refer(&f.dir, &f.job, &scans).unwrap());
+        // The reference has the real path, which does not start with the root's name.
+        let path = Reference::load(&f.dir).unwrap().unwrap().path;
+        assert!(!path.starts_with(&scans.kept[0]));
+        assert_eq!(in_kept(&path, &scans.kept), Some(true));
+        assert_eq!(in_kept(&f.staged, &scans.kept), Some(false));
+        let input = open_from(&f.dir, &f.job, &scans.kept).unwrap();
+        assert!(input.shared() && input.source.is_none());
     }
 
     #[test]

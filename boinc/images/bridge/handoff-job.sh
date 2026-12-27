@@ -579,6 +579,10 @@ case "${HANDOFF_STEP:-}" in
             from=$(original_scan "$scan") || fail "the scan directories hold different copies of $scan"
           fi
           if [ -n "$from" ]; then
+            # The limits a pushed scan has (scripts/ocr-node/stage_scans.py).
+            [ "$(stat -c %s -- "$from")" -le $((64 * 1024 * 1024)) ] &&
+              [ "$(stat -c %s -- "$from.json")" -le $((64 * 1024)) ] ||
+              fail "the original of $scan or its sidecar is over the size limit"
             mkdir -p "$(dirname "$work/scans/$scan")"
             scan_copies+=("$from" "$work/scans/$scan" "$from.json" "$work/scans/$scan.json")
             in_place=$((in_place + 1))

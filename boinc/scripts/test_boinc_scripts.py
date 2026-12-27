@@ -2202,6 +2202,14 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         r = export(["dlc_differ"])
         self.assertEqual(r.returncode, 1)
         self.assertIn("different copies of keep/" + tail("dlc_differ"), r.stderr)
+        # The push's size limits hold for an original as well.
+        for name, size in ((tail("dlc_big"), (64 << 20) + 1), (tail("dlc_big") + ".json", (64 << 10) + 1)):
+            with self.subTest(over=name):
+                write(tank, "buffer/" + tail("dlc_big"), "big")
+                os.truncate(os.path.join(tank, "buffer", name), size)
+                r = export(["dlc_big"])
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("over the size limit", r.stderr)
         # Without the setting only the staging tree is read, whatever is mounted.
         r = export(["dlc_here"], HANDOFF_SCANS_IN_PLACE="")
         self.assertEqual(r.returncode, 1)

@@ -1251,8 +1251,15 @@ if [ "$TARGET" = handoff ]; then
     if $queue_export && [ "$tmpfs_max" -gt 0 ]; then
       originals=""
       ! $SCANS_IN_PLACE || originals=$KEPT_SCANS
-      tmpfs_mb=$(python3 - "$STAGE" "$tmpfs_max" "$EXPORT_TMPFS_SPARE_MB" \
-        "${USNM_BOINC_MEMINFO:-/proc/meminfo}" "$originals" ${VARS[@]+"${VARS[@]}"} <<'PY'
+      # The originals are on a mount of their own, which may stop answering while this run holds
+      # its locks. The reader gets a few seconds and none of the locks, and one that cannot even
+      # be killed is left behind: the export then uses the disk. It has no stderr either, which would
+      # keep the caller's ssh session open.
+      size_secs=${USNM_BOINC_EXPORT_SIZE_SECS:-20}
+      [[ $size_secs =~ ^[0-9]{1,3}$ ]] || die "USNM_BOINC_EXPORT_SIZE_SECS is a number of seconds"
+      tmpfs_out=$(mktemp)
+      python3 - "$STAGE" "$tmpfs_max" "$EXPORT_TMPFS_SPARE_MB" \
+        "${USNM_BOINC_MEMINFO:-/proc/meminfo}" "$originals" ${VARS[@]+"${VARS[@]}"} > "$tmpfs_out" 2> /dev/null 7>&- 8>&- 9>&- <<'PY' &
 import os
 import sys
 
@@ -1296,7 +1303,16 @@ need = (2 * total >> 20) + 1 + spare
 if scans and need <= most:
     print(need)
 PY
-      ) || tmpfs_mb=
+      sizer=$! tmpfs_mb=""
+      sizer_ends=$((SECONDS + size_secs))
+      while kill -0 "$sizer" 2> /dev/null && [ "$SECONDS" -lt "$sizer_ends" ]; do sleep 0.05; done
+      if kill -9 "$sizer" 2> /dev/null; then
+        disown "$sizer" 2> /dev/null || true
+        echo "warning: the scans' sizes were not read in time; the export uses the disk" >&2
+      elif wait "$sizer"; then
+        tmpfs_mb=$(cat "$tmpfs_out")
+      fi
+      rm -f "$tmpfs_out"
       if [ -n "$tmpfs_mb" ]; then
         # exec, as the container's own /tmp allows; podman's tmpfs default is noexec.
         run+=(--tmpfs "/tmp:rw,exec,nosuid,nodev,mode=1777,size=${tmpfs_mb}m")

@@ -153,6 +153,8 @@ for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
   fi
 done
 # Leaves in `staged` only the pages the export can't read where they are.
+# The limits are stage_scans.py's, and handoff-job.sh has them too.
+SCAN_CAP=$((64 * 1024 * 1024)) SIDECAR_CAP=$((64 * 1024))
 if [ ${#IN_PLACE[@]} -gt 0 ] && [ ${#staged[@]} -gt 0 ]; then
   roots=() files=() reals=() copies=() all_there=true
   for dir in "${IN_PLACE[@]}"; do
@@ -165,8 +167,9 @@ if [ ${#IN_PLACE[@]} -gt 0 ] && [ ${#staged[@]} -gt 0 ]; then
   done
   for ((i = 0; i < ${#staged[@]}; i += 2)); do files+=("${staged[i]}" "${staged[i]}.json"); done
   mapfile -t reals < <(realpath -e -- "${files[@]}")
+  mapfile -t sizes < <(stat -L -c %s -- "${files[@]}")
   # A file that went away has no line here, and then every page is staged.
-  if $all_there && [ ${#reals[@]} -eq ${#files[@]} ]; then
+  if $all_there && [ ${#reals[@]} -eq ${#files[@]} ] && [ ${#sizes[@]} -eq ${#files[@]} ]; then
     for ((i = 0; i < ${#staged[@]}; i += 2)); do
       name=${staged[i + 1]} here=false other=false
       for root in "${roots[@]}"; do
@@ -174,11 +177,14 @@ if [ ${#IN_PLACE[@]} -gt 0 ] && [ ${#staged[@]} -gt 0 ]; then
           f="$root/$set/${name#keep/}"
           if [ "${reals[i]}" = "$f" ] && [ "${reals[i + 1]}" = "$f.json" ]; then
             here=true
-          elif [ -e "$f" ] && ! [ "$f" -ef "${reals[i]}" ]; then
+          elif [ -e "$f" ] && ! { [ "$f" -ef "${reals[i]}" ] && [ "$f.json" -ef "${reals[i + 1]}" ]; }; then
+            # Another scan, or this one with a sidecar of its own: the export would refuse the two.
             other=true
           fi
         done
       done
+      # stage_scans.py refuses a file over its limits, so such a page still goes to it.
+      if [ "${sizes[i]}" -gt "$SCAN_CAP" ] || [ "${sizes[i + 1]}" -gt "$SIDECAR_CAP" ]; then other=true; fi
       if ! $here || $other || [ -e "$ONPREM_STAGE/$name" ] || [[ $name == keep/psu_* ]]; then
         copies+=("${staged[i]}" "$name")
       fi
