@@ -3913,11 +3913,76 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("spool-out failed for 1 of 3 jobs", r.stderr)
-        self.assertEqual([c.split()[1:4] for c in self.calls() if c.startswith("single ")],
-                         [["spool-out", j, spools[j]] for j in (j1, j2, j3)])
+        # They run side by side, in any order; the one that failed is tried once more at the end.
+        ran = [c.split()[1:4] for c in self.calls() if c.startswith("single ")]
+        self.assertEqual(sorted(ran[:3]), [["spool-out", j, spools[j]] for j in (j1, j2, j3)])
+        self.assertEqual(ran[3:], [["spool-out", j2, spools[j2]]])
+        self.assertEqual(r.stderr.count(f"spool-out failed for {j2}"), 1)
         # Spool-out needs only the database password, read once for the batch.
         stubs = [c for c in self.calls() if c.startswith("stub ")]
         self.assertEqual(stubs, ["stub kv_get mysql-runtime-password"])
+        # One at a time: in the order asked, with no second try.
+        os.remove(self.log)
+        r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "spool-out", "USNM_SPOOL_PARALLEL": "1",
+                                                    "HANDOFF_SPOOLS": ",".join(f"{j}={s}" for j, s in spools.items())},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("spool-out failed for 1 of 3 jobs", r.stderr)
+        self.assertEqual([c.split()[1:4] for c in self.calls() if c.startswith("single ")],
+                         [["spool-out", j, spools[j]] for j in (j1, j2, j3)])
+
+    def spool_batch(self, body, count, **extra):
+        """A spool-out batch of `count` jobs whose single-job path is the bash `body`."""
+        bridge, env = self.bridge_batch_copy("none")
+        with open(bridge) as f:
+            head = f.read().split("# End of the batch modes (#932).\n")[0]
+        with open(bridge, "w") as f:
+            f.write(head + body)
+        ids = [f"{i:064x}" for i in range(1, count + 1)]
+        r = subprocess.run([bridge], cwd=ROOT, env={
+            **env, "BRIDGE_STEP": "spool-out", **extra,
+            "HANDOFF_SPOOLS": ",".join(f"{j}=/project/usnmocr/results/b" for j in ids)},
+            capture_output=True, text=True, timeout=60)
+        return ids, r
+
+    def test_bridge_spool_out_batch_runs_jobs_side_by_side(self):
+        # 27 Dec 2026: 100 jobs one after another held the hand-off lock for 686 s on a slow disk.
+        # Each job here ends only once four have started, so one at a time would never finish.
+        started = os.path.join(self.tmp, "started")
+        os.makedirs(started)
+        body = (f'touch "{started}/$JOB_ID"\n'
+                f'for _ in $(seq 200); do [ "$(ls "{started}" | wc -l)" -lt 4 ] || {{ echo "out $JOB_ID"; exit 0; }}; '
+                'sleep 0.1; done\nexit 4\n')
+        ids, r = self.spool_batch(body, 9)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Each job ran once, and its own output reached the step's.
+        self.assertEqual(sorted(r.stdout.split()[1::2]), ids)
+        self.assertEqual(sorted(re.findall(r"spool-out ([0-9a-f]{64})", r.stderr)), ids)
+
+    def test_bridge_spool_out_batch_tries_a_job_that_failed_beside_others_again(self):
+        # put-spool requeues a page that failed in its bundle under a lock it doesn't wait for.
+        lock = os.path.join(self.tmp, "requeue-lock")
+        body = (f'mkdir "{lock}" 2>/dev/null || exit 4\nsleep 0.5\nrmdir "{lock}"\nexit 0\n')
+        ids, r = self.spool_batch(body, 4)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreater(len(re.findall(r"spool-out [0-9a-f]{64}", r.stderr)), len(ids))
+        self.assertNotIn("failed", r.stderr)
+
+    def test_bridge_spool_out_batch_checks_its_settings_before_any_job(self):
+        for extra, why in (({"USNM_SPOOL_PARALLEL": "0"}, "USNM_SPOOL_PARALLEL is a count from 1 to 16"),
+                           ({"USNM_SPOOL_PARALLEL": "17"}, "USNM_SPOOL_PARALLEL is a count from 1 to 16"),
+                           ({"USNM_SPOOL_PARALLEL": "x"}, "USNM_SPOOL_PARALLEL is a count from 1 to 16")):
+            with self.subTest(**extra):
+                _, r = self.spool_batch("echo ran\nexit 0\n", 2, **extra)
+                self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+                self.assertIn(why, r.stderr)
+        bridge, env = self.bridge_batch_copy("none")
+        r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "spool-out",
+                                                    "HANDOFF_SPOOLS": "1" * 64 + "=/project/usnmocr/results/b,bad"},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("HANDOFF_SPOOLS is <job id>=<spool>[,...]", r.stderr)
+        self.assertEqual([c for c in self.calls() if c.startswith("single ")], [])
 
     def test_bridge_submit_remote_units_bundle_each_group(self):
         # #1059: JOB_UNITS submits each +-joined group as one OCR bundle; pages the server already

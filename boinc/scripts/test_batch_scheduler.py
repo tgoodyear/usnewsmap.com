@@ -6259,8 +6259,10 @@ class RetireFake(QueueFake):
         self.settled = []
         self.settle_refuse = set()
         self.fail = None
+        self.lock_waits = []
 
-    def retire_settled(self, claims, confirm, rereads=(), settled=()):
+    def retire_settled(self, claims, confirm, rereads=(), settled=(), lock_wait_secs=None):
+        self.lock_waits.append(lock_wait_secs)
         self.actions.append(("retire-settled", len(claims), confirm))
         if claims:
             self.retirements.append((list(claims), confirm))
@@ -6548,6 +6550,7 @@ class RetireSettledTests(unittest.TestCase):
         feed.settle_claims(journals, {}, NOW)
         self.assertEqual(self.fake.settled, [[(message(1)["doc_id"], message(1)["message_sha256"],
                                                iso(NOW - 60), "1".zfill(64))]])
+        self.assertEqual(self.fake.lock_waits, [batch.CLEANUP_LOCK_WAIT_SECS])
         claim = self.state["claims"][self.page]
         self.assertEqual((claim["settled_claim"], claim["lease_lost"]["why"]), ("1".zfill(64), "settled_claim"))
         # Done: never asked again, and never renewed.
@@ -7788,6 +7791,22 @@ class TimingsTests(unittest.TestCase):
             with self.subTest(step=step):
                 argv, _, _ = transport._step_argv("handoff", step, {})
                 self.assertNotIn("--lock-wait-secs", argv)
+
+    def test_a_rounds_own_cleanup_waits_briefly_for_the_lock(self):
+        # 27 Dec 2026: the round's cleanup waited 682 s for the hand-off lock, and its claims after it.
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "boinc.example", "--"]
+        for host_wait, asked, wait in ((1200, batch.CLEANUP_LOCK_WAIT_SECS, "60"), (30, 60, "30"), (1200, None, "1200")):
+            with self.subTest(host_wait=host_wait, asked=asked):
+                transport = batch.Transport(cfg, directory, step_lock_wait_secs=host_wait,
+                                            onprem_handoff=tuple(batch.ONPREM_HANDOFF))
+                argv, timeout, _ = transport._step_argv("handoff", "retire-settled", {}, asked)
+                self.assertEqual(argv[argv.index("--lock-wait-secs") + 1], wait)
+                self.assertEqual(timeout, 2100 + int(wait) + 60)
+        # Without --step-lock-wait-secs the host's own setting stands.
+        transport = batch.Transport(cfg, directory, onprem_handoff=tuple(batch.ONPREM_HANDOFF))
+        self.assertNotIn("--lock-wait-secs", transport._step_argv("handoff", "retire-settled", {}, 60)[0])
 
     def test_scan_route_records_the_actual_queue_destination(self):
         for choices, route in (((), "azure/scans"), (("export",), "onprem/scans")):

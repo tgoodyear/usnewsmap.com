@@ -284,6 +284,11 @@ PULL_PARALLEL=${USNM_PULL_PARALLEL:-4}
 # its bridge.env (1 to 16).
 SUBMIT_PARALLEL=${USNM_SUBMIT_PARALLEL:-1}
 [[ $SUBMIT_PARALLEL =~ ^([1-9]|1[0-6])$ ]] || fail "USNM_SUBMIT_PARALLEL is a count from 1 to 16"
+# How many jobs of a spool-out batch run at once. The step holds the hand-off lock for all of
+# them, and each is mostly waiting for the disk or the database. A host sets USNM_SPOOL_PARALLEL
+# in its bridge.env (1 to 16).
+SPOOL_PARALLEL=${USNM_SPOOL_PARALLEL:-4}
+[[ $SPOOL_PARALLEL =~ ^([1-9]|1[0-6])$ ]] || fail "USNM_SPOOL_PARALLEL is a count from 1 to 16"
 # Whether a pulled job refers to its staged scan instead of copying it (usnm-boinc handoff pull
 # --share-scans, #2653, docs/boinc/server/batch-scheduler.md). Off unless the host's bridge.env
 # sets USNM_SHARE_SCANS=1. Submit needs no setting: it follows what the pull left.
@@ -411,12 +416,37 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   [ -z "${JOB_ID:-}" ] && [ -z "${HANDOFF_SPOOL:-}" ] || fail "set JOB_ID and HANDOFF_SPOOL, or HANDOFF_SPOOLS, not both"
   IFS=, read -r -a batch_spools <<< "$HANDOFF_SPOOLS"
   [ "${#batch_spools[@]}" -le 100 ] || fail "HANDOFF_SPOOLS holds at most 100 jobs"
+  for pair in "${batch_spools[@]}"; do
+    [[ $pair =~ ^[0-9a-f]{64}=/[A-Za-z0-9_./-]+$ ]] || fail "HANDOFF_SPOOLS is <job id>=<spool>[,...]"
+  done
+  spool_one() { # <job id>=<spool>
+    log "spool-out ${1%%=*}"
+    JOB_ID=${1%%=*} HANDOFF_SPOOL=${1#*=} HANDOFF_SPOOLS="" "${BASH_SOURCE[0]}"
+  }
+  # SPOOL_PARALLEL lanes, each taking every SPOOL_PARALLEL-th job in turn. A lane prints a job
+  # once it is done, so a job whose lane died counts as failed. The jobs' own output goes to
+  # the step's.
+  exec 3>&1
+  finished=$(
+    for ((lane = 0; lane < SPOOL_PARALLEL; lane++)); do
+      (
+        for ((i = lane; i < ${#batch_spools[@]}; i += SPOOL_PARALLEL)); do
+          if spool_one "${batch_spools[i]}" >&3; then echo "${batch_spools[i]%%=*}"; fi
+        done
+      ) &
+    done
+    wait
+  )
+  exec 3>&-
   failed=0
   for pair in "${batch_spools[@]}"; do
-    [[ $pair =~ ^([0-9a-f]{64})=(/[A-Za-z0-9_./-]+)$ ]] || fail "HANDOFF_SPOOLS is <job id>=<spool>[,...]"
-    log "spool-out ${BASH_REMATCH[1]}"
-    JOB_ID=${BASH_REMATCH[1]} HANDOFF_SPOOL=${BASH_REMATCH[2]} HANDOFF_SPOOLS="" "${BASH_SOURCE[0]}" ||
-      { log "spool-out failed for ${BASH_REMATCH[1]}"; failed=$((failed + 1)); }
+    [[ $'\n'$finished$'\n' != *$'\n'"${pair%%=*}"$'\n'* ]] || continue
+    # A page that failed in its bundle is requeued under the state directory's lock, which
+    # put-spool doesn't wait for: two at once fail one of them. So a job that failed beside
+    # others is tried once more on its own.
+    if [ "$SPOOL_PARALLEL" -gt 1 ] && spool_one "$pair"; then continue; fi
+    log "spool-out failed for ${pair%%=*}"
+    failed=$((failed + 1))
   done
   [ "$failed" -eq 0 ] || fail "spool-out failed for $failed of ${#batch_spools[@]} jobs"
   exit 0
@@ -726,7 +756,8 @@ if [ "$step" = spool-out ]; then
   [[ "$spool" != *..* ]] || fail "HANDOFF_SPOOL must not contain .."
   host_args=()
   mkdir -p "$SECRETS"; chmod 700 "$SECRETS"
-  mycnf="$SECRETS/mysql-runtime.cnf"
+  # Its own file: a batch runs several jobs at once, and each removes its file when it ends.
+  mycnf=$(mktemp "$SECRETS/mysql-runtime.XXXXXX")
   trap 'rm -f "$mycnf"' EXIT
   runtime_password
   (umask 077; { echo '[client]'; echo "host=$DB_HOST"; echo "user=$DB_RUNTIME_USER"; echo "password=$(cat "$SECRETS/db-runtime")"; } > "$mycnf")
