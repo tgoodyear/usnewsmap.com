@@ -11431,6 +11431,29 @@ class RefillWorkerTests(unittest.TestCase):
         self.assertEqual(list(self.state["claims"]), [kept["page"]])
         self.assertEqual(self.fake.released, [gone["doc_id"]])
 
+    def test_a_journal_the_worker_deleted_since_it_was_read_keeps_no_page_selected(self):
+        gone, kept = self.worker_job(1), self.worker_job(2)
+        self.tick()
+        self.state["selected"] = {gone: NOW, kept: NOW}
+        self.state["refill_worker_given_up"] = [kept]
+        self.add(page=gone, message=message(1)["message_sha256"], release=True)
+        stale, reads = self.fake.records(), []
+        self.fake.rows = [row for row in self.fake.rows if row["job"]["message"]["page"] != gone]
+        fresh = self.fake.records
+
+        def records():
+            # The tick's first reading is from just before the worker's export deleted the journal.
+            reads.append(1)
+            return copy.deepcopy(stale) if len(reads) == 1 else fresh()
+
+        self.fake.records = records
+        self.tick()
+        self.assertIn([gone], [state.get("refill_worker_given_up") for state in self.saved])
+        self.tick()
+        self.assertNotIn("refill_worker_given_up", self.state)
+        # The page whose journal is still there stays selected.
+        self.assertEqual(self.state["selected"], {kept: NOW})
+
     def test_a_tick_killed_before_it_saved_the_number_takes_the_same_entries_again(self):
         page = self.worker_job(1)
         self.tick()

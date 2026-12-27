@@ -854,9 +854,12 @@ impl<'a, R: Runner> Worker<'a, R> {
             .collect();
         let (mut pages, mut settled) = (0, 0);
         let mut last = false;
+        // Room that is given back makes for smaller slices, not for more of them. Jobs that wait for
+        // another try must not keep new pages out of every hold, so there is always one slice.
+        let mut slices = refill.hold_slices.saturating_sub(queue.len()).max(1);
         loop {
             let out = queue.pop_front();
-            let more = queue.is_empty() && !last;
+            let more = queue.is_empty() && !last && slices > 0;
             let (next, sent) = tokio::join!(
                 async {
                     if more {
@@ -894,6 +897,10 @@ impl<'a, R: Runner> Worker<'a, R> {
             }
             // Without room nothing was claimed, and this slice may have given some back.
             if last || (more && next.taken == 0 && sent.unused == 0) {
+                break;
+            }
+            slices = slices.saturating_sub(usize::from(next.taken > 0));
+            if queue.is_empty() && next.ready.is_empty() && slices == 0 {
                 break;
             }
             // A room is only as good as its ticket, and the locks have others waiting. A slice

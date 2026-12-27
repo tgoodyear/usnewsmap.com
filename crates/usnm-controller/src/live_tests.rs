@@ -889,14 +889,28 @@ async fn unused(bench: &Bench) -> i64 {
 #[tokio::test]
 async fn pg_controller_room_of_pages_given_back_is_used_again() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let Some(bench) = Bench::new(PAGES, Mode::Live, "--max-global-pending 12").await else {
-        return;
-    };
-    bench.fake.world.borrow_mut().answered = (1..=4).collect();
-    bench.step("w1").await;
-    assert_eq!(given_back(&bench), (1..=4).map(page).collect());
-    assert_eq!(unused(&bench).await, 4);
-    bench.all_done(5..=16, "").await;
+    // Slices of 10, 2 and 4 pages: one hold has room for them, or it ends after the second.
+    for (slices, holds) in [(3, vec![12]), (2, vec![8, 4])] {
+        let Some(mut bench) = Bench::new(PAGES, Mode::Live, "--max-global-pending 12").await else {
+            return;
+        };
+        bench.config.plans[0].refill.as_mut().unwrap().hold_slices = slices;
+        bench.fake.world.borrow_mut().answered = (1..=4).collect();
+        bench.step("w1").await;
+        assert_eq!(given_back(&bench), (1..=4).map(page).collect());
+        assert_eq!(unused(&bench).await, 4);
+        let submitted: Vec<i64> = bench
+            .one(
+                "SELECT array_agg(n ORDER BY hold) FROM (
+                     SELECT s.hold, sum(s.submitted)::int8 AS n
+                     FROM usnm_controller.refill_slices s
+                     JOIN usnm_controller.refill_holds h ON h.id = s.hold
+                     WHERE h.plan = $1 GROUP BY s.hold HAVING sum(s.submitted) > 0) x",
+            )
+            .await;
+        assert_eq!(submitted, holds, "hold_slices {slices}");
+        bench.all_done(5..=16, "").await;
+    }
 }
 
 #[tokio::test]
