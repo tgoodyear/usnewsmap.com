@@ -466,9 +466,10 @@ put_back() {
 # 30 s to 3 minutes. A put holds its files in memory, so jobs that keep their scan go one at a time.
 # After a write that failed no other is started side by side. The writer that failed first puts the
 # records of the jobs not written yet in the log at once: with the store down, the run's time limit
-# can end it while the other writers or the tries below still wait. A job written after that gets a
-# line that says so, for whoever restores the records. Each job left is tried again here. Once one
-# has failed all its tries, the rest get one each.
+# can end it while the other writers or the tries below still wait. So the log can hold a record of
+# a job that was written, by this run or a later one, and a write that failed may still have reached
+# the store: a record is only restored where the store has none (docs/boinc/apps/ocr-bundles.md).
+# Each job left is tried again here. Once one has failed all its tries, the rest get one each.
 put_back_jobs() {
   local d width=$STAGE_PARALLEL tries=5 left=() unwritten=()
   [ "$#" -gt 0 ] || return 0
@@ -488,7 +489,7 @@ put_back_jobs() {
     fi
   done
   [ "${#unwritten[@]}" -eq 0 ] ||
-    fail "could not write ${#unwritten[@]} of $# jobs back; restore the records of these from this log, and of no others: ${unwritten[*]}"
+    fail "could not write ${#unwritten[@]} of $# jobs back; restore a record from this log only where the store has none: ${unwritten[*]}"
 }
 # jobs_to_put: the jobs of put_back_jobs that are not written yet.
 jobs_to_put() { grep -vxFf "$work/put-done" "$work/put-all" || true; }
@@ -496,6 +497,8 @@ jobs_to_put() { grep -vxFf "$work/put-done" "$work/put-all" || true; }
 # is read, and a finished write is listed before the mark is looked for, so no job is missed by both.
 put_one_of_many() {
   local left=() d
+  # 255 reaches xargs only when a writer ends, so xargs may start others after the first failure.
+  [ ! -d "$work/put-failed" ] || return 255
   if usnm-boinc handoff put --from "$root/$1" --to-url "$HANDOFF_URL" --prefix "dispatch/$1"; then
     printf '%s\n' "$1" >> "$work/put-done"
     [ ! -d "$work/put-failed" ] || log "wrote dispatch/$1 back after all"

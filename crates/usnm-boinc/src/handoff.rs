@@ -139,9 +139,12 @@ fn files(dir: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 /// Writes every file under `from` to `prefix/` in the store, replacing what is there (the
-/// journal changes stage). Returns how many it wrote.
+/// journal changes stage). A directory's `record.json` goes last, so a put that failed part way
+/// leaves a new job without a record, never a record without its other files. Returns how many it
+/// wrote.
 pub async fn put(store: &dyn ObjectStore, from: &Path, prefix: &str) -> anyhow::Result<usize> {
-    let names = files(from)?;
+    let mut names = files(from)?;
+    names.sort_by_key(|name| name == "record.json" || name.ends_with("/record.json"));
     for rel in &names {
         usnm_store::validate_path(rel)?;
         let bytes = read(&from.join(rel), MAX_OBJECT)?;
@@ -579,4 +582,72 @@ pub async fn get_trust(store: &dyn ObjectStore, out: &Path) -> anyhow::Result<bo
     let _: crate::trust::Trust = serde_json::from_slice(&bytes)?;
     crate::atomic(out, &bytes)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use usnm_store::StoreError;
+
+    /// Notes each name written, and fails the write of one.
+    #[derive(Debug)]
+    struct Puts {
+        fails: &'static str,
+        done: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Puts {
+        async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+        async fn put_new(&self, _: &str, _: Vec<u8>, _: &str) -> Result<bool, StoreError> {
+            unreachable!("put replaces what is there")
+        }
+        async fn put(&self, path: &str, _: Vec<u8>, _: &str) -> Result<(), StoreError> {
+            if path == self.fails {
+                return Err(StoreError::Io("down".into()));
+            }
+            self.done.lock().unwrap().push(path.to_owned());
+            Ok(())
+        }
+        async fn list(&self, _: &str) -> Result<Vec<String>, StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn put_writes_a_jobs_record_after_its_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["request.json", "record.json", "line-read/a.json", "page"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let run = |fails| Puts {
+            fails,
+            done: Mutex::default(),
+        };
+        let store = run("");
+        assert_eq!(put(&store, dir.path(), "jobs/a").await.unwrap(), 4);
+        assert_eq!(
+            *store.done.lock().unwrap(),
+            [
+                "jobs/a/line-read/a.json",
+                "jobs/a/page",
+                "jobs/a/request.json",
+                "jobs/a/record.json"
+            ]
+        );
+        // With the request not written there is no record either.
+        let store = run("jobs/a/request.json");
+        put(&store, dir.path(), "jobs/a").await.unwrap_err();
+        assert!(!store
+            .done
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with("record.json")));
+    }
 }

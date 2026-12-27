@@ -2452,6 +2452,23 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             self.assertRegex(r.stdout, rf"USNM-HANDOFF-RECORD \S*/jobs/{job}/record.json \{{\}}")
         self.assertLess(len(self.job_puts()), len(jobs))
 
+    def test_handoff_export_starts_no_write_after_one_failed(self):
+        # The writer that failed is held at its log line: xargs hasn't seen it end, and a write
+        # that ends meanwhile makes room for another.
+        jobs = [f"{n:064x}" for n in range(1, 41)]
+        find = os.path.join(self.tmp, "bin", "find")
+        with open(find, "w") as f:
+            f.write(f'#!/bin/bash\ncase "$*" in *record.json*exec*) sleep 1 ;; esac\nexec {shutil.which("find")} "$@"\n')
+        os.chmod(find, 0o755)
+        failed = os.path.join(self.tmp, "failed-once")
+        r = self.export_of_jobs(jobs, 'case "$*" in "handoff put "*dispatch/jobs/*)\n'
+                                      f'  mkdir "{failed}" 2>/dev/null && exit 1\n'
+                                      '  case "$(ps -o args= -p $PPID)" in *put_one_of_many*) sleep 0.3 ;; esac ;; esac\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(set(self.job_puts()), set(jobs))
+        # Eight at most had started: the rest were written one by one afterwards.
+        self.assertGreaterEqual(r.stderr.count("back after all"), len(jobs) - 8)
+
     def test_handoff_export_logs_the_records_while_other_writes_still_wait(self):
         # One write fails at once. Another starts with it and ends only when it sees the records.
         jobs = [f"{n:064x}" for n in range(1, 21)]
