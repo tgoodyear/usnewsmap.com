@@ -6,6 +6,9 @@ archived too, quarantined result and all, and a small `archived_held` entry stay
 controller state so a re-claim of its message doesn't start another job. `restore-held` puts
 such pages back, exactly as they were, for `collect` to publish once the hold is lifted.
 
+With --include-failed, a page whose job failed for good and was dead-lettered is archived too
+(#2725), so that its records leave the BOINC server and stop blocking a new job for the page.
+
 The controller, the bridge and the BOINC database each cap their history at 10,000 jobs
 (docs/boinc/server/batch-scheduler.md#archive-drained-history-1483). This tool moves the oldest
 fully published pages' history out of every store, one batch at a time, into a retained
@@ -73,6 +76,7 @@ import collections
 import concurrent.futures
 import contextlib
 import ctypes
+import datetime
 import email.utils
 import fcntl
 import hashlib
@@ -104,10 +108,13 @@ LEASE_BLOB = "scheduler/controller.lock"
 JOB_ROOTS = ("dispatch/jobs/", "dispatch/quarantine/", "spool/")
 JOB_BLOB = re.compile(r"(?:dispatch/jobs|dispatch/quarantine|spool)/([0-9a-f]{64})/[^/].*")
 RECORD_BLOB = re.compile(r"dispatch/jobs/([0-9a-f]{64})/record\.json")
+RETRIES_ROOT = "dispatch/retries/"
+RETRY_BLOB = re.compile(r"dispatch/retries/([0-9a-f]{64})(\.intent)?\.json")
 REQUESTS = 16
 DEFAULT_PAGES = 1000
 MAX_PAGES = 5000
 DEFAULT_MIN_AGE_HOURS = 24
+DEFAULT_FAILED_MIN_AGE_HOURS = 168  # a week in which a failed job can still be retried
 MAX_RECORD_BYTES = 131072
 STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "failed"}
 # The bridge's copy of a job stays `submitted` once its result is spooled out; `published` is
@@ -536,6 +543,7 @@ class RestContainer:
     is logged in with (as the controller's --rest-journals). The token never leaves a header."""
 
     parallel = REQUESTS
+    excludes_retries = False  # nothing keeps an operator's retry out while an archive runs (list_retries)
 
     def __init__(self, account):
         self.base = f"https://{account}.blob.core.windows.net/{CONTAINER}"
@@ -830,15 +838,96 @@ def kept_result(blobs):
     return {job for job, roots in found.items() if len(roots) == 2}
 
 
+def retry_requested(blobs):
+    """The jobs an operator has asked to run again: a superseding letter (#1328) or a deadline
+    retry (#1417) beside the job's record."""
+    return {blob["job"] for name, blob in blobs.items() if "/superseding/" in name or "/deadline-retry/" in name}
+
+
+def list_retries(container):
+    """The jobs the controller's retry step (`usnm-boinc controller-retry`) has worked on, as
+    (begun, retried). It writes dispatch/retries/<parent>.intent.json before it reserves the child
+    and dispatch/retries/<parent>.json once the child is exported: `begun` has only the first, so
+    its child may exist nowhere else yet. `retried` is job -> when its index was written: a later
+    run's retry replaces it, nothing removes it. An intent written after the index is of a later
+    run's retry, begun too. On the BOINC host the listing waits for an operator's step that is
+    running, and none starts while the archive has the controller's lock (onprem-step.sh), so read
+    this before the journals and requests: they then have whatever such a step wrote."""
+    require(getattr(container, "excludes_retries", False),
+            "failed pages are archived only from the hand-off root on the BOINC host, with this version's "
+            "handoff_ssh.py: nothing keeps an operator's retry out of the Azure container meanwhile")
+    intents, retried = {}, {}
+    for entry in container.list(RETRIES_ROOT):
+        if match := RETRY_BLOB.fullmatch(entry["name"] or ""):
+            if match[2]:
+                intents[match[1]] = modified_at(entry)
+            else:
+                retried[match[1]] = modified_at(entry)
+
+    def begun(job):
+        intent, index = intents[job], retried.get(job)
+        return job not in retried or intent is None or index is None or intent > index
+
+    return frozenset(filter(begun, intents)), retried
+
+
+def reserved_at(stamp):
+    """When a journal's job was exported, from its `stamp`, or None."""
+    try:
+        return datetime.datetime.strptime(stamp, "%Y%m%dT%H%M%S%fZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def retry_under_way(jobs, stamp, retries):
+    """Whether a chain of failed jobs has a retry the journals don't show: one begun for any of its
+    jobs, or a finished one of its last job, whose child would be the chain's end. An index written
+    before the last job was exported (`stamp`) is about an earlier run under the same job id; one
+    whose time or stamp can't be read counts."""
+    begun, retried = retries
+    if not begun.isdisjoint(jobs):
+        return True
+    if jobs[-1] not in retried:
+        return False
+    written, exported = retried[jobs[-1]], reserved_at(stamp)
+    # The listing's times are in whole seconds.
+    return written is None or exported is None or written >= int(exported)
+
+
+def asked_again(state, page, jobs, stamp, requested, retries):
+    """Whether an operator asked for a failed page's job to run again: `supersedes` on its claim,
+    a deadline retry in the state, a request beside a record (retry_requested) or the retry step."""
+    claim = state.get("claims", {}).get(page)
+    return bool((isinstance(claim, dict) and claim.get("supersedes")) or not requested.isdisjoint(jobs)
+                or any(job in state.get("deadline_retries", {}) for job in jobs)
+                or retry_under_way(jobs, stamp, retries))
+
+
+def failed_for_good(state, page, chain, requested, retries):
+    """Why a chain that ends `failed` can't be archived yet, or None (#2725). The controller
+    records a job in `dead_lettered` only once its queue message was ended, so nothing of the
+    page is still to be done unless an operator asked for a retry."""
+    jobs = [record["job"]["id"] for record in chain]
+    if jobs[-1] not in state.get("dead_lettered", {}):
+        return "failed_not_dead_lettered"
+    if asked_again(state, page, jobs, chain[-1].get("stamp"), requested, retries):
+        return "failed_retried_or_superseded"
+    return None
+
+
 def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_held=False,
-           others=frozenset(), passed=frozenset()):
+           include_failed=False, failed_min_age_hours=DEFAULT_FAILED_MIN_AGE_HOURS,
+           others=frozenset(), passed=frozenset(), retries=(frozenset(), {})):
     """The oldest fully published pages, up to `pages`, as (chosen, summary). A page qualifies
     when every journal it has forms one retry chain that ends `published`, the last write of
     that journal is at least min_age_hours old, and the controller's state agrees: a page of
     this plan is claimed for the batch its journals name, and a page of another plan isn't
     claimed or selected here. With include_held, a chain may also end in a job a held trust
     scope kept from publication (#835): a page of this plan, claimed with a message, whose
-    kept result is in the container. A page that a checked plan has claimed or selected
+    kept result is in the container. With include_failed, a chain of this plan may also end in
+    a job that failed for good and was dead-lettered, at least failed_min_age_hours ago
+    (#2725, failed_for_good, with `retries` from list_retries). A page that a checked plan has claimed or selected
     (`others`, from --check-state-dir) stays, whichever plan's journals it has: once they are
     gone, that plan would export it again under the same deterministic job id, whose workunit
     row still exists, and every tick would refuse with an SQL/journal mismatch (#1713). A page
@@ -847,6 +936,7 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     claim in state.json, which the batch moves out, changes at the next tick."""
     queue = config.get("source") == "queue"
     kept = kept_result(blobs) if include_held else set()
+    requested = retry_requested(blobs) if include_failed else set()
     claims, selected = state.get("claims", {}), state.get("selected", {})
     pending = frozenset(state.get("refill_worker_pending", ()))
     # A fixed plan's configured pages are allocated whether or not they are selected yet.
@@ -869,7 +959,8 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
         if held and not include_held:
             skip("held_from_publication")
             continue
-        if current["stage"] != "published" and not held:
+        failed = include_failed and current["stage"] == "failed"
+        if current["stage"] != "published" and not held and not failed:
             skip(f"current_journal_{current['stage']}")
             continue
         if held and plan != config["plan"]:
@@ -882,10 +973,17 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
                          and ID.fullmatch(claims[page]["message"])):
             skip("held_claim_without_message")
             continue
+        if failed and plan != config["plan"]:
+            # Only its own plan's state says whether the job was dead-lettered.
+            skip("failed_for_another_plan")
+            continue
+        if failed and (reason := failed_for_good(state, page, chain, requested, retries)):
+            skip(reason)
+            continue
         blob = blobs[f"dispatch/jobs/{current['job']['id']}/record.json"]
         published_at = modified_at(blob)
-        if published_at is None or now - published_at < min_age_hours * 3600:
-            skip("held_too_recently" if held else "published_too_recently")
+        if published_at is None or now - published_at < (failed_min_age_hours if failed else min_age_hours) * 3600:
+            skip("held_too_recently" if held else "failed_too_recently" if failed else "published_too_recently")
             continue
         if page in passed:
             # In an ownership conflict this plan's tick passes over (#1685): left for reconcile.
@@ -914,12 +1012,13 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
                            "jobs": [record["job"]["id"] for record in chain],
                            **({"held": True,
                                "column_cut": current["job"].get("engine", {}).get("column_cut") is True}
-                              if held else {})})
+                              if held else {"failed": True} if failed else {})})
     candidates.sort(key=lambda page: (page["published_at"], page["stamp"], page["plan"], page["page"]))
     chosen = candidates[:pages]
     summary = {"eligible": len(candidates), "skipped": dict(sorted(skipped.items())),
                "eligible_this_plan": sum(1 for page in candidates if page["plan"] == config["plan"]),
                "eligible_held": sum(1 for page in candidates if page.get("held")),
+               "eligible_failed": sum(1 for page in candidates if page.get("failed")),
                "published": sum(1 for history in by_page.values()
                                 if (chain := lineage(history)) and chain[-1]["stage"] == "published")}
     return chosen, summary
@@ -930,9 +1029,10 @@ def state_entries(config, state, chosen, now):
     `archived_held` entry left in their place: its job and message, so a re-claim of that
     message keeps the archived job (batch_scheduler.QueueFeed.record), and whether the job read
     the page with the column cut (#2122), so a re-read plan passes over only an archive read
-    whole and never another cut read."""
+    whole and never another cut read. A failed page (#2725) leaves nothing behind and was never
+    counted in `published`."""
     entries = {key: {} for key in STATE_KEYS}
-    published = held = 0
+    published = held = failed = 0
     tombstones = {}
     for page in chosen:
         if page["plan"] != config["plan"]:
@@ -943,6 +1043,8 @@ def state_entries(config, state, chosen, now):
                                         "message": state["claims"][page["page"]]["message"],
                                         "held_at": page["published_at"], "archived_at": int(now),
                                         "column_cut": page.get("column_cut") is True}
+        elif page.get("failed"):
+            failed += 1
         else:
             published += 1
         for key in ("claims", "selected"):
@@ -955,6 +1057,8 @@ def state_entries(config, state, chosen, now):
     result = {**entries, "published": published}
     if held:
         result.update(held=held, **{ARCHIVED_HELD: tombstones})
+    if failed:
+        result["failed"] = failed
     return result
 
 
@@ -1025,12 +1129,22 @@ def other_plans_pages(scheduler, args):
 
 
 def plan_batch(scheduler, config, state, container, now, args, moving=False):
+    include_held = getattr(args, "include_held", False)
+    include_failed = getattr(args, "include_failed", False)
+    # A live refill worker doesn't know a job the archive holds failed: it would export the page
+    # under the same job id, and stop until the next tick.
+    require(not include_failed or not state.get("refill_worker_file"),
+            "this plan's refill worker is live (--refill-worker): its failed pages can't be archived")
+    retries = {"retries": list_retries(container)} if include_failed else {}  # before the journals
     blobs = list_job_blobs(container)
     records = read_records(container, blobs, moving)
     stages = {}
     for record in records:
         stages[record["stage"]] = stages.get(record["stage"], 0) + 1
-    include_held = getattr(args, "include_held", False)
+    # A page exported again under the job id of an archived failed job would stop every tick
+    # with an SQL/journal mismatch, unless the controller knows to look for it here.
+    require(not include_failed or hasattr(scheduler, "archived_run_of"),
+            "the batch_scheduler.py beside this tool predates --include-failed; update it first")
     # A claimed page another plan's journal is for is passed over as a tick passes over it
     # (#1685, #2146): it stays out of the batch, with its journals and claim as they are. One
     # such page used to stop the whole archive, and the journals then passed the cap (#2131,
@@ -1043,7 +1157,10 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
         check["error"] = str(error)
     chosen, pages = choose(config, state, records, blobs, now, pages=args.pages,
                            min_age_hours=args.min_age_hours, include_held=include_held,
-                           others=other_plans_pages(scheduler, args), passed=frozenset(conflicts_before))
+                           include_failed=include_failed,
+                           failed_min_age_hours=args.failed_min_age_hours if include_failed else 0,
+                           others=other_plans_pages(scheduler, args), passed=frozenset(conflicts_before),
+                           **retries)
     jobs = sorted(job for page in chosen for job in page["jobs"])
     require(len(set(jobs)) == len(jobs), "a job belongs to two pages; reconcile the journals first")
     entries = state_entries(config, state, chosen, now)
@@ -1068,12 +1185,14 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
         except ValueError as error:
             check["error"] = str(error)
     passed_over = disputed(conflicts_before)
+    this_plan_pages = entries["published"] + entries.get("held", 0) + entries.get("failed", 0)
     journals = sum(1 for name in blobs if RECORD_BLOB.fullmatch(name))
     manifest = {
         "schema_version": SCHEMA_VERSION, "kind": "usnm-boinc-archive-batch",
         "created_at": int(now), "account": config["account"], "plan": config["plan"],
         "config_sha256": scheduler.digest(config), "min_age_hours": args.min_age_hours,
-        "include_held": include_held,
+        **({"failed_min_age_hours": args.failed_min_age_hours} if include_failed else {}),
+        "include_held": include_held, "include_failed": include_failed,
         "pages": chosen, "jobs": jobs, "blobs": batch_blobs, "state": entries,
         "before": {"journals": journals, "blobs": len(blobs),
                    "state_sha256": sha256_bytes((args.state_dir / "state.json").read_bytes()),
@@ -1084,9 +1203,9 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
         "journals_by_stage": dict(sorted(stages.items())), "pages": pages,
         "batch": {"pages": len(chosen), "jobs": len(jobs), "blobs": len(batch_blobs),
                   "bytes": sum(blob["size"] for blob in batch_blobs),
-                  "this_plan_pages": entries["published"] + entries.get("held", 0),
-                  "held_pages": entries.get("held", 0),
-                  "other_plan_pages": len(chosen) - entries["published"] - entries.get("held", 0),
+                  "this_plan_pages": this_plan_pages,
+                  "held_pages": entries.get("held", 0), "failed_pages": entries.get("failed", 0),
+                  "other_plan_pages": len(chosen) - this_plan_pages,
                   "oldest_published_at": chosen[0]["published_at"] if chosen else None,
                   "newest_published_at": chosen[-1]["published_at"] if chosen else None,
                   "state_entries": {key: len(entries[key]) for key in STATE_KEYS}},
@@ -1572,6 +1691,10 @@ def batch_manifest(batch, scheduler, config):
     require(manifest["account"] == config["account"] and manifest["plan"] == config["plan"]
             and manifest["config_sha256"] == scheduler.digest(config),
             f"batch {batch.name} was planned for another allocation")
+    # Planned with a newer batch_scheduler.py than the one here now: see plan_batch.
+    require(not manifest.get("include_failed") or hasattr(scheduler, "archived_run_of"),
+            f"batch {batch.name} has failed jobs and the batch_scheduler.py beside this tool predates "
+            "--include-failed; update it first")
     return manifest
 
 
@@ -1658,6 +1781,18 @@ def dispatch(args):
             require(not claimed, f"{len(claimed)} of batch {batch.name}'s pages are claimed or selected by a "
                                  f"checked plan since it was planned (first: {claimed[0] if claimed else ''}); "
                                  "reconcile before resuming")
+            failed = [page for page in manifest["pages"] if page.get("failed")]
+            if failed:
+                require(not args.short_pause, f"batch {batch.name} has failed pages, so --short-pause can't resume "
+                                              "it: keep the controller paused until its bridge step has ended")
+                # The controller may have run since it was planned.
+                retries = list_retries(container)  # before the requests
+                requested = retry_requested(list_job_blobs(container))
+                again = sorted(page["page"] for page in failed
+                               if asked_again(state, page["page"], page["jobs"], page["stamp"], requested, retries))
+                require(not again, f"{len(again)} of batch {batch.name}'s failed pages were retried or superseded "
+                                   f"since it was planned (first: {again[0] if again else ''}); reconcile before "
+                                   "resuming")
             progress(f"resuming batch {batch.name}")
         else:
             manifest, summary = plan_batch(scheduler, config, state, container, now, args)
@@ -1683,6 +1818,10 @@ def dispatch(args):
                 # Listed moments ago under this lock; every delete is still tied to the ETag.
                 live = {blob["name"]: blob for blob in manifest["blobs"]}
         manifest_sha = sha256_file(batch / "manifest.json")
+        if any(page.get("failed") for page in manifest["pages"]):
+            # The state is on this host, so no fenced step guards it. Without the lock an operator's
+            # retry may have started since the retries were listed.
+            container.confirm_lock()
         controller_result = controller_step(manifest, state_path, batch)
         progress(f"batch {batch.name}: controller state archived")
         if args.short_pause:
@@ -3949,6 +4088,12 @@ def main(argv=None):
     one.add_argument("--include-held", action="store_true",
                      help="also archive pages a held trust scope kept from publication (#835); "
                           "restore-held puts them back")
+    one.add_argument("--include-failed", action="store_true",
+                     help="also archive this plan's pages whose job failed for good and was dead-lettered "
+                          "(#2725). A retry of such a job is no longer possible afterwards")
+    one.add_argument("--failed-min-age-hours", type=int, default=DEFAULT_FAILED_MIN_AGE_HOURS,
+                     help="with --include-failed: only jobs that failed at least this long ago "
+                          f"(default: {DEFAULT_FAILED_MIN_AGE_HOURS})")
     one.add_argument("--check-state-dir", type=Path, action="append",
                      help="another plan's state directory on the same hand-off (repeatable): pages "
                           "it has claimed or selected are not archived (#1713)")
@@ -4076,10 +4221,15 @@ def main(argv=None):
             parser.error("--apply, --pre-copy and --finish are three separate runs")
         if args.short_pause and not args.apply:
             parser.error("--short-pause goes with --apply")
+        if args.include_failed and (args.short_pause or args.pre_copy):
+            # Both leave the controller running until the bridge step has ended.
+            parser.error("--include-failed does not go with --short-pause or --pre-copy")
         if (args.pre_copy or args.finish) and args.archive_dir is None:
             parser.error("--pre-copy and --finish need --archive-dir")
     if args.step == "dispatch" and args.min_age_hours < 0:
         parser.error("--min-age-hours is 0 or more")
+    if args.step == "dispatch" and args.failed_min_age_hours < 0:
+        parser.error("--failed-min-age-hours is 0 or more")
     try:
         return {"dispatch": dispatch, "bridge": bridge, "bridge-locks": bridge_locks, "db": db,
                 "restore-held": restore_held, "reconcile": reconcile}[args.step](args)

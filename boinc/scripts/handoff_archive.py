@@ -13,7 +13,8 @@ list, get, delete and create-only put stood, over the hand-off root (HANDOFF_URL
 
 Only the three per-job prefixes are reachable: dispatch/jobs/<id>/, dispatch/quarantine/<id>/ and
 spool/<id>/ (<id> is 64 hex digits). Every path is a regular file below the root with no link on
-the way, and each name segment starts with a letter or digit.
+the way, and each name segment starts with a letter or digit. The retry step's files,
+dispatch/retries/<id>.json and dispatch/retries/<id>.intent.json, can be listed and nothing else (#2725).
 
 list prints {"entries": [{"name", "etag", "size", "md5": null, "modified"}]} for the files whose
 name starts with the prefix (and ends with --suffix, and changed at most --max-age-secs ago). The
@@ -52,7 +53,8 @@ from pathlib import Path
 ROOTS = ("dispatch/jobs/", "dispatch/quarantine/", "spool/")
 SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 JOB_NAME = re.compile(r"(?:dispatch/jobs|dispatch/quarantine|spool)/[0-9a-f]{64}(/[A-Za-z0-9][A-Za-z0-9._-]*)+")
-PREFIX = re.compile(r"(?:dispatch/jobs/|dispatch/quarantine/|spool/)[A-Za-z0-9._/-]{0,300}")
+RETRY_NAME = re.compile(r"dispatch/retries/[0-9a-f]{64}(?:\.intent)?\.json")  # listed only
+PREFIX = re.compile(r"(?:dispatch/jobs/|dispatch/quarantine/|dispatch/retries/|spool/)[A-Za-z0-9._/-]{0,300}")
 MAX_READ = 512 * 1024 * 1024
 MAX_READ_MANY_NAMES = 1000
 MAX_READ_MANY_BYTES = 256 * 1024 * 1024
@@ -116,7 +118,7 @@ def walk(directory, relative):
 
 def list_objects(root, prefix, suffix="", max_age_secs=None, now=None):
     if not PREFIX.fullmatch(prefix) or ".." in prefix or "//" in prefix:
-        raise ArchiveError("the prefix must start with a per-job root")
+        raise ArchiveError("the prefix must start with a per-job root or dispatch/retries/")
     if suffix and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", suffix):
         raise ArchiveError("invalid suffix")
     cutoff = None
@@ -148,7 +150,7 @@ def list_objects(root, prefix, suffix="", max_age_secs=None, now=None):
         else:
             raise ArchiveError(f"{name} is not a regular file")
         for found_name, found_info in found:
-            if not JOB_NAME.fullmatch(found_name):
+            if not JOB_NAME.fullmatch(found_name) and not RETRY_NAME.fullmatch(found_name):
                 continue
             if suffix and not found_name.endswith(suffix):
                 continue

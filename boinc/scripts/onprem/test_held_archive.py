@@ -424,6 +424,80 @@ class HeldArchive(unittest.TestCase):
         summary = self.summary(done)
         self.assertEqual((summary["batches"], summary["pages"]), (["0001", "0002"], 10))
 
+    def test_include_failed_reaches_every_dispatch_call_and_is_off_by_default(self):
+        args = ("--skip-if-idle", "--max-batches", "1", "--pages", "7")
+        for extra, wanted in (((), None), (("--include-failed",), "168"),
+                              (("--include-failed", "--failed-min-age-hours", "48"), "48")):
+            with self.subTest(extra=extra):
+                (self.root / "left").write_text("5")
+                (self.root / "log").write_text("")
+                done = self.run_archive(*args, *extra)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                calls = [line for line in self.log() if line.startswith("tool dispatch") and "--finish" not in line]
+                self.assertTrue([line for line in calls if "--apply" in line])
+                self.assertTrue([line for line in calls if "--apply" not in line])
+                for line in calls:
+                    self.assertIn("--include-held --min-age-hours 1 --pages 7", line)
+                    if wanted is None:
+                        self.assertNotIn("failed", line)
+                    else:
+                        self.assertIn(f"--include-failed --failed-min-age-hours {wanted}", line)
+
+    def test_include_failed_is_refused_beside_a_running_controller_or_with_a_bad_age(self):
+        (self.root / "log").write_text("")
+        for extra, message in ((("--include-failed", "--alongside"), "does not go with --alongside"),
+                               (("--include-failed", "--failed-min-age-hours", "week"), "are numbers"),
+                               (("--include-failed", "--failed-min-age-hours", "-1"), "are numbers")):
+            with self.subTest(extra=extra):
+                done = self.run_archive(*extra)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(message, done.stderr)
+                self.assertEqual(self.log(), [])
+
+    def test_alongside_leaves_an_unfinished_batch_of_failed_pages_to_a_paused_run(self):
+        batch = self.root / "archive/batches/0001"
+        (batch / "receipts").mkdir(parents=True)
+        (batch / "manifest.json").write_text(json.dumps({"pages": [{"page": "a"}, {"page": "b", "failed": True}]}))
+        for dispatched in (False, True):
+            with self.subTest(dispatched=dispatched):
+                if dispatched:
+                    (batch / "receipts/dispatch.json").write_text("{}")
+                (self.root / "log").write_text("")
+                done = self.run_archive("--alongside")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("batch 0001 has failed pages and is not finished", done.stderr)
+                self.assertEqual(self.order(), [])
+        (batch / "receipts/bridge.json").write_text("{}")
+        done = self.run_archive("--alongside", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_no_tick_runs_before_an_unfinished_batch_of_failed_pages(self):
+        batch = self.root / "archive/batches/0001"
+        batch.mkdir(parents=True)
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                shutil.rmtree(batch / "receipts", ignore_errors=True)
+                (batch / "manifest.json").write_text(json.dumps({"pages": [{"page": "a", "failed": failed}]}))
+                (self.root / "log").write_text("")
+                self.run_archive("--max-batches", "1", "--pre-batch-tick")
+                log = self.log()
+                self.assertTrue([line for line in log if line.startswith("tool ") and "--apply" in line], log)
+                self.assertEqual(self.TICK in log, not failed, log)
+
+    def test_the_budget_does_not_skip_an_unfinished_batch_of_failed_pages(self):
+        batch = self.root / "archive/batches/0001"
+        batch.mkdir(parents=True)
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                shutil.rmtree(batch / "receipts", ignore_errors=True)
+                (batch / "manifest.json").write_text(json.dumps({"pages": [{"page": "a", "failed": failed}]}))
+                (self.root / "log").write_text("")
+                done = self.run_archive("--max-batches", "1", "--max-minutes", "1", "--batch-mins", "10")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                applied = [line for line in self.log() if line.startswith("tool ") and "--apply" in line]
+                self.assertEqual(len(applied), int(failed), self.log())
+                self.assertEqual(any("--step bridge" in line for line in self.log()), failed)
+
     def test_short_pause_goes_on_without_a_pre_copy_that_fails(self):
         done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1", FAKE_PRE_COPY_FAILS="1")
         self.assertEqual(done.returncode, 0, done.stderr)

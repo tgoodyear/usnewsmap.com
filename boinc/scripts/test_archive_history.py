@@ -3,6 +3,7 @@ controller state directory, a bridge tree and a SQLite stand-in for the BOINC da
 
 import argparse
 import base64
+import collections
 import contextlib
 import email.utils
 import errno
@@ -79,6 +80,11 @@ def claim(number):
 
 class FakeContainer:
     """The hand-off container: blobs with ETags, Content-MD5 and Last-Modified, and the lease."""
+
+    excludes_retries = True  # as SshHandoff, the only store that failed pages are archived from
+
+    def confirm_lock(self):
+        assert self.lease is not None
 
     def __init__(self):
         self.blobs = {}
@@ -1434,6 +1440,290 @@ class RereadCollisionTests(unittest.TestCase):
                          {page_key(1): True, page_key(2): False})
 
 
+class FailedTests(DispatchFixture):
+    """--include-failed (#2725): pages whose job failed for good and was dead-lettered."""
+
+    # Page: what keeps it from the batch, or None. Page 15 is a retry chain that ended failed.
+    PAGES = {8: None, 15: None, 9: "failed_not_dead_lettered", 10: "failed_too_recently",
+             11: "failed_retried_or_superseded", 12: "failed_retried_or_superseded",
+             13: "failed_retried_or_superseded", 14: "failed_retried_or_superseded",
+             21: "failed_for_another_plan"}
+
+    def setUp(self):
+        super().setUp()
+        now = time.time()
+        for number in self.PAGES:
+            page, modified = page_key(number), now - (2 if number == 10 else 9) * DAY
+            chain = [journal(number, page, "failed", plan="older-plan" if number == 21 else "batch-test")]
+            if number == 15:
+                chain.append(journal(150, page, "failed", parent=15))
+            for record in chain:
+                job = record["job"]["id"]
+                self.container.put(f"dispatch/jobs/{job}/record.json", json.dumps(record).encode(), modified)
+                self.container.put(f"dispatch/jobs/{job}/page", b"synthetic page " + job.encode(), modified)
+            last = chain[-1]["job"]["id"]
+            if number != 21:
+                self.state["claims"][page] = claim(number)
+                self.state["selected"][page] = int(now - 12 * DAY)
+            if number not in (9, 21):
+                self.state["dead_lettered"][last] = int(modified)
+        self.state["claims"][page_key(11)]["supersedes"] = {"job": job_id(11)}
+        self.state["deadline_retries"] = {job_id(12): int(now)}
+        self.container.put(f"dispatch/jobs/{job_id(13)}/superseding/letter.json", b"{}", now)
+        self.container.put(f"dispatch/jobs/{job_id(14)}/deadline-retry/request.json", b"{}", now)
+        (self.state_dir / "state.json").write_text(json.dumps(self.state, sort_keys=True) + "\n")
+
+    def test_failed_pages_stay_unless_asked_for(self):
+        code, summary, _ = run(self.argv())
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["pages"]["skipped"]["current_journal_failed"], len(self.PAGES))
+        self.assertEqual((summary["pages"]["eligible_failed"], summary["batch"]["failed_pages"]), (0, 0))
+
+    def test_dry_run_takes_only_jobs_that_failed_for_good(self):
+        before = self.snapshot()
+        code, summary, _ = run(self.argv("--include-failed"))
+        self.assertEqual(code, 0)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual((summary["pages"]["eligible_failed"], summary["batch"]["failed_pages"]), (2, 2))
+        self.assertEqual({why: n for why, n in summary["pages"]["skipped"].items() if why.startswith("failed_")},
+                         dict(collections.Counter(why for why in self.PAGES.values() if why)))
+        self.assertTrue(summary["outstanding_pages"]["unchanged"])
+        # Its own minimum age, not --min-age-hours.
+        code, summary, _ = run(self.argv("--include-failed", "--failed-min-age-hours", "24"))
+        self.assertEqual(summary["pages"]["eligible_failed"], 3)
+        code, summary, _ = run(self.argv("--include-failed", "--min-age-hours", "2400"))
+        self.assertEqual(summary["pages"]["eligible_failed"], 2)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            archive.main(self.argv("--include-failed", "--failed-min-age-hours", "-1"))
+
+    def test_a_failed_page_another_plan_claimed_stays(self):
+        other = self.state_dir.parent / "other-plan-state"
+        other.mkdir()
+        (other / "state.json").write_text(json.dumps({"claims": {page_key(8): claim(8)}, "selected": {}}))
+        code, summary, _ = run(self.argv("--include-failed", "--check-state-dir", str(other)))
+        self.assertEqual(code, 0)
+        self.assertEqual((summary["pages"]["skipped"]["claimed_by_another_plan"],
+                          summary["batch"]["failed_pages"]), (1, 1))
+
+    def test_apply_moves_the_records_and_the_state_out(self):
+        jobs = {job_id(8), job_id(15), job_id(150)}
+        originals = {name: data for name, (_, data) in self.container.snapshot()[0].items()
+                     if archive.JOB_BLOB.fullmatch(name) and archive.JOB_BLOB.fullmatch(name)[1] in jobs}
+        code, receipt, _ = self.apply("--include-failed")
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse(self.jobs_in_container() & jobs)
+        self.assertLessEqual({job_id(n) for n, why in self.PAGES.items() if why}, self.jobs_in_container())
+        batch = self.archive_dir / "batches/0001"
+        self.assertTrue(originals)
+        for name, data in originals.items():
+            self.assertEqual((batch / "handoff" / name).read_bytes(), data)
+        state = self.state_now()
+        gone = {page_key(8), page_key(15)}
+        self.assertFalse(gone & (set(state["claims"]) | set(state["selected"])))
+        self.assertFalse(jobs & set(state["dead_lettered"]))
+        self.assertIn(job_id(10), state["dead_lettered"])
+        # Never published, so the count only drops by the published pages archived.
+        self.assertEqual(state["published"], 1)
+        self.assertNotIn("archived_held", state)
+        manifest = json.loads((batch / "manifest.json").read_text())
+        self.assertEqual({page["page"] for page in manifest["pages"] if page.get("failed")}, gone)
+        self.assertEqual((manifest["include_failed"], manifest["failed_min_age_hours"], manifest["state"]["failed"]),
+                         (True, 168, 2))
+        # The controller accepts what is left, and a second run finds nothing more.
+        code, summary, _ = self.apply("--include-failed")
+        self.assertEqual(code, 0)
+        self.assertIsNone(summary["batch"])
+
+    def test_a_stopped_batch_is_finished_by_the_next_run(self):
+        with self.damaged_write():
+            code, _, _ = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        code, receipt, _ = self.apply("--include-failed")
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse(self.jobs_in_container() & {job_id(8), job_id(15), job_id(150)})
+        self.assertEqual(self.state_now()["published"], 1)
+
+    def put_retry(self, number, intent=False, modified=None):
+        self.container.put(f"dispatch/retries/{job_id(number)}{'.intent' if intent else ''}.json", b"{}",
+                           modified or time.time())
+
+    def test_a_page_the_retry_step_has_begun_with_stays(self):
+        def failed():
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual(code, 0)
+            return summary["pages"]["eligible_failed"]
+
+        # The finished retry 15 -> 150 is the chain itself.
+        self.put_retry(15, intent=True)
+        self.assertEqual(failed(), 1)
+        self.put_retry(15)
+        self.assertEqual(failed(), 2)
+        self.put_retry(8, intent=True)  # its child is reserved at most
+        self.assertEqual(failed(), 1)
+        self.put_retry(150)  # its child's journal is missing
+        self.assertEqual(failed(), 0)
+        self.assertEqual(run(self.argv())[0], 0)
+
+    def test_a_retry_of_an_earlier_run_under_the_same_job_id_does_not_count(self):
+        exported = archive.reserved_at(journal(8, page_key(8), "failed")["stamp"])
+        for modified, eligible in ((exported - 60, 2), (exported, 1), (exported + 60, 1)):
+            self.put_retry(8, modified=modified)
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, eligible))
+        retries = (frozenset(), {job_id(8): exported - 60})
+        self.assertTrue(archive.retry_under_way([job_id(8)], "no time", retries))
+        self.assertTrue(archive.retry_under_way([job_id(8)], None, retries))
+
+    def test_a_request_beside_an_earlier_job_of_the_chain_keeps_the_page(self):
+        self.container.put(f"dispatch/jobs/{job_id(15)}/superseding/letter.json", b"{}", time.time())
+        code, summary, _ = run(self.argv("--include-failed"))
+        self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, 1))
+
+    def test_a_retry_begun_again_beside_an_earlier_runs_index_keeps_the_page(self):
+        exported = archive.reserved_at(journal(8, page_key(8), "failed")["stamp"])
+        self.put_retry(8, modified=exported - 60)
+        for modified, eligible in ((exported - 90, 2), (exported + 60, 1)):
+            self.put_retry(8, intent=True, modified=modified)
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, eligible))
+
+    def test_a_request_made_while_the_listing_waits_is_seen(self):
+        # The listing of dispatch/retries/ waits for a running step, which may write one.
+        store = getattr(self.container, "box", self.container)
+        listing, name = store.list, f"dispatch/jobs/{job_id(8)}/deadline-retry/request.json"
+
+        def waits(prefix):
+            if prefix == archive.RETRIES_ROOT:
+                self.container.put(name, b"{}", time.time())
+            return listing(prefix)
+
+        with mock.patch.object(store, "list", waits):
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, 1))
+        del self.container.blobs[name]
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        with mock.patch.object(store, "list", waits):
+            code, _, errors = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        self.assertIn("were retried or superseded since it was planned", errors[-1]["error"])
+
+    def test_failed_pages_are_not_taken_from_the_azure_container(self):
+        self.assertFalse(archive.RestContainer.excludes_retries)
+        before = self.snapshot()
+        store = getattr(self.container, "box", self.container)
+        with mock.patch.object(store, "excludes_retries", False):
+            code, _, errors = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        self.assertIn("only from the hand-off root on the BOINC host", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_no_claim_is_taken_out_once_the_lock_is_lost(self):
+        store = getattr(self.container, "box", self.container)
+        state = (self.state_dir / "state.json").read_bytes()
+        before = self.snapshot()
+        for _ in range(2):  # a new batch, then the same one resumed
+            with mock.patch.object(store, "confirm_lock", side_effect=RuntimeError("the lock was lost")):
+                code, _, errors = self.apply("--include-failed")
+            self.assertEqual(code, 1)
+            self.assertIn("the lock was lost", errors[-1]["error"])
+            self.assertEqual((self.state_dir / "state.json").read_bytes(), state)
+        self.assertEqual(before[0], self.snapshot()[0])
+        self.assertEqual(self.apply("--include-failed")[0], 0)
+
+    def test_failed_pages_of_a_plan_with_a_live_refill_worker_stay(self):
+        path = self.state_dir / "state.json"
+        handover = self.state_dir.parent / "handover.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "refill_worker_file": str(handover)}))
+        code, _, errors = run(self.argv("--include-failed"))
+        self.assertEqual(code, 1)
+        self.assertIn("refill worker is live", errors[-1]["error"])
+        self.assertEqual(run(self.argv())[0], 0)
+
+    def test_a_stopped_batch_is_not_resumed_over_a_retry_begun_since(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        self.put_retry(8, intent=True)
+        before = self.snapshot()
+        code, _, errors = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        self.assertIn("were retried or superseded since it was planned", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_a_stopped_batch_is_not_resumed_over_an_operators_request(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        path, now = self.state_dir / "state.json", time.time()
+        saved = path.read_text()
+        state = json.loads(saved)
+
+        def refused():
+            before = self.snapshot()
+            code, _, errors = self.apply("--include-failed")
+            self.assertEqual(code, 1)
+            self.assertIn("were retried or superseded since it was planned", errors[-1]["error"])
+            self.assertEqual(before, self.snapshot())
+
+        for change in ({"deadline_retries": {job_id(8): int(now)}},
+                       {"claims": {**state["claims"], page_key(8): {**claim(8), "supersedes": {"job": job_id(8)}}}}):
+            path.write_text(json.dumps({**state, **change}))
+            refused()
+        path.write_text(saved)
+        for root in ("superseding", "deadline-retry"):
+            name = f"dispatch/jobs/{job_id(15)}/{root}/request.json"
+            self.container.put(name, b"{}", now)
+            refused()
+            del self.container.blobs[name]
+        self.assertEqual(self.apply("--include-failed")[0], 0)
+
+    def test_a_stopped_batch_is_not_resumed_with_a_short_pause(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        before = self.snapshot()
+        code, _, errors = self.apply("--short-pause")
+        self.assertEqual(code, 1)
+        self.assertIn("--short-pause can't resume it", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_a_stopped_batch_is_not_resumed_beside_an_older_controller(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        before, load_scheduler = self.snapshot(), archive.load_scheduler
+
+        def older(*args, **kwargs):
+            module = load_scheduler(*args, **kwargs)
+            del module.archived_run_of
+            return module
+
+        with mock.patch.object(archive, "load_scheduler", older):
+            code, _, errors = self.apply()  # the batch's own manifest says what it holds
+        self.assertEqual(code, 1)
+        self.assertIn("predates --include-failed", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_it_is_refused_with_a_pause_that_ends_before_the_bridge_step(self):
+        for extra in (("--apply", "--short-pause"), ("--pre-copy",)):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as errors:
+                archive.main(self.argv("--include-failed", "--archive-dir", str(self.archive_dir), *extra))
+            self.assertIn("--include-failed does not go with", errors.getvalue())
+
+    def test_an_older_controller_is_refused(self):
+        before, load_scheduler = self.snapshot(), archive.load_scheduler
+
+        def older(*args, **kwargs):
+            module = load_scheduler(*args, **kwargs)
+            del module.archived_run_of
+            return module
+
+        with mock.patch.object(archive, "load_scheduler", older):
+            code, _, errors = self.apply("--include-failed")
+            self.assertEqual(code, 1)
+            self.assertIn("predates --include-failed", errors[-1]["error"])
+            self.assertEqual(before[0], self.snapshot()[0])
+            self.assertEqual(self.state_now(), self.state)
+            self.assertEqual(run(self.argv())[0], 0)  # without the flag it works as before
+
+
 class HeldTests(DispatchFixture):
     """--include-held (#835): pages kept from publication by a held trust scope, archived with
     their kept result, and restore-held putting them back exactly."""
@@ -2012,6 +2302,10 @@ class OnpremScopedDispatchTests(OnpremMixin, DispatchTests):
 
 class OnpremShortPauseTests(OnpremMixin, ShortPauseTests):
     """The same over the step runner, several objects to a read and to a delete."""
+
+
+class OnpremFailedTests(OnpremMixin, FailedTests):
+    """--include-failed with the hand-off on the BOINC host."""
 
 
 class OnpremHeldTests(OnpremMixin, HeldTests):

@@ -90,6 +90,14 @@
 # interval. A state file that is missing, unreadable, without a count or not written for three hours
 # never holds a batch back. A batch under way is not stopped.
 #
+# --include-failed (#2725; default off) also archives the plan's pages whose job failed for good and
+# was dead-lettered. Without it their records never leave the BOINC server. The page can then not be
+# retried (#1328, #1417), so only jobs that failed at least --failed-min-age-hours N ago (default 168)
+# are taken; --min-age-hours does not count for them. Not with --alongside: the controller would run
+# during the bridge step, when neither the hand-off nor a finished batch shows such a job, and could
+# export its page again under the same id. Run it by itself, with the controller paused. Install the archive tool and the
+# batch_scheduler.py beside it that know the flag, on the controller host, before setting it.
+#
 # --bridge-lock-wait-mins N (#2118; default 0, off; 1 to 30) moves the wait for the BOINC host's
 # bridge step locks out of the pause. The bridge step takes the host's step lock, which a Qwen
 # ship or a quality collect holds for minutes, and waits for it for up to 30 minutes
@@ -229,6 +237,7 @@ PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
 SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false SHORT_PAUSE=false COPY_BESIDE=false
 YIELD_BACKLOG=0 YIELD_JOURNALS=0
+INCLUDE_FAILED=false FAILED_MIN_AGE=168
 # How old the state file's counts may be, in seconds, to hold a batch back.
 YIELD_STATE_SECS=10800
 # --alongside: how long the BOINC host's bridge step holds its locks at a time.
@@ -253,6 +262,8 @@ while [ $# -gt 0 ]; do
     --archive-dir) [ $# -ge 2 ] || usage; ARCHIVE=$2; shift 2 ;;
     --pages) [ $# -ge 2 ] || usage; PAGES=$2; shift 2 ;;
     --min-age-hours) [ $# -ge 2 ] || usage; MIN_AGE=$2; shift 2 ;;
+    --include-failed) INCLUDE_FAILED=true; shift ;;
+    --failed-min-age-hours) [ $# -ge 2 ] || usage; FAILED_MIN_AGE=$2; shift 2 ;;
     --max-batches) [ $# -ge 2 ] || usage; MAX_BATCHES=$2; shift 2 ;;
     --wait-mins) [ $# -ge 2 ] || usage; WAIT_MINS=$2; shift 2 ;;
     --tool) [ $# -ge 2 ] || usage; TOOL=$2; shift 2 ;;
@@ -307,14 +318,18 @@ refresh_checks() {
   for dir in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do CHECKS+=(--check-state-dir "$dir"); done
 }
 refresh_checks
-for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS"; do
-  [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins and --bridge-lock-wait-mins are numbers"
+for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS" "$FAILED_MIN_AGE"; do
+  [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins, --bridge-lock-wait-mins and --failed-min-age-hours are numbers"
 done
+# What every dispatch call gets besides --include-held, dry runs included.
+FAILED_ARGS=()
+if $INCLUDE_FAILED; then FAILED_ARGS=(--include-failed --failed-min-age-hours "$FAILED_MIN_AGE"); fi
 for n in "$YIELD_BACKLOG" "$YIELD_JOURNALS"; do
   [[ $n =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "--yield-backlog and --yield-journals-under are numbers"
 done
 [ $((YIELD_BACKLOG > 0)) -eq $((YIELD_JOURNALS > 0)) ] || die "--yield-backlog and --yield-journals-under go together"
 [ "$YIELD_BACKLOG" -eq 0 ] || $ALONGSIDE || die "--yield-backlog needs --alongside"
+! $INCLUDE_FAILED || ! $ALONGSIDE || die "--include-failed does not go with --alongside"
 ! $SHORT_PAUSE || $ALONGSIDE || die "--short-pause needs --alongside"
 ! $COPY_BESIDE || $SHORT_PAUSE || die "--copy-beside-bridge needs --short-pause"
 # Base 10, so a leading zero is not read as octal.
@@ -458,7 +473,7 @@ if $SKIP_IF_IDLE; then
     [ -n "$QUEUED_MARKER" ] || mark_queued
     IDLE_OUT=$(mktemp)
     timeout "$IDLE_CHECK_SECS" python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
-      --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
+      ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
       ${CHECKS[@]+"${CHECKS[@]}"} > "$IDLE_OUT" &
     LOCK_WAITER=$!
     wait "$LOCK_WAITER" || idle=false
@@ -905,6 +920,18 @@ finish_batch() {
     { rm -f "$to"; die "batch $1's closing checks failed; the next run does them again before anything else"; }
   rm -f "$to"
 }
+# A batch of --include-failed pages an earlier run left between its steps: the controller has to stay
+# paused until its bridge step has ended, whatever this run's own flags are (#2725).
+FAILED_BATCH=""
+for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do
+  [ -f "$dir/manifest.json" ] && [ ! -f "$dir/receipts/bridge.json" ] || continue
+  has_failed=$(python3 -c 'import json, sys
+print(any(page.get("failed") for page in json.load(open(sys.argv[1])).get("pages") or []))' "$dir/manifest.json") ||
+    die "cannot read the manifest of batch $(basename "$dir")"
+  [ "$has_failed" = False ] || FAILED_BATCH=$(basename "$dir")
+done
+! $ALONGSIDE || [ -z "$FAILED_BATCH" ] ||
+  die "batch $FAILED_BATCH has failed pages and is not finished: run once without --alongside first"
 # A batch an earlier run left at that point. Any run finishes it, with or without the flag:
 # the next batch can't start before it. Without --alongside the dispatch step does so itself.
 if $ALONGSIDE; then
@@ -1096,8 +1123,11 @@ for i in $(seq 1 "$MAX_BATCHES"); do
       pause_controller
       if over_budget; then BUDGET_ENDED=true; break; fi
     fi
-    over_budget && break
-    if $PRE_TICK && ! $ALONGSIDE; then
+    # An unfinished batch of failed pages is resumed whatever the budget: the controller starts
+    # again when this run ends, and must not find it half done.
+    { [ -n "$FAILED_BATCH" ] && open_batch; } || { over_budget && break; }
+    # No tick before a batch of failed pages is resumed: its claims and journals may be half gone.
+    if $PRE_TICK && ! $ALONGSIDE && [ -z "$FAILED_BATCH" ]; then
       tick_before_batch
       over_budget && break
     fi
@@ -1141,7 +1171,7 @@ for i in $(seq 1 "$MAX_BATCHES"); do
   ! $SHORT_PAUSE || mode+=(--short-pause)
   status=0
   dispatch_tool 0 "$out" --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
-    ${CHECKS[@]+"${CHECKS[@]}"} "${mode[@]}" || status=$?
+    ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} ${CHECKS[@]+"${CHECKS[@]}"} "${mode[@]}" || status=$?
   [ "$status" -eq 0 ] || { cat "$out"; die "the dispatch step failed; it resumes when run again"; }
   cat "$out"
   n=$(field "$out" batch)
@@ -1200,7 +1230,7 @@ if $ALONGSIDE && [ -n "$PAUSE_START" ]; then
   start_controller || die "the controller did not start before the closing dry run"
 fi
 python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
-  --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
+  ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
   ${CHECKS[@]+"${CHECKS[@]}"} > "$out" &
 child=$!
 status=0

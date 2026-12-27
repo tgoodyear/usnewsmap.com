@@ -1131,7 +1131,7 @@ class SchedulerTests(unittest.TestCase):
                 ("archive without the job", archive / "elsewhere", write),
                 ("dispatch receipt incomplete", archive, lambda: write(dispatch=False)),
                 ("bridge receipt incomplete", archive, lambda: write(bridge=False)),
-                ("archived run not published", archive, lambda: write(stage="failed")),
+                ("archived run not over", archive, lambda: write(stage="submitted")),
                 ("workunit still pending", archive, write),
                 ("bridge journal kept", archive, write)):
             with self.subTest(case=case):
@@ -1195,6 +1195,118 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(batch.settled_messages([self.fake.rows[0]]), {})
         self.assertEqual(batch.settled_messages([{**self.fake.rows[0], "archived_run": "0581"}]),
                          {page.replace("/", "_"): {batch.queue_message_sha256(self.fake.rows[0]["job"]["message"])}})
+
+    def test_a_page_requested_again_under_the_job_id_of_an_archived_failed_job_waits_for_an_operator(self):
+        # #2725: the archive took a dead-lettered page's journals but left BOINC its workunit.
+        job_id = "0" * 63 + "1"
+        page = self.config["pages"][0]["page"]
+        self.fake.rows = [record(page, 1)]
+        self.fake.extra_existing = {job_id}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        archive = Path(tmp.name)
+
+        def write(number, stage):
+            run = archive / "batches" / number
+            journal = run / "handoff" / "dispatch" / "jobs" / job_id / "record.json"
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            (run / "receipts").mkdir(exist_ok=True)
+            (run / "manifest.json").write_text(json.dumps({"plan": "batch-test", "pages": 1}))
+            digest = hashlib.sha256((run / "manifest.json").read_bytes()).hexdigest()
+            journal.write_text(json.dumps(record(page, 1, stage)))
+            for name in ("dispatch.json", "bridge.json"):
+                (run / "receipts" / name).write_text(json.dumps({"complete": True, "manifest_sha256": digest}))
+
+        def tick():
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                batch.tick(self.config, self.state, self.fake, lambda: None, NOW, archive_dir=archive)
+            return [json.loads(line) for line in stderr.getvalue().splitlines() if line.startswith("{")]
+
+        def submitted():
+            return [a for a in self.fake.actions if a[0] == "submit" and a[1] == job_id]
+
+        write("0581", "failed")
+        self.assertEqual(batch.archived_run_of(archive, job_id), ("0581", "failed"))
+        self.assertIsNone(batch.archived_published_run(archive, job_id))
+        for _ in range(2):  # the second tick reads it from the state
+            events = tick()
+            self.assertEqual([e["pages"] for e in events if e.get("event") == "boinc_batch_archived_failed_job"],
+                             [[{"page": page, "job": job_id, "batch": "0581"}]])
+            self.assertFalse([e for e in events if e.get("event") == "boinc_batch_archived_run"])
+            self.assertEqual(self.state["archived_runs"], {job_id: "0581"})
+            self.assertEqual(self.state["archived_failed_runs"], {job_id: "0581"})
+        self.assertFalse(submitted())
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[1]], self.fake.actions)
+        self.assertEqual(self.fake.rows[0]["stage"], "reserved")
+        # Settled, but no reading: its queue message is never deleted as already read.
+        marked = {**self.fake.rows[0], "archived_failed": "0581"}
+        self.assertTrue(batch.settled(marked))
+        self.assertEqual(batch.settled_messages([marked]), {})
+        # Once BOINC has no workunit of that name any more, the job is new work.
+        self.fake.extra_existing = set()
+        self.fake.rows, self.fake.jobs = self.fake.rows[:1], {}  # room under max_pending
+        tick()
+        self.assertTrue(submitted(), self.fake.actions)
+        self.assertNotIn("archived_failed_runs", self.state)
+        self.assertNotIn("archived_runs", self.state)
+        # The latest run of the same job counts, however an earlier one ended.
+        write("0582", "published")
+        self.assertEqual(batch.archived_run_of(archive, job_id), ("0582", "published"))
+        self.assertEqual(batch.archived_published_run(archive, job_id), "0582")
+        write("0583", "failed")
+        self.assertEqual(batch.archived_run_of(archive, job_id), ("0583", "failed"))
+        self.assertIsNone(batch.archived_published_run(archive, job_id))
+        # Nothing is known while the latest batch isn't proven, whatever an earlier one holds.
+        for name in ("bridge.json", "dispatch.json"):
+            write("0584", "published")
+            receipt = archive / "batches/0584/receipts" / name
+            saved = json.loads(receipt.read_text())
+            for text in (json.dumps({**saved, "complete": False}),
+                         json.dumps({**saved, "manifest_sha256": "0" * 64}), None):
+                with self.subTest(receipt=name, text=text):
+                    receipt.unlink() if text is None else receipt.write_text(text)
+                    self.assertIsNone(batch.archived_run_of(archive, job_id))
+                    self.assertIsNone(batch.archived_published_run(archive, job_id))
+        write("0584", "reserved")
+        self.assertIsNone(batch.archived_run_of(archive, job_id))
+
+    def test_a_retry_with_the_job_id_of_an_archived_failed_retry_does_not_stop_the_tick(self):
+        # The page came back after the archive and failed again. Its retry gets the id of the
+        # archived one, whose workunit BOINC still has.
+        page = self.config["pages"][0]["page"]
+        parent, child = record(page, 1, "failed"), record(page, 2)
+        child["job"].update(v=2, attempt=1, retry_of=parent["job"]["id"])
+        child["retry"] = {"previous_job": parent["job"]["id"], "previous_attempt": 0, "app_version_num": 27}
+        job_id = child["job"]["id"]
+        self.config["pages"] = self.config["pages"][:1]
+        self.fake.rows, self.fake.extra_existing = [child, parent], {job_id}
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "batches/0581"
+            journal = run / "handoff/dispatch/jobs" / job_id / "record.json"
+            journal.parent.mkdir(parents=True)
+            (run / "receipts").mkdir()
+            (run / "manifest.json").write_text("{}")
+            digest = hashlib.sha256(b"{}").hexdigest()
+            for name in ("dispatch.json", "bridge.json"):
+                (run / "receipts" / name).write_text(json.dumps({"complete": True, "manifest_sha256": digest}))
+
+            def tick():
+                with contextlib.redirect_stderr(io.StringIO()):
+                    batch.tick(self.config, self.state, self.fake, lambda: None, NOW, archive_dir=Path(tmp))
+
+            # An archived retry that was published is no reason to go on.
+            journal.write_text(json.dumps({**child, "stage": "published"}))
+            with self.assertRaisesRegex((RuntimeError, ValueError), "SQL/journal mismatch"):
+                tick()
+            journal.write_text(json.dumps({**child, "stage": "failed"}))
+            for _ in range(2):
+                tick()
+                self.assertEqual(self.state["archived_failed_runs"], {job_id: "0581"})
+            self.assertEqual([a for a in self.fake.actions if a[0] in ("submit", "export")], [])
+            self.fake.extra_existing = set()
+            tick()
+            self.assertNotIn("archived_failed_runs", self.state)
 
     def test_foreign_assimilated_backlog_blocks_recovered_submissions(self):
         own = [record(self.config["pages"][0]["page"], 1), record(self.config["pages"][1]["page"], 2)]
@@ -6646,6 +6758,14 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
 
     def page(self, number):
         return message(number)["page"]
+
+    def test_the_claim_of_a_rebuilt_archived_failed_job_is_renewed(self):
+        # #2725: settled, but its message has no outcome, so it must not come back every lease. The
+        # claim of an archived published run lapses, and the message is then deleted.
+        self.claim([leased(n, NOW - 20 * self.HOUR, NOW + 16 * self.HOUR) for n in (1, 2)])
+        self.feed.renew_held({self.page(1): {**record(self.page(1), 1), "archived_failed": "0001"},
+                              self.page(2): {**record(self.page(2), 2), "archived_run": "0001"}}, NOW)
+        self.assertEqual([[doc for doc, _, _ in step] for step in self.fake.renewals], [[self.doc(1)]])
 
     def test_a_held_unsettled_claim_past_half_its_lease_is_renewed_and_a_settled_one_is_not(self):
         hour = self.HOUR

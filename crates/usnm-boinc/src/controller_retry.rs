@@ -346,9 +346,21 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     let id = request.parent;
     // A parent is retried once from here: its child is named in the hand-off, and a repeat finds
     // it. A failed child is retried from its own journal, with a fresh review naming it.
+    // The index outlives an archived chain, and a later run of the page can have the same id
+    // (#2725): then the live journal's stamp isn't the index's, and this is a first retry.
     let index = format!("dispatch/retries/{id}.json");
-    if let Some(bytes) = stores.handoff.get(&index).await? {
-        let saved: Index = serde_json::from_slice(&bytes)?;
+    let saved = match stores.handoff.get(&index).await? {
+        Some(bytes) => Some(serde_json::from_slice::<Index>(&bytes)?),
+        None => None,
+    };
+    let live = match &saved {
+        Some(_) => live_record(stores.handoff, id).await?,
+        None => None,
+    };
+    let earlier = saved.as_ref().is_some_and(
+        |saved| matches!((&saved.stamp, &live), (Some(stamp), Some(live)) if *stamp != live.stamp),
+    );
+    if let Some(saved) = saved.filter(|_| !earlier) {
         ensure!(boinc::is_sha256(&saved.child), "the retry index is damaged");
         if request.reason == Reason::ExactIdentity {
             // A repeat still proves itself (#2600): the parent is exact-only and its child was
@@ -378,6 +390,14 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
             ensure!(
                 reason == Some((id, Reason::ExactIdentity)),
                 "{id} was retried for another reason (child {}); an exact-identity retry does not take it over",
+                saved.child
+            );
+        } else if saved.stamp.is_none() && live.is_some() {
+            // An index from before it had a stamp. The archive takes a parent and its child
+            // together, so a parent without its child is a later run.
+            ensure!(
+                live_record(stores.handoff, &saved.child).await?.is_some(),
+                "{id} was retried, but its child {} has no journal in the hand-off: the index {index} is probably an earlier run's; check the archive for that child, then move the index away",
                 saved.child
             );
         }
@@ -613,16 +633,21 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     // page and request; a journal already there is the server's to move on and is never put back.
     let prefix = format!("dispatch/jobs/{child}");
     let exported = export_child(stores.handoff, &child_dir, &prefix).await?;
-    stores
-        .handoff
-        .put_new(
-            &index,
-            serde_json::to_vec(&Index {
-                child: child.clone(),
-            })?,
-            "application/json",
-        )
-        .await?;
+    let bytes = serde_json::to_vec(&Index {
+        child: child.clone(),
+        stamp: Some(parent.stamp.clone()),
+    })?;
+    if earlier {
+        stores
+            .handoff
+            .put(&index, bytes, "application/json")
+            .await?;
+    } else {
+        stores
+            .handoff
+            .put_new(&index, bytes, "application/json")
+            .await?;
+    }
     Ok(Outcome::Prepared { child, exported })
 }
 
@@ -906,6 +931,19 @@ async fn write_parent(
 #[serde(deny_unknown_fields)]
 struct Index {
     child: String,
+    /// The parent journal's `stamp`, which tells its run from a later one under the same id.
+    /// Absent in an index written before #2725.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
+}
+
+/// A job's journal in the live hand-off, if it is there.
+async fn live_record(handoff: &dyn ObjectStore, id: &str) -> anyhow::Result<Option<Record>> {
+    let path = format!("dispatch/jobs/{id}/record.json");
+    Ok(match handoff.get(&path).await? {
+        Some(bytes) => Some(serde_json::from_slice(&bytes)?),
+        None => None,
+    })
 }
 
 /// Writes the child to the hand-off: its page and request, checked against the scratch copies

@@ -105,6 +105,18 @@ class ArchiveTool(unittest.TestCase):
                 {"items": [{"name": name, "etag": "x"}]}).encode())[0], 1, name)
         self.assertTrue((self.root / "scheduler/inventory.json").exists())
 
+    def test_the_retry_steps_files_can_be_listed_and_nothing_else(self):
+        names = [f"dispatch/retries/{JOB_A}.intent.json", f"dispatch/retries/{JOB_A}.json"]
+        for name in (*names, "dispatch/retries/notes.json"):
+            self.put(name, b"{}")
+        self.assertEqual(sorted(self.names("--prefix", "dispatch/retries/")), names)
+        for name in names:
+            self.assertEqual(call(self.root, "read", "--object", name)[0], 1, name)
+            self.assertEqual(call(self.root, "write", "--object", name, stdin=b"x")[0], 1, name)
+            self.assertEqual(call(self.root, "delete", stdin=json.dumps(
+                {"items": [{"name": name, "etag": "x"}]}).encode())[0], 1, name)
+            self.assertEqual((self.root / name).read_bytes(), b"{}")
+
     def test_read_gives_a_header_then_the_bytes_and_refuses_a_link(self):
         name = f"dispatch/jobs/{JOB_A}/record.json"
         code, out = call(self.root, "read", "--object", name)
