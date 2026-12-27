@@ -802,7 +802,14 @@ class ShortPauseTests(DispatchFixture):
             self.staged_file(name).unlink()
             self.staged_file(name).symlink_to(real)
 
+        def linked_digest():
+            digest = self.staging / "sha256" / (name + ".sha256")
+            real = Path(self.tmp.name) / "digest"
+            digest.rename(real)
+            digest.symlink_to(real)
+
         cases = {
+            "a linked digest": linked_digest,
             "changed ETag": other_version,
             "index names another ETag": lambda: index("0x0"),
             "wrong size": lambda: self.staged_file(name).write_bytes(data + b"!"),
@@ -876,6 +883,40 @@ class ShortPauseTests(DispatchFixture):
         self.assertEqual(self.finish()[0], 0)
         self.assert_archived(before)
 
+    def test_a_staged_copy_behind_a_linked_directory_is_not_used(self):
+        for part in ("blobs", "sha256"):
+            with self.subTest(part):
+                self.doCleanups()
+                self.tearDown()
+                self.setUp()
+                before = self.blobs_before()
+                self.pre_copy()
+                directory = self.staging / part / "dispatch/jobs" / job_id(1)
+                elsewhere = Path(self.tmp.name) / "elsewhere"
+                directory.rename(elsewhere)
+                directory.symlink_to(elsewhere)
+                held = tree(elsewhere)
+                code, drained, errors = self.short()
+                self.assertEqual(code, 0, errors)
+                self.assertLess(drained["staged"], self.total)
+                self.assertEqual(drained["deleted_now"], self.total)
+                self.assertEqual(tree(elsewhere), held)
+                self.assertEqual(self.finish()[0], 0)
+                self.assert_archived(before)
+
+    def test_a_staging_lock_that_cannot_be_taken_leaves_every_blob_to_be_copied(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        lock = self.archive_dir / archive.STAGING_LOCK
+        lock.unlink()
+        lock.mkdir()
+        code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (0, self.total))
+        lock.rmdir()
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
     def test_a_staging_in_use_is_not_used(self):
         before = self.blobs_before()
         self.pre_copy()
@@ -913,15 +954,26 @@ class ShortPauseTests(DispatchFixture):
                 mock.patch.object(archive, "plan_batch", wraps=archive.plan_batch) as plan:
             real = archive.fetch_blobs
 
-            def fetch(container, items):
+            def fetch(container, items, workers=1):
                 if plan.call_count and any(not name.endswith("record.json") for name, _ in items):
                     raise RuntimeError("injected")
-                return real(container, items)
+                return real(container, items, workers)
 
             with mock.patch.object(archive, "fetch_blobs", fetch):
                 self.assertEqual(self.pre_copy()[0], 1)
         self.assertEqual(self.blobs_before(), before)
         self.assertEqual(self.short()[1]["staged"], 0)
+
+    def test_a_store_with_one_blob_to_a_request_is_read_several_at_a_time(self):
+        class Store:
+            both = threading.Barrier(2, timeout=10)
+
+            def get(self, name):
+                self.both.wait()  # passes only with two reads under way
+                return name.encode(), "etag"
+
+        self.assertEqual(archive.fetch_blobs(Store(), [("a", 1), ("b", 1)], 2),
+                         {"a": (b"a", "etag"), "b": (b"b", "etag")})
 
     def test_no_room_stops_the_pre_copy(self):
         usage = mock.Mock(free=1 << 20)

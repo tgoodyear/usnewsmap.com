@@ -918,17 +918,21 @@ open_batch() {
 # --short-pause, before each pause: copies the next batch's blobs to the archive's staging directory
 # while the controller ticks. Whatever goes wrong only makes the pause longer, so nothing here ends
 # the run. Not for a batch to resume, whose plan and copies are already there. It may take what
-# is left of the run's time after a batch's expected share.
+# is left of the run's time after a batch's expected share and PRE_COPY_RESERVE: the 60 s that
+# dispatch_tool gives a stopped tool before it is killed, and some for starting and ending it.
+PRE_COPY_RESERVE=75
 pre_copy() {
   $SHORT_PAUSE || return 0
   ! open_batch || return 0
-  local allowed to status=0 started=$SECONDS
+  local allowed left to status=0 started
+  refresh_checks
+  started=$SECONDS
   allowed=$(wait_secs)
-  if [ "$MAX_MINUTES" -ne 0 ] && [ $((MAX_MINUTES * 60 - SECONDS - LONGEST)) -lt "$allowed" ]; then
-    allowed=$((MAX_MINUTES * 60 - SECONDS - LONGEST))
+  if [ "$MAX_MINUTES" -ne 0 ]; then
+    left=$((MAX_MINUTES * 60 - SECONDS - LONGEST - PRE_COPY_RESERVE))
+    [ "$left" -ge "$allowed" ] || allowed=$left
   fi
   [ "$allowed" -gt 0 ] || return 0
-  refresh_checks
   to=$(mktemp) || { echo "warning: no temporary file for the pre-copy; the batch copies everything itself" >&2; return 0; }
   dispatch_tool "$allowed" "$to" --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
     ${CHECKS[@]+"${CHECKS[@]}"} --pre-copy || status=$?

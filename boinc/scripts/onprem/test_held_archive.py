@@ -419,17 +419,24 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual(self.summary(done)["batches"], ["0001"])
 
     def test_short_pause_a_pre_copy_leaves_the_batch_its_time(self):
-        # Five minutes in all, four of them a batch's: the pre-copy may take the one left. The fake
-        # timeout says what it was given and answers as when that has run out.
+        # Five minutes in all, two of them a batch's: the pre-copy may take the three left, less the
+        # 75 s kept for stopping it. The fake timeout says what it was given and answers as when that has run out.
         timeout = self.root / "bin/timeout"
         timeout.write_text('#!/bin/sh\necho "timeout $1 $2 $3" >> "$FAKE_LOG"\nexit 124\n')
         timeout.chmod(0o755)
-        done = self.run_archive("--alongside", "--short-pause", "--max-minutes", "5", "--batch-mins", "4",
+        done = self.run_archive("--alongside", "--short-pause", "--max-minutes", "5", "--batch-mins", "2",
                                 "--wait-mins", "60", "--max-batches", "1")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("warning: the pre-copy failed (status 124", done.stderr)
         [limit] = [int(line.split()[-1]) for line in self.log() if line.startswith("timeout -k 60 ")]
-        self.assertTrue(40 <= limit <= 60, limit)
+        self.assertTrue(85 <= limit <= 105, limit)
+        self.assertEqual(self.short_order(), ["pause", "apply", "resume", "finish", "bridge"])
+
+    def test_short_pause_no_pre_copy_without_time_to_stop_it(self):
+        # One minute is left beside the batch's four, less than stopping a pre-copy may take.
+        done = self.run_archive("--alongside", "--short-pause", "--max-minutes", "5", "--batch-mins", "4",
+                                "--wait-mins", "60", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.short_order(), ["pause", "apply", "resume", "finish", "bridge"])
 
     def test_short_pause_an_operators_stop_in_the_pre_copy_ends_the_run(self):

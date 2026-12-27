@@ -712,12 +712,13 @@ def list_job_blobs(container):
     return blobs
 
 
-def fetch_blobs(container, items):
+def fetch_blobs(container, items, workers=1):
     """{name: (data, etag)} for (name, size) pairs: several to a request where the store takes
-    them (the BOINC host's), else one each."""
+    them (the BOINC host's), else one each, `workers` at a time."""
     if hasattr(container, "get_many"):
         return container.get_many(items)
-    return {name: container.get(name) for name, _ in items}
+    names = [name for name, _ in items]
+    return dict(zip(names, in_parallel(container.get, names, workers)))
 
 
 def read_records(container, blobs, moving=False):
@@ -1167,8 +1168,13 @@ def job_groups(jobs, planned):
 
 @contextlib.contextmanager
 def staging_lock(archive):
-    """Whether this process has the staging to itself: a pre-copy or --finish under way holds it."""
-    handle = try_lock(archive / STAGING_LOCK)
+    """Whether this process has the staging to itself: a pre-copy or --finish under way holds it. A
+    lock that cannot be taken at all counts as held: a dispatch then copies every blob itself."""
+    try:
+        handle = try_lock(archive / STAGING_LOCK)
+    except OSError as error:
+        progress(f"warning: the staging's lock cannot be taken: {error}")
+        handle = None
     try:
         yield handle is not None
     finally:
@@ -1195,9 +1201,16 @@ def staged_etags(staging, job):
     return index if isinstance(index, dict) else {}
 
 
+def through_link(staging, path):
+    """Whether `path` below the staging is a link, or is reached through one: what it holds is then
+    not the staging's own, and a rename would move the link or another tree's file."""
+    return any(part.is_symlink() for part in (path, *path.parents) if part.is_relative_to(staging))
+
+
 def staged_copies(staging, blobs):
     """The names among the planned `blobs` whose staged copy is that very blob: copied under the
-    same ETag, of the same size, and still what its sha256 (and Content-MD5, if any) says."""
+    same ETag, of the same size, and still what its sha256 (and Content-MD5, if any) says. A copy
+    or sha256 behind a link is left out."""
     if not staging.is_dir():
         return set()
     jobs = sorted({JOB_BLOB.fullmatch(blob["name"])[1] for blob in blobs})
@@ -1207,9 +1220,10 @@ def staged_copies(staging, blobs):
 
     def good(blob):
         name = blob["name"]
+        path, digest = staging / "blobs" / name, staging / "sha256" / (name + ".sha256")
         try:
-            return etags.get(name) == blob["etag"] and verified_copy(
-                staging / "blobs" / name, staging / "sha256" / (name + ".sha256"), blob)
+            return etags.get(name) == blob["etag"] and not through_link(staging, path) \
+                and not through_link(staging, digest) and verified_copy(path, digest, blob)
         except (OSError, ValueError):
             return False
 
@@ -1316,7 +1330,8 @@ def pre_copy(args, scheduler, config, container, archive):
         todo = [names for names in ([name for name in names if name not in there] for names in jobs.values()) if names]
         for group in job_groups(todo, by_name):
             try:
-                got = fetch_blobs(container, [(name, by_name[name]["size"]) for names in group for name in names])
+                got = fetch_blobs(container, [(name, by_name[name]["size"]) for names in group for name in names],
+                                  workers_for(container))
             except RuntimeError as error:
                 failures += 1
                 progress(f"warning: a group of {len(group)} jobs was not staged: {error}")
@@ -1580,9 +1595,9 @@ def dispatch(args):
             with staging_lock(archive) as mine:
                 staging = None
                 try:
-                    require(mine, "the staging is in use")
+                    require(mine, "the staging is in use or cannot be locked")
                     staging = staging_dir(archive)
-                except Refused as error:
+                except (Refused, OSError) as error:
                     progress(f"warning: {error}; every blob is copied now")
                 moved = handoff_step(manifest, container, batch, live, staging, planned)
             if moved["deleted_now"] != moved["live"]:
