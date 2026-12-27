@@ -3125,6 +3125,8 @@ class KeptStore:
         self.guard = threading.Lock()  # for `spent`, `stopped` and what follows
         self.children, self.idle = [], []
         self.asking, self.since = 0, 0.0
+        # Readable once the store has stopped: it ends the wait of every question still open.
+        self.halted, self.halt = os.pipe()
 
     def __enter__(self):
         return self
@@ -3138,6 +3140,8 @@ class KeptStore:
             # A child stuck in the kernel may not die: give it a moment, then leave it.
             with contextlib.suppress(subprocess.TimeoutExpired):
                 child.wait(timeout=1)
+        os.close(self.halted)
+        os.close(self.halt)
 
     def used(self):
         """The seconds in which a question was open, up to now."""
@@ -3210,7 +3214,9 @@ class KeptStore:
         child.stdin.write((json.dumps(question) + "\n").encode())
         deadline, line = time.monotonic() + min(KEPT_READ_SECS, self.read_secs, left), b""
         while not line.endswith(b"\n"):
-            ready, _, _ = select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))
+            ready, _, _ = select.select([child.stdout, self.halted], [], [], max(0, deadline - time.monotonic()))
+            if self.halted in ready:
+                return None  # the child still owes its answer, so it is not asked again
             if not ready:
                 raise TimeoutError
             chunk = os.read(child.stdout.fileno(), 1 << 16)
@@ -3229,6 +3235,7 @@ class KeptStore:
             if self.stopped:
                 return
             self.stopped = why
+            os.write(self.halt, b"x")
         progress(f"{why}: the batch's other pages are archived")
 
 

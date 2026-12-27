@@ -2611,19 +2611,34 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual((len(store.children), store.idle), (1, []))
 
     def test_no_question_is_asked_once_another_has_stopped_the_store(self):
-        with archive.KeptStore(["/kept"], [], "/stage", 50) as store, \
-                mock.patch.object(archive.os, "read", side_effect=AssertionError("a question was asked")):
-            store.stopped = "injected"
+        with mock.patch.object(archive.subprocess, "Popen") as popen, \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            store.stop("injected")
             self.assertIsNone(store.ask({}))
+            popen.return_value.stdin.write.assert_not_called()
             self.assertEqual(store.idle, store.children)
 
+    def test_a_store_that_stops_as_a_question_is_written_does_not_wait_for_its_answer(self):
+        # A pipe nothing is written to stands for a reader that does not answer.
+        silent, other = os.pipe()
+        self.addCleanup(os.close, other)
+        with mock.patch.object(archive.subprocess, "Popen") as popen, \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            popen.return_value.stdout = open(silent, "rb", buffering=0)
+            popen.return_value.stdin.write.side_effect = lambda _question: store.stop("injected")
+            started = time.monotonic()
+            self.assertIsNone(store.ask({}))
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual((len(store.children), store.idle), (1, []))
+
     def test_an_answer_that_comes_after_the_store_stopped_is_not_used(self):
-        with archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+        with mock.patch.object(archive.subprocess, "Popen"), \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
             def answer(_fd, _size):
                 store.stopped = "injected"
                 return b'{"path": "/kept/a"}\n'
 
-            with mock.patch.object(archive.select, "select", lambda read, *_args: (read, [], [])), \
+            with mock.patch.object(archive.select, "select", lambda read, *_args: (read[:1], [], [])), \
                     mock.patch.object(archive.os, "read", answer):
                 self.assertIsNone(store.ask({}))
 
