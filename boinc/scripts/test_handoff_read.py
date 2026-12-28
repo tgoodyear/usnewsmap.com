@@ -97,6 +97,25 @@ class SinceTests(unittest.TestCase):
         with patch.object(read, "MAX_JOBS", 1), self.assertRaisesRegex(read.ReadError, "limit"):
             self.names()
 
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = read.main(["--root", str(self.root), "read-journals", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_command_counts_back_from_the_clock(self):
+        with patch.object(read.time, "time", lambda: self.since + 600):
+            for argv, jobs in ((["--changed-within", "600"], [self.new]), ([], [self.old, self.new])):
+                code, out, err = self.main(*argv)
+                self.assertEqual(code, 0, err)
+                self.assertEqual([name.split("/")[2] for name in json.loads(out)["journals"]], jobs)
+
+    def test_the_command_refuses_a_time_below_a_second(self):
+        for secs in ("0", "-1"):
+            code, out, err = self.main(f"--changed-within={secs}")
+            self.assertEqual((code, out), (1, ""), secs)
+            self.assertIn("at least 1 second", err)
+
     def test_an_unsafe_job_directory_is_refused(self):
         (self.root / "dispatch/jobs" / ("c" * 64)).symlink_to(self.root)
         with self.assertRaisesRegex(read.ReadError, "unsafe job directory"):
@@ -686,6 +705,15 @@ class StepTests(unittest.TestCase):
         for bad in ("0", "x", "-1", "1234567"):
             self.assertNotEqual(self.step("read-journals", f"CHANGED_WITHIN={bad}").returncode, 0, bad)
         self.assertNotEqual(self.step("read-object", "OBJECT=x.json", "CHANGED_WITHIN=60").returncode, 0)
+        # The step passes the time on: SinceTests covers what the reader does with it.
+        bin_dir, asked = self.root / "bin", self.root / "asked"
+        bin_dir.mkdir()
+        (bin_dir / "python3").write_text(f'#!/usr/bin/env bash\necho "$*" > {asked}\n')
+        (bin_dir / "python3").chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}):
+            done = self.step("read-journals", "CHANGED_WITHIN=600")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(" read-journals --changed-within 600", asked.read_text())
 
 
 class ControllerTests(unittest.TestCase):

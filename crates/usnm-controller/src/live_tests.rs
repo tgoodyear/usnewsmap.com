@@ -1137,6 +1137,25 @@ async fn pg_controller_a_clock_set_forward_hides_no_job() {
     );
 }
 
+/// The first read has the page's journal as prepared, and the export finishes it.
+#[tokio::test]
+async fn pg_controller_a_clock_set_forward_hides_no_finished_journal() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(0, Mode::Live, "").await else {
+        return;
+    };
+    claimed_by_the_tick(&bench, &[1]);
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.journals = [1].into();
+        world.prepared = [1].into();
+        world.clock_jumped = true;
+    }
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    bench.all_done(1..=1, "").await;
+    assert_eq!(given_back(&bench), BTreeSet::new());
+}
+
 #[tokio::test]
 async fn pg_controller_a_prepared_journal_that_was_passed_over_stops_the_worker() {
     let _one = ONE_AT_A_TIME.lock().await;
