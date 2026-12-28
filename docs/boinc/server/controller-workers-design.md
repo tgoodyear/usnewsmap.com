@@ -93,6 +93,8 @@ Gold onboarding and promotion, and the native and container spot checks, stay in
 - **One plan's hand-off steps stay serial at first.** The per-plan hand-off lock is exclusive for a whole step. Until it is narrowed, the steps of a plan's tick wait for each other. The Refill and [Collect](controller-collect-worker.md) workers have hand-off scopes of their own, so their steps do not wait for the tick's.
 - **PostgreSQL becomes needed for claims and refill.** If it is down, those workers finish the step they hold and wait. [Collecting](controller-collect-worker.md) goes by the journals alone and needs no database.
 
+[page-queue-design.md](page-queue-design.md) (28 Dec 2026) proposes one table of pages in place of the queue messages and claims that the refill worker uses now. It isn't built.
+
 ## 4. Jobs that cannot succeed
 
 **The rule: no job goes to volunteers unless the released worker is known to accept it.** If that cannot be shown, the job is not sent. The rule holds in full only once every served worker version ships the acceptance program in check 2. Version 106 does not, so while it is served the rule is met for known faults and tested kinds of job, and the rest is limited by checks 3 to 5. An empty queue is better than a queue of jobs that waste volunteers' time.
