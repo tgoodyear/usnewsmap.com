@@ -240,15 +240,17 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
             description: "A page's ALTO XML, as stored. `doc_id` is as for \
                           `/v1/pages/{doc_id}/layout`. `source=ours` is our newest reading, in \
                           pixels of the scan's IIIF full image; a stored file that is itself \
-                          LoC's page with some lines of ours is a 404. `source=loc` is LoC's ALTO, byte \
+                          LoC's page with some lines of ours is a 404 there. `source=loc` is LoC's ALTO, byte \
                           for byte, in LoC's units; it is a 422 on a replica without the LoC \
                           ALTO packs, and the API never fetches it from loc.gov. \
                           `source=current` (the default) is ours when the text the served \
                           release holds for the page is wholly ours: the stored reading that \
                           text came from, or our newest for a release that doesn't say which. \
-                          Otherwise it falls back to \
-                          LoC's where the packs have it; a page whose text there is LoC's with \
-                          some lines of ours, or our Latin-script reading, is a 404. `X-Usnm-Source` (`ours` or `loc`), \
+                          A page whose text there is LoC's with some lines of ours is that \
+                          merged file, in the scan's pixels, or a 404 when the file doesn't \
+                          tell for certain which lines are ours. Otherwise it falls back to \
+                          LoC's where the packs have it; a page whose text there is our \
+                          Latin-script reading is a 404. `X-Usnm-Source` (`ours`, `merged` or `loc`), \
                           `X-Usnm-Release` and `X-Usnm-Engine` say where the text came from.",
             kind: Kind::Plain,
             keys: spec::PAGE_TEXT_KEYS.to_vec(),
@@ -263,7 +265,8 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
             description: "The same text as `/v1/pages/{doc_id}/alto`, with the same parameters, \
                           answers and headers, as lines of words with each `box` \
                           (`[x, y, width, height]`) in the unit `units` names: pixels of the \
-                          scan's IIIF full image for our text, the unit of LoC's ALTO for LoC's.",
+                          scan's IIIF full image for our text and for a merged page, the unit \
+                          of LoC's ALTO for LoC's. Each line's `source` is `ours` or `loc`.",
             kind: Kind::Plain,
             keys: spec::PAGE_TEXT_KEYS.to_vec(),
             body: spec::page_words(gen).to_value(),

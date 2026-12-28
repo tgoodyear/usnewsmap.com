@@ -9,11 +9,14 @@
 //! ALTO comes from the packs (`crate::loc_alto`) on a replica that has
 //! them, and is the fallback: `current` gives it only for a page whose text
 //! in the release isn't ours, and it is always labelled `loc`. The API
-//! never fetches from loc.gov while answering. A page whose text in the
-//! release is LoC's with some lines of ours (a merged page) isn't served.
-//! A stored file that is itself such a merge (a line job's, #1621) is not a
-//! reading of ours and isn't served either: it doesn't say which of its
-//! lines are LoC's.
+//! never fetches from loc.gov while answering.
+//!
+//! A page whose text in the release is LoC's with some lines of ours is a
+//! merged page: a line job (#1621) stored that text as one file, and
+//! `current` serves it, labelled `merged`, with each line labelled `ours` or
+//! `loc`. It is served only where the file tells the lines apart for certain
+//! (`usnm_alto::line_merge_lines`). It is not a reading of ours, so
+//! `source=ours` doesn't give it.
 
 use std::sync::Arc;
 
@@ -38,7 +41,7 @@ pub(crate) const KEYS: &[&str] = &["source", "release"];
 
 /// The index release a response's text belongs to.
 pub(crate) const RELEASE_HEADER: HeaderName = HeaderName::from_static("x-usnm-release");
-/// Whose text a response holds: `ours` or `loc` (`merged` once served).
+/// Whose text a response holds: `ours`, `loc` or `merged`.
 pub(crate) const SOURCE_HEADER: HeaderName = HeaderName::from_static("x-usnm-source");
 /// The engine that produced the text, when the release names it.
 pub(crate) const ENGINE_HEADER: HeaderName = HeaderName::from_static("x-usnm-engine");
@@ -62,6 +65,8 @@ enum Want {
 enum Text {
     /// A stored ALTO of ours.
     Ours(Stored),
+    /// A stored line merge: LoC's page with some lines of ours.
+    Merged(Stored),
     /// LoC's ALTO, in the packs.
     Loc(LocPage),
 }
@@ -183,24 +188,22 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
         }
         // Refused above.
         (Want::Loc, _, None) => return Err(no_loc(&id)),
-        // The release's text for the page is wholly ours only for a page
-        // job. A line job's page is LoC's text with some lines of ours,
-        // which is neither file.
-        (Want::Current, Some(e), _) if reads_lines_only(e) => {
-            ours().await?;
-            return Err(ApiError::NotFound(format!(
-                "the text release `{release}` holds for page `{id}` is LoC's with some lines \
-                 of ours, which this API doesn't serve yet"
-            )));
-        }
-        (Want::Current, Some(_), _) => Text::Ours(
-            layout::stored(state, raw_id, read, |id| match read {
+        (Want::Current, Some(e), _) => {
+            let found = layout::stored(state, raw_id, read, |id| match read {
                 // A replica with no curated store never has the file.
                 Some(_) if state.alto.is_some() => no_release_reading(id, &release),
                 _ => no_reading(id),
             })
-            .await?,
-        ),
+            .await?;
+            // The release's text for the page is wholly ours only for a page
+            // job. A line job's is LoC's text with some lines of ours, which
+            // is what it stored.
+            if reads_lines_only(e) {
+                Text::Merged(found)
+            } else {
+                Text::Ours(found)
+            }
+        }
         // The release's text is that reading of ours, which no stored file
         // is known to be: not LoC's, so not the fallback either.
         (Want::Current, None, _) if latin => {
@@ -230,7 +233,7 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
         }
     };
     let (etag, engine, batch) = match &text {
-        Text::Ours(found) => {
+        Text::Ours(found) | Text::Merged(found) => {
             // The release's engine and batch describe the file it read, not
             // a later one that `source=ours` serves.
             let same = read.is_none_or(|r| r == read_hash(&found.node, &found.stamp));
@@ -280,7 +283,7 @@ fn finish(mut resp: Response, r: &Provenance) -> Response {
 /// What [`finish`] needs once the file has gone to a build.
 struct Provenance {
     release: String,
-    /// `ours` or `loc`.
+    /// `ours`, `merged` or `loc`.
     source: &'static str,
     engine: Option<String>,
     etag: String,
@@ -292,6 +295,7 @@ impl Resolved {
             release: self.release.clone(),
             source: match self.text {
                 Text::Ours(_) => "ours",
+                Text::Merged(_) => "merged",
                 Text::Loc(_) => "loc",
             },
             engine: self.engine.clone(),
@@ -317,7 +321,7 @@ pub async fn page_alto(
     let r = resolve(&state, &raw, uri.query().unwrap_or("")).await?;
     let provenance = r.provenance();
     let unchanged = layout::not_modified(&request_headers, &r.etag);
-    if unchanged && matches!(r.text, Text::Ours(_)) {
+    if unchanged && matches!(r.text, Text::Ours(_) | Text::Merged(_)) {
         // A 304 says the file may be served, and only the checks say so:
         // the words response is built, or found in the cache, which makes
         // them. A file that fails one is its 404 or 422 here too.
@@ -336,9 +340,13 @@ pub async fn page_alto(
     let id = r.id;
     let text = r.text;
     let (recorded, release) = (r.recorded, r.release);
+    let whose = match &text {
+        Text::Merged(_) => Whose::Merged,
+        Text::Ours(_) | Text::Loc(_) => Whose::Ours,
+    };
     let xml = layout::holding(permit, async move {
         match text {
-            Text::Ours(found) => {
+            Text::Ours(found) | Text::Merged(found) => {
                 let Some(xml) = Fetch::from(found).read().await? else {
                     // Gone since the listing.
                     return Err(if recorded {
@@ -348,7 +356,7 @@ pub async fn page_alto(
                     });
                 };
                 let doc = id.to_string();
-                tokio::task::spawn_blocking(move || checked(&xml, &doc).map(|_| xml))
+                tokio::task::spawn_blocking(move || checked(&xml, &doc, whose).map(|_| xml))
                     .await
                     .map_err(|e| ApiError::Backend(e.to_string()))?
             }
@@ -368,13 +376,18 @@ pub async fn page_alto(
     Ok(finish(with_type(xml, "application/xml"), &provenance))
 }
 
-/// A stored file parsed, if both routes may serve it: it has at most
-/// [`MAX_WORDS`] words and is a reading of ours of the whole page. A line
-/// job's file is LoC's page with some lines read again (#1621) and doesn't
-/// say which, so it can't be labelled `ours`, as a whole or line by line. A
-/// reading that keeps LoC's words for whole blocks does say which: the second
-/// value has whether each of the page's blocks does.
-fn checked(xml: &[u8], doc_id: &str) -> Result<(usnm_alto::Page, Vec<bool>), ApiError> {
+/// A stored file parsed, if both routes may serve it as `whose`, and whether
+/// each line of each block is LoC's: it has at most [`MAX_WORDS`] words, and
+/// it is a line merge (LoC's page with some lines read again, #1621) exactly
+/// when a merged page was asked for. A merge isn't a reading of ours, so it
+/// can't be labelled `ours`, and it is served only where its lines are told
+/// apart for certain. A reading that keeps LoC's words for whole blocks says
+/// which.
+fn checked(
+    xml: &[u8],
+    doc_id: &str,
+    whose: Whose,
+) -> Result<(usnm_alto::Page, Vec<Vec<bool>>), ApiError> {
     // Our stored ALTO is in pixels of the full image already, so its boxes
     // need no conversion (LoC's `inch1200` would).
     let (page, loc) =
@@ -383,12 +396,39 @@ fn checked(xml: &[u8], doc_id: &str) -> Result<(usnm_alto::Page, Vec<bool>), Api
             ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
         })?;
     let page = capped(page)?;
-    if usnm_alto::is_line_merge(xml) {
-        return Err(ApiError::NotFound(format!(
-            "the stored text of page `{doc_id}` is LoC's with some lines of ours, which this \
-             API doesn't serve yet"
-        )));
-    }
+    let loc = match (whose, usnm_alto::is_line_merge(xml)) {
+        (Whose::Merged, true) => usnm_alto::line_merge_lines(xml, &page)
+            .ok_or_else(|| {
+                tracing::warn!(%doc_id, "a line merge doesn't tell its lines apart");
+                ApiError::NotFound(format!(
+                    "the stored text of page `{doc_id}` is LoC's with some lines of ours, and \
+                     the file doesn't tell for certain which lines are ours"
+                ))
+            })?
+            .into_iter()
+            .map(|lines| lines.into_iter().map(|ours| !ours).collect())
+            .collect(),
+        // The release doesn't say which file its text came from, and the
+        // newest is another reading.
+        (Whose::Merged, false) => {
+            return Err(ApiError::NotFound(format!(
+                "the release's text of page `{doc_id}` is LoC's with some lines of ours, and \
+                 the stored file is another reading; `source=ours` gives it"
+            )))
+        }
+        (_, true) => {
+            return Err(ApiError::NotFound(format!(
+                "the stored text of page `{doc_id}` is LoC's with some lines of ours, not a \
+                 reading of ours; `source=current` gives it where the release holds it"
+            )))
+        }
+        (_, false) => page
+            .blocks
+            .iter()
+            .zip(loc)
+            .map(|(b, loc)| vec![loc; b.lines.len()])
+            .collect(),
+    };
     Ok((page, loc))
 }
 
@@ -436,7 +476,9 @@ struct WordsResponse {
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PageWordsSource")]
 struct SourceOut {
-    /// Whose text this is: `ours` or `loc` (`merged` once served).
+    /// Whose text this is: `ours`, `loc`, or `merged` for LoC's page with
+    /// some lines read again by us, where each line's `source` says whose
+    /// it is.
     kind: &'static str,
     /// The engine the release holds for the page, as `<family>/<version>
     /// <profile>`; `null` when the
@@ -473,8 +515,9 @@ struct LineOut {
     /// on to the next line (its `HYP`), as printed; absent when it doesn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     hyphen: Option<String>,
-    /// Whose reading the line is. A reading of ours can keep LoC's words for
-    /// some blocks, and their lines say `loc`.
+    /// Whose reading the line is: `ours` or `loc`. A reading of ours can keep
+    /// LoC's words for some blocks, and their lines say `loc`, as do the lines
+    /// of a merged page that we didn't read again.
     source: &'static str,
 }
 
@@ -524,8 +567,8 @@ pub async fn page_words(
 }
 
 /// A page's text as the release holds it, for the site's `/page/<doc_id>`
-/// view: its lines in reading order, whose text it is (`ours` or `loc`), and
-/// for our text the batch the release took the page from, which says whose
+/// view: its lines in reading order, whose text it is (`ours`, `merged` or
+/// `loc`), and for a file of ours the batch the release took the page from, which says whose
 /// scan it is. Built from the words response, so it shares its cache.
 pub(crate) struct PlainText {
     pub(crate) lines: Vec<String>,
@@ -590,11 +633,18 @@ async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, 
     let doc = r.id.to_string();
     // Mapped after the build, which a `source=ours` request may share.
     let gone = r.recorded.then(|| no_release_reading(&r.id, &r.release));
-    let (key, source, fetch, whose) = match r.text {
-        Text::Ours(found) => (
-            format!("words|{}|{}", r.release, found.path),
+    let whose = match &r.text {
+        Text::Ours(_) => Whose::Ours,
+        Text::Merged(_) => Whose::Merged,
+        Text::Loc(_) => Whose::Loc,
+    };
+    let (key, source, fetch) = match r.text {
+        Text::Ours(found) | Text::Merged(found) => (
+            // A merged page's body isn't found by a `source=ours` request
+            // for the same file, which refuses it.
+            format!("words|{}|{}|{}", r.release, whose.kind(), found.path),
             SourceOut {
-                kind: "ours",
+                kind: whose.kind(),
                 engine: r.engine,
                 batch: r.batch,
                 stamp: Some(found.stamp.clone()),
@@ -602,7 +652,6 @@ async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, 
                 pack: None,
             },
             Fetch::from(found),
-            Whose::Ours,
         ),
         Text::Loc(page) => (
             // The page as well as the place: an entry found by its hash can
@@ -610,7 +659,7 @@ async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, 
             // response has to come from a read of its own.
             format!("words|{}|loc|{}|{}", r.release, r.id, page.place()),
             SourceOut {
-                kind: "loc",
+                kind: whose.kind(),
                 engine: None,
                 batch: None,
                 stamp: None,
@@ -618,7 +667,6 @@ async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, 
                 pack: page.pack(),
             },
             Fetch::Loc(page),
-            Whose::Loc,
         ),
     };
     let render: Render = {
@@ -637,7 +685,20 @@ async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Whose {
     Ours,
+    /// A line merge: LoC's page with some lines of ours.
+    Merged,
     Loc,
+}
+
+impl Whose {
+    /// `source.kind`.
+    fn kind(self) -> &'static str {
+        match self {
+            Whose::Ours => "ours",
+            Whose::Merged => "merged",
+            Whose::Loc => "loc",
+        }
+    }
 }
 
 /// What the response calls LoC's ALTO's unit.
@@ -659,8 +720,8 @@ fn build(
     whose: Whose,
 ) -> Result<Vec<u8>, ApiError> {
     let (page, loc, units) = match whose {
-        Whose::Ours => {
-            let (page, loc) = checked(xml, &doc_id)?;
+        Whose::Ours | Whose::Merged => {
+            let (page, loc) = checked(xml, &doc_id, whose)?;
             (page, loc, "image_px")
         }
         // LoC's is mostly in `inch1200`, and the scan's dpi, which would
@@ -681,7 +742,11 @@ fn build(
                 return Err(unreadable(format!("its unit is `{unit}`")));
             };
             let page = capped(page)?;
-            let loc = vec![true; page.blocks.len()];
+            let loc = page
+                .blocks
+                .iter()
+                .map(|b| vec![true; b.lines.len()])
+                .collect();
             (page, loc, units)
         }
     };
@@ -690,7 +755,7 @@ fn build(
         .blocks
         .iter()
         .zip(loc)
-        .flat_map(|(b, loc)| b.lines.iter().map(move |line| (line, loc)))
+        .flat_map(|(b, loc): (_, Vec<bool>)| b.lines.iter().zip(loc))
         .map(|(line, loc)| LineOut {
             rect: layout::rect(&line.rect, frame),
             words: line

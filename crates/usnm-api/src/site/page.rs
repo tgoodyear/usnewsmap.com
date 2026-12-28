@@ -123,10 +123,13 @@ pub(super) fn head(label: &Label, text: &str) -> Head {
 /// paragraphs, escaped.
 pub(super) fn content(label: &Label, key: &PageKey, page: &PlainText, text: &str) -> String {
     let mut html = format!("<h1>{}</h1>", escape_html(&label.name));
-    let whose = if page.kind == "ours" {
-        "Text from US News Map's own OCR of the scan."
-    } else {
-        "Text from the Library of Congress's OCR of the scan."
+    let whose = match page.kind.as_str() {
+        "ours" => "Text from US News Map's own OCR of the scan.",
+        "merged" => {
+            "Text from the Library of Congress's OCR of the scan, with some lines read again by \
+             US News Map."
+        }
+        _ => "Text from the Library of Congress's OCR of the scan.",
     };
     // LoC's text is of LoC's scan; ours names its batch, which says whose
     // scan it read (LoC's, or Penn State's).
@@ -250,6 +253,16 @@ mod tests {
         let html = content(&label, &key, &ours, "x");
         assert!(html.contains("own OCR"));
         assert!(html.contains("www.loc.gov/resource/sn83045462"), "{html}");
+        let merged = PlainText {
+            lines: vec![],
+            kind: "merged".into(),
+            batch: Some("batch_dlc_x_ver01".into()),
+        };
+        let html = content(&label, &key, &merged, "x");
+        assert!(
+            html.contains("OCR of the scan, with some lines read again by US News Map."),
+            "{html}"
+        );
         let psu = PlainText {
             batch: Some(format!("{PSU_BATCH_PREFIX}pst_x_ver01")),
             ..ours

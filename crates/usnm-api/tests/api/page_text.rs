@@ -183,8 +183,8 @@ async fn current_is_served_only_where_the_release_holds_our_whole_reading() {
         json!({"kind": "ours", "engine": "tesseract/5.5.0 eng",
                "batch": "batch_fixture_ver01", "stamp": STAMP, "node": "node1"})
     );
-    // The release holds LoC's text with some lines of a line job's: the
-    // merged page isn't built here, and our lines alone aren't `current`.
+    // The release holds LoC's text with some lines of a line job's, and the
+    // stored file is another reading, not that merge: it isn't `current`.
     let merged = state_holding(&line_job_engine()).await;
     let (status, _, body) = get(&merged, &uri(LAYOUT_DOC, "words")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -273,15 +273,136 @@ async fn current_is_the_reading_the_release_took_and_ours_the_newest() {
 /// A curated store in a temp directory whose only file is `xml`, stored as
 /// the fixture page's reading, served with the fixture reference data.
 async fn state_storing(name: &str, xml: &[u8]) -> Arc<AppState> {
+    state_storing_held(name, xml, None).await
+}
+
+/// [`state_storing`], where the release took its text for the page from that
+/// file, read by `engine`.
+async fn state_storing_held(name: &str, xml: &[u8], engine: Option<&str>) -> Arc<AppState> {
     let dir = std::env::temp_dir().join(format!("usnm-page-text-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let alto = dir.join("ocr-local/alto");
     std::fs::create_dir_all(&alto).unwrap();
     std::fs::write(alto.join(format!("{LAYOUT_DOC}.node1.{STAMP}.xml")), xml).unwrap();
+    let mut rd = refdata().await;
+    if let Some(engine) = engine {
+        rd.batches = vec!["batch_fixture_ver01".into()];
+        rd.ocr_local = OcrLocalPages {
+            engines: vec![Engine {
+                source: "usnm-tesseract".into(),
+                engine: engine.into(),
+            }],
+            entries: vec![Entry {
+                hash: doc_hash(LAYOUT_DOC),
+                engine: 0,
+                batch: 0,
+                read: Some(read_hash("node1", STAMP)),
+            }],
+        };
+    }
     Arc::new(
-        AppState::new(config(), Arc::new(fixture_backend()), refdata().await)
+        AppState::new(config(), Arc::new(fixture_backend()), rd)
             .with_alto_store(Arc::new(LocalStore::new(dir))),
     )
+}
+
+/// The fixture page as a line merge that counts `model` lines of ours. One
+/// line has a merge's form (`gold`: its word has the line's box and no
+/// confidence).
+fn line_merge_xml(model: usize) -> String {
+    let page = usnm_alto::parse(&fixture_xml(), &usnm_alto::ParseOptions::default()).unwrap();
+    let step = |name: &str, settings: Vec<(String, String)>| usnm_alto::Step {
+        software: usnm_alto::Software {
+            creator: "usnewsmap.com".into(),
+            name: name.into(),
+            version: "0.1.0".into(),
+        },
+        settings,
+        ..Default::default()
+    };
+    usnm_alto::write(
+        &page,
+        &usnm_alto::Description {
+            file_name: "https://example.org/scan.jp2".into(),
+            ocr: step("tesseract", vec![]),
+            post: Some(step(
+                usnm_alto::LINE_MERGE_SOFTWARE,
+                vec![
+                    ("lines_read".into(), "3".into()),
+                    ("lines_model".into(), model.to_string()),
+                ],
+            )),
+            ..Default::default()
+        },
+        "eng",
+    )
+}
+
+#[tokio::test]
+async fn a_merged_page_is_current_with_each_line_labelled() {
+    let engine = line_job_engine();
+    let xml = line_merge_xml(1);
+    let s = state_storing_held("merged-current", xml.as_bytes(), Some(&engine)).await;
+    let alto_etag = format!("\"node1.{STAMP}.{VERSION}\"");
+    // Before anything is built, a condition that matches is checked too.
+    let (status, headers, _) = bytes(&s, &uri(LAYOUT_DOC, "alto"), Some(&alto_etag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(header_of(&headers, "x-usnm-source"), "merged");
+
+    let (status, headers, body) = bytes(&s, &uri(LAYOUT_DOC, "alto"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_of(&headers, "x-usnm-source"), "merged");
+    assert_eq!(header_of(&headers, "x-usnm-engine"), engine);
+    assert_eq!(body, xml.as_bytes());
+
+    let (status, headers, body) = get(&s, &uri(LAYOUT_DOC, "words?source=current")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(header_of(&headers, "x-usnm-source"), "merged");
+    assert_eq!(header_of(&headers, "x-usnm-engine"), engine);
+    assert_eq!(
+        body["source"],
+        json!({"kind": "merged", "engine": engine, "batch": "batch_fixture_ver01",
+               "stamp": STAMP, "node": "node1"})
+    );
+    assert_eq!(body["units"], "image_px");
+    let lines: Vec<(&str, &str)> = body["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["words"][0]["t"].as_str().unwrap(),
+                l["source"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [("Fixture", "loc"), ("gold", "ours"), ("silver", "loc")]
+    );
+
+    // The file still isn't a reading of ours, though its body is cached.
+    for route in ["alto?source=ours", "words?source=ours"] {
+        for condition in [None, Some("*")] {
+            let (status, headers, _) = bytes(&s, &uri(LAYOUT_DOC, route), condition).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route}");
+            assert!(!headers.contains_key("x-usnm-source"), "{route}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_merged_page_whose_lines_cant_be_told_apart_is_404() {
+    let xml = line_merge_xml(2);
+    let s = state_storing_held("merged-count", xml.as_bytes(), Some(&line_job_engine())).await;
+    for route in ["alto", "words"] {
+        for condition in [None, Some("*")] {
+            let (status, headers, body) = bytes(&s, &uri(LAYOUT_DOC, route), condition).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route}");
+            assert!(!headers.contains_key("x-usnm-source"), "{route}");
+            assert!(String::from_utf8_lossy(&body).contains("which lines are ours"));
+        }
+    }
 }
 
 fn fixture_xml() -> Vec<u8> {
@@ -893,7 +1014,8 @@ async fn current_falls_back_to_locs_only_where_the_release_holds_no_text_of_ours
     let (status, headers, _) = bytes(&later, &uri(LAYOUT_DOC, "alto?source=ours"), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(header_of(&headers, "x-usnm-source"), "ours");
-    // A merged page is neither file, with or without the packs.
+    // The release's text is a merge and the stored file isn't one: neither
+    // file is that text, with or without the packs.
     let (merged, _dir) = state_with_packs(Some(&line_job_engine())).await;
     let (status, _, body) = get(&merged, &uri(LAYOUT_DOC, "words")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");

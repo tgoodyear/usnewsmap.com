@@ -42,8 +42,9 @@ pub use columns::{split_columns, Repair};
 pub use markup::Markup;
 pub use model::{default_dir, text, Block, BlockKind, Dir, Granularity, Line, Page, Rect, Word};
 pub use parse::{
-    is_line_merge, parse, parse_in_file_units, parse_with_languages, parse_with_loc_blocks,
-    ParseError, ParseOptions, LINE_MERGE_SOFTWARE, PROC_LOC,
+    is_line_merge, line_merge_lines, parse, parse_in_file_units, parse_with_languages,
+    parse_with_loc_blocks, ParseError, ParseOptions, LINE_MERGE_MODEL_LINES, LINE_MERGE_SOFTWARE,
+    PROC_LOC,
 };
 pub use slivers::{drop_slivers, Slivers};
 pub use write::{
