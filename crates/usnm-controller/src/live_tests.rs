@@ -1847,10 +1847,9 @@ async fn pg_controller_a_tick_that_keeps_the_admission_lock_is_no_failure() {
     bench.all_done(1..=5, "").await;
 }
 
-/// An export waits for the fetcher's lock too, so pages that are ready wait without the locks.
-/// Jobs that have been exported need no such lock.
+/// Pages claimed before the fetcher took its lock still go out: only a claim needs that lock.
 #[tokio::test]
-async fn pg_controller_nothing_is_exported_under_the_fetchers_lock() {
+async fn pg_controller_claimed_pages_go_out_under_the_fetchers_lock() {
     let _one = ONE_AT_A_TIME.lock().await;
     let Some(bench) = Bench::new(3, Mode::Live, "").await else {
         return;
@@ -1858,17 +1857,38 @@ async fn pg_controller_nothing_is_exported_under_the_fetchers_lock() {
     claimed_by_the_tick(&bench, &[11, 12]);
     bench.fake.world.borrow_mut().busy = usize::MAX;
     bench.step("w1").await;
-    assert_eq!(bench.result().await["refill"]["ended"], "claims_locked");
-    assert_eq!(bench.ran("export"), 0);
-    bench.fake.world.borrow_mut().journals.insert(11);
-    bench.job().await;
-    bench.step("w1").await;
-    assert_eq!(bench.ran("export"), 0);
-    assert_eq!(bench.result().await["refill"]["submitted"], 1);
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["ended"], "claims_locked");
+    assert_eq!(result["refill"]["submitted"], 2);
     bench.fake.world.borrow_mut().busy = 0;
     bench.job().await;
     bench.step("w1").await;
     bench.all_done([1, 2, 3, 11, 12].into_iter(), "").await;
+}
+
+/// Pages claimed ahead take no room, and later holds export them.
+#[tokio::test]
+async fn pg_controller_pages_are_claimed_ahead_of_the_room() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 4";
+    let Some(mut bench) = Bench::new(30, Mode::Live, flags).await else {
+        return;
+    };
+    bench.refill().claim_ahead = 8;
+    bench.step("w1").await;
+    assert_eq!(bench.submitted().len(), 4);
+    assert_eq!(bench.fake.world.borrow().queue.len(), 30 - 4 - 8);
+    // BOINC is done with those jobs, and the fetcher is at work: two more holds' worth is there.
+    for sent in [4, 4, 0] {
+        {
+            let mut world = bench.fake.world.borrow_mut();
+            world.busy = usize::MAX;
+            world.submitted.clear();
+        }
+        bench.job().await;
+        bench.step("w1").await;
+        assert_eq!(bench.submitted().len(), sent);
+    }
 }
 
 /// The job does not wait for good, and does not call the queues empty.

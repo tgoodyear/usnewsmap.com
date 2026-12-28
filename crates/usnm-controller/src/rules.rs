@@ -1184,7 +1184,7 @@ impl View<'_> {
                 other.insert(journal.page());
             }
         }
-        let (counted, new) = claims
+        let (counted, mut new): (Vec<String>, Vec<String>) = claims
             .pages
             .iter()
             .filter(|(page, claim)| {
@@ -1195,6 +1195,12 @@ impl View<'_> {
             })
             .map(|(page, _)| page.clone())
             .partition(|page| mine.contains(page.as_str()));
+        // Those whose lease ends first, so that no page waits behind newer ones until its lease ends.
+        let lease = |page: &str| {
+            let until = claims.get(page).and_then(|claim| claim.lease_until);
+            until.unwrap_or(f64::INFINITY)
+        };
+        new.sort_by(|a, b| lease(a).total_cmp(&lease(b)));
         Ok(Waiting { counted, new })
     }
 
