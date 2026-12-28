@@ -1200,7 +1200,9 @@ CLAIM_SECONDS = 1200
 # A claim step that found ocr-sync holding its lock took nothing. The tick asks again after this
 # pause, with no hand-off lock held in between, until this many seconds of its claim have gone to
 # waiting. A sync holds the lock for 5 to 8 minutes; before 26 Dec 2026 a tick that met one put
-# off its whole export, 3,500 freshly claimed pages in the last case.
+# off its whole export, 3,500 freshly claimed pages in the last case. A tick whose earlier steps
+# took pages does not wait at all: on 28 Dec 2026 one held 4,500 pages for 12 minutes while BOINC
+# had nothing queued.
 SYNC_LOCK_PAUSE_SECONDS = 30
 SYNC_LOCK_WAIT_SECONDS = 900
 # The most of one such step that counts as waiting for the sync: claim pull's own wait (30 s)
@@ -2552,10 +2554,12 @@ class Transport:
         """Take up to `count` usable pages off the work queues: one claim step per WIDE_STEP_IDS,
         stopping early once a step takes fewer than it asked for (the queues ran dry). A later
         step's failure keeps the claims the earlier ones made (ClaimFailed carries them all).
-        A step that found ocr-sync's lock held is asked again; none starts once those steps and
-        the pauses between them have taken SYNC_LOCK_WAIT_SECONDS, not counting a wait for the
-        hand-off lock, or once the claim has taken CLAIM_SECONDS besides. A SIGTERM in a later step or
-        a pause carries the earlier steps' claims out as `claims` on Terminated."""
+        A step that found ocr-sync's lock held ends the claim when earlier steps took pages: they
+        go out now, and the next tick claims the rest. With none taken it is asked again; none
+        starts once those steps and the pauses between them have taken SYNC_LOCK_WAIT_SECONDS,
+        not counting a wait for the hand-off lock, or once the claim has taken CLAIM_SECONDS
+        besides. A SIGTERM in a later step carries the earlier steps' claims out as `claims` on
+        Terminated."""
         claims = []
         self.sync_lock_busy = False
         started = last = time.monotonic()
@@ -2581,15 +2585,11 @@ class Transport:
             before, last = last, time.monotonic()
             if (self.last_claim_summary or {}).get("sync_lock_busy") is True:
                 waited += min(last - before, SYNC_BUSY_STEP_SECONDS)
-                if (waited + SYNC_LOCK_PAUSE_SECONDS >= SYNC_LOCK_WAIT_SECONDS
+                if (claims or waited + SYNC_LOCK_PAUSE_SECONDS >= SYNC_LOCK_WAIT_SECONDS
                         or last - started - waited > CLAIM_SECONDS):
                     self.sync_lock_busy = True
                     break
-                try:
-                    time.sleep(SYNC_LOCK_PAUSE_SECONDS)
-                except Terminated as error:
-                    error.claims = claims
-                    raise
+                time.sleep(SYNC_LOCK_PAUSE_SECONDS)  # no claims to lose to a SIGTERM here
                 before, last = last, time.monotonic()
                 waited += last - before
                 continue

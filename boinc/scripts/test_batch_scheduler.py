@@ -8590,11 +8590,11 @@ class QueueTransportTests(unittest.TestCase):
         return claims, steps, pauses, events
 
     def test_a_claim_step_that_found_the_sync_lock_held_is_asked_again(self):
-        claims, steps, pauses, events = self.claim_past_sync_lock({2, 3}, batch.WIDE_STEP_IDS * 2)
+        claims, steps, pauses, events = self.claim_past_sync_lock({1, 2}, batch.WIDE_STEP_IDS * 2)
         self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 2)
         self.assertEqual(steps, [batch.WIDE_STEP_IDS] * 4)
         self.assertEqual(pauses, [batch.SYNC_LOCK_PAUSE_SECONDS] * 2)
-        self.assertEqual(events, [False, True, True, False])
+        self.assertEqual(events, [True, True, False, False])
         # The export may go on: the lock was free at the last step.
         self.assertFalse(self.transport.sync_lock_busy)
 
@@ -8611,42 +8611,36 @@ class QueueTransportTests(unittest.TestCase):
         self.assertEqual((claims, len(steps)), ([], 2))
         self.assertTrue(self.transport.sync_lock_busy)
 
-    def test_a_claim_gives_up_on_a_sync_lock_that_stays_held(self):
-        # Not a failure: the claims of the steps before it stay, and the event says why.
-        claims, steps, pauses, events = self.claim_past_sync_lock(range(2, 1000), batch.WIDE_STEP_IDS * 3)
-        self.assertEqual(len(claims), batch.WIDE_STEP_IDS)
+    def test_a_claim_that_holds_pages_does_not_wait_for_the_sync_lock(self):
+        # The lock is free again at step 4, but the pages in hand go out first.
+        claims, steps, pauses, events = self.claim_past_sync_lock({3}, batch.WIDE_STEP_IDS * 4)
+        self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 2)
+        self.assertEqual((len(steps), pauses, events), (3, [], [False, False, True]))
+        # The tick keeps its collect short, so the next claim comes soon.
         self.assertTrue(self.transport.sync_lock_busy)
-        self.assertEqual(events, [False] + [True] * (len(steps) - 1))
+
+    def test_a_claim_gives_up_on_a_sync_lock_that_stays_held(self):
+        # Not a failure, and the event says why.
+        claims, steps, pauses, events = self.claim_past_sync_lock(range(1, 1000), batch.WIDE_STEP_IDS * 3)
+        self.assertEqual(claims, [])
+        self.assertTrue(self.transport.sync_lock_busy)
+        self.assertEqual(events, [True] * len(steps))
         # The busy steps count, the last one too, and none starts once the time is spent.
         pause = batch.SYNC_LOCK_PAUSE_SECONDS
-        self.assertEqual(len(pauses), len(steps) - 2)
+        self.assertEqual(len(pauses), len(steps) - 1)
         self.assertLess(len(pauses) * (40 + pause), batch.SYNC_LOCK_WAIT_SECONDS)
         self.assertGreaterEqual(len(pauses) * (40 + pause) + 40 + pause, batch.SYNC_LOCK_WAIT_SECONDS)
 
-    def test_a_sigterm_while_waiting_on_the_sync_lock_carries_the_claims_out(self):
+    def test_a_sigterm_in_a_later_claim_step_carries_the_claims_out(self):
         full = [message(i) for i in range(batch.WIDE_STEP_IDS)]
-        for where in ("pause", "step"):
-            with self.subTest(where):
-                calls = []
-
-                def claim_step(want):
-                    calls.append(want)
-                    if len(calls) == 1:
-                        return full
-                    if where == "step":
-                        raise batch.Terminated()
-                    self.transport.last_claim_summary = {"sync_lock_busy": True}
-                    return []
-
-                with patch.object(self.transport, "claim_step", side_effect=claim_step), \
-                        patch.object(batch.time, "sleep", side_effect=batch.Terminated()), \
-                        self.assertRaises(batch.Terminated) as caught:
-                    self.transport.claim(batch.WIDE_STEP_IDS * 2)
-                self.assertEqual(caught.exception.claims, full)
+        with patch.object(self.transport, "claim_step", side_effect=[full, batch.Terminated()]), \
+                self.assertRaises(batch.Terminated) as caught:
+            self.transport.claim(batch.WIDE_STEP_IDS * 2)
+        self.assertEqual(caught.exception.claims, full)
 
     def test_waiting_on_the_sync_lock_is_not_claiming_time(self):
         # Three waits of 280 s, then four steps of 250 s: past CLAIM_SECONDS only with the waits.
-        claims, steps, _, _ = self.claim_past_sync_lock(set(range(2, 5)), batch.WIDE_STEP_IDS * 4,
+        claims, steps, _, _ = self.claim_past_sync_lock(set(range(1, 4)), batch.WIDE_STEP_IDS * 4,
                                                         step_seconds=250)
         self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 4)
         self.assertEqual(len(steps), 7)
