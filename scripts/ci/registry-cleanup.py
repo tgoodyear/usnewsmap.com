@@ -98,9 +98,10 @@ class Registry:
         while True:
             query = urllib.parse.urlencode({"n": 500, **({"last": last} if last else {})})
             page = self.call("GET", repo, f"/acr/v1/{repo}/_{kind}?{query}").get(kind) or []
-            found += page
-            if len(page) < 500:
+            # Only an empty page is the end: ACR may return fewer than it was asked for.
+            if not page:
                 return found
+            found += page
             last = page[-1][key]
 
     def manifests(self, repo):

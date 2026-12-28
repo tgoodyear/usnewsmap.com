@@ -140,6 +140,19 @@ class Locks(unittest.TestCase):
         self.assertEqual({m["digest"]: m["locked"] for m in registry.manifests("r")}, {"a": False, "b": True, "c": True})
 
 
+class Entries(unittest.TestCase):
+    def test_reads_on_after_a_short_page(self):
+        registry = mod.Registry.__new__(mod.Registry)
+        pages = {None: ["a", "b"], "b": ["c"], "c": []}
+
+        def call(method, repo, path):
+            last = dict(p.split("=") for p in path.split("?")[1].split("&")).get("last")
+            return {"tags": [{"name": n} for n in pages[last]]}
+
+        registry.call = call
+        self.assertEqual([t["name"] for t in registry.entries("r", "tags", "name")], ["a", "b", "c"])
+
+
 class Main(unittest.TestCase):
     def run_main(self, *flags, missing=False, error=None):
         registry = mock.Mock(host="r.azurecr.io")
