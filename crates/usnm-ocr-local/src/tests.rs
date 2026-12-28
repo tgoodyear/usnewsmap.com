@@ -3699,6 +3699,92 @@ async fn a_cached_load_fetches_only_new_files_and_matches_a_full_load() {
     assert_eq!(third.outcomes, full.outcomes);
 }
 
+/// Answers `get`s in the reverse of the order they came in: each waits for the ones after it, up
+/// to `n` of them. Reads made one at a time would never end.
+#[derive(Debug)]
+struct LastFirst {
+    inner: Arc<dyn ObjectStore>,
+    n: usize,
+    started: std::sync::atomic::AtomicUsize,
+    answered: tokio::sync::watch::Sender<usize>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for LastFirst {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        let nth = self
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut answered = self.answered.subscribe();
+        answered
+            .wait_for(|done| *done >= self.n - 1 - nth)
+            .await
+            .unwrap();
+        let bytes = self.inner.get(path).await;
+        self.answered.send_modify(|done| *done += 1);
+        bytes
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.inner.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.inner.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+}
+
+/// The ledger's files are read several at a time and merged in the order listed, whichever
+/// answers first: of two rows of a page with the same time, the last one listed is kept.
+#[tokio::test]
+async fn a_load_reads_files_together_and_merges_them_in_the_order_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = open(dir.path(), "curated");
+    let at = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+    for n in 1..=8 {
+        let row = Queued {
+            attempt: n,
+            queued_at: at,
+            ..queued("page", BATCH, "ocr_bad")
+        };
+        ledger::write_queued(inner.as_ref(), &[row], at, &format!("run-{n}"))
+            .await
+            .unwrap();
+    }
+    // Read one at a time, in the order listed.
+    let mut one_by_one = ledger::Tracked::default();
+    for listed in ledger::list_files(inner.as_ref()).await.unwrap() {
+        let file = ledger::read_file(inner.as_ref(), listed, None).await;
+        assert!(one_by_one.merge(file.unwrap()));
+    }
+    let curated = LastFirst {
+        inner,
+        n: 8,
+        started: Default::default(),
+        answered: tokio::sync::watch::channel(0).0,
+    };
+    let loaded = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ledger::load_cached(&curated, None),
+    )
+    .await
+    .expect("the files are read together")
+    .unwrap();
+    assert_eq!(loaded.queued, one_by_one.ledger.queued);
+    assert_eq!(loaded.attempts, one_by_one.ledger.attempts);
+}
+
 /// Holds every `get` until `n` have started, so that many tasks miss the cache together.
 #[derive(Debug)]
 struct GatedStore {

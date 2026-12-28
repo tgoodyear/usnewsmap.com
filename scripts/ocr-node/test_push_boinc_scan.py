@@ -1,15 +1,20 @@
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("push-boinc-scan.sh")
+STAGE_SCANS = Path(__file__).with_name("stage_scans.py")
 # The JP2s the quality feed's truncation check and its Rust port are tested on (#1457).
 JP2_VECTORS = {v["name"]: v for v in json.loads(
     (Path(__file__).parents[2] / "fixtures" / "jp2-truncation-vectors.json").read_text())}
@@ -136,6 +141,171 @@ class PushKeepPage(unittest.TestCase):
         stage.mkdir(exist_ok=True)
         return stage, self.run_push(*pages, extra=["--to-onprem", "--onprem-stage", str(stage), *extra])
 
+    def in_place(self, *pages, roots=None):
+        extra = ["--skip-truncated"]
+        extra += [arg for root in roots or [self.root] for arg in ("--in-place", str(root))]
+        stage, r = self.stage_push(*pages, extra=extra)
+        files = sorted(str(f.relative_to(stage)) for f in stage.rglob("*.jp*") if f.is_file())
+        return files, r
+
+    def test_in_place_leaves_the_scans_where_they_are(self):
+        # #2653: the same lines and the same status, with nothing in the staging tree.
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", cache_set="buffer", data=b"buffer scan")
+        self.scan("nbu_gage/sn1/1890-05-03/1/8", "jpg", data=b"keep scan")
+        self.scan("nbu_gage/sn1/1890-05-03/1/10", "jp2", data=bytes.fromhex(JP2_VECTORS["cut short: no EOC"]["hex"]))
+        pages = [f"nbu_gage/sn1/1890-05-03/1/{n}" for n in (7, 8, 9, 10)]
+        before = {f: (f.read_bytes(), f.stat().st_ino) for f in self.root.rglob("*") if f.is_file()}
+        files, r = self.in_place(*pages)
+        self.assertEqual(files, [])
+        self.assertIn("2 scans are read in place", r.stderr)
+        _, staged = self.stage_push(*pages, extra=["--skip-truncated"])
+        self.assertEqual((r.returncode, r.stdout), (staged.returncode, staged.stdout))
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("pushed keep/nbu_gage/sn1/1890-05-03/1/7.jp2", r.stdout)
+        self.assertIn("missing nbu_gage/sn1/1890-05-03/1/9", r.stdout)
+        self.assertIn("truncated nbu_gage/sn1/1890-05-03/1/10", r.stdout)
+        self.assertEqual(before, {f: (f.read_bytes(), f.stat().st_ino)
+                                  for f in self.root.rglob("*") if f.is_file()})
+
+    def test_in_place_stages_what_the_boinc_host_cannot_read_there(self):
+        # A batch the cold mover moved is a link into the other root: read in place only when that
+        # root is named too. A Penn State page is always staged.
+        cold = self.tmp / "cold"
+        self.scan("dlc_cold/sn1/1890-05-03/1/7", "jp2", cache_set="buffer")
+        self.scan("dlc_here/sn1/1890-05-03/1/7", "jp2", cache_set="buffer")
+        self.scan("psu_ada/sn1/1890-05-03/1/7", "jp2")
+        (cold / "buffer").mkdir(parents=True)
+        (self.root / "buffer/dlc_cold").rename(cold / "buffer/dlc_cold")
+        (self.root / "buffer/dlc_cold").symlink_to(cold / "buffer/dlc_cold")
+        pages = [f"{batch}/sn1/1890-05-03/1/7" for batch in ("dlc_cold", "dlc_here", "psu_ada")]
+
+        def names(batch):
+            return [f"keep/{batch}/sn1/1890-05-03/1/7.jp2{end}" for end in ("", ".json")]
+        files, r = self.in_place(*pages, roots=[self.root, cold])
+        self.assertEqual((r.returncode, files), (0, names("psu_ada")), r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [f"pushed {names(b)[0]}" for b in ("dlc_cold", "dlc_here", "psu_ada")])
+        # What a missing directory holds is not known, so every page is staged.
+        files, r = self.in_place(*pages, roots=[self.root, self.tmp / "gone"])
+        self.assertEqual((r.returncode, files), (0, sorted(sum(map(names, ("dlc_cold", "dlc_here", "psu_ada")), []))))
+        self.assertIn("is not there", r.stderr)
+        # A link elsewhere, and a page whose link leads to another page, are staged as well.
+        other = self.root / "keep/dlc_link"
+        other.symlink_to(cold / "buffer/dlc_cold")
+        files, r = self.in_place("dlc_link/sn1/1890-05-03/1/7", roots=[self.root, cold])
+        self.assertIn(names("dlc_link")[0], files, r.stderr)
+
+    def test_in_place_stages_a_page_with_a_staged_copy_or_a_second_original(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        self.scan(page, "jp2", data=b"new scan")
+        stage = self.tmp / "stage"
+        # The export reads a staged copy first, so an older one is replaced.
+        (stage / name).parent.mkdir(parents=True)
+        (stage / name).write_bytes(b"old scan")
+        (stage / f"{name}.json").write_text("{}")
+        _, r = self.in_place(page)
+        self.assertEqual((r.returncode, (stage / name).read_bytes()), (0, b"new scan"), r.stderr)
+        self.assertEqual((stage / f"{name}.json").read_bytes(), (self.root / f"{name}.json").read_bytes())
+        shutil.rmtree(stage / "keep")
+        self.assertEqual(self.in_place(page)[0], [])
+        cold = self.tmp / "cold"
+        (cold / "buffer" / page).parent.mkdir(parents=True)
+        (cold / f"buffer/{page}.jp2").write_bytes(b"other scan")
+        files, r = self.in_place(page, roots=[self.root, cold])
+        self.assertEqual((files, (stage / name).read_bytes()), ([name, name + ".json"], b"new scan"), r.stderr)
+
+    def test_in_place_looks_for_a_staged_copy_without_following_links(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2")
+        outside, stage = self.tmp / "outside", self.tmp / "stage"
+        there = outside / "sn1/1890-05-03/1/7.jp2.json"
+        there.parent.mkdir(parents=True)
+        there.write_bytes(b"not staged")
+        (stage / "keep").mkdir(parents=True)
+        (stage / "keep/dlc_a").symlink_to(outside)
+        _, r = self.in_place(page)
+        self.assertEqual((r.returncode, there.read_bytes()), (0, b"not staged"), r.stderr)
+        self.assertEqual([p.name for p in there.parent.iterdir()], ["7.jp2.json"])
+        # Looking makes no directory either.
+        (stage / "keep/dlc_a").unlink()
+        _, r = self.in_place(page)
+        self.assertEqual((r.returncode, list((stage / "keep").iterdir())), (0, []), r.stderr)
+
+    def test_in_place_stages_a_page_that_another_run_was_staging(self):
+        # The other run holds the lock and has not named its older copy yet when this push looks.
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2", data=b"new scan")
+        self.scan("dlc_a/sn1/1890-05-03/1/8", "jp2")
+        stage = self.tmp / "stage"
+        stage.mkdir()
+        staged = stage / f"keep/{page}.jp2"
+        with open(stage / ".stage-scans.lock", "w") as held, \
+                concurrent.futures.ThreadPoolExecutor(1) as pool:
+            fcntl.lockf(held, fcntl.LOCK_EX)
+            push = pool.submit(self.in_place, page, "dlc_a/sn1/1890-05-03/1/8")
+            time.sleep(1.5)
+            self.assertFalse(push.done(), "the push went on while the stage was locked")
+            staged.parent.mkdir(parents=True)
+            staged.write_bytes(b"old scan")
+            Path(f"{staged}.json").write_text("{}")
+            fcntl.lockf(held, fcntl.LOCK_UN)
+            files, r = push.result(timeout=60)
+        self.assertEqual((r.returncode, files), (0, [f"keep/{page}.jp2", f"keep/{page}.jp2.json"]), r.stderr)
+        self.assertEqual(staged.read_bytes(), b"new scan")
+        self.assertEqual(Path(f"{staged}.json").read_bytes(), (self.root / f"keep/{page}.jp2.json").read_bytes())
+
+    def test_in_place_stages_a_page_whose_second_sidecar_differs(self):
+        # The same scan under two names, each with a sidecar of its own: the export refuses the two.
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        self.scan(page, "jp2", data=b"scan")
+        cold = self.tmp / "cold"
+        second = cold / f"buffer/{page}.jp2"
+        second.parent.mkdir(parents=True)
+        os.link(self.root / name, second)
+        Path(f"{second}.json").write_text('{"other": 1}')
+        files, r = self.in_place(page, roots=[self.root, cold])
+        self.assertEqual((r.returncode, files), (0, [name, name + ".json"]), r.stderr)
+
+    def test_in_place_keeps_the_size_limits_of_staging(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        for over, size in ((name, (64 << 20) + 1), (name + ".json", (64 << 10) + 1)):
+            with self.subTest(over=over):
+                self.scan(page, "jp2", data=b"scan")
+                shutil.rmtree(self.tmp / "stage", ignore_errors=True)
+                os.truncate(self.root / over, size)
+                files, r = self.in_place(page)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertNotIn("pushed", r.stdout)
+                self.assertNotIn(over, files)
+
+    def test_in_place_still_prunes_when_nothing_is_staged(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2")
+        stage = self.tmp / "stage"
+        old = stage / "keep/dlc_old/sn1/1890-05-03/1/1.jp2"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"old")
+        long_ago = time.time() - 30 * 86400
+        os.utime(old, (long_ago, long_ago))
+        files, r = self.in_place(page)
+        self.assertEqual((r.returncode, files), (0, []), r.stderr)
+        self.assertIn("pruned 1", r.stderr)
+        # A recent prune is enough.
+        _, r = self.in_place(page)
+        self.assertNotIn("pruned", r.stderr)
+
+    def test_in_place_needs_a_stage_and_absolute_directories(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        page = "nbu_gage/sn1/1890-05-03/1/7"
+        for root in ("scans", "/", "/a/../b", "/a b"):
+            with self.subTest(root=root):
+                files, r = self.in_place(page, roots=[root])
+                self.assertEqual((r.returncode, r.stdout, files), (1, "", []))
+        r = self.run_push(page, extra=["--to-onprem", "--onprem-step-arg", "true", "--in-place", str(self.root)])
+        self.assertIn("--in-place goes with --onprem-stage", r.stderr)
+
     def test_onprem_stage_copies_the_scans_here_and_sends_nothing(self):
         # The staging tree is a directory on this machine: no tar, no step command, no Azure.
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", cache_set="buffer", data=b"buffer scan")
@@ -176,7 +346,7 @@ class PushKeepPage(unittest.TestCase):
         self.assertEqual(staged.read_bytes(), b"scan")
         self.assertGreater(staged.stat().st_mtime, time.time() - 600)
 
-    def test_onprem_stage_prunes_old_staged_files_once_an_hour(self):
+    def test_onprem_stage_prunes_old_staged_files_when_no_prune_is_recent(self):
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
         stage = self.tmp / "stage"
         stale = stage / "keep/nbu_gage/sn1/1880-01-01/1/1.jp2"
@@ -192,12 +362,110 @@ class PushKeepPage(unittest.TestCase):
         self.assertFalse(stale.parent.parent.exists(), "the emptied directories go too")
         self.assertTrue(fresh.exists())
         self.assertTrue((stage / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2").exists())
-        # Within the hour the walk is not repeated.
+        # Within 6 hours the walk is not repeated.
+        os.utime(stage / ".stage-scans.pruned", (time.time() - 5 * 3600,) * 2)
         os.utime(fresh, (time.time() - 5 * 86400,) * 2)
         stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("pruned 0", r.stderr)
         self.assertTrue(fresh.exists())
+        # Past them, with no other prune since, a push does it.
+        os.utime(stage / ".stage-scans.pruned", (time.time() - 7 * 3600,) * 2)
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pruned 1", r.stderr)
+        self.assertFalse(fresh.exists())
+
+    def prune_only(self, stage, *extra):
+        return subprocess.run([sys.executable, str(STAGE_SCANS), "--stage", str(stage), "--prune-only", *extra],
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+
+    def test_prune_only_deletes_old_files_and_empty_directories(self):
+        stage = self.tmp / "stage"
+        old = [stage / "keep/nbu_a/sn1/1880-01-01/1/1.jp2", stage / "keep/nbu_b/sn1/1880-01-01/1/1.jp2",
+               stage / "keep/loose.jp2", stage / "manifests/old.txt"]
+        kept = [stage / "keep/nbu_b/sn1/1880-01-01/1/2.jp2", stage / "scan-confirmed/x"]
+        outside = self.tmp / "outside.jp2"
+        for f in (*old, *kept, outside):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"x")
+            os.utime(f, (time.time() - (3 if f == kept[0] else 5) * 86400,) * 2)
+        (stage / "keep/linked").symlink_to(self.tmp / "elsewhere")
+        (self.tmp / "elsewhere").mkdir()
+        os.link(outside, self.tmp / "elsewhere/old.jp2")
+        r = self.prune_only(stage)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pruned 4", r.stderr)
+        self.assertEqual([f for f in old if f.exists()], [])
+        self.assertTrue(all(f.exists() for f in kept))
+        self.assertFalse((stage / "keep/nbu_a").exists())
+        self.assertTrue((stage / "keep").is_dir())
+        self.assertTrue((self.tmp / "elsewhere/old.jp2").exists(), "a symbolic link is not followed")
+        self.assertLess(time.time() - (stage / ".stage-scans.pruned").stat().st_mtime, 600)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads and deletes in any directory")
+    def test_prune_only_goes_on_past_a_failure_and_reports_it(self):
+        stage = self.tmp / "stage"
+        old = [stage / f"keep/nbu_{b}/1.jp2" for b in ("a/sn1", "b/sn0", "b/sn1", "b/sn2", "c/sn1")]
+        for f in old:
+            f.parent.mkdir(parents=True)
+            f.write_bytes(b"x")
+            os.utime(f, (time.time() - 5 * 86400,) * 2)
+        old[2].parent.chmod(0o555)  # its file cannot be deleted
+        self.addCleanup(old[2].parent.chmod, 0o755)
+        r = self.prune_only(stage)
+        self.assertEqual(r.returncode, 1)
+        # The count holds the files deleted before the failure and after it, in the same batch too.
+        self.assertIn("pruned 4", r.stderr)
+        self.assertIn("warning: the prune failed at 1 places", r.stderr)
+        self.assertEqual([f.exists() for f in old], [False, False, True, False, False])
+        self.assertFalse((stage / ".stage-scans.pruned").exists())
+
+    def test_prune_only_takes_the_lock_for_one_line_box_page_at_a_time(self):
+        stage = self.tmp / "stage"
+        for page in range(3):
+            f = stage / f"line-boxes/ghn/p{page}/boxes.jsonl"
+            f.parent.mkdir(parents=True)
+            f.write_bytes(b"x")
+            os.utime(f, (time.time() - (5 if page else 3) * 86400,) * 2)
+        spec = importlib.util.spec_from_file_location("stage_scans", STAGE_SCANS)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        seen = []
+
+        @contextlib.contextmanager
+        def locked():
+            before = {p.name for p in (stage / "line-boxes/ghn").iterdir()}
+            yield
+            seen.append(len(before - {p.name for p in (stage / "line-boxes/ghn").iterdir()}))
+
+        self.assertEqual(module.Stage(str(stage)).prune(time.time(), locked), (2, True))
+        self.assertEqual(sorted(seen), [0, 0, 1, 1])
+        self.assertTrue((stage / "line-boxes/ghn/p0/boxes.jsonl").exists())
+
+    def test_prune_only_waits_for_the_lock(self):
+        stage = self.tmp / "stage"
+        old = stage / "keep/nbu_a/sn1/1880-01-01/1/1.jp2"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"x")
+        os.utime(old, (time.time() - 5 * 86400,) * 2)
+        with open(stage / ".stage-scans.lock", "w") as held:
+            fcntl.lockf(held, fcntl.LOCK_EX)
+            run = subprocess.Popen([sys.executable, str(STAGE_SCANS), "--stage", str(stage), "--prune-only"],
+                                   stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run.wait(1)
+            self.assertTrue(old.exists())
+            fcntl.lockf(held, fcntl.LOCK_UN)
+            self.assertIn("pruned 1", run.communicate(timeout=60)[1])
+        self.assertEqual(run.returncode, 0)
+        self.assertFalse(old.exists())
+
+    def test_prune_only_and_no_prune_exclude_each_other(self):
+        (self.tmp / "stage").mkdir()
+        r = self.prune_only(self.tmp / "stage", "--no-prune")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exclude each other", r.stderr)
 
     def test_onprem_stage_fails_when_a_scan_cannot_be_staged(self):
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")

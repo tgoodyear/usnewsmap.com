@@ -25,8 +25,8 @@ pub struct ExportArgs {
     batch: Option<String>,
     /// With --claims, in place of --batch: a text file of `<page key> <base batch>` lines, one
     /// for each page in --pages and no other (#2387). One run then takes queue-fed pages from
-    /// many base batches, with one ledger read under the `ocr-sync` lock for all of them. Each
-    /// page's claim must name the batch given here.
+    /// many base batches, with one ledger read for all of them. The run doesn't take the
+    /// `ocr-sync` lock. Each page's claim must name the batch given here.
     #[arg(long, requires = "claims", conflicts_with_all = ["batch", "line_read"])]
     page_batches: Option<PathBuf>,
     #[arg(long)]
@@ -321,6 +321,10 @@ pub struct SubmitArgs {
     /// to it, so an older worker never gets one. Required for a line job, unused otherwise.
     #[arg(long)]
     app_version_num: Option<u32>,
+    /// The usnm_ocr version for any other page: the one its plan's bundles are pinned to, so a
+    /// newer released worker never gets a page that goes alone.
+    #[arg(long, conflicts_with = "app_version_num")]
+    page_app_version_num: Option<u32>,
     /// A line job, a controller-side retry's child (#1938, with --trust) or a `usnm_ocr_native`
     /// unit (required there): send it to this one host (`--target_host`), one calibrated on that
     /// worker. Needs `<enable_assignment>1</enable_assignment>`.
@@ -339,6 +343,10 @@ pub struct SubmitArgs {
     /// deprecated): a native unit is pinned to the newest of them that packages its build.
     #[arg(long, value_delimiter = ',')]
     native_versions: Vec<u32>,
+    /// If the server's checks refuse the job for a reason that lasts, settle it as failed
+    /// instead of keeping it reserved (docs/boinc/server/job-gate.md).
+    #[arg(long, conflicts_with = "target_host")]
+    give_up_refused: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -359,14 +367,16 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         state_file,
         cosmos,
         app_version_num,
+        page_app_version_num,
         target_host,
         app,
         trust,
         native_versions,
+        give_up_refused,
     } = args;
     if app == SubmitApp::UsnmOcrNative {
         anyhow::ensure!(
-            app_version_num.is_none(),
+            app_version_num.is_none() && page_app_version_num.is_none(),
             "a usnm_ocr_native unit takes no --app-version-num: it is pinned to its build's version"
         );
     }
@@ -465,9 +475,11 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         .await?;
         return Ok(());
     }
-    let pin = match crate::load(&root, &job)?.job.lines {
-        Some(_) => app_version_num,
-        None => None,
+    let pinned = crate::load(&root, &job)?.job;
+    let pin = if pinned.lines.is_some() || crate::is_psu(&pinned) {
+        app_version_num
+    } else {
+        page_app_version_num
     };
     crate::submit::submit_placed(
         &root,
@@ -479,6 +491,9 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         target_host,
     )
     .await?;
+    if give_up_refused {
+        crate::gate::give_up(&root, &project, &job)?;
+    }
     Ok(())
 }
 
@@ -1021,6 +1036,54 @@ pub fn line_stage_ghn(args: LineStageGhnArgs) -> anyhow::Result<()> {
         &select,
         &args.images,
         &args.line_boxes,
+        &args.manifest_name,
+        &args.out,
+    )?;
+    println!("HANDOFF_BATCH={}", staged.batch);
+    println!("HANDOFF_MANIFEST={}", staged.manifest);
+    println!("HANDOFF_PAGES={}", staged.pages.join(","));
+    println!("HANDOFF_SCANS={}", staged.scans.join(","));
+    Ok(())
+}
+
+#[derive(Args)]
+pub struct PsuStageArgs {
+    /// The scan catalog of the batch's newest version (`catalog/psu_<batch>_ver<NN>.jsonl`,
+    /// #1592). There is one file per version, and the others are not looked at.
+    #[arg(long)]
+    catalog: PathBuf,
+    /// The pages to stage, one `doc_id` per line: 1 to 100, of one batch.
+    #[arg(long)]
+    select: PathBuf,
+    /// The scan store: each page's `image_path` is under it.
+    #[arg(long)]
+    scans: PathBuf,
+    /// The pages' language, a MARC code.
+    #[arg(long, default_value = "eng")]
+    language: String,
+    /// The prefetch manifest's directory name under `manifests/`.
+    #[arg(long)]
+    manifest_name: String,
+    /// A new directory for the staging tree.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+/// Writes a Penn State export's staging tree and prints the hand-off export's inputs as
+/// `NAME=value` lines.
+pub fn psu_stage(args: PsuStageArgs) -> anyhow::Result<()> {
+    let pages = crate::psu::read_catalog(&args.catalog)?;
+    let select = String::from_utf8(crate::read(&args.select, 64 * 1024)?)?
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let staged = crate::psu::stage(
+        &pages,
+        &select,
+        &args.scans,
+        &args.language,
         &args.manifest_name,
         &args.out,
     )?;

@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use axum::extract::{MatchedPath, Request, State};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
 use opentelemetry::metrics::{Counter, Histogram, Meter, ObservableGauge};
@@ -68,6 +69,9 @@ pub struct Metrics {
     /// Valid page views from the web app, by `outcome` (forwarded, bot,
     /// opted_out, other_origin, dropped, off).
     beacons: Counter<u64>,
+    /// Results given to requests whose address came from the site's agent
+    /// tags (`via=agent-tag`), by `endpoint` (aggregate, hits).
+    agent_tag: Counter<u64>,
     /// Time a preview screenshot waited for a render slot, by `background`
     /// (warm-up or visitor) and `behind_warmup`.
     preview_slot_wait: Histogram<f64>,
@@ -137,6 +141,13 @@ impl Metrics {
                 .with_description(
                     "Valid page views from the web app, by outcome (forwarded, bot, opted_out, \
                      other_origin, dropped, off)",
+                )
+                .build(),
+            agent_tag: meter
+                .u64_counter("api.agent_tag_requests")
+                .with_description(
+                    "Results given to requests from the site's agent tags, by endpoint \
+                     (aggregate, hits)",
                 )
                 .build(),
             preview_slot_wait: meter
@@ -252,6 +263,15 @@ impl Metrics {
 
     pub(crate) fn beacon(&self, outcome: &'static str) {
         self.beacons.add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
+    /// Count a result given to a request from the site's agent tags. A search
+    /// still computing (`202`) doesn't count: the client asks again.
+    pub(crate) fn agent_tag(&self, endpoint: &'static str, status: StatusCode) {
+        if status == StatusCode::OK {
+            self.agent_tag
+                .add(1, &[KeyValue::new("endpoint", endpoint)]);
+        }
     }
 
     pub(crate) fn reload(&self, outcome: &'static str) {

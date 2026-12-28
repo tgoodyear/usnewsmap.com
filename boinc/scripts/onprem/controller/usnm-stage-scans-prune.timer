@@ -1,0 +1,10 @@
+[Unit]
+Description=Prune the BOINC hand-off's staged scans every hour
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=1h
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target

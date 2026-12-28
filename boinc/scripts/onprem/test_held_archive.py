@@ -49,6 +49,39 @@ left = Path(os.environ["FAKE_LEFT"])
 n = int(left.read_text())
 if os.environ.get("FAKE_DISPATCH_FAILS") and "--apply" in args:
     sys.exit(1)
+if "--pre-copy" in args or "--finish" in args:
+    # --short-pause: both run with the controller ticking.
+    mode = "pre-copy" if "--pre-copy" in args else "finish"
+    log.open("a").write("%s: timer %s\n" % (mode, Path(os.environ["FAKE_TIMER"]).read_text().strip()))
+    if mode == "pre-copy":
+        import time
+        # "beside N" sleeps only in a pre-copy that follows a dispatch: the one beside a bridge step.
+        beside, _, secs = os.environ.get("FAKE_PRE_COPY_SLEEP", "0").rpartition(" ")
+        try:
+            if not beside or "--apply" in log.read_text():
+                if beside:
+                    log.open("a").write("beside a bridge step\n")
+                time.sleep(float(secs))
+        except KeyboardInterrupt:
+            time.sleep(float(os.environ.get("FAKE_PRE_COPY_CLEANUP", "0")))  # a second signal would end this
+            if os.environ.get("FAKE_PRE_COPY_ENDS"):
+                log.open("a").write("pre-copy stopped\n")
+            raise
+        if os.environ.get("FAKE_PRE_COPY_ENDS"):
+            log.open("a").write("pre-copy ended\n")
+        if os.environ.get("FAKE_PRE_COPY_STOPS"):
+            Path(os.environ["FAKE_TIMER"]).write_text("inactive\n")  # by an operator, meanwhile
+        if os.environ.get("FAKE_PRE_COPY_FAILS"):
+            sys.exit(1)
+        print(json.dumps({"event": "boinc_archive_pre_copy", "copied": 5}))
+        sys.exit(0)
+    if os.environ.get("FAKE_FINISH_FAILS"):
+        sys.exit(1)
+    batch = sorted((archive / "batches").iterdir())[-1]
+    receipt = {**json.loads((batch / "dispatch-drained.json").read_text()), "complete": True}
+    (batch / "receipts/dispatch.json").write_text(json.dumps(receipt))
+    print(json.dumps({"event": "boinc_archive_dispatch", "apply": True, **receipt}))
+    sys.exit(0)
 if "--apply" not in args:
     if os.environ.get("FAKE_DRY_PROBE"):
         # What a plan's tick would see while the dry run reads (--skip-if-idle).
@@ -90,7 +123,11 @@ if os.environ.get("FAKE_SECS_PER_PAGE"):
     time.sleep(pages * float(os.environ["FAKE_SECS_PER_PAGE"]))
 receipt = {"step": "dispatch", "batch": name, "complete": True, "pages": pages,
            "manifest_sha256": hashlib.sha256(manifest).hexdigest()}
-(batch / "receipts/dispatch.json").write_text(json.dumps(receipt))
+if "--short-pause" in args:
+    receipt.update(complete=False, drained=True)
+    (batch / "dispatch-drained.json").write_text(json.dumps(receipt))
+else:
+    (batch / "receipts/dispatch.json").write_text(json.dumps(receipt))
 print(json.dumps({"event": "boinc_archive_dispatch", "apply": True, **receipt}))
 '''
 
@@ -354,10 +391,283 @@ class HeldArchive(unittest.TestCase):
                          ["dispatch sees: archive lock held, gap file absent"] * 2)
         self.assertEqual([line for line in log if line.startswith("step ")],
                          [f"step -- --env prod --target archive --step bridge --var ARCHIVE_BATCH={n} "
-                          "--var ARCHIVE_SLICE_SECS=20 --wait-mins 1" for n in ("0001", "0002")])
+                          "--var ARCHIVE_SLICE_SECS=60 --wait-mins 1" for n in ("0001", "0002")])
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
         self.assertFalse((self.root / "lock.gap").exists())
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def short_order(self):
+        """order(), with the pre-copies and the finishes of --short-pause."""
+        names = {f"systemctl stop {self.TIMER}": "pause", f"systemctl start {self.TIMER}": "resume"}
+        found = []
+        for line in self.log():
+            if line in names:
+                found.append(names[line])
+            elif line.startswith("step "):
+                found.append("bridge")
+            elif line.startswith("tool dispatch"):
+                found += [mode for mode in ("pre-copy", "finish", "apply") if f"--{mode}" in line.split()]
+        return found
+
+    def test_short_pause_copies_before_the_pause_and_finishes_after_it(self):
+        done = self.run_archive("--alongside", "--short-pause", "--max-batches", "2", "--pages", "7")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume", "finish", "bridge"] * 2)
+        log = self.log()
+        self.assertEqual([line for line in log if line.startswith(("pre-copy: ", "finish: "))],
+                         ["pre-copy: timer active", "finish: timer active"] * 2)
+        for line in log:
+            if "--pre-copy" in line or "--apply" in line:
+                # The pre-copy plans what the dispatch will.
+                self.assertIn("--include-held --min-age-hours 1 --pages 7", line)
+            self.assertEqual("--short-pause" in line, "--apply" in line, line)
+        summary = self.summary(done)
+        self.assertEqual((summary["batches"], summary["pages"]), (["0001", "0002"], 10))
+
+    def test_include_failed_reaches_every_dispatch_call_and_is_off_by_default(self):
+        args = ("--skip-if-idle", "--max-batches", "1", "--pages", "7")
+        for extra, wanted in (((), None), (("--include-failed",), "168"),
+                              (("--include-failed", "--failed-min-age-hours", "48"), "48")):
+            with self.subTest(extra=extra):
+                (self.root / "left").write_text("5")
+                (self.root / "log").write_text("")
+                done = self.run_archive(*args, *extra)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                calls = [line for line in self.log() if line.startswith("tool dispatch") and "--finish" not in line]
+                self.assertTrue([line for line in calls if "--apply" in line])
+                self.assertTrue([line for line in calls if "--apply" not in line])
+                for line in calls:
+                    self.assertIn("--include-held --min-age-hours 1 --pages 7", line)
+                    if wanted is None:
+                        self.assertNotIn("failed", line)
+                    else:
+                        self.assertIn(f"--include-failed --failed-min-age-hours {wanted}", line)
+
+    def test_include_failed_is_refused_beside_a_running_controller_or_with_a_bad_age(self):
+        (self.root / "log").write_text("")
+        for extra, message in ((("--include-failed", "--alongside"), "does not go with --alongside"),
+                               (("--include-failed", "--failed-min-age-hours", "week"), "are numbers"),
+                               (("--include-failed", "--failed-min-age-hours", "-1"), "are numbers")):
+            with self.subTest(extra=extra):
+                done = self.run_archive(*extra)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(message, done.stderr)
+                self.assertEqual(self.log(), [])
+
+    def test_alongside_leaves_an_unfinished_batch_of_failed_pages_to_a_paused_run(self):
+        batch = self.root / "archive/batches/0001"
+        (batch / "receipts").mkdir(parents=True)
+        (batch / "manifest.json").write_text(json.dumps({"pages": [{"page": "a"}, {"page": "b", "failed": True}]}))
+        for dispatched in (False, True):
+            with self.subTest(dispatched=dispatched):
+                if dispatched:
+                    (batch / "receipts/dispatch.json").write_text("{}")
+                (self.root / "log").write_text("")
+                done = self.run_archive("--alongside")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("batch 0001 has failed pages and is not finished", done.stderr)
+                self.assertEqual(self.order(), [])
+        (batch / "receipts/bridge.json").write_text("{}")
+        done = self.run_archive("--alongside", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_no_tick_runs_before_an_unfinished_batch_of_failed_pages(self):
+        batch = self.root / "archive/batches/0001"
+        batch.mkdir(parents=True)
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                shutil.rmtree(batch / "receipts", ignore_errors=True)
+                (batch / "manifest.json").write_text(json.dumps({"pages": [{"page": "a", "failed": failed}]}))
+                (self.root / "log").write_text("")
+                self.run_archive("--max-batches", "1", "--pre-batch-tick")
+                log = self.log()
+                self.assertTrue([line for line in log if line.startswith("tool ") and "--apply" in line], log)
+                self.assertEqual(self.TICK in log, not failed, log)
+
+    def test_the_budget_does_not_skip_an_unfinished_batch_of_failed_pages(self):
+        batch = self.root / "archive/batches/0001"
+        batch.mkdir(parents=True)
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                shutil.rmtree(batch / "receipts", ignore_errors=True)
+                (batch / "manifest.json").write_text(json.dumps({"pages": [{"page": "a", "failed": failed}]}))
+                (self.root / "log").write_text("")
+                done = self.run_archive("--max-batches", "1", "--max-minutes", "1", "--batch-mins", "10")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                applied = [line for line in self.log() if line.startswith("tool ") and "--apply" in line]
+                self.assertEqual(len(applied), int(failed), self.log())
+                self.assertEqual(any("--step bridge" in line for line in self.log()), failed)
+
+    def test_short_pause_goes_on_without_a_pre_copy_that_fails(self):
+        done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1", FAKE_PRE_COPY_FAILS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("warning: the pre-copy failed (status 1", done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume", "finish", "bridge"])
+        self.assertEqual(self.summary(done)["batches"], ["0001"])
+
+    def test_short_pause_a_pre_copy_leaves_the_batch_its_time(self):
+        # Five minutes in all, two of them a batch's: the pre-copy may take the three left, less the
+        # 75 s kept for stopping it. The fake timeout says what it was given and answers as when that has run out.
+        timeout = self.root / "bin/timeout"
+        timeout.write_text('#!/bin/sh\necho "timeout $1 $2 $3" >> "$FAKE_LOG"\nexit 124\n')
+        timeout.chmod(0o755)
+        done = self.run_archive("--alongside", "--short-pause", "--max-minutes", "5", "--batch-mins", "2",
+                                "--wait-mins", "60", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("warning: the pre-copy failed (status 124", done.stderr)
+        [limit] = [int(line.split()[-1]) for line in self.log() if line.startswith("timeout -k 60 ")]
+        self.assertTrue(85 <= limit <= 105, limit)
+        self.assertEqual(self.short_order(), ["pause", "apply", "resume", "finish", "bridge"])
+
+    def test_short_pause_no_pre_copy_without_time_to_stop_it(self):
+        # One minute is left beside the batch's four, less than stopping a pre-copy may take.
+        done = self.run_archive("--alongside", "--short-pause", "--max-minutes", "5", "--batch-mins", "4",
+                                "--wait-mins", "60", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pause", "apply", "resume", "finish", "bridge"])
+
+    def test_short_pause_an_operators_stop_in_the_pre_copy_ends_the_run(self):
+        done = self.run_archive("--alongside", "--short-pause", FAKE_PRE_COPY_STOPS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy"])
+        self.assertTrue(self.summary(done)["operator_paused"])
+        self.assertEqual((self.root / "timer").read_text().strip(), "inactive")
+
+    def test_short_pause_a_failed_finish_is_done_first_by_the_next_run(self):
+        done = self.run_archive("--alongside", "--short-pause", FAKE_FINISH_FAILS="1")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("batch 0001's closing checks failed", done.stderr)
+        # Nothing is bridged without a receipt, and the controller runs.
+        self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume", "finish"])
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+        for flags in ((), ("--short-pause",)):
+            # Still failing, whether or not the flag is still set: nothing is paused.
+            (self.root / "log").write_text("")
+            done = self.run_archive("--alongside", *flags, FAKE_FINISH_FAILS="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertEqual(self.short_order(), ["finish"])
+        (self.root / "log").write_text("")
+        done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(),
+                         ["finish", "bridge", "pre-copy", "pause", "apply", "resume", "finish", "bridge"])
+        self.assertEqual(self.summary(done)["batches"], ["0002"])
+
+    def test_short_pause_does_not_copy_ahead_of_a_batch_to_resume(self):
+        batch = self.root / "archive/batches/0001"
+        (batch / "receipts").mkdir(parents=True)
+        (batch / "manifest.json").write_text("{}")
+        done = self.run_archive("--alongside", "--short-pause", "--max-batches", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pause", "apply", "resume", "finish", "bridge"])
+
+    def test_short_pause_a_stop_reaches_the_pre_copy(self):
+        done = self.stop_during("pre-copy: ", FAKE_PRE_COPY_SLEEP="30")
+        self.assertEqual(done, 143)
+        self.assertEqual(self.short_order(), ["pre-copy"])
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def stop_during(self, said, *extra, **env):
+        root = self.root
+        run = subprocess.Popen(
+            ["bash", str(SCRIPT), "--config", str(root / "config.json"), "--state-dir", str(root / "state"),
+             "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--wait-mins", "1",
+             "--alongside", "--short-pause", *extra],
+            env={**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}", "FAKE_LOG": str(root / "log"),
+                 "FAKE_TIMER": str(root / "timer"), "FAKE_LEFT": str(root / "left"),
+                 "USNM_HELD_ARCHIVE_LOCK": str(root / "lock"), "USNM_HELD_ARCHIVE_TICK_LOCK": str(root / "tick"), **env},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(run.kill)
+        until = time.time() + 20
+        while time.time() < until and not ((root / "log").exists() and any(l.startswith(said) for l in self.log())):
+            time.sleep(0.1)
+        run.send_signal(signal.SIGTERM)
+        return run.wait(timeout=15)
+
+    def test_copy_beside_bridge_copies_the_next_batch_while_the_bridge_step_runs(self):
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "2",
+                                "--pages", "7", FAKE_BRIDGE_SLEEP="2")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        order = self.short_order()
+        # Beside each bridge step, in either order as they start together, and again before the pause.
+        beside = ["bridge", "pre-copy"]
+        self.assertEqual(order[:5] + sorted(order[5:7]) + order[7:12] + sorted(order[12:]),
+                         (["pre-copy", "pause", "apply", "resume", "finish"] + beside) * 2)
+        self.assertEqual([line for line in self.log() if line.startswith("pre-copy: ")], ["pre-copy: timer active"] * 4)
+        self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+
+    def test_copy_beside_bridge_is_waited_for_before_the_next_pre_copy(self):
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "2",
+                                FAKE_PRE_COPY_SLEEP="1", FAKE_PRE_COPY_ENDS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        copies = [line for line in self.log() if line.startswith("pre-copy")]
+        self.assertEqual(copies, ["pre-copy: timer active", "pre-copy ended"] * 4)
+
+    def test_copy_beside_bridge_asks_for_the_next_batchs_size(self):
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "1",
+                                "--pages", "400", "--max-pause-mins", "20")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        asked = [line.split("--pages ")[1].split()[0] for line in self.log() if "--pre-copy" in line]
+        [size] = [json.loads(line) for line in done.stdout.splitlines() if "boinc_held_archive_batch_size" in line]
+        self.assertEqual(asked, ["100", str(size["next_pages"])])
+        self.assertNotEqual(size["next_pages"], 100)
+
+    def test_copy_beside_bridge_that_fails_is_a_warning(self):
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "1",
+                                FAKE_PRE_COPY_FAILS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr.count("warning: the pre-copy failed (status 1"), 2)
+        self.assertEqual(self.summary(done)["batches"], ["0001"])
+
+    def test_copy_beside_bridge_ends_with_a_bridge_step_that_fails(self):
+        started = time.monotonic()
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", FAKE_BRIDGE_FAILS="1",
+                                FAKE_BRIDGE_SLEEP="2", FAKE_PRE_COPY_SLEEP="beside 60", FAKE_PRE_COPY_ENDS="1")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertLess(time.monotonic() - started, 40)
+        self.assertIn("batch 0001's bridge step failed", done.stderr)
+        # The one before the pause ended by itself, the one beside the bridge step was ended.
+        self.assertEqual([line for line in self.log() if line.startswith("pre-copy")],
+                         ["pre-copy: timer active", "pre-copy ended", "pre-copy: timer active", "pre-copy stopped"])
+
+    def test_copy_beside_bridge_a_stop_reaches_both(self):
+        done = self.stop_during("beside a bridge step", "--copy-beside-bridge", FAKE_BRIDGE_SLEEP="30",
+                                FAKE_PRE_COPY_SLEEP="beside 30", FAKE_PRE_COPY_ENDS="1")
+        self.assertEqual(done, 143)
+        self.assertEqual(self.log()[-1], "pre-copy stopped")
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def test_copy_beside_bridge_a_stop_leaves_the_copy_time_to_close(self):
+        done = self.stop_during("beside a bridge step", "--copy-beside-bridge", FAKE_BRIDGE_SLEEP="30",
+                                FAKE_PRE_COPY_SLEEP="beside 30", FAKE_PRE_COPY_ENDS="1", FAKE_PRE_COPY_CLEANUP="3")
+        self.assertEqual(done, 143)
+        self.assertEqual(self.log().count("pre-copy stopped"), 1)
+
+    def test_copy_beside_bridge_is_cut_short_to_keep_the_next_batchs_place(self):
+        # 85 s are left. The 75 s reserve and the 4 s and more of a batch end the wait before the copy's own limit does.
+        done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "2",
+                                "--max-minutes", "2", "--batch-mins", "0", SECONDS="35", FAKE_PRE_COPY_SLEEP="beside 60",
+                                FAKE_PRE_COPY_ENDS="1", FAKE_BRIDGE_SLEEP="4")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+        self.assertIn("was ended to leave time for the next batch", done.stderr)
+
+    def test_copy_beside_bridge_is_refused_without_short_pause(self):
+        done = self.run_archive("--alongside", "--copy-beside-bridge")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--copy-beside-bridge needs --short-pause", done.stderr)
+
+    def test_without_short_pause_the_tool_gets_todays_options(self):
+        done = self.run_archive("--alongside", "--max-batches", "2")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pause", "apply", "resume", "bridge"] * 2)
+        self.assertFalse(any("--short-pause" in line for line in self.log()))
+
+    def test_short_pause_is_refused_without_alongside(self):
+        done = self.run_archive("--short-pause")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--short-pause needs --alongside", done.stderr)
+        self.assertFalse((self.root / "log").exists())
 
     def test_alongside_bridges_an_earlier_batch_before_it_pauses(self):
         tick = str(self.root / "tick")
@@ -520,6 +830,83 @@ class HeldArchive(unittest.TestCase):
         """What monitoring (feed_collect.archive_runs) reads of this run's pauses."""
         path = Path(f"{self.root / 'lock'}.pauses.d") / self.INVOCATION
         return [[int(word) for word in line.split()] for line in path.read_text().splitlines()]
+
+    YIELD = ("--alongside", "--yield-backlog", "3", "--yield-journals-under", "100")
+
+    def counts(self, held, journals, **more):
+        (self.root / "state/state.json").write_text(json.dumps(
+            {"held_since": {str(n): 1 for n in range(held)}, "journal_count": journals, **more}))
+
+    def test_yield_starts_no_batch_while_collection_is_behind(self):
+        self.counts(3, 99)
+        done = self.run_archive(*self.YIELD)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), [])
+        summary = self.summary(done)
+        self.assertTrue(summary["yielded_to_collect"])
+        self.assertEqual((summary["batches"], summary["closing_dry_run"]), ([], "skipped"))
+        event = next(json.loads(line) for line in done.stdout.splitlines() if "boinc_held_archive_yield" in line)
+        self.assertEqual((event["collection_held"], event["journals"]), (3, 99))
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def test_yield_archives_with_a_small_backlog_or_too_many_journals_or_no_sound_count(self):
+        state = self.root / "state/state.json"
+        def old():
+            self.counts(3, 99)
+            os.utime(state, (time.time() - 4 * 3600,) * 2)
+        cases = {"small backlog": lambda: self.counts(2, 99), "journals": lambda: self.counts(3, 100),
+                 "no count": lambda: state.write_text(json.dumps({"held_since": {"a": 1, "b": 1, "c": 1}})),
+                 "null count": lambda: self.counts(3, None), "old state": old}
+        for name, prepare in cases.items():
+            with self.subTest(name):
+                (self.root / "left").write_text("1")
+                (self.root / "log").write_text("")
+                prepare()
+                done = self.run_archive(*self.YIELD, "--max-batches", "1")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.order()[:4], ["pause", "dispatch", "resume", "bridge"])
+
+    def test_yield_is_looked_at_again_before_each_batch(self):
+        # Collection falls behind during the first batch's bridge step.
+        self.counts(0, 99)
+        late = json.dumps({"held_since": {"a": 1, "b": 1, "c": 1}, "journal_count": 99})
+        (self.root / "step.py").write_text(FAKE_STEP.replace(
+            'if os.environ.get("FAKE_BRIDGE_FAILS")',
+            f'open({str(self.root / "state/state.json")!r}, "w").write({late!r})\nif os.environ.get("FAKE_BRIDGE_FAILS")'))
+        done = self.run_archive(*self.YIELD)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
+        self.assertEqual((self.summary(done)["batches"], self.summary(done)["yielded_to_collect"]), (["0001"], True))
+
+    def test_yield_never_holds_back_a_half_dispatched_batch(self):
+        # Batch 0001 was planned (manifest) by a run that stopped before its dispatch receipt.
+        batch = self.root / "archive/batches/0001"
+        batch.mkdir(parents=True)
+        (batch / "manifest.json").write_text(json.dumps({"pages": []}))
+        fake = (self.root / "tool.py").read_text().replace(
+            'existing = sorted(p.name for p in (archive / "batches").iterdir())\nname = "%04d" % (int(existing[-1]) + 1 if existing else 1)',
+            'existing = sorted(p.name for p in (archive / "batches").iterdir())\n'
+            'unfinished = existing and not (archive / "batches" / existing[-1] / "receipts/dispatch.json").exists()\n'
+            'name = existing[-1] if unfinished else "%04d" % (int(existing[-1]) + 1 if existing else 1)')
+        fake = fake.replace('(batch / "receipts").mkdir(parents=True)', '(batch / "receipts").mkdir(parents=True, exist_ok=True)')
+        self.assertIn("unfinished", fake)
+        (self.root / "tool.py").write_text(fake)
+        self.counts(3, 99)
+        done = self.run_archive(*self.YIELD)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # Batch 0001 is finished, and the backlog then holds back the next one.
+        self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"])
+        self.assertEqual((self.summary(done)["batches"], self.summary(done)["yielded_to_collect"]), (["0001"], True))
+
+    def test_yield_options_go_together_and_with_alongside(self):
+        for args, message in ((("--alongside", "--yield-backlog", "3"), "go together"),
+                              (("--alongside", "--yield-journals-under", "3"), "go together"),
+                              (("--yield-backlog", "3", "--yield-journals-under", "3"), "needs --alongside"),
+                              (("--alongside", "--yield-backlog", "x", "--yield-journals-under", "3"), "are numbers")):
+            with self.subTest(args):
+                done = self.run_archive(*args)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(message, done.stderr)
 
     def test_alongside_records_its_pause_and_not_its_bridge_step(self):
         old = Path(f"{self.root / 'lock'}.pauses.d") / ("f" * 32)

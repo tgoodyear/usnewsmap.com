@@ -19,6 +19,7 @@ use crate::{dir, load, read, scan_share::Scans, Lock, Stage};
 use anyhow::{ensure, Context};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use usnm_ocr_contract::boinc;
 use usnm_store::ObjectStore;
 
@@ -139,9 +140,12 @@ fn files(dir: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 /// Writes every file under `from` to `prefix/` in the store, replacing what is there (the
-/// journal changes stage). Returns how many it wrote.
+/// journal changes stage). A directory's `record.json` goes last, so a put that failed part way
+/// leaves a new job without a record, never a record without its other files. Returns how many it
+/// wrote.
 pub async fn put(store: &dyn ObjectStore, from: &Path, prefix: &str) -> anyhow::Result<usize> {
-    let names = files(from)?;
+    let mut names = files(from)?;
+    names.sort_by_key(|name| name == "record.json" || name.ends_with("/record.json"));
     for rel in &names {
         usnm_store::validate_path(rel)?;
         let bytes = read(&from.join(rel), MAX_OBJECT)?;
@@ -280,9 +284,9 @@ async fn job_page(
         Some(dir) => match staged_page(dir, job) {
             Ok(page) => page,
             // A job that was sharing has no copy but the kept one.
-            Err(e) => match crate::scan_share::kept_page(target, job, scans)? {
-                Some(page) => Some(page),
-                None => return Err(e),
+            Err(e) => match crate::scan_share::kept_scan(job, &scans.kept) {
+                Ok(page) => Some(page),
+                Err(_) => return Err(e),
             },
         },
         None => None,
@@ -296,10 +300,12 @@ async fn job_page(
     let page = match page {
         Some(bytes) => bytes,
         None => {
-            let bytes = store
-                .get(&format!("{src}/page"))
-                .await?
-                .with_context(|| format!("{src}/page is not in the hand-off container"))?;
+            let bytes = match store.get(&format!("{src}/page")).await? {
+                Some(bytes) => bytes,
+                // An export that read the original in place left no copy anywhere (#2653).
+                None => crate::scan_share::kept_scan(job, &scans.kept)
+                    .with_context(|| format!("{src}/page is not in the hand-off container"))?,
+            };
             ensure!(
                 bytes.len() <= boinc::MAX_SCAN,
                 "{src}/page is over its size limit"
@@ -414,8 +420,9 @@ pub enum Spooled {
 
 /// Server side: writes job `id`'s spool files from `spool` to `spool/<id>/`, the canonical
 /// result's host id (when known) to `spool/<id>/host_id`, and `trust` (when given) to
-/// `gold/trust.json`. With the server's hand-off `root`, a page submitted in an OCR bundle
-/// (#1059) gets its own share of the bundle's result, under the names a single-page unit's
+/// `gold/trust.json`. The trust list goes first: the collector takes any job whose spool files
+/// are there, so a job whose trust list could not be sent must leave none. With the server's
+/// hand-off `root`, a page submitted in an OCR bundle (#1059) gets its own share of the bundle's result, under the names a single-page unit's
 /// would have; or, if it failed in the bundle, it is requeued.
 pub async fn put_spool(
     store: &dyn ObjectStore,
@@ -445,6 +452,7 @@ pub async fn put_spool(
         };
         match output {
             PageOutput::Ok { result, text, alto } => {
+                put_trust(store, trust).await?;
                 let wu = format!("usnm_{id}");
                 for (name, bytes) in [
                     (format!("{wu}__file_result.json"), result),
@@ -464,6 +472,7 @@ pub async fn put_spool(
             // An exact-only page (#2600) would fail alone as it did in the bundle: it is
             // settled as failed with no output files, for an exact-identity retry, instead.
             PageOutput::Failed(why) if load(root, id)?.settles_exact_only()? => {
+                put_trust(store, trust).await?;
                 let note = format!(
                     "{}failed in its bundle: {}\n",
                     crate::bundle::spool::EXACT_ONLY_NOTE,
@@ -493,6 +502,7 @@ pub async fn put_spool(
             }
         }
     } else {
+        put_trust(store, trust).await?;
         for (name, max) in spool_names(&format!("usnm_{id}")) {
             let path = spool.join(&name);
             if path.exists() {
@@ -522,13 +532,59 @@ pub async fn put_spool(
             )
             .await?;
     }
-    if let Some(t) = trust {
-        crate::trust::Trust::load(t)?;
-        store
-            .put("gold/trust.json", read(t, MAX_TRUST)?, "application/json")
-            .await?;
-    }
     Ok(Spooled::Files(n))
+}
+
+async fn send_trust(store: &dyn ObjectStore, path: &Path) -> anyhow::Result<()> {
+    crate::trust::Trust::load(path)?;
+    store
+        .put(
+            "gold/trust.json",
+            read(path, MAX_TRUST)?,
+            "application/json",
+        )
+        .await?;
+    Ok(())
+}
+
+/// How long an upload of the trust list waits for the others before the job fails (and is
+/// tried again by its caller).
+const TRUST_UPLOAD_WAIT: Duration = Duration::from_secs(120);
+
+/// Copies the trust list at `path` (when given) to `gold/trust.json`. Jobs are handed off side
+/// by side, so each read and its upload hold one lock: otherwise an upload of an older read could finish
+/// last and take a new hold out of the hand-off's copy. The lock is on the list's directory,
+/// opened for reading, so a list that is mounted read-only works too. It is the uploads' own,
+/// not the `.lock` file of the list's writers: they replace the list whole, and give up at
+/// once when theirs is held.
+async fn put_trust(store: &dyn ObjectStore, path: Option<&Path>) -> anyhow::Result<()> {
+    let Some(path) = path else { return Ok(()) };
+    let lock_path = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let lock = std::fs::File::open(lock_path).with_context(|| lock_path.display().to_string())?;
+    let deadline = tokio::time::Instant::now() + TRUST_UPLOAD_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "another upload of the trust list held its lock for {} s",
+                    TRUST_UPLOAD_WAIT.as_secs()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| lock_path.display().to_string())
+            }
+        }
+    }
+    let sent = send_trust(store, path).await;
+    // Unlocked by name: a process forked meanwhile may still hold the descriptor.
+    let _ = lock.unlock();
+    sent
 }
 
 /// What the hand-off container holds for one job.
@@ -579,4 +635,72 @@ pub async fn get_trust(store: &dyn ObjectStore, out: &Path) -> anyhow::Result<bo
     let _: crate::trust::Trust = serde_json::from_slice(&bytes)?;
     crate::atomic(out, &bytes)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use usnm_store::StoreError;
+
+    /// Notes each name written, and fails the write of one.
+    #[derive(Debug)]
+    struct Puts {
+        fails: &'static str,
+        done: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Puts {
+        async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+        async fn put_new(&self, _: &str, _: Vec<u8>, _: &str) -> Result<bool, StoreError> {
+            unreachable!("put replaces what is there")
+        }
+        async fn put(&self, path: &str, _: Vec<u8>, _: &str) -> Result<(), StoreError> {
+            if path == self.fails {
+                return Err(StoreError::Io("down".into()));
+            }
+            self.done.lock().unwrap().push(path.to_owned());
+            Ok(())
+        }
+        async fn list(&self, _: &str) -> Result<Vec<String>, StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn put_writes_a_jobs_record_after_its_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["request.json", "record.json", "line-read/a.json", "page"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let run = |fails| Puts {
+            fails,
+            done: Mutex::default(),
+        };
+        let store = run("");
+        assert_eq!(put(&store, dir.path(), "jobs/a").await.unwrap(), 4);
+        assert_eq!(
+            *store.done.lock().unwrap(),
+            [
+                "jobs/a/line-read/a.json",
+                "jobs/a/page",
+                "jobs/a/request.json",
+                "jobs/a/record.json"
+            ]
+        );
+        // With the request not written there is no record either.
+        let store = run("jobs/a/request.json");
+        put(&store, dir.path(), "jobs/a").await.unwrap_err();
+        assert!(!store
+            .done
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with("record.json")));
+    }
 }

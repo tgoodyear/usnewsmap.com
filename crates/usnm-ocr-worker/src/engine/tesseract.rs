@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use async_trait::async_trait;
 use usnm_core::ocr_engine::{Digest, Fields, OcrEngineTag, TagError};
 
@@ -167,6 +167,28 @@ impl Default for TesseractOptions {
     }
 }
 
+/// `cmd`'s output, as `Command::output` gives it. With `host`, the engine runs beside the worker
+/// that started it, and on Linux it is marked as the first process to kill when memory runs out
+/// (#2732): the kernel would otherwise pick the largest one, which can be the worker, and a
+/// container whose main process is killed can't say why it ended.
+async fn output_killed_first(
+    cmd: &mut tokio::process::Command,
+    host: bool,
+) -> std::io::Result<std::process::Output> {
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    #[cfg(target_os = "linux")]
+    if let (true, Some(pid)) = (host, child.id()) {
+        // Best effort: raising the score needs no privilege, but `/proc` may be read-only.
+        let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "1000");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = host;
+    child.wait_with_output().await
+}
+
 async fn run(runner: &Runner, args: &[&str]) -> anyhow::Result<String> {
     let (mut cmd, mut guard) = runner.command(1, None, None);
     let out = cmd
@@ -180,15 +202,15 @@ async fn run(runner: &Runner, args: &[&str]) -> anyhow::Result<String> {
         None => false,
     };
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "tesseract {:?} ({}) exited with {}{}: {}",
-            args,
+        let exited = Exited {
+            status: out.status,
+            stderr: tail(&String::from_utf8_lossy(&out.stderr), 400),
+        };
+        return Err(anyhow::Error::new(exited).context(format!(
+            "tesseract {args:?} ({}) failed{}",
             runner.describe(),
-            out.status,
             if oom { ", killed for memory" } else { "" },
-            tail(&err, 400)
-        );
+        )));
     }
     Ok(format!(
         "{}\n{}",
@@ -310,8 +332,8 @@ impl Tesseract {
             // A variable, not the `tsv` config file: the native build ships `txt` and `alto`
             // only.
             .args(["-c", "tessedit_create_tsv=1"])
-            .kill_on_drop(true)
-            .output();
+            .kill_on_drop(true);
+        let child = output_killed_first(child, matches!(self.runner, Runner::Host(_)));
         let out = tokio::time::timeout(self.timeout, child)
             .await
             .map_err(|_| {
@@ -608,8 +630,8 @@ impl Tesseract {
             .args(["-l", models, "--psm", &self.psm.to_string()])
             .args(["--dpi", &self.dpi.to_string()])
             .args(["txt", "alto"])
-            .kill_on_drop(true)
-            .output();
+            .kill_on_drop(true);
+        let child = output_killed_first(child, matches!(self.runner, Runner::Host(_)));
         let out = tokio::time::timeout(timeout, child)
             .await
             .map_err(|_| {
@@ -1056,12 +1078,18 @@ case "$(cat "$(dirname "$0")/mode")" in
   nothing) ;;
   garbage) echo 'this is not a TSV' > lines.tsv ;;
   hang) exec sleep 30 ;;
+  score) sleep 1; cat /proc/$$/oom_score_adj >&2; exit 3 ;;
 esac
 "#,
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(dir.join("mode"), mode).unwrap();
+        // A process another test starts can hold the script open for writing for a moment.
+        while let Err(e) = std::process::Command::new(&bin).arg("--version").output() {
+            assert_eq!(e.kind(), std::io::ErrorKind::ExecutableFileBusy, "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         Tesseract::detect(TesseractOptions {
             runner: Runner::Host(bin),
             psm: 13,
@@ -1069,6 +1097,22 @@ esac
         })
         .await
         .unwrap()
+    }
+
+    /// A SIGKILL while the engine is looked up is still a signal, so the unit can be retried.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_killed_while_it_is_detected_keeps_its_signal() {
+        let runner = Runner::Host("/bin/sh".into());
+        let error = run(&runner, &["-c", "echo last words >&2; kill -9 $$"])
+            .await
+            .unwrap_err();
+        let failure = crate::engine::EngineFailure::from_error(&error).unwrap();
+        assert_eq!(
+            (failure.class.as_str(), failure.signal),
+            ("signal", Some(9))
+        );
+        assert_eq!(failure.stderr_tail.as_deref(), Some("last words"));
     }
 
     #[cfg(unix)]
@@ -1122,6 +1166,22 @@ esac
             );
             assert!(e.contains(want), "{mode}: {e}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_engine_is_the_first_to_be_killed_when_memory_runs_out() {
+        let bin = tempfile::tempdir().unwrap();
+        let t = fake_tesseract(bin.path(), "score").await;
+        let work = tempfile::tempdir().unwrap();
+        let crops = vec![work.path().join("line-0000.png")];
+        let lines = t.read_lines(&crops, "eng", work.path()).await.unwrap_err();
+        assert!(lines.to_string().ends_with(": 1000\n"), "{lines}");
+        let page = t
+            .run_page("page", "page", "eng", work.path(), None, t.timeout)
+            .await
+            .unwrap_err();
+        assert!(page.to_string().ends_with(": 1000\n"), "{page}");
     }
 
     #[cfg(unix)]

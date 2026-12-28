@@ -67,6 +67,8 @@ DOC_RE = re.compile(r"^(?P<lccn>[a-z0-9]+)_(?P<date>\d{4}-\d{2}-\d{2})_ed-(?P<ed
 CAMPAIGN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 USER_AGENT = "usnewsmap-quality-feed/1 (+https://usnewsmap.com)"
 MAX_TEXT_BYTES = 500_000
+# How many scans jp2-check reads at once.
+JP2_CHECK_WORKERS = 8
 
 
 def log(msg, **kv):
@@ -1002,24 +1004,29 @@ def sidecar_mismatch(raw, side):
 
 
 def cmd_jp2_check(a):
-    for path in a.scan:
-        name, side = path, None
-        try:
-            if a.verify_sidecar:
-                name = f"{path}.json"
-                with open(name, "rb") as f:
-                    side = f.read()
-                name = path
-            with open(path, "rb") as f:
-                if os.fstat(f.fileno()).st_size == 0:
-                    line = jp2_check_line(b"", side)
-                else:
-                    # Mapped, so a scan that isn't verified has only its headers read.
-                    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as raw:
-                        line = jp2_check_line(raw, side)
-        except OSError as e:
-            sys.exit(f"jp2-check: can't read {name}: {type(e).__name__}: {e}")
-        print(line)
+    # Several at once: with --verify-sidecar every scan is read whole for its md5, and that is
+    # mostly waiting for the disks. hashlib lets the other threads run while it hashes.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=JP2_CHECK_WORKERS) as pool:
+        for line in pool.map(lambda path: jp2_check_scan(path, a.verify_sidecar), a.scan):
+            print(line)
+
+
+def jp2_check_scan(path, verify_sidecar):
+    name, side = path, None
+    try:
+        if verify_sidecar:
+            name = f"{path}.json"
+            with open(name, "rb") as f:
+                side = f.read()
+            name = path
+        with open(path, "rb") as f:
+            if os.fstat(f.fileno()).st_size == 0:
+                return jp2_check_line(b"", side)
+            # Mapped, so a scan that isn't verified has only its headers read.
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as raw:
+                return jp2_check_line(raw, side)
+    except OSError as e:
+        sys.exit(f"jp2-check: can't read {name}: {type(e).__name__}: {e}")
 
 
 def jp2_check_line(raw, side):

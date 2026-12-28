@@ -31,10 +31,16 @@ RUN echo "security refresh $SECURITY_REFRESH" \
  && apache_version="$(dpkg-query -W -f='${Version}' apache2)" \
  && if ! dpkg --compare-versions "$apache_version" ge "$APACHE_FLOOR"; then \
       echo "apache2 $apache_version is older than $APACHE_FLOOR" >&2; exit 1; fi
+# The binary stays the base image's, and an older one doesn't lock its trust list uploads
+# against each other. So the RUN below fixes the step at one job at a time, whatever a host's
+# bridge.env sets.
 COPY boinc/images/server/bridge-job.sh /usr/local/bin/bridge-job
 COPY boinc/images/bridge/handoff-job.sh /usr/local/lib/usnm-boinc/handoff-job.sh
 COPY boinc/images/server/batch-inventory.py /usr/local/lib/usnm-boinc/batch-inventory.py
 RUN chmod 0755 /usr/local/bin/bridge-job /usr/local/lib/usnm-boinc/handoff-job.sh \
+ && sed -i 's/^SPOOL_PARALLEL=.*/SPOOL_PARALLEL=1/' /usr/local/bin/bridge-job \
+ && [ "$(grep -c '^SPOOL_PARALLEL=' /usr/local/bin/bridge-job)" = 1 ] \
+ && grep -qx 'SPOOL_PARALLEL=1' /usr/local/bin/bridge-job \
  && bash -n /usr/local/bin/bridge-job && bash -n /usr/local/lib/usnm-boinc/handoff-job.sh \
  && grep -q 'HANDOFF_SPOOLS' /usr/local/bin/bridge-job \
  && grep -q 'JOB_IDS' /usr/local/lib/usnm-boinc/handoff-job.sh \

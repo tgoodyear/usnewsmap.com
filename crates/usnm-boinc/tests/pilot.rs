@@ -2907,6 +2907,33 @@ async fn an_onprem_export_leaves_the_page_out_of_the_container() {
         std::fs::remove_file(job.join("page")).unwrap();
     }
 
+    // A scan that was read in place was never staged (#2653): a sharing pull refers to the
+    // original, and any other pull copies it. Without the kept store there is nothing to pull.
+    let empty = fx.tmp.path().join("nothing-staged");
+    std::fs::create_dir_all(&empty).unwrap();
+    scans.staged = Some(empty);
+    for share in [true, false] {
+        scans.share = share;
+        let server = fx.tmp.path().join(format!("server-in-place-{share}"));
+        let mut bare = scans.clone();
+        bare.kept.clear();
+        assert!(handoff::pull_with(container.as_ref(), &server, &id, bare)
+            .await
+            .is_err());
+        assert_eq!(
+            handoff::pull_with(container.as_ref(), &server, &id, scans.clone())
+                .await
+                .unwrap(),
+            Pulled::Reserved
+        );
+        let job = server.join("jobs").join(&id);
+        assert_eq!(job.join("page").exists(), !share);
+        assert_eq!(job.join("scan.json").exists(), share);
+        if !share {
+            assert_eq!(std::fs::read(job.join("page")).unwrap(), page);
+        }
+    }
+
     // After the staged scan is pruned: a retry of the reserved job uses the server's own
     // copy, and a job past reservation needs no page at all.
     std::fs::remove_dir_all(&pushed).unwrap();
@@ -3142,6 +3169,22 @@ async fn remote_handoff_round_trip_through_the_container() {
         v: usnm_boinc::trust::TRUST_VERSION,
     };
     let trust_path = fx.tmp.path().join("gold/trust.json");
+    // A trust list that can't be sent leaves nothing for the collector to take.
+    usnm_boinc::atomic(&trust_path, b"not a trust list").unwrap();
+    let before = container.list(&format!("spool/{id}")).await.unwrap();
+    assert!(before.is_empty(), "{before:?}");
+    assert!(handoff::put_spool(
+        container.as_ref(),
+        None,
+        &spool,
+        &id,
+        Some(42),
+        Some(&trust_path)
+    )
+    .await
+    .is_err());
+    let after = container.list(&format!("spool/{id}")).await.unwrap();
+    assert!(after.is_empty(), "{after:?}");
     usnm_boinc::atomic(&trust_path, &serde_json::to_vec_pretty(&trust).unwrap()).unwrap();
     assert_eq!(
         handoff::put_spool(
@@ -3156,6 +3199,56 @@ async fn remote_handoff_round_trip_through_the_container() {
         .unwrap(),
         handoff::Spooled::Files(3)
     );
+
+    // An upload waits for the one before it and then sends the list as it is by then, so a
+    // hold recorded meanwhile is not lost to an older read.
+    let other = std::fs::File::open(fx.tmp.path().join("gold")).unwrap();
+    other.lock().unwrap();
+    let mut held = trust.clone();
+    held.hosts
+        .get_mut(&record.job.engine.image)
+        .unwrap()
+        .insert(43);
+    let sent = handoff::put_spool(
+        container.as_ref(),
+        None,
+        &spool,
+        &id,
+        Some(42),
+        Some(&trust_path),
+    );
+    let newer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let there = container.get("gold/trust.json").await.unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<Trust>(&there).unwrap(), trust);
+        usnm_boinc::atomic(&trust_path, &serde_json::to_vec_pretty(&held).unwrap()).unwrap();
+        other.unlock().unwrap();
+    };
+    let (sent, ()) = tokio::join!(sent, newer);
+    assert_eq!(sent.unwrap(), handoff::Spooled::Files(3));
+    let there = container.get("gold/trust.json").await.unwrap().unwrap();
+    assert_eq!(serde_json::from_slice::<Trust>(&there).unwrap(), held);
+    // Uploads leave nothing beside the list, which may be mounted read-only.
+    assert_eq!(
+        std::fs::read_dir(trust_path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().contains("trust"))
+            .collect::<Vec<_>>(),
+        ["trust.json"]
+    );
+    // The rest of the test reads the first list.
+    usnm_boinc::atomic(&trust_path, &serde_json::to_vec_pretty(&trust).unwrap()).unwrap();
+    handoff::put_spool(
+        container.as_ref(),
+        None,
+        &spool,
+        &id,
+        Some(42),
+        Some(&trust_path),
+    )
+    .await
+    .unwrap();
 
     // Collection needs only this journal, never retained scans or unrelated jobs.
     let collect = fx.tmp.path().join("collect");
@@ -3648,6 +3741,231 @@ mod queue_feed {
         assert!(ids.contains(&alone[0]));
     }
 
+    /// `ocr-sync` answers page `DOC` with an import, after its message was claimed.
+    async fn answer_first_page(f: &Fed) {
+        let at = f.queued.queued_at + chrono::Duration::minutes(1);
+        write_answer(f.fx.stores.curated.as_ref(), at).await;
+    }
+
+    async fn write_answer(curated: &dyn ObjectStore, at: chrono::DateTime<Utc>) {
+        let imported = ledger::Outcome {
+            doc_id: DOC.into(),
+            outcome: ledger::IMPORTED.into(),
+            cause: None,
+            kind: None,
+            source: "part".into(),
+            at,
+            run: "pass".into(),
+            message_sha256: None,
+        };
+        ledger::write_outcomes(curated, &[imported], at, "pass")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_skips_a_claimed_page_answered_meanwhile_and_exports_the_rest() {
+        let mut f = fed(true).await;
+        let other = second_batch_page(&f).await;
+        let claims = f.fx.tmp.path().join("claims");
+        let report = pull(&f, &claims, Duration::from_secs(3600)).await;
+        assert_eq!(report.claims.len(), 2);
+        let batches = f.fx.tmp.path().join("page-batches.txt");
+        std::fs::write(&batches, format!("{PAGE} test_pilot\n{other} test_other\n")).unwrap();
+        std::fs::write(&f.fx.options.pages, format!("{PAGE}\n{other}\n")).unwrap();
+        f.fx.options.claims = Some(claims);
+        f.fx.options.page_batches = Some(batches);
+        f.fx.options.batch = String::new();
+        answer_first_page(&f).await;
+        let export = || {
+            usnm_boinc::export(
+                &f.fx.options,
+                &f.fx.state,
+                f.fx.stores.curated.as_ref(),
+                f.fx.stores.reference.as_ref(),
+            )
+        };
+        let ids = export().await.unwrap();
+        assert_eq!(ids.len(), 1);
+        let record = usnm_boinc::load(&f.fx.options.root, &ids[0]).unwrap();
+        assert_eq!(record.job.message.page, other);
+        assert_eq!(record.stage, Stage::Reserved);
+        // Nothing is left behind for the answered page.
+        let jobs = std::fs::read_dir(f.fx.options.root.join("jobs")).unwrap();
+        assert_eq!(jobs.count(), 1);
+        assert_eq!(export().await.unwrap(), ids);
+    }
+
+    #[tokio::test]
+    async fn export_of_only_an_answered_page_makes_no_job_and_a_reserved_one_replays() {
+        let mut f = fed(true).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        f.fx.options.claims = Some(claims);
+        let reserved = {
+            let mut options = f.fx.options.clone();
+            options.root = f.fx.tmp.path().join("reserved");
+            options
+        };
+        let export = |options: ExportOptions| {
+            let (state, stores) = (&f.fx.state, &f.fx.stores);
+            async move {
+                usnm_boinc::export(
+                    &options,
+                    state,
+                    stores.curated.as_ref(),
+                    stores.reference.as_ref(),
+                )
+                .await
+            }
+        };
+        let ids = export(reserved.clone()).await.unwrap();
+        assert_eq!(ids.len(), 1);
+        answer_first_page(&f).await;
+        assert!(export(f.fx.options.clone()).await.unwrap().is_empty());
+        assert!(!f.fx.options.root.join("jobs").exists());
+        // A page with a reserved job was checked then: exporting it again names the same job.
+        assert_eq!(export(reserved).await.unwrap(), ids);
+    }
+
+    /// The curated store, with page `DOC` answered between an export's first look at the ledger
+    /// and its second: when the ledger's outcomes are listed a second time.
+    #[derive(Debug)]
+    struct AnsweredBetween {
+        inner: Arc<dyn ObjectStore>,
+        listed: std::sync::atomic::AtomicUsize,
+        at: chrono::DateTime<Utc>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for AnsweredBetween {
+        async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+            self.inner.get(path).await
+        }
+        async fn put_new(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<bool, usnm_store::StoreError> {
+            self.inner.put_new(path, body, content_type).await
+        }
+        async fn put(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<(), usnm_store::StoreError> {
+            self.inner.put(path, body, content_type).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+            if prefix.contains("outcome")
+                && self
+                    .listed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 1
+            {
+                write_answer(self.inner.as_ref(), self.at).await;
+            }
+            self.inner.list(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn export_drops_a_job_whose_page_is_answered_while_the_jobs_are_built() {
+        let mut f = fed(true).await;
+        let other = second_batch_page(&f).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        let batches = f.fx.tmp.path().join("page-batches.txt");
+        std::fs::write(&batches, format!("{PAGE} test_pilot\n{other} test_other\n")).unwrap();
+        std::fs::write(&f.fx.options.pages, format!("{PAGE}\n{other}\n")).unwrap();
+        f.fx.options.claims = Some(claims);
+        f.fx.options.page_batches = Some(batches);
+        f.fx.options.batch = String::new();
+        let curated = AnsweredBetween {
+            inner: f.fx.stores.curated.clone(),
+            listed: Default::default(),
+            at: f.queued.queued_at + chrono::Duration::minutes(1),
+        };
+        let ids = usnm_boinc::export(
+            &f.fx.options,
+            &f.fx.state,
+            &curated,
+            f.fx.stores.reference.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(curated.listed.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert_eq!(ids.len(), 1);
+        let record = usnm_boinc::load(&f.fx.options.root, &ids[0]).unwrap();
+        assert_eq!(record.job.message.page, other);
+        assert_eq!(record.stage, Stage::Reserved);
+        // The answered page's job was built, and is gone again.
+        let jobs = std::fs::read_dir(f.fx.options.root.join("jobs")).unwrap();
+        assert_eq!(jobs.count(), 1);
+    }
+
+    /// A job prepared for the page's earlier queued row is not covered by the check of the row
+    /// its new claim carries: the export passes it over, and it stays prepared.
+    #[tokio::test]
+    async fn export_leaves_a_job_prepared_for_an_earlier_queued_row_prepared() {
+        let mut f = fed(true).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        f.fx.options.claims = Some(claims);
+        let ids = usnm_boinc::export(
+            &f.fx.options,
+            &f.fx.state,
+            f.fx.stores.curated.as_ref(),
+            f.fx.stores.reference.as_ref(),
+        )
+        .await
+        .unwrap();
+        let mut record = usnm_boinc::load(&f.fx.options.root, &ids[0]).unwrap();
+        record.stage = Stage::Prepared;
+        let path = f.fx.options.root.join("jobs").join(&ids[0]);
+        std::fs::write(
+            path.join("record.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        // Queued again, and claimed with the new message.
+        let at = f.queued.queued_at + chrono::Duration::seconds(1);
+        f.queued.queued_at = at;
+        f.queued.retry_message_at = Some(at);
+        f.queued.attempt += 1;
+        ledger::write_queued(
+            f.fx.stores.curated.as_ref(),
+            &[f.queued.clone()],
+            at,
+            "requeue",
+        )
+        .await
+        .unwrap();
+        f.message.queued_at = at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        f.fx.stores
+            .queue
+            .send(BULK, &f.message.encode())
+            .await
+            .unwrap();
+        let claims = f.fx.tmp.path().join("claims-again");
+        let report = pull(&f, &claims, Duration::from_secs(3600)).await;
+        assert_eq!(report.claims.len(), 1);
+        f.fx.options.claims = Some(claims);
+        let exported = usnm_boinc::export(
+            &f.fx.options,
+            &f.fx.state,
+            f.fx.stores.curated.as_ref(),
+            f.fx.stores.reference.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(exported.is_empty());
+        let record = usnm_boinc::load(&f.fx.options.root, &ids[0]).unwrap();
+        assert_eq!(record.stage, Stage::Prepared);
+    }
+
     #[tokio::test]
     async fn ordinary_requeue_discards_old_delivery_but_claims_exact_new_message() {
         let mut f = fed(true).await;
@@ -4078,6 +4396,8 @@ mod queue_feed {
     struct RecordingQueue {
         inner: Arc<dyn usnm_store::queue::Queue>,
         extends: std::sync::Mutex<Vec<Duration>>,
+        /// How many messages each `receive_many` asked for.
+        reads: std::sync::Mutex<Vec<u32>>,
         ends: ExtendEnds,
     }
     #[async_trait::async_trait]
@@ -4088,6 +4408,22 @@ mod queue_feed {
             visibility: Duration,
         ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
             self.inner.receive(queue, visibility).await
+        }
+        async fn receive_many(
+            &self,
+            queue: &str,
+            visibility: Duration,
+            n: u32,
+        ) -> anyhow::Result<Vec<usnm_store::queue::Received>> {
+            self.reads.lock().unwrap().push(n);
+            let mut read = Vec::new();
+            while read.len() < n as usize {
+                match self.inner.receive(queue, visibility).await? {
+                    Some(msg) => read.push(msg),
+                    None => break,
+                }
+            }
+            Ok(read)
         }
         async fn delete(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
             self.inner.delete(msg).await
@@ -4121,6 +4457,129 @@ mod queue_feed {
         }
     }
 
+    /// Swap the fixture's queue for one that records what is asked of it.
+    fn record(f: &mut Fed, ends: ExtendEnds) -> Arc<RecordingQueue> {
+        let recording = Arc::new(RecordingQueue {
+            inner: f.fx.stores.queue.clone(),
+            extends: Default::default(),
+            reads: Default::default(),
+            ends,
+        });
+        f.fx.stores.queue = recording.clone() as Arc<dyn usnm_store::queue::Queue>;
+        recording
+    }
+
+    #[tokio::test]
+    async fn a_bulk_queue_is_read_many_at_a_time_never_past_the_claims_room() {
+        let mut f = fed(false).await;
+        let mut listed = HashSet::new();
+        queue_many(&f, &mut listed, BULK, Reason::Bulk, 1000..=1259, false).await;
+        queue_many(&f, &mut listed, BULK, Reason::Bulk, 2..=11, true).await;
+        let recording = record(&mut f, ExtendEnds::Refused);
+        let mut opts = claim::Options {
+            queues: vec![BULK.into()],
+            max: 150,
+            max_receives: 265,
+            lease: Duration::from_secs(3600),
+        };
+        // 261 unusable messages first (the fixture's own page has no scan here either).
+        let report = pull_options(&f, &f.fx.tmp.path().join("claims"), None, &opts).await;
+        assert_eq!((report.claims.len(), report.received), (4, 265));
+        assert!(report.budget_spent);
+        assert_eq!(*recording.reads.lock().unwrap(), [100, 100, 65]);
+        recording.reads.lock().unwrap().clear();
+        // Room for two claims: two messages are read, and the four behind them stay in line.
+        opts.max = 2;
+        let report = pull_options(&f, &f.fx.tmp.path().join("claims"), None, &opts).await;
+        assert_eq!((report.claims.len(), report.received), (2, 2));
+        assert_eq!(*recording.reads.lock().unwrap(), [2]);
+        let queue = f.fx.stores.queue.as_ref();
+        assert_eq!(queue.peek(BULK, 32).await.unwrap().len(), 4);
+    }
+
+    /// A claim that reads six messages at once and fails on the first. Returns the queue's
+    /// texts before it and the queue after it.
+    async fn fails_on_the_first_of_six(f: &mut Fed, ends: ExtendEnds) -> Vec<String> {
+        let mut listed: HashSet<Fetched> = [Fetched {
+            batch: "test_pilot".into(),
+            doc_id: DOC.into(),
+        }]
+        .into();
+        queue_many(f, &mut listed, BULK, Reason::Bulk, 2..=6, true).await;
+        let before = f.fx.stores.queue.peek(BULK, 32).await.unwrap();
+        assert_eq!(before.len(), 6);
+        record(f, ends);
+        let out = f.fx.tmp.path().join("claims");
+        // The first page's claim file can't be written: a directory has its name.
+        std::fs::create_dir_all(out.join(format!("{DOC}.json")).join("in-the-way")).unwrap();
+        let snapshot = Snapshot::load(&f.fx.state, f.fx.stores.reference.as_ref())
+            .await
+            .unwrap();
+        let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+        let (_, list) = newest_fetched(f.fx.stores.out.as_ref(), "v1")
+            .await
+            .unwrap();
+        let mut report = claim::Report::default();
+        let failed = claim::pull(
+            &claim::Sources {
+                queue: f.fx.stores.queue.as_ref(),
+                snapshot: &snapshot,
+                ledger: &ledger,
+                fetched: &list,
+                installed: &usnm_boinc::installed_models(),
+                languages: None,
+                held: None,
+            },
+            &claim::Options {
+                queues: vec![BULK.into()],
+                max: 50,
+                max_receives: 50,
+                lease: Duration::from_secs(3600),
+            },
+            &out,
+            &mut report,
+        )
+        .await;
+        assert!(failed.is_err());
+        // Six were read in one go, and one was judged.
+        assert_eq!((report.claims.len(), report.received), (0, 1));
+        before
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_part_way_through_a_read_sends_the_rest_back() {
+        let mut f = fed(true).await;
+        let before = fails_on_the_first_of_six(&mut f, ExtendEnds::Refused).await;
+        // The five the claim never reached can be read again now.
+        let after = f.fx.stores.queue.peek(BULK, 32).await.unwrap();
+        assert_eq!(after, before[1..]);
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_part_way_through_a_read_shortens_the_rests_leases() {
+        let mut f = fed(true).await;
+        let before = fails_on_the_first_of_six(&mut f, ExtendEnds::Forwarded).await;
+        // Hidden for one more second, not the hour, and then where they were.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let after = f.fx.stores.queue.peek(BULK, 32).await.unwrap();
+        assert_eq!(after, before[1..]);
+    }
+
+    #[tokio::test]
+    async fn a_message_whose_lease_ran_out_before_it_was_judged_is_not_claimed() {
+        let f = fed(true).await;
+        let opts = claim::Options {
+            queues: vec![BULK.into()],
+            max: 3,
+            max_receives: 3,
+            lease: Duration::ZERO,
+        };
+        let report = pull_options(&f, &f.fx.tmp.path().join("claims"), None, &opts).await;
+        assert!(report.claims.is_empty());
+        // Every message read counts against the limit, also those dropped with the first.
+        assert_eq!(report.received, 3);
+    }
+
     #[tokio::test]
     async fn priority_hides_ask_for_five_minutes_or_an_hour() {
         // The lease each wait asks for, not only that the message is hidden: it was received
@@ -4136,6 +4595,7 @@ mod queue_feed {
             let recording = Arc::new(RecordingQueue {
                 inner: f.fx.stores.queue.clone(),
                 extends: Default::default(),
+                reads: Default::default(),
                 ends: ExtendEnds::Forwarded,
             });
             f.fx.stores.queue = recording.clone() as Arc<dyn usnm_store::queue::Queue>;
@@ -4181,6 +4641,7 @@ mod queue_feed {
             f.fx.stores.queue = Arc::new(RecordingQueue {
                 inner: inner.clone(),
                 extends: Default::default(),
+                reads: Default::default(),
                 ends,
             }) as Arc<dyn usnm_store::queue::Queue>;
             inner.send(PRIORITY, &f.message.encode()).await.unwrap();
@@ -6417,6 +6878,7 @@ mod queue_feed {
         let q = RecordingQueue {
             inner: f.fx.stores.queue.clone(),
             extends: Default::default(),
+            reads: Default::default(),
             ends: ExtendEnds::Refused,
         };
         let first_dir = f.fx.tmp.path().join("first");
@@ -7013,6 +7475,152 @@ async fn a_ghn_page_is_read_from_the_finders_boxes_and_held_under_its_ghn_id() {
     assert_eq!(report[0].doc_id.as_deref(), Some(GHN_DOC));
     assert_eq!(report[0].verdict, "no_loc_text");
     assert_eq!(report[0].line_merge.rule, "line-assemble-v1");
+}
+
+const PSU_BATCH: &str = "psu_pst_test";
+
+impl Fixture {
+    /// The fixture page as a Penn State page (#1592): a `psu_` batch, a scan on Penn State's
+    /// site, and a title that isn't published, so its manifest row names the language.
+    fn psu(&mut self) {
+        let key: PageKey = "sn99999999/1900-01-01/ed-1/seq-1".parse().unwrap();
+        let base = prefetch::decode(bytes::Bytes::from(
+            std::fs::read(&self.options.manifest).unwrap(),
+        ))
+        .unwrap()
+        .remove(0);
+        let old = scan_path(
+            &self.options.scans,
+            &base,
+            ImageSize::Full,
+            ScanFormat::Jpeg,
+        );
+        let scan = std::fs::read(&old).unwrap();
+        let row = ManifestRow::new(&key, PSU_BATCH, 2, Some("eng".into()), "mixed", 0.0);
+        let path = scan_path(&self.options.scans, &row, ImageSize::Full, ScanFormat::Jpeg);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &scan).unwrap();
+        let mut side: Sidecar =
+            serde_json::from_slice(&std::fs::read(sidecar_path(&old)).unwrap()).unwrap();
+        side.doc_id = key.doc_id();
+        side.batch = PSU_BATCH.into();
+        side.batch_version = 2;
+        side.loc_url = format!(
+            "{}batch_pst_test_ver02/data/sn99999999/1900010101/0001.jp2",
+            boinc::PSU_SCAN_ROOT
+        );
+        side.iiif_base = side.loc_url.clone();
+        std::fs::write(sidecar_path(&path), serde_json::to_vec(&side).unwrap()).unwrap();
+        std::fs::write(&self.options.manifest, prefetch::encode(&[row]).unwrap()).unwrap();
+        std::fs::write(&self.options.pages, key.to_string()).unwrap();
+        self.options.batch = PSU_BATCH.into();
+    }
+    async fn try_export(&self) -> anyhow::Result<Vec<String>> {
+        usnm_boinc::export(
+            &self.options,
+            &self.state,
+            self.stores.curated.as_ref(),
+            self.stores.reference.as_ref(),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_penn_state_page_is_exported_without_a_ledger_row_and_held() {
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    let id = fx.export().await;
+    assert_eq!(fx.export().await, id);
+    let record = usnm_boinc::load(&fx.options.root, &id).unwrap();
+    assert_eq!(record.stage, Stage::Reserved);
+    assert_eq!(record.job.message.batch, PSU_BATCH);
+    assert_eq!(record.job.message.language, "eng");
+    assert!(record.job.scan.url.starts_with(boinc::PSU_SCAN_ROOT));
+    assert_eq!(
+        usnm_boinc::gate::kind(&record.job, false).unwrap(),
+        "page-psu"
+    );
+    // Nothing in the search pipeline names the page.
+    let doc = record.job.message.key().unwrap().doc_id();
+    let ledger = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(ledger.outstanding(&doc).is_none());
+    // Its checked result is kept beside the job and goes nowhere else.
+    let files = fx.result(&id);
+    fx.import(&id, &files).await.unwrap();
+    let held = Some(format!(
+        "Penn State page {doc} of {PSU_BATCH} is not ingested yet (#1592)"
+    ));
+    assert_eq!(usnm_boinc::load(&fx.options.root, &id).unwrap().held, held);
+    let accepted = fx.options.root.join("jobs").join(&id).join("accepted");
+    assert_eq!(
+        std::fs::read(accepted.join("text.txt")).unwrap(),
+        b"HELLO WORLD"
+    );
+    assert!(accepted.join("layout.xml").exists() && accepted.join("result.json").exists());
+    assert!(fx.stores.out.list("pages").await.unwrap().is_empty());
+    assert!(fx.stores.out.list("alto").await.unwrap().is_empty());
+    // A second import of the held page changes nothing.
+    fx.import(&id, &files).await.unwrap();
+    assert_eq!(usnm_boinc::load(&fx.options.root, &id).unwrap().held, held);
+}
+
+#[tokio::test]
+async fn a_penn_state_page_is_only_a_pinned_whole_page_job() {
+    // Submission needs the version whose worker takes the scan, and leaves the job as it was.
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    let id = fx.export().await;
+    let project = fx.tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let err = usnm_boinc::submit::submit(&fx.options.root, &project, &id)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("--app-version-num"), "{err:#}");
+    assert_eq!(
+        usnm_boinc::load(&fx.options.root, &id).unwrap().stage,
+        Stage::Reserved
+    );
+    // Only whole pages of an explicit cohort are exported.
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    fx.options.column_cut = true;
+    let err = fx.try_export().await.unwrap_err();
+    assert!(err.to_string().contains("whole pages"), "{err:#}");
+    // A LoC batch still needs its title published.
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    let psu_row = prefetch::decode(bytes::Bytes::from(
+        std::fs::read(&fx.options.manifest).unwrap(),
+    ))
+    .unwrap()
+    .remove(0);
+    let psu_scan = scan_path(
+        &fx.options.scans,
+        &psu_row,
+        ImageSize::Full,
+        ScanFormat::Jpeg,
+    );
+    let mut row = prefetch::decode(bytes::Bytes::from(
+        std::fs::read(&fx.options.manifest).unwrap(),
+    ))
+    .unwrap()
+    .remove(0);
+    row.batch = "test_pilot".into();
+    let scan = scan_path(&fx.options.scans, &row, ImageSize::Full, ScanFormat::Jpeg);
+    std::fs::write(&fx.options.manifest, prefetch::encode(&[row]).unwrap()).unwrap();
+    std::fs::create_dir_all(scan.parent().unwrap()).unwrap();
+    std::fs::copy(&psu_scan, &scan).unwrap();
+    let mut side: Sidecar =
+        serde_json::from_slice(&std::fs::read(sidecar_path(&psu_scan)).unwrap()).unwrap();
+    side.batch = "test_pilot".into();
+    std::fs::write(sidecar_path(&scan), serde_json::to_vec(&side).unwrap()).unwrap();
+    fx.options.batch = "test_pilot".into();
+    let err = fx.try_export().await.unwrap_err();
+    assert!(
+        err.to_string().contains("title is not published"),
+        "{err:#}"
+    );
 }
 
 #[tokio::test]

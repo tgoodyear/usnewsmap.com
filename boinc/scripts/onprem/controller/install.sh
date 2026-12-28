@@ -7,7 +7,8 @@
 # Refill worker (usnm-controller-schedule.service and usnm-controller-refill.service), the Refill
 # worker that submits (usnm-controller-refill-live.service, never enabled here), the Collect worker
 # (usnm-controller-collect.service, never enabled here) and the holder of the plans' ledger leases
-# (usnm-controller-hold.service). Run it as root on the controller host from the pinned checkout the units run
+# (usnm-controller-hold.service), and the staging tree's prune (usnm-stage-scans-prune.service and
+# .timer; enable the timer once /etc/usnm/stage-scans-prune.env names the tree). Run it as root on the controller host from the pinned checkout the units run
 # (/opt/usnm), after the checkout has moved to a commit with these files. Safe to run again.
 #
 #   install.sh [--root DIR]
@@ -73,7 +74,8 @@ for file in "$HERE/usnm-boinc-controller-lease-break.service" "$HERE/usnm-boinc-
   "$ONPREM/usnm-boinc-archive-report.service" "$ONPREM/usnm-boinc-archive-report.timer" \
   "$HERE/usnm-controller-schedule.service" "$HERE/usnm-controller-refill.service" \
   "$HERE/usnm-controller-refill-live.service" "$HERE/usnm-controller-collect.service" \
-  "$HERE/usnm-controller-hold.service"; do
+  "$HERE/usnm-controller-hold.service" \
+  "$HERE/usnm-stage-scans-prune.service" "$HERE/usnm-stage-scans-prune.timer"; do
   install -m 0644 "$file" "$units/$(basename "$file")"
   echo "installed $units/$(basename "$file")"
 done

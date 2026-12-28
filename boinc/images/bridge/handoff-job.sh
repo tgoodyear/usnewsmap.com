@@ -21,6 +21,9 @@
 #                         [HANDOFF_CLAIMS=1] the pages came off the work queues (step claim):
 #                         their claims/<doc_id>.json come down too and each job keeps its queue
 #                         message and ledger row (usnm-boinc export --claims)
+#                         [HANDOFF_SCANS_IN_PLACE=1] with HANDOFF_CLAIMS=1 on the BOINC host: a
+#                         listed scan that is not in the staging tree is read from
+#                         USNM_KEPT_SCANS' keep/ or buffer/ (#2653)
 #                         [HANDOFF_DEADLINE_RETRIES=<id>[,...]] with HANDOFF_CLAIMS=1: dead-lettered
 #                         jobs whose page an operator retries with another deadline (step
 #                         deadline-retry, #1417): their journals and deadline-retry/ records come
@@ -35,6 +38,8 @@
 #                         (line-boxes/ghn/<doc id>/boxes.jsonl) in place of LoC's ALTO
 #                         (usnm-boinc export --line-read --line-boxes); one export is all GHN
 #                         pages or none
+#                         A Penn State batch (HANDOFF_BATCH=psu_..., #1592, from usnm-boinc
+#                         psu-stage) takes its scans and manifest from the staging tree too
 #                         [HANDOFF_LINE_WORDS=1] with HANDOFF_LINE_READ: read each word in its
 #                         script (#1666; usnm-boinc export --line-words)
 #                         [HANDOFF_COLUMN_CUT=1] page jobs that read each page in column strips
@@ -166,7 +171,8 @@
 # (USNM-HANDOFF-RECORD lines) so it can be restored by hand: a lost reservation's record
 # can't be made again (its queued_at is in the ledger).
 set -euo pipefail
-# How many staged scans an export on the BOINC host copies at a time (#2387).
+# How many staged scans an export on the BOINC host copies at a time (#2387), and how many page
+# claims it reads and jobs it writes back at a time.
 STAGE_PARALLEL=8
 log() { echo "usnm-boinc-handoff: $*" >&2; }
 fail() { log "$*"; exit 1; }
@@ -330,8 +336,8 @@ fi
 # the end so the controller sees it.
 # EXPORT_TOGETHER=1 (#2387), for queue-fed pages (HANDOFF_CLAIMS=1): one export run takes all
 # the pages first, each with its own batch (usnm-boinc export --page-batches). Every run loads
-# the ledger under the ocr-sync lock, about 2 s of a batch's 3.6 s, and requested pages come
-# about 2.5 to a batch. One bad page fails that whole run, so if it fails each batch is then
+# the whole ledger, about 2 s of a batch's 3.6 s, and requested pages come about 2.5 to a
+# batch. One bad page fails that whole run, so if it fails each batch is then
 # exported on its own, as without EXPORT_TOGETHER. The failed run reserved nothing (it checks
 # every page's ledger row before it marks one job reserved), and a batch's own run builds the
 # same job ids again.
@@ -433,20 +439,83 @@ case "${COLLECT_PHASE:-}" in
   *) fail "COLLECT_PHASE is this script's own, for one job of JOB_IDS" ;;
 esac
 root="$work/dispatch"
-# put_back DIR...: writes each journal directory (relative to the root) back, retrying.
+# log_records DIR...: the records of journal directories (relative to the root), in the log.
+log_records() {
+  (cd "$root" && find "$@" -name record.json -exec sh -c \
+    'for f; do printf "USNM-HANDOFF-RECORD %s %s\n" "$PWD/$f" "$(tr -d "\n" < "$f")"; done' _ {} +)
+}
+# put_back_one TRIES DIR: writes one journal directory (relative to the root) back. When every try
+# failed it puts the directory's record in the log and returns 1.
+put_back_one() {
+  local try
+  [ -d "$root/$2" ] || return 0
+  for ((try = 1; try <= $1; try++)); do
+    usnm-boinc handoff put --from "$root/$2" --to-url "$HANDOFF_URL" --prefix "dispatch/$2" && return 0
+    log "writing dispatch/$2 back failed (attempt $try)"
+    [ "$try" -eq "$1" ] || sleep $((try * 10))
+  done
+  log_records "$2"
+  return 1
+}
+# put_back DIR...: writes each directory back in this order, and stops at the first it cannot write.
 put_back() {
-  local d try
+  local d
   for d in "$@"; do
-    [ -d "$root/$d" ] || continue
-    for try in 1 2 3 4 5; do
-      usnm-boinc handoff put --from "$root/$d" --to-url "$HANDOFF_URL" --prefix "dispatch/$d" && continue 2
-      log "writing dispatch/$d back failed (attempt $try)"
-      sleep $((try * 10))
-    done
-    find "$root/$d" -name record.json -exec sh -c 'printf "USNM-HANDOFF-RECORD %s %s\n" "$1" "$(tr -d "\n" < "$1")"' _ {} \;
-    fail "could not write dispatch/$d back; its record is in this log"
+    put_back_one 5 "$d" || fail "could not write dispatch/$d back; its record is in this log"
   done
 }
+# put_back_jobs jobs/ID...: writes an export's jobs back, STAGE_PARALLEL at a time. The export
+# holds the hand-off lock meanwhile, and every write is synced: one at a time, 500 jobs took
+# 30 s to 3 minutes. A put holds its files in memory, so jobs that keep their scan go one at a time.
+# After a write that failed no other is started side by side. The writer that failed first puts the
+# records of the jobs not written yet in the log at once: with the store down, the run's time limit
+# can end it while the other writers or the tries below still wait. So the log can hold a record of
+# a job that was written, by this run or a later one, and a write that failed may still have reached
+# the store: docs/boinc/apps/ocr-bundles.md says which records may be restored.
+# Each job left is tried again here. Once one has failed all its tries, the rest get one each.
+put_back_jobs() {
+  local d width=$STAGE_PARALLEL tries=5 left=() unwritten=()
+  [ "$#" -gt 0 ] || return 0
+  for d in "$@"; do [ ! -e "$root/$d/page" ] || width=1; done
+  printf '%s\n' "$@" > "$work/put-all"
+  : > "$work/put-done"
+  # After a failure the writers not started yet do nothing (put_one_of_many). None returns 255 to
+  # stop xargs: with several of those, findutils 4.9 can end before its other writers do, and the
+  # tries below would write a job that is still being written. The names go through the
+  # environment: xargs replaces every @.
+  printf '%s\0' "$@" | PUT_ROOT=$root PUT_WORK=$work xargs -0 -r -P "$width" -I@ \
+    bash -c 'root=$PUT_ROOT work=$PUT_WORK; put_one_of_many "$1"' _ @ || true
+  while IFS= read -r d; do left+=("$d"); done < <(jobs_to_put)
+  for d in ${left[@]+"${left[@]}"}; do
+    if put_back_one "$tries" "$d"; then
+      log "wrote dispatch/$d back after all"
+    else
+      unwritten+=("${d#jobs/}")
+      tries=1
+    fi
+  done
+  [ "${#unwritten[@]}" -eq 0 ] ||
+    fail "could not write ${#unwritten[@]} of $# jobs back; docs/boinc/apps/ocr-bundles.md says which records in this log may be restored: ${unwritten[*]}"
+}
+# jobs_to_put: the jobs of put_back_jobs that are not written yet.
+jobs_to_put() { grep -vxFf "$work/put-done" "$work/put-all" || true; }
+# put_one_of_many jobs/ID: one writer of put_back_jobs. The mark comes before the list of jobs left
+# is read, and a finished write is listed before the mark is looked for, so no job is missed by both.
+put_one_of_many() {
+  local left=() d
+  [ ! -d "$work/put-failed" ] || return 1
+  if usnm-boinc handoff put --from "$root/$1" --to-url "$HANDOFF_URL" --prefix "dispatch/$1"; then
+    printf '%s\n' "$1" >> "$work/put-done"
+    [ ! -d "$work/put-failed" ] || log "wrote dispatch/$1 back after all"
+    return 0
+  fi
+  if mkdir "$work/put-failed" 2> /dev/null; then
+    while IFS= read -r d; do left+=("$d"); done < <(jobs_to_put)
+    log_records "${left[@]}" || true
+  fi
+  return 1
+}
+export -f log log_records jobs_to_put put_one_of_many
 case "${HANDOFF_STEP:-}" in
   export)
     [[ ${HANDOFF_MANIFEST:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]] &&
@@ -499,29 +568,114 @@ case "${HANDOFF_STEP:-}" in
       [[ $HANDOFF_TIMEOUT_SECS =~ ^[1-9][0-9]{0,3}$ ]] && [ "$HANDOFF_TIMEOUT_SECS" -le 3600 ] ||
         fail "HANDOFF_TIMEOUT_SECS is the jobs' page deadline, 1 to 3600 seconds"
     fi
+    psu=false
+    case ${HANDOFF_BATCH:-} in
+      psu_?*)
+        [ "${HANDOFF_LOCAL_SCANS:-}" = 1 ] && [ -n "${HANDOFF_SCANS:-}" ] ||
+          fail "a Penn State batch's pages are staged on the BOINC host: HANDOFF_SCANS, on-prem"
+        [[ $HANDOFF_PLAN =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || fail "HANDOFF_PLAN is letters, digits, - and _"
+        psu=true ;;
+    esac
     # On the BOINC host (#1116) the scans the controller pushed are mounted at /scans: export
     # reads them there, and the jobs' pages (the scans themselves) don't go back up.
     scans_dir="$work/scans"
     local_scans=${USNM_HANDOFF_SCANS_MOUNT:-/scans}
     if [ "${HANDOFF_LOCAL_SCANS:-}" = 1 ]; then
-      [ -d "$local_scans/keep" ] || fail "HANDOFF_LOCAL_SCANS is set but $local_scans/keep isn't mounted"
+      [ -d "$local_scans/keep" ] || [ "${HANDOFF_SCANS_IN_PLACE:-}" = 1 ] ||
+        fail "HANDOFF_LOCAL_SCANS is set but $local_scans/keep isn't mounted"
       scans_dir=$local_scans
     fi
+    # The original scans' directories (#2653), when the export reads those: each name, and where
+    # it really is.
+    kept_roots=() kept_reals=()
+    case ${HANDOFF_SCANS_IN_PLACE:-} in
+      "") ;;
+      1)
+        [ "$scans_dir" = "$local_scans" ] && [ "${HANDOFF_CLAIMS:-}" = 1 ] ||
+          fail "HANDOFF_SCANS_IN_PLACE is for queue-fed pages on the BOINC host"
+        IFS=: read -r -a named <<< "${USNM_KEPT_SCANS:-}"
+        for kept_dir in ${named[@]+"${named[@]}"}; do
+          # An unmounted cache can leave its empty directory behind: one of the two sets is there
+          # in every scan directory, as push-boinc-scan.sh asks too.
+          if ! kept_real=$(realpath -e -- "$kept_dir" 2> /dev/null) ||
+            { [ ! -d "$kept_real/keep" ] && [ ! -d "$kept_real/buffer" ]; }; then
+            # It may hold another copy of a scan, and nothing here could tell. Only staged scans
+            # are read then, and a page without one waits.
+            log "warning: scan directory $kept_dir is not mounted; no scan is read in place"
+            kept_roots=() kept_reals=()
+            break
+          fi
+          kept_roots+=("$kept_dir") kept_reals+=("$kept_real")
+        done ;;
+      *) fail "HANDOFF_SCANS_IN_PLACE is 1 or unset" ;;
+    esac
+    # Whether a file of this name is staged, with no link on the way (Stage.has in
+    # scripts/ocr-node/stage_scans.py follows none either).
+    staged_file() {
+      local at=$local_scans part parts
+      IFS=/ read -r -a parts <<< "$1"
+      for part in "${parts[@]}"; do
+        at+=/$part
+        [ ! -L "$at" ] || return 1
+      done
+      [ -f "$at" ]
+    }
+    # The original of a scan listed as keep/<page>.<ext>, if it is there with its sidecar and both
+    # really are in one of those directories, whatever links lead to them. Fails if two of them hold
+    # different files under the name: nothing here says which one the push checked.
+    original_scan() {
+      local set dir real f file side found=""
+      for set in keep buffer; do
+        for dir in "${kept_roots[@]}"; do
+          f=$dir/$set/${1#keep/}
+          [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$f.json" ] && [ ! -L "$f.json" ] || continue
+          file=$(realpath -e -- "$f") && side=$(realpath -e -- "$f.json") || continue
+          for real in "${kept_reals[@]}"; do
+            [[ $file == "$real"/* && $side == "$file.json" ]] || continue
+            if [ -z "$found" ]; then
+              found=$file
+            elif [ "$found" != "$file" ]; then
+              cmp -s -- "$found" "$file" && cmp -s -- "$found.json" "$side" || return 1
+            fi
+            break
+          done
+        done
+      done
+      echo "$found"
+    }
     if [ -n "${HANDOFF_SCANS:-}" ]; then
       IFS=, read -r -a scans <<< "$HANDOFF_SCANS"
       [ "${#scans[@]}" -le 500 ] || fail "HANDOFF_SCANS is at most 500 cached scans"
-      scan_copies=()
+      scan_copies=() in_place=0
       for scan in "${scans[@]}"; do
         [[ "$scan" =~ ^keep/[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] && [[ "$scan" != *..* ]] ||
           fail "HANDOFF_SCANS must name cached scans under keep/"
         if [ "$scans_dir" = "$local_scans" ]; then
           # Exactly the listed files, copied out of the staging tree: an older scan of the page
           # in another format there must not stand in for the one just pushed.
+          # A staged copy comes first: the push stages a page again when it can't vouch for the
+          # original, or when an older copy is in the tree. A Penn State page is only ever read
+          # from its staged copy: the cached file can change under the same name.
+          from=""
+          if [ "${#kept_roots[@]}" -gt 0 ] && [[ $scan != keep/psu_* ]] &&
+            { ! staged_file "$scan" || ! staged_file "$scan.json"; }; then
+            from=$(original_scan "$scan") || fail "the scan directories hold different copies of $scan"
+          fi
+          if [ -n "$from" ]; then
+            # The limits a pushed scan has (scripts/ocr-node/stage_scans.py).
+            [ "$(stat -c %s -- "$from")" -le $((64 * 1024 * 1024)) ] &&
+              [ "$(stat -c %s -- "$from.json")" -le $((64 * 1024)) ] ||
+              fail "the original of $scan or its sidecar is over the size limit"
+            mkdir -p "$(dirname "$work/scans/$scan")"
+            scan_copies+=("$from" "$work/scans/$scan" "$from.json" "$work/scans/$scan.json")
+            in_place=$((in_place + 1))
+            continue
+          fi
           for suffix in "" .json; do
-            [ -f "$local_scans/$scan$suffix" ] && [ ! -L "$local_scans/$scan$suffix" ] ||
+            staged_file "$scan$suffix" ||
               fail "no $scan$suffix among the scans pushed to this host"
             mkdir -p "$(dirname "$work/scans/$scan")"
-            scan_copies+=("$scan$suffix")
+            scan_copies+=("$local_scans/$scan$suffix" "$work/scans/$scan$suffix")
           done
           continue
         fi
@@ -533,9 +687,9 @@ case "${HANDOFF_STEP:-}" in
       if [ "${#scan_copies[@]}" -gt 0 ]; then
         # Eight copies at a time (#2387). One at a time, 500 scans took about 80 s of a 105 s
         # export: the staging tree read at about 50 MB/s, and at about 350 MB/s eight at a time.
-        # Every name passed the pattern above, so none holds a blank, a quote or an @.
+        [ "$in_place" -eq 0 ] || log "reading $in_place of ${#scans[@]} scans in place"
         printf '%s\0' "${scan_copies[@]}" |
-          xargs -0 -r -P "$STAGE_PARALLEL" -I@ cp "$local_scans/@" "$work/scans/@" ||
+          xargs -0 -r -P "$STAGE_PARALLEL" -n 2 cp ||
           fail "copying the staged scans failed"
       fi
       if [ -n "${HANDOFF_JOBS:-}" ]; then
@@ -548,8 +702,8 @@ case "${HANDOFF_STEP:-}" in
         done
       fi
       # A queue-fed export builds its jobs from the claims, not the manifest (#1115). A line
-      # export's manifest was staged with its pages.
-      if [ -n "${HANDOFF_LINE_READ:-}" ]; then
+      # export's manifest was staged with its pages, and so was a Penn State batch's (#1592).
+      if [ -n "${HANDOFF_LINE_READ:-}" ] || $psu; then
         staged="$local_scans/manifests/$HANDOFF_MANIFEST"
         [ -f "$staged" ] && [ ! -L "$staged" ] || fail "no manifests/$HANDOFF_MANIFEST among the files staged on this host"
         mkdir -p "$(dirname "$work/manifests/$HANDOFF_MANIFEST")"
@@ -610,10 +764,13 @@ case "${HANDOFF_STEP:-}" in
       IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
       [ "${#pages[@]}" -le 500 ] || fail "HANDOFF_PAGES is at most 500 queue-fed pages"
       for page in "${pages[@]}"; do
-        doc=${page//\//_}
-        usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "claims/$doc.json" \
-          --to "$work/claims/$doc.json"
+        # Checked before xargs reads the names: no blank, quote or @.
+        [[ $page =~ ^[A-Za-z0-9/_-]+$ ]] || fail "HANDOFF_PAGES is a comma-separated list of page keys"
       done
+      printf '%s\0' "${pages[@]//\//_}" |
+        CLAIMS_TO="$work/claims" xargs -0 -r -P "$STAGE_PARALLEL" -I@ \
+          sh -c 'usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "claims/$1.json" --to "$CLAIMS_TO/$1.json"' _ @ ||
+        fail "copying the pages' claims failed"
       claim_args=(--claims "$work/claims")
     fi
     [ -z "${HANDOFF_TIMEOUT_SECS:-}" ] || claim_args+=(--timeout-secs "$HANDOFF_TIMEOUT_SECS")
@@ -658,11 +815,49 @@ case "${HANDOFF_STEP:-}" in
       while IFS= read -r f; do touched+=("jobs/$(basename "$(dirname "$f")")"); done \
         < <(find "$root/jobs" -mindepth 2 -maxdepth 2 -name record.json -newer "$stamp")
     fi
-    if [ "$scans_dir" = "$local_scans" ]; then
-      # The page is the pushed scan, which the bridge's submit reads on this host.
+    if [ "$scans_dir" = "$local_scans" ] && ! $psu; then
+      # The page is the pushed scan, which the bridge's submit reads on this host. A Penn State
+      # job keeps its own copy: its staged scan may be replaced or pruned before the submit.
       for d in ${touched[@]+"${touched[@]}"}; do rm -f "$root/$d/page"; done
     fi
-    put_back ${touched[@]+"${touched[@]}"}
+    if $psu; then
+      # A Penn State export run again without HANDOFF_JOBS builds the same job ids with new
+      # times. Its first records may be submitted already, so they are never written over.
+      # Other settings (a page deadline, an engine image) build another id for the same page,
+      # so each page's job is also written down, under psu-pages/<plan>/<page>.
+      again=()
+      IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
+      for d in ${touched[@]+"${touched[@]}"}; do
+        id=${d#jobs/}
+        [[ ,${HANDOFF_JOBS:-}, != *",$id,"* ]] || continue
+        doc=""
+        for page in "${pages[@]}"; do
+          ! grep -qF -- "\"$page\"" "$root/$d/record.json" || doc=${page//\//_}
+        done
+        [ -n "$doc" ] || fail "job $id is for none of HANDOFF_PAGES; nothing was written back"
+        usnm-boinc handoff get --from-url "$HANDOFF_URL" --prefix "psu-pages/$HANDOFF_PLAN/$doc" \
+          --to "$work/owners/$doc" || fail "looking for the job of $doc failed; nothing was written back"
+        if [ -f "$work/owners/$doc/job" ]; then
+          owner=$(< "$work/owners/$doc/job")
+          [ "$owner" = "$id" ] ||
+            fail "plan $HANDOFF_PLAN has job $owner for $doc already, so nothing was written back; run it again with that job's settings"
+        fi
+        mkdir -p "$work/owned/$doc"
+        printf '%s\n' "$id" > "$work/owned/$doc/job"
+        usnm-boinc handoff get --from-url "$HANDOFF_URL" --prefix "dispatch/jobs/$id" \
+          --to "$work/earlier/$id" || fail "looking for an earlier record of job $id failed; nothing was written back"
+        [ ! -f "$work/earlier/$id/record.json" ] || again+=("$id")
+      done
+      if [ "${#again[@]}" -gt 0 ]; then
+        fail "exported already, so nothing was written back; to go on, add HANDOFF_JOBS=$(IFS=,; echo "${again[*]}")"
+      fi
+      # Before the records: an export that stops between the two can only be run again as it was.
+      if [ -d "$work/owned" ]; then
+        usnm-boinc handoff put --from "$work/owned" --to-url "$HANDOFF_URL" \
+          --prefix "psu-pages/$HANDOFF_PLAN" || fail "writing down each page's job failed; run the same export again"
+      fi
+    fi
+    put_back_jobs ${touched[@]+"${touched[@]}"}
     exit "$rc" ;;
   claim)
     [ -n "${QUEUE_URL:-}" ] || fail "QUEUE_URL is not set (the job's own setting)"

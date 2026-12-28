@@ -56,7 +56,7 @@ class CheckLinuxWrapper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             wrapper = root / "docker_wrapper_aarch64-unknown-linux-gnu"
-            wrapper.write_bytes(elf64_header(module.CPU["aarch64-unknown-linux-gnu"]))
+            wrapper.write_bytes(elf64_header(module.CPU["aarch64-unknown-linux-gnu"]) + module.PATCH_MARK)
             digest = hashlib.sha256(wrapper.read_bytes()).hexdigest()
             pin = root / "BOINC_COMMIT"
             repo = Path(__file__).resolve().parents[2]
@@ -68,6 +68,10 @@ class CheckLinuxWrapper(unittest.TestCase):
                 )
             )
             module.check(wrapper, "aarch64-unknown-linux-gnu", digest, pin)
+            stock = root / "stock"
+            stock.write_bytes(wrapper.read_bytes().replace(module.PATCH_MARK, b""))
+            with self.assertRaisesRegex(ValueError, "without boinc/scripts/patch-wrapper-temporary-exit.py"):
+                module.check(stock, "aarch64-unknown-linux-gnu", hashlib.sha256(stock.read_bytes()).hexdigest(), pin)
             with self.assertRaisesRegex(ValueError, "architecture"):
                 module.check(wrapper, "x86_64-pc-linux-gnu", digest, pin)
             with self.assertRaisesRegex(ValueError, "SHA-256"):
@@ -108,10 +112,11 @@ class CheckLinuxWrapper(unittest.TestCase):
                 command = [sys.executable, script, "--platform", "x86_64-pc-linux-gnu", "--wrapper", wrapper]
                 return subprocess.run([*command, *extra], capture_output=True, text=True)
 
-        good = elf64(module.EM_X86_64, None)
+        good = elf64(module.EM_X86_64, None) + module.PATCH_MARK
         self.assertEqual(run(good, "--server-built").returncode, 0)
         self.assertIn("GLIBC_2.36", run(elf64(module.EM_X86_64, ["GLIBC_2.36"]), "--server-built").stderr)
         self.assertIn("architecture", run(elf64(module.EM_AARCH64, None), "--server-built").stderr)
+        self.assertIn("patch-wrapper-temporary-exit.py", run(elf64(module.EM_X86_64, None), "--server-built").stderr)
         self.assertIn("are required", run(good).stderr)
         self.assertIn("takes no", run(good, "--server-built", "--sha256", "0" * 64).stderr)
 

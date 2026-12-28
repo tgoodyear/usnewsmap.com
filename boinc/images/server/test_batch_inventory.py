@@ -75,6 +75,25 @@ class InventoryTests(unittest.TestCase):
         }))
         self.assertEqual(self.payload()["jobs"][self.job],
                          {"stage": "reserved", "spool": None, "refused_at": at})
+        # A reason that trying again can't change is given too; any other is not.
+        for lasting in (True, False):
+            (self.root / "gate/refused" / f"{self.job}.json").write_text(
+                json.dumps({"at": at, "lasting": lasting, "reason": "no such worker"}))
+            said = {"refused_lasting": True, "refused_reason": "no such worker",
+                    "refused_stamp": ""} if lasting else {}
+            self.assertEqual(self.payload()["jobs"][self.job],
+                             {"stage": "reserved", "spool": None, "refused_at": at, **said})
+        # The refusal of an earlier reservation under the same id says nothing of this one.
+        for stamp, said in ("20261221T090000000000Z", {"refused_at": at}), ("20261220T090000000000Z", {}):
+            (self.root / "gate/refused" / f"{self.job}.json").write_text(json.dumps({"at": at, "stamp": stamp}))
+            (self.root / "jobs" / self.job / "record.json").write_text(json.dumps({
+                "job": {"id": self.job}, "stage": "reserved", "stamp": "20261221T090000000000Z"}))
+            self.assertEqual(self.payload()["jobs"][self.job], {"stage": "reserved", "spool": None, **said})
+        # One that lasts names its reservation.
+        stamp = "20261221T090000000000Z"
+        (self.root / "gate/refused" / f"{self.job}.json").write_text(
+            json.dumps({"at": at, "stamp": stamp, "lasting": True, "reason": "no such worker"}))
+        self.assertEqual(self.payload()["jobs"][self.job]["refused_stamp"], stamp)
 
     def test_a_terminal_marker_is_reported_and_whole_outputs_alone_are_not(self):
         # #2340: the controller may collect a job whose bridge journal is at failed only when
@@ -230,6 +249,17 @@ class InventoryTests(unittest.TestCase):
             self.run_main("5\t2\n")
         with self.assertRaisesRegex(ValueError, "per-app"):
             inventory.inventory(self.root, self.results, [3, 2], "b" * 32, pending_by_app={"usnm_qwen": -1})
+
+    def test_says_how_the_submit_steps_checks_are_set(self):
+        for env, gates in (({}, ("0", "0")),
+                           ({"USNM_REFUSE_UNTESTED_KINDS": "preview", "USNM_PAIRING_GATE": ""}, ("preview", "0")),
+                           ({"USNM_REFUSE_UNTESTED_KINDS": "1", "USNM_PAIRING_GATE": "1"}, ("1", "1"))):
+            with patch.dict(inventory.os.environ, env):
+                for name in ("USNM_REFUSE_UNTESTED_KINDS", "USNM_PAIRING_GATE"):
+                    if name not in env:
+                        inventory.os.environ.pop(name, None)
+                self.assertEqual(self.run_main("2\n")["job_gates"],
+                                 dict(zip(("untested_kinds", "pairings"), gates)))
 
     def test_reports_units_assigned_to_a_host_with_no_result_after_their_deadline(self):
         # #1944: by app, apps with none and units of no known app left out; the rows come last.

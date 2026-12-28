@@ -384,6 +384,9 @@ fn skip_reason(record: &Record) -> Option<&'static str> {
         Some("bundled or unbundled")
     } else if record.job.lines.is_some() {
         Some("a line job")
+    } else if crate::is_psu(&record.job) {
+        // Only a worker from #2708 on takes its scan (#1592), and this path pins no version.
+        Some("a Penn State page (#1592)")
     } else if !matches!(record.job.exact_only(), Ok(false)) {
         // Its id hashes the exact score (#2600): a worker built before #2574 refuses it.
         Some("exact-only (#2600)")
@@ -402,14 +405,19 @@ fn skip_reason(record: &Record) -> Option<&'static str> {
     }
 }
 
-/// Why the BOINC server's own record of job `id` under `root` keeps it from being sent. The
-/// server marks a page it submitted, bundled or requeued out of a bundle there only: collection
+/// Why the BOINC server's own record of `job`, the controller's record, keeps it from being sent.
+/// The server marks a page it submitted, bundled or requeued out of a bundle there only: collection
 /// leaves the controller's record as it was, a plain first attempt (#2651).
-fn server_skip_reason(root: &Path, id: &str) -> anyhow::Result<Option<&'static str>> {
+fn server_skip_reason(root: &Path, job: &Record) -> anyhow::Result<Option<&'static str>> {
+    const GIVEN_UP: &str = "it was given up and settled as failed on the BOINC server";
+    let id = &job.job.id;
     // Only a job with no entry at all is new to the server. Any entry, a dangling symlink too,
-    // must hold a record that loads.
+    // must hold a record that loads. The archive removes a given-up job's entry and leaves its
+    // refusal, and the controller's record can be a copy from before that.
     match std::fs::symlink_metadata(dir(root, id)?) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(crate::gate::given_up(root, job)?.then_some(GIVEN_UP));
+        }
         entry => entry.context("looking for the BOINC server's record")?,
     };
     let record = load(root, id).context("reading the BOINC server's record")?;
@@ -418,6 +426,12 @@ fn server_skip_reason(root: &Path, id: &str) -> anyhow::Result<Option<&'static s
             Some("the BOINC server requeued it out of a bundle")
         } else if record.stage != Stage::Reserved {
             Some("the BOINC server has already submitted it")
+        } else if crate::gate::given_up(root, &record)? || crate::gate::given_up(root, job)? {
+            // Of the server's reservation, or of the older one in the controller's copy.
+            Some(GIVEN_UP)
+        } else if record.stamp != job.stamp {
+            // A later refusal replaces the one that says the older reservation was given up.
+            Some("the BOINC server has another reservation of it")
         } else {
             skip_reason(&record)
         },
@@ -902,8 +916,8 @@ pub async fn run(cfg: &Config, root: &Path, ids: &[String], all: bool) -> anyhow
             }
         };
         let mut skip = item.skip_reason();
-        if let (None, Item::Ocr(_), Some(server)) = (skip, &item, &cfg.server_root) {
-            skip = match server_skip_reason(server, &id) {
+        if let (None, Item::Ocr(job), Some(server)) = (skip, &item, &cfg.server_root) {
+            skip = match server_skip_reason(server, job) {
                 Ok(why) => why,
                 Err(e) => {
                     report.failed += 1;
@@ -1507,7 +1521,7 @@ mod tests {
         let controller = tempfile::tempdir().unwrap();
         let server = tempfile::tempdir().unwrap();
         let page = b"page bytes";
-        let r: Vec<Record> = (1..=6).map(|seq| record(page, seq, |_| {})).collect();
+        let r: Vec<Record> = (1..=7).map(|seq| record(page, seq, |_| {})).collect();
         for r in &r {
             stage(controller.path(), r, page);
         }
@@ -1517,7 +1531,7 @@ mod tests {
             stage(server.path(), &copy, page);
         };
         // 0 and 1 were requeued by the server's own code; 2 waits in a bundle; 3 was submitted
-        // alone; 4 was only pulled; the server has no record of 5.
+        // alone; 4 was only pulled; the server has no record of 5; 6 was given up.
         for i in 0..3 {
             on_server(i, &|r| {
                 r.stage = Stage::Submitted;
@@ -1529,13 +1543,25 @@ mod tests {
         }
         on_server(3, &|r| r.stage = Stage::Submitted);
         on_server(4, &|_| {});
+        on_server(6, &|r| {
+            r.ledger = Some(crate::LedgerRow::from_queued(&r.queued().unwrap()));
+        });
+        let on = crate::gate::Settings {
+            untested: crate::gate::Mode::On,
+            ..crate::gate::Settings::OFF
+        };
+        let given_up = load(server.path(), &r[6].job.id).unwrap();
+        assert!(crate::gate::refuse(server.path(), &given_up, Some(999), false, on).unwrap());
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("results")).unwrap();
+        crate::gate::give_up(server.path(), project.path(), &given_up.job.id).unwrap();
 
         let (s, base) = serve(Mock::default()).await;
-        // The controller's root alone shows six plain first attempts.
+        // The controller's root alone shows seven plain first attempts.
         let alone = run(&cfg(&base, 100, true), controller.path(), &[], true)
             .await
             .unwrap();
-        assert_eq!(alone.submitted, 6);
+        assert_eq!(alone.submitted, 7);
 
         let checked = cfg(&base, 100, false)
             .with_server_root(server.path())
@@ -1543,9 +1569,13 @@ mod tests {
         let report = run(&checked, controller.path(), &[], true).await.unwrap();
         assert_eq!(
             report.to_string(),
-            "submitted 2, already there 0, skipped 4, failed 0"
+            "submitted 2, already there 0, skipped 5, failed 0"
         );
         for (i, why) in [
+            (
+                6,
+                "it was given up and settled as failed on the BOINC server",
+            ),
             (0, "the BOINC server requeued it out of a bundle"),
             (1, "the BOINC server requeued it out of a bundle"),
             (2, "the BOINC server has already submitted it"),
@@ -1565,6 +1595,36 @@ mod tests {
         let mut want = [r[4].job.workunit(), r[5].job.workunit()];
         want.sort_unstable();
         assert_eq!(sent, want);
+        drop(m);
+
+        // The server has a later reservation, and the controller's record is a copy of the one that
+        // was given up. The later one itself may go.
+        let mut later = given_up.clone();
+        later.stamp = "a later reservation".to_owned();
+        save(server.path(), &later).unwrap();
+        let why = server_skip_reason(server.path(), &given_up).unwrap();
+        assert!(why.is_some_and(|w| w.contains("given up")), "{why:?}");
+        assert_eq!(server_skip_reason(server.path(), &later).unwrap(), None);
+        // Nor when the later one is refused too, which replaces the refusal of the first.
+        let refusal = server.path().join("gate/refused");
+        let refusal = refusal.join(format!("{}.json", r[6].job.id));
+        let first = std::fs::read(&refusal).unwrap();
+        assert!(crate::gate::refuse(server.path(), &later, Some(999), false, on).unwrap());
+        let why = server_skip_reason(server.path(), &given_up).unwrap();
+        assert!(
+            why.is_some_and(|w| w.contains("another reservation")),
+            "{why:?}"
+        );
+        std::fs::write(&refusal, first).unwrap();
+
+        // The archive removes the given-up job's entry. Its refusal still counts for that
+        // reservation, and not for a later one.
+        std::fs::remove_dir_all(server.path().join("jobs").join(&r[6].job.id)).unwrap();
+        let why = server_skip_reason(server.path(), &r[6]).unwrap();
+        assert!(why.is_some_and(|w| w.contains("given up")), "{why:?}");
+        let mut again = r[6].clone();
+        again.stamp = "a later reservation".to_owned();
+        assert_eq!(server_skip_reason(server.path(), &again).unwrap(), None);
     }
 
     #[tokio::test]
@@ -1616,6 +1676,10 @@ mod tests {
             lines: vec![],
         });
         assert_eq!(skip_reason(&r), Some("a line job"));
+        // A Penn State page (#1592) needs a pinned version.
+        let mut r = record(page, 1, |_| {});
+        r.job.message.batch = "psu_pst_test".into();
+        assert_eq!(skip_reason(&r), Some("a Penn State page (#1592)"));
         // An exact-only id (#2600) is refused by the workers, so it is never sent.
         let mut r = record(page, 1, |_| {});
         r.job.message.score = Some(0.235_294_117_647_058_82);

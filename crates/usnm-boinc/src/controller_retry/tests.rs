@@ -1220,6 +1220,49 @@ async fn an_interrupted_retry_is_made_again_as_it_was() {
 }
 
 #[tokio::test]
+async fn an_index_of_an_earlier_run_under_the_same_id_is_replaced() {
+    // #2725: the archive took the earlier parent and its child; the index stayed.
+    let fx = Fx::new().await;
+    fx.put_live().await;
+    let request = fx.request(None);
+    let index = format!("dispatch/retries/{}.json", fx.id());
+    let put = |value: serde_json::Value| {
+        fx.handoff.put(
+            &index,
+            serde_json::to_vec(&value).unwrap(),
+            "application/json",
+        )
+    };
+    let old = "c".repeat(64);
+    // Without a stamp it can't be told apart for sure: refused, not reported as done.
+    put(serde_json::json!({ "child": old })).await.unwrap();
+    let error = format!("{:#}", fx.run(&request).await.unwrap_err());
+    assert!(error.contains("probably an earlier run's"), "{error}");
+    put(serde_json::json!({ "child": old, "stamp": "20200101T000000000000Z" }))
+        .await
+        .unwrap();
+    let Outcome::Prepared { child, exported } = fx.run(&request).await.unwrap() else {
+        panic!("expected a prepared child");
+    };
+    assert!(exported);
+    assert_ne!(child, old);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fx.handoff.get(&index).await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({ "child": child, "stamp": fx.parent.stamp })
+    );
+    // A repeat finds the new child.
+    assert_eq!(
+        fx.run(&request).await.unwrap(),
+        Outcome::Prepared {
+            child,
+            exported: false
+        }
+    );
+}
+
+#[tokio::test]
 async fn an_intent_that_reserved_nothing_is_replaced() {
     let fx = Fx::new().await;
     let archive = fx.archive();

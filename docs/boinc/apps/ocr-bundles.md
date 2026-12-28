@@ -59,17 +59,41 @@ saved outputs changed. A page that fails (Tesseract error, output over its limit
 wrong scan, refused model) is returned as `error`, and the rest still run. Only an unusable
 unit fails the whole task: a missing or short `pages`, an invalid manifest, or no Tesseract.
 
+A Tesseract killed with SIGKILL is the exception (#2732): the page is not recorded, and the
+worker asks the client to restart the task three to five minutes later, at that page. One kill
+is not retried: when cgroup v2 says the container went over its own limit, the page fails at
+once, because it would again. The worker also checks free memory, when the task starts and
+between pages, and too little of it makes the same request to restart later. Between pages it
+looks only at the machine's (or VM's) memory, because waiting frees nothing the container
+itself holds. Scans are read from `pages` one at a time.
+
+While the engine is looked up, while a page is read and while the outputs are written, the
+worker also keeps the request (`boinc_temporary_exit`) in the slot, so a container that is
+killed whole is restarted too instead of failing with exit code 137. It puts the file back if a
+restarted client deletes it. A worker that crashes is not restarted: the task fails with its
+own exit code.
+
+Kills are counted in `usnm_memory_kills.json` in the slot; a run that ended because the machine
+restarted, or that `docker_wrapper` stopped because it couldn't get the container's status,
+isn't charged to a page. A page killed three times is returned as `error`, and after 30 kills
+in one task none is
+retried. When the engine caused a page's `error`, the text ends with a `usnm_engine_failure`
+line that has the class. The server keeps it in the note it writes for the page. The code is
+`crates/usnm-boinc/src/memgate.rs`; a single-page unit works the same way.
+
 ## The server
 
 - **Submission.** `submit-remote` takes `JOB_UNITS=<id>+<id>...,<id>` and
-  `BUNDLE_APP_VERSION`. It pulls every page of the step from the hand-off container in one
+  `BUNDLE_APP_VERSION`. A step holds up to 256 pages (eight bundles of 32); the bridge job
+  that accepts a step this size is deployed before the scheduler that sends it. It pulls every page of the step from the hand-off container in one
   `usnm-boinc handoff pull --list --parallel N` call, which copies N pages at a time under
   one hold of the hand-off root's lock and prints `<id> <state>` for each. N is 4 unless the
   host's `bridge.env` sets `USNM_PULL_PARALLEL` (1 to 16): a pull holds its page in memory, a
   page may be 128 MiB, and the Azure bridge job has 1 GiB. If that call fails,
   no unit of the step is submitted; a repeat of the call reports the state of a page it pulled
   before. With `USNM_SHARE_SCANS=1` the pages stay in the staging tree and are read from there
-  ([batch-scheduler.md](../server/batch-scheduler.md#sharing-scans-instead-of-copying-them-2653)).
+  ([batch-scheduler.md](../server/batch-scheduler.md#sharing-scans-instead-of-copying-them-2653)),
+  or from the scan cache when the plan reads scans in place.
   Then it runs
   `usnm-boinc submit-bundle` once for the step, with a `--unit <id>+<id>...` for each unit
   that still has reserved pages, and `--parallel M`. M is 1 unless the host's `bridge.env`
@@ -155,7 +179,10 @@ Before it submits bundles, the tick checks `bundle_app_version` against the inve
 `ocr_app_versions` (#1687): the `usnm_ocr` versions not deprecated in the database, and the
 app's `min_version`. It refuses, after collection and before any submission, when the pinned
 version is held, isn't published, or is outranked on a platform where it is published, since
-the scheduler would never send those units. Single-page units carry no pin and aren't checked.
+the scheduler would never send those units. A page that goes alone from such a plan
+is pinned to that version and checked too, so a newer released worker, whose hosts aren't
+trusted yet, never gets it. A step whose units are all one page goes as `JOB_IDS` with
+`BUNDLE_APP_VERSION`. Pages of a plan without bundles carry no pin.
 
 ## Rollout runbook (waits for the maintainer's go)
 
@@ -562,8 +589,28 @@ jq -r 'select(.plan == "chr-lines-1621") | "\(.job.id) \(.stage) \(.job.message.
 
 Each line is a job id, its stage and its page. Keep the jobs of this export's pages, including
 any still at `prepared`. Run the export again with the same variables plus `--var HANDOFF_JOBS=<those job ids>`, so the existing
-records load. If a write-back failed and the log has `USNM-HANDOFF-RECORD` lines, restore the
-records from them first.
+records load.
+
+If a write-back failed, first settle the jobs the store lost. The log has their records, on
+`USNM-HANDOFF-RECORD` lines, along with those of some jobs that were written after all. Hold the
+hand-off lock while you do it. For each job with such a line:
+
+- **The store has `jobs/<job id>/record.json`:** leave the job alone. A job's record is written
+  after its other files, so the job is complete. It may also have moved on since, and the log's
+  record would undo that.
+- **The store has no record:** that alone doesn't show that the write failed, because the archive
+  removes a finished job's record. Restore the record only if all of these are true:
+  - No later line of the log says the job was written.
+  - The controller's journal has no such job, and neither has any archive batch.
+  - BOINC has no workunit for it.
+  - Its scan is still in the staging area or the kept store, with the sha256 that the record names.
+    The log doesn't have the scan, and `HANDOFF_JOBS` doesn't stage it again.
+  - For a line job, its LoC ALTO and `line-read` files are in the store. The log doesn't have those
+    either.
+
+  Then write the job's last `USNM-HANDOFF-RECORD` line there as `record.json`, after its
+  `request.json` if that is missing. The request is the record's `job` field (`jq .job`). If any
+  of these is false or you can't tell, leave the job out and settle it by hand.
 
 ### 5. Submit, collect and check
 

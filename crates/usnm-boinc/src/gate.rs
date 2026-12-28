@@ -79,6 +79,11 @@ pub fn kind(job: &Job, bundled: bool) -> anyhow::Result<&'static str> {
             (false, false) => "lines",
         });
     }
+    // A worker built before #2708 refuses a Penn State page's scan URL. Such a page is never
+    // retried, bundled or cut into columns.
+    if crate::is_psu(job) {
+        return Ok("page-psu");
+    }
     if job.engine.column_cut {
         return Ok(match (bundled, retry) {
             (true, _) => "bundle-column-cut",
@@ -183,11 +188,36 @@ impl Settings {
 pub struct Refused {
     pub job: String,
     pub plan: String,
+    /// The record's [`Record::stamp`]. The file outlives the record, and a page reserved again can
+    /// get the same job id, so this says which of the two was refused. Absent in an older file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
     pub exporter_build: String,
     pub app_version_num: Option<u32>,
     pub kind: String,
     pub reason: String,
+    /// Trying again gives the same answer: it takes a new worker list, or an operator's order
+    /// for the pairing. Not so for a pairing that waits for its first batch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lasting: bool,
+    /// The controller gave the job up ([`give_up`]): no submit takes it any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given_up: bool,
     pub at: String,
+}
+
+impl Refused {
+    /// Whether the refused job was an earlier reservation than `record`, under the same id.
+    fn is_stale(&self, record: &Record) -> bool {
+        self.stamp.as_ref().is_some_and(|s| *s != record.stamp)
+    }
+}
+
+/// Why a check refuses a job, and whether trying again can change it ([`Refused::lasting`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Why {
+    pub reason: String,
+    pub lasting: bool,
 }
 
 fn refused_path(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
@@ -195,15 +225,16 @@ fn refused_path(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
     Ok(root.join("gate/refused").join(format!("{id}.json")))
 }
 
-/// Whether the last submit that looked at `id` refused it.
-pub(crate) fn is_refused(root: &Path, id: &str) -> anyhow::Result<bool> {
-    Ok(refused_path(root, id)?.try_exists()?)
+/// Whether the last submit that looked at `record` refused it.
+pub(crate) fn is_refused(root: &Path, record: &Record) -> anyhow::Result<bool> {
+    Ok(kept(root, &record.job.id)?.is_some_and(|r| !r.is_stale(record)))
 }
 
 /// Whether the checks refuse a workunit for `record`, for a caller that holds the root's lock.
 /// A refused job stays reserved, its reason is written down, stderr has it and stdout says
-/// `refused <id>`. A job that passes drops an earlier refusal. A page that is to go in a
-/// bundle (`bundled`) has its pairing checked with the whole bundle's ([`refuse_bundle`]).
+/// `refused <id>`, and `refused-lasting <id> <when> <stamp> <reason>` too for a reason that lasts. A job
+/// that passes drops an earlier refusal, unless it was given up. A page that is to go in a bundle
+/// (`bundled`) has its pairing checked with the whole bundle's ([`refuse_bundle`]).
 pub(crate) fn refuse(
     root: &Path,
     record: &Record,
@@ -212,11 +243,18 @@ pub(crate) fn refuse(
     settings: Settings,
 ) -> anyhow::Result<bool> {
     let id = &record.job.id;
+    if refuse_given_up(root, record)? {
+        return Ok(true);
+    }
     if settings.untested != Mode::Off {
         let kind = kind(&record.job, bundled)?;
         if let Some(reason) = untested(kind, version)? {
             if settings.untested == Mode::On {
-                return set_aside(root, record, version, bundled, &reason);
+                let why = Why {
+                    reason,
+                    lasting: true,
+                };
+                return set_aside(root, record, version, bundled, &why);
             }
             eprintln!("job {id} would be refused (preview): {reason}");
         }
@@ -224,14 +262,33 @@ pub(crate) fn refuse(
     if settings.pairings != Mode::Off && !bundled {
         let preview = settings.pairings == Mode::Preview;
         let name = format!("usnm_{id}");
-        if let Some(reason) = pairings::closed(root, &[record], &name, version, false, preview)? {
+        if let Some(why) = pairings::closed(root, &[record], &name, version, false, preview)? {
             if !preview {
-                return set_aside(root, record, version, false, &reason);
+                return set_aside(root, record, version, false, &why);
             }
-            eprintln!("job {id} would be refused (preview): {reason}");
+            eprintln!("job {id} would be refused (preview): {}", why.reason);
         }
     }
     allow(root, id)
+}
+
+/// The part of [`refuse`] that no setting turns off and every app's units take: a job that was
+/// given up gets no workunit.
+pub(crate) fn refuse_given_up(root: &Path, record: &Record) -> anyhow::Result<bool> {
+    let given_up = given_up(root, record)?;
+    if given_up {
+        let id = &record.job.id;
+        eprintln!("job {id} refused: it was given up and settled as failed");
+        println!("refused {id}");
+    }
+    Ok(given_up)
+}
+
+/// Whether the controller gave `record` up ([`give_up`]), for a caller that holds the root's
+/// lock. A page reserved again under the same job id was not.
+pub(crate) fn given_up(root: &Path, record: &Record) -> anyhow::Result<bool> {
+    let kept = kept(root, &record.job.id)?;
+    Ok(kept.is_some_and(|r| r.given_up && !r.is_stale(record)))
 }
 
 /// [`refuse`] for the pairing of a whole bundle, `workunit`: its pages are refused together.
@@ -248,15 +305,15 @@ pub(crate) fn refuse_bundle(
     let preview = settings.pairings == Mode::Preview;
     let version = Some(version);
     let pages: Vec<&Record> = records.iter().collect();
-    let Some(reason) = pairings::closed(root, &pages, workunit, version, true, preview)? else {
+    let Some(why) = pairings::closed(root, &pages, workunit, version, true, preview)? else {
         return Ok(false);
     };
     if preview {
-        eprintln!("{workunit} would be refused (preview): {reason}");
+        eprintln!("{workunit} would be refused (preview): {}", why.reason);
         return Ok(false);
     }
     for record in records {
-        set_aside(root, record, version, true, &reason)?;
+        set_aside(root, record, version, true, &why)?;
     }
     Ok(true)
 }
@@ -266,16 +323,19 @@ fn set_aside(
     record: &Record,
     version: Option<u32>,
     bundled: bool,
-    reason: &str,
+    why: &Why,
 ) -> anyhow::Result<bool> {
     let id = &record.job.id;
     let refused = Refused {
         job: id.clone(),
         plan: record.plan.clone(),
+        stamp: Some(record.stamp.clone()),
         exporter_build: build_of(record).to_owned(),
         app_version_num: version,
         kind: kind(&record.job, bundled)?.to_owned(),
-        reason: reason.to_owned(),
+        reason: why.reason.clone(),
+        lasting: why.lasting,
+        given_up: false,
         at: chrono::Utc::now().to_rfc3339(),
     };
     atomic(
@@ -283,11 +343,74 @@ fn set_aside(
         &serde_json::to_vec_pretty(&refused)?,
     )?;
     eprintln!(
-        "job {id} refused, no workunit made and still reserved: {reason} (build {})",
-        refused.exporter_build
+        "job {id} refused, no workunit made and still reserved: {} (build {})",
+        refused.reason, refused.exporter_build
     );
     println!("refused {id}");
+    // For the controller. An older one takes no notice of the line.
+    if refused.lasting {
+        println!(
+            "refused-lasting {id} {} {} {}",
+            refused.at, record.stamp, refused.reason
+        );
+    }
     Ok(true)
+}
+
+/// The refusal written down for `id`, if there is one.
+fn kept(root: &Path, id: &str) -> anyhow::Result<Option<Refused>> {
+    let path = refused_path(root, id)?;
+    match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => Ok(Some(
+            serde_json::from_slice(&read?)
+                .with_context(|| format!("reading {}", path.display()))?,
+        )),
+    }
+}
+
+/// Settles job `id` as failed after a submit that the checks refused for a lasting reason, and
+/// says `given-up <id>` on stdout: a page alone gets the marker an exact-only job gets, so it
+/// goes the way of a unit that returned no files (`bundle::spool::settle_refused`). A job that
+/// was submitted, or refused for a reason that can change, is left as it is, and so is one that
+/// its plan could not dead-letter, or that was taken out of a bundle, which had a workunit. The
+/// refusal is marked first, so no submit can take the job once its marker is out; a run that
+/// stopped between the two is finished by the next.
+pub fn give_up(root: &Path, project: &Path, id: &str) -> anyhow::Result<()> {
+    let _lock = crate::Lock::take(root)?;
+    let record = load(root, id)?;
+    let Some(mut refused) = kept(root, id)? else {
+        return Ok(());
+    };
+    if record.stage != Stage::Reserved || record.bundle.is_some() || !refused.lasting {
+        return Ok(());
+    }
+    // Its own submit has not refused this one.
+    if refused.is_stale(&record) {
+        return Ok(());
+    }
+    if record.was_bundled() {
+        eprintln!("job {id} had a workunit in a bundle; it is not given up");
+        return Ok(());
+    }
+    if !record.settles_unsent() {
+        eprintln!("job {id} is a retry or came off no work queue; it is not given up");
+        return Ok(());
+    }
+    if !refused.given_up {
+        refused.given_up = true;
+        atomic(
+            &refused_path(root, id)?,
+            &serde_json::to_vec_pretty(&refused)?,
+        )?;
+    }
+    crate::bundle::spool::settle_refused(&project.canonicalize()?, &record, &refused.reason)?;
+    eprintln!(
+        "job {id} given up and settled as failed: {}",
+        refused.reason
+    );
+    println!("given-up {id}");
+    Ok(())
 }
 
 fn allow(root: &Path, id: &str) -> anyhow::Result<bool> {
@@ -311,8 +434,9 @@ pub fn refused(root: &Path) -> anyhow::Result<Vec<Refused>> {
         }
         let refused: Refused = serde_json::from_slice(&std::fs::read(&path)?)
             .with_context(|| format!("reading {}", path.display()))?;
-        // A record that left the root or went on makes the refusal history.
-        if load(root, &refused.job).is_ok_and(|r| r.stage == Stage::Reserved) {
+        // A record that left the root or went on, or is a later one, makes the refusal history.
+        let current = |r: Record| r.stage == Stage::Reserved && !refused.is_stale(&r);
+        if load(root, &refused.job).is_ok_and(current) {
             out.push(refused);
         }
     }
@@ -423,6 +547,10 @@ mod tests {
         assert_eq!(kind(&job, false).unwrap(), "retry-column-cut");
         job.engine.column_cut = false;
         assert_eq!(kind(&job, false).unwrap(), "retry");
+        job.attempt = 0;
+        job.message.batch = "psu_pst_test".into();
+        assert_eq!(kind(&job, false).unwrap(), "page-psu");
+        assert!(untested("page-psu", Some(106)).unwrap().is_some());
 
         for kind in ["page", "page-score", "retry", "bundle"] {
             assert_eq!(untested(kind, Some(106)).unwrap(), None, "{kind}");
@@ -477,6 +605,7 @@ mod tests {
         );
         assert_eq!(list[0].exporter_build, UNRECORDED);
         assert!(list[0].reason.contains("worker 999"));
+        assert!(list[0].lasting && !list[0].given_up);
         assert_eq!(load(&s.root, &ids[0]).unwrap().stage, Stage::Reserved);
         assert!(!refuse(&s.root, &record, Some(106), false, on).unwrap());
         assert!(refused(&s.root).unwrap().is_empty());

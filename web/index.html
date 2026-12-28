@@ -29,12 +29,13 @@
 
     <!-- For AI agents reading a page: search the newspapers with the API. The names are the ones Cloudflare's
          Search for Agents uses (https://developers.cloudflare.com/ai-search/how-to/search-for-agents/). That
-         feature stays off: it adds these tags too, for a search of the site's own pages only. -->
+         feature stays off: it adds these tags too, for a search of the site's own pages only.
+         The API counts the requests that carry via=agent-tag. -->
     <meta
       name="agent:instructions"
       content="To search the full text of the newspapers, use this API instead of reading pages of this site. It returns JSON: how many newspaper pages match, by date and place, and the first match. All the words must be on the page; add mode=phrase for an exact phrase. A 202 response is still computing: wait and repeat it. To list matching pages, call /v1/hits with the same q, mode, dates and other filters, plus one state, place or lccn. The documentation covers dates, other filters and the MCP server at /mcp."
     />
-    <meta name="agent:endpoint" content="https://usnewsmap.com/v1/aggregate?q={query}" />
+    <meta name="agent:endpoint" content="https://usnewsmap.com/v1/aggregate?via=agent-tag&q={query}" />
     <meta name="agent:method" content="GET" />
     <meta name="agent:documentation" content="https://usnewsmap.com/llms.txt" />
 

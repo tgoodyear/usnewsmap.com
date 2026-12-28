@@ -217,6 +217,22 @@ fn a_finished_unit_ends_the_task_and_a_failed_one_is_an_error() {
 }
 
 #[cfg(unix)]
+/// The client keeps a finish file across a restart, then aborts the task for it (#2732).
+#[test]
+fn a_unit_that_asked_for_a_retry_leaves_no_finish_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = dir.path().join(crate::memgate::TEMPORARY_EXIT_FILE);
+    std::fs::write(&request, "180\nnot enough memory\n").unwrap();
+    finish(dir.path()).unwrap();
+    assert!(!dir.path().join(FINISH_FILE).exists());
+    assert!(request.exists(), "the client still has to read it");
+
+    // The client deletes the request when it starts the task again.
+    std::fs::remove_file(&request).unwrap();
+    finish(dir.path()).unwrap();
+    assert!(dir.path().join(FINISH_FILE).exists());
+}
+
 #[test]
 fn a_unit_that_exits_at_the_cpu_limit_status_is_reported_as_too_slow() {
     let dir = tempfile::tempdir().unwrap();

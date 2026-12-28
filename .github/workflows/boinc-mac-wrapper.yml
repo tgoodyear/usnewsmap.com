@@ -6,6 +6,7 @@ on:
       - .github/workflows/boinc-mac-wrapper.yml
       - boinc/scripts/build-mac-wrapper.sh
       - boinc/scripts/patch-mac-wrapper.py
+      - boinc/scripts/patch-wrapper-temporary-exit.py
       - boinc/scripts/check-mac-wrapper.py
       - boinc/images/base/Containerfile
 permissions:

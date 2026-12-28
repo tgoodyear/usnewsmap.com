@@ -119,6 +119,12 @@ memory, battery and activity preferences still apply; this does not guarantee
 enough resources or available work. Roll back by restoring the backup and
 reading configuration again, not by resetting the project.
 
+### OCR tasks fail with exit code 137 or "SIGKILL"
+
+This only concerns a Mac with Podman, which runs the container apps. The virtual
+machine those tasks share has probably run out of memory.
+[Raise its memory](README.md#raise-the-vms-memory) or run fewer tasks at once.
+
 ## 5. Pause, stop or leave
 
 - **Pause:** Manager's **Activity** menu, or the project's **Suspend** button.

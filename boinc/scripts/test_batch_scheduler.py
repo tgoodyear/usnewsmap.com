@@ -116,6 +116,18 @@ class Fake:
         row["stage"] = "failed" if self.terminal else "published"
 
 
+@contextlib.contextmanager
+def skips_conflicts(pages=1):
+    """The body goes on past `pages` claims of pages held under another message, and says so."""
+    with patch.object(batch, "log_event", wraps=batch.log_event) as log, \
+            contextlib.redirect_stderr(io.StringIO()):
+        yield
+    counted = [call.args[0]["pages"] for call in log.call_args_list
+               if call.args[0].get("event") == "boinc_batch_claim_conflicts"]
+    if counted != [pages]:
+        raise AssertionError(f"claim conflicts logged: {counted}, not [{pages}]")
+
+
 class LocalHandoffTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -666,6 +678,33 @@ class SchedulerTests(unittest.TestCase):
         run(refill_first_under=6, prepare=reserve)
         self.assertIn(("collect", marked), self.fake.actions)
 
+    def test_a_job_whose_id_was_given_up_before_waits_for_the_archive(self):
+        # The page was given back and reserved again under the same job id, and the server still
+        # has the marker of the reservation that it gave up.
+        for stamp, collected in (("s1", True), ("s2", False), (None, True)):
+            with self.subTest(stamp=stamp):
+                self.setUp()
+                run = self.waiting()
+                marked = sorted(self.fake.jobs)[0]
+
+                def reserve(fake, marked=marked, stamp=stamp):
+                    fake.jobs[marked].update(stage="reserved", spool_failed=True, refused_stamp="s1")
+                    row = next(row for row in fake.rows if row["job"]["id"] == marked)
+                    row["stage"] = "reserved"
+                    if stamp:
+                        row["stamp"] = stamp
+
+                    def submit(job_id):
+                        fake.actions.append(("submit", job_id))
+                        if job_id != marked:
+                            fake.jobs[job_id] = {"stage": "submitted", "spool": None}
+                    fake.submit = submit
+
+                run(refill_first_under=6, prepare=reserve)
+                self.assertEqual(("collect", marked) in self.fake.actions, collected)
+                if not collected:
+                    self.assertNotIn(("submit", marked), self.fake.actions)
+
     def test_a_refill_first_tick_saves_refilling_from_after_its_collect(self):
         # The two waiting results fill the target of 2 until the collect publishes them. Saved
         # before it, `refilling` would be False with nothing left out.
@@ -1092,7 +1131,7 @@ class SchedulerTests(unittest.TestCase):
                 ("archive without the job", archive / "elsewhere", write),
                 ("dispatch receipt incomplete", archive, lambda: write(dispatch=False)),
                 ("bridge receipt incomplete", archive, lambda: write(bridge=False)),
-                ("archived run not published", archive, lambda: write(stage="failed")),
+                ("archived run not over", archive, lambda: write(stage="submitted")),
                 ("workunit still pending", archive, write),
                 ("bridge journal kept", archive, write)):
             with self.subTest(case=case):
@@ -1156,6 +1195,118 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(batch.settled_messages([self.fake.rows[0]]), {})
         self.assertEqual(batch.settled_messages([{**self.fake.rows[0], "archived_run": "0581"}]),
                          {page.replace("/", "_"): {batch.queue_message_sha256(self.fake.rows[0]["job"]["message"])}})
+
+    def test_a_page_requested_again_under_the_job_id_of_an_archived_failed_job_waits_for_an_operator(self):
+        # #2725: the archive took a dead-lettered page's journals but left BOINC its workunit.
+        job_id = "0" * 63 + "1"
+        page = self.config["pages"][0]["page"]
+        self.fake.rows = [record(page, 1)]
+        self.fake.extra_existing = {job_id}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        archive = Path(tmp.name)
+
+        def write(number, stage):
+            run = archive / "batches" / number
+            journal = run / "handoff" / "dispatch" / "jobs" / job_id / "record.json"
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            (run / "receipts").mkdir(exist_ok=True)
+            (run / "manifest.json").write_text(json.dumps({"plan": "batch-test", "pages": 1}))
+            digest = hashlib.sha256((run / "manifest.json").read_bytes()).hexdigest()
+            journal.write_text(json.dumps(record(page, 1, stage)))
+            for name in ("dispatch.json", "bridge.json"):
+                (run / "receipts" / name).write_text(json.dumps({"complete": True, "manifest_sha256": digest}))
+
+        def tick():
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                batch.tick(self.config, self.state, self.fake, lambda: None, NOW, archive_dir=archive)
+            return [json.loads(line) for line in stderr.getvalue().splitlines() if line.startswith("{")]
+
+        def submitted():
+            return [a for a in self.fake.actions if a[0] == "submit" and a[1] == job_id]
+
+        write("0581", "failed")
+        self.assertEqual(batch.archived_run_of(archive, job_id), ("0581", "failed"))
+        self.assertIsNone(batch.archived_published_run(archive, job_id))
+        for _ in range(2):  # the second tick reads it from the state
+            events = tick()
+            self.assertEqual([e["pages"] for e in events if e.get("event") == "boinc_batch_archived_failed_job"],
+                             [[{"page": page, "job": job_id, "batch": "0581"}]])
+            self.assertFalse([e for e in events if e.get("event") == "boinc_batch_archived_run"])
+            self.assertEqual(self.state["archived_runs"], {job_id: "0581"})
+            self.assertEqual(self.state["archived_failed_runs"], {job_id: "0581"})
+        self.assertFalse(submitted())
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[1]], self.fake.actions)
+        self.assertEqual(self.fake.rows[0]["stage"], "reserved")
+        # Settled, but no reading: its queue message is never deleted as already read.
+        marked = {**self.fake.rows[0], "archived_failed": "0581"}
+        self.assertTrue(batch.settled(marked))
+        self.assertEqual(batch.settled_messages([marked]), {})
+        # Once BOINC has no workunit of that name any more, the job is new work.
+        self.fake.extra_existing = set()
+        self.fake.rows, self.fake.jobs = self.fake.rows[:1], {}  # room under max_pending
+        tick()
+        self.assertTrue(submitted(), self.fake.actions)
+        self.assertNotIn("archived_failed_runs", self.state)
+        self.assertNotIn("archived_runs", self.state)
+        # The latest run of the same job counts, however an earlier one ended.
+        write("0582", "published")
+        self.assertEqual(batch.archived_run_of(archive, job_id), ("0582", "published"))
+        self.assertEqual(batch.archived_published_run(archive, job_id), "0582")
+        write("0583", "failed")
+        self.assertEqual(batch.archived_run_of(archive, job_id), ("0583", "failed"))
+        self.assertIsNone(batch.archived_published_run(archive, job_id))
+        # Nothing is known while the latest batch isn't proven, whatever an earlier one holds.
+        for name in ("bridge.json", "dispatch.json"):
+            write("0584", "published")
+            receipt = archive / "batches/0584/receipts" / name
+            saved = json.loads(receipt.read_text())
+            for text in (json.dumps({**saved, "complete": False}),
+                         json.dumps({**saved, "manifest_sha256": "0" * 64}), None):
+                with self.subTest(receipt=name, text=text):
+                    receipt.unlink() if text is None else receipt.write_text(text)
+                    self.assertIsNone(batch.archived_run_of(archive, job_id))
+                    self.assertIsNone(batch.archived_published_run(archive, job_id))
+        write("0584", "reserved")
+        self.assertIsNone(batch.archived_run_of(archive, job_id))
+
+    def test_a_retry_with_the_job_id_of_an_archived_failed_retry_does_not_stop_the_tick(self):
+        # The page came back after the archive and failed again. Its retry gets the id of the
+        # archived one, whose workunit BOINC still has.
+        page = self.config["pages"][0]["page"]
+        parent, child = record(page, 1, "failed"), record(page, 2)
+        child["job"].update(v=2, attempt=1, retry_of=parent["job"]["id"])
+        child["retry"] = {"previous_job": parent["job"]["id"], "previous_attempt": 0, "app_version_num": 27}
+        job_id = child["job"]["id"]
+        self.config["pages"] = self.config["pages"][:1]
+        self.fake.rows, self.fake.extra_existing = [child, parent], {job_id}
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "batches/0581"
+            journal = run / "handoff/dispatch/jobs" / job_id / "record.json"
+            journal.parent.mkdir(parents=True)
+            (run / "receipts").mkdir()
+            (run / "manifest.json").write_text("{}")
+            digest = hashlib.sha256(b"{}").hexdigest()
+            for name in ("dispatch.json", "bridge.json"):
+                (run / "receipts" / name).write_text(json.dumps({"complete": True, "manifest_sha256": digest}))
+
+            def tick():
+                with contextlib.redirect_stderr(io.StringIO()):
+                    batch.tick(self.config, self.state, self.fake, lambda: None, NOW, archive_dir=Path(tmp))
+
+            # An archived retry that was published is no reason to go on.
+            journal.write_text(json.dumps({**child, "stage": "published"}))
+            with self.assertRaisesRegex((RuntimeError, ValueError), "SQL/journal mismatch"):
+                tick()
+            journal.write_text(json.dumps({**child, "stage": "failed"}))
+            for _ in range(2):
+                tick()
+                self.assertEqual(self.state["archived_failed_runs"], {job_id: "0581"})
+            self.assertEqual([a for a in self.fake.actions if a[0] in ("submit", "export")], [])
+            self.fake.extra_existing = set()
+            tick()
+            self.assertNotIn("archived_failed_runs", self.state)
 
     def test_foreign_assimilated_backlog_blocks_recovered_submissions(self):
         own = [record(self.config["pages"][0]["page"], 1), record(self.config["pages"][1]["page"], 2)]
@@ -3984,6 +4135,28 @@ class QueueModeTests(unittest.TestCase):
         return batch.tick(self.config, self.state, self.fake,
                           lambda: self.saved.append(copy.deepcopy(self.state)), NOW)
 
+    def test_a_selected_page_waiting_for_its_own_message_takes_no_submit_room(self):
+        for blocked, submitted in ((True, 1), (False, 0)):
+            with self.subTest(blocked=blocked):
+                self.setUp()
+                self.fake.waiting = []
+                # Page 1's export was interrupted, then a newer message was claimed for it.
+                ready, held = message(2), message(1)
+                feed = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+                feed.record([ready, held], 2, now=NOW)
+                for item in (ready, held):
+                    self.state["claims"][item["page"]]["scan"] = f"{item['scan']}.jp2"
+                if blocked:
+                    with skips_conflicts():
+                        feed.record([{**held, "message_sha256": "e" * 64}], 1, {}, now=NOW)
+                self.state["selected"] = {held["page"]: NOW}
+                self.fake.rows.append(record(ready["page"], 2))
+                if not blocked:
+                    # Its scan isn't pushed yet, so it waits for the export with its claim.
+                    self.state["claims"][held["page"]]["scan"] = None
+                batch.tick(self.config, self.state, self.fake, lambda: None, NOW, max_global_pending=1)
+                self.assertEqual(len([a for a in self.fake.actions if a[0] == "submit"]), submitted)
+
     def test_a_page_that_failed_for_good_stops_the_tick_or_is_dead_lettered(self):
         # #1154: without --dead-letter-failed the tick stops and names the page.
         self.tick()
@@ -4330,21 +4503,26 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual((event["journals"], event["journal_high"], event["journal_low"],
                           event["journal_soft_cap"]), (2, 2, 1, True))
         self.assertTrue(self.state["journal_soft_cap"])
+        self.assertIs(type(self.state["journal_count"]), int)
         # Under the default marks (90% and 85% of MAX_JOBS) the same tick refills.
         self.journal_soft_cap_setup()
         event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=1)
         self.assertIn("claim", [action[0] for action in self.fake.actions])
+        # The count for held-archive.sh has this tick's export; the event's is from before it.
+        self.assertEqual(self.state["journal_count"], len(self.fake.rows))
+        self.assertGreater(self.state["journal_count"], event["journals"])
         self.assertFalse(event["journal_soft_cap"])
         self.assertEqual((event["journal_high"], event["journal_low"]),
                          (batch.MAX_JOBS * 9 // 10, batch.MAX_JOBS * 85 // 100))
 
     def test_journal_soft_cap_holds_back_an_unexported_claim_until_it_clears(self):
-        # A claimed page whose export added no journal is exported by a later tick: not while
+        # A claimed page whose export was interrupted is exported by a later tick: not while
         # capped, and as soon as the cap clears.
         self.journal_soft_cap_setup()
         export = self.fake.export
-        self.fake.export = lambda pages, job_ids=(): self.fake.actions.append(("export-lost",))
-        batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=1)
+        self.fake.export = mock.Mock(side_effect=RuntimeError("interrupted export"))
+        with self.assertRaisesRegex(RuntimeError, "interrupted export"):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=1)
         self.fake.export = export
         waiting = [page for page in self.fake.claimed
                    if not any(row["job"]["message"]["page"] == page for row in self.fake.rows)]
@@ -4521,6 +4699,23 @@ class QueueModeTests(unittest.TestCase):
         event = self.tick()
         self.assertEqual(event["ownership_conflicts"], 0)
         self.assertTrue([a for a in self.fake.actions if a[0] == "export" and page in a[2]])
+
+    def test_a_penn_state_journal_of_the_same_page_key_owns_nothing(self):
+        # #1592: it reads another scan, and its held result doesn't settle LoC's page.
+        for stage, held in (("reserved", None), ("submitted", "Penn State page is not ingested yet")):
+            row = self.foreign(1)
+            row["stage"] = stage
+            row["job"]["message"]["batch"] = "psu_pst_test"
+            if held:
+                row["held"] = held
+            self.assertEqual(batch.reread_past_jobs(self.config, [row]), {(row["plan"], row["job"]["id"])})
+            # A plan of a Penn State batch does conflict with it.
+            self.assertEqual(batch.reread_past_jobs({**self.config, "batch": "psu_pst_test"}, [row]), set())
+        self.fake.rows = [copy.deepcopy(row)]
+        event = self.tick()
+        self.assertEqual(event["ownership_conflicts"], 0)
+        self.assertTrue([a for a in self.fake.actions
+                         if a[0] == "export" and message(1)["page"] in a[2]])
 
     def cut_tick(self, **kwargs):
         """A tick of a column-cut plan (#2122) whose loaded worker reads engine.column_cut."""
@@ -5444,12 +5639,12 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual((event["scope_held"], event["scope_held_archived"]), (1, 1))
         self.assertEqual(self.state["archived_held"][page]["job"], row["job"]["id"])
 
-    def test_a_different_message_for_an_archived_held_page_stops_the_feed(self):
+    def test_a_different_message_for_an_archived_held_page_is_passed_over(self):
         self.held_then_archived()
         other = message(1)
         other["message_sha256"] = "f" * 64
         self.fake.waiting = [other]
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             self.tick()
 
     def test_a_held_job_restored_without_its_bridge_journal_is_never_submitted(self):
@@ -5473,6 +5668,24 @@ class QueueModeTests(unittest.TestCase):
         return batch.tick(self.config, self.state, self.fake,
                           lambda: self.saved.append(copy.deepcopy(self.state)), NOW, sibling_archived=sibling)
 
+    def test_a_page_whose_claim_file_names_a_newer_message_is_not_exported(self):
+        # The page is held with no journal yet when a newer message for it is claimed.
+        held = batch.QueueFeed.checked(message(1))[1]
+        page = held["page"]
+        self.state["claims"] = {page: held}
+        exported = lambda: any(a[0] == "export" and page in a[-1] for a in self.fake.actions)
+        self.fake.waiting = [{**message(1), "message_sha256": "f" * 64}]
+        with skips_conflicts():
+            self.tick()
+        self.fake.waiting = [message(2)]
+        self.tick()
+        self.assertFalse(exported(), self.fake.actions)
+        self.assertTrue(any(a[0] == "export" and message(2)["page"] in a[-1] for a in self.fake.actions), self.fake.actions)
+        self.assertEqual(self.state["claims"][page]["message"], message(1)["message_sha256"])
+        self.fake.waiting = [message(1)]
+        self.tick()
+        self.assertTrue(exported(), self.fake.actions)
+
     def test_a_page_another_plan_archived_as_held_is_not_claimed_again(self):
         # Two plans with one worker export the same job id for a page (11 Nov 2026): the live
         # plan keeps the message hidden when another plan archived the page as held.
@@ -5487,7 +5700,7 @@ class QueueModeTests(unittest.TestCase):
         other = message(1)
         other["message_sha256"] = "f" * 64
         self.fake.waiting = [other]
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             self.sibling_tick(sibling)
 
     def test_a_listed_page_another_plan_archived_as_held_is_claimed_for_the_re_read(self):
@@ -5511,7 +5724,7 @@ class QueueModeTests(unittest.TestCase):
                 self.fake.actions.clear()
                 self.config.update(reread_list_sha256="c" * 64, reread_pages=frozenset({page}))
                 if entry_cut is not False:
-                    with self.assertRaisesRegex(ValueError, "different message"):
+                    with skips_conflicts():
                         with contextlib.redirect_stderr(io.StringIO()):
                             self.cut_tick(sibling_archived=sibling)
                     continue
@@ -5575,10 +5788,10 @@ class QueueModeTests(unittest.TestCase):
         self.fake.waiting = [other]
         for job in self.fake.jobs.values():
             job["spool"] = "/project/usnmocr/results/batch1"
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             self.tick()
 
-    def test_the_other_claims_are_kept_when_a_different_message_stops_the_feed(self):
+    def test_a_different_message_for_a_held_page_leaves_the_others_to_go_out(self):
         self.tick()
         other = message(1)
         other["message_sha256"] = "f" * 64
@@ -5586,12 +5799,16 @@ class QueueModeTests(unittest.TestCase):
         self.fake.waiting = [other, fresh]
         for job in self.fake.jobs.values():
             job["spool"] = "/project/usnmocr/results/batch1"
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             self.tick()
         self.assertIn(fresh["page"], self.state["claims"])
         self.assertEqual(self.state["claims"][fresh["page"]]["message"], fresh["message_sha256"])
         self.assertIn(fresh["page"], self.saved[-1]["claims"])
         self.assertNotEqual(self.state["claims"][other["page"]]["message"], "f" * 64)
+        # The fresh page went out in this same tick; the held page got no second job.
+        exported = [a[-1] for a in self.fake.actions if a[0] == "export"]
+        self.assertTrue(any(fresh["page"] in pages for pages in exported), exported)
+        self.assertEqual(sum(other["page"] in pages for pages in exported), 1, exported)
 
     def dead_lettered_page(self):
         """#1417: page 1's job ran out of time on every host (600 s) and was dead-lettered; the
@@ -5623,7 +5840,7 @@ class QueueModeTests(unittest.TestCase):
         failed, newer = self.dead_lettered_page()
         page, failed_id = newer["page"], failed["job"]["id"]
         # Without the operator's record it is the conflict it always was.
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             self.tick()
         self.assertIn(("deadline-retry", failed_id, "e" * 64), self.fake.actions)
         self.assertNotIn("deadline_retries", self.state)
@@ -5659,6 +5876,27 @@ class QueueModeTests(unittest.TestCase):
         self.assertIn(("collect", retried[0]["job"]["id"]), self.fake.actions)
         self.assertEqual(self.fake.rows[self.fake.rows.index(retried[0])]["stage"], "published")
         self.assertNotIn(retried[0]["job"]["id"], self.state["dead_lettered"])
+
+    def test_a_deadline_retry_settles_the_pages_conflict(self):
+        for together in (False, True):
+            with self.subTest(together=together):
+                self.setUp()
+                failed, newer = self.dead_lettered_page()
+                page = newer["page"]
+                other = {**newer, "message_sha256": "d" * 64}
+                if not together:
+                    with skips_conflicts():
+                        self.tick()
+                    self.assertIn(page, self.state["claim_conflicts"])
+                self.fake.retries[(failed["job"]["id"], "e" * 64)] = self.retry_record(failed, newer)
+                feed = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+                owned = batch.owned_records(self.config, self.fake.records())
+                # An unapproved message for the page can come first in the same pull.
+                pull = [other, newer] if together else [newer]
+                feed.record(pull, len(pull), owned, now=NOW)
+                self.assertEqual(self.state["claims"][page]["message"], "e" * 64)
+                self.assertNotIn("other_message", self.state["claims"][page])
+                self.assertNotIn("claim_conflicts", self.state)
 
     def test_a_deadline_retry_of_a_page_kept_as_cut_short_is_exported_again_and_checked(self):
         # #1457: the old attempt's re-push found the scan cut short, and the page was kept. The
@@ -5925,14 +6163,32 @@ class QueueModeTests(unittest.TestCase):
         before = dict(self.state["claims"][other])
         claims = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
         newer = message(2)
-        newer["message"] = "f" * 64
+        newer["message_sha256"] = "f" * 64
         claims.record_terminated([message(1), newer], 2, NOW)
         self.assertNotIn("lease_lost", self.state["claims"][page])
         self.assertNotEqual(self.state["claims"][page].get("claimed_at"), 1)
-        self.assertEqual(dict(self.state["claims"].get(other) or {}), before)
+        # The other page's claim file names the newer message now, so nothing is built from it.
+        self.assertEqual(self.state["claims"][other], {**before, "other_message": True})
+        self.assertEqual(list(self.state["claim_conflicts"]), [other])
 
-    def test_a_claim_that_found_the_sync_lock_held_leaves_the_export_to_the_next_tick(self):
-        # #2640: the export waits for the same lock, so its pages keep their claims for a tick.
+    def test_a_newer_message_claimed_before_a_sigterm_runs_no_step_on_the_host(self):
+        self.tick()
+        self.config["retire_settled"] = "confirm"
+        page = "sn12345678/1900-01-01/ed-1/seq-1"
+        called = []
+        self.fake.retire_settled = lambda *args: called.append("retire")
+        self.fake.deadline_retry = lambda *args: called.append("retry")
+        newer = message(1)
+        newer["message_sha256"] = "f" * 64
+        saved = []
+        batch.QueueFeed(self.config, self.state, self.fake, lambda: saved.append(1)).record_terminated(
+            [newer], 1, NOW)
+        self.assertEqual(called, [])
+        self.assertTrue(self.state["claims"][page]["other_message"])
+        self.assertTrue(saved)
+
+    def test_a_claim_that_found_the_sync_lock_held_still_exports_the_claimed_pages(self):
+        # The export does not take ocr-sync's lock (#2729), so claimed pages need not wait for it.
         claim = self.fake.claim
 
         def busy(count):
@@ -5941,14 +6197,52 @@ class QueueModeTests(unittest.TestCase):
 
         self.fake.claim = busy
         self.tick()
-        self.assertNotIn("export", [action[0] for action in self.fake.actions])
         page = "sn12345678/1900-01-01/ed-1/seq-1"
         self.assertEqual(list(self.state["claims"]), [page])
-        self.assertNotIn(page, self.state["selected"])
-        self.fake.claim, self.fake.sync_lock_busy = claim, False
-        self.tick()
+        self.assertIn(page, self.state["selected"])
         exported = [name for action in self.fake.actions if action[0] == "export" for name in action[2]]
-        self.assertIn(page, exported)
+        self.assertEqual(exported, [page])
+
+    def test_a_claimed_page_the_export_skipped_as_answered_is_given_back(self):
+        # `ocr-sync` answered it after the claim: the export makes no job for it and succeeds.
+        export, skipped = self.fake.export, []
+
+        def without_the_first(pages, job_ids=()):
+            if not skipped:
+                skipped.append(pages[0]["page"])
+            return export([page for page in pages if page["page"] not in skipped], job_ids)
+
+        self.fake.export = without_the_first
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            self.tick()
+        self.assertNotIn(skipped[0], self.state["claims"])
+        self.assertNotIn(skipped[0], self.state["selected"])
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "release"]), 1)
+        events = [json.loads(line) for line in log.getvalue().splitlines() if "boinc_batch_export_skipped" in line]
+        self.assertEqual([event["pages"] for event in events], [skipped])
+        # The rest are exported and submitted in the same tick, and keep their claims.
+        exported = {row["job"]["message"]["page"] for row in self.fake.rows}
+        self.assertTrue(exported)
+        self.assertEqual(set(self.state["claims"]), exported)
+        self.assertTrue([a for a in self.fake.actions if a[0] == "submit"])
+
+    def test_a_prepared_page_the_export_passed_over_stops_the_tick(self):
+        # Its journal would count as backlog for good, so an operator is told. It keeps its claim, and
+        # a page passed over with no journal is given back first.
+        self.tick()
+        row = next(row for row in self.fake.rows if row["plan"] == self.config["plan"])
+        page = row["job"]["message"]["page"]
+        row["stage"] = "prepared"
+        self.fake.jobs.pop(row["job"]["id"], None)
+        self.fake.export = lambda pages, job_ids=(): {}
+        self.assertFalse([a for a in self.fake.actions if a[0] == "release"])
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, f"passed over {page}.*prepared journal"):
+            self.tick()
+        self.assertIn(page, self.state["claims"])
+        released = [a for a in self.fake.actions if a[0] == "release"]
+        self.assertEqual(len(released), 1)
+        self.assertNotIn(page, str(released))
 
     def test_a_refill_first_tick_that_met_the_sync_lock_collects_briefly(self):
         # BOINC is short of work and the claim got none, so the next claim should come soon.
@@ -6073,11 +6367,14 @@ class RetireFake(QueueFake):
         self.rereads = []
         self.refuse = set()
         self.reread_refuse = set()
+        self.why = None
         self.settled = []
         self.settle_refuse = set()
         self.fail = None
+        self.lock_waits = []
 
-    def retire_settled(self, claims, confirm, rereads=(), settled=()):
+    def retire_settled(self, claims, confirm, rereads=(), settled=(), lock_wait_secs=None):
+        self.lock_waits.append(lock_wait_secs)
         self.actions.append(("retire-settled", len(claims), confirm))
         if claims:
             self.retirements.append((list(claims), confirm))
@@ -6092,12 +6389,13 @@ class RetireFake(QueueFake):
         return {"schema_version": 1, "nonce": "n", "confirm": confirm,
                 "settled": [{"doc_id": doc, "message_sha256": sha, "job": job, "done": done}
                             for doc, sha, job in claims if doc not in self.refuse],
-                "refused": [{"doc_id": doc, "message_sha256": sha, "job": job, "why": "queued again"}
+                "refused": [{"doc_id": doc, "message_sha256": sha, "job": job, "why": self.why or f"{doc} was queued again before its import: the newer "
+                                                          "message may be another attempt"}
                             for doc, sha, job in claims if doc in self.refuse],
                 "rereads": [{"doc_id": doc, "message_sha256": sha, "claimed_at": at, "job": job,
                              **({"done": "deleted"} if doc in retired and doc not in self.reread_refuse
                                 and (doc, sha) not in self.reread_refuse
-                                else {"why": "the claim for it is another claim"})}
+                                else {"why": self.why or f"the claim for {doc} is another claim"})}
                             for doc, sha, at, job in rereads],
                 "settled_claims": [{"doc_id": doc, "message_sha256": sha, "claimed_at": at, "job": job,
                                     **({"why": "the ledger has no outcome"} if doc in self.settle_refuse
@@ -6126,10 +6424,115 @@ class RetireSettledTests(unittest.TestCase):
         item["message_sha256"] = "e" * 64
         return item
 
+    def test_a_claim_without_a_message_id_for_a_held_page_still_stops(self):
+        # Nothing says whether it is the held attempt or another; the others are kept first.
+        feed = self.feed(None)
+        feed.record([message(1)], 1, now=NOW)
+        unnamed = {**message(1), "message_sha256": None}
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([unnamed, message(2)], 2, self.journals, now=NOW)
+        self.assertIn(message(2)["page"], self.state["claims"])
+
+    def test_a_held_claim_without_a_message_id_still_stops(self):
+        feed = self.feed(None)
+        feed.record([{**message(1), "message_sha256": None}], 1, now=NOW)
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer(), message(2)], 2, self.journals, now=NOW)
+        self.assertIn(message(2)["page"], self.state["claims"])
+
+    def test_a_storage_error_is_reported_not_passed_over_as_a_refusal(self):
+        for refuse in ("refuse", "reread_refuse"):
+            with self.subTest(refuse):
+                self.setUp()
+                feed = self.feed("confirm")
+                feed.record([message(1)], 1, now=NOW)
+                setattr(self.fake, refuse, {message(1)["doc_id"]})
+                self.fake.why = "error sending request"
+                with self.assertRaisesRegex(RuntimeError, "retire-settled failed for 1 pages: error sending"), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    feed.record([self.newer(), message(2)], 2, self.journals, now=NOW)
+                self.assertIn(message(2)["page"], self.state["claims"])
+
+    def test_a_retired_claims_unreadable_receipt_is_reported(self):
+        # The re-read's own refusal is a normal one: the error is in the claim's entry.
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.retire_sweep(self.journals, NOW)
+        real = self.fake.retire_settled
+
+        def unreadable(*args, **kwargs):
+            summary = real(*args, **kwargs)
+            for entry in summary["settled"]:
+                summary["refused"].append({**entry, "why": "error sending request"})
+                del summary["refused"][-1]["done"]
+            summary["settled"] = []
+            for entry in summary["rereads"]:
+                entry.pop("done", None)
+                entry["why"] = "its page's claim isn't retired in this run"
+            return summary
+
+        self.fake.retire_settled = unreadable
+        with self.assertRaisesRegex(RuntimeError, "error sending"), contextlib.redirect_stderr(io.StringIO()):
+            feed.record([self.newer(), message(2)], 2, self.journals, now=NOW)
+        self.assertIn(message(2)["page"], self.state["claims"])
+
+    def test_every_normal_refusal_is_a_verdict_not_a_failure(self):
+        doc = message(1)["doc_id"]
+        for why in (f"the ledger's latest reservation for {doc} is not this message's",
+                    f"the claim for {doc} has ended", "its page's claim isn't retired in this run"):
+            with self.subTest(why):
+                self.assertEqual(batch.retire_failures([{"why": why}]), [])
+        self.assertEqual(len(batch.retire_failures([{"why": f"the claim for {doc} has an invalid queued_at"}])), 1)
+
+    def test_a_page_waiting_for_its_own_message_is_not_staged_or_counted_as_backlog(self):
+        feed = self.feed(None)
+        feed.record([message(1)], 1, now=NOW)
+        claim = self.state["claims"][self.page]
+        claim["scan"] = None
+        with skips_conflicts():
+            feed.record([self.newer()], 1, {}, now=NOW)
+        pushes = []
+        self.fake.push_pages = lambda scans: pushes.append(scans) or ({}, [], {})
+        feed.fill(0, {self.page: NOW}, {}, NOW)
+        self.assertEqual(pushes, [])
+        self.assertNotIn("release", claim)
+        # Selected before its export was interrupted: it can't be exported, so it isn't missing work.
+        self.assertEqual(batch.retained_backlog(self.config, [], {}, {self.page: NOW}, set()), (0, []))
+        # One found cut short before the newer message came isn't dead-lettered by the old id.
+        claim["source_truncated"] = "short"
+        feed.retry_truncated(NOW)
+        self.assertIn(self.page, self.state["claims"])
+
+    def test_a_page_with_a_newer_claim_file_waits_for_its_own_message(self):
+        feed = self.feed(None)
+        feed.record([message(1)], 1, now=NOW)
+        self.state["claims"][self.page]["scan"] = "/scans/keep/a.jp2"
+        with skips_conflicts():
+            feed.record([self.newer()], 1, {}, now=NOW)
+        feed.restore()
+        self.assertTrue(self.config["pages"][0]["other_message"])
+        feed.record([message(1)], 1, {}, now=NOW)
+        feed.restore()
+        self.assertNotIn("other_message", self.config["pages"][0])
+
+    def test_a_conflict_counts_for_health_once_it_has_lasted_a_day(self):
+        feed = self.feed(None)
+        feed.record([message(1)], 1, now=NOW)
+        day = batch.CLAIM_CONFLICT_ALERT_SECS
+        for at, count in ((NOW, 0), (NOW + day - 1, 0), (NOW + 4 * day, 1), (NOW + 8 * day, 1)):
+            with skips_conflicts():
+                feed.record([self.newer()], 1, self.journals, now=at)
+            self.assertEqual(batch.lasting_claim_conflicts(self.state, at, 96), count)
+        # The message is hidden for its 96-hour lease: still unsettled, so still counted.
+        self.assertEqual(batch.lasting_claim_conflicts(self.state, NOW + 12 * day, 96), 1)
+        self.assertEqual(batch.lasting_claim_conflicts(self.state, NOW + 13 * day, 96), 0)
+        feed.record([message(2)], 1, now=NOW + 48 * day)
+        self.assertNotIn("claim_conflicts", self.state)
+
     def test_off_by_default_a_newer_message_is_still_a_conflict(self):
         feed = self.feed(None)
         feed.record([message(1)], 1, now=NOW)
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             feed.record([self.newer()], 1, self.journals, now=NOW)
         feed.retire_sweep(self.journals, NOW)
         self.assertEqual(self.fake.retirements, [])
@@ -6137,7 +6540,7 @@ class RetireSettledTests(unittest.TestCase):
     def test_a_dry_run_asks_without_confirming_and_keeps_the_conflict(self):
         feed = self.feed("dry-run")
         feed.record([message(1)], 1, now=NOW)
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             feed.record([self.newer()], 1, self.journals, now=NOW)
         self.assertEqual(self.fake.retirements,
                          [([(message(1)["doc_id"], message(1)["message_sha256"], "1".zfill(64))], False)])
@@ -6181,7 +6584,7 @@ class RetireSettledTests(unittest.TestCase):
         feed = self.feed("confirm")
         feed.record([message(1)], 1, now=NOW)
         self.fake.reread_refuse = {message(1)["doc_id"]}
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             feed.record([self.newer()], 1, self.journals, now=NOW)
         self.assertEqual(len(self.fake.rereads), 1)
 
@@ -6192,16 +6595,25 @@ class RetireSettledTests(unittest.TestCase):
         first, second = self.newer(), leased(1, NOW - 30, NOW + 3600)
         second["message_sha256"] = "f" * 64
         self.fake.reread_refuse = {(message(1)["doc_id"], "e" * 64)}
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             feed.record([first, second], 2, self.journals, now=NOW)
         self.assertEqual(len(self.fake.rereads[-1]), 2)
+
+    def test_a_settled_reread_ends_the_pages_conflict(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        with skips_conflicts():
+            feed.record([self.newer()], 1, {}, now=NOW)
+        self.assertIn(self.page, self.state["claim_conflicts"])
+        feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertNotIn("claim_conflicts", self.state)
 
     def test_a_reread_without_claimed_at_is_not_settled(self):
         feed = self.feed("confirm")
         feed.record([message(1)], 1, now=NOW)
         item = message(1)
         item["message_sha256"] = "e" * 64
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             feed.record([item], 1, self.journals, now=NOW)
         self.assertEqual(self.fake.rereads, [])
 
@@ -6210,7 +6622,7 @@ class RetireSettledTests(unittest.TestCase):
         feed.record([message(1)], 1, now=NOW)
         feed.retire_sweep(self.journals, NOW)
         feed = self.feed("dry-run")
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             feed.record([self.newer()], 1, self.journals, now=NOW)
         self.assertEqual(self.fake.retirements[-1][1], False)
         self.assertEqual(self.fake.rereads, [])
@@ -6219,7 +6631,7 @@ class RetireSettledTests(unittest.TestCase):
         feed = self.feed("confirm")
         feed.record([message(1)], 1, now=NOW)
         self.fake.refuse = {message(1)["doc_id"]}
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             feed.record([self.newer()], 1, self.journals, now=NOW)
         self.assertEqual(self.state["claims"][self.page]["message"], message(1)["message_sha256"])
 
@@ -6250,6 +6662,7 @@ class RetireSettledTests(unittest.TestCase):
         feed.settle_claims(journals, {}, NOW)
         self.assertEqual(self.fake.settled, [[(message(1)["doc_id"], message(1)["message_sha256"],
                                                iso(NOW - 60), "1".zfill(64))]])
+        self.assertEqual(self.fake.lock_waits, [batch.CLEANUP_LOCK_WAIT_SECS])
         claim = self.state["claims"][self.page]
         self.assertEqual((claim["settled_claim"], claim["lease_lost"]["why"]), ("1".zfill(64), "settled_claim"))
         # Done: never asked again, and never renewed.
@@ -6335,6 +6748,10 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.state = {}
         self.fake = RenewFake([])
         self.feed = batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+        # A failed renewal's retry time is read from the clock.
+        clock = patch.object(batch.time, "time", return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def claim(self, items):
         self.feed.record(items, len(items), now=NOW)
@@ -6344,6 +6761,14 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
 
     def page(self, number):
         return message(number)["page"]
+
+    def test_the_claim_of_a_rebuilt_archived_failed_job_is_renewed(self):
+        # #2725: settled, but its message has no outcome, so it must not come back every lease. The
+        # claim of an archived published run lapses, and the message is then deleted.
+        self.claim([leased(n, NOW - 20 * self.HOUR, NOW + 16 * self.HOUR) for n in (1, 2)])
+        self.feed.renew_held({self.page(1): {**record(self.page(1), 1), "archived_failed": "0001"},
+                              self.page(2): {**record(self.page(2), 2), "archived_run": "0001"}}, NOW)
+        self.assertEqual([[doc for doc, _, _ in step] for step in self.fake.renewals], [[self.doc(1)]])
 
     def test_a_held_unsettled_claim_past_half_its_lease_is_renewed_and_a_settled_one_is_not(self):
         hour = self.HOUR
@@ -6456,6 +6881,18 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.assertEqual(len(self.fake.renewals), 3)  # the later steps still ran
         failed = [c for c in self.state["claims"].values() if "renew_retry_at" in c]
         self.assertEqual(len(failed), batch.RENEW_BATCH)
+
+    def test_the_retry_wait_starts_when_the_renewal_fails(self):
+        # The step waited 1,200 s for the hand-off lock after the tick's start.
+        self.held_due(1)
+
+        def fails(claims):
+            raise RuntimeError("renew step failed")
+        self.fake.renew = fails
+        with patch.object(batch.time, "time", return_value=NOW + 1200):
+            self.feed.renew_held({}, NOW)
+        retries = [c["renew_retry_at"] for c in self.state["claims"].values() if "renew_retry_at" in c]
+        self.assertEqual(retries, [NOW + 1200 + batch.RENEW_RETRY_SECS])
 
     def test_a_legacy_claim_learns_its_claimed_at_on_its_first_renewal(self):
         # Renewed once by its message alone, then as this claim only (#2146 review): another
@@ -6822,12 +7259,20 @@ class BundleTests(unittest.TestCase):
             self.assertTrue(all(x[:2] == ("bridge", "submit-remote") and
                                 x[2]["BUNDLE_APP_VERSION"] == 106 and "JOB_IDS" not in x[2]
                                 for x in sent))
-        # Units of one page each: exactly today's path.
+        # Units of one page each are pinned too, so a newer released worker never gets them.
         t = batch.Transport(cfg, Path("."))
         sent = []
         with patch.object(t, "step", side_effect=lambda tg, n, **v: sent.append(v)):
             t.submit_batch([a, b], [[a], [b]])
-        self.assertEqual([v["JOB_ID"] for v in sent], [a, b])
+        self.assertEqual([(v["JOB_ID"], v["BUNDLE_APP_VERSION"]) for v in sent],
+                         [(a, 106), (b, 106)])
+        t = batch.Transport(cfg, Path("."), batch_submit=True)
+        sent = []
+        with patch.object(t, "step", side_effect=lambda tg, n, **v: sent.append(v)):
+            t.submit_batch([a, b], [[a], [b]])
+            t.submit_batch([a, b])
+        self.assertEqual([(v["JOB_IDS"], v.get("BUNDLE_APP_VERSION")) for v in sent],
+                         [(f"{a},{b}", 106), (f"{a},{b}", None)])
 
     def test_a_tick_hands_its_submissions_over_as_units(self):
         class Bundling(QueueFake):
@@ -6849,6 +7294,78 @@ class BundleTests(unittest.TestCase):
         plain.units = "unset"
         batch.tick(queue_config(), {}, plain, lambda: None, NOW)
         self.assertEqual(plain.units, None)
+
+    @patch.object(batch, "WIDE_STEP_IDS", 3)
+    def test_each_export_group_is_submitted_before_the_next_is_exported(self):
+        class Grouped(QueueFake):
+            batch_submit = True
+            read_error = RuntimeError("read-journals timed out")
+            read_fails = ()
+            reads = 0
+
+            def records(self):
+                self.reads += 1
+                if len([a for a in self.actions if a[0] == "export"]) in self.read_fails:
+                    self.read_fails = ()
+                    raise self.read_error
+                return super().records()
+
+            def submit_batch(self, job_ids, units=None):
+                self.actions.append(("units", [len(unit) for unit in units]))
+                for job_id in job_ids:
+                    self.jobs[job_id] = {"stage": "submitted", "spool": None}
+
+        cfg = dict(queue_config(), pages_per_unit={"ocr-bulk": 2}, bundle_app_version=106,
+                   batch_size=8, max_pending=8, pages_per_host=8)
+
+        def run(cfg=cfg, **extra):
+            fake = Grouped([message(n) for n in range(1, 12)])
+            fake.assertions = []
+            for name, value in extra.items():
+                setattr(fake, name, value)
+            state = {}
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                batch.tick(cfg, state, fake, lambda: None, NOW)
+            steps = [(action[0], len(action[-1]) if action[0] == "export" else action[1])
+                     for action in fake.actions if action[0] in ("export", "units")]
+            return fake, state, steps, err.getvalue()
+
+        # Groups of 3, 3 and 2 pages: only whole units go before the last export, each job once,
+        # and the page left over from a group fills a unit of the next one.
+        fake, _, steps, _ = run()
+        self.assertEqual(steps, [("export", 3), ("units", [2]), ("export", 3), ("units", [2, 2]),
+                                 ("export", 2), ("units", [2])])
+        self.assertEqual(len(fake.jobs), 8)
+        # A read that fails between two groups skips that submission alone.
+        for error in (RuntimeError("timed out"), ValueError("journal changed"), OSError("read failed")):
+            with self.subTest(error=error):
+                fake, _, steps, err = run(read_fails=(1,), read_error=error)
+                self.assertEqual(steps, [("export", 3), ("export", 3), ("units", [2, 2, 2]),
+                                         ("export", 2), ("units", [2])])
+                self.assertIn("boinc_batch_group_submit_skipped", err)
+                self.assertEqual(len(fake.jobs), 8)
+        # Without --batch-submit everything is submitted after the last export, as before.
+        _, _, steps, _ = run(batch_submit=False)
+        self.assertEqual(steps, [("export", 3), ("export", 3), ("export", 2), ("units", [2, 2, 2, 2])])
+        # A unit is full at its own queue's size, not at the largest queue's.
+        _, _, steps, _ = run(cfg=dict(cfg, pages_per_unit={"ocr-bulk": 2, "ocr-priority": 3}))
+        self.assertEqual(steps[1], ("units", [2]))
+
+    @patch.object(batch, "WIDE_STEP_IDS", 3)
+    def test_a_failed_group_submit_stops_the_exports_after_it(self):
+        class Failing(QueueFake):
+            batch_submit = True
+
+            def submit_batch(self, job_ids, units=None):
+                raise RuntimeError("uncertain create_work")
+
+        cfg = dict(queue_config(), pages_per_unit={"ocr-bulk": 2}, bundle_app_version=106,
+                   batch_size=8, max_pending=8, pages_per_host=8)
+        fake = Failing([message(n) for n in range(1, 12)])
+        fake.assertions = []
+        with self.assertRaisesRegex(RuntimeError, "uncertain create_work"):
+            batch.tick(cfg, {}, fake, lambda: None, NOW)
+        self.assertEqual([len(action[-1]) for action in fake.actions if action[0] == "export"], [3])
 
     def test_bundles_refuse_a_pin_the_scheduler_will_not_send(self):
         # #1687: on 9 Nov usnm_ocr 107 made the feeder drop 106, and units pinned to 106 went unsent.
@@ -6908,12 +7425,13 @@ class BundleTests(unittest.TestCase):
             batch.tick(cfg, {}, fake, lambda: None, NOW)
         self.assertEqual([len(u) for u in fake.units], [2, 2])
         self.assertIn('"event": "boinc_batch_pin_unchecked"', err.getvalue())
-        # Single-page units carry no pin and aren't checked.
+        # Single-page units are pinned too, so they are checked the same way.
         fake = Versioned([message(n) for n in range(1, 2)])
         fake.assertions = []
         fake.versions = {"min_version": 0, "versions": [version(107)]}
-        batch.tick(cfg, {}, fake, lambda: None, NOW)
-        self.assertEqual(fake.units, [[next(iter(fake.jobs))]])
+        with self.assertRaisesRegex(ValueError, "isn't published, or it is held"):
+            batch.tick(cfg, {}, fake, lambda: None, NOW)
+        self.assertFalse(any(j["stage"] == "submitted" for j in fake.jobs.values()))
         with self.assertRaisesRegex(ValueError, "invalid app version inventory"):
             batch.served_versions({"min_version": -1, "versions": []})
         with self.assertRaisesRegex(ValueError, "invalid app version inventory"):
@@ -7295,8 +7813,16 @@ class TimingsTests(unittest.TestCase):
         self.assertIsInstance(error, batch.StepLockTimeout)
         error, _ = self.failing_step("Warning: Permanently added host\n" + self.LOCK_LINE + "Connection to host closed.\n")
         self.assertIsInstance(error, batch.StepLockTimeout)
-        error, _ = self.failing_step("error: another bridge step is running on this host - wait for it to end first\n")
-        self.assertIsInstance(error, batch.StepLockTimeout)
+        # As onprem-step.sh prints them, with the holders.
+        holders = " (usnm-boinc-handoff.lock held by spool-out as usnm-boinc-step-x (pid 7); usnm-boinc-step.lock holder unknown)\n"
+        for line in ("error: another bridge step is running on this host - wait for it to end first",
+                     self.LOCK_LINE.rstrip()):
+            for end in ("\n", holders):
+                with self.subTest(line=line, end=end):
+                    error, _ = self.failing_step(line + end)
+                    self.assertIsInstance(error, batch.StepLockTimeout)
+        error, _ = self.failing_step(self.LOCK_LINE.rstrip() + " and more\n")
+        self.assertNotIsInstance(error, batch.StepLockTimeout)
         for stderr, code in (
             (self.LOCK_LINE + "running submit-remote as usnm-boinc-step-x for up to 100 seconds\n", 1),
             ("running submit-remote as x for up to 9 seconds\n" + self.LOCK_LINE, 1),
@@ -7373,6 +7899,42 @@ class TimingsTests(unittest.TestCase):
         # On the cloud launcher the step takes no host lock, so nothing is asked.
         argv, _, _ = batch.Transport(cfg, directory, step_lock_wait_secs=1200)._step_argv("handoff", "collect", {})
         self.assertNotIn("--lock-wait-secs", argv)
+
+    def test_every_hand_off_step_that_writes_waits_out_a_held_lock(self):
+        # 27 Dec 2026: two holders in turn kept the hand-off lock past the host's 100 s default, so
+        # export failed the round after its claim and push, with nothing submitted.
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "boinc.example", "--"]
+        steps = ("claim", "renew", "export", "release", "retire-settled", "dead-letter")
+        transport = batch.Transport(cfg, directory, step_lock_wait_secs=1200,
+                                    onprem_handoff=tuple(batch.ONPREM_HANDOFF))
+        for step in steps:
+            with self.subTest(step=step):
+                argv, timeout, _ = transport._step_argv("handoff", step, {})
+                self.assertEqual(argv[:3], ["ssh", "boinc.example", "--"])
+                self.assertEqual(argv[argv.index("--lock-wait-secs") + 1], "1200")
+                self.assertEqual((argv[argv.index("--wait-mins") + 1], timeout), ("50", 2100 + 1260))
+        for step in ("lock-acquire", "lock-renew", "lock-release", "lock-status", "read-journals", "read-object"):
+            with self.subTest(step=step):
+                argv, _, _ = transport._step_argv("handoff", step, {})
+                self.assertNotIn("--lock-wait-secs", argv)
+
+    def test_a_rounds_own_cleanup_waits_briefly_for_the_lock(self):
+        # 27 Dec 2026: the round's cleanup waited 682 s for the hand-off lock, and its claims after it.
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "boinc.example", "--"]
+        for host_wait, asked, wait in ((1200, batch.CLEANUP_LOCK_WAIT_SECS, "60"), (30, 60, "30"), (1200, None, "1200")):
+            with self.subTest(host_wait=host_wait, asked=asked):
+                transport = batch.Transport(cfg, directory, step_lock_wait_secs=host_wait,
+                                            onprem_handoff=tuple(batch.ONPREM_HANDOFF))
+                argv, timeout, _ = transport._step_argv("handoff", "retire-settled", {}, asked)
+                self.assertEqual(argv[argv.index("--lock-wait-secs") + 1], wait)
+                self.assertEqual(timeout, 2100 + int(wait) + 60)
+        # Without --step-lock-wait-secs the host's own setting stands.
+        transport = batch.Transport(cfg, directory, onprem_handoff=tuple(batch.ONPREM_HANDOFF))
+        self.assertNotIn("--lock-wait-secs", transport._step_argv("handoff", "retire-settled", {}, 60)[0])
 
     def test_scan_route_records_the_actual_queue_destination(self):
         for choices, route in (((), "azure/scans"), (("export",), "onprem/scans")):
@@ -7533,6 +8095,30 @@ class TimingsTests(unittest.TestCase):
         with patch.object(batch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", "")):
             self.assertEqual(t.run([], "success"), "ok")
         self.assertEqual(json.loads(path.read_text()), receipt)
+
+    def test_a_passed_step_logs_what_the_job_checks_said(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        t = batch.Transport(queue_config(), directory)
+        reason = "CI runs no page-cut job on worker 106"
+        lines = [f"job {digit * 64} would be refused (preview): {reason}" for digit in "ab"]
+        lines += ["usnm_b_1 would be refused (preview): pairing x is stopped: y", "another line",
+                  f"job {'c' * 64} refused, no workunit made and still reserved: {reason} (build z)"]
+        for stderr, expected in (("\n".join(lines) + "\n", 4), ("another line\n", None), ("", None)):
+            out = io.StringIO()
+            with self.subTest(stderr=stderr), contextlib.redirect_stderr(out), \
+                    patch.object(batch.subprocess, "run",
+                                 return_value=subprocess.CompletedProcess([], 0, "out", stderr)):
+                self.assertEqual(t.run(["private-argv"], "bridge/submit-remote"), "out")
+            events = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual([e["total"] for e in events], [expected] if expected else [])
+            if events:
+                self.assertEqual(events[0]["event"], "boinc_batch_job_gate")
+                self.assertEqual(events[0]["step"], "bridge/submit-remote")
+                self.assertEqual(events[0]["reasons"], [
+                    {"verdict": "preview", "reason": reason, "count": 2},
+                    {"verdict": "preview", "reason": "pairing x is stopped: y", "count": 1},
+                    {"verdict": "refused", "reason": reason + " (build z)", "count": 1},
+                ])
 
     def test_timeout_keeps_partial_bytes_and_atomically_replaces_previous_receipt(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -7981,7 +8567,7 @@ class QueueTransportTests(unittest.TestCase):
         def step(target, name, **variables):
             sent.update(variables)
             steps.append(variables["CLAIM_MAX"])
-            clock[0] += step_seconds
+            clock[0] += step_seconds(len(steps)) if callable(step_seconds) else step_seconds
 
         def sleep(seconds):
             pauses.append(seconds)
@@ -8004,50 +8590,57 @@ class QueueTransportTests(unittest.TestCase):
         return claims, steps, pauses, events
 
     def test_a_claim_step_that_found_the_sync_lock_held_is_asked_again(self):
-        claims, steps, pauses, events = self.claim_past_sync_lock({2, 3}, batch.WIDE_STEP_IDS * 2)
+        claims, steps, pauses, events = self.claim_past_sync_lock({1, 2}, batch.WIDE_STEP_IDS * 2)
         self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 2)
         self.assertEqual(steps, [batch.WIDE_STEP_IDS] * 4)
         self.assertEqual(pauses, [batch.SYNC_LOCK_PAUSE_SECONDS] * 2)
-        self.assertEqual(events, [False, True, True, False])
+        self.assertEqual(events, [True, True, False, False])
         # The export may go on: the lock was free at the last step.
         self.assertFalse(self.transport.sync_lock_busy)
 
-    def test_a_claim_gives_up_on_a_sync_lock_that_stays_held(self):
-        # Not a failure: the claims of the steps before it stay, and the event says why.
-        claims, steps, pauses, events = self.claim_past_sync_lock(range(2, 1000), batch.WIDE_STEP_IDS * 3)
+    def test_a_hand_off_lock_wait_is_not_counted_as_waiting_for_the_sync(self):
+        # 900 s for the hand-off lock, then 30 s of the sync: asked again, and the export goes on.
+        claims, steps, pauses, events = self.claim_past_sync_lock(
+            {1}, batch.WIDE_STEP_IDS, step_seconds=lambda n: 930 if n == 1 else 40)
         self.assertEqual(len(claims), batch.WIDE_STEP_IDS)
+        self.assertEqual(events, [True, False])
+        self.assertFalse(self.transport.sync_lock_busy)
+        # Long waits for both locks at every step still end the claim.
+        claims, steps, pauses, events = self.claim_past_sync_lock(
+            range(1, 1000), batch.WIDE_STEP_IDS, step_seconds=930)
+        self.assertEqual((claims, len(steps)), ([], 2))
         self.assertTrue(self.transport.sync_lock_busy)
-        self.assertEqual(events, [False] + [True] * (len(steps) - 1))
+
+    def test_a_claim_that_holds_pages_does_not_wait_for_the_sync_lock(self):
+        # The lock is free again at step 4, but the pages in hand go out first.
+        claims, steps, pauses, events = self.claim_past_sync_lock({3}, batch.WIDE_STEP_IDS * 4)
+        self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 2)
+        self.assertEqual((len(steps), pauses, events), (3, [], [False, False, True]))
+        # The tick keeps its collect short, so the next claim comes soon.
+        self.assertTrue(self.transport.sync_lock_busy)
+
+    def test_a_claim_gives_up_on_a_sync_lock_that_stays_held(self):
+        # Not a failure, and the event says why.
+        claims, steps, pauses, events = self.claim_past_sync_lock(range(1, 1000), batch.WIDE_STEP_IDS * 3)
+        self.assertEqual(claims, [])
+        self.assertTrue(self.transport.sync_lock_busy)
+        self.assertEqual(events, [True] * len(steps))
         # The busy steps count, the last one too, and none starts once the time is spent.
         pause = batch.SYNC_LOCK_PAUSE_SECONDS
-        self.assertEqual(len(pauses), len(steps) - 2)
+        self.assertEqual(len(pauses), len(steps) - 1)
         self.assertLess(len(pauses) * (40 + pause), batch.SYNC_LOCK_WAIT_SECONDS)
         self.assertGreaterEqual(len(pauses) * (40 + pause) + 40 + pause, batch.SYNC_LOCK_WAIT_SECONDS)
 
-    def test_a_sigterm_while_waiting_on_the_sync_lock_carries_the_claims_out(self):
+    def test_a_sigterm_in_a_later_claim_step_carries_the_claims_out(self):
         full = [message(i) for i in range(batch.WIDE_STEP_IDS)]
-        for where in ("pause", "step"):
-            with self.subTest(where):
-                calls = []
-
-                def claim_step(want):
-                    calls.append(want)
-                    if len(calls) == 1:
-                        return full
-                    if where == "step":
-                        raise batch.Terminated()
-                    self.transport.last_claim_summary = {"sync_lock_busy": True}
-                    return []
-
-                with patch.object(self.transport, "claim_step", side_effect=claim_step), \
-                        patch.object(batch.time, "sleep", side_effect=batch.Terminated()), \
-                        self.assertRaises(batch.Terminated) as caught:
-                    self.transport.claim(batch.WIDE_STEP_IDS * 2)
-                self.assertEqual(caught.exception.claims, full)
+        with patch.object(self.transport, "claim_step", side_effect=[full, batch.Terminated()]), \
+                self.assertRaises(batch.Terminated) as caught:
+            self.transport.claim(batch.WIDE_STEP_IDS * 2)
+        self.assertEqual(caught.exception.claims, full)
 
     def test_waiting_on_the_sync_lock_is_not_claiming_time(self):
         # Three waits of 280 s, then four steps of 250 s: past CLAIM_SECONDS only with the waits.
-        claims, steps, _, _ = self.claim_past_sync_lock(set(range(2, 5)), batch.WIDE_STEP_IDS * 4,
+        claims, steps, _, _ = self.claim_past_sync_lock(set(range(1, 4)), batch.WIDE_STEP_IDS * 4,
                                                         step_seconds=250)
         self.assertEqual(len(claims), batch.WIDE_STEP_IDS * 4)
         self.assertEqual(len(steps), 7)
@@ -8385,6 +8978,64 @@ class QueueTransportTests(unittest.TestCase):
                                             "--onprem-stage", "/srv/usnm-handoff-scans", "--skip-truncated"])
         # Export in the hand-off container takes its scans from the container, as before.
         self.assertNotIn("--onprem-stage", batch.Transport(cfg, Path("."), onprem_handoff=("claim",)).push_args())
+
+    def test_scan_in_place_leaves_scans_in_the_directories_it_names(self):
+        # #2653: the push gets the directories and the export says that it reads them.
+        cfg = {**queue_config(), "scan_stage": "/srv/stage", "step_command": ["ssh", "root@boinc.example", "--"]}
+        cfg["scans_root"] = "/tank/ocr/scans"
+        on = {**cfg, "scan_in_place": ["/tank/ocr/scans", "/cold/scans"]}
+        staging = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+        reading = batch.Transport(on, Path("."), onprem_handoff=("export",))
+        self.assertEqual(reading.push_args(), staging.push_args() +
+                         ["--in-place", "/tank/ocr/scans", "--in-place", "/cold/scans"])
+        base = "keep/dlc_aaa/sn1/1890-05-03/1/1"
+
+        def export(t, pushed_to):
+            page = {"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "pushed_to": pushed_to,
+                    "scan_base": base, "scan": f"/tank/ocr/scans/{base}.jp2"}
+            with patch.object(t, "push_pages", return_value=({base: f"{base}.jp2"}, [], {})) as push, \
+                    patch.object(t, "step") as step:
+                t.export([page], [])
+            return push.call_count, step.call_args.kwargs.get("HANDOFF_SCANS_IN_PLACE")
+
+        # Turning it on pushes nothing again; turning it off stages what was left in place, and a
+        # page left in other directories than these is pushed again.
+        here = reading.push_destination
+        self.assertRegex(here, "^in-place:[0-9a-f]{8}$")
+        moved = batch.Transport({**on, "scan_in_place": ["/tank/ocr/scans"]}, Path("."), onprem_handoff=("export",))
+        self.assertEqual(export(reading, here), (0, "1"))
+        self.assertEqual(export(moved, here), (1, "1"))
+        self.assertEqual(export(reading, "onprem"), (0, "1"))
+        self.assertEqual(export(reading, "container"), (1, "1"))
+        self.assertEqual(export(staging, here), (1, None))
+        self.assertEqual(export(staging, "onprem"), (0, None))
+        # The hand-off container has no scan directories.
+        away = batch.Transport(on, Path("."), onprem_handoff=("claim",))
+        self.assertEqual(away.push_destination, "container")
+        self.assertNotIn("--in-place", away.push_args())
+        # The refill worker's entry says which it was; one from an older worker was staged.
+        for entry, where in (({"scan": "s"}, "onprem"), ({"scan": "s", "pushed_to": here}, here)):
+            claim = {}
+            batch.refill_worker_scan(claim, entry)
+            self.assertEqual(claim, {"scan": "s", "pushed_to": where})
+
+    def test_scan_in_place_is_a_list_of_directories_beside_scan_stage_and_not_allocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "config.json")
+
+            def load(**changes):
+                base = queue_config()
+                del base["pages"]
+                path.write_text(json.dumps({**base, **changes}))
+                return batch.load_config(path)
+
+            on = load(scan_stage="/srv/stage", scan_in_place=["/a/scans", "/b/scans"])
+            self.assertEqual(batch.digest(on), batch.digest(load()))
+            for roots in ([], "/a", None, ["a"], ["/"], ["/a/../b"], ["/a b"], [7], ["/a"] * 9):
+                with self.subTest(roots=roots), self.assertRaises(ValueError):
+                    load(scan_stage="/srv/stage", scan_in_place=roots)
+            with self.assertRaises(ValueError):
+                load(scan_in_place=["/a/scans"])
 
     def test_scan_stage_is_an_absolute_directory_of_a_queue_plan_and_not_allocation(self):
         directory = Path(tempfile.mkdtemp(prefix="scan-stage-test-"))
@@ -10143,16 +10794,18 @@ class StepChunkingTests(unittest.TestCase):
         self.assertEqual(sent, ["spool-out", "spool-out", "collect", "collect"])
 
     def test_bundles_are_never_split_across_submit_steps(self):
-        ids = self.ids(120)
-        units = [ids[i:i + 10] for i in range(0, 120, 10)]
+        ids = self.ids(300)
+        units = [ids[i:i + 10] for i in range(0, 300, 10)]
         cfg = dict(queue_config(), pages_per_unit={"ocr-bulk": 10}, bundle_app_version=106)
         t = batch.Transport(cfg, Path("."), batch_submit=True)
         sent = self.steps(t, lambda: t.submit_batch(ids, units))
         groups = [v["JOB_UNITS"].split(",") for _, _, v in sent]
-        self.assertEqual([len(g) for g in groups], [10, 2])
+        self.assertEqual([len(g) for g in groups], [25, 5])
         self.assertTrue(all(len(u.split("+")) == 10 for g in groups for u in g))
-        self.assertEqual(batch.unit_steps([ids[:60], ids[60:110], ids[110:]]),
-                         [[ids[:60]], [ids[60:110], ids[110:]]])
+        self.assertEqual(batch.unit_steps([ids[:200], ids[200:290], ids[290:]]),
+                         [[ids[:200]], [ids[200:290], ids[290:]]])
+        full = [ids[i:i + 32] for i in range(0, 256, 32)]
+        self.assertEqual(batch.unit_steps(full), [full])
 
     def test_claim_and_export_steps_take_up_to_wide_step_ids(self):
         # 29 Nov: each step's ssh, podman and start-up cost 15-20 s whatever it took, so claim and
@@ -10904,6 +11557,51 @@ class RefillWorkerTests(unittest.TestCase):
         self.tick()
         self.assertEqual((self.state["claims"], len(self.fake.released)), ({}, 1))
 
+    def test_what_the_worker_gives_up_is_no_longer_selected(self):
+        # The tick selected them before the plan got its worker, which then found no job to make.
+        gone, short, kept = message(1), message(2), message(3)
+        for item in (gone, short, kept):
+            self.claim(item)
+        self.tick()
+        self.state["selected"] = {item["page"]: NOW for item in (gone, short, kept)}
+        self.add(page=gone["page"], message=gone["message_sha256"], release=True)
+        self.add(page=short["page"], message=short["message_sha256"], source_truncated="ends early")
+        self.add(page=kept["page"], message=f"{99:064x}", release=True)
+        self.tick()
+        self.assertEqual(list(self.state["selected"]), [kept["page"]])
+        self.assertEqual(list(self.state["claims"]), [kept["page"]])
+        self.assertEqual(self.fake.released, [gone["doc_id"]])
+
+    def test_a_journal_the_worker_deleted_since_it_was_read_keeps_no_page_selected(self):
+        for selected in (True, False):
+            with self.subTest(selected=selected):
+                self.setUp()
+                self.deleted_since_read(selected)
+
+    def deleted_since_read(self, selected):
+        gone, kept = self.worker_job(1), self.worker_job(2)
+        self.tick()
+        # Selected before, or first selected by the stale reading itself.
+        self.state["selected"] = {gone: NOW, kept: NOW} if selected else {kept: NOW}
+        self.state["refill_worker_given_up"] = [kept]
+        self.add(page=gone, message=message(1)["message_sha256"], release=True)
+        stale, reads = self.fake.records(), []
+        self.fake.rows = [row for row in self.fake.rows if row["job"]["message"]["page"] != gone]
+        fresh = self.fake.records
+
+        def records():
+            # The tick's first reading is from just before the worker's export deleted the journal.
+            reads.append(1)
+            return copy.deepcopy(stale) if len(reads) == 1 else fresh()
+
+        self.fake.records = records
+        self.tick()
+        self.assertIn([gone], [state.get("refill_worker_given_up") for state in self.saved])
+        self.tick()
+        self.assertNotIn("refill_worker_given_up", self.state)
+        # The page whose journal is still there stays selected.
+        self.assertEqual(self.state["selected"], {kept: NOW})
+
     def test_a_tick_killed_before_it_saved_the_number_takes_the_same_entries_again(self):
         page = self.worker_job(1)
         self.tick()
@@ -10913,12 +11611,12 @@ class RefillWorkerTests(unittest.TestCase):
         self.assertEqual(self.state["claims"], before["claims"])
         self.assertEqual(list(self.state["claims"]), [page])
 
-    def test_another_message_for_a_claimed_page_stops_one_tick_and_loses_nothing(self):
+    def test_another_message_for_a_claimed_page_is_passed_over_and_loses_nothing(self):
         page = self.worker_job(1)
         self.tick()
         self.claim({**message(1), "message_sha256": f"{99:064x}"})
         other = self.worker_job(2)
-        with self.assertRaisesRegex(ValueError, "different message"):
+        with skips_conflicts():
             self.tick()
         self.assertEqual(self.saved[-1]["refill_worker_seq"], len(self.entries))
         self.assertEqual(self.state["claims"][page]["message"], message(1)["message_sha256"])

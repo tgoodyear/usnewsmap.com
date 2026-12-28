@@ -38,8 +38,8 @@ class OnpremStep(unittest.TestCase):
     def tearDown(self):
         self.conf.cleanup()
 
-    def run_step(self, *args, ssh=None):
-        env = {"PATH": os.environ["PATH"], "USNM_BOINC_CONF": self.conf.name}
+    def run_step(self, *args, ssh=None, env=None):
+        env = {"PATH": os.environ["PATH"], "USNM_BOINC_CONF": self.conf.name, **(env or {})}
         argv = ["bash", str(SCRIPT)]
         if ssh is not None:
             env["SSH_ORIGINAL_COMMAND"] = ssh
@@ -219,6 +219,10 @@ class OnpremStep(unittest.TestCase):
                                "--var JOB_ID=" + "b" * 64 + " --var HANDOFF_SPOOL=/project/x --what-if")
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("BRIDGE_STEP=spool-out", ok.stdout)
+        ok = self.run_step(ssh="--env prod --target bridge --step submit-remote --what-if "
+                               "--var GIVE_UP_REFUSED=1 --var JOB_IDS=" + "b" * 64)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("GIVE_UP_REFUSED=1", ok.stdout)
         for command, message in (
             ("--env prod --step gold-prepare --var GOLD_CAMPAIGN=v1 --what-if", "not a controller bridge-step input"),
             ("--env prod --step submit --var 'JOB_ID=$(id)' --var BASH_ENV=/tmp/x --what-if", "steer the shell"),
@@ -336,6 +340,32 @@ class OnpremStep(unittest.TestCase):
         os.makedirs(stage + "-run", exist_ok=True)
         return subprocess.run(["bash", str(SCRIPT), "--from-ssh"], env=env, input=buf.getvalue(),
                               capture_output=True, timeout=60)
+
+    def test_scans_receive_keeps_a_staged_penn_state_scan(self):
+        # #1592: another version of a batch has the same path, and a job may still need the first.
+        with tempfile.TemporaryDirectory() as d:
+            stage = os.path.join(d, "stage")
+            for batch, replaced in (("psu_pst_test", False), ("nbu_gage", True)):
+                scan = f"keep/{batch}/sn1/1890-05-03/1/7.jp2"
+                first = [(scan, b"one"), (scan + ".json", b"{1}")]
+                for _ in range(2):
+                    done = self.receive(first, stage)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                for name, data in first:
+                    with self.subTest(name=name):
+                        done = self.receive([(name, b"two")], stage)
+                        self.assertEqual(done.returncode == 0, replaced, done.stderr)
+                        self.assertEqual(b"staged already with other content" in done.stderr, not replaced)
+                        self.assertEqual(Path(stage, name).read_bytes(), b"two" if replaced else data)
+            # One that is due for the prune is replaced before any prune has removed it.
+            scan = "keep/psu_pst_test/sn1/1890-05-03/1/7.jp2"
+            for days, replaced in ((3, False), (5, True)):
+                with self.subTest(days=days):
+                    old = time.time() - days * 86400
+                    os.utime(Path(stage, scan), (old, old))
+                    done = self.receive([(scan, b"two")], stage)
+                    self.assertEqual(done.returncode == 0, replaced, done.stderr)
+                    self.assertEqual(Path(stage, scan).read_bytes(), b"two" if replaced else b"one")
 
     def test_scans_receive_takes_only_staged_scans(self):
         # #1116: the controller's push sends copies of scans; only that layout lands.
@@ -966,6 +996,11 @@ class OnpremStep(unittest.TestCase):
         # At their own paths: a link the cold mover left still leads into a listed directory.
         self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept (1 mounted read-only", done.stdout)
         self.assertIn("/nowhere/kept is not there", done.stderr)
+        # One that does not answer in time is left out as well, and the step goes on.
+        done = self.run_step(*base, env={"USNM_BOINC_KEPT_SCANS_SECS": "0"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"{kept} is not there or does not answer", done.stderr)
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept (0 mounted", done.stdout)
         done = self.run_step("--env", "prod", "--step", "native-spot", "--what-if")
         self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept", done.stdout + done.stderr)
         done = self.run_step("--env", "prod", "--target", "handoff", "--step", "claim", "--what-if")
@@ -1355,6 +1390,15 @@ class OnpremStep(unittest.TestCase):
                                      "--var", "RENEW_NONCE=abcdefgh12", "--var", f"PLAN_SCOPE={plan}",
                                      flock_script=script)
 
+        def export(batch):
+            Path(self.conf.name, "envfile").unlink(missing_ok=True)
+            return self.run_for_real("--env", "prod", "--target", "handoff", "--step", "export", "--wait-mins", "1",
+                                     "--var", "HANDOFF_PLAN=p", "--var", "ENGINE_IMAGE=sha256:" + "c" * 64,
+                                     "--var", f"HANDOFF_BATCH={batch}", "--var", "HANDOFF_MANIFEST=m/manifest.parquet",
+                                     "--var", "HANDOFF_PAGES=sn1/1890-05-03/ed-1/seq-7",
+                                     "--var", f"HANDOFF_SCANS=keep/{batch}/sn1/1890-05-03/1/7.jp2",
+                                     "--var", "PLAN_SCOPE=native-feed-9", flock_script=script)
+
         with (directory / "usnm-boinc-handoff.lock").open("w") as other:
             # Another plan's scoped step holds the hand-off lock shared.
             fcntl.flock(other, fcntl.LOCK_SH)
@@ -1363,6 +1407,12 @@ class OnpremStep(unittest.TestCase):
             done, captured = renew("native-feed-9")
             self.assertIn("another bridge step is running", done.stderr)
             self.assertIsNone(captured)
+            # A Penn State export looks for its pages' jobs in every plan (#1592): alone as well.
+            done, captured = export("psu_pst_test")
+            self.assertIn("another bridge step is running", done.stderr)
+            self.assertIsNone(captured)
+            done, captured = export("nbu_gage")
+            self.assertNotIn("another bridge step is running", done.stderr)
             done, captured = collect("native-feed-9")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("HANDOFF_STEP=collect", captured)
@@ -1571,7 +1621,8 @@ class OnpremStep(unittest.TestCase):
 
     def test_line_export_reads_the_pages_staged_on_this_host(self):
         # #1621: a line export takes its scans, ALTO and manifest from the staging tree, like a
-        # queue-fed export; any other cohort export still reads the container's copies.
+        # queue-fed export, and a Penn State batch (#1592) its scans and manifest; any other
+        # cohort export still reads the container's copies.
         self.write_handoff_env()
         stage = Path(self.conf.name, "stage")
         stage.mkdir()
@@ -1581,10 +1632,12 @@ class OnpremStep(unittest.TestCase):
                   "--var", "HANDOFF_MANIFEST=chr-lines-a/manifest.parquet",
                   "--var", "ENGINE_IMAGE=sha256:" + "c" * 64,
                   "--var", "HANDOFF_SCANS=keep/dlc_misctopsn83020866/sn83020866/1828-03-06/1/1.jpg")
-        for extra, local in ((("--var", "HANDOFF_LINE_READ=chr"), True), ((), False),
-                             (("--var", "HANDOFF_CLAIMS=1"), True)):
-            with self.subTest(extra=extra):
-                done, envfile = self.run_for_real(*export, *extra,
+        psu = tuple("HANDOFF_BATCH=psu_pst_test" if a.startswith("HANDOFF_BATCH=") else a
+                    for a in export)
+        for args, local in (((*export, "--var", "HANDOFF_LINE_READ=chr"), True), (export, False),
+                            ((*export, "--var", "HANDOFF_CLAIMS=1"), True), (psu, True)):
+            with self.subTest(args=args):
+                done, envfile = self.run_for_real(*args,
                                                   extra_env={"USNM_BOINC_SCAN_STAGE": str(stage)})
                 self.assertEqual(done.returncode, 0, done.stderr)
                 arguments = Path(self.conf.name, "podman-args").read_text().splitlines()
@@ -1633,6 +1686,14 @@ class OnpremStep(unittest.TestCase):
         self.assertEqual(mounts, ["/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m"])
         self.assertIn("in memory (up to 2061 MiB)", stderr)
         self.assertEqual(export("--var", "HANDOFF_CLAIMS=1", USNM_BOINC_EXPORT_TMPFS_MAX_MB="2061")[0], mounts)
+        self.assertEqual(export("--var", "HANDOFF_CLAIMS=1", USNM_BOINC_EXPORT_SIZE_SECS="09")[0], mounts)
+        # A read that never ends, as from a mount that stopped answering, is given up on.
+        stuck = Path(self.conf.name, "stuck")
+        os.mkfifo(stuck)
+        mounts, stderr = export("--var", "HANDOFF_CLAIMS=1", USNM_BOINC_MEMINFO=str(stuck),
+                                USNM_BOINC_EXPORT_SIZE_SECS="1")
+        self.assertEqual(mounts, [])
+        self.assertIn("sizes were not read in time", stderr)
         for extra, env in ((("--var", "HANDOFF_LINE_READ=chr"), {}),
                            (("--var", "HANDOFF_CLAIMS=1"), {"USNM_BOINC_EXPORT_TMPFS_MAX_MB": "2060"}),
                            (("--var", "HANDOFF_CLAIMS=1"), {"USNM_BOINC_EXPORT_TMPFS_MAX_MB": "0"})):
@@ -1654,6 +1715,83 @@ class OnpremStep(unittest.TestCase):
             extra_env={"USNM_BOINC_SCAN_STAGE": str(stage), "USNM_BOINC_EXPORT_TMPFS_MAX_MB": "lots"})
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("USNM_BOINC_EXPORT_TMPFS_MAX_MB is a number of MiB", done.stderr)
+
+    def test_an_export_that_reads_scans_in_place_gets_the_scan_directories(self):
+        # #2653: only with the variable, read-only, and the tmpfs is sized from the originals.
+        self.write_handoff_env()
+        conf = Path(self.conf.name)
+        stage, kept = conf / "stage", (conf / "kept").resolve()
+        page = "dlc_a/sn83020866/1828-03-06/1/1.jpg"
+        (stage / "keep").mkdir(parents=True)
+        (kept / "buffer" / page).parent.mkdir(parents=True)
+        (kept / "buffer" / page).write_bytes(b"s" * (6 << 20))
+        Path(f"{kept / 'buffer' / page}.json").write_text("{}")
+        alias = kept.parent / "kept-alias"
+        alias.symlink_to(kept)
+        (conf / "meminfo").write_text(f"MemAvailable: {8192 << 10} kB\n")
+
+        def export(*extra):
+            done, env = self.run_for_real(
+                "--env", "prod", "--target", "handoff", "--step", "export", "--wait-mins", "1",
+                "--var", "HANDOFF_PAGES=sn83020866/1828-03-06/ed-1/seq-1", "--var", "HANDOFF_BATCH=dlc_a",
+                "--var", "HANDOFF_PLAN=queue-feed-1", "--var", "HANDOFF_MANIFEST=queue-a/manifest.parquet",
+                "--var", "ENGINE_IMAGE=sha256:" + "c" * 64, "--var", "HANDOFF_SCANS=keep/" + page,
+                "--var", "HANDOFF_CLAIMS=1", *extra,
+                extra_env={"USNM_BOINC_SCAN_STAGE": str(stage), "USNM_BOINC_MEMINFO": str(conf / "meminfo")})
+            if done.returncode:
+                return done, []
+            return done, (conf / "podman-args").read_text().splitlines() + env.splitlines()
+
+        on = ("--var", "HANDOFF_SCANS_IN_PLACE=1")
+        done, _ = export(*on)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("HANDOFF_SCANS_IN_PLACE needs", done.stderr)
+        # The directory is mounted at the listed name and at its real one, and both are named.
+        (conf / "kept-scans").write_text(f"{alias}\n")
+        done, arguments = export(*on)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for name in (alias, kept):
+            self.assertIn(f"{kept}:{name}:ro", arguments)
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:{alias}", arguments)
+        self.assertIn("HANDOFF_SCANS_IN_PLACE=1", arguments)
+        self.assertIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m", arguments)
+        # A staged copy is what the job reads, so its size counts and not the original's.
+        (stage / "keep" / page).parent.mkdir(parents=True)
+        (stage / "keep" / page).write_bytes(b"s" * (9 << 20))
+        Path(f"{stage / 'keep' / page}.json").write_text("{}")
+        done, arguments = export(*on)
+        self.assertIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2067m", arguments)
+        shutil.rmtree(stage / "keep" / "dlc_a")
+        # A copy behind a link in the staging tree is not one the job reads: the original counts.
+        behind = conf / "behind" / Path(page).relative_to("dlc_a")
+        behind.parent.mkdir(parents=True)
+        behind.write_bytes(b"s" * (9 << 20))
+        Path(f"{behind}.json").write_text("{}")
+        (stage / "keep" / "dlc_a").symlink_to(conf / "behind")
+        done, arguments = export(*on)
+        self.assertIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m", arguments)
+        (stage / "keep" / "dlc_a").unlink()
+        # With a listed directory missing, or an empty mountpoint, the job reads no original, so
+        # none is sized.
+        (conf / "empty").mkdir()
+        for other in ("nowhere", "empty"):
+            with self.subTest(other=other):
+                (conf / "kept-scans").write_text(f"{alias}\n{conf.resolve() / other}\n")
+                done, arguments = export(*on)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertFalse([a for a in arguments if a.startswith("/tmp:")], arguments)
+        (conf / "kept-scans").write_text(f"{alias}\n")
+        # An original that is a link out of the directory is not one the job reads.
+        original = kept / "buffer" / page
+        original.rename(conf / "elsewhere.jpg")
+        original.symlink_to(conf / "elsewhere.jpg")
+        done, arguments = export(*on)
+        self.assertNotIn("/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m", arguments)
+        original.unlink()
+        (conf / "elsewhere.jpg").rename(original)
+        done, arguments = export()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse([a for a in arguments if str(kept) in a or "KEPT_SCANS" in a], arguments)
 
     def test_line_report_is_an_operators_step_taking_only_job_ids(self):
         self.write_handoff_env()

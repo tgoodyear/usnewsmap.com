@@ -46,6 +46,8 @@ baselines and adapted models with `usnm_qwen`.
 - [OCR quality](apps/quality.md): `usnm_quality` and `usnm_qwen`.
 - [Qwen per-crop settlement](apps/qwen-per-crop-settlement.md): an open proposal for the `crop-consensus-v2` rule (#1963), not adopted.
 - [OCR bundles](apps/ocr-bundles.md): several pages in one `usnm_ocr` workunit.
+- [Penn State pages](apps/penn-state-pages.md): staging, exporting and holding pages from Penn
+  State's scans.
 - [Native OCR](apps/native-ocr.md): `usnm_ocr` and `usnm_gold` without a container runtime.
 - [Japanese OCR with NDLOCR-Lite](apps/ndlocr-lite.md): `usnm_ndlocr`.
 - [AMD GPUs](apps/amd-gpu.md) and [Intel and NVIDIA GPUs](apps/intel-gpu.md) for `usnm_qwen`.
@@ -54,7 +56,7 @@ baselines and adapted models with `usnm_qwen`.
 
 - [BOINC server on-prem](server/onprem.md): what runs on the on-prem host and the cutover order.
 - [Batch controller](server/batch-scheduler.md): the bounded tick that chains the pipeline steps.
-- [Cross-host start guard](server/start-guard.md), [local pipeline documents](server/local-state.md), [local download host](server/file-host.md) and [BOINC beside the retired OCR worker](server/ocr-node.md).
+- [Cross-host start guard](server/start-guard.md), [local pipeline documents](server/local-state.md), [local download host](server/file-host.md), [the front door](server/front-proxy.md) and [BOINC beside the retired OCR worker](server/ocr-node.md).
 
 ## Pipeline pages
 
@@ -67,6 +69,7 @@ baselines and adapted models with `usnm_qwen`.
 - [The bridge steps](server/bridge-steps.md): starting a bridge step, registering the apps, two October 2026 campaign records, and running the server and maintainer on different hosts.
 - [The scan-cache hand-off](server/scan-cache-handoff.md): getting one page from the scan cache to the BOINC server, with the infrastructure, the runbook, the scan fetcher's identity and the quality wave's page JPEG cache.
 - [Allocation, recovery and acceptance](server/allocation-and-recovery.md): how a cohort is allocated, how to recover failed work, and the live acceptance exercise.
+- [Email from the BOINC site](server/email.md): how the site's email is sent, the daily summary, the logs and how to turn it on or off.
 - [The gold check](server/gold-check.md): scoring a host's engine on public ground truth, host trust for `usnm_ocr`, building the gold bundle and engine routing.
 - [Releasing an app version](apps/app-release.md): signing and publishing app versions, the feeder sizing, the native GPU windows and client acceptance.
 - [The AMD #885 release](apps/amd-885-release.md): the record of the scoped AMD Vulkan production release.
