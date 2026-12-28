@@ -589,6 +589,23 @@ class StepTests(unittest.TestCase):
         self.assertIn("takes no PLAN_SCOPE", done.stderr)
         self.assertNotEqual(self.step("read-journals", "PLAN_SCOPE=Native_6").returncode, 0)
 
+    def test_a_read_ends_when_its_caller_stops_waiting(self):
+        # A reader left behind by a caller that gave up slows the caller's next read. The stub
+        # shortens the minute so that the real timeout ends a reader that never finishes.
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        asked = self.root / "asked"
+        real = shutil.which("timeout")
+        for name, body in (("timeout", f'echo "$*" > {asked}\nexec {real} --verbose --signal=TERM 1s "${{@:5}}"\n'),
+                           ("python3", "exec sleep 20\n")):
+            (bin_dir / name).write_text("#!/usr/bin/env bash\n" + body)
+            (bin_dir / name).chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}):
+            done = self.step("read-journals")
+        self.assertEqual(done.returncode, 124, done.stderr)
+        self.assertIn("sending signal TERM", done.stderr)
+        self.assertTrue(asked.read_text().startswith("--verbose --signal=TERM --kill-after=10 1m python3 "))
+
     def test_read_steps_take_the_controllers_journal_cap(self):
         for job in ("a" * 64, "b" * 64):
             journal(self.state, job)

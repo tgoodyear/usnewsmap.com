@@ -353,7 +353,11 @@ if [ "$TARGET" = handoff ]; then
       $WHAT_IF && { echo "would run $READ_TOOL $STEP on $HANDOFF_LOCK_ROOT${PLAN_SCOPE:+ for plan $PLAN_SCOPE}"; exit 0; }
       # A plan's read (PLAN_SCOPE, read-journals only) takes other plans' moving journals as read
       # once the first rounds do not settle (handoff_read.py --plan).
-      exec python3 "$READ_TOOL" --root "$HANDOFF_LOCK_ROOT" ${max_args[@]+"${max_args[@]}"} \
+      # The caller stops waiting after --wait-mins, but ending its ssh does not end this read, which
+      # would then compete for the disk with the caller's next try. So the read ends with it.
+      read_limit=()
+      [ -z "$WAIT_MINS" ] || read_limit=(timeout --verbose --signal=TERM --kill-after=10 "${WAIT_MINS}m")
+      exec ${read_limit[@]+"${read_limit[@]}"} python3 "$READ_TOOL" --root "$HANDOFF_LOCK_ROOT" ${max_args[@]+"${max_args[@]}"} \
         ${PLAN_SCOPE:+--plan "$PLAN_SCOPE"} "$STEP" ${read_args[@]+"${read_args[@]}"} ;;
   esac
 fi
