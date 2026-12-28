@@ -1614,13 +1614,10 @@ class Transport:
             text = done.stderr.decode("utf-8", errors="replace") if isinstance(done.stderr, bytes) else done.stderr or ""
             # Whether a spool-out with failed jobs still sent the trust list after the others.
             trust_current = re.findall(r"^(?:.*\s)?trust list current ([0-9a-f]{32})\s*$", text, re.M)
-            # Whether a one-job spool-out failed only for its trust list (send_trust in bridge-job.sh).
-            trust_unsent = bool(re.search(r"the trust list (?:did not go up after the results|can't be read)", text))
             try:
                 self.retain_failure(label, returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
             except FailureReceiptError as failure:
                 failure.trust_current = trust_current
-                failure.trust_unsent = trust_unsent
                 raise
             if step_lock_timeout(done.returncode, done.stderr):
                 raise StepLockTimeout(f"{label} failed: the BOINC host's step lock stayed held; "
@@ -1629,7 +1626,6 @@ class Transport:
             # Kept off the message, which is logged: the tick reads which jobs a collect failed on.
             # Those lines only, from all of its output: the receipt's tail can start after them.
             failure.trust_current = trust_current
-            failure.trust_unsent = trust_unsent
             failure.collect_failed_lines = "\n".join(re.findall(r"collect failed for (?:[0-9a-f]{64}\b|\d+ of \d+ jobs)", text))
             raise failure
         log_job_gate(label, done.stderr)
@@ -2878,9 +2874,18 @@ class Transport:
 
     @timed("collect")
     def collect(self, job_id, spool):
-        self.step("bridge", "spool-out", JOB_ID=job_id, HANDOFF_SPOOL=spool,
-                  HANDOFF_URL=self.handoff_url)
-        self.step("handoff", "collect", JOB_ID=job_id)
+        """One job's spool-out, then its collect if that passed. A failure that tried nothing on
+        the job has it as `uncollected` (see collect_batch)."""
+        errors = []
+        if not self.spool_out_group([(job_id, spool)], errors):
+            errors[0].uncollected = [job_id]
+        if errors:
+            raise errors[0]
+        try:
+            self.step("handoff", "collect", JOB_ID=job_id)
+        except StepLockTimeout as error:
+            error.uncollected = [job_id]
+            raise
 
     @timed("submit")
     def submit_batch(self, job_ids, units=None):
@@ -2930,7 +2935,8 @@ class Transport:
         were tried, so one held page never keeps the others unpublished. But a group is collected
         only if its spool-out sent the trust list after the group's results (#2738): with an older
         list, a result of a host held since could be published. The failure has the jobs left out
-        for that as `uncollected`: nothing was tried on them."""
+        for that, and those whose collect never got the host's step lock, as `uncollected`:
+        nothing was tried on them."""
         if not pairs:
             return pairs
         if budget_seconds is not None:
@@ -2945,11 +2951,8 @@ class Transport:
                 except RuntimeError as error:
                     # The jobs after this one were not tried: the tick tells them by this.
                     error.attempted = attempted
-                    if getattr(error, "trust_unsent", False):
-                        error.uncollected = [job_id]
                     raise
             return pairs
-        url = self.handoff_url
         errors, ready, uncollected = [], [], []
         if self.batch_spool_out:
             for group in chunks(pairs):
@@ -2959,22 +2962,23 @@ class Transport:
                     uncollected += [job_id for job_id, _ in group]
         else:
             for job_id, spool in pairs:
-                try:
-                    self.step("bridge", "spool-out", JOB_ID=job_id, HANDOFF_SPOOL=spool, HANDOFF_URL=url)
+                failures = len(errors)
+                if not self.spool_out_group([(job_id, spool)], errors):
+                    uncollected.append(job_id)
+                elif len(errors) == failures:
                     ready.append((job_id, spool))
-                except RuntimeError as error:
-                    errors.append(error)
-                    if getattr(error, "trust_unsent", False):
-                        uncollected.append(job_id)
         if self.batch_collect:
             for group in chunks(ready):
-                self.collect_group(group, errors)
+                if not self.collect_group(group, errors):
+                    uncollected += [job_id for job_id, _ in group]
         else:
             for job_id, _ in ready:
                 try:
                     self.step("handoff", "collect", JOB_ID=job_id)
                 except RuntimeError as error:
                     errors.append(error)
+                    if isinstance(error, StepLockTimeout):
+                        uncollected.append(job_id)
         if errors:
             errors[0].uncollected = uncollected
             raise_transport_errors(errors)
@@ -2993,6 +2997,7 @@ class Transport:
         return True
 
     def collect_group(self, group, errors):
+        """Whether the step ran: one that never got the host's step lock tried none of them."""
         parallel = {"COLLECT_PARALLEL": str(self.collect_parallel)} if self.collect_parallel > 1 else {}
         if self.collect_group_jobs is not None:
             parallel["COLLECT_GROUP_JOBS"] = str(self.collect_group_jobs)
@@ -3000,6 +3005,8 @@ class Transport:
             self.step("handoff", "collect", JOB_IDS=",".join(j for j, _ in group), **parallel)
         except RuntimeError as error:
             errors.append(error)
+            return not isinstance(error, StepLockTimeout)
+        return True
 
     def collect_budgeted(self, pairs, budget_seconds):
         """Collect group by group (spool-out, then collect), starting no new group once
@@ -3012,9 +3019,7 @@ class Transport:
             if tried and time.monotonic() - started >= budget_seconds:
                 break
             tried += group
-            if self.spool_out_group(group, errors):
-                self.collect_group(group, errors)
-            else:
+            if not (self.spool_out_group(group, errors) and self.collect_group(group, errors)):
                 uncollected += [job_id for job_id, _ in group]
         if errors:
             errors[0].uncollected = uncollected
@@ -7334,7 +7339,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             mark_collected()
             if native:
                 # A collect that stopped at its first failure never tried the jobs after it, and
-                # none is tried whose trust list did not go up (#2738): the kept results among
+                # none is tried whose trust list did not go up (#2738) or whose step never got the
+                # host's lock (both `uncollected`): the kept results among
                 # them go back on the list, so each still gets its one try.
                 pending = recollect & {job_id for job_id, _ in to_collect}
                 untried = pending & set(getattr(error, "uncollected", ()))
