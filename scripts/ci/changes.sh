@@ -215,7 +215,8 @@ files=$(grep -Ev '^\.github/' <<< "$files" || true)
 # metric the damage port is checked against (its tables, its word lists and
 # their sha256).
 rust_files='^(ocr/engines/engines\.toml$|ocr/engines/(xiaomi|claude)-languages\.toml$|ocr/engines/tesseract/models\.lock$|ocr/models/chr-phoenix/SHA256SUMS$|ocr/qe/resources\.lock\.json$|rust-toolchain\.toml$|fixtures/|ocr/contract/|infra/quickwit/|catalog/|web/src/examples\.json$|ops/index-history\.json$|ocr/ja-ocr/damage_v2\.py$|ocr/ja-ocr/wordlists/|scripts/dev/quickwit-fixtures\.sh)'
-rust="^(crates/|Cargo\.(toml|lock)$|ocr/engines/engines\.toml$|ocr/routing/)|$rust_files"
+# usnm-api embeds the blog posts, and its tests check index.html.
+rust="^(crates/|Cargo\.(toml|lock)$|ocr/engines/engines\.toml$|ocr/routing/|web/(index\.html|src/blog/posts\.json)$)|$rust_files"
 # The Quickwit job (parity against a real searcher, a release into a real
 # writer) runs `cargo test -p usnm-search --test quickwit_parity` and
 # `cargo test -p usnm-ingest --test pipeline`: the files those tests load

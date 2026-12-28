@@ -938,6 +938,14 @@ class BuildInputs(unittest.TestCase):
         self.assertIn("rust", self.select("boinc/scripts/batch_scheduler.py", event="pull_request"))
         self.assertNotIn("rust", self.select("boinc/scripts/archive_history.py", event="pull_request"))
 
+    def test_the_site_files_the_api_reads_run_its_tests(self):
+        # #2762 shortened index.html's description past what usnm-api's tests allow, and they
+        # were skipped.
+        for path in ["web/index.html", "web/src/blog/posts.json"]:
+            with self.subTest(path=path):
+                self.assertIn("rust", self.select(path, event="pull_request"))
+        self.assertNotIn("rust", self.select("web/src/App.tsx", event="pull_request"))
+
     def test_the_queue_job_runs_for_its_crates_and_schemas_only(self):
         for path in ["scripts/onprem/queue/setup.sql", "scripts/onprem/queue/ci-fixture.sh",
                      "scripts/onprem/quality/load.py", "crates/usnm-store/src/lib.rs",
