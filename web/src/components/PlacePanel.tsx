@@ -159,7 +159,7 @@ export function Hit({ h, synthetic }: { h: HitItem; synthetic: boolean }) {
                   : "View page at the Library of Congress"}
             </a>
           )}
-          {/* The page view needs our stored layout, which the API says it has (#2026). */}
+          {/* The page view needs a layout, ours or LoC's, which the API says it has (#2026, #1907). */}
           {h.links.layout && (
             <>
               {h.links.viewer && " · "}

@@ -13,9 +13,11 @@
 //! served index version ([`open_for`]), held with that version's snapshot
 //! ([`Pinned`]). A release with no label of its own serves no LoC ALTO.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -175,6 +177,42 @@ fn problem(e: PackError) -> ApiError {
     }
 }
 
+/// The longest a page of hits waits for [`held`]. The index is a file that
+/// can be on a mounted filesystem, and a search never waits long for a link.
+const HELD_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Which of `doc_ids` (bare LoC ids) the index has an entry for: one small
+/// read each, all in one turn on the blocking pool. An entry is found by the
+/// id's hash, and only reading its document tells whether it is that page's,
+/// so an answer can, very rarely, name a page the packs don't hold. An index
+/// that can't be read, or not in time, is a warning in the log and no pages.
+pub(crate) async fn held(index: &Arc<PackIndex>, doc_ids: Vec<String>) -> HashSet<String> {
+    if doc_ids.is_empty() {
+        return HashSet::new();
+    }
+    let index = index.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let mut found = HashSet::new();
+        for id in doc_ids {
+            if index.find(&id)?.is_some() {
+                found.insert(id);
+            }
+        }
+        Ok::<_, PackError>(found)
+    });
+    let error = match tokio::time::timeout(HELD_TIMEOUT, found).await {
+        Ok(Ok(Ok(found))) => return found,
+        Ok(Ok(Err(e))) => e.to_string(),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => format!("no answer in {HELD_TIMEOUT:?}"),
+    };
+    tracing::warn!(
+        error,
+        "LoC ALTO packs: hits are served without links to LoC's layouts"
+    );
+    HashSet::new()
+}
+
 /// One page's place in the packs.
 pub(crate) struct LocPage {
     index: Arc<PackIndex>,
@@ -291,6 +329,32 @@ mod tests {
         for release in ["", "..", "../index/2026-12-01-01", "a/b"] {
             assert!(open_for(dir.path(), release).is_err(), "{release:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn held_names_the_pages_the_index_has_and_none_when_it_cant_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        label(dir.path(), "v1", whole("v1"));
+        let index = Arc::new(open_for(dir.path(), "v1").unwrap().unwrap());
+        let ids = || {
+            vec![
+                "sn1_1900-01-01_ed-1_seq-1".to_owned(),
+                "sn1_1900-01-01_ed-1_seq-2".to_owned(),
+            ]
+        };
+        assert_eq!(
+            held(&index, ids()).await,
+            HashSet::from(["sn1_1900-01-01_ed-1_seq-1".to_owned()])
+        );
+        assert!(held(&index, Vec::new()).await.is_empty());
+        // The file is cut short under the open index: no pages, and no error.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("index/v1.idx"))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(held(&index, ids()).await.is_empty());
     }
 
     #[test]
