@@ -237,7 +237,7 @@ The flaky-test work of November 2026 (#1648, #1652, #1656, #1657, #1658, #1662) 
 
 ### Rust toolchain
 
-`rust-toolchain.toml` pins one exact release (`channel = "1.100.1"`) with the `rustfmt` and `clippy` components, so a new stable release cannot turn `main` red without a code change. It is the only place the version is written:
+`rust-toolchain.toml` pins one exact release (`channel = "1.101.0"`) with the `rustfmt` and `clippy` components, so a new stable release cannot turn `main` red without a code change. It is the only place the version is written:
 
 - Every workflow step that installs Rust reads `channel` from that file: `setup-rust` and the jobs in `boinc-ocr-native.yml`, `boinc-quality-native.yml`, `controller-build.yml`, `ocr-bench.yml` and `ocr-dashboard.yml` have a step with id `rust-toolchain` that reads it and pass the result to `dtolnay/rust-toolchain`. On the on-prem runners, `setup-rust` skips that install when the runner already has the pinned version and the requested components, so a job does not depend on the Rust release server being reachable; provisioning a runner should install the pinned version with `rustfmt` and `clippy`. The cross-compilation targets (musl, Windows, macOS) differ by job, so each job adds its own `targets:` and the file lists none.
 - `docker/Dockerfile.*` and the `boinc/` Containerfiles build on `rust:1-bookworm` (some by digest) and copy the tree, `rust-toolchain.toml` included. `rustup` in the image installs the pinned version when `cargo` first runs, so the file pins them too. A Rust image tag that names a release must name the pinned one.
