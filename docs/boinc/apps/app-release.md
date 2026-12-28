@@ -752,6 +752,9 @@ A job's engine may set `column_cut` (`usnm-boinc export --column-cut`, or a plan
 
 ### Held versions
 
+Before any OCR version comes off hold, it goes through the platform test in
+[Checking a new app version before release](version-checkout.md).
+
 A new app version outranks the older ones of its platform and plan class. BOINC's feeder
 (stock `sched_shmem.cpp`) loads, of an app's versions not deprecated in the database, every
 one at or above the app's `min_version` when that is set, and otherwise only the highest. A

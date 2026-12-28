@@ -72,6 +72,7 @@ baselines and adapted models with `usnm_qwen`.
 - [Email from the BOINC site](server/email.md): how the site's email is sent, the daily summary, the logs and how to turn it on or off.
 - [The gold check](server/gold-check.md): scoring a host's engine on public ground truth, host trust for `usnm_ocr`, building the gold bundle and engine routing.
 - [Releasing an app version](apps/app-release.md): signing and publishing app versions, the feeder sizing, the native GPU windows and client acceptance.
+- [Checking a new app version before release](apps/version-checkout.md): the platforms, test pages, steps and pass criteria every new OCR version goes through.
 - [The AMD #885 release](apps/amd-885-release.md): the record of the scoped AMD Vulkan production release.
 - [The bootstrap pipeline](server/bootstrap-pipeline.md): the reviewed orchestration of the existing BOINC scripts (#551).
 - [Database TLS acceptance](server/db-tls-acceptance.md): the local BOINC database TLS checks.
