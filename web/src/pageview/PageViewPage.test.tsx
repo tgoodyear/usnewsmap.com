@@ -25,6 +25,8 @@ function layout(over: Partial<PageLayout> = {}): PageLayout {
   return {
     doc_id: LOC_ID,
     engine: "tesseract",
+    source: "ours",
+    units: "image_px",
     stamp: "s1",
     node: "n1",
     width: 1000,
@@ -139,6 +141,36 @@ describe("PageViewPage (#2026)", () => {
       show();
       const section = await screen.findByRole("region", { name: "No layout for this page yet" });
       expect(within(section).getByRole("link", { name: "the Library of Congress" })).toBeTruthy();
+    });
+
+    it("draws the Library of Congress's layout, says whose it is, and takes no marks (#1907)", async () => {
+      window.localStorage.setItem(
+        "usnm:word-marks:v1",
+        JSON.stringify({ [LOC_ID]: { "null:0:0:0": "wrong", "s1:0:0:0": "right" } }),
+      );
+      await loaded(
+        layout({ source: "loc", engine: null, stamp: null, node: null, pack: "a.pack", units: "alto_inch1200" }),
+      );
+      expect(words().map((w) => w.textContent)).toEqual(["Weather", "fair", "tonight"]);
+      const hint = document.querySelector(".pv-hint")!.textContent!;
+      expect(hint).toContain("3 words from the Library of Congress's OCR of the scan. Tab to the page");
+      expect(hint).toContain("Only text from our own files can be marked");
+      expect(hint).not.toContain("You have marked");
+      fireEvent.click(words()[0]!);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.querySelector("[data-verdict]")).toBeNull();
+      expect(mocks.submitWordFeedback).not.toHaveBeenCalled();
+      expect(screen.queryByRole("radio", { name: "Scan" })).toBeNull();
+      expect(screen.getByRole("link", { name: "View page at the Library of Congress" })).toBeTruthy();
+    });
+
+    it("says a merged page is the Library of Congress's with lines read again, and takes marks", async () => {
+      await loaded(layout({ source: "merged" }));
+      const hint = document.querySelector(".pv-hint")!.textContent!;
+      expect(hint).toContain("OCR of the scan, with some lines read again by US News Map.");
+      expect(hint).not.toContain("read by tesseract");
+      fireEvent.click(words()[0]!);
+      expect(screen.getByRole("dialog", { name: "Mark the word Weather" })).toBeTruthy();
     });
 
     it("points to the search when a missing page has no archive link", async () => {

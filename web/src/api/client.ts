@@ -424,10 +424,11 @@ export const api = {
   },
   /**
    * One page's words and their boxes in the scan's layout (#2026). Never pinned to an index
-   * version: it reads stored OCR, not the index. A 404 problem means no layout yet.
+   * version: it reads stored OCR, not the index. For a page we have stored none for, it asks for the
+   * Library of Congress's ALTO (`source` says which came, #1907). A 404 problem means neither is held.
    */
   pageLayout: (docId: string, signal?: AbortSignal) =>
-    getJson<PageLayout>(`/v1/pages/${encodeURIComponent(docId)}/layout`, { signal }),
+    getJson<PageLayout>(`/v1/pages/${encodeURIComponent(docId)}/layout?fallback=loc`, { signal }),
 };
 
 /** How long a word mark may take before it counts as not sent. */

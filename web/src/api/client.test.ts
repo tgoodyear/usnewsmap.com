@@ -363,3 +363,11 @@ describe("submitWordFeedback (#2026)", () => {
     await expect(submitWordFeedback("a", "b", "right")).rejects.toThrow("offline");
   });
 });
+
+describe("pageLayout (#1907)", () => {
+  it("asks for the Library of Congress's layout where we have none", async () => {
+    respond({ doc_id: "loc:sn1_1900-01-01_ed-1_seq-1", source: "loc" });
+    await api.pageLayout("loc:sn1_1900-01-01_ed-1_seq-1");
+    expect(vi.mocked(fetch).mock.calls[0]![0]).toBe("/v1/pages/loc%3Asn1_1900-01-01_ed-1_seq-1/layout?fallback=loc");
+  });
+});
