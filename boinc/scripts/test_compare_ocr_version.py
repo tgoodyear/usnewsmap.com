@@ -9,7 +9,6 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare_ocr_version import compare  # noqa: E402
 
-IMAGE = "sha256:" + "a" * 64
 WORDS = [f"word{n}" for n in range(200)]
 
 
@@ -20,7 +19,7 @@ class CompareOcrVersion(unittest.TestCase):
         self.root = Path(folder.name)
         self.old = self.write("old", [WORDS, WORDS])
 
-    def write(self, name, pages, shift=0, image=IMAGE, corrupt=False):
+    def write(self, name, pages, shift=0, corrupt=False):
         """Writes one bundle's three files. `shift` moves the boxes of the first page."""
         texts, layouts, rows = b"", b"", []
         for n, page in enumerate(pages):
@@ -32,7 +31,7 @@ class CompareOcrVersion(unittest.TestCase):
                          "alto": {"offset": len(layouts), "bytes": len(alto)},
                          "result": {"scan_sha256": str(n), "text_sha256": hashlib.sha256(text).hexdigest(),
                                     "alto_sha256": hashlib.sha256(alto).hexdigest(),
-                                    "engine": {"version": "5.5.0", "image": image}}})
+                                    "engine": {"version": "5.5.0"}}})
             texts, layouts = texts + text, layouts + alto
         if corrupt:
             texts = b"X" + texts[1:]
@@ -43,7 +42,7 @@ class CompareOcrVersion(unittest.TestCase):
         return files
 
     def verdict(self, *args, **kwargs):
-        return compare(self.old, self.write("new", *args, **kwargs), IMAGE)["verdict"]
+        return compare(self.old, self.write("new", *args, **kwargs))["verdict"]
 
     def test_the_same_output_passes(self):
         self.assertEqual(self.verdict([WORDS, WORDS]), "PASS")
@@ -58,7 +57,6 @@ class CompareOcrVersion(unittest.TestCase):
         self.assertEqual(self.verdict([WORDS]), "FAIL")
         self.assertEqual(self.verdict([WORDS[:100], WORDS]), "FAIL")
         self.assertEqual(self.verdict([WORDS, WORDS], corrupt=True), "FAIL")
-        self.assertEqual(self.verdict([WORDS, WORDS], image="sha256:" + "b" * 64), "FAIL")
 
 
 if __name__ == "__main__":

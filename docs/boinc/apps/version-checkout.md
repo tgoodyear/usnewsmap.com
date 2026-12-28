@@ -144,11 +144,12 @@ Compare a bundle's outputs with the baseline:
 
 ```sh
 python3 boinc/scripts/compare_ocr_version.py --baseline OLD_RESULTS_JSON OLD_TEXTS OLD_LAYOUTS \
-  --new NEW_RESULTS_JSON NEW_TEXTS NEW_LAYOUTS --image sha256:WORKER_IMAGE_DIGEST
+  --new NEW_RESULTS_JSON NEW_TEXTS NEW_LAYOUTS
 ```
 
-For the native app, `--image` is the build's manifest digest, and the outputs are those of step 1,
-because its test jobs are single pages. The script exits with 0 (PASS), 1 (FAIL) or 2 (REVIEW).
+The image digest in `results.json` is the one the job names. A test job made from one of these
+bundles names the 1.06 worker whichever worker ran, so the version check above is what shows that.
+For the native app, compare the outputs of step 1, because its test jobs are single pages. The script exits with 0 (PASS), 1 (FAIL) or 2 (REVIEW).
 Its limits are at the top of the file. They were set before any 1.12 result was seen. If a
 version misses them, report that; don't change the limits to fit.
 

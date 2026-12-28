@@ -10,7 +10,6 @@ FAIL
 - A text or layout doesn't match the sha256 in results.json, or the pages overlap or run past the file.
 - The bundle id, the set of pages, a page's scan or a page's outcome differs from the baseline.
 - The engine differs in anything but the image digest: Tesseract version, profile, models, psm, dpi.
-- With --image, a page was read by another worker image than the one given.
 - The mean text difference over the bundle is above MEAN_CER.
 REVIEW
 - One page's text differs by more than PAGE_CER.
@@ -18,6 +17,9 @@ REVIEW
   both have moved by over PIXELS.
 PASS otherwise. Output needn't be byte-identical: the same Tesseract can read a noisy line
 differently on another CPU type (docs/boinc/apps/native-ocr.md), so the identical pages are only counted.
+
+The image digest in results.json is the one the job names, not evidence of the worker that ran: a
+test job made from an old bundle names the old worker. The result's app version shows which one ran.
 
 Text difference is the edit distance over the baseline's length, both in the form the import stores.
 """
@@ -69,7 +71,7 @@ def words(alto):
     return out
 
 
-def compare(baseline, new, image=None):
+def compare(baseline, new):
     fail, review, rows = [], [], []
     (old_id, old, old_wrong), (new_id, now, new_wrong) = load(*baseline), load(*new)
     fail += [f"baseline {w}" for w in old_wrong] + [f"new {w}" for w in new_wrong]
@@ -88,8 +90,6 @@ def compare(baseline, new, image=None):
         changed = [k for k in ENGINE if ea.get(k) != eb.get(k)]
         if changed:
             fail.append(f"{name}: engine changed in {', '.join(changed)}")
-        if image and b["outcome"] == "ok" and eb.get("image") != image:
-            fail.append(f"{name}: read by {eb.get('image')}")
         if not all(k in p for p in (a, b) for k in ("text", "alto")):
             continue
         # The language isn't in the results, and the profile decides the same thing for eng.
@@ -123,9 +123,8 @@ def main():
     files = ("RESULTS", "TEXTS", "LAYOUTS")
     parser.add_argument("--baseline", nargs=3, metavar=files, required=True)
     parser.add_argument("--new", nargs=3, metavar=files, required=True)
-    parser.add_argument("--image", help="sha256:... of the worker image the new version must have used")
     a = parser.parse_args()
-    out = compare(a.baseline, a.new, a.image)
+    out = compare(a.baseline, a.new)
     print(json.dumps(out, indent=1))
     return {"PASS": 0, "FAIL": 1, "REVIEW": 2}[out["verdict"]]
 
