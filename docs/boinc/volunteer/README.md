@@ -9,7 +9,8 @@ Status: a pilot for trusted friends. The project server is up and work goes out 
 Searchable newspapers help genealogists find family names, historians trace
 stories and students study changes in language and public discussion.
 [US News Map](https://usnewsmap.com/) maps where and when search matches were
-printed, using scans from
+printed. The project aims to include any historic American newspaper, whoever
+holds it. Today the scans come primarily from
 [Chronicling America](https://www.loc.gov/collections/chronicling-america/),
 the Library of Congress and National Endowment for the Humanities newspaper
 collection.
