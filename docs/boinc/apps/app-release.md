@@ -856,6 +856,17 @@ finds eligible can get the version. Have a test host with glibc older than 2.36 
 Ubuntu 22.04 (2.35), and check there that a job downloads, runs, suspends and resumes, uploads and
 validates. If any check fails, hold the version again at once.
 
+That version is `usnm_ocr` 1.12 (112), on worker `2b2d43d7`. Three things come before its release:
+
+- the BOINC server runs an image built from a commit that binds this worker in
+  `gold-engine-platforms.json`,
+- the app's `min_version` is set to the version the live plan pins, so its unsent work still goes out,
+- a gold campaign is ready for the new worker image, because `collect` holds a host's results until
+  that host passes gold on it.
+
+[Rotating a plan onto a new worker version](ocr-bundles.md#rotating-a-plan-onto-a-new-worker-version)
+has the steps.
+
 For `usnm_gold` the script also reads `gold-engine-platforms.json` from the running
 `usnm-boinc-server` container. Without a binding for the worker on `--platform` it refuses,
 unless `--hold`, and then it warns. Without `"server": "onprem"` it can't read the running
