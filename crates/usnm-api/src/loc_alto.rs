@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use tokio::sync::Semaphore;
 use usnm_store::pack::{Entry, PackError, PackIndex};
 
 use crate::error::ApiError;
@@ -181,6 +182,13 @@ fn problem(e: PackError) -> ApiError {
 /// can be on a mounted filesystem, and a search never waits long for a link.
 const HELD_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How many of [`held`]'s lookups run at once. A read that has started can't
+/// be stopped, so one that outlives [`HELD_TIMEOUT`] keeps its permit until
+/// it ends: on a filesystem that hangs, at most this many threads of the
+/// blocking pool wait for it, however many searches ask.
+const HELD_AT_ONCE: usize = 8;
+static HELD_PERMITS: Semaphore = Semaphore::const_new(HELD_AT_ONCE);
+
 /// Which of `doc_ids` (bare LoC ids) the index has an entry for: one small
 /// read each, all in one turn on the blocking pool. An entry is found by the
 /// id's hash, and only reading its document tells whether it is that page's,
@@ -191,15 +199,22 @@ pub(crate) async fn held(index: &Arc<PackIndex>, doc_ids: Vec<String>) -> HashSe
         return HashSet::new();
     }
     let index = index.clone();
-    let found = tokio::task::spawn_blocking(move || {
-        let mut found = HashSet::new();
-        for id in doc_ids {
-            if index.find(&id)?.is_some() {
-                found.insert(id);
+    let found = async {
+        // Never closed, so always a permit in the end.
+        let permit = HELD_PERMITS.acquire().await.ok();
+        tokio::task::spawn_blocking(move || {
+            // Dropped when the reads end, not when the caller gives up.
+            let _permit = permit;
+            let mut found = HashSet::new();
+            for id in doc_ids {
+                if index.find(&id)?.is_some() {
+                    found.insert(id);
+                }
             }
-        }
-        Ok::<_, PackError>(found)
-    });
+            Ok::<_, PackError>(found)
+        })
+        .await
+    };
     let error = match tokio::time::timeout(HELD_TIMEOUT, found).await {
         Ok(Ok(Ok(found))) => return found,
         Ok(Ok(Err(e))) => e.to_string(),
@@ -347,6 +362,12 @@ mod tests {
             HashSet::from(["sn1_1900-01-01_ed-1_seq-1".to_owned()])
         );
         assert!(held(&index, Vec::new()).await.is_empty());
+        // Every permit is held by a read that hangs: no pages, after the
+        // timeout, and no further read is started.
+        let hung = HELD_PERMITS.acquire_many(HELD_AT_ONCE as u32).await;
+        assert!(held(&index, ids()).await.is_empty());
+        drop(hung);
+        assert_eq!(held(&index, ids()).await.len(), 1);
         // The file is cut short under the open index: no pages, and no error.
         std::fs::OpenOptions::new()
             .write(true)
