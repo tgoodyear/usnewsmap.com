@@ -329,7 +329,7 @@ jobs:
         run: python3 -m unittest -v boinc/scripts/test_feed_status.py boinc/scripts/test_feed_collect.py
       - name: The native OCR cross-build check flags what it should
         working-directory: .
-        run: python3 -m unittest -v boinc/scripts/test_native_crossbuild_check.py boinc/scripts/test_ocr_stored_form.py
+        run: python3 -m unittest -v boinc/scripts/test_native_crossbuild_check.py boinc/scripts/test_ocr_stored_form.py boinc/scripts/test_compare_ocr_version.py
       - name: The Arc token path sends its key only to a loopback endpoint
         run: python3 -m unittest -v images/server/test_lib_kv_token.py
       - name: The site's sendmail hands mail to the Worker and logs every failure

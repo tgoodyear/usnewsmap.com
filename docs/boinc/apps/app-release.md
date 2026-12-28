@@ -752,6 +752,9 @@ A job's engine may set `column_cut` (`usnm-boinc export --column-cut`, or a plan
 
 ### Held versions
 
+Before any OCR version comes off hold, it goes through the platform test in
+[Checking a new app version before release](version-checkout.md).
+
 A new app version outranks the older ones of its platform and plan class. BOINC's feeder
 (stock `sched_shmem.cpp`) loads, of an app's versions not deprecated in the database, every
 one at or above the app's `min_version` when that is set, and otherwise only the highest. A
@@ -773,7 +776,9 @@ So `usnm_ocr` and `usnm_gold` releases take one of two flags:
   first, and verification refuses a row it finds live.
 - `--outrank-pinned` publishes it live, for an app with no pinned work.
 
-Native `usnm_qwen` versions may take `--hold` too (#1672). A class with general admission (on
+Native `usnm_qwen` (#1672) and `usnm_ocr_native` versions may take `--hold` too, but don't have to.
+
+For `usnm_qwen`, a class with general admission (on
 Linux, `nvidia_vulkan_8b`, `amd_vulkan_8b` and `intel_vulkan_8b`) sends a new version at once,
 so a version for a platform no real client has run yet, such as `nvidia_vulkan_8b` on
 `windows_x86_64`, goes out held and is released with `app-version-hold.php` once a client has
