@@ -215,21 +215,21 @@ function whatsNext(view, now) {
   const left = queueOk ? count(f.queue_summary.pages_left) : null;
   const byKind = queueOk ? leftByKind(f.queue) : null;
   const lastDay = f ? count(isObject(f.last_day) ? f.last_day.pages : null) : null;
-  card.figure("Pages still to fetch", left, {
+  card.figure("Pages on our download list", left, {
     unit: "pages",
     note: "In manifests the queue will still run (queued, fetching or cooling off).",
     at,
   });
-  card.figure("Pages still to fetch for our OCR", byKind && left !== null ? byKind.ocr : null, { unit: "pages", at });
-  card.figure("Pages still to fetch for the quality checks", byKind && left !== null ? byKind.quality : null, {
+  card.figure("Pages on our download list for our OCR", byKind && left !== null ? byKind.ocr : null, { unit: "pages", at });
+  card.figure("Pages on our download list for the quality checks", byKind && left !== null ? byKind.quality : null, {
     unit: "pages",
     at,
   });
-  // "At the last day's pace, that takes about N days": the pages left over the pages fetched
+  // "At the last day's pace, fetching the pages on the list takes about N days": the pages left over the pages fetched
   // in the last 24 hours, rounded up. Without a last day's pace there is no such sentence.
-  card.figure("Days to fetch the rest at the last day's pace", left !== null && lastDay ? Math.ceil(left / lastDay) : null, {
+  card.figure("Days to fetch the list at the last day's pace", left !== null && lastDay ? Math.ceil(left / lastDay) : null, {
     unit: "days",
-    note: "Pages still to fetch divided by pages fetched in the last 24 hours, rounded up.",
+    note: "Pages on our download list divided by pages fetched in the last 24 hours, rounded up.",
     at,
   });
   return card.done(now);
