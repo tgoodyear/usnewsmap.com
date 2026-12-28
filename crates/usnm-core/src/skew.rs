@@ -401,7 +401,7 @@ impl Prior {
         Score {
             observed: c.observed,
             expected: c.expected,
-            lift: (c.expected > 0.0).then(|| c.observed as f64 / c.expected),
+            lift: (c.expected > 0.0).then_some(c.observed as f64 / c.expected),
             estimate: gamma_quantile(0.5, shape) / rate,
             lower: gamma_quantile(tail, shape) / rate,
             upper: gamma_quantile(1.0 - tail, shape) / rate,

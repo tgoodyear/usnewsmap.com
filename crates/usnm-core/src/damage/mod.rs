@@ -150,13 +150,13 @@ impl Damage {
 
     /// The share of the words that are function words.
     pub fn function_share(&self) -> Option<f64> {
-        (self.words > 0).then(|| self.function as f64 / self.words as f64)
+        (self.words > 0).then_some(self.function as f64 / self.words as f64)
     }
 
     /// near / (near + head).
     pub fn damage_rate(&self) -> Option<f64> {
         let n = self.near + self.head;
-        (n > 0).then(|| self.near as f64 / n as f64)
+        (n > 0).then_some(self.near as f64 / n as f64)
     }
 }
 
@@ -534,15 +534,15 @@ pub fn score(text: &str, languages: &[&str]) -> PageScore {
             let denom = d.near + d.head + long_s;
             (denom > 0).then(|| (d.fraktur_near + long_s) as f64 / denom as f64)
         }
-        None => (tw.tokens > 0 && long_s > 0).then(|| long_s as f64 / tw.tokens as f64),
+        None => (tw.tokens > 0 && long_s > 0).then_some(long_s as f64 / tw.tokens as f64),
     };
     PageScore {
         function_share: lang.damage.and_then(|d| d.function_share()),
         damage_rate: lang.damage.and_then(|d| d.damage_rate()),
-        garbage_share: (tw.tokens > 0).then(|| g as f64 / tw.tokens as f64),
-        numeric_share: (tw.tokens > 0).then(|| tw.numeric_tokens as f64 / tw.tokens as f64),
+        garbage_share: (tw.tokens > 0).then_some(g as f64 / tw.tokens as f64),
+        numeric_share: (tw.tokens > 0).then_some(tw.numeric_tokens as f64 / tw.tokens as f64),
         short_line_share: (tw.non_empty_lines > 0)
-            .then(|| tw.short_lines as f64 / tw.non_empty_lines as f64),
+            .then_some(tw.short_lines as f64 / tw.non_empty_lines as f64),
         fraktur_score,
         chars: text.chars().count(),
         tokens: tw.tokens,

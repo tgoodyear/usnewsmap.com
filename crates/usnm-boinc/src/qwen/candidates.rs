@@ -32,7 +32,7 @@ fn text_metrics(text: &str, language: &str) -> Value {
         "whitespace_tokens": tokens.len(),
         "word_tokens": words.words.len(),
         "uncertainty_markers": text.matches("[?]").count(),
-        "distinct_token_share": (!tokens.is_empty()).then(|| distinct.len() as f64 / tokens.len() as f64),
+        "distinct_token_share": (!tokens.is_empty()).then_some(distinct.len() as f64 / tokens.len() as f64),
         "longest_identical_token_run": longest_run,
         "forced_language": language,
         "damage_rate": score.and_then(|s| s.damage_rate),

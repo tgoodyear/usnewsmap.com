@@ -222,8 +222,8 @@ pub fn build(readers: &[Vec<String>]) -> Consensus {
             tokens: toks.len(),
             in_consensus,
             words: have,
-            completeness: (!words.is_empty()).then(|| have as f64 / words.len() as f64),
-            precision: (!toks.is_empty()).then(|| in_consensus as f64 / toks.len() as f64),
+            completeness: (!words.is_empty()).then_some(have as f64 / words.len() as f64),
+            precision: (!toks.is_empty()).then_some(in_consensus as f64 / toks.len() as f64),
         });
     }
     let pivot = coverage

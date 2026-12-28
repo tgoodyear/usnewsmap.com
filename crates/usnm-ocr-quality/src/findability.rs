@@ -120,10 +120,10 @@ pub fn of(
     Findability {
         content_total: want.len(),
         content_found,
-        content: (!want.is_empty()).then(|| content_found as f64 / want.len() as f64),
+        content: (!want.is_empty()).then_some(content_found as f64 / want.len() as f64),
         places_total: want_places.len(),
         places_found,
-        places: (!want_places.is_empty()).then(|| places_found as f64 / want_places.len() as f64),
+        places: (!want_places.is_empty()).then_some(places_found as f64 / want_places.len() as f64),
     }
 }
 

@@ -145,8 +145,8 @@ impl Resources {
         } else {
             self.logprob(&lt)
         };
-        let oov = (n > 0).then(|| 1.0 - known as f64 / n as f64);
-        let charlm_bpc = (chars > 0).then(|| -lp / chars as f64);
+        let oov = (n > 0).then_some(1.0 - known as f64 / n as f64);
+        let charlm_bpc = (chars > 0).then_some(-lp / chars as f64);
         let lm_oov = match (charlm_bpc, oov) {
             (Some(b), Some(o)) => Some(b / BPC_SD + o / OOV_SD),
             _ => None,

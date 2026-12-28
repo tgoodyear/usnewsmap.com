@@ -266,7 +266,7 @@ fn measure(
         },
         peer_chars: m.chars_b,
         peer_damage_rate: scores.damage_rate,
-        peer_confidence: (words > 0).then(|| weighted / words as f64),
+        peer_confidence: (words > 0).then_some(weighted / words as f64),
         peer_gate,
         peer_gate_pass,
     }

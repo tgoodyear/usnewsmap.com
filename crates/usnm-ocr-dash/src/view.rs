@@ -385,7 +385,7 @@ fn fetch_view(f: &mut Fetch, now: DateTime<Utc>) -> FetchView {
     } else {
         day.pages_per_hour
     };
-    let eta = |left: u64| (per_hour > 0.0).then(|| (left as f64 / per_hour * 3600.0) as u64);
+    let eta = |left: u64| (per_hour > 0.0).then_some((left as f64 / per_hour * 3600.0) as u64);
     let current = f.current_group();
     let mut groups = Vec::new();
     let mut sets = Vec::new();
