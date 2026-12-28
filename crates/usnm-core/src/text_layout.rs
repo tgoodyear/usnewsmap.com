@@ -22,6 +22,15 @@
 //! page is still one document, so it counts once. The texts are laid out by
 //! [`index_texts`].
 //!
+//! [`TextLayout::SingleWithLongS`] is [`TextLayout::SingleWithLoc`] with one
+//! more text (#2400): on a page of our own OCR printed before 1810 that has
+//! long-s misreads ("Madifon" for "Madison"), the same words with the misreads
+//! corrected go last in [`FIELD`] and [`PAIRS_FIELD`], after another
+//! [`GAP_POSITIONS`], and in [`LONG_S_FIELD`], stored but not indexed. They
+//! are for searching only: `text` stays what the engine read, and it is the
+//! text a page shows. Only a full rebuild that asks for it
+//! (`--long-s-search`) builds this layout.
+//!
 //! The layout is part of the index: `current.json` names it
 //! (`text_layout`, absent for [`TextLayout::Separate`]), every main index
 //! of a version has the same one, and only a full rebuild changes it. The
@@ -43,12 +52,24 @@ pub enum TextLayout {
     /// text, LoC's original text too: a third text in the searched field,
     /// and stored in [`LOC_FIELD`] (#925).
     SingleWithLoc,
+    /// [`TextLayout::SingleWithLoc`], and on an early page of our own OCR,
+    /// its words with the long-s misreads corrected too: a last text in the
+    /// searched field, and stored in [`LONG_S_FIELD`] (#2400).
+    SingleWithLongS,
 }
 
 impl TextLayout {
-    /// The layout a full rebuild with `--single-text-field` builds: the
-    /// latest one with a single searched field.
+    /// The layout a full rebuild with `--single-text-field` builds, unless
+    /// it asks for the long-s words too ([`Self::SingleWithLongS`]).
     pub const LATEST: Self = Self::SingleWithLoc;
+
+    /// Every layout this code can read, by number.
+    pub const ALL: [Self; 4] = [
+        Self::Separate,
+        Self::Single,
+        Self::SingleWithLoc,
+        Self::SingleWithLongS,
+    ];
 
     /// The number `current.json` records as `text_layout`.
     pub fn version(self) -> u32 {
@@ -56,6 +77,7 @@ impl TextLayout {
             Self::Separate => 1,
             Self::Single => 2,
             Self::SingleWithLoc => 3,
+            Self::SingleWithLongS => 4,
         }
     }
 
@@ -64,14 +86,20 @@ impl TextLayout {
     pub fn searches_one_field(self) -> bool {
         match self {
             Self::Separate => false,
-            Self::Single | Self::SingleWithLoc => true,
+            Self::Single | Self::SingleWithLoc | Self::SingleWithLongS => true,
         }
     }
 
     /// Whether a page our OCR replaced LoC's text on keeps LoC's text, in
     /// [`LOC_FIELD`] and in [`FIELD`] (#925).
     pub fn keeps_loc_original(self) -> bool {
-        self == Self::SingleWithLoc
+        matches!(self, Self::SingleWithLoc | Self::SingleWithLongS)
+    }
+
+    /// Whether an early page of our own OCR has its long-s misreads
+    /// corrected for searching, in [`LONG_S_FIELD`] and in [`FIELD`] (#2400).
+    pub fn keeps_long_s(self) -> bool {
+        self == Self::SingleWithLongS
     }
 
     /// The layout `current.json`'s `text_layout` names: [`Self::Separate`]
@@ -82,6 +110,7 @@ impl TextLayout {
             None | Some(1) => Some(Self::Separate),
             Some(2) => Some(Self::Single),
             Some(3) => Some(Self::SingleWithLoc),
+            Some(4) => Some(Self::SingleWithLongS),
             Some(_) => None,
         }
     }
@@ -94,8 +123,15 @@ pub const FIELD: &str = "text_all";
 pub const PAIRS_FIELD: &str = "text_all_cg";
 
 /// LoC's original text on a page our OCR replaced it on (#925), stored but
-/// not indexed, in [`TextLayout::SingleWithLoc`]. Absent on every other page.
+/// not indexed, in [`TextLayout::SingleWithLoc`] and the layout after it.
+/// Absent on every other page.
 pub const LOC_FIELD: &str = "text_loc";
+
+/// The page's words with their long-s misreads corrected (#2400), stored but
+/// not indexed, in [`TextLayout::SingleWithLongS`]. The same words as `text`
+/// at the same positions, for finding a search's words in `text`: never shown,
+/// and never part of an export. Absent on a page with none corrected.
+pub const LONG_S_FIELD: &str = "text_long_s";
 
 /// Positions between two texts' words in [`FIELD`] and [`PAIRS_FIELD`],
 /// each a [`common_grams::GAP`], so no phrase or NEAR search matches across
@@ -120,7 +156,8 @@ pub fn index_fields(text: &str, text_as: Option<&str>, analyzer: Analyzer) -> (S
 /// one text and the next. A text with no words takes no gap.
 ///
 /// [`TextLayout::SingleWithLoc`] passes the page's text, American Stories'
-/// and LoC's original, in that order.
+/// and LoC's original, in that order, and [`TextLayout::SingleWithLongS`] the
+/// page's text with its long-s misreads corrected after them.
 pub fn index_texts<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     analyzer: Analyzer,
@@ -153,27 +190,16 @@ mod tests {
 
     #[test]
     fn versions_round_trip_and_unknown_ones_are_refused() {
-        for l in [
-            TextLayout::Separate,
-            TextLayout::Single,
-            TextLayout::SingleWithLoc,
-        ] {
+        for l in TextLayout::ALL {
             assert_eq!(TextLayout::from_version(Some(l.version())), Some(l));
         }
         assert_eq!(TextLayout::from_version(None), Some(TextLayout::Separate));
-        assert_eq!(TextLayout::from_version(Some(4)), None);
+        assert_eq!(TextLayout::from_version(Some(5)), None);
         assert_eq!(TextLayout::from_version(Some(0)), None);
         assert_eq!(TextLayout::default(), TextLayout::Separate);
         // The numbers are part of the published indexes: never renumbered.
-        assert_eq!(
-            [
-                TextLayout::Separate,
-                TextLayout::Single,
-                TextLayout::SingleWithLoc
-            ]
-            .map(TextLayout::version),
-            [1, 2, 3]
-        );
+        assert_eq!(TextLayout::ALL.map(TextLayout::version), [1, 2, 3, 4]);
+        // The long-s words are asked for, never what a rebuild gets by default.
         assert_eq!(TextLayout::LATEST, TextLayout::SingleWithLoc);
     }
 
@@ -182,10 +208,17 @@ mod tests {
         assert!(!TextLayout::Separate.searches_one_field());
         assert!(TextLayout::Single.searches_one_field());
         assert!(TextLayout::SingleWithLoc.searches_one_field());
-        // Only the latest keeps LoC's text on a page ours replaced it on.
+        assert!(TextLayout::SingleWithLongS.searches_one_field());
+        // LoC's text on a page ours replaced it on, from layout 3.
         assert!(!TextLayout::Separate.keeps_loc_original());
         assert!(!TextLayout::Single.keeps_loc_original());
         assert!(TextLayout::SingleWithLoc.keeps_loc_original());
+        assert!(TextLayout::SingleWithLongS.keeps_loc_original());
+        // Only layout 4 searches the long-s words.
+        assert_eq!(
+            TextLayout::ALL.map(TextLayout::keeps_long_s),
+            [false, false, false, true]
+        );
     }
 
     #[test]

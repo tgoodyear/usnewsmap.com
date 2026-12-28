@@ -279,6 +279,12 @@ mod tests {
         assert_eq!(v["features"]["text_layout"], 3);
         let yaml = v["templates"]["pages"]["yaml"].as_str().unwrap();
         assert!(yaml.contains("name: text_all,") && yaml.contains("name: text_loc,"));
+        assert!(!yaml.contains("name: text_long_s,"));
+        b.text_layout = usnm_core::text_layout::TextLayout::SingleWithLongS;
+        let v = record(&b);
+        assert_eq!(v["features"]["text_layout"], 4);
+        let yaml = v["templates"]["pages"]["yaml"].as_str().unwrap();
+        assert!(yaml.contains("name: text_loc,") && yaml.contains("name: text_long_s,"));
         assert!(!yaml.contains("name: text_cg,"));
     }
 

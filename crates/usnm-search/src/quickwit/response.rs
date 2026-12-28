@@ -6,7 +6,7 @@ use usnm_core::query::Node;
 use usnm_core::time::BucketSpec;
 
 use super::error::{aggregation_limit, failure_cause, splits_named};
-use crate::snippet::{matched_in, opening_snippet, page_snippets};
+use crate::snippet::{matched_in, opening_snippet, page_snippets, OwnText};
 use crate::{
     ja_snippets, rank, CubeCell, Hit, HitsPage, IndexSet, KeyCount, PlaceSummary, SearchError,
     SnippetLength, Summary,
@@ -54,6 +54,10 @@ pub struct StoredHit {
     /// snippets when the query matched only there.
     #[serde(default)]
     pub text_loc: Option<String>,
+    /// The page's text with its long-s misreads corrected (#2400), to find
+    /// what the query matched. Never shown.
+    #[serde(default)]
+    pub text_long_s: Option<String>,
     #[serde(default)]
     pub ocr_source: Option<String>,
     #[serde(default)]
@@ -312,10 +316,14 @@ fn hits_page(
                 None,
             ),
             Some((query, length)) => {
+                let own = OwnText {
+                    text,
+                    long_s: d.text_long_s.as_deref(),
+                };
                 let (snippets, snippet_source) = match &d.printed {
                     Some(printed) => (ja_snippets(printed, query, analyzer, length), None),
                     None => page_snippets(
-                        text,
+                        own,
                         d.text_as.as_deref(),
                         d.text_loc.as_deref(),
                         query,
@@ -327,7 +335,7 @@ fn hits_page(
                 // Which texts match, from the same stored texts: no extra query.
                 let matched_in = (reports_matched_in && d.printed.is_none()).then(|| {
                     matched_in(
-                        text,
+                        own,
                         d.text_as.as_deref(),
                         d.text_loc.as_deref(),
                         query,
@@ -633,6 +641,29 @@ mod tests {
         let page = parse_hits(resp(), &q, &single, SnippetLength::Standard).unwrap();
         assert!(page.hits[0].snippets.is_empty());
         assert!(page.hits.iter().all(|h| h.matched_in.is_none()));
+    }
+
+    /// An early page's words with their long-s misreads corrected (#2400)
+    /// find the page and mark the text as it was read.
+    #[test]
+    fn hits_mark_the_text_as_read_where_the_long_s_words_match() {
+        let resp: SearchResponse = serde_json::from_value(json!({
+            "num_hits": 1,
+            "hits": [
+                {"doc_id": "sn99000001_1801-03-06_ed-1_seq-1", "date": "1801-03-06T00:00:00Z",
+                 "place_id": "P00001", "lccn": "sn99000001", "edition": 1, "seq": 1,
+                 "text": "Mr. Madifon spoke", "text_long_s": "Mr. Madison spoke"}
+            ]
+        }))
+        .unwrap();
+        let set = stories(false).with_text_layout(TextLayout::SingleWithLongS);
+        let q = usnm_core::query::parse("madison").unwrap();
+        let page = parse_hits(resp, &q, &set, SnippetLength::Standard).unwrap();
+        assert_eq!(page.hits[0].snippets, ["Mr. <mark>Madifon</mark> spoke"]);
+        assert_eq!(page.hits[0].snippet_source, None);
+        assert_eq!(page.hits[0].matched_in, Some(vec!["long_s"]));
+        // The corrected text is in no part of the answer.
+        assert!(!serde_json::to_string(&page).unwrap().contains("Madison"));
     }
 
     #[test]

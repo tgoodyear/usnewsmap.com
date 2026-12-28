@@ -444,6 +444,7 @@ impl Env {
             congress_manual: false,
             partition_decade: false,
             single_text_field: false,
+            long_s_search: false,
             page_language: false,
             split_docs: None,
         }
@@ -484,6 +485,7 @@ impl Env {
             congress_manual: false,
             partition_decade: false,
             single_text_field: false,
+            long_s_search: false,
             page_language: false,
             split_docs: None,
         };

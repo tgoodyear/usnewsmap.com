@@ -38,7 +38,8 @@ export const LOC_ORIGINAL_BADGE = "Library of Congress OCR";
  */
 export function locOriginalNote(h: Pick<HitItem, "matched_in" | "snippet_source">): string | null {
   const m = h.matched_in;
-  if (!m || !m.includes("loc_original") || m.includes("loc")) return null;
+  // With its long s read as s (#2400) our text has the match, and longSNote says so.
+  if (!m || !m.includes("loc_original") || m.includes("loc") || m.includes("long_s")) return null;
   const snippet =
     h.snippet_source === "loc_original"
       ? "The snippet comes from that text."
@@ -49,6 +50,25 @@ export function locOriginalNote(h: Pick<HitItem, "matched_in" | "snippet_source"
     "Our OCR text for this page doesn't contain the match. " +
     "It was found in the Library of Congress OCR text of the page, which the search keeps beside ours. " +
     `${snippet} The page image at the Library of Congress shows what was printed.`
+  );
+}
+
+/** The badge on a page found by a word whose long s our OCR read as f. */
+export const LONG_S_BADGE = "Long s";
+
+/**
+ * Why a page carries the long-s badge, or null when it doesn't: its own text
+ * matches only with the f's our OCR read for a long s put right (#2400). The
+ * snippet still shows the text as read, so the note says why it differs from
+ * the search.
+ */
+export function longSNote(h: Pick<HitItem, "matched_in">): string | null {
+  const m = h.matched_in;
+  if (!m || !m.includes("long_s") || m.includes("loc")) return null;
+  return (
+    "This page was printed with the long s (\u017f), which our OCR often reads as f. " +
+    "The search also reads such words with an s, by a dictionary rule that is sometimes wrong. " +
+    "The text here is shown as our OCR read it. The page image at the Library of Congress shows what was printed."
   );
 }
 

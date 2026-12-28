@@ -193,6 +193,8 @@ pub(super) struct PartDocs {
     pub(super) with_as: u64,
     pub(super) only_as: u64,
     pub(super) without_locs: u64,
+    /// Pages with long-s misreads corrected for searching (#2400).
+    pub(super) long_s: u64,
 }
 
 /// Threads that build a batch's documents (`USNM_RELEASE_THREADS`, default
@@ -287,6 +289,7 @@ fn build_part_with(
         all.with_as += part.with_as;
         all.only_as += part.only_as;
         all.without_locs += part.without_locs;
+        all.long_s += part.long_s;
     }
     Ok(all)
 }
@@ -326,6 +329,9 @@ fn build_row(ctx: &PartContext<'_>, row: &CuratedRow, out: &mut PartDocs) -> any
     // Our own OCR of the page, where rule v1 prefers it to
     // LoC's text (Step 9). The Japanese overlay wins.
     let mut local_text: Option<&str> = None;
+    // The same text with its long-s misreads corrected, for searching only,
+    // where the layout has them and the page is one the rule was tested on.
+    let mut long_s: Option<String> = None;
     if let Some(c) = mine.pages.get(&doc_id) {
         if let (Some(l), None) = (local, ours) {
             if l.ja.contains(&doc_id) {
@@ -346,6 +352,18 @@ fn build_row(ctx: &PartContext<'_>, row: &CuratedRow, out: &mut PartDocs) -> any
                 }
                 if verdict.is_ok() {
                     local_text = Some(c.text.as_str());
+                    if format.text.keeps_long_s()
+                        && rule == "v1"
+                        && crate::long_s::page_qualifies(
+                            row.key.date,
+                            &c.row.ocr_source,
+                            &c.row.ocr_engine,
+                            &c.text,
+                            &langs,
+                        )
+                    {
+                        long_s = crate::long_s::reading(&c.text);
+                    }
                     out.local_replaced.push(LocalPage {
                         doc_id: doc_id.clone(),
                         engine: c.engine(),
@@ -376,6 +394,7 @@ fn build_row(ctx: &PartContext<'_>, row: &CuratedRow, out: &mut PartDocs) -> any
     out.with_as += u64::from(text_as.is_some());
     out.only_as += u64::from(!ok && ours.is_none() && local_text.is_none());
     out.without_locs += u64::from(!ok);
+    out.long_s += u64::from(long_s.is_some());
     let place = catalog.place_on(title, row.key.date).context("place")?;
     out.docs.push(match ours {
         Some((p, text)) => {
@@ -398,6 +417,7 @@ fn build_row(ctx: &PartContext<'_>, row: &CuratedRow, out: &mut PartDocs) -> any
                 SideTexts {
                     american_stories: text_as,
                     loc_original: None,
+                    long_s: None,
                 },
                 format,
             )
@@ -416,6 +436,7 @@ fn build_row(ctx: &PartContext<'_>, row: &CuratedRow, out: &mut PartDocs) -> any
                 SideTexts {
                     american_stories: text_as,
                     loc_original: row.text.as_deref(),
+                    long_s: long_s.as_deref(),
                 },
                 format,
             ),
@@ -542,9 +563,9 @@ mod tests {
         assert_eq!(all.len(), 5);
     }
 
-    #[test]
-    fn parts_build_the_same_on_any_number_of_threads() {
-        let catalog = Catalog::new(
+    /// One title, in English and German.
+    fn catalog() -> Catalog {
+        Catalog::new(
             vec![Title {
                 lccn: "sn1".into(),
                 name: "sn1".into(),
@@ -567,8 +588,11 @@ mod tests {
                 variants: vec![],
             }],
         )
-        .unwrap();
-        let batch = RunBatch {
+        .unwrap()
+    }
+
+    fn batch() -> RunBatch {
+        RunBatch {
             batch: "batch_a".into(),
             curated: Curated {
                 version: 1,
@@ -581,7 +605,13 @@ mod tests {
                 first: String::new(),
                 last: String::new(),
             },
-        };
+        }
+    }
+
+    #[test]
+    fn parts_build_the_same_on_any_number_of_threads() {
+        let catalog = catalog();
+        let batch = batch();
         // 700 rows (three chunks of `ROWS_PER_CHUNK`), each tenth one kind.
         let at = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
         let mut part = crate::curated::PartWriter::new();
@@ -799,6 +829,92 @@ mod tests {
                 (one.with_as, one.only_as, one.without_locs),
                 "{threads} threads"
             );
+        }
+    }
+
+    /// The words of an early page our own OCR read are searched with their
+    /// long-s misreads corrected, in layout 4 alone (#2400): not a later
+    /// page's, not another engine's, and not LoC's text.
+    #[test]
+    fn long_s_words_are_added_to_our_own_early_english_pages() {
+        use usnm_core::text_layout::{FIELD, LONG_S_FIELD};
+        const LONG_S: &str = "Mr. Madifon said the council would do the fame.";
+        let (catalog, batch) = (catalog(), batch());
+        let at = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+        let mut part = crate::curated::PartWriter::new();
+        let mut mine = ocr_local::replace::Loaded::default();
+        let ours = format!("{OURS_CLEAN} {LONG_S}");
+        // The page's year, what read it, and with which profile.
+        let pages = [
+            (1801, "usnm-tesseract", "tesseract/5.5.1 profile=eng"),
+            (1810, "usnm-tesseract", "tesseract/5.5.1 profile=eng"),
+            (1801, "usnm-local", "tesseract/5.5.1 profile=eng"),
+            (1801, "usnm-tesseract", "tesseract/5.5.1 profile=fast"),
+            (1801, "loc", ""),
+        ];
+        for (seq, (year, source, engine)) in (1u16..).zip(pages) {
+            let date = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
+            let key = usnm_core::ids::PageKey::new("sn1", date, 1, seq).unwrap();
+            let id = key.doc_id();
+            let raw = if source == "loc" {
+                ours.clone()
+            } else {
+                let mut c = candidate(&id, &ours);
+                c.row.ocr_source = source.into();
+                c.row.ocr_engine = engine.into();
+                mine.pages.insert(id, c);
+                LOC_GARBLED.to_owned()
+            };
+            let row = CuratedRow::from_ocr(key, &raw, "batch_a", 1, "ndnp-original", at);
+            assert!(part.push(row).unwrap().is_none());
+        }
+        let bytes = bytes::Bytes::from(part.finish_part().unwrap().unwrap());
+        let local = LocalRun {
+            listing: Default::default(),
+            revoked: vec![],
+            ja: HashSet::new(),
+            estimate: None,
+        };
+        let build = |text| {
+            let ctx = PartContext {
+                batch: &batch,
+                dedup: &Plan::keeping(vec![]),
+                texts: &HashMap::new(),
+                latin_curated: &HashMap::new(),
+                latin_owned: &HashMap::new(),
+                catalog: &catalog,
+                mine: &mine,
+                local: Some(&local),
+                completeness: Default::default(),
+                format: DocFormat {
+                    decade: false,
+                    analyzer: Analyzer::V2,
+                    text,
+                },
+                page_language: false,
+            };
+            build_part_with(&ctx, &bytes, 1).unwrap()
+        };
+        let four = build(TextLayout::SingleWithLongS);
+        assert_eq!(four.docs.len(), pages.len());
+        assert_eq!(four.local_replaced.len(), 4);
+        assert_eq!(four.long_s, 1);
+        let words = |d: &Value| d[FIELD].as_str().unwrap().to_owned();
+        for (i, d) in four.docs.iter().enumerate() {
+            assert_eq!(d["text"], ours.as_str(), "the text is as it was read");
+            assert_eq!(d.get(LONG_S_FIELD).is_some(), i == 0, "{:?}", pages[i]);
+            assert_eq!(words(d).contains("madison"), i == 0, "{:?}", pages[i]);
+        }
+        let read = four.docs[0][LONG_S_FIELD].as_str().unwrap();
+        // "fame" is a word of its own, so it stays.
+        assert!(read.ends_with("Mr. Madison said the council would do the fame."));
+        // Without the layout, the same pages as they were.
+        let three = build(TextLayout::SingleWithLoc);
+        assert_eq!(three.long_s, 0);
+        for (a, b) in three.docs.iter().zip(&four.docs) {
+            assert!(a.get(LONG_S_FIELD).is_none());
+            assert_eq!(a["text"], b["text"]);
+            assert!(words(b).starts_with(&words(a)));
         }
     }
 }

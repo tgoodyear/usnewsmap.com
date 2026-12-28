@@ -67,9 +67,15 @@ impl Env {
     /// A release with American Stories' text, and `--single-text-field` as
     /// `single` says.
     async fn release_single(&self, day: u32, full: bool, single: bool) -> Published {
+        self.release_texts(day, full, single, false).await
+    }
+
+    /// The same, with `--long-s-search` as `long_s` says.
+    async fn release_texts(&self, day: u32, full: bool, single: bool, long_s: bool) -> Published {
         let r = Release {
             american_stories: true,
             single_text_field: single,
+            long_s_search: long_s,
             page_language: false,
             split_docs: None,
             ..self.releaser(day, full)
@@ -327,6 +333,7 @@ async fn one_text_field_is_built_by_a_full_release_and_followed_by_deltas() {
     curate(&e, vec![listed("batch_zy_ver01", &path, None)]).await;
     let r = Release {
         single_text_field: true,
+        long_s_search: false,
         page_language: false,
         ..e.releaser(10, false)
     };
@@ -351,7 +358,7 @@ async fn a_text_layout_the_release_does_not_know_is_rebuilt_in_full() {
     curate(&e, early).await;
     e.release_single(1, true, true).await;
     let mut pointer = e.reference_json("current.json").await;
-    pointer["text_layout"] = serde_json::json!(TextLayout::LATEST.version() + 1);
+    pointer["text_layout"] = serde_json::json!(TextLayout::ALL.len() + 1);
     e.reference
         .put(
             "current.json",
@@ -417,6 +424,53 @@ async fn a_published_layout_2_version_takes_deltas_in_layout_2() {
         .await
         .unwrap();
     assert_eq!(refdata.index_set().text_layout(), TextLayout::Single);
+}
+
+/// A full release with `--long-s-search` (#2400) builds layout 4 and says so,
+/// a delta keeps it without the setting, and a full release without the
+/// setting goes back. The fixture's pages are LoC's text, which the rule never
+/// changes, so their documents are layout 3's.
+#[tokio::test]
+async fn long_s_words_take_a_full_release_that_asks_for_them() {
+    let e = env().await;
+    let (early, late, ..) = curate_early_and_late(&e).await;
+    put_american_stories(&e).await;
+    curate(&e, early).await;
+    let p1 = e.release_texts(1, true, true, true).await;
+    assert!(p1.full);
+    assert_eq!(
+        e.index_single(&p1.indexes[0], TextLayout::SingleWithLongS),
+        fixture("pages-base-fixture")
+    );
+    assert_eq!(e.reference_json("current.json").await["text_layout"], 4);
+    let manifest = e
+        .reference_json(&format!("{}/manifest.json", p1.index_version))
+        .await;
+    assert_eq!(manifest["build"]["features"]["text_layout"], 4);
+    let yaml = manifest["build"]["templates"]["pages"]["yaml"]
+        .as_str()
+        .unwrap();
+    assert!(yaml.contains("name: text_long_s,"), "{yaml}");
+    let refdata = usnm_api::refdata::RefData::load(e.reference.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        refdata.index_set().text_layout(),
+        TextLayout::SingleWithLongS
+    );
+
+    curate(&e, late).await;
+    let p2 = e.release_single(8, false, true).await;
+    assert!(!p2.full);
+    assert_eq!(
+        e.index_single(p2.indexes.last().unwrap(), TextLayout::SingleWithLongS),
+        fixture("pages-delta-fixture-1")
+    );
+    assert_eq!(e.reference_json("current.json").await["text_layout"], 4);
+
+    let p3 = e.release_single(9, true, true).await;
+    assert!(p3.full);
+    assert_eq!(e.reference_json("current.json").await["text_layout"], 3);
 }
 
 /// A full release with `--split-docs` (#283) creates its main index with
@@ -629,6 +683,7 @@ async fn releases_american_stories_into_a_quickwit_writer_node() {
             congress_manual: false,
             partition_decade: false,
             single_text_field: false,
+            long_s_search: false,
             page_language: false,
             split_docs: None,
         };
@@ -713,6 +768,7 @@ async fn releases_one_text_field_into_a_quickwit_writer_node() {
         let r = Release {
             american_stories: true,
             single_text_field: true,
+            long_s_search: false,
             page_language: false,
             ..e.releaser(day, full)
         };

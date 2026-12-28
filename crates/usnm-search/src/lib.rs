@@ -76,9 +76,14 @@ pub struct PageDoc {
     pub text_as: Option<String>,
     /// LoC's original text of a page whose `text` is our own OCR in its
     /// place (12 §12.5 Step 9), when the version keeps it (#925). Searched
-    /// only on [`TextLayout::SingleWithLoc`].
+    /// only on a layout that keeps it ([`TextLayout::keeps_loc_original`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_loc: Option<String>,
+    /// `text` with its long-s misreads corrected (#2400), on an early page
+    /// that has any. For searching only, never shown, and searched only on
+    /// [`TextLayout::SingleWithLongS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_long_s: Option<String>,
     /// A Congress page's fields (#229), in the Congress index set only
     /// (`infra/quickwit/congress-index.yaml`). `None` on newspaper pages.
     #[serde(flatten)]
@@ -499,7 +504,8 @@ pub struct Hit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet_source: Option<&'static str>,
     /// Which of the page's texts the query matches (05 §5.5.4): a list of
-    /// [`MATCHED_IN_LOC`], [`SNIPPETS_FROM_AMERICAN_STORIES`] and
+    /// [`MATCHED_IN_LOC`] or [`MATCHED_IN_LONG_S`],
+    /// [`SNIPPETS_FROM_AMERICAN_STORIES`] and
     /// [`SNIPPETS_FROM_LOC_ORIGINAL`], from [`snippet::matched_in`]. Only
     /// when [`IndexSet::reports_matched_in`], and not on Japanese pages.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -517,6 +523,11 @@ pub const SNIPPETS_FROM_AMERICAN_STORIES: &str = "american_stories";
 /// The page's own text (`text`) in [`Hit::matched_in`]: LoC's, or our OCR's
 /// where it replaced LoC's (12 §12.5 Step 9).
 pub const MATCHED_IN_LOC: &str = "loc";
+
+/// The page's own text with its long-s misreads corrected, in
+/// [`Hit::matched_in`] (#2400): where that text matches and `text` as read
+/// doesn't.
+pub const MATCHED_IN_LONG_S: &str = "long_s";
 
 /// [`Hit::snippet_source`] for snippets from LoC's original text of a page
 /// our OCR replaced it on, and that text in [`Hit::matched_in`] (#925).

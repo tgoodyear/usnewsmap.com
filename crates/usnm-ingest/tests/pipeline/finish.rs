@@ -306,6 +306,7 @@ async fn a_release_stopped_after_its_count_is_finished_as_it_would_have_ended() 
         db_holds: usnm_ocr_local::quality_db::DbHolds::Skip,
         partition_decade: true,
         single_text_field: true,
+        long_s_search: false,
         page_language: true,
         split_docs: Some(1000),
         ..e.releaser(22, true)
@@ -773,6 +774,7 @@ async fn a_release_whose_merge_wait_ran_out_is_finished_on_a_real_writer() {
         ja_latin: true,
         partition_decade: true,
         single_text_field: true,
+        long_s_search: false,
         page_language: true,
         ..e.releaser(22, true)
     };

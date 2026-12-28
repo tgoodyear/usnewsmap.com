@@ -1,7 +1,7 @@
 //! The index config a run creates: the template with the writer's tuning, the decade
 //! layout, the text fields, the page languages and the split target (05 §5.5).
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 
 use usnm_core::text_layout::TextLayout;
 
@@ -266,8 +266,10 @@ const TEMPLATE_SEARCH_FIELDS: &str = "default_search_fields: [text]";
 /// indexed, drops their pairs, and adds `text_all` and `text_all_cg`, each
 /// with the comment lines above it replaced. `SingleWithLoc` also stores
 /// `text_loc`, LoC's original text of a page our OCR replaced it on (#925),
-/// not indexed either. Each line it changes must be there exactly once, so a
-/// template change can't silently keep a searched field of one text.
+/// not indexed either, and `SingleWithLongS` `text_long_s` too, the page's
+/// words with their long-s misreads corrected (#2400). Each line it changes
+/// must be there exactly once, so a template change can't silently keep a
+/// searched field of one text.
 pub fn text_fields(layout: TextLayout, template: &str) -> anyhow::Result<String> {
     if !layout.searches_one_field() {
         return Ok(template.to_owned());
@@ -318,6 +320,23 @@ pub fn text_fields(layout: TextLayout, template: &str) -> anyhow::Result<String>
                         "- { name: text_all, type: text, tokenizer: whitespace, record: position, stored: false, fieldnorms: false }",
                         "- { name: text_all_cg, type: text, tokenizer: whitespace, record: position, stored: false, fieldnorms: false }",
                     ];
+                }
+                if layout.keeps_long_s() {
+                    // After `text_loc`. Layout 3's own lines stay as they are.
+                    let at = lines
+                        .iter()
+                        .position(|l| l.contains("name: text_loc,"))
+                        .context("no text_loc line")?
+                        + 1;
+                    lines.splice(
+                        at..at,
+                        [
+                            "# The last text is an early page's own words with their long-s misreads",
+                            "# corrected (#2400), for searching only: kept to find a search's words in",
+                            "# `text`, never shown.",
+                            "- { name: text_long_s, type: text, indexed: false, stored: true }",
+                        ],
+                    );
                 }
                 for l in lines {
                     out.push(format!("{indent}{l}"));
@@ -625,6 +644,24 @@ mod tests {
         let no_pairs = INDEX_TEMPLATE.replace(TEMPLATE_TEXT_FIELDS[1], "");
         assert!(text_fields(TextLayout::SingleWithLoc, &no_pairs).is_err());
         assert!(text_fields(TextLayout::SingleWithLoc, "version: 0.9").is_err());
+    }
+
+    /// Layout 4 (#2400) is layout 3 with one more stored field and its
+    /// comment, and nothing else.
+    #[test]
+    fn the_long_s_words_are_a_stored_field_of_layout_4() {
+        let three = text_fields(TextLayout::SingleWithLoc, INDEX_TEMPLATE).unwrap();
+        let four = text_fields(TextLayout::SingleWithLongS, INDEX_TEMPLATE).unwrap();
+        assert!(!three.contains("text_long_s"), "{three}");
+        let field = "- { name: text_long_s, type: text, indexed: false, stored: true }";
+        assert_eq!(four.matches(field).count(), 1, "{four}");
+        let old: Vec<&str> = three.lines().collect();
+        let added: Vec<&str> = four.lines().filter(|l| !old.contains(l)).collect();
+        assert_eq!(added.len(), 4, "{added:?}");
+        assert_eq!(added[3].trim(), field);
+        assert!(added[..3].iter().all(|l| l.trim().starts_with('#')));
+        let kept: Vec<&str> = four.lines().filter(|l| !added.contains(l)).collect();
+        assert_eq!(kept, old);
     }
 
     #[test]

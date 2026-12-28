@@ -53,10 +53,10 @@ export interface Meta {
   /**
    * The main indexes' text fields (#285, #925): 1, a searched field per
    * text; 2, one field for both texts; 3, one field that also holds the
-   * Library of Congress's text of the pages our OCR replaced it on. Absent
-   * from older APIs.
+   * Library of Congress's text of the pages our OCR replaced it on; 4, layout
+   * 3 with the long-s words of early pages (#2400). Absent from older APIs.
    */
-  text_layout?: 1 | 2 | 3;
+  text_layout?: 1 | 2 | 3 | 4;
   /**
    * The Congress pages (#229), searched with `source=congress`: their series
    * and the one place they all sit at for now. Null or absent when the
@@ -255,8 +255,9 @@ export interface HitItem {
    * Which of the page's texts the whole query matches (#218, #925): the
    * page's own, American Stories', the Library of Congress's original text
    * of a page our OCR replaced it on, or several (also a page found with a
-   * word from each). Only when the version searches American Stories' text
-   * or keeps the original text.
+   * word from each). `long_s` stands for the page's own text when that
+   * matches only with its long-s misreads corrected (#2400). Only when the
+   * version searches American Stories' text or keeps the original text.
    */
   matched_in?: MatchedText[];
   /**
@@ -290,9 +291,10 @@ export interface HitCongress {
 /**
  * A page's text: `loc`, the text the page is searched by (LoC's OCR, or ours
  * where it replaced LoC's), American Stories' (Dell et al. 2023), or
- * `loc_original`, LoC's OCR of a page where ours replaced it.
+ * `loc_original`, LoC's OCR of a page where ours replaced it. `long_s` is the
+ * first of them with the f's our OCR read for a long s put right (#2400).
  */
-export type MatchedText = "loc" | "american_stories" | "loc_original";
+export type MatchedText = "loc" | "long_s" | "american_stories" | "loc_original";
 
 export interface HitsResponse {
   index_version: string;

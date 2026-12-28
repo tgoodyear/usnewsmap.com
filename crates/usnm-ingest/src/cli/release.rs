@@ -81,6 +81,12 @@ pub(crate) struct ReleaseArgs {
     /// deltas follow the published version.
     #[arg(long)]
     single_text_field: bool,
+    /// Search the words of an early page our own OCR read with their long-s
+    /// misreads corrected too (#2400, 05 §5.5.7), so Madison finds "Madifon".
+    /// Only a full base takes it, and the API that searches the version must
+    /// know the layout first; deltas follow the published version.
+    #[arg(long, env = "USNM_LONG_S_SEARCH", requires = "single_text_field")]
+    long_s_search: bool,
     /// Give a full base's pages their own languages, found from their
     /// words (#289, 05 §5.5.8), and the version page-language baselines,
     /// so `lang=` filters by them. Only a full base takes it; deltas
@@ -161,6 +167,9 @@ pub(crate) struct ReleaseFinishArgs {
     #[arg(long)]
     single_text_field: bool,
     /// As for `release`.
+    #[arg(long, env = "USNM_LONG_S_SEARCH", requires = "single_text_field")]
+    long_s_search: bool,
+    /// As for `release`.
     #[arg(long)]
     page_language: bool,
     /// As for `release`.
@@ -185,6 +194,7 @@ pub(super) async fn release(
     congress_manual: bool,
     partition_decade: bool,
     single_text_field: bool,
+    long_s_search: bool,
     page_language: bool,
     split_docs: Option<u64>,
     titles_left: Option<String>,
@@ -209,6 +219,7 @@ pub(super) async fn release(
         congress_manual,
         partition_decade,
         single_text_field,
+        long_s_search,
         page_language,
         split_docs,
     };
@@ -295,6 +306,7 @@ struct ReleaseFlags {
     congress_manual: bool,
     partition_decade: bool,
     single_text_field: bool,
+    long_s_search: bool,
     page_language: bool,
     split_docs: Option<u64>,
 }
@@ -345,6 +357,7 @@ async fn release_finish(
             congress_manual: flags.congress_manual,
             partition_decade: flags.partition_decade,
             single_text_field: flags.single_text_field,
+            long_s_search: flags.long_s_search,
             page_language: flags.page_language,
             split_docs: flags.split_docs,
         };
@@ -467,6 +480,7 @@ pub(crate) async fn release_command(
         congress_manual,
         partition_decade,
         single_text_field,
+        long_s_search,
         page_language,
         split_docs,
         target,
@@ -485,6 +499,7 @@ pub(crate) async fn release_command(
         *congress_manual,
         *partition_decade,
         *single_text_field,
+        *long_s_search,
         *page_language,
         *split_docs,
         None,
@@ -532,6 +547,7 @@ pub(crate) async fn release_finish_command(
         congress_manual,
         partition_decade,
         single_text_field,
+        long_s_search,
         page_language,
         split_docs,
         target,
@@ -547,6 +563,7 @@ pub(crate) async fn release_finish_command(
         congress_manual: *congress_manual,
         partition_decade: *partition_decade,
         single_text_field: *single_text_field,
+        long_s_search: *long_s_search,
         page_language: *page_language,
         split_docs: *split_docs,
     };
@@ -626,6 +643,7 @@ mod tests {
             congress_manual,
             partition_decade,
             single_text_field,
+            long_s_search,
             page_language,
             split_docs,
             ..
@@ -641,10 +659,31 @@ mod tests {
         assert!(!congress_manual, "manual debates remain opt-in");
         assert!(!partition_decade, "off unless asked for");
         assert!(!single_text_field, "off unless asked for");
+        assert!(!long_s_search, "off unless asked for");
         assert!(!page_language, "off unless asked for");
         // Each command's own default: 4 hours for a release.
         assert_eq!(target.merge_timeout_secs, None);
         assert_eq!(target.min_free_gib, 0);
+    }
+
+    #[test]
+    fn long_s_search_requires_the_single_text_field() {
+        for command in ["release", "release-finish", "run"] {
+            let base = |flags: &[&'static str]| {
+                let mut args = vec!["usnm-ingest", "--curated", "c", "--reference", "r"];
+                args.extend([command, "--index-dir", "x"]);
+                if command == "release-finish" {
+                    args.extend(["--run", "1", "--release-log", "l"]);
+                    args.push("--stage-index-storage");
+                }
+                args.extend(flags);
+                Cli::try_parse_from(args)
+            };
+            let alone = base(&["--long-s-search"]).err().unwrap().to_string();
+            assert!(alone.contains("--single-text-field"), "{command}: {alone}");
+            base(&["--single-text-field", "--long-s-search"])
+                .unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
     }
 
     #[test]

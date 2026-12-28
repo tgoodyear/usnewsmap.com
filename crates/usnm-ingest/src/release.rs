@@ -129,6 +129,14 @@ pub struct Release {
     /// says. Off: the documents, the index config and `current.json` are as
     /// before.
     pub single_text_field: bool,
+    /// Search the words of an early page our own OCR read with their long-s
+    /// misreads corrected too (05 §5.5.7, #2400): "Madifon" is found as
+    /// Madison. A full base then has [`TextLayout::SingleWithLongS`], and
+    /// `current.json` says so, so the API that searches it must know that
+    /// layout first. Needs `single_text_field`. Only a full base takes it: a
+    /// delta follows the published version, whatever this says. Off: the
+    /// layout is `single_text_field`'s.
+    pub long_s_search: bool,
     /// Give a full base's pages their own languages, found from their
     /// words (05 §5.5.8, #289): `page_language` and `page_language_set` on
     /// every main-index document, the page-language baselines and the
@@ -1579,26 +1587,27 @@ impl Release {
     }
 
     /// The text fields of this release's main index (05 §5.5.7): a full
-    /// base's as `single_text_field` says; a delta's (or an overlay-only
+    /// base's as `single_text_field` and `long_s_search` say; a delta's (or an overlay-only
     /// release's, which keeps the main indexes) as the published version
     /// has them, so every main index of a version has the same fields.
     /// `published` is `None` for a version this code doesn't know, which
     /// takes a full base (`relayouting`).
     fn text_layout(&self, full: bool, published: Option<TextLayout>) -> TextLayout {
+        let asked = match (self.single_text_field, self.long_s_search) {
+            (false, _) => TextLayout::Separate,
+            (true, false) => TextLayout::LATEST,
+            (true, true) => TextLayout::SingleWithLongS,
+        };
         if full {
-            return if self.single_text_field {
-                TextLayout::LATEST
-            } else {
-                TextLayout::Separate
-            };
+            return asked;
         }
         let layout = published.unwrap_or_default();
-        if self.single_text_field && layout != TextLayout::LATEST {
+        if self.single_text_field && layout != asked {
             tracing::info!(
                 from = layout.version(),
-                to = TextLayout::LATEST.version(),
+                to = asked.version(),
                 "the published version's text fields are laid out differently from what \
-                 --single-text-field builds: it takes effect at the next full release"
+                 this release's flags build: they take effect at the next full release"
             );
         }
         layout
@@ -1872,6 +1881,7 @@ impl Release {
         // The replay's documents by decade, for the index's own count.
         let mut by_decade = finish::DecadeDocs::new();
         let mut docs = 0u64;
+        let mut long_s = 0u64;
         let mut record = stories.map(|_| american_stories::Record::default());
         // The pages given our Latin text in place of LoC's (#203).
         let mut replaced: Vec<(String, JaLatinPage)> = Vec::new();
@@ -2041,7 +2051,9 @@ impl Release {
                     with_as,
                     only_as,
                     without_locs,
+                    long_s: part_long_s,
                 } = part;
+                long_s += part_long_s;
                 replaced.extend(part_replaced);
                 local_tally.merge(tally)?;
                 for LocalPage { doc_id, .. } in &part_local {
@@ -2104,6 +2116,13 @@ impl Release {
                 docs_with_text = r.docs,
                 only_american_stories = r.only,
                 "American Stories' text indexed"
+            );
+        }
+        if format.text.keeps_long_s() {
+            tracing::info!(
+                pages = long_s,
+                rule = crate::long_s::RULE,
+                "indexed early pages' words with their long-s misreads corrected"
             );
         }
         // The pages LoC ships without text that our OCR read Latin text on

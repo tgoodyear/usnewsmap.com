@@ -12,7 +12,7 @@ use usnm_core::text::{fold, index_tokens, tokenize, Analyzer, MAX_TOKEN_CHARS, U
 use usnm_core::text_layout::TextLayout;
 use usnm_core::time::BucketSpec;
 
-use crate::snippet::{matched_in, opening_snippet, page_snippets};
+use crate::snippet::{matched_in, opening_snippet, page_snippets, OwnText};
 
 mod phrase;
 use crate::{
@@ -47,7 +47,7 @@ struct Words {
     /// a word of 255 bytes or more dropped, a shorter one kept however
     /// long ([`index_tokens`], #286).
     separate: Vec<Option<String>>,
-    /// As the release writes `text_all` (layouts 2 and 3,
+    /// As the release writes `text_all` (every later layout,
     /// `usnm_core::text_layout::index_texts`), where that differs: words
     /// over [`MAX_TOKEN_CHARS`] dropped too, keeping their positions.
     single: Option<Vec<Option<String>>>,
@@ -87,14 +87,18 @@ struct Indexed {
     /// American Stories' text's tokens (05 §5.5.4), when the page has it.
     as_tokens: Option<Words>,
     /// LoC's original text's tokens (#925), when the page has it. Searched
-    /// only on [`TextLayout::SingleWithLoc`].
+    /// only on a layout that keeps it.
     loc_tokens: Option<Words>,
+    /// The page's tokens with their long-s misreads corrected (#2400), when
+    /// it has any. Searched only on [`TextLayout::SingleWithLongS`].
+    long_s_tokens: Option<Words>,
 }
 
 impl Indexed {
     /// The token streams a search of `indexes` reads, as its layout has
     /// them: the page's text, American Stories' when the index set searches
-    /// it, and LoC's original text when the layout keeps it.
+    /// it, LoC's original text when the layout keeps it, and the words with
+    /// their long-s misreads corrected when it has those.
     fn texts(&self, indexes: &IndexSet) -> Vec<&[Option<String>]> {
         let layout = indexes.text_layout();
         let mut out = vec![self.tokens.get(layout)];
@@ -103,6 +107,9 @@ impl Indexed {
         }
         if layout.keeps_loc_original() {
             out.extend(self.loc_tokens.as_ref().map(|t| t.get(layout)));
+        }
+        if layout.keeps_long_s() {
+            out.extend(self.long_s_tokens.as_ref().map(|t| t.get(layout)));
         }
         out
     }
@@ -193,6 +200,10 @@ impl MemoryBackend {
                     .map(|t| Words::new(index_tokens(t, USNM_TEXT))),
                 loc_tokens: doc
                     .text_loc
+                    .as_deref()
+                    .map(|t| Words::new(index_tokens(t, USNM_TEXT))),
+                long_s_tokens: doc
+                    .text_long_s
                     .as_deref()
                     .map(|t| Words::new(index_tokens(t, USNM_TEXT))),
                 doc,
@@ -452,13 +463,17 @@ impl SearchBackend for MemoryBackend {
                 .skip(page.offset)
                 .take(page.limit)
                 .map(|(_, d)| {
+                    let own = OwnText {
+                        text: &d.text,
+                        long_s: d.text_long_s.as_deref(),
+                    };
                     let (snippets, snippet_source) = match &d.printed {
                         Some(printed) => (
                             ja_snippets(printed, query, indexes.analyzer(), page.snippet_length),
                             None,
                         ),
                         None => page_snippets(
-                            &d.text,
+                            own,
                             d.text_as.as_deref(),
                             d.text_loc.as_deref(),
                             query,
@@ -470,7 +485,7 @@ impl SearchBackend for MemoryBackend {
                     let matched_in =
                         (indexes.reports_matched_in() && d.printed.is_none()).then(|| {
                             matched_in(
-                                &d.text,
+                                own,
                                 d.text_as.as_deref(),
                                 d.text_loc.as_deref(),
                                 query,
@@ -877,6 +892,7 @@ mod shard_tests {
             ocr_engine: None,
             text_as: None,
             text_loc: None,
+            text_long_s: None,
             page_language: Vec::new(),
             page_language_set: None,
             congress: Default::default(),
@@ -1215,6 +1231,56 @@ mod shard_tests {
         let q = usnm_core::query::parse("gold").unwrap();
         let hits = b.hits(&kept, &q, &f, &page).await.unwrap().hits;
         assert_eq!(hits[0].matched_in, Some(vec!["loc"]));
+    }
+
+    /// Layout 4 finds a page by its words with their long-s misreads
+    /// corrected, and shows the text as read (#2400). No other layout does.
+    #[tokio::test]
+    async fn long_s_words_are_searched_on_their_layout_and_never_shown() {
+        let mut early = doc(1, 1);
+        early.text = "Mr. Madifon of the Houfe".into();
+        early.text_long_s = Some("Mr. Madison of the House".into());
+        let mut b = MemoryBackend::new();
+        b.add_index("i", [early, doc(2, 1)]);
+        let set = |layout| IndexSet::new(vec!["i".into()]).with_text_layout(layout);
+        let f = Filters {
+            from: usnm_core::time::date_from_day(71_000),
+            to: usnm_core::time::date_from_day(71_300),
+            states: vec![],
+            lccns: vec![],
+            langs: vec![],
+            front_only: false,
+            series: Vec::new(),
+        };
+        let page = HitsQuery {
+            limit: 10,
+            sort: HitSort::Oldest,
+            ..HitsQuery::default()
+        };
+        let four = set(TextLayout::SingleWithLongS);
+        assert!(four.reports_matched_in());
+        for (q, source) in [
+            ("madison", "long_s"),
+            (r#""madison of the house""#, "long_s"),
+            ("madifon", "loc"),
+        ] {
+            let node = usnm_core::query::parse(q).unwrap();
+            let found = b.hits(&four, &node, &f, &page).await.unwrap();
+            assert_eq!(found.total, 1, "{q}");
+            assert_eq!(found.hits[0].matched_in, Some(vec![source]), "{q}");
+            assert_eq!(found.hits[0].snippet_source, None, "{q}");
+            assert!(found.hits[0].snippets[0].contains("Madifon"), "{q}");
+            assert!(!found.hits[0].snippets[0].contains("Madison"), "{q}");
+        }
+        let q = usnm_core::query::parse("madison").unwrap();
+        for layout in [
+            TextLayout::Separate,
+            TextLayout::Single,
+            TextLayout::SingleWithLoc,
+        ] {
+            let found = b.hits(&set(layout), &q, &f, &page).await.unwrap();
+            assert_eq!(found.total, 0, "{layout:?}");
+        }
     }
 
     /// Pages are read as Quickwit's `usnm_text` reads them whatever the
