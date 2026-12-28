@@ -15,16 +15,37 @@ no longer hashes a job the way `Job::identity` in crates/usnm-ocr-contract/src/b
 import argparse
 import hashlib
 import json
+import math
+import re
 from pathlib import Path
 
 
-def digest(value):
-    return hashlib.sha256(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+def spell(value):
+    """`value` as serde_json writes it. Python pads a float's exponent (1e-05), so a bare float goes through here."""
+    text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    return re.sub(r"e([+-])0", r"e\1", text) if isinstance(value, float) else text
+
+
+def digest(values):
+    return hashlib.sha256(f"[{','.join(map(spell, values))}]".encode()).hexdigest()
+
+
+def legacy_score(score):
+    """The score as `legacy_score` in boinc.rs reads it: the ids hash the reading of workers built before #2574,
+    which is one unit off in the last place for some 16- and 17-digit scores."""
+    if score is None or float(score) == 0:
+        return score if score is None else float(score)
+    mantissa, _, exponent = repr(abs(float(score))).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    power = int(exponent or 0) - len(fraction)
+    scale = float(f"1e{abs(power)}")
+    digits = float(int(whole + fraction))
+    return math.copysign(digits * scale if power >= 0 else digits / scale, score)
 
 
 def job_id(job):
     m = job["message"]
-    return digest([job["v"], m["page"], m["batch"], m["language"], m["reason"], m.get("score"),
+    return digest([job["v"], m["page"], m["batch"], m["language"], m["reason"], legacy_score(m.get("score")),
                    job["batch_version"], job["scan"], job["engine"]])
 
 

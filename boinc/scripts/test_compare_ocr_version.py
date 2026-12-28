@@ -8,7 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare_ocr_version import compare, words  # noqa: E402
-from native_test_bundle import bundle_id, convert, job_id  # noqa: E402
+from native_test_bundle import bundle_id, convert, job_id, legacy_score, spell  # noqa: E402
 
 WORDS = [f"word{n}" for n in range(200)]
 
@@ -45,6 +45,17 @@ class CompareOcrVersion(unittest.TestCase):
 
     def verdict(self, *args, **kwargs):
         return compare(self.old, self.write("new", *args, **kwargs))["verdict"]
+
+    def test_scores_are_hashed_as_the_contract_hashes_them(self):
+        """The cases of `legacy_score_tests` in crates/usnm-ocr-contract/src/boinc.rs."""
+        off = 0.23529411764705882
+        self.assertEqual(legacy_score(off), 0.2352941176470588)
+        self.assertEqual(legacy_score(-off), -0.2352941176470588)
+        self.assertEqual(legacy_score(32769 / 262144), 12500381469726562 / 1e17)
+        for same in (0.17192268565615462, 0.1724137931034483, 0.1, 1 / 3, 0.0, 1.0, 2.5e-9):
+            self.assertEqual(legacy_score(same), same)
+        self.assertIsNone(legacy_score(None))
+        self.assertEqual([spell(x) for x in (2.5e-9, 1e-5, 1.0, None)], ["2.5e-9", "1e-5", "1.0", "null"])
 
     def test_the_same_output_passes(self):
         self.assertEqual(self.verdict([WORDS, WORDS]), "PASS")
