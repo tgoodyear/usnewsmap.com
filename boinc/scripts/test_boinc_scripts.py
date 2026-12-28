@@ -3969,6 +3969,58 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertIn("must not be collected yet", r.stderr)
         self.assertNotIn("trust list current", r.stderr)
 
+    def test_bridge_spool_out_of_one_job_sends_the_trust_list_after_its_results(self):
+        # #2738, with the script's own send_trust: outside a batch the job sends the list itself.
+        with open(BRIDGE_JOB_SCRIPT) as f:
+            text = f.read()
+        block = text.split('if [ "$step" = spool-out ]; then\n  # Reads the spool', 1)[1].split("\n  exit 0\nfi\n", 1)[0]
+        send = "send_trust() {" + text.split("\nsend_trust() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        bindir, share = os.path.join(self.tmp, "one-bin"), os.path.join(self.tmp, "one-share")
+        proj, secrets = os.path.join(self.tmp, "one-proj"), os.path.join(self.tmp, "one-secrets")
+        spool, trust = os.path.join(proj, "results", "batch"), os.path.join(share, "gold", "trust.json")
+        job = "a" * 64
+        for path in (bindir, os.path.dirname(trust), spool, secrets):
+            os.makedirs(path)
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/bash\nif [ "$2" = workunit ]; then echo "$STUB_WU"; exit 0; fi\n'
+                    'printf "%s\\n" "$2" >> "$STUB_LOG"\n[ "$2" != "$STUB_FAILS" ]\n')
+        with open(os.path.join(bindir, "mysql"), "w") as f:
+            f.write("#!/bin/bash\necho 41\n")
+        for name in ("usnm-boinc", "mysql"):
+            os.chmod(os.path.join(bindir, name), 0o755)
+        for path in (os.path.join(secrets, "db-runtime"), os.path.join(spool, f"usnm_{job}__file_result.json")):
+            with open(path, "w") as f:
+                f.write("x")
+        script = ('fail() { echo "error: $*" >&2; exit 1; }\nlog() { echo "$*" >&2; }\nruntime_password() { :; }\n'
+                  "validate_handoff_location() { :; }\n" + send + "step=spool-out\n  # Reads the spool" + block + "\n")
+        env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
+               "STUB_WU": "usnm_" + job, "PROJ": proj, "SECRETS": secrets, "DB_HOST": "db",
+               "DB_RUNTIME_USER": "u", "DB_NAME": "usnmocr", "HANDOFF_DIR": "/handoff",
+               "HANDOFF_URL": "/handoff-state", "SHARE_DIR": share, "JOB_ID": job, "HANDOFF_SPOOL": spool}
+        both = ["put-spool", "put-trust"]
+        for case, batched, fails, code, calls, says in (
+                ("list", "", "", 0, both, ""),
+                ("list", "1", "", 0, both[:1], ""),
+                ("list", "", "put-trust", 1, both, "the trust list did not go up after the results"),
+                ("list", "", "put-spool", 1, both[:1], ""),
+                ("none", "", "", 0, both[:1], "none sent"),
+                ("unreadable", "", "", 1, both[:1], "the trust list can't be read")):
+            with self.subTest(case=case, batched=batched, fails=fails):
+                for path in (trust, self.log):
+                    if os.path.lexists(path):
+                        os.remove(path)
+                if case == "list":
+                    with open(trust, "w") as f:
+                        f.write("{}")
+                elif case == "unreadable":
+                    # A link to itself: stat fails, for another reason than a missing file, as root too.
+                    os.symlink(trust, trust)
+                r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True,
+                                   env={**env, "SPOOL_IN_BATCH": batched, "STUB_FAILS": fails})
+                self.assertEqual(r.returncode, code, r.stderr)
+                self.assertEqual(self.calls(), calls)
+                self.assertIn(says, r.stderr)
+
     def test_bridge_spool_out_batch_refuses_a_bad_nonce(self):
         _, r = self.spool_batch("echo ran\nexit 0\n", 2, BATCH_NONCE="x")
         self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)

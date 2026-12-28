@@ -264,7 +264,14 @@ validate_handoff_location() {
 # job's files, so a hold recorded after that would not be in the list the job is collected with.
 send_trust() {
   validate_handoff_location
-  [ -f "$SHARE_DIR/gold/trust.json" ] || { log "no gold/trust.json on the share; none sent"; return 0; }
+  # Only a list that is known to be missing is none: with a share or a folder that can't be read,
+  # collection would go on with the older list in the hand-off store.
+  local seen
+  if ! seen=$(LC_ALL=C stat -L -c %F -- "$SHARE_DIR/gold/trust.json" 2>&1); then
+    [[ "$seen" == *": No such file or directory" ]] ||
+      fail "the trust list can't be read ($seen); the results must not be collected yet"
+    log "no gold/trust.json on the share; none sent"; return 0
+  fi
   usnm-boinc handoff put-trust --to-url "$HANDOFF_URL" --trust "$SHARE_DIR/gold/trust.json" ||
     fail "the trust list did not go up after the results; they must not be collected yet"
 }

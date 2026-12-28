@@ -150,6 +150,8 @@ def raise_transport_errors(errors):
         )))
         if hasattr(errors[0], "tried"):  # a budgeted collect's (Transport.collect_budgeted)
             combined.tried = errors[0].tried
+        if hasattr(errors[0], "uncollected"):  # jobs left for want of the trust list (collect_batch)
+            combined.uncollected = errors[0].uncollected
         raise combined
     errors[0].errors = list(errors)
     raise errors[0]
@@ -1612,10 +1614,13 @@ class Transport:
             text = done.stderr.decode("utf-8", errors="replace") if isinstance(done.stderr, bytes) else done.stderr or ""
             # Whether a spool-out with failed jobs still sent the trust list after the others.
             trust_current = re.findall(r"^(?:.*\s)?trust list current ([0-9a-f]{32})\s*$", text, re.M)
+            # Whether a one-job spool-out failed only for its trust list (send_trust in bridge-job.sh).
+            trust_unsent = bool(re.search(r"the trust list (?:did not go up after the results|can't be read)", text))
             try:
                 self.retain_failure(label, returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
             except FailureReceiptError as failure:
                 failure.trust_current = trust_current
+                failure.trust_unsent = trust_unsent
                 raise
             if step_lock_timeout(done.returncode, done.stderr):
                 raise StepLockTimeout(f"{label} failed: the BOINC host's step lock stayed held; "
@@ -1624,6 +1629,7 @@ class Transport:
             # Kept off the message, which is logged: the tick reads which jobs a collect failed on.
             # Those lines only, from all of its output: the receipt's tail can start after them.
             failure.trust_current = trust_current
+            failure.trust_unsent = trust_unsent
             failure.collect_failed_lines = "\n".join(re.findall(r"collect failed for (?:[0-9a-f]{64}\b|\d+ of \d+ jobs)", text))
             raise failure
         log_job_gate(label, done.stderr)
@@ -2923,7 +2929,8 @@ class Transport:
         then fails in its own collect), and the first failure is raised only after all of them
         were tried, so one held page never keeps the others unpublished. But a group is collected
         only if its spool-out sent the trust list after the group's results (#2738): with an older
-        list, a result of a host held since could be published."""
+        list, a result of a host held since could be published. The failure has the jobs left out
+        for that as `uncollected`: nothing was tried on them."""
         if not pairs:
             return pairs
         if budget_seconds is not None:
@@ -2938,14 +2945,18 @@ class Transport:
                 except RuntimeError as error:
                     # The jobs after this one were not tried: the tick tells them by this.
                     error.attempted = attempted
+                    if getattr(error, "trust_unsent", False):
+                        error.uncollected = [job_id]
                     raise
             return pairs
         url = self.handoff_url
-        errors, ready = [], []
+        errors, ready, uncollected = [], [], []
         if self.batch_spool_out:
             for group in chunks(pairs):
                 if self.spool_out_group(group, errors):
                     ready += group
+                else:
+                    uncollected += [job_id for job_id, _ in group]
         else:
             for job_id, spool in pairs:
                 try:
@@ -2953,6 +2964,8 @@ class Transport:
                     ready.append((job_id, spool))
                 except RuntimeError as error:
                     errors.append(error)
+                    if getattr(error, "trust_unsent", False):
+                        uncollected.append(job_id)
         if self.batch_collect:
             for group in chunks(ready):
                 self.collect_group(group, errors)
@@ -2963,6 +2976,7 @@ class Transport:
                 except RuntimeError as error:
                     errors.append(error)
         if errors:
+            errors[0].uncollected = uncollected
             raise_transport_errors(errors)
         return pairs
 
@@ -2993,14 +3007,17 @@ class Transport:
         so every tick makes progress. Returns the pairs tried; a failure is raised after the last
         group, as in collect_batch, with those pairs on it as `tried`."""
         started = time.monotonic()
-        tried, errors = [], []
+        tried, errors, uncollected = [], [], []
         for group in chunks(pairs):
             if tried and time.monotonic() - started >= budget_seconds:
                 break
             tried += group
             if self.spool_out_group(group, errors):
                 self.collect_group(group, errors)
+            else:
+                uncollected += [job_id for job_id, _ in group]
         if errors:
+            errors[0].uncollected = uncollected
             for error in errors:
                 error.tried = tried
             raise_transport_errors(errors)
@@ -7315,10 +7332,14 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # What a time budget left untried is backlog, not part of this failure.
             to_collect = getattr(error, "tried", to_collect)
             mark_collected()
-            if native and attempted is not None:
-                # A collect that stopped at its first failure never tried the jobs after it: the
-                # kept results among them go back on the list, so each still gets its one try.
-                untried = (recollect & {job_id for job_id, _ in to_collect}) - set(attempted)
+            if native:
+                # A collect that stopped at its first failure never tried the jobs after it, and
+                # none is tried whose trust list did not go up (#2738): the kept results among
+                # them go back on the list, so each still gets its one try.
+                pending = recollect & {job_id for job_id, _ in to_collect}
+                untried = pending & set(getattr(error, "uncollected", ()))
+                if attempted is not None:
+                    untried |= pending - set(attempted)
                 if untried:
                     state["native_recollect"] = sorted(untried | set(state.get("native_recollect", ())))
                     persist()

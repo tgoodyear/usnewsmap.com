@@ -3241,6 +3241,29 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
         self.assertNotIn("native_recollect", self.state)
 
+    def test_a_kept_result_left_for_want_of_the_trust_list_keeps_its_one_try(self):
+        # #2738: nothing was tried on these, so they are not off the list, but the tick still fails.
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        ids = sorted(self.state["native_paused"]["jobs"])
+        for combined in (False, True):
+            def collect_batch(pairs):
+                error = RuntimeError("bridge/spool-out failed")
+                error.uncollected = ids[:3]
+                batch.raise_transport_errors([error, *([batch.FailureReceiptError("no receipt")] if combined else [])])
+            self.fake.collect_batch = collect_batch
+            with self.assertRaisesRegex(RuntimeError, "spool-out failed"):
+                self.tick(resume_native=not combined)
+            self.assertEqual(self.state["native_recollect"], ids[:3])
+        del self.fake.collect_batch
+        self.fake.actions.clear()
+        self.tick()
+        self.assertEqual(sorted(a[1] for a in self.fake.actions if a[0] == "collect"), ids[:3])
+        self.assertNotIn("native_recollect", self.state)
+
     def test_a_failed_second_collect_fails_the_tick_even_beside_another_unpublished_result(self):
         # Two results kept under a hold, two more returned since. One collect step takes all four
         # and all four fail: the new ones stay unpublished, which used to let the tick end as a
@@ -7546,6 +7569,37 @@ class BatchedStepsTests(unittest.TestCase):
         with patch.object(t, "step", side_effect=step), self.assertRaisesRegex(RuntimeError, "spool-out"):
             t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)])
         self.assertEqual([x for x in sent if x[0] == "collect"], [("collect", self.J2)])
+
+    def test_a_failed_collect_names_the_jobs_left_for_want_of_the_trust_list(self):
+        # The tick gives a kept native result among them its one try later (#2738).
+        both = {"batch_spool_out": True, "batch_collect": True}
+        for flags, budget in (({}, None), ({"batch_collect": True}, None), ({"batch_spool_out": True}, None),
+                              (both, None), (both, 100)):
+            for unsent in (True, False):
+                with self.subTest(budget=budget, unsent=unsent, **flags):
+                    t = batch.Transport(queue_config(), Path("."), **flags)
+
+                    def step(target, name, **v):
+                        if name == "spool-out" and self.J1 in (v.get("HANDOFF_SPOOLS") or v["JOB_ID"]):
+                            error = self.spool_out_failure(None if unsent else v.get("BATCH_NONCE"))
+                            error.trust_unsent = unsent
+                            raise error
+
+                    with patch.object(batch, "STEP_IDS", 1), patch.object(t, "step", side_effect=step), \
+                            self.assertRaisesRegex(RuntimeError, "spool-out") as raised:
+                        t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)], budget_seconds=budget)
+                    self.assertEqual(list(getattr(raised.exception, "uncollected", [])), [self.J1] if unsent else [])
+
+    def test_a_failed_one_job_step_says_when_only_its_trust_list_did_not_go_up(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        t = batch.Transport(queue_config(), Path(state.name))
+        for line, expected in (("error: the trust list did not go up after the results; they must not be collected yet", True),
+                               ("error: the trust list can't be read (stat: x); the results must not be collected yet", True),
+                               ("error: no result for this job", False)):
+            with self.subTest(line=line), self.assertRaises(RuntimeError) as raised:
+                t.run(["sh", "-c", 'printf "%s\\n" "$1" >&2; exit 1', "sh", line], "bridge/spool-out")
+            self.assertIs(raised.exception.trust_unsent, expected)
 
     def test_a_failed_step_says_which_trust_list_went_up(self):
         state = tempfile.TemporaryDirectory()
