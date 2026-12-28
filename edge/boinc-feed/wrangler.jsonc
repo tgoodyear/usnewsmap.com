@@ -7,7 +7,7 @@
   // Pinned, so a runtime change cannot alter the Worker's behaviour unnoticed.
   "compatibility_date": "2026-10-01",
 
-  // The Worker's own version, for the x-feed-build header deploy.sh checks. It reaches nothing else.
+  // The Worker's own version, for the x-feed-* headers deploy.sh checks. It reaches nothing else.
   "version_metadata": { "binding": "VERSION" },
 
   "workers_dev": true,

@@ -456,6 +456,7 @@ export function createHandler({
   now = () => Date.now(),
   timeoutMs = UPSTREAM_TIMEOUT_MS,
   maxBytes = UPSTREAM_MAX_BYTES,
+  version = "",
 }) {
   // The last document built in this isolate, and the build in progress, so a burst of requests
   // makes one round of upstream requests.
@@ -502,7 +503,8 @@ export function createHandler({
 
     if (fresh()) return answer(memo);
     if (failing()) return unavailable();
-    const key = new Request(`${url.origin}/feed.json`);
+    // Each version caches its own documents, so a new one never answers with what the last one built.
+    const key = new Request(`${url.origin}/feed.json${version ? `?version=${version}` : ""}`);
     const cached = await lookup(key);
     if (cached) return cached;
     // The lookup took time: another request may have built the feed, or failed to, meanwhile.
@@ -565,15 +567,14 @@ export function createHandler({
 let handler;
 
 export default {
-  // x-feed-build is the tag deploy.sh gave this version. It is added here, after any cache, so it
-  // names the version that answered and not the one that filled the cache.
+  // x-feed-build is the tag deploy.sh gave this version, and x-feed-version the version's own ID.
   async fetch(request, env) {
-    handler ??= createHandler({ fetchImpl: fetch, cache: caches.default });
+    const { id, tag } = env?.VERSION ?? {};
+    handler ??= createHandler({ fetchImpl: fetch, cache: caches.default, version: id });
     const answered = await handler(request);
-    const tag = env?.VERSION?.tag;
-    if (!tag) return answered;
     const response = new Response(answered.body, answered);
-    response.headers.set("x-feed-build", tag);
+    if (tag) response.headers.set("x-feed-build", tag);
+    if (id) response.headers.set("x-feed-version", id);
     return response;
   },
 };

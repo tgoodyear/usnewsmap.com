@@ -18,35 +18,15 @@ permissions:
   contents: read
 
 jobs:
-  # Outside the deploy queue: a run for a commit that is no longer main's head stops here, so it
-  # can never take the place of a pending deploy for the current head and then stand down.
-  current:
+  # Every run deploys the newest main commit whose ci passed, chosen once the run has its turn. So
+  # it doesn't matter which run waits for the one before it, or takes another's place in the queue.
+  deploy:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.head_repository.full_name == github.repository &&
         github.event.workflow_run.event == 'push'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      current: ${{ steps.head.outputs.current }}
-    env:
-      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.DEPLOY_SHA }}
-          persist-credentials: false
-      - id: head
-        name: Still main's head
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: GITHUB_SHA="$DEPLOY_SHA" scripts/ci/head-of-main.sh
-
-  deploy:
-    needs: current
-    if: needs.current.outputs.current == 'true'
     runs-on: ubuntu-latest
     environment: prod
     # deploy.sh waits up to ten minutes for the new version, then may put the old one back.
@@ -56,14 +36,34 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      actions: read
       id-token: write
     env:
-      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
       WRANGLER_SEND_METRICS: "false"
     steps:
+      - id: commit
+        name: Find the newest main commit whose ci passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGER: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # The list can lag behind the ci run that started this one: wait until it is there.
+          for attempt in 1 2 3 4 5 6; do
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=50" \
+              --jq '.workflow_runs[].head_sha')
+            if [ -n "$passed" ] && { [ -z "$TRIGGER" ] || grep -qx "$TRIGGER" <<< "$passed"; }; then
+              sha=$(head -n 1 <<< "$passed")
+              [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit"; exit 1; }
+              echo "sha=$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep "$((attempt * 5))"
+          done
+          echo "::error::the passed ci run isn't listed"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.DEPLOY_SHA }}
+          ref: ${{ steps.commit.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -79,6 +79,5 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Deploy the feed Worker
         env:
-          GH_TOKEN: ${{ github.token }}
           FORCE: ${{ inputs.force && '--force' || '' }}
         run: edge/boinc-feed/deploy.sh $FORCE

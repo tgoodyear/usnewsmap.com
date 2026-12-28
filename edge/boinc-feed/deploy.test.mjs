@@ -1,6 +1,6 @@
 // node --test edge/boinc-feed/deploy.test.mjs
 //
-// Runs deploy.sh in a throwaway git repository with az, npx, curl, gh and sleep replaced by
+// Runs deploy.sh in a throwaway git repository with az, npx, curl and sleep replaced by
 // stubs. Nothing here reaches Azure, npm, Wrangler or Cloudflare.
 
 import assert from "node:assert/strict";
@@ -15,6 +15,7 @@ const HERE = (name) => fileURLToPath(new URL(name, import.meta.url));
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
 const TOKEN = "fake-workers-token-0123456789";
 const PREVIOUS = "11111111-2222-3333-4444-555555555555";
+const NEW = "99999999-2222-3333-4444-555555555555";
 const GOOD = '{"schema":1,"sections":[{"title":"x"}]}';
 
 const STUBS = {
@@ -43,9 +44,11 @@ case "$url" in
 esac
 case "$url" in
   */workers/subdomain) printf '%s' '{"result":{"subdomain":"example"}}' ;;
-  */scripts/usnm-boinc-feed-test/deployments) printf '%s' "$STUB_DEPLOYMENTS" ;;
+  */scripts/usnm-boinc-feed-test/deployments)
+    if [ -e "$STUB_DIR/deployed" ]; then printf '%s' "$STUB_DEPLOYMENTS" | sed "s/${PREVIOUS}/\${STUB_NEW_VERSION:-${NEW}}/"
+    else printf '%s' "$STUB_DEPLOYMENTS"; fi ;;
   https://usnm-boinc-feed-test.example.workers.dev/feed.json*)
-    printf 'HTTP/2 200\\r\\nx-feed-build: %s\\r\\n' "$(cat "$STUB_DIR/live")" > "$headers"
+    printf 'HTTP/2 200\\r\\nx-feed-build: %s\\r\\nx-feed-version: %s\\r\\n' "$(cat "$STUB_DIR/live")" "$(cat "$STUB_DIR/version")" > "$headers"
     printf '%s' "$STUB_BODY" > "$body"
     printf '%s' "$STUB_STATUS" ;;
   *) exit 6 ;;
@@ -56,12 +59,10 @@ echo "npx $*" >> "$STUB_DIR/calls.log"
 echo "token=$CLOUDFLARE_API_TOKEN account=$CLOUDFLARE_ACCOUNT_ID cwd=$(basename "$PWD")" >> "$STUB_DIR/npx.log"
 case "$3" in
   deploy) [ -z "\${STUB_DEPLOY_FAIL:-}" ] || exit 3
-    [ -n "\${STUB_NEVER_SHOWS:-}" ] || printf '%s' "$5" > "$STUB_DIR/live" ;;
+    : > "$STUB_DIR/deployed"
+    [ -n "\${STUB_NEVER_SHOWS:-}" ] || { printf '%s' "$5" > "$STUB_DIR/live"; printf '%s' "${NEW}" > "$STUB_DIR/version"; } ;;
   rollback) [ -z "\${STUB_ROLLBACK_FAIL:-}" ] || exit 4 ;;
 esac
-`,
-  gh: `#!/bin/sh
-echo "$STUB_MAIN_HEAD"
 `,
   sleep: `#!/bin/sh
 exit 0
@@ -75,15 +76,13 @@ function git(cwd, ...args) {
 }
 
 // live: the build the feed serves before the deploy ("tree" for this tree's own). actions: run as
-// GitHub Actions does, with DEPLOY_SHA at main's "head" or behind a "newer" one.
-function deploy({ args = [], live = "", env = {}, actions = null, dirty = false } = {}) {
+// GitHub Actions does.
+function deploy({ args = [], live = "", env = {}, actions = false, dirty = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "feed-deploy-test-"));
   try {
     const repo = join(dir, "repo");
     mkdirSync(join(repo, "edge/boinc-feed"), { recursive: true });
-    mkdirSync(join(repo, "scripts/ci"), { recursive: true });
     copyFileSync(HERE("./deploy.sh"), join(repo, "edge/boinc-feed/deploy.sh"));
-    copyFileSync(HERE("../../scripts/ci/head-of-main.sh"), join(repo, "scripts/ci/head-of-main.sh"));
     writeFileSync(join(repo, "edge/boinc-feed/wrangler.jsonc"), '{\n  "name": "usnm-boinc-feed-test",\n}\n');
     mkdirSync(join(dir, "bin"));
     for (const [name, body] of Object.entries(STUBS)) {
@@ -94,16 +93,15 @@ function deploy({ args = [], live = "", env = {}, actions = null, dirty = false 
     git(repo, "add", ".");
     git(repo, "commit", "-q", "-m", "x");
     const build = git(repo, "rev-parse", "HEAD:edge/boinc-feed").slice(0, 12);
-    const sha = git(repo, "rev-parse", "HEAD");
     writeFileSync(join(dir, "live"), live === "tree" ? build : live);
+    writeFileSync(join(dir, "version"), PREVIOUS);
     if (dirty) writeFileSync(join(repo, "edge/boinc-feed/new.mjs"), "");
     const result = spawnSync("bash", [join(repo, "edge/boinc-feed/deploy.sh"), ...args], {
       cwd: dir,
       encoding: "utf8",
       env: {
         ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, STUB_DIR: dir,
-        GITHUB_ACTIONS: actions ? "true" : "false", GITHUB_REPOSITORY: "example/repo", DEPLOY_SHA: sha,
-        STUB_MAIN_HEAD: actions === "newer" ? "f".repeat(40) : sha,
+        GITHUB_ACTIONS: actions ? "true" : "false",
         STUB_STATUS: "200", STUB_BODY: GOOD, FEED_DEPLOY_WAIT_SECONDS: "0",
         STUB_DEPLOYMENTS: JSON.stringify({ result: { deployments: [{ versions: [{ version_id: PREVIOUS, percentage: 100 }] }] } }),
         ...env,
@@ -147,6 +145,10 @@ test("a version that never shows, or serves no usable document, is rolled back",
     { STUB_STATUS: "502" },
     { STUB_BODY: "not json" },
     { STUB_BODY: '{"schema":1,"sections":[]}' },
+    { STUB_BODY: '{"schema":1,"sections":[null]}' },
+    { STUB_BODY: '{"schema":1,"sections":[{"title":" "}]}' },
+    { STUB_BODY: `{"schema":1,"sections":[{"title":"${"x".repeat(81)}"}]}` },
+    { STUB_NEW_VERSION: PREVIOUS },
     { STUB_DEPLOY_FAIL: "1" },
   ]) {
     const result = deploy({ env });
@@ -155,6 +157,12 @@ test("a version that never shows, or serves no usable document, is rolled back",
     assert.match(result.stderr, /was rolled back/);
   }
   assert.match(deploy({ env: { STUB_STATUS: "502", STUB_ROLLBACK_FAIL: "1" } }).stderr, /needs a person/);
+});
+
+test("a forced deploy of the same files waits for the new version, not the old one's answer", () => {
+  const result = deploy({ live: "tree", args: ["--force"], env: { STUB_NEVER_SHOWS: "1" } });
+  assert.equal(result.status, 1);
+  assert.equal(result.rolledBack, true);
 });
 
 test("nothing is deployed without a version to return to, a token, or a clean tree", () => {
@@ -170,11 +178,8 @@ test("nothing is deployed without a version to return to, a token, or a clean tr
   }
 });
 
-test("in Actions only main's head deploys, and the token, account and subdomain are masked", () => {
-  const newer = deploy({ actions: "newer" });
-  assert.equal(newer.status, 0, newer.stderr);
-  assert.equal(newer.calls.includes("npx"), false);
-  const head = deploy({ actions: "head" });
+test("in Actions the token, account and subdomain are masked", () => {
+  const head = deploy({ actions: true });
   assert.equal(head.status, 0, head.stderr);
   assert.equal(head.deployed, true);
   for (const secret of [TOKEN, ACCOUNT, "example"]) assert.ok(head.stdout.includes(`::add-mask::${secret}\n`), secret);

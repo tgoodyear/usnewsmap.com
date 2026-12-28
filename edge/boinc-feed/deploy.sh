@@ -5,10 +5,9 @@
 #
 # Each version is tagged with the start of the git tree hash of edge/boinc-feed, and the Worker
 # answers with that tag in x-feed-build. A run whose tree matches the live tag does nothing, so
-# main's other merges don't make new versions; --force deploys anyway. In GitHub Actions it also
-# does nothing unless DEPLOY_SHA is still main's head (head-of-main.sh), so a slow run can't
-# replace a newer deploy.
-# After a deploy it waits until the feed's address serves the new version with a usable document.
+# main's other merges don't make new versions; --force deploys anyway.
+# After a deploy it waits until the feed's address answers from the new version, by its ID in
+# x-feed-version, with a usable document that this version built (the Worker's cache is per version).
 # If that doesn't happen in ten minutes it puts the previous version back and fails.
 # Needs az signed in with read access to the vault's secrets, git, node, npx and curl.
 set -euo pipefail
@@ -30,18 +29,6 @@ WORKER=$(sed -nE 's/^ *"name": "([a-z0-9-]+)",$/\1/p' edge/boinc-feed/wrangler.j
 
 in_actions() { [ "${GITHUB_ACTIONS:-false}" = true ]; }
 mask() { if in_actions; then echo "::add-mask::$1"; fi; }
-
-if in_actions; then
-  current=$(mktemp)
-  GITHUB_SHA="${DEPLOY_SHA:?error: DEPLOY_SHA is required in CI}" GITHUB_OUTPUT="$current" \
-    scripts/ci/head-of-main.sh
-  if ! grep -qx current=true "$current"; then
-    rm -f "$current"
-    echo "not main's head: the newer commit's run deploys"
-    exit 0
-  fi
-  rm -f "$current"
-fi
 
 [ -z "$(git status --porcelain -- edge/boinc-feed)" ] || die "edge/boinc-feed has uncommitted changes"
 tree=$(git rev-parse HEAD:edge/boinc-feed)
@@ -69,16 +56,22 @@ FEED="https://$WORKER.$subdomain.workers.dev/feed.json"
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-# Fetches the feed; sets status and served (the build that answered, empty when it has no tag).
+# Fetches the feed; sets status, served (the build that answered, empty when it has no tag) and
+# version (its version ID).
 probe() {
   : > "$scratch/headers"; : > "$scratch/body"
   status=$(curl --silent --max-time 15 -D "$scratch/headers" -o "$scratch/body" -w '%{http_code}' "$1") || true
   served=$(tr -d '\r' < "$scratch/headers" | sed -nE 's/^x-feed-build: *([0-9a-f]+)$/\1/Ip' | tail -n 1)
+  version=$(tr -d '\r' < "$scratch/headers" | sed -nE 's/^x-feed-version: *([0-9a-f-]+)$/\1/Ip' | tail -n 1)
 }
+# What the project site asks of a feed before it shows the cards (cloud-boinc's dashboard-feed.md):
+# schema 1 and one to eight sections, each with a title of at most 80 characters.
 usable() {
   [ "$status" = 200 ] && node -e '
     const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-    process.exit(d.schema === 1 && Array.isArray(d.sections) && d.sections.length > 0 ? 0 : 1)' \
+    const titled = (s) => typeof s?.title === "string" && s.title.trim() !== "" && [...s.title].length <= 80;
+    process.exit(d.schema === 1 && Array.isArray(d.sections) && d.sections.length > 0 &&
+      d.sections.length <= 8 && d.sections.every(titled) ? 0 : 1)' \
     < "$scratch/body" 2> /dev/null
 }
 
@@ -91,10 +84,13 @@ echo "deploying edge/boinc-feed $build (live: ${served:-untagged})"
 
 # The version to put back: the one serving all requests now. Without one there is nothing to
 # compare with or return to, so stop before changing anything.
-previous=$(api "scripts/$WORKER/deployments" | node -e '
-  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  const v = d.result?.deployments?.[0]?.versions ?? [];
-  console.log(v.length === 1 && v[0].percentage === 100 ? v[0].version_id : "")')
+live_version() {
+  api "scripts/$WORKER/deployments" | node -e '
+    const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    const v = d.result?.deployments?.[0]?.versions ?? [];
+    console.log(v.length === 1 && v[0].percentage === 100 ? v[0].version_id : "")'
+}
+previous=$(live_version)
 [[ $previous =~ ^[0-9a-f-]{36}$ ]] || die "$WORKER has no single live version to return to"
 
 wrangler() {
@@ -108,13 +104,19 @@ put_back() {
   die "edge/boinc-feed $build was rolled back"
 }
 wrangler deploy --tag "$build" --message "edge/boinc-feed $tree" || put_back "the deploy failed"
+for _ in 1 2 3 4 5 6; do
+  new=$(live_version) || new=""
+  [ -z "$new" ] || [ "$new" = "$previous" ] || break
+  sleep 5
+done
+[[ $new =~ ^[0-9a-f-]{36}$ && $new != "$previous" ]] || put_back "the new version is not the live one"
 
 # A new version can take minutes to reach every request. FEED_DEPLOY_WAIT_SECONDS shortens the
 # wait for deploy.test.mjs.
 deadline=$((SECONDS + ${FEED_DEPLOY_WAIT_SECONDS:-600}))
-until probe "$FEED?$RANDOM"; [ "$served" = "$build" ] && usable; do
+until probe "$FEED?$RANDOM"; [ "$version" = "$new" ] && usable; do
   [ "$SECONDS" -lt "$deadline" ] ||
-    put_back "the feed answered ${status:-nothing} from build ${served:-untagged} at the end of the wait"
+    put_back "the feed answered ${status:-nothing} from version ${version:-unknown} at the end of the wait"
   sleep 10
 done
 echo "verified $WORKER serves edge/boinc-feed $build"

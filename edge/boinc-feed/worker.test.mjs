@@ -914,9 +914,10 @@ test("the default export is a module Worker with only a fetch handler", async (t
   assert.equal(response.status, 502);
   assert.equal((await worker.fetch(new Request("https://feed.example.workers.dev/other"))).status, 404);
   assert.equal(response.headers.get("x-feed-build"), null, "no tag, no header");
-  const tagged = await worker.fetch(new Request("https://feed.example.workers.dev/other"), { VERSION: { tag: "abc123" } });
+  const tagged = await worker.fetch(new Request("https://feed.example.workers.dev/other"), { VERSION: { id: "1-2", tag: "abc123" } });
   assert.equal(tagged.status, 404);
   assert.equal(tagged.headers.get("x-feed-build"), "abc123");
+  assert.equal(tagged.headers.get("x-feed-version"), "1-2");
   delete globalThis.caches;
 });
 
@@ -929,7 +930,7 @@ test("the Worker reads only the dashboard's two public endpoints", () => {
     "https://ocr.usnewsmap.com/api/view.json",
   ]);
   const code = source.replace(/^\s*\/\/.*$/gm, "");
-  assert.deepEqual(code.match(/\benv\b[\w?.]*/g), ["env", "env?.VERSION?.tag"], "no binding but the version's tag");
+  assert.deepEqual(code.match(/\benv\b[\w?.]*/g), ["env", "env?.VERSION"], "no binding but the version's own metadata");
   assert.ok(!/\.log\(|authorization|secret/i.test(code), "no secrets or logging of bodies");
   assert.ok(!/console\.error\([^)]*(body|text|url)/i.test(code), "a reason is logged, never an address or a body");
 });
