@@ -9,6 +9,7 @@ use usnm_core::ocr_engine::Digest;
 pub use usnm_ocr_contract::routing::{EngineKind, EngineRoute};
 
 mod column_cut;
+mod page_clock;
 mod sandbox;
 mod tesseract;
 
@@ -930,6 +931,7 @@ mod tests {
             dpi: 300,
             threads: 2,
             timeout: Duration::from_secs(120),
+            wall_limit: None,
             column_cut: false,
         };
         assert_eq!(
@@ -1011,6 +1013,7 @@ EOF
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(30),
+            wall_limit: None,
             column_cut: false,
         };
         let options = |o: &EngineOutput| -> serde_json::Value {
@@ -1070,6 +1073,7 @@ EOF
                 dpi: 300,
                 threads: 1,
                 timeout: Duration::from_secs(30),
+                wall_limit: None,
                 column_cut: true,
             };
             let out = t.ocr(&image, rtl, &work).await.unwrap();
@@ -1102,6 +1106,7 @@ EOF
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(1200),
+            wall_limit: None,
             column_cut: false,
         };
         assert!(!tess.can_read("jpn"));
@@ -1182,6 +1187,7 @@ EOF
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(600),
+            wall_limit: None,
             column_cut: false,
         };
         assert_eq!(tesseract.models(), ["deu", "eng", "frak2021"]);
@@ -1328,6 +1334,7 @@ candidates = [{engine="tesseract-5.5", profile="eng"}]
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(1),
+            wall_limit: None,
             column_cut: false,
         };
         let tag = t.tag("frak2021").unwrap().to_string();
@@ -1366,6 +1373,7 @@ candidates = [{engine="tesseract-5.5", profile="eng"}]
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(1),
+            wall_limit: None,
             column_cut: false,
         };
         let scratch_error = |r: Result<EngineOutput, EngineError>| match r {

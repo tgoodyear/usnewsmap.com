@@ -229,6 +229,7 @@ impl EngineArgs {
                         dpi: self.dpi,
                         threads: self.threads_per_page,
                         timeout: Duration::from_secs(self.page_timeout_secs),
+                        wall_limit: None,
                     },
                     catalog,
                 )

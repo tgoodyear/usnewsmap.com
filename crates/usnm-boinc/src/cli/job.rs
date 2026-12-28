@@ -865,6 +865,7 @@ pub async fn line_crops(args: LineCropsArgs) -> anyhow::Result<()> {
         dpi: 300,
         threads: args.threads.max(1),
         timeout: std::time::Duration::from_secs(3600),
+        wall_limit: None,
     })
     .await?;
     let (mut names, mut locs) = (Vec::new(), Vec::new());
