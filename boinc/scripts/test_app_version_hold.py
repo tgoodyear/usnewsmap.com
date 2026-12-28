@@ -15,7 +15,7 @@ function state_path() { return dirname(__DIR__, 2) . "/state.json"; }
 function state() { return json_decode(file_get_contents(state_path()), true); }
 class BoincApp {
     static function lookup_id($id) {
-        $names = [1 => "usnm_ocr", 2 => "usnm_qwen"];
+        $names = [1 => "usnm_ocr", 2 => "usnm_qwen", 3 => "usnm_ocr_native"];
         return isset($names[$id]) ? (object)["id" => $id, "name" => $names[$id], "min_version" => 0] : null;
     }
     static function lookup($q) { return null; }
@@ -70,6 +70,8 @@ class AppVersionHold(unittest.TestCase):
             "70": {"appid": 2, "platformid": 1, "plan_class": "nvidia_vulkan_8b", "version_num": 117, "deprecated": 0},
             "71": {"appid": 2, "platformid": 3, "plan_class": "nvidia_vulkan_8b", "version_num": 117, "deprecated": 1},
             "72": {"appid": 2, "platformid": 1, "plan_class": "docker_mt", "version_num": 100, "deprecated": 0},
+            # Native OCR for Windows, published held.
+            "73": {"appid": 3, "platformid": 3, "plan_class": "", "version_num": 102, "deprecated": 1},
         }))
 
     def tearDown(self):
@@ -99,6 +101,12 @@ class AppVersionHold(unittest.TestCase):
         held = self.run_tool(71, "hold", apply=True)
         self.assertEqual(held.returncode, 0, held.stderr)
         self.assertEqual(self.deprecated(71), 1)
+
+    def test_a_native_ocr_version_is_released_and_held_again(self):
+        for action, deprecated in (("release", 0), ("hold", 1)):
+            done = self.run_tool(73, action, apply=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(self.deprecated(73), deprecated)
 
     def test_a_qwen_container_class_is_refused(self):
         refused = self.run_tool(72, "hold", apply=True)

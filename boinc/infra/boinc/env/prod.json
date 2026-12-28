@@ -5,9 +5,9 @@
   "goldBundle": true,
   "images": {
     "appver": "crusnmprodffapzy.azurecr.io/usnm-boinc-appver@sha256:495f9c269291f13ec99439c83e6fd094f3c9cf343bcb42f4972130256693f02d",
-    "bridge": "crusnmprodffapzy.azurecr.io/usnm-boinc-bridge@sha256:e1c3e815d00092ff0d5ed7e8321e8566c7191f07d7a06ce575c893cd99d67fe6",
-    "server": "crusnmprodffapzy.azurecr.io/usnm-boinc-server@sha256:65e41c4d223267ac64b09299059ed7d274b9c618b1a48c82ac077d5b6637aba4",
-    "web": "crusnmprodffapzy.azurecr.io/usnm-boinc-bridge@sha256:e1c3e815d00092ff0d5ed7e8321e8566c7191f07d7a06ce575c893cd99d67fe6",
+    "bridge": "crusnmprodffapzy.azurecr.io/usnm-boinc-bridge@sha256:00c48dc1038fec507c00b10f407cb9eccd67981f47adc3f79e8494ba6c47b684",
+    "server": "crusnmprodffapzy.azurecr.io/usnm-boinc-server@sha256:e795555bd6e363393f624b327989bbf13bf6a6c82b9f543e0de886f4dc89c354",
+    "web": "crusnmprodffapzy.azurecr.io/usnm-boinc-bridge@sha256:00c48dc1038fec507c00b10f407cb9eccd67981f47adc3f79e8494ba6c47b684",
     "worker": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:2b2d43d77d4d9fae562ad148cbe9278c47bcc81e77cb7a0b88738bb3c66cfddb"
   },
   "keyVaultHomeAccess": true,

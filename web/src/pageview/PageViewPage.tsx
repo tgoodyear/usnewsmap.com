@@ -6,6 +6,7 @@ import { Brand } from "../components/Brand";
 import { SERVED, TITLES } from "../route";
 import { formatDate } from "../lib/time";
 import {
+  canMarkWords,
   canvasMeasure,
   clampZoom,
   confidenceHue,
@@ -81,7 +82,7 @@ export default function PageViewPage({ docId }: { docId: string }) {
             <section className="pv-state" aria-labelledby="pv-none">
               <h2 id="pv-none">No layout for this page yet</h2>
               <p>
-                We have not stored this page's text with its positions.{" "}
+                We hold no text with positions for this page, neither our own nor the Library of Congress's.{" "}
                 {viewer ? (
                   <>
                     You can read it at{" "}
@@ -118,6 +119,7 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
   const docId = layout.doc_id || urlId;
   const scan = layout.image?.full || null;
   const wordLevel = hasWordBoxes(layout);
+  const markable = canMarkWords(layout);
   const site = viewer ? viewerSite(viewer) : null;
   const [mode, setMode] = useState<Mode>(scan ? "overlay" : "text");
   const [conf, setConf] = useState(false);
@@ -184,7 +186,7 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
   useEffect(() => {
     // A new layout's buttons are reused by index: drop the last layout's marks first.
     wordsRef.current?.querySelectorAll("[data-verdict]").forEach((n) => n.removeAttribute("data-verdict"));
-    if (!wordLevel) return;
+    if (!markable) return;
     const known = new Map(words.map((w) => [w.id, w.index]));
     for (const [id, verdict] of Object.entries(marks)) {
       const i = known.get(id);
@@ -193,7 +195,7 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
         node?.setAttribute("data-verdict", verdict);
       }
     }
-  }, [marks, words, wordLevel, deep, mounts]);
+  }, [marks, words, markable, deep, mounts]);
 
   const indexOf = (target: EventTarget | null): number | null => {
     const node = (target as HTMLElement | null)?.closest?.("[data-i]") as HTMLElement | null;
@@ -219,7 +221,7 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
   };
 
   const openAt = (i: number) => {
-    if (!wordLevel) return;
+    if (!markable) return;
     const box = el(i)?.getBoundingClientRect();
     if (box) setPopover({ words, index: i, x: box.left, y: box.bottom });
   };
@@ -234,12 +236,13 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
 
   const choose = (verdict: WordVerdict) => {
     if (!popover) return;
-    const word = words[popover.index]!;
-    setMarks((m) => ({ ...m, [word.id]: verdict }));
-    saveMark(docId, word.id, verdict);
+    const id = words[popover.index]?.id;
+    if (!id) return;
+    setMarks((m) => ({ ...m, [id]: verdict }));
+    saveMark(docId, id, verdict);
     // One try, no retry: a failure keeps the local mark and says so, without blocking the page.
     const seq = ++sendSeq.current;
-    submitWordFeedback(docId, word.id, verdict, browserKey()).then(
+    submitWordFeedback(docId, id, verdict, browserKey()).then(
       () => {
         if (seq === sendSeq.current) setSendFailed(false);
       },
@@ -330,17 +333,21 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
         </p>
       )}
       <p className="pv-hint">
-        {wordLevel ? (
+        {words.length.toLocaleString("en-US")} {wordLevel ? "words" : "lines"}
+        {readBy(layout)}.{" "}
+        {markable ? (
           <>
-            {words.length.toLocaleString("en-US")} words{layout.engine ? ` read by ${layout.engine}` : ""}. Tab to the
-            page, move between words with the arrow keys, and press Enter on a word to mark it right or wrong.
+            Tab to the page, move between words with the arrow keys, and press Enter on a word to mark it right or
+            wrong.
             {marked > 0 && ` You have marked ${marked} on this page.`}
           </>
-        ) : (
+        ) : wordLevel ? (
           <>
-            {words.length.toLocaleString("en-US")} lines{layout.engine ? ` read by ${layout.engine}` : ""}. This page's
-            OCR has line-level boxes only, so words can't be marked right or wrong.
+            Tab to the page and move between words with the arrow keys. Only text from our own files can be marked right
+            or wrong.
           </>
+        ) : (
+          <>This page's OCR has line-level boxes only, so words can't be marked right or wrong.</>
         )}
         {viewer && site && (
           <>
@@ -393,13 +400,22 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
           word={words[popover.index]!}
           x={popover.x}
           y={popover.y}
-          previous={marks[words[popover.index]!.id]}
+          previous={marks[words[popover.index]!.id ?? ""]}
           onChoose={choose}
           onClose={closePopover}
         />
       )}
     </>
   );
+}
+
+/** Whose reading the text is, to follow "N words" (#1907). An engine is named only for our own. */
+function readBy(layout: PageLayout): string {
+  if (layout.source === "loc") return " from the Library of Congress's OCR of the scan";
+  if (layout.source === "merged") {
+    return " from the Library of Congress's OCR of the scan, with some lines read again by US News Map";
+  }
+  return layout.engine ? ` read by ${layout.engine}` : "";
 }
 
 function sizerStyle(layout: PageLayout, zoom: number): CSSProperties {

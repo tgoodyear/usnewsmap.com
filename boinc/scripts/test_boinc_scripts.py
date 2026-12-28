@@ -1235,7 +1235,7 @@ class AppReleaseArgs(unittest.TestCase):
                                 "--worker-image", img, "--hold", "--what-if"],
                                cwd=ROOT, env=env, capture_output=True, text=True)
         # A container Qwen version still can't be held; native Qwen can (#1672).
-        self.assertIn("--hold is for usnm_ocr and usnm_gold container versions and native usnm_qwen versions",
+        self.assertIn("--hold is for usnm_ocr and usnm_gold container versions and native usnm_qwen and usnm_ocr_native versions",
                       r.stderr)
 
     def test_onprem_publish_builds_on_the_host_and_skips_acr(self):

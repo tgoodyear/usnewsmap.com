@@ -752,6 +752,9 @@ A job's engine may set `column_cut` (`usnm-boinc export --column-cut`, or a plan
 
 ### Held versions
 
+Before any OCR version comes off hold, it goes through the platform test in
+[Checking a new app version before release](version-checkout.md).
+
 A new app version outranks the older ones of its platform and plan class. BOINC's feeder
 (stock `sched_shmem.cpp`) loads, of an app's versions not deprecated in the database, every
 one at or above the app's `min_version` when that is set, and otherwise only the highest. A
@@ -773,7 +776,9 @@ So `usnm_ocr` and `usnm_gold` releases take one of two flags:
   first, and verification refuses a row it finds live.
 - `--outrank-pinned` publishes it live, for an app with no pinned work.
 
-Native `usnm_qwen` versions may take `--hold` too (#1672). A class with general admission (on
+Native `usnm_qwen` (#1672) and `usnm_ocr_native` versions may take `--hold` too, but don't have to.
+
+For `usnm_qwen`, a class with general admission (on
 Linux, `nvidia_vulkan_8b`, `amd_vulkan_8b` and `intel_vulkan_8b`) sends a new version at once,
 so a version for a platform no real client has run yet, such as `nvidia_vulkan_8b` on
 `windows_x86_64`, goes out held and is released with `app-version-hold.php` once a client has
@@ -856,7 +861,11 @@ finds eligible can get the version. Have a test host with glibc older than 2.36 
 Ubuntu 22.04 (2.35), and check there that a job downloads, runs, suspends and resumes, uploads and
 validates. If any check fails, hold the version again at once.
 
-That version is `usnm_ocr` 1.12 (112), on worker `2b2d43d7`. Three things come before its release:
+That version is `usnm_ocr` 1.13 (113), on worker `2b2d43d7`. Version 1.12 has the same worker, but
+failed on a computer with Podman 3.4.4, which doesn't know `podman build --retry`. It stays on hold
+for good. In 1.13 the wrapper builds without that option when Podman refuses it (#2761). It also
+starts the container without the CPU limit when Podman refuses the limit (#2753), the other failure
+seen with Podman 3.4.4. Three things come before the release of 1.13:
 
 - the BOINC server runs an image built from a commit that binds this worker in
   `gold-engine-platforms.json`,

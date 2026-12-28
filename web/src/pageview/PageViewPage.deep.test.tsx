@@ -54,6 +54,8 @@ const LOC_ID = "loc:sn85055101_1917-04-03_ed-1_seq-3";
 const layout: PageLayout = {
   doc_id: LOC_ID,
   engine: "tesseract",
+  source: "ours",
+  units: "image_px",
   stamp: "s1",
   node: "n1",
   width: 1000,
