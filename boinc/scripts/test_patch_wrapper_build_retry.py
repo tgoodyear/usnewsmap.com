@@ -124,7 +124,9 @@ int build_image() {
 # slept. A build with --retry fails as in Podman 3.4.4 when $OLD is set. One without
 # ignore_chown_errors fails when $NO_IDS is set, with that text. The first $FAILURES builds fail with
 # $REFUSAL. $NOISE is printed by a build that works. As in BOINC's library, a failed command returns
-# its output but doesn't print it. On Windows it returns 0 ($WINDOWS).
+# its output but doesn't print it. On Windows it returns 0 and ends the output with EOM ($WINDOWS).
+# "images -q" isn't printed. It prints the image's id if there is one, or $LISTING instead when set,
+# and fails when $NO_LIST is set.
 HARNESS = r'''
 #include <cstdio>
 #include <cstdlib>
@@ -158,8 +160,15 @@ static bool image_there = false;
 static int builds = 0;
 static struct {
     int command(const char* cmd, vector<string> &out, bool) {
-        printf("%s\n", cmd);
         out.clear();
+        if (!strcmp(cmd, "images -q job")) {
+            if (getenv("NO_LIST")) return -1;
+            if (getenv("LISTING")) out.push_back(string(getenv("LISTING")) + "\n");
+            else if (image_there) out.push_back("62fb3ecf4ae7\n");
+            if (getenv("WINDOWS")) out.push_back("EOM");
+            return 0;
+        }
+        printf("%s\n", cmd);
         builds++;
         string error;
         if (getenv("OLD") && strstr(cmd, "--retry")) error = "Error: unknown flag: --retry";
@@ -174,11 +183,6 @@ static struct {
         return getenv("WINDOWS") ? 0 : -1;
     }
 } docker_conn;
-int image_exists(bool &exists) {
-    if (getenv("NO_LIST")) return -1;
-    exists = image_there;
-    return 0;
-}
 '''
 MAIN = r'''
 int main(int, char** argv) {
@@ -259,6 +263,8 @@ class BuildRetry(unittest.TestCase):
             # If the images can't be listed, the text decides, as in the stock wrapper.
             self.assertEqual(run(patched, NO_LIST="1")[0], 0)
             self.assertEqual(run(patched, NO_LIST="1", NOISE="Error: x")[0], 1)
+            self.assertEqual(run(patched, LISTING="WARN[0000] a warning")[0], 0)
+            self.assertEqual(run(patched, LISTING="WARN[0000] a warning", NOISE="Error: x")[0], 1)
 
             for env in ({}, {"WINDOWS": "1"}):
                 with self.subTest(env=env):
@@ -269,7 +275,8 @@ class BuildRetry(unittest.TestCase):
                     # Docker has no such option.
                     self.assertEqual(run(patched, "docker", NO_IDS=UNPACK, **env)[:3], (1, [without] * 4, 210))
 
-                    for refusal in ("Error: " + TIMEOUT, "Error: unable to copy from source: i/o timeout"):
+                    # TIMEOUT alone has none of the words that the stock wrapper looks for.
+                    for refusal in (TIMEOUT, "Error: " + TIMEOUT, "Error: unable to copy from source: i/o timeout"):
                         self.assertEqual(run(patched, REFUSAL=refusal, FAILURES="3", **env)[:3],
                                          (0, [first] * 4, 210))
                         code, commands, slept, stderr = run(patched, REFUSAL=refusal, FAILURES="9", **env)

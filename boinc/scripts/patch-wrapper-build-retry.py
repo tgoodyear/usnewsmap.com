@@ -7,7 +7,7 @@ What the stock wrapper does, and what it does with this patch:
   "unknown flag: --retry". The patched wrapper then builds without the flag.
 - It fails the task when the output holds "Error", "unable to copy" or "unreachable", even if the
   image was built after a download was retried. The patched wrapper goes by whether the image is
-  there.
+  there, and by that text only if it can't tell.
 - It gives up at the first failure, such as a timeout at the registry. The patched wrapper tries
   three more times, after 30, 60 and 120 seconds.
 - Podman can't unpack an image that has files of several owners for a user without subordinate user
@@ -36,6 +36,24 @@ REPLACEMENTS = (
      '    }\n'
      '    return true;\n'
      '}\n\n'
+     '// 1 if the image is there, 0 if it is not, -1 if that is unknown. This asks for the ids only:\n'
+     '// image_exists() reads a table, and one laid out differently would hide an image that is there.\n'
+     '//\n'
+     'static int image_state() {\n'
+     '    vector<string> out;\n'
+     '    string cmd = string("images -q ") + image_name;\n'
+     '    if (docker_conn.command(cmd.c_str(), out, verbose_std())) return -1;\n'
+     '    int state = 0;\n'
+     '    for (string line: out) {\n'
+     '        line.erase(line.find_last_not_of(" \\r\\n") + 1);\n'
+     '        if (line.empty() || line == "EOM") continue;    // EOM: end of output on Windows\n'
+     '        if (line.size() >= 12 && line.find_first_not_of("0123456789abcdef") == string::npos) {\n'
+     '            return 1;\n'
+     '        }\n'
+     '        state = -1;\n'
+     '    }\n'
+     '    return state;\n'
+     '}\n\n'
      'int build_image() {\n'),
     ('    bool test_host_unreachable = false;\n',
      '    int failures = 0;\n'
@@ -52,8 +70,8 @@ REPLACEMENTS = (
      '        retval = docker_conn.command(cmd, out, verbose_std());\n'
      '        // The output of a build that worked can hold the error of a download that was\n'
      '        // retried, and on Windows retval is 0 for a failed build too.\n'
-     '        bool built = false;\n'
-     '        if (!retval && image_exists(built)) built = false;\n'
+     '        int state = retval ? 0 : image_state();\n'
+     '        bool built = state == 1;\n'
      '        bool change = false;\n'
      '        if (!built && !no_retry_flag && output_has_str(out, "unknown flag: --retry")) {\n'
      '            fprintf(stderr, "this Podman has no build --retry; building without it\\n");\n'
@@ -99,7 +117,7 @@ REPLACEMENTS = (
      '            if (wait_to_build_again(failures)) continue;\n'
      '            return -1;\n'
      '        }\n'
-     '        if (!built && output_has_str(out, "Error")) {\n'
+     '        if (state == 0 || (!built && output_has_str(out, "Error"))) {\n'
      '            show_output(out, "build");\n'
      '            if (wait_to_build_again(failures)) continue;\n'
      '            return -1;\n'),
