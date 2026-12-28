@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::settings::Settings;
 use crate::status::AppCounts;
+use crate::store::{Lasting, Refusal};
 
 /// Job ids or pages in one submit, push or read step.
 pub const STEP_IDS: usize = 100;
@@ -52,6 +53,15 @@ pub struct Inventory {
     pending_workunits_by_app: Option<BTreeMap<String, i64>>,
     jobs: BTreeMap<String, Remote>,
     ocr_app_versions: Option<Versions>,
+    job_gates: Option<JobGates>,
+}
+
+/// How the BOINC host's checks before a workunit are set (docs/boinc/server/job-gate.md): `1`
+/// refuses, `preview` and `0` let the job through.
+#[derive(Clone, Debug, Deserialize)]
+struct JobGates {
+    untested_kinds: String,
+    pairings: String,
 }
 
 /// A job as the BOINC host's own journal has it.
@@ -63,6 +73,12 @@ struct Remote {
     spool_failed: bool,
     /// When the host's checks last refused the job a workunit. It stays `reserved`.
     refused_at: Option<String>,
+    /// Trying again won't change that, and why. An older image says neither.
+    #[serde(default)]
+    refused_lasting: bool,
+    refused_reason: Option<String>,
+    /// The reservation of the job that it refused.
+    refused_stamp: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -124,6 +140,23 @@ impl Inventory {
             .min(self.pending_workunits)
     }
 
+    /// The host's checks that would not refuse a bad job, or None when all of them do. A server
+    /// image that does not report its settings has none on.
+    pub fn gates_off(&self) -> Option<String> {
+        let Some(gates) = &self.job_gates else {
+            return Some("the inventory does not say how the host's job checks are set".into());
+        };
+        let off: Vec<String> = [
+            ("USNM_REFUSE_UNTESTED_KINDS", &gates.untested_kinds),
+            ("USNM_PAIRING_GATE", &gates.pairings),
+        ]
+        .into_iter()
+        .filter(|(_, mode)| *mode != "1")
+        .map(|(name, mode)| format!("{name} is {mode}"))
+        .collect();
+        (!off.is_empty()).then(|| off.join(", "))
+    }
+
     fn stage(&self, job: &str) -> Option<&str> {
         self.jobs.get(job).and_then(|r| r.stage.as_deref())
     }
@@ -158,10 +191,13 @@ impl Inventory {
         Some(served)
     }
 
-    /// Bundles pinned to a version the scheduler does not send would wait for ever.
+    /// Bundles pinned to a version the scheduler does not send would wait for ever. The tick only
+    /// logs an inventory without the versions; the worker does not submit on one.
     fn pinned(&self, pin: i64) -> anyhow::Result<()> {
         let Some(served) = self.served() else {
-            return Ok(());
+            return stop(format!(
+                "the inventory does not say whether BOINC sends bundle_app_version {pin}"
+            ));
         };
         if served
             .values()
@@ -200,12 +236,21 @@ pub struct Journal {
     held: Value,
     #[serde(default)]
     retry: Value,
+    /// Which reservation of the job this is. A page reserved again can get the same job id.
+    #[serde(default)]
+    stamp: Option<String>,
     pub job: Job,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Job {
     pub id: String,
+    #[serde(default)]
+    v: Value,
+    #[serde(default)]
+    retry_of: Value,
+    #[serde(default)]
+    attempt: Value,
     message: Message,
     #[serde(default)]
     engine: Engine,
@@ -216,6 +261,10 @@ struct Message {
     page: Option<String>,
     batch: Option<String>,
     reason: Option<String>,
+    #[serde(default)]
+    language: Value,
+    #[serde(default)]
+    queued_at: Value,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -245,6 +294,37 @@ impl Journal {
 
     fn is_retry(&self) -> bool {
         !self.retry.is_null()
+    }
+
+    /// Whether `stamp` is of another reservation of the job. Not when either has none.
+    fn other_than(&self, stamp: &str) -> bool {
+        !stamp.is_empty() && self.stamp.as_deref().is_some_and(|own| own != stamp)
+    }
+
+    /// The attempt of a reviewed retry. A first job has none.
+    fn attempt(&self) -> Option<i64> {
+        match &self.job.attempt {
+            Value::Null => Some(0),
+            attempt => attempt.as_i64(),
+        }
+    }
+
+    /// Whether this reviewed retry follows the failed job `parent`, as the tick's owned_records
+    /// checks it.
+    fn retries(&self, parent: &Journal) -> bool {
+        let (job, before) = (&self.job, parent.attempt());
+        let image = job.engine.image.as_deref().unwrap_or("");
+        parent.stage == "failed"
+            && self.retry.get("previous_job").and_then(Value::as_str) == Some(&parent.job.id)
+            && job.v.as_i64() == Some(2)
+            && job.retry_of.as_str() == Some(&parent.job.id)
+            && before.is_some()
+            && job.attempt.as_i64() == before.map(|n| n + 1)
+            && self.retry.get("previous_attempt").and_then(Value::as_i64) == before
+            && (self.retry.get("app_version_num").and_then(Value::as_i64)).is_some_and(|n| n > 0)
+            && job.message.language == parent.job.message.language
+            && job.message.reason == parent.job.message.reason
+            && image.strip_prefix("sha256:").is_some_and(hex64)
     }
 
     /// Kept unpublished by a held scope.
@@ -293,7 +373,37 @@ pub fn hex64(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The tick's state file, as far as a refill reads it.
+/// `/<path>/results/<path>` in letters that a step's variables may have.
+fn result_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+        && path[1..]
+            .find("/results/")
+            .is_some_and(|at| at > 0 && !path.ends_with("/results/"))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Superseded {
+    plan: String,
+    job: String,
+}
+
+/// An operator's retry of a failed first job with a longer deadline: the message it was queued
+/// again with.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct DeadlineRetry {
+    #[serde(default)]
+    page: Value,
+    #[serde(default)]
+    queued_at: Value,
+    #[serde(default)]
+    timeout_secs: Value,
+}
+
+/// The tick's state file, as far as a worker reads it.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct State {
     plan: Option<String>,
@@ -314,6 +424,16 @@ pub struct State {
     refill_worker_file: Option<String>,
     /// The last hand-over entry the tick took. It stays when the refill goes back to the tick.
     refill_worker_seq: Option<i64>,
+    /// The tick's `--collect-worker`. Absent while the tick collects by itself.
+    #[serde(default)]
+    collect_worker: bool,
+    /// Other plans' journals that the tick passes over, by page: reservations that those plans
+    /// gave up before they reached BOINC. The tick notes them for the collect worker.
+    #[serde(default)]
+    superseded_reservations: BTreeMap<String, Vec<Superseded>>,
+    /// Deadline retries by the failed job.
+    #[serde(default)]
+    deadline_retries: BTreeMap<String, DeadlineRetry>,
     /// See [`State::mark_elsewhere`].
     #[serde(skip)]
     elsewhere: BTreeSet<String>,
@@ -332,6 +452,14 @@ impl State {
             (Some(_), Some(_)) => stop("the last tick read another --refill-worker file"),
             _ => stop("no tick has run with --refill-worker yet"),
         }
+    }
+
+    /// An error while the tick still collects by itself.
+    pub fn collection_is_the_workers(&self) -> anyhow::Result<()> {
+        if self.collect_worker {
+            return Ok(());
+        }
+        stop("no tick has run with --collect-worker yet")
     }
 
     /// Notes the plan's reserved jobs whose held result a sibling plan has archived: the page is
@@ -356,6 +484,57 @@ impl State {
             })
             .map(|j| j.job.id.clone())
             .collect();
+    }
+
+    /// Forgets the reservations whose plan claimed the message again after the tick's look, and
+    /// those of plans whose state was not read. `handed_over` gives the claims that a plan's
+    /// refill worker made and its state lacks.
+    pub fn forget_reclaimed(
+        &mut self,
+        siblings: &[State],
+        handed_over: impl Fn(&State) -> anyhow::Result<Vec<Entry>>,
+    ) -> anyhow::Result<()> {
+        let plans: BTreeSet<&str> = self
+            .superseded_reservations
+            .values()
+            .flatten()
+            .map(|s| s.plan.as_str())
+            .collect();
+        let mut owners = BTreeMap::new();
+        for sibling in siblings {
+            if let Some(plan) = sibling.plan.as_deref().filter(|p| plans.contains(p)) {
+                owners.insert(plan.to_owned(), (sibling, handed_over(sibling)?));
+            }
+        }
+        for (page, all) in &mut self.superseded_reservations {
+            let message = self.claims.get(page).and_then(|c| c.get("message"));
+            let message = message.and_then(Value::as_str);
+            all.retain(|s| match (message, owners.get(&s.plan)) {
+                (Some(message), Some((owner, more))) => !owner.holds(page, message, more),
+                _ => false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether the plan has a live claim of the page's message (sibling_live_claims in the tick).
+    /// One that its refill worker made and released since still counts until the next tick.
+    fn holds(&self, page: &str, message: &str, handed_over: &[Entry]) -> bool {
+        let live = self.claims.get(page).is_some_and(|claim| {
+            claim.get("message").and_then(Value::as_str) == Some(message)
+                && claim.get("lease_lost").is_none()
+                && claim.get("release").and_then(Value::as_bool) != Some(true)
+        });
+        live || handed_over
+            .iter()
+            .any(|e| e.page == page && e.item.is_some() && e.message.as_deref() == Some(message))
+    }
+
+    /// The plan's refill hand-over file, the plan's name, and the last entry its tick took.
+    pub fn handover(&self) -> Option<(&Path, &str, i64)> {
+        let file = self.refill_worker_file.as_deref()?;
+        let plan = self.plan.as_deref()?;
+        Some((Path::new(file), plan, self.refill_worker_seq.unwrap_or(0)))
     }
 
     pub fn archived(&self) -> impl Iterator<Item = &String> {
@@ -385,6 +564,11 @@ pub struct Entry {
     #[serde(default)]
     pub release: bool,
     pub source_truncated: Option<String>,
+    /// `in-place:` and the directories' hash when the push may have left the scan where it was: the tick stages it if the
+    /// setting is gone or another by the time it exports the page itself. Left out otherwise, so a worker
+    /// that doesn't know the field can still read the entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_to: Option<String>,
 }
 
 impl Entry {
@@ -397,6 +581,7 @@ impl Entry {
             scan: None,
             release: false,
             source_truncated: None,
+            pushed_to: None,
         })
     }
 }
@@ -499,13 +684,15 @@ pub struct Claims {
 
 impl Claims {
     pub fn new(state: &State, archived: BTreeSet<String>) -> Self {
-        const SETTLED_BY_THE_TICK: [&str; 6] = [
+        const SETTLED_BY_THE_TICK: [&str; 7] = [
             "release",
             "source_truncated",
             "export_truncated",
             "cut_short",
             "retired",
             "supersedes",
+            // The hand-off claim file is a newer message's: no export until the held one is back.
+            "other_message",
         ];
         let pages = state
             .claims
@@ -553,6 +740,31 @@ impl Claims {
 
     pub fn get(&self, page: &str) -> Option<&Claim> {
         self.pages.get(page)
+    }
+}
+
+/// Pages that an export which ended well made no job for.
+#[derive(Debug, Default, PartialEq)]
+pub struct PassedOver {
+    /// Those without any plan's journal.
+    pub pages: Vec<String>,
+    /// Those whose journal is still `prepared`: the export reserves every one that it doesn't pass
+    /// over.
+    pub prepared: Vec<String>,
+}
+
+/// What the export of the pages `among` passed over, by the journals read after it.
+pub fn passed_over(journals: &Journals, among: &BTreeSet<String>) -> PassedOver {
+    let journaled: BTreeSet<&str> = journals.values().map(Journal::page).collect();
+    let prepared: BTreeSet<&str> = journals
+        .values()
+        .filter(|j| j.stage == "prepared")
+        .map(Journal::page)
+        .collect();
+    let of = |wanted: &dyn Fn(&str) -> bool| among.iter().filter(|p| wanted(p)).cloned().collect();
+    PassedOver {
+        pages: of(&|page| !journaled.contains(page)),
+        prepared: of(&|page| prepared.contains(page)),
     }
 }
 
@@ -619,6 +831,50 @@ impl View<'_> {
         self.refused_at(journal).is_some()
     }
 
+    /// The jobs that the host refuses for a reason that trying again can't change. Only those with a
+    /// journal of the plan are the plan's for certain: a journal can be archived before the host's.
+    pub fn lasting(&self, journals: &Journals) -> Lasting {
+        let mut lasting = Lasting::default();
+        for (job, remote) in &self.inventory.jobs {
+            let (true, Some(at)) = (remote.refused_lasting, &remote.refused_at) else {
+                continue;
+            };
+            let stamp = remote.refused_stamp.clone().unwrap_or_default();
+            lasting.reported.push((job.clone(), stamp.clone()));
+            if remote.spool_failed {
+                lasting.settled.push((job.clone(), stamp.clone()));
+            }
+            let journal = journals.get(job);
+            if journal.is_some_and(|j| self.own(j) && !j.is_retry() && !j.other_than(&stamp)) {
+                lasting.found.push(Refusal {
+                    job: job.clone(),
+                    at: at.clone(),
+                    stamp,
+                    reason: remote.refused_reason.clone().unwrap_or_default(),
+                });
+            }
+        }
+        lasting
+    }
+
+    /// The host settled the job as failed without a workunit, and the tick has not collected it.
+    fn settled_unsent(&self, job: &str) -> bool {
+        let remote = self.inventory.jobs.get(job);
+        remote.is_some_and(|r| r.stage.as_deref() == Some("reserved") && r.spool_failed)
+    }
+
+    /// The host settled an earlier reservation of the job, and its entry is still there. That
+    /// result is not this journal's: the job waits until the archive removes the entry.
+    fn settled_before(&self, journal: &Journal) -> bool {
+        let id = &journal.job.id;
+        let stamp = self
+            .inventory
+            .jobs
+            .get(id)
+            .and_then(|r| r.refused_stamp.as_deref());
+        self.settled_unsent(id) && stamp.is_some_and(|s| journal.other_than(s))
+    }
+
     /// The BOINC host failed the job's bundle before any of it was submitted.
     pub fn never_submitted(&self, journal: &Journal) -> bool {
         journal.stage == "reserved"
@@ -653,6 +909,137 @@ impl View<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the tick's last look found this journal of another plan to be a reservation that
+    /// was given up, and it still looks like one.
+    fn superseded(&self, journal: &Journal) -> bool {
+        let noted = self.state.superseded_reservations.get(journal.page());
+        journal.stage == "reserved"
+            && !self.inventory.jobs.contains_key(&journal.job.id)
+            && noted.is_some_and(|all| {
+                all.iter().any(|s| {
+                    s.job == journal.job.id && Some(s.plan.as_str()) == journal.plan.as_deref()
+                })
+            })
+    }
+
+    /// Whether the journal is of the allocation that the tick's state has for its page. A page
+    /// that only the refill worker's hand-over names so far waits for the next tick. A reviewed
+    /// retry may have another image.
+    fn allocated(&self, journal: &Journal) -> bool {
+        let claim = self.state.claims.get(journal.page());
+        let batch = claim.and_then(|c| c.get("batch")).and_then(Value::as_str);
+        let image = self.settings.controller.image.as_str();
+        batch.is_some()
+            && batch == journal.job.message.batch.as_deref()
+            && (journal.is_retry() || journal.job.engine.image.as_deref() == Some(image))
+    }
+
+    /// The last of a page's first jobs, when each after the first is the deadline retry of the
+    /// one before (deadline_retried in the tick). None when they are not one such chain.
+    fn last_root<'j>(&self, roots: &[&'j Journal]) -> Option<&'j Journal> {
+        if let [only] = roots {
+            return Some(only);
+        }
+        let mut after: BTreeMap<&str, &Journal> = BTreeMap::new();
+        for root in roots {
+            let id = root.job.id.as_str();
+            let Some(entry) = self.state.deadline_retries.get(id) else {
+                continue;
+            };
+            let (queued_at, timeout) = (entry.queued_at.as_str(), entry.timeout_secs.as_i64());
+            let named = queued_at.is_some() && timeout.is_some();
+            let mut followers = roots.iter().copied().filter(|j| {
+                named
+                    && j.job.id != id
+                    && j.job.message.queued_at.as_str() == queued_at
+                    && j.job.engine.timeout_secs == timeout
+            });
+            let follower = followers.next();
+            if entry.page.as_str() != Some(root.page())
+                || root.stage != "failed"
+                || followers.next().is_some()
+            {
+                return None;
+            }
+            after.extend(follower.map(|j| (id, j)));
+        }
+        let follows = |root: &Journal| after.values().any(|j| j.job.id == root.job.id);
+        let mut starts = roots.iter().copied().filter(|root| !follows(root));
+        let mut last = starts.next()?;
+        if starts.next().is_some() {
+            return None;
+        }
+        let mut seen = BTreeSet::from([last.job.id.as_str()]);
+        while let Some(next) = after.get(last.job.id.as_str()) {
+            if !seen.insert(next.job.id.as_str()) {
+                return None;
+            }
+            last = next;
+        }
+        (seen.len() == roots.len()).then_some(last)
+    }
+
+    /// A page's current job among the plan's own journals of it: its first job, or the last
+    /// reviewed retry of it (owned_records in the tick). None where the tick would stop.
+    fn current<'j>(&self, history: &[&'j Journal]) -> Option<&'j Journal> {
+        if !history.iter().all(|j| self.allocated(j)) {
+            return None;
+        }
+        let (mut retries, roots): (Vec<&Journal>, Vec<&Journal>) =
+            history.iter().copied().partition(|j| j.is_retry());
+        let mut current = self.last_root(&roots)?;
+        while !retries.is_empty() {
+            let of_current = |j: &&Journal| {
+                j.retry.get("previous_job").and_then(Value::as_str) == Some(&current.job.id)
+            };
+            let (children, others): (Vec<&Journal>, Vec<&Journal>) =
+                retries.into_iter().partition(of_current);
+            let [child] = children[..] else {
+                return None;
+            };
+            if !child.retries(current) {
+                return None;
+            }
+            (current, retries) = (child, others);
+        }
+        Some(current)
+    }
+
+    /// The plan's jobs with a result on the BOINC host, and where it is there, in job id order.
+    /// As the tick, this leaves a page alone that has another plan's journal too, and a job that
+    /// is still being submitted. Where the tick would stop, because a journal is not of the
+    /// page's allocation or its jobs are not one chain of retries, it leaves the page as well.
+    pub fn to_collect(&self, journals: &Journals) -> anyhow::Result<Vec<(String, String)>> {
+        let others: BTreeSet<&str> = journals
+            .values()
+            .filter(|j| !self.own(j) && !self.superseded(j))
+            .map(Journal::page)
+            .collect();
+        let mut pages: BTreeMap<&str, Vec<&Journal>> = BTreeMap::new();
+        for journal in journals.values() {
+            if self.own(journal) && !others.contains(journal.page()) {
+                pages.entry(journal.page()).or_default().push(journal);
+            }
+        }
+        let mut found = Vec::new();
+        for journal in pages.values().filter_map(|history| self.current(history)) {
+            let id = &journal.job.id;
+            if self.settled(journal)
+                || !self.inventory.spooled(id)
+                || self.inventory.stage(id) == Some("submitting")
+                || self.settled_before(journal)
+            {
+                continue;
+            }
+            let spool = self.inventory.jobs.get(id).and_then(|r| r.spool.as_ref());
+            let spool = spool.and_then(Value::as_str).unwrap_or("");
+            ensure!(result_path(spool), "invalid assimilator spool of job {id}");
+            found.push((id.clone(), spool.to_owned()));
+        }
+        found.sort();
+        Ok(found)
     }
 
     /// Whether BOINC has the job, or took it before.
@@ -834,6 +1221,7 @@ impl View<'_> {
                 journal.stage == "reserved"
                     && among.is_none_or(|pages| pages.contains(*page))
                     && !self.sent(journals, &journal.job.id)
+                    && !self.settled_unsent(&journal.job.id)
                     && !self.settled(journal)
                     && !others.contains(page)
                     && claims.get(page).is_some_and(|c| c.usable(now))
@@ -876,7 +1264,8 @@ impl View<'_> {
                 );
             }
         }
-        if units.iter().any(|unit| unit.len() > 1) {
+        // A plan that sends bundles pins its pages alone too.
+        if !units.is_empty() && c.sends_bundles() {
             let pin = c.bundle_app_version.context("no bundle_app_version")?;
             self.inventory.pinned(pin)?;
         }
@@ -976,6 +1365,9 @@ pub fn exports(
                 vars.push(("HANDOFF_BATCH", pages[0].batch.clone()));
             }
             vars.push(("HANDOFF_CLAIMS", "1".into()));
+            if !c.scan_in_place.is_empty() {
+                vars.push(("HANDOFF_SCANS_IN_PLACE", "1".into()));
+            }
             if let Some(secs) = c.page_deadline_secs {
                 vars.push(("HANDOFF_TIMEOUT_SECS", secs.to_string()));
             }
@@ -1260,6 +1652,74 @@ mod tests {
         let ids: Vec<_> = jobs.iter().map(|j| j.job.id.clone()).collect();
         assert_eq!(ids, [id(3), id(2), id(1)]);
         assert!(!view.refused(jobs[0]) && view.refused(jobs[1]));
+        // An older image does not say which refusals last.
+        assert_eq!(view.lasting(&journals), Lasting::default());
+    }
+
+    #[test]
+    fn a_job_refused_for_good_is_told_from_the_others() {
+        let s = settings(&config(), "").unwrap();
+        let claims: serde_json::Map<String, Value> = (1..=3)
+            .map(|n| (page(n), json!({"batch": "dlc_a", "scan_base": "keep/x"})))
+            .collect();
+        let state = json!({"plan": "plan-1", "claims": claims}).to_string();
+        let state = State::parse(&state).unwrap();
+        let lasting = |more: Value| {
+            let mut remote = json!({"stage": "reserved", "refused_at": "2026-12-25T01:00:00Z",
+                "refused_lasting": true, "refused_reason": "worker 9 is unknown",
+                "refused_stamp": "s1"});
+            let more = more.as_object().unwrap().clone();
+            remote.as_object_mut().unwrap().extend(more);
+            remote
+        };
+        let i = inventory(json!({"jobs": {
+            id(1): lasting(json!({})),
+            id(2): lasting(json!({"spool": "/project/x/results/0", "spool_failed": true})),
+            id(3): lasting(json!({"refused_lasting": false}))}}));
+        let view = View {
+            settings: &s,
+            inventory: &i,
+            state: &state,
+        };
+        let mut journals: Journals = (1..=3)
+            .map(|n| journal(n, "plan-1", "reserved", json!({})))
+            .collect();
+        let lasting = view.lasting(&journals);
+        let jobs: Vec<_> = lasting.found.iter().map(|r| r.job.clone()).collect();
+        let of = |n| (id(n), "s1".to_owned());
+        assert_eq!((jobs, &lasting.settled), (vec![id(1), id(2)], &vec![of(2)]));
+        assert_eq!(lasting.found[0].reason, "worker 9 is unknown");
+        assert_eq!(lasting.found[0].stamp, "s1");
+        // The host has settled job 2 as failed: the tick collects it, and it is not sent again.
+        let mut claims = Claims::default();
+        for n in 1..=3 {
+            claims.apply(&Entry::claimed(item(n, n)).unwrap()).unwrap();
+        }
+        let jobs = view.unsent(&journals, &claims, 0.0, None).unwrap();
+        assert!(jobs.len() == 2 && jobs.iter().all(|j| j.job.id != id(2)));
+        // The journal is of a later reservation of job 2 than the one that the host settled: that
+        // refusal is not its own, and it is neither collected nor sent while the entry is there.
+        for (stamp, own) in [("s1", true), ("s2", false)] {
+            journals.insert(
+                id(2),
+                journal(2, "plan-1", "reserved", json!({"stamp": stamp})).1,
+            );
+            let found = view.lasting(&journals).found;
+            assert_eq!(found.iter().any(|r| r.job == id(2)), own);
+            let spools = view.to_collect(&journals).unwrap();
+            assert_eq!(spools.iter().any(|(job, _)| *job == id(2)), own);
+            let jobs = view.unsent(&journals, &claims, 0.0, None).unwrap();
+            assert!(jobs.iter().all(|j| j.job.id != id(2)));
+        }
+        // Another plan's jobs are not this worker's. One without a journal may be: its journal was
+        // archived, and the host still reports it, so its row in the ledger stays.
+        journals = [journal(1, "plan-2", "reserved", json!({}))].into();
+        let left = Lasting {
+            found: vec![],
+            ..lasting
+        };
+        assert_eq!(left.reported, [of(1), of(2)]);
+        assert_eq!(view.lasting(&journals), left);
     }
 
     #[test]
@@ -1358,6 +1818,260 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_page_of_the_plan_is_collected_once() {
+        let s = settings(&config(), "").unwrap();
+        let spool = "/project/usnmocr/results/batch1";
+        let done = json!({"stage": "submitted", "spool": spool});
+        let i = inventory(json!({"jobs": {
+            id(1): done, id(2): done, id(3): done, id(4): done, id(5): done, id(6): done,
+            id(7): {"stage": "submitting", "spool": spool}, id(8): {"stage": "submitted", "spool": null},
+            id(9): {"stage": "failed", "spool": spool}, id(11): done}}));
+        let mut journals: Journals = [
+            journal(1, "plan-1", "reserved", json!({})),
+            journal(2, "plan-1", "published", json!({})),
+            journal(3, "plan-1", "failed", json!({})),
+            journal(4, "plan-1", "reserved", json!({"held": {"scope": "x"}})),
+            journal(5, "plan-2", "reserved", json!({})),
+            journal(6, "plan-1", "reserved", json!({})),
+            journal(7, "plan-1", "reserved", json!({})),
+            journal(8, "plan-1", "reserved", json!({})),
+            journal(9, "plan-1", "submitted", json!({})),
+            journal(11, "plan-1", "reserved", json!({})),
+        ]
+        .into();
+        // Another plan has a journal of page 6 too.
+        let (other, mut twin) = journal(10, "plan-2", "published", json!({}));
+        twin.job.message.page = Some(page(6));
+        journals.insert(other, twin);
+        let claims: serde_json::Map<String, Value> = (1..=11)
+            .map(|n| (page(n), json!({"batch": "dlc_a", "scan_base": "keep/x"})))
+            .collect();
+        let state = json!({"plan": "plan-1", "claims": claims, "archived_runs": {id(11): "batch"}});
+        let state = State::parse(&state.to_string()).unwrap();
+        let found = |inventory: &Inventory| {
+            let view = View {
+                settings: &s,
+                inventory,
+                state: &state,
+            };
+            view.to_collect(&journals)
+        };
+        let expected = [1, 9].map(|n| (id(n), spool.to_owned()));
+        assert_eq!(found(&i).unwrap(), expected);
+        for odd in [
+            "/a/../results/b",
+            "/results/b",
+            "a/results/b",
+            "/a/results/",
+            "/a b/results/c",
+            "/a/b",
+        ] {
+            let i = inventory(json!({"jobs": {id(1): {"stage": "submitted", "spool": odd}}}));
+            assert!(found(&i).is_err(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_page_is_collected_as_the_tick_allocated_it() {
+        let s = settings(&config(), "").unwrap();
+        let spool = "/project/usnmocr/results/batch1";
+        let done = json!({"stage": "submitted", "spool": spool});
+        let claim = json!({"batch": "dlc_a", "scan_base": "keep/x"});
+        let found = |journals: &Journals, more: Value, jobs: Value| {
+            let mut state = json!({"plan": "plan-1", "claims": {page(1): claim}});
+            let more = more.as_object().unwrap().clone();
+            state.as_object_mut().unwrap().extend(more);
+            let view = View {
+                settings: &s,
+                inventory: &inventory(json!({"jobs": jobs})),
+                state: &State::parse(&state.to_string()).unwrap(),
+            };
+            let found = view.to_collect(journals).unwrap();
+            found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        let of_page_1 = |n: u32, plan: &str, stage: &str, more: Value| {
+            let (id, mut journal) = journal(n, plan, stage, more);
+            journal.job.message.page = Some(page(1));
+            (id, journal)
+        };
+        let own = journal(1, "plan-1", "reserved", json!({}));
+        let jobs = json!({id(1): done, id(2): done});
+        let alone: Journals = [own.clone()].into();
+        assert_eq!(found(&alone, json!({}), jobs.clone()), [id(1)]);
+        // Not in the state yet, or of another batch or image.
+        assert!(found(&alone, json!({"claims": {}}), jobs.clone()).is_empty());
+        let other = json!({"claims": {page(1): {"batch": "dlc_b", "scan_base": "keep/x"}}});
+        assert!(found(&alone, other, jobs.clone()).is_empty());
+        let mut odd = own.clone();
+        odd.1.job.engine.image = Some("sha256:other".into());
+        assert!(found(&[odd].into(), json!({}), jobs.clone()).is_empty());
+        // Two first jobs of one page are for an operator, also when the older one failed.
+        let second = of_page_1(2, "plan-1", "reserved", json!({}));
+        let mut failed = own.clone();
+        failed.1.stage = "failed".into();
+        for first in [&own, &failed] {
+            let two = [first.clone(), second.clone()].into();
+            assert!(found(&two, json!({}), jobs.clone()).is_empty());
+        }
+        // Another plan's reservation that the tick passes over, while it is still only that.
+        let both: Journals = [own.clone(), of_page_1(3, "plan-2", "reserved", json!({}))].into();
+        let noted = |plan: &str, n: u32| json!({"superseded_reservations": {page(1): [{"plan": plan, "job": id(n)}]}});
+        assert_eq!(found(&both, noted("plan-2", 3), jobs.clone()), [id(1)]);
+        for more in [json!({}), noted("plan-3", 3), noted("plan-2", 4)] {
+            assert!(found(&both, more, jobs.clone()).is_empty());
+        }
+        let sent = json!({id(1): done, id(3): {"stage": "submitted"}});
+        assert!(found(&both, noted("plan-2", 3), sent).is_empty());
+        let mut published = both.clone();
+        published.get_mut(&id(3)).unwrap().stage = "published".into();
+        assert!(found(&published, noted("plan-2", 3), jobs).is_empty());
+    }
+
+    #[test]
+    fn a_reservation_claimed_again_is_not_passed_over() {
+        let (held, other) = ("a".repeat(64), "b".repeat(64));
+        let left = |sibling: Value, more: &[Entry]| {
+            let mut own = State::parse(
+                &json!({"plan": "plan-1", "claims": {page(1): {"message": held}},
+                    "superseded_reservations": {page(1): [{"plan": "plan-2", "job": id(3)}]}})
+                .to_string(),
+            )
+            .unwrap();
+            let sibling = State::parse(&sibling.to_string()).unwrap();
+            own.forget_reclaimed(&[sibling], |_| Ok(more.to_vec()))
+                .unwrap();
+            own.superseded_reservations[&page(1)].len()
+        };
+        let state = |claim: Value| json!({"plan": "plan-2", "claims": {page(1): claim}});
+        assert_eq!(left(json!({"plan": "plan-2"}), &[]), 1);
+        assert_eq!(left(state(json!({"message": other})), &[]), 1);
+        for gone in [json!({"lease_lost": "x"}), json!({"release": true})] {
+            let mut claim = gone;
+            claim["message"] = json!(held);
+            assert_eq!(left(state(claim), &[]), 1);
+        }
+        assert_eq!(left(state(json!({"message": held})), &[]), 0);
+        // Nothing is known of a plan whose state was not read.
+        assert_eq!(left(json!({"plan": "plan-3"}), &[]), 0);
+        // Its refill worker has it, and its tick has not run since.
+        let entry = |message: &String, item: Option<Value>| Entry {
+            page: page(1),
+            message: Some(message.clone()),
+            item,
+            scan: None,
+            release: false,
+            source_truncated: None,
+            pushed_to: None,
+        };
+        let lost = state(json!({"message": held, "lease_lost": "x"}));
+        assert_eq!(left(lost.clone(), &[entry(&held, Some(json!({})))]), 0);
+        assert_eq!(left(lost.clone(), &[entry(&other, Some(json!({})))]), 1);
+        assert_eq!(left(lost, &[entry(&held, None)]), 1);
+    }
+
+    #[test]
+    fn only_a_chain_of_retries_is_collected() {
+        let s = settings(&config(), "").unwrap();
+        let spool = "/project/usnmocr/results/batch1";
+        let jobs: serde_json::Map<String, Value> = (1..=4)
+            .map(|n| (id(n), json!({"stage": "submitted", "spool": spool})))
+            .collect();
+        let i = inventory(json!({ "jobs": jobs }));
+        let found = |journals: &[&Journal], deadline_retries: Value| {
+            let state = json!({"plan": "plan-1", "deadline_retries": deadline_retries,
+                "claims": {page(1): {"batch": "dlc_a", "scan_base": "keep/x"}}});
+            let view = View {
+                settings: &s,
+                inventory: &i,
+                state: &State::parse(&state.to_string()).unwrap(),
+            };
+            let all = journals.iter().map(|j| (j.job.id.clone(), (*j).clone()));
+            let found = view.to_collect(&all.collect()).unwrap();
+            found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        let of_page_1 = |n: u32, stage: &str, queued_at: &str, more: Value| {
+            let mut journal = journal(n, "plan-1", stage, more).1;
+            journal.job.message.page = Some(page(1));
+            journal.job.message.queued_at = queued_at.into();
+            journal
+        };
+        let none = json!({});
+
+        // Reviewed retries.
+        let retry = |n: u32, stage: &str, of: u32, attempt: i64| {
+            let retry = json!({"retry": {"previous_job": id(of), "app_version_num": 7,
+                "previous_attempt": attempt - 1}});
+            let mut journal = of_page_1(n, stage, "a", retry);
+            journal.job.v = 2.into();
+            journal.job.retry_of = id(of).into();
+            journal.job.attempt = attempt.into();
+            journal.job.engine.image = Some(format!("sha256:{}", id(9)));
+            journal
+        };
+        let failed = of_page_1(1, "failed", "a", json!({}));
+        let (once, twice) = (retry(2, "failed", 1, 1), retry(3, "reserved", 2, 2));
+        let first = retry(2, "reserved", 1, 1);
+        assert_eq!(found(&[&failed, &first], none.clone()), [id(2)]);
+        assert_eq!(found(&[&failed, &once, &twice], none.clone()), [id(3)]);
+        // Branching, of a job that is not there, or of one that did not fail.
+        let branch = retry(4, "reserved", 1, 1);
+        assert!(found(&[&failed, &once, &twice, &branch], none.clone()).is_empty());
+        assert!(found(&[&failed, &twice], none.clone()).is_empty());
+        assert!(found(&[&twice], none.clone()).is_empty());
+        let going = of_page_1(1, "submitted", "a", json!({}));
+        assert!(found(&[&going, &first], none.clone()).is_empty());
+        let odd: [fn(&mut Journal); 9] = [
+            |j| j.job.v = 1.into(),
+            |j| j.job.retry_of = Value::Null,
+            |j| j.job.attempt = 2.into(),
+            |j| j.job.message.reason = Some("gold".into()),
+            |j| j.job.message.language = "deu".into(),
+            |j| j.job.message.batch = Some("dlc_b".into()),
+            |j| j.job.engine.image = Some("latest".into()),
+            |j| j.retry["previous_attempt"] = 1.into(),
+            |j| j.retry["app_version_num"] = 0.into(),
+        ];
+        for (n, change) in odd.into_iter().enumerate() {
+            let mut first = first.clone();
+            change(&mut first);
+            assert!(found(&[&failed, &first], none.clone()).is_empty(), "{n}");
+        }
+
+        // Deadline retries: first jobs that the tick's state binds.
+        let bound =
+            |queued_at: &str| json!({"page": page(1), "queued_at": queued_at, "timeout_secs": 60});
+        let second = of_page_1(2, "reserved", "b", json!({}));
+        let both = [&failed, &second];
+        assert_eq!(found(&both, json!({id(1): bound("b")})), [id(2)]);
+        assert!(found(&both, none.clone()).is_empty());
+        assert!(found(&both, json!({id(1): bound("c")})).is_empty());
+        for (key, other) in [("page", json!(page(2))), ("timeout_secs", json!(61))] {
+            let mut entry = bound("b");
+            entry[key] = other;
+            assert!(found(&both, json!({id(1): entry})).is_empty(), "{key}");
+        }
+        assert!(found(&[&going, &second], json!({id(1): bound("b")})).is_empty());
+        let mut old = failed.clone();
+        old.job.engine.image = Some(format!("sha256:{}", id(9)));
+        assert!(found(&[&old, &second], json!({id(1): bound("b")})).is_empty());
+        let failed_too = of_page_1(2, "failed", "b", json!({}));
+        let third = of_page_1(3, "reserved", "c", json!({}));
+        let three = [&failed, &failed_too, &third];
+        let chain = json!({id(1): bound("b"), id(2): bound("c")});
+        assert_eq!(found(&three, chain), [id(3)]);
+        assert!(found(&three, json!({id(1): bound("b")})).is_empty());
+        // Two jobs of the newer message, and jobs that name each other.
+        let twin = of_page_1(3, "reserved", "b", json!({}));
+        assert!(found(&[&failed, &second, &twin], json!({id(1): bound("b")})).is_empty());
+        let circle = json!({id(1): bound("b"), id(2): bound("a")});
+        assert!(found(&[&failed, &failed_too], circle).is_empty());
+        // A reviewed retry of the last one.
+        let retried = retry(4, "reserved", 2, 1);
+        let all = [&failed, &failed_too, &retried];
+        assert_eq!(found(&all, json!({id(1): bound("b")})), [id(4)]);
+    }
+
+    #[test]
     fn an_uncertain_submit_or_a_mismatch_stops_the_refill() {
         let s = settings(&config(), "").unwrap();
         let state = State::default();
@@ -1402,6 +2116,7 @@ mod tests {
                 page(6): {"batch": "dlc_a", "scan_base": "keep/6", "message": id(6), "lease_until": 1000},
                 page(7): {"batch": "dlc_a", "scan_base": "keep/7", "message": id(7), "release": true},
                 page(8): {"batch": "dlc_a", "scan_base": "keep/8", "message": id(8)},
+                page(14): {"batch": "dlc_a", "scan_base": "keep/14", "message": id(14), "other_message": true},
             }})
             .to_string(),
         )
@@ -1480,6 +2195,21 @@ mod tests {
     }
 
     #[test]
+    fn only_checks_that_refuse_count_as_on() {
+        let off = |kinds: &str, pairings: &str| {
+            let gates = json!({"untested_kinds": kinds, "pairings": pairings});
+            inventory(json!({"job_gates": gates})).gates_off()
+        };
+        assert_eq!(off("1", "1"), None);
+        assert_eq!(
+            off("preview", "1").unwrap(),
+            "USNM_REFUSE_UNTESTED_KINDS is preview"
+        );
+        assert_eq!(off("1", "0").unwrap(), "USNM_PAIRING_GATE is 0");
+        assert!(inventory(json!({})).gates_off().is_some());
+    }
+
+    #[test]
     fn units_hold_one_queue_and_deadline_and_no_step_splits_one() {
         let s = settings(&config(), "").unwrap();
         let state = State::default();
@@ -1514,7 +2244,22 @@ mod tests {
             }
             .units(&jobs)
             .is_err());
+            // A page alone is pinned like the bundles, so its version is checked as well.
+            let alone = View {
+                inventory: &i,
+                ..view
+            };
+            assert!(alone.units(&jobs[..1]).is_err());
+            assert!(alone.units(&[]).unwrap().is_empty());
         }
+
+        // Nothing is submitted on a pin that could not be checked.
+        let i = inventory(json!({}));
+        let unknown = View {
+            inventory: &i,
+            ..view
+        };
+        assert!(unknown.units(&jobs).is_err());
 
         let units: Vec<Vec<String>> = (0..7).map(|n| vec![id(n); 32]).collect();
         let sizes: Vec<usize> = steps(&units).iter().map(Vec::len).collect();
@@ -1555,5 +2300,50 @@ mod tests {
         let s = settings(&config(), "").unwrap();
         let many: Vec<Ready> = (0..45).map(|n| ready(n, &format!("dlc_b{n}"))).collect();
         assert_eq!(exports(&s, &journals, &many).len(), 3);
+    }
+
+    #[test]
+    fn an_export_reads_scans_in_place_only_when_the_plan_says_so() {
+        let ready = [Ready {
+            page: page(1),
+            batch: "dlc_a".into(),
+            scan: "keep/1.jp2".into(),
+            counted: false,
+        }];
+        let mut c = config();
+        for (roots, set) in [(json!(null), false), (json!(["/scans"]), true)] {
+            if set {
+                c["scan_in_place"] = roots;
+            }
+            let s = settings(&c, "").unwrap();
+            let vars = exports(&s, &Journals::new(), &ready);
+            let var = ("HANDOFF_SCANS_IN_PLACE", "1".to_string());
+            assert_eq!(vars[0].contains(&var), set);
+            assert_eq!(s.controller.pushed_to().is_some(), set);
+        }
+        let many: Vec<String> = (0..9).map(|n| format!("/scans-{n}")).collect();
+        for bad in [
+            json!([]),
+            json!(many),
+            json!(["scans"]),
+            json!(["/"]),
+            json!(["/a/../b"]),
+            json!(["/a b"]),
+            json!("/scans"),
+        ] {
+            c["scan_in_place"] = bad;
+            assert!(settings(&c, "").is_err(), "{}", c["scan_in_place"]);
+        }
+        c["scan_in_place"] = json!(many[..8]);
+        assert!(settings(&c, "").is_ok());
+        c["scan_stage"] = json!(null);
+        assert!(settings(&c, "").is_err());
+        // An entry names the place only then, so a worker without the field reads the others.
+        let mut entry = Entry::claimed(item(1, 1)).unwrap();
+        assert!(!serde_json::to_string(&entry).unwrap().contains("pushed_to"));
+        entry.pushed_to = Some("in-place:0a1b2c3d".into());
+        let line = serde_json::to_value(&entry).unwrap();
+        assert_eq!(line["pushed_to"], "in-place:0a1b2c3d");
+        assert_eq!(serde_json::from_value::<Entry>(line).unwrap(), entry);
     }
 }

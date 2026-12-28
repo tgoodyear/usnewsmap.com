@@ -1,0 +1,15 @@
+# Delete the staged scans no job needs any more, apart from the controller's rounds. The walk
+# reads the times of every staged file, which took 5 to 8 minutes of one round an hour while a
+# push did it. It holds the stage's lock for one batch or line-box page at a time, so a push that runs
+# meanwhile waits for one directory at most. Without this timer a push prunes once in 6 hours.
+# /etc/usnm/stage-scans-prune.env sets USNM_SCAN_STAGE, the plans' `scan_stage`.
+[Unit]
+Description=Prune the BOINC hand-off's staged scans
+ConditionPathExists=/etc/usnm/stage-scans-prune.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/usnm/stage-scans-prune.env
+ExecStart=/usr/bin/python3 /opt/usnm/scripts/ocr-node/stage_scans.py --stage ${USNM_SCAN_STAGE} --prune-only
+TimeoutStartSec=55min
+Nice=10

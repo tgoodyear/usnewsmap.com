@@ -12,6 +12,7 @@ steps. The clock is this host's, so controller and host clock skew cannot shorte
     handoff_lock.py --root DIR release --holder ID --generation N [--clean]
     handoff_lock.py --root DIR fence   --holder ID --generation N
     handoff_lock.py --root DIR status
+    handoff_lock.py --root DIR archive-free
 """
 
 import argparse
@@ -303,6 +304,18 @@ def fence(root, holder, generation, plan=None):
         check(read(root, plan), holder, generation, at, allow_expired=False)
 
 
+def archive_free(root):
+    """Raises when a history archive (HandoffSSH.acquire's holder names) has the hand-off's lock or
+    a plan's. An operator's retry reads the files an archive takes out and writes others beside
+    them, so it doesn't start in between (#2725). A controller's tick doesn't stop it."""
+    at = now()
+    for path in [root / RECORD, *sorted(root.glob("scheduler/plans/*/controller.lock.json"))]:
+        plan = None if path == root / RECORD else path.parent.name
+        record = read(root, plan)
+        if record is not None and record["holder"].startswith("archive-") and not expired(record, at):
+            raise LockError(f"a history archive is running: {describe(record, at)}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, required=True)
@@ -324,6 +337,7 @@ def main(argv=None):
         if name in ("acquire", "renew"):
             one.add_argument("--ttl", type=int, default=DEFAULT_TTL)
     sub.add_parser("status")
+    sub.add_parser("archive-free", help="fail while a history archive holds a lock")
     one = sub.add_parser("note-holder", help="record who holds a host lock (onprem-step.sh)")
     one.add_argument("--lock-dir", type=Path, required=True)
     one.add_argument("--lock", required=True)
@@ -355,7 +369,7 @@ def main(argv=None):
             raise LockError("hand-off root is not a directory")
         if args.plan is not None and not PLAN.fullmatch(args.plan):
             raise LockError("invalid plan")
-        if args.command != "status" and not HOLDER.fullmatch(args.holder):
+        if args.command not in ("status", "archive-free") and not HOLDER.fullmatch(args.holder):
             raise LockError("invalid holder")
         if args.command == "acquire" and not HOST.fullmatch(args.host):
             raise LockError("invalid host")
@@ -371,6 +385,9 @@ def main(argv=None):
         elif args.command == "fence":
             fence(args.root, args.holder, args.generation, args.plan)
             result = {"fenced": "ok"}
+        elif args.command == "archive-free":
+            archive_free(args.root)
+            result = {"archive": "none"}
         else:
             record = read(args.root, args.plan)
             at = now()

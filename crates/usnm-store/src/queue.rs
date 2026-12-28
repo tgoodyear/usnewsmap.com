@@ -65,6 +65,17 @@ pub struct ExtendRefused(pub String);
 pub trait Queue: Send + Sync + std::fmt::Debug {
     /// Take one message, hiding it for `visibility`.
     async fn receive(&self, queue: &str, visibility: Duration) -> anyhow::Result<Option<Received>>;
+    /// Take up to `n` messages in queue order, each hidden for `visibility`. Fewer, even one,
+    /// doesn't mean the queue has no more; none does. By default one message at a time.
+    async fn receive_many(
+        &self,
+        queue: &str,
+        visibility: Duration,
+        n: u32,
+    ) -> anyhow::Result<Vec<Received>> {
+        ensure!(n > 0, "receive at least one message");
+        Ok(self.receive(queue, visibility).await?.into_iter().collect())
+    }
     /// Delete a held message. Fails with [`LeaseLost`] if it isn't held.
     async fn delete(&self, msg: &Received) -> anyhow::Result<()>;
     /// Add a message that never expires.

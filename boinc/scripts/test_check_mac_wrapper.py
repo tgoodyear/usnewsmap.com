@@ -36,7 +36,7 @@ class CheckMacWrapper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             wrapper = root / "wrapper"
-            wrapper.write_bytes(b"\xcf\xfa\xed\xfe" + struct.pack("<I", module.CPU["arm64-apple-darwin"]) + b"payload")
+            wrapper.write_bytes(b"\xcf\xfa\xed\xfe" + struct.pack("<I", module.CPU["arm64-apple-darwin"]) + module.PATCH_MARK)
             digest = hashlib.sha256(wrapper.read_bytes()).hexdigest()
             pin = root / "BOINC_COMMIT"
             repo = Path(__file__).resolve().parents[2]
@@ -44,6 +44,10 @@ class CheckMacWrapper(unittest.TestCase):
                                 (repo / "boinc/images/base/Containerfile").read_text().splitlines()
                                 if l.startswith("ARG BOINC_COMMIT=")))
             module.check(wrapper, "arm64-apple-darwin", digest, pin)
+            stock = root / "stock"
+            stock.write_bytes(wrapper.read_bytes().replace(module.PATCH_MARK, b""))
+            with self.assertRaisesRegex(ValueError, "without boinc/scripts/patch-wrapper-temporary-exit.py"):
+                module.check(stock, "arm64-apple-darwin", hashlib.sha256(stock.read_bytes()).hexdigest(), pin)
             with self.assertRaisesRegex(ValueError, "architecture"):
                 module.check(wrapper, "x86_64-apple-darwin", digest, pin)
             with self.assertRaisesRegex(ValueError, "SHA-256"):
@@ -55,10 +59,25 @@ class CheckMacWrapper(unittest.TestCase):
     def test_universal_and_truncated_headers(self):
         cpu = list(module.CPU.values())
         data = b"\xca\xfe\xba\xbe" + struct.pack(">I", 2)
-        data += b"".join(struct.pack(">IIIII", c, 0, 48, 1, 0) for c in cpu)
-        self.assertEqual(module.architectures(data), set(cpu))
+        data += b"".join(struct.pack(">IIIII", c, 0, 48 + i, 1, 0) for i, c in enumerate(cpu))
+        self.assertEqual(module.architectures(data + b"ab"), {cpu[0]: b"a", cpu[1]: b"b"})
+        with self.assertRaisesRegex(ValueError, "slice"):
+            module.architectures(data + b"a")
         with self.assertRaisesRegex(ValueError, "header"):
             module.architectures(data[:-1])
+        wide = b"\xca\xfe\xba\xbf" + struct.pack(">I", 1) + struct.pack(">IIQQII", cpu[0], 0, 40, 1, 0, 0)
+        self.assertEqual(module.architectures(wide + b"a"), {cpu[0]: b"a"})
+
+    def test_a_patched_slice_does_not_vouch_for_the_other_architecture(self):
+        with tempfile.TemporaryDirectory() as d:
+            wrapper = Path(d) / "wrapper"
+            size = len(module.PATCH_MARK)
+            data = b"\xca\xfe\xba\xbe" + struct.pack(">I", 2)
+            data += struct.pack(">IIIII", module.CPU["arm64-apple-darwin"], 0, 48, size, 0)
+            data += struct.pack(">IIIII", module.CPU["x86_64-apple-darwin"], 0, 48 + size, size, 0)
+            wrapper.write_bytes(data + module.PATCH_MARK + b"x" * size)
+            with self.assertRaisesRegex(ValueError, "without boinc/scripts/patch-wrapper-temporary-exit.py"):
+                module.check(wrapper, "x86_64-apple-darwin", hashlib.sha256(wrapper.read_bytes()).hexdigest(), Path(d))
 
     def test_patch_mac_wrapper_quotes_format_pipe_and_fails_fast_if_missing(self):
         with tempfile.TemporaryDirectory() as d:

@@ -26,7 +26,8 @@ TIMER = HERE / "usnm-boinc-priority-controller@.timer"
 LEASE_BREAK_UNIT = HERE / "usnm-boinc-controller-lease-break.service"
 LEASE_BREAK = HERE / "break-stale-lease.sh"
 RUST_UNITS = [HERE / "usnm-controller-schedule.service", HERE / "usnm-controller-refill.service",
-              HERE / "usnm-controller-refill-live.service", HERE / "usnm-controller-hold.service"]
+              HERE / "usnm-controller-refill-live.service", HERE / "usnm-controller-collect.service",
+              HERE / "usnm-controller-hold.service"]
 LOCK = "/run/usnm-boinc-controller-tick.lock"
 sys.path.insert(0, str(ONPREM.parent))
 import feed_collect  # noqa: E402
@@ -269,6 +270,14 @@ class UnitFiles(unittest.TestCase):
         self.assertEqual(unit["Service"]["KillMode"], ["process"])
         self.assertEqual(unit["Service"]["OOMPolicy"], ["continue"])
         self.assertEqual(unit["Unit"]["Conflicts"], ["usnm-controller-refill.service"])
+
+    def test_a_killed_collect_workers_step_goes_on(self):
+        unit = parse_unit(HERE / "usnm-controller-collect.service")
+        self.assertEqual(unit["Service"]["KillMode"], ["process"])
+        self.assertEqual(unit["Service"]["OOMPolicy"], ["continue"])
+        # It works beside the refill worker, and needs no database.
+        self.assertNotIn("Conflicts", unit["Unit"])
+        self.assertNotIn("--database-file", unit["Service"]["ExecStart"][0])
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
     def test_systemd_analyze_verifies_an_instance(self):
@@ -825,6 +834,8 @@ class Install(unittest.TestCase):
                     ONPREM / "usnm-boinc-held-archive@.timer": "usnm-boinc-held-archive@.timer",
                     ONPREM / "usnm-boinc-archive-report.service": "usnm-boinc-archive-report.service",
                     ONPREM / "usnm-boinc-archive-report.timer": "usnm-boinc-archive-report.timer",
+                    HERE / "usnm-stage-scans-prune.service": "usnm-stage-scans-prune.service",
+                    HERE / "usnm-stage-scans-prune.timer": "usnm-stage-scans-prune.timer",
                     **{path: path.name for path in RUST_UNITS}}
         self.assertEqual(sorted(p.name for p in self.units.iterdir()), sorted(expected.values()))
         for source, name in expected.items():

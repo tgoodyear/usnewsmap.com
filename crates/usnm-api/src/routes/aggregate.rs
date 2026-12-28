@@ -11,7 +11,7 @@ use axum::response::Response;
 use schemars::JsonSchema;
 use serde::Serialize;
 use usnm_core::cube::{Cell, SparseCube};
-use usnm_core::params::{RawParams, SearchRequest};
+use usnm_core::params::{RawParams, SearchRequest, VIA_KEY};
 use usnm_core::query::highlight_terms;
 use usnm_core::query_language::{baseline_languages, BaselineWhy};
 use usnm_core::time::BucketUnit;
@@ -63,7 +63,7 @@ struct BucketEcho {
 }
 
 /// The parameters it takes besides the search's ([`usnm_core::params::COMMON_KEYS`]).
-pub(crate) const EXTRA_KEYS: &[&str] = &["format", crate::edge::GENERATION_KEY];
+pub(crate) const EXTRA_KEYS: &[&str] = &["format", crate::edge::GENERATION_KEY, VIA_KEY];
 
 /// Most newspapers listed in `papers`; `total.papers` counts them all.
 pub const MAX_PAPERS_LISTED: usize = 500;
@@ -203,6 +203,7 @@ pub(crate) async fn aggregate_in(
 ) -> Result<Response, ApiError> {
     let raw = RawParams::parse(uri.query().unwrap_or(""))?;
     raw.reject_unknown(EXTRA_KEYS)?;
+    let from_agent_tag = raw.from_agent_tag()?;
     if raw.get("format").is_some_and(|f| f != "json") {
         return Err(ApiError::Unsupported("format other than json".into()));
     }
@@ -255,6 +256,9 @@ pub(crate) async fn aggregate_in(
         raw.get(crate::edge::GENERATION_KEY),
         &generation,
     );
+    if from_agent_tag {
+        state.metrics.agent_tag("aggregate", resp.status());
+    }
     // Only a search that got its results counts, whichever cache served it.
     match (log, search) {
         (Some((log, _)), Some(search)) => {

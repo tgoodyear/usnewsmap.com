@@ -59,7 +59,7 @@ class ResultsTest(unittest.TestCase):
                                      collector="usnm-boinc", step_lock_wait_secs=0)
 
     def test_invalid_lock_wait_is_rejected_before_remote_work(self):
-        for bound in ("-1", "61"):
+        for bound in ("-1", "301"):
             with self.subTest(bound=bound), mock.patch.object(results, "run") as run:
                 with self.assertRaises(SystemExit):
                     results.main(["--campaign", "test", "--engine-image", "sha256:" + "a" * 64,

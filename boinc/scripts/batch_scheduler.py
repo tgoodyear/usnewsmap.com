@@ -213,7 +213,7 @@ OPTIONAL_FIELDS = {
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "unit_pages_now", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
-    "page_deadline_secs", "scan_stage", "column_cut", "column_cut_app_version",
+    "page_deadline_secs", "scan_stage", "scan_in_place", "column_cut", "column_cut_app_version",
     "reread_list", "reread_list_sha256",
 }
 # A re-read list (#2122) is at most this many bytes: one page key a line.
@@ -637,6 +637,14 @@ def load_config(path):
                 re.fullmatch(r"/[A-Za-z0-9_./-]+", config["scan_stage"]) and
                 ".." not in config["scan_stage"] and config["scan_stage"] != "/",
                 "scan_stage requires a queue plan and an absolute directory")
+    if "scan_in_place" in config:
+        # The scan directories the BOINC host's kept-scans file lists, as directories on the
+        # controller: a scan in one of them is read there and not staged (#2653).
+        roots = config["scan_in_place"]
+        require("scan_stage" in config and isinstance(roots, list) and 1 <= len(roots) <= 8 and
+                all(isinstance(root, str) and re.fullmatch(r"/[A-Za-z0-9_./-]+", root) and
+                    ".." not in root and root.strip("/.") for root in roots),
+                "scan_in_place requires scan_stage and is a list of 1 to 8 absolute directories")
     if "gold_onboarding" in config:
         _validate_gold_onboarding(config["gold_onboarding"])
     if "column_cut" in config:
@@ -778,11 +786,12 @@ def load_reread_list(path, sha256):
 # pages_per_host may be, and pages_per_host is allocation. page_deadline_secs is the deadline of
 # the pages exported from now on: a page the plan journaled already keeps its own (#1159).
 # scan_stage is how a scan reaches the BOINC host's staging tree, which holds the same files
-# under the same names either way. reread_list is where the re-read list is: its sha256 pins
+# under the same names either way, and scan_in_place is which of them are read where the fetcher
+# put them instead. reread_list is where the re-read list is: its sha256 pins
 # what it holds, and reread_pages is load_config's reading of it. unit_pages_now is the size of
 # the units made from now on: units already sent keep theirs, and admission counts pages.
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
-               "pages_per_host_max", "page_deadline_secs", "scan_stage", "retire_settled",
+               "pages_per_host_max", "page_deadline_secs", "scan_stage", "scan_in_place", "retire_settled",
                "reread_list", "reread_pages", "unit_pages_now")
 
 
@@ -980,9 +989,17 @@ class StepLockTimeout(RuntimeError):
 # when the next collect gave up after the 100 s default and failed the tick), so it waits as
 # long too. The fence is checked again after the wait, so a wait that outlasts the controller's
 # lock ends the step unrun.
+# The other hand-off steps that write (claim, renew, export, release, retire-settled and
+# dead-letter) wait for the same lock. On 27 Dec 2026 an archive's bridge step and the collect
+# worker's inventory held it in turn for about 107 s: export gave up after the 100 s default and
+# ended the round with nothing submitted, and retire-settled failed in the next one. The host's
+# default can't be raised for them: it must stay under every step's --wait-mins, 2 minutes for the
+# lock steps and read-object.
 LONG_LOCK_STEPS = {("bridge", "submit-remote"), ("bridge", "gold-onboard"), ("bridge", "gold-promote"),
                    ("bridge", "spool-out"), ("bridge", "batch-inventory"),
-                   ("handoff", "write-held-pages"), ("handoff", "collect")}
+                   ("handoff", "write-held-pages"), ("handoff", "collect"),
+                   ("handoff", "claim"), ("handoff", "renew"), ("handoff", "export"), ("handoff", "release"),
+                   ("handoff", "retire-settled"), ("handoff", "dead-letter")}
 # The native spot-check step (#1919) is never one of them: it always asks for its plan's short
 # wait (native_spot_check.lock_wait_secs), and a busy lock skips it for the tick.
 NATIVE_SPOT_STEP = ("bridge", "native-spot")
@@ -990,6 +1007,11 @@ NATIVE_SPOT_STEP = ("bridge", "native-spot")
 # skips the tick when the lock stays held, and a time budget of its own.
 CONTAINER_SPOT_STEP = ("bridge", "container-spot")
 MAX_STEP_LOCK_WAIT_SECS = 1200
+# The round's own cleanups (retire_sweep and settle_claims) also run retire-settled, but a failure
+# there is logged and the next round asks again, so they shorten --step-lock-wait-secs to this (at
+# 0 the host's own wait applies, as for every step). On 27 Dec 2026 one waited 682 s behind another
+# worker's slow spool-out, with the round's claims behind it.
+CLEANUP_LOCK_WAIT_SECS = 60
 # Plans that tick side by side (#1836, --plan-scope): the BOINC host's steps that take the plan's
 # scope (onprem-step.sh PLAN_SCOPE). Its hand-off steps, spool-out and batch-inventory then share
 # the host's hand-off lock with other plans' and take one of the plan's own; batch-inventory, renew,
@@ -1009,8 +1031,9 @@ MAX_ADMISSION_WAIT_SECS = 3600
 # A native plan retries a submit that only timed out on the step lock this many ticks in a row
 # before it pauses like any other failed submit.
 NATIVE_LOCK_RETRY_LIMIT = 6
+# onprem-step.sh's take_lock ends both lines with the holders it knows of, in brackets.
 LOCK_TIMEOUT_LINE = re.compile(
-    r"error: another bridge step (still holds the lock after \d+s|is running on this host\b.*)")
+    r"error: another bridge step (still holds the lock after \d+s( \(.*\))?|is running on this host\b.*)")
 
 
 SSH_NOTICE_LINE = re.compile(r"Warning: Permanently added .*|Connection to .* closed\.?")
@@ -1045,6 +1068,24 @@ def log_event(event):
         pass
 
 
+# What the job checks (docs/boinc/server/job-gate.md) say on a submit's stderr about one job or bundle.
+JOB_GATE_LINE = re.compile(r"^\S+(?: [0-9a-f]{64})? (would be refused \(preview\)|refused, no workunit made and still reserved): (.*)$",
+                           re.M)
+
+
+def log_job_gate(label, stderr):
+    """Log how many jobs the job checks refused, or in preview would refuse, by reason. The step passes
+    either way, and a passed step's stderr is not kept."""
+    counts = collections.Counter(
+        ("preview" if verdict.startswith("would") else "refused", re.sub(r"[0-9a-f]{64}", "<id>", reason)[:300])
+        for verdict, reason in JOB_GATE_LINE.findall(stderr or ""))
+    if counts:
+        log_event({"event": "boinc_batch_job_gate", "schema_version": 1, "step": label,
+                   "reasons": [{"verdict": verdict, "reason": reason, "count": count}
+                               for (verdict, reason), count in counts.most_common(20)],
+                   "total": sum(counts.values())})
+
+
 RFC3339 = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})")
 
 
@@ -1073,11 +1114,11 @@ def chunks(items, size=None):
 
 
 def unit_steps(units):
-    """Workunits (lists of job ids) in order, grouped so no group holds more than STEP_IDS ids.
+    """Workunits (lists of job ids) in order, grouped so no group holds more than UNIT_STEP_IDS ids.
     A unit is never split: JOB_UNITS keeps each bundle whole."""
     groups, current, size = [], [], 0
     for unit in units:
-        if current and size + len(unit) > STEP_IDS:
+        if current and size + len(unit) > UNIT_STEP_IDS:
             groups.append(current)
             current, size = [], 0
         current.append(unit)
@@ -1099,6 +1140,10 @@ EXPORT_TOGETHER_BATCHES = 250
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
+# Pages in one bundle submit step (JOB_UNITS): eight bundles of 32. The bridge creates up to
+# USNM_SUBMIT_PARALLEL bundles at once, and a step of 100 pages gives it only three. The bridge
+# job must accept as many ids (bridge-job.sh), so it is deployed before this scheduler is.
+UNIT_STEP_IDS = 256
 # --collect-budget-secs: the longest budget, and the flags its group-by-group collect needs.
 MAX_COLLECT_BUDGET_SECS = 7200
 COLLECT_BUDGET_NEEDS = "--collect-budget-secs needs --batch-spool-out and --batch-collect"
@@ -1108,6 +1153,39 @@ COLLECT_BUDGET_NEEDS = "--collect-budget-secs needs --batch-spool-out and --batc
 RETIRE_MODES = ("off", "dry-run", "confirm")
 # A claim the dry run found retirable, or refused, isn't asked about again for this long.
 RETIRE_RECHECK_SECS = 86400
+# Why a retire-settled step refuses a claim or a re-read (crates/usnm-boinc/src/claim.rs): a
+# verdict on the page. Any other `why` is a storage or queue error, which the tick reports.
+RETIRE_REFUSALS = re.compile(
+    r"^job \S+ is not \S+'s$|^job \S+ is not published$|^job \S+ has no ledger row\b|^no journal for job "
+    r"|^the ledger has no outcome for |^the ledger's latest outcome for \S+ is not an import"
+    r"|^\S+ was queued again before its import\b|^its page's claim isn't retired in this run$"
+    r"|^the ledger's latest reservation for \S+ is not this message's$"
+    r"|^no claim for |^the claim for \S+ (is another claim|has ended)$"
+    r"|^\S+'s latest reservation is a column-cut re-read "
+    r"|^job \S+ is neither published nor ")
+# A page whose newer message still comes back this long after it was first passed over counts in
+# the tick's `ownership_conflicts`, until it hasn't been seen for the plan's lease and
+# CLAIM_CONFLICT_SEEN_SECS more: a message passed over stays hidden for its whole lease, and
+# then waits for a claim step to reach it.
+CLAIM_CONFLICT_ALERT_SECS = 86400
+CLAIM_CONFLICT_SEEN_SECS = 86400
+CLAIM_CONFLICT_KEEP_SECS = 30 * 86400
+
+
+def retire_failures(entries):
+    """The error for a retire-settled summary's entries that failed rather than were refused, as
+    a list of one, or an empty list."""
+    failed = [str(entry.get("why")) for entry in entries
+              if not entry.get("done") and not RETIRE_REFUSALS.search(str(entry.get("why")))]
+    return [RuntimeError(f"retire-settled failed for {len(failed)} pages: {failed[0][:300]}")] if failed else []
+
+
+def lasting_claim_conflicts(state, now, lease_hours):
+    """How many pages have had a newer message passed over for a day and still do."""
+    unseen = lease_hours * 3600 + CLAIM_CONFLICT_SEEN_SECS
+    return sum(entry["last"] - entry["first"] >= CLAIM_CONFLICT_ALERT_SECS
+               and now - entry["last"] < unseen
+               for entry in state.get("claim_conflicts", {}).values())
 # Claim and export steps take up to WIDE_STEP_IDS (29 Nov 2026): each execution costs its ssh,
 # podman and start-up (15-20 s) whatever it takes, and these two dominate a tick's steps. The
 # hand-off job and usnm-boinc accept as many (claim's CLAIM_MAX, export's HANDOFF_PAGES/SCANS/
@@ -1119,6 +1197,22 @@ WIDE_STEP_IDS = 500
 # of claiming. 2,000 pages took 298 s on 25 Dec 2026, so 1200 s is room for MAX_TICK_PAGES with
 # some to spare; at 300 s a tick never claimed much past 450 (29 Nov), whatever its refill cap.
 CLAIM_SECONDS = 1200
+# A claim step that found ocr-sync holding its lock took nothing. The tick asks again after this
+# pause, with no hand-off lock held in between, until this many seconds of its claim have gone to
+# waiting. A sync holds the lock for 5 to 8 minutes; before 26 Dec 2026 a tick that met one put
+# off its whole export, 3,500 freshly claimed pages in the last case. A tick whose earlier steps
+# took pages does not wait at all: on 28 Dec 2026 one held 4,500 pages for 12 minutes while BOINC
+# had nothing queued.
+SYNC_LOCK_PAUSE_SECONDS = 30
+SYNC_LOCK_WAIT_SECONDS = 900
+# The most of one such step that counts as waiting for the sync: claim pull's own wait (30 s)
+# and the step's start-up. A longer step was waiting for the hand-off lock (--step-lock-wait-secs), and
+# that part counts toward CLAIM_SECONDS instead.
+SYNC_BUSY_STEP_SECONDS = 120
+# The most a refill-first tick's collect takes after a claim that gave up on that lock. BOINC is
+# short of work and got none, so the next tick should claim again soon: on 26 Dec 2026 a sync held
+# the lock for 32 minutes, and the 30-minute collect after the claim put the next one off long past its release.
+SYNC_BUSY_COLLECT_SECONDS = 300
 # Held claims one renew step takes (#2146): each hand-off renew call is batched at STEP_IDS.
 RENEW_BATCH = STEP_IDS
 # A tick renews as many steps as its plan's held claims need (renew_quota): a claim is due once
@@ -1317,10 +1411,13 @@ class Transport:
                  batch_submit=False, batch_spool_out=False, batch_collect=False, batch_export=False,
                  export_together=False, onprem_handoff=(), timings=None, rest_journals=False, collect_parallel=1,
                  collect_group_jobs=None, skip_truncated=False, extra_claim_languages=(), skip_claim_languages=(),
-                 step_lock_wait_secs=0, local_lock=False, ssh_reads=False, plan_scope=False, refill_worker=False):
+                 step_lock_wait_secs=0, local_lock=False, ssh_reads=False, plan_scope=False, refill_worker=False,
+                 collect_worker=False):
         self.config = config
         # --refill-worker: this plan's journals may move while the host reads them too.
         self.refill_worker = refill_worker
+        # --collect-worker: so may they while the collect worker publishes.
+        self.collect_worker = collect_worker
         # --plan-scope (#1836): the plan's own controller lease and reports, and PLAN_SCOPE on
         # its BOINC host steps, so plans tick side by side. Only for a hand-off plan whose
         # hand-off steps all run on-prem; the admission lock in main() goes with it. With
@@ -1334,6 +1431,9 @@ class Transport:
             and isinstance(config.get("plan"), str) and PLAN_SCOPE_NAME.fullmatch(config["plan"])),
             "--plan-scope needs a hand-off plan named in lower-case letters, digits and dashes, with "
             "step_command, every hand-off step on-prem and no local handoff_root")
+        require(not plan_scope or not config["plan"].endswith(WORKER_SCOPES),
+                f"--plan-scope: a plan's name does not end in {', '.join(WORKER_SCOPES)}, which are the "
+                "lock names of the controller's workers")
         self.plan_scope = plan_scope
         # --local-lock: the controller lock is a record on the BOINC host with a heartbeat, not
         # an Azure lease or a local flock. Off by default.
@@ -1519,6 +1619,7 @@ class Transport:
             text = done.stderr.decode("utf-8", errors="replace") if isinstance(done.stderr, bytes) else done.stderr or ""
             failure.collect_failed_lines = "\n".join(re.findall(r"collect failed for (?:[0-9a-f]{64}\b|\d+ of \d+ jobs)", text))
             raise failure
+        log_job_gate(label, done.stderr)
         return done.stdout
 
     def az(self, *args, timeout=2100):
@@ -1575,7 +1676,7 @@ class Transport:
                 "missing or unsafe local handoff object")
         return path
 
-    def _step_argv(self, target, step, variables):
+    def _step_argv(self, target, step, variables, lock_wait_secs=None):
         # step_command runs the bridge steps somewhere other than the Azure bridge job, such as
         # the on-prem BOINC host's boinc/scripts/onprem-step.sh over ssh (#942), with the same
         # arguments. Hand-off steps stay on the Azure launcher unless chosen with
@@ -1591,6 +1692,8 @@ class Transport:
             variables["PLAN_SCOPE"] = self.config["plan"]
             if self.refill_worker and step == "read-journals":
                 variables["PLAN_SCOPE"] += "-refill"
+            elif self.collect_worker and step == "read-journals":
+                variables["PLAN_SCOPE"] += "-collect"
         if target == "handoff" and onprem and (not lock_step or step == "write-held-pages"):
             variables["EXPECTED_HANDOFF_URL"] = self.handoff_url
         if target == "handoff" and step in ("read-object", "read-journals") and MAX_JOBS != DEFAULT_MAX_JOBS:
@@ -1631,9 +1734,11 @@ class Transport:
                 and (target, step) in LONG_LOCK_STEPS):
             # The wait comes out of --wait-mins, so it is added to it: the step keeps its 30
             # minutes after the lock is won. The command's own timeout follows.
-            wait_mins += -(-self.step_lock_wait_secs // 60)
-            timeout += self.step_lock_wait_secs + 60
-            extra = ["--lock-wait-secs", str(self.step_lock_wait_secs)]
+            # A caller that can do without the step asks for a shorter wait (lock_wait_secs).
+            lock_wait = min(self.step_lock_wait_secs, lock_wait_secs or self.step_lock_wait_secs)
+            wait_mins += -(-lock_wait // 60)
+            timeout += lock_wait + 60
+            extra = ["--lock-wait-secs", str(lock_wait)]
         argv = command + ["--env", self.config["env"],
                           "--target", target, "--step", step, "--wait-mins", str(wait_mins)] + extra
         for key, value in variables.items():
@@ -1928,14 +2033,14 @@ class Transport:
                 "--proposed-lease-id", lease, "-o", "none")
         return lease
 
-    def step(self, target, step, *, _stdin=None, **variables):
+    def step(self, target, step, *, _stdin=None, _lock_wait_secs=None, **variables):
         if self.lock_lost is not None and step not in ("lock-release", "lock-status"):
             raise RuntimeError(f"controller lock lost: {self.lock_lost}; the tick stops")
         if (self.lock_deadline is not None and step not in ("lock-release", "lock-status", "lock-renew")
                 and time.monotonic() >= self.lock_deadline):
             self.lock_lost = f"no lock renewal inside {LOCK_TTL_SECS - LOCK_DISPATCH_MARGIN_SECS} s"
             raise RuntimeError(f"controller lock lost: {self.lock_lost}; the tick stops")
-        argv, timeout, route = self._step_argv(target, step, variables)
+        argv, timeout, route = self._step_argv(target, step, variables, _lock_wait_secs)
         try:
             return self.run(argv, f"{target}/{step}", timeout=timeout, execution_route=route, stdin=_stdin)
         except StepLockTimeout:
@@ -2299,8 +2404,15 @@ class Transport:
     @property
     def push_destination(self):
         """Where a queue-fed page's scan goes: the BOINC host when export runs there (#1116),
-        else the hand-off container."""
-        return "onprem" if "export" in self.onprem_steps else "container"
+        else the hand-off container. With `scan_in_place` it may have been left where it was: a
+        name with the directories' hash, so that a page pushed so is pushed again once the setting
+        is gone or names other directories. The controller's `pushed_to` writes the same."""
+        if "export" not in self.onprem_steps:
+            return "container"
+        roots = self.config.get("scan_in_place")
+        if not roots:
+            return "onprem"
+        return "in-place:" + hashlib.sha256("\n".join(roots).encode()).hexdigest()[:8]
 
     def push_args(self, skip_truncated=False):
         argv = self.config["push_command"] + [
@@ -2308,7 +2420,7 @@ class Transport:
             "--manifests-root", self.config["manifests_root"],
             "--manifest", self.config["manifests_root"].rstrip("/") + "/" + self.config["manifest"],
         ]
-        if self.push_destination == "onprem" and self.config.get("source") == "queue":
+        if self.push_destination != "container" and self.config.get("source") == "queue":
             # Export runs on the BOINC host, so the scans go there over the step command
             # (onprem-step.sh --target scans), not to the hand-off container (#1116).
             argv += ["--to-onprem", "--onprem-env", self.config["env"]]
@@ -2316,6 +2428,8 @@ class Transport:
                 # The host's staging tree is a directory here too: the push copies each scan
                 # into it and nothing goes over the step command.
                 argv += ["--onprem-stage", self.config["scan_stage"]]
+                for root in self.config.get("scan_in_place", ()):
+                    argv += ["--in-place", root]
             else:
                 for word in self.config["step_command"]:
                     argv += ["--onprem-step-arg", word]
@@ -2339,14 +2453,16 @@ class Transport:
         if queue:
             # A page whose scan went to another destination (the export moved on-prem, or back,
             # after it was pushed) is pushed again where this export reads it.
+            # An export that reads scans in place still takes a staged one.
             dest = self.push_destination
+            readable = {dest, "onprem"} if dest.startswith("in-place:") else {dest}
             # A deadline retry's page (#1417) was pushed for its failed job, days or weeks ago:
             # neither the BOINC host's staged scans (4 days) nor the hand-off container's
             # scans/ (30 days) are kept that long for sure, so it goes again, wherever export
             # reads it. Only an operator's recorded retry names `supersedes`. A page whose job
             # vanished under a submission pause (`restage`) may be as old.
             stale = sorted({page["scan_base"] for page in pages
-                            if page.get("scan_base") and (page.get("pushed_to", "container") != dest
+                            if page.get("scan_base") and (page.get("pushed_to", "container") not in readable
                                                           or page.get("supersedes") or page.get("restage"))})
             if stale:
                 # Checked as a first push is (#1457): a scan that was cut short, or became so
@@ -2413,6 +2529,8 @@ class Transport:
                 variables["HANDOFF_BATCH"] = batch
             if queue:
                 variables["HANDOFF_CLAIMS"] = "1"
+                if self.push_destination.startswith("in-place:"):
+                    variables["HANDOFF_SCANS_IN_PLACE"] = "1"
             retried = sorted({page["supersedes"] for _, page in group if page.get("supersedes")})
             if retried:
                 variables["HANDOFF_DEADLINE_RETRIES"] = ",".join(retried)
@@ -2435,15 +2553,25 @@ class Transport:
     def claim(self, count):
         """Take up to `count` usable pages off the work queues: one claim step per WIDE_STEP_IDS,
         stopping early once a step takes fewer than it asked for (the queues ran dry). A later
-        step's failure keeps the claims the earlier ones made (ClaimFailed carries them all)."""
+        step's failure keeps the claims the earlier ones made (ClaimFailed carries them all).
+        A step that found ocr-sync's lock held ends the claim when earlier steps took pages: they
+        go out now, and the next tick claims the rest. With none taken it is asked again; none
+        starts once those steps and the pauses between them have taken SYNC_LOCK_WAIT_SECONDS,
+        not counting a wait for the hand-off lock, or once the claim has taken CLAIM_SECONDS
+        besides. A SIGTERM in a later step carries the earlier steps' claims out as `claims` on
+        Terminated."""
         claims = []
         self.sync_lock_busy = False
-        started = time.monotonic()
+        started = last = time.monotonic()
+        waited = 0.0  # on ocr-sync's lock, those steps included: not counted as claiming
         while len(claims) < count:
             want = min(WIDE_STEP_IDS, count - len(claims))
             self.last_claim_summary = None
             try:
                 got = self.claim_step(want)
+            except Terminated as error:
+                error.claims = claims
+                raise
             except ClaimFailed as error:
                 raise ClaimFailed(str(error), claims + error.claims) from error
             except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
@@ -2454,10 +2582,18 @@ class Transport:
                     raise ClaimFailed(message, claims) from error
                 raise
             claims += got
+            before, last = last, time.monotonic()
             if (self.last_claim_summary or {}).get("sync_lock_busy") is True:
-                self.sync_lock_busy = True
-                break
-            if time.monotonic() - started > CLAIM_SECONDS:
+                waited += min(last - before, SYNC_BUSY_STEP_SECONDS)
+                if (claims or waited + SYNC_LOCK_PAUSE_SECONDS >= SYNC_LOCK_WAIT_SECONDS
+                        or last - started - waited > CLAIM_SECONDS):
+                    self.sync_lock_busy = True
+                    break
+                time.sleep(SYNC_LOCK_PAUSE_SECONDS)  # no claims to lose to a SIGTERM here
+                before, last = last, time.monotonic()
+                waited += last - before
+                continue
+            if last - started - waited > CLAIM_SECONDS:
                 # Out of time: keep what was taken and start no new step.
                 break
             if len(got) < want:
@@ -2669,7 +2805,7 @@ class Transport:
         return summary
 
     @timed("retire-settled")
-    def retire_settled(self, claims, confirm, rereads=(), settled=()):
+    def retire_settled(self, claims, confirm, rereads=(), settled=(), lock_wait_secs=None):
         """Retire settled claims (stale-claim design, 13 Dec 2026), at most STEP_IDS: `claims`
         are (doc id, message sha256, job id). One hand-off retire-settled step, a dry run unless
         `confirm`; returns its summary, which lists each claim as retirable, retired or
@@ -2681,7 +2817,8 @@ class Transport:
         same form, are claims a journal of their page settled for good (settle_claims): each
         one the step finds so (the job published, or a first attempt; the ledger's latest
         outcome for the page an import) gets already_imported and its message deleted; the
-        summary's `settled_claims` lists each. A failed step raises."""
+        summary's `settled_claims` lists each. `lock_wait_secs` shortens the wait for the
+        hand-off lock. A failed step raises."""
         require(0 < len(claims) + len(settled) and len(claims) <= STEP_IDS,
                 "retire-settled takes 1 to STEP_IDS claims a step")
         require(len(rereads) <= STEP_IDS and (confirm or not rereads), "re-reads are settled only when confirmed")
@@ -2698,7 +2835,7 @@ class Transport:
         if rereads:
             variables["HANDOFF_REREAD"] = ",".join(f"{doc}:{message}:{claimed_at}:{job}"
                                                    for doc, message, claimed_at, job in rereads)
-        self.step("handoff", "retire-settled", **variables)
+        self.step("handoff", "retire-settled", _lock_wait_secs=lock_wait_secs, **variables)
         scoped = bool(self.plan_scope and "retire-settled" in self.onprem_steps and self.config.get("step_command"))
         name = (f"scheduler/plans/{self.config['plan']}/retire-settled.json" if scoped
                 else "scheduler/retire-settled.json")
@@ -2722,9 +2859,9 @@ class Transport:
                   SOURCE_TRUNCATED_DOCS=",".join(f"{doc_id}:{message}" for doc_id, message in claims))
 
     @timed("submit")
-    def submit(self, job_id):
+    def submit(self, job_id, **pin):
         self.step("bridge", "submit-remote", JOB_ID=job_id,
-                  HANDOFF_URL=self.handoff_url)
+                  HANDOFF_URL=self.handoff_url, **pin)
 
     @timed("collect")
     def collect(self, job_id, spool):
@@ -2738,7 +2875,9 @@ class Transport:
         The bridge stops at the first failure, as one execution per job would have. With
         `units` (lists of job ids, from units_of) holding a group of more than one, each group
         is one OCR bundle workunit (#1059): JOB_UNITS, one execution per unit, or one for all of
-        them when batch_submit is on."""
+        them when batch_submit is on. Units of one page each go as JOB_IDS, one after another,
+        so a page that can't be pulled doesn't hold back the ones before it. Both are pinned to
+        bundle_app_version."""
         if not job_ids:
             return
         if units and any(len(unit) > 1 for unit in units):
@@ -2749,13 +2888,14 @@ class Transport:
                           JOB_UNITS=",".join("+".join(unit) for unit in group),
                           BUNDLE_APP_VERSION=self.config["bundle_app_version"], HANDOFF_URL=url)
             return
+        pin = {"BUNDLE_APP_VERSION": self.config["bundle_app_version"]} if units else {}
         if not self.batch_submit:
             for job_id in job_ids:
-                self.submit(job_id)
+                self.submit(job_id, **pin)
             return
         for group in chunks(job_ids):
             self.step("bridge", "submit-remote", JOB_IDS=",".join(group),
-                      HANDOFF_URL=self.handoff_url)
+                      HANDOFF_URL=self.handoff_url, **pin)
 
     @timed("submit")
     def submit_native(self, units):
@@ -3009,6 +3149,18 @@ def deadline_retried(page, roots, deadline_retries):
     return [chain[-1]]
 
 
+PSU_BATCH_PREFIX = "psu_"
+
+
+def of_another_source(config, record):
+    """Whether another plan's journal `record` reads a Penn State scan (#1592) for a plan whose
+    own pages are LoC's. The two can share a page key, but not a scan, and a Penn State result is
+    always held: it neither owns nor settles the LoC page. A plan of one Penn State batch still
+    conflicts with another plan's journal of its page."""
+    return (str(record["job"]["message"].get("batch", "")).startswith(PSU_BATCH_PREFIX)
+            and not str(config.get("batch") or "").startswith(PSU_BATCH_PREFIX))
+
+
 def rereads_past(config, record):
     """Whether this plan reads past another plan's journal `record` (#2122): the page is on
     this plan's re-read list, and that journal read it without the cut and is settled for good:
@@ -3034,7 +3186,7 @@ def reread_past_jobs(config, records, deadline_retries=None):
     deadline_retried reads it). A plan missing from `deadline_retries` was not inspected, so
     its deadline retries aren't followed. Anything else is judged as it stands. Ownership
     (`owned_records`), the tick's export filter and archive_history's collisions all use this
-    set."""
+    set. A Penn State journal (`of_another_source`) is always read past."""
     listed = config.get("reread_pages", ())
     foreign = [record for record in records if record["plan"] != config["plan"]
                and record["job"]["message"]["page"] in listed]
@@ -3075,7 +3227,8 @@ def reread_past_jobs(config, records, deadline_retries=None):
                     if other is not current]
         return matching[0] if len(matching) == 1 else False
 
-    past = set()
+    past = {(record["plan"], record["job"]["id"]) for record in records
+            if record["plan"] != config["plan"] and of_another_source(config, record)}
     for record in foreign:
         if record["job"].get("engine", {}).get("column_cut") is True:
             continue
@@ -3180,8 +3333,11 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         # Superseded only when every other plan's journal of the page is an abandoned
         # reservation: one live, submitted or published journal elsewhere keeps the conflict.
         # An archived run is never abandoned: its run is published in the history archive, so
-        # the page is settled elsewhere, not superseded and exported again.
+        # the page is settled elsewhere, not superseded and exported again. A job the archive holds
+        # failed (`archived_failed`) is not superseded either, as this plan would build the same
+        # job, and it is no reading, so the conflict stays for an operator.
         if abandoned is not None and all(abandoned(record) and not record.get("archived_run")
+                                         and not record.get("archived_failed")
                                          for record in others):
             if superseded is not None:
                 superseded[page] = sorted(({"plan": str(record["plan"])[:64], "job": record["job"]["id"]}
@@ -3311,7 +3467,7 @@ def refill_worker_entries(state):
 def refill_worker_scan(claim, entry):
     """What the worker found of the claim's scan, as QueueFeed.fill records its own push."""
     if entry.get("scan"):
-        claim["scan"], claim["pushed_to"] = entry["scan"], "onprem"
+        claim["scan"], claim["pushed_to"] = entry["scan"], entry.get("pushed_to", "onprem")
     if entry.get("source_truncated"):
         claim["source_truncated"] = entry["source_truncated"]
     if entry.get("release"):
@@ -3389,7 +3545,8 @@ class QueueFeed:
              "scan_base": claim["scan_base"], "pushed_to": claim.get("pushed_to", "container"),
              **({"supersedes": claim["supersedes"]} if claim.get("supersedes") else {}),
              **({"restage": True} if claim.get("restage") else {}),
-             **({"cut_short": True} if "export_truncated" in claim else {})}
+             **({"cut_short": True} if "export_truncated" in claim else {}),
+             **({"other_message": True} if claim.get("other_message") else {})}
             for page, claim in sorted(self.claims.items()) if claim.get("scan")]
 
     @staticmethod
@@ -3445,7 +3602,8 @@ class QueueFeed:
         now = time.time() if now is None else now
         self.retry_releases()
         started = set(selected)
-        waiting = [claim for page, claim in self.claims.items() if page not in started]
+        waiting = [claim for page, claim in self.claims.items()
+                   if page not in started and not claim.get("other_message")]
         need = max(0, count - len(waiting))
         if need:
             publish = getattr(self.transport, "publish_held", None)
@@ -3457,10 +3615,13 @@ class QueueFeed:
                 # Their messages are hidden now: keep the claims that were made, then stop.
                 self.record(error.claims, need, owned, now)
                 raise
+            except Terminated as error:
+                self.record_terminated(getattr(error, "claims", []), need, now)
+                raise
             self.record(fresh, need, owned, now)
         unpushed = {page: claim for page, claim in self.claims.items()
                     if claim.get("scan") is None and not claim.get("release")
-                    and "source_truncated" not in claim}
+                    and "source_truncated" not in claim and not claim.get("other_message")}
         if unpushed:
             found, missing, truncated = self.transport.push_pages(
                 sorted(claim["scan_base"] for claim in unpushed.values()))
@@ -3478,16 +3639,32 @@ class QueueFeed:
         self.retry_truncated(now)
         self.restore()
 
+    def own_journals(self, records):
+        """This plan's journals in `records`, by page."""
+        journals = {}
+        for record in records:
+            if record.get("plan") == self.config["plan"]:
+                journals.setdefault(record["job"]["message"]["page"], []).append(record)
+        return journals
+
+    def drop_given_up(self, records):
+        """Of the pages whose journal take_over could not trust, those without one in `records`, read
+        since then, are no longer selected. A journal that is still there keeps its page selected."""
+        given_up = self.state.pop("refill_worker_given_up", None)
+        if given_up:
+            journals = self.own_journals(records)
+            for page in given_up:
+                if page not in journals:
+                    self.state.get("selected", {}).pop(page, None)
+            self.persist()
+
     def take_over(self, records, now):
         """Takes in what the plan's refill worker claimed since the last tick (--refill-worker), as if
         this tick had claimed it. Taking an entry in twice changes nothing."""
         entries = refill_worker_entries(self.state)
         if not entries:
             return
-        journals = {}
-        for record in records:
-            if record.get("plan") == self.config["plan"]:
-                journals.setdefault(record["job"]["message"]["page"], []).append(record)
+        journals = self.own_journals(records)
         owned = {page: found[0] for page, found in journals.items() if len(found) == 1}
         errors, fresh = [], []
 
@@ -3508,6 +3685,16 @@ class QueueFeed:
             claim = self.claims.get(entry["page"])
             if claim is not None and claim.get("message") == entry.get("message"):
                 refill_worker_scan(claim, entry)
+                if entry.get("release") or entry.get("source_truncated"):
+                    # The tick may have selected it before the worker had it: no job of it will come.
+                    # The worker's export may have deleted a journal that `records` still has, and
+                    # by which this tick can still select the page.
+                    if entry["page"] in journals:
+                        given_up = self.state.setdefault("refill_worker_given_up", [])
+                        if entry["page"] not in given_up:
+                            given_up.append(entry["page"])
+                    else:
+                        self.state.get("selected", {}).pop(entry["page"], None)
         if fresh:
             record_fresh()
         self.state["refill_worker_seq"] = entries[-1]["seq"]
@@ -3515,12 +3702,29 @@ class QueueFeed:
         if errors:
             raise_transport_errors(errors)
 
+    def record_terminated(self, fresh, need, now):
+        """Keep the claims made before a SIGTERM: their messages are hidden for the lease. A
+        message this plan already holds takes its new lease. A page it holds under another
+        message is marked as a conflict, as its claim file names the newer message now. With no
+        journals given (`owned`), nothing is retired or retried: those run steps on the BOINC
+        host, which a stopping tick has no time for. Never raises, so the tick still ends as
+        terminated."""
+        try:
+            self.record(fresh, need, None, now)
+        except (RuntimeError, ValueError, KeyError, TypeError, OSError) as error:
+            log_event({"event": "boinc_batch_claims_not_kept", "claims": len(fresh), "error": type(error).__name__})
+
     def record(self, fresh, need, owned=None, now=None):
         now = time.time() if now is None else now
         require(isinstance(fresh, list) and len(fresh) <= need, "claimed more pages than asked")
-        conflict = False
+        # Pages claimed again under another message while an earlier attempt stands. The earlier
+        # one is kept, and the newer message stays hidden for its lease and comes back after it.
+        conflicts = set()
+        unnamed = False
         errors = []
         settled = []
+        # Pages whose newer message was taken or deleted: it can't come back to conflict again.
+        resolved = set()
         for item in fresh:
             page, claim = self.checked(item)
             archived = self.archived_held.get(page)
@@ -3540,14 +3744,20 @@ class QueueFeed:
                 # Its held result is archived (#835): the same message, hidden again for a fresh
                 # lease, stands for the archived job, as for a claim still here. A different
                 # message is two attempts at once, as below.
-                conflict = conflict or claim["message"] is None or claim["message"] != archived.get("message")
+                unnamed = unnamed or claim["message"] is None
+                if claim["message"] != archived.get("message"):
+                    conflicts.add(page)
                 continue
             claim.update(self.leased(item, now))
+            if page in self.claims and (claim["message"] is None or self.claims[page].get("message") is None):
+                unnamed = True
+                self.claims[page]["other_message"] = True
+                continue
             if page in self.claims:
                 # Its lease ran out while the job was pending and the same message came again,
                 # now hidden for a fresh lease: the existing claim, its scan and its job stand.
-                # A different message for the page is two attempts at once: stop, once the
-                # others are kept. Their messages are hidden for the lease. Unless an operator
+                # A different message for the page is two attempts at once: the existing claim
+                # stands, the page is counted and the other claims go on. Unless an operator
                 # retries the dead-lettered page with another deadline (#1417).
                 if claim["message"] is not None and claim["message"] != self.claims[page].get("message"):
                     if self.retirable(page, owned):
@@ -3557,6 +3767,9 @@ class QueueFeed:
                         continue
                     try:
                         if self.deadline_retry(page, claim, owned):
+                            # The held message is now this one, which the claim file names too.
+                            conflicts.discard(page)
+                            resolved.add(page)
                             continue
                     except (RuntimeError, ValueError, OSError) as error:
                         # Its record couldn't be read or isn't valid: stop too, once the others
@@ -3569,7 +3782,11 @@ class QueueFeed:
                     for key in LEASE_KEYS:
                         held.pop(key, None)
                     held.update({key: claim[key] for key in LEASE_KEYS if key in claim})
-                conflict = conflict or claim["message"] is None or claim["message"] != self.claims[page].get("message")
+                    # The hand-off's claim file names the held message again.
+                    held.pop("other_message", None)
+                    conflicts.discard(page)
+                if claim["message"] != self.claims[page].get("message"):
+                    conflicts.add(page)
                 continue
             self.claims[page] = claim
         if settled:
@@ -3578,7 +3795,7 @@ class QueueFeed:
                      if confirm and self.claims[page].get("retired") == owned[page]["job"]["id"]}
             asked = [(page, owned[page]) for page, _ in settled if page not in known]
             try:
-                retired = known | (self.retire_claims(asked, now) if asked else set())
+                retired = known | (self.retire_claims(asked, now, errors) if asked else set())
             except (RuntimeError, ValueError, OSError) as error:
                 errors.append(error)
                 retired = set()
@@ -3586,17 +3803,36 @@ class QueueFeed:
             done = set()
             if rereads:
                 try:
-                    done = self.settle_rereads(rereads, owned, now)
+                    done = self.settle_rereads(rereads, owned, now, errors)
                 except (RuntimeError, ValueError, OSError) as error:
                     errors.append(error)
             # A newer message not settled (not retired, or its claim isn't that message any
             # more) is a conflict, as before.
-            conflict = conflict or any((page, claim["message"], claim.get("claimed_at")) not in done
-                                       for page, claim in settled)
+            for page, claim in settled:
+                if (page, claim["message"], claim.get("claimed_at")) in done:
+                    resolved.add(page)
+                else:
+                    conflicts.add(page)
+        seen = {page: entry for page, entry in self.state.get("claim_conflicts", {}).items()
+                if now - entry["last"] < CLAIM_CONFLICT_KEEP_SECS and page not in resolved - conflicts}
+        for page in conflicts:
+            seen[page] = {"first": seen.get(page, {"first": int(now)})["first"], "last": int(now)}
+            if page in self.claims:
+                # The claim step wrote the newer message in the page's hand-off claim file, which
+                # an export builds its job from: none is built until the held message is back.
+                self.claims[page]["other_message"] = True
+        if seen:
+            self.state["claim_conflicts"] = seen
+        else:
+            self.state.pop("claim_conflicts", None)
         self.persist()
+        if conflicts:
+            log_event({"event": "boinc_batch_claim_conflicts", "schema_version": 1,
+                       "plan": self.config.get("plan"), "pages": len(conflicts), "claimed": len(fresh)})
         if errors:
             raise_transport_errors(errors)
-        require(not conflict, "claimed a page already in this plan with a different message")
+        # Without a message id a claim can't be told from another attempt at its page.
+        require(not unnamed, "claimed a page already in this plan with a different message")
 
     def retire_mode(self):
         mode = self.config.get("retire_settled", "off")
@@ -3611,11 +3847,12 @@ class QueueFeed:
                 and claim is not None and isinstance(claim.get("message"), str) and ID.fullmatch(claim["message"])
                 and not claim.get("release") and "source_truncated" not in claim)
 
-    def retire_claims(self, pages, now):
+    def retire_claims(self, pages, now, errors=None, lock_wait_secs=None):
         """Ask the retire-settled step about `pages` ([(page, its published journal)]) and mark
         each claim the step retired (`retired`: its job). Returns the pages retired, which is
         none in a dry run: a dry run only logs and notes when it asked (`retire_checked_at`).
-        A claim the step refused is noted the same way and stays as it was."""
+        A claim the step refused is noted the same way and stays as it was. A claim it failed on
+        (a storage error, not a refusal) adds to `errors`, when given."""
         confirm = self.retire_mode() == "confirm"
         retired = set()
         counts = {}
@@ -3623,9 +3860,11 @@ class QueueFeed:
             by_doc = {self.claims[page]["doc_id"]: (page, record) for page, record in group}
             summary = self.transport.retire_settled(
                 [(self.claims[page]["doc_id"], self.claims[page]["message"], record["job"]["id"])
-                 for page, record in group], confirm)
+                 for page, record in group], confirm, lock_wait_secs=lock_wait_secs)
             settled, refused = summary.get("settled"), summary.get("refused")
             require(isinstance(settled, list) and isinstance(refused, list), "invalid retire-settled summary")
+            if errors is not None:
+                errors += retire_failures([entry for entry in refused if isinstance(entry, dict)])
             for entry in settled + refused:
                 require(isinstance(entry, dict) and entry.get("doc_id") in by_doc, "invalid retire-settled summary")
                 page, record = by_doc[entry["doc_id"]]
@@ -3648,14 +3887,15 @@ class QueueFeed:
             pass
         return retired
 
-    def settle_rereads(self, rereads, owned, now):
+    def settle_rereads(self, rereads, owned, now, errors):
         """A newer message for a page whose claim is retired (the maintainer's decision, 13 Dec
         2026): the page was imported, so the re-read is done already. No job is made: the plan
         keeps its claim and journal, and one confirmed retire-settled step per STEP_IDS pages
         checks the newer claim is still that message (sha256 and claimed_at, as renewal does),
         records the ledger outcome already_imported, so the seeder never queues the page again,
         and deletes the message. Returns the claims settled, as (page, message sha256,
-        claimed_at); a re-read the step refused (or one with no claimed_at to check) is not."""
+        claimed_at); a re-read the step refused (or one with no claimed_at to check) is not. One
+        it failed on (a storage or queue error) adds to `errors`."""
         done, entries = set(), []
         for group in chunks([(page, claim) for page, claim in rereads if claim.get("claimed_at")]):
             # By claim, not page: two newer messages for one page each keep their own result.
@@ -3666,8 +3906,11 @@ class QueueFeed:
                 True,
                 [(claim["doc_id"], claim["message"], claim["claimed_at"], owned[page]["job"]["id"])
                  for page, claim in group])
-            listed = summary.get("rereads")
-            require(isinstance(listed, list), "invalid retire-settled summary")
+            listed, refused = summary.get("rereads"), summary.get("refused")
+            require(isinstance(listed, list) and isinstance(refused, list), "invalid retire-settled summary")
+            # A claim whose receipt couldn't be read is in `refused`; its re-read only says the
+            # claim isn't retired in this run.
+            errors += retire_failures([entry for entry in refused + listed if isinstance(entry, dict)])
             for entry in listed:
                 key = (entry.get("doc_id"), entry.get("message_sha256"), entry.get("claimed_at")) \
                     if isinstance(entry, dict) else None
@@ -3702,7 +3945,8 @@ class QueueFeed:
         if not due:
             return
         try:
-            self.retire_claims([(page, journals[page]) for page in due], now)
+            self.retire_claims([(page, journals[page]) for page in due], now,
+                               lock_wait_secs=CLEANUP_LOCK_WAIT_SECS)
         except (RuntimeError, ValueError, OSError) as error:
             try:
                 print(json.dumps({"event": "boinc_batch_retire_settled_failed", "schema_version": 1,
@@ -3751,7 +3995,8 @@ class QueueFeed:
             if mode == "confirm":
                 summary = self.transport.retire_settled(
                     [], True, settled=[(self.claims[page]["doc_id"], self.claims[page]["message"],
-                                        self.claims[page]["claimed_at"], job) for page, job, _ in due])
+                                        self.claims[page]["claimed_at"], job) for page, job, _ in due],
+                    lock_wait_secs=CLEANUP_LOCK_WAIT_SECS)
                 listed = summary.get("settled_claims")
                 require(isinstance(listed, list), "invalid retire-settled summary")
                 by_claim = {(self.claims[page]["doc_id"], self.claims[page]["message"],
@@ -3829,7 +4074,9 @@ class QueueFeed:
             if type(claim.get("renew_retry_at")) is int and now < claim["renew_retry_at"]:
                 continue
             journal = journals.get(page)
-            if journal is not None and settled(journal):
+            # The message of a rebuilt failed job (`archived_failed`) has no outcome yet: its claim
+            # is kept until an operator settles it, or the message would come back every lease.
+            if journal is not None and settled(journal) and not journal.get("archived_failed"):
                 continue
             start, until = claim.get("lease_from"), claim.get("lease_until")
             if type(start) is int and type(until) is int and now < start + (until - start) / 2:
@@ -3868,6 +4115,12 @@ class QueueFeed:
                        "interval_secs": int(interval), "lease_hours": lease // 3600})
         return RENEW_BATCH * steps
 
+    @staticmethod
+    def renew_retry_at(now):
+        """When a renewal that failed just now may be tried again. `now` is the tick's start: a
+        step can wait for the hand-off lock longer than RENEW_RETRY_SECS after it."""
+        return int(max(now, time.time())) + RENEW_RETRY_SECS
+
     def renew_step(self, renew, pages, now):
         """One renew step of at most RENEW_BATCH claims. A failure marks its claims to wait
         RENEW_RETRY_SECS and is logged."""
@@ -3875,8 +4128,9 @@ class QueueFeed:
             summary = renew([(self.claims[page]["doc_id"], self.claims[page]["message"],
                               self.claims[page].get("claimed_at")) for page in pages])
         except (RuntimeError, ValueError, OSError) as error:
+            retry_at = self.renew_retry_at(now)
             for page in pages:
-                self.claims[page]["renew_retry_at"] = int(now) + RENEW_RETRY_SECS
+                self.claims[page]["renew_retry_at"] = retry_at
             self.persist()
             log_event({"event": "boinc_batch_claim_renew_failed", "schema_version": 1,
                        "plan": self.config["plan"], "claims": len(pages), "error": str(error)[:500]})
@@ -3919,10 +4173,11 @@ class QueueFeed:
             self.claims[page]["lease_lost"] = {"at": int(now), "why": why[:64]}
             lost.append({"page": page, "why": why[:64]})
         failed = summary.get("failed") or []
+        retry_at = self.renew_retry_at(now)
         for entry in failed if isinstance(failed, list) else []:
             page = by_doc.get(entry.get("doc_id")) if isinstance(entry, dict) else None
             if page is not None:
-                self.claims[page]["renew_retry_at"] = int(now) + RENEW_RETRY_SECS
+                self.claims[page]["renew_retry_at"] = retry_at
         self.persist()
         log_event({"event": "boinc_batch_claim_renew", "schema_version": 1, "plan": self.config["plan"],
                    "asked": len(pages), "renewed": len(renewed), "lost": lost,
@@ -3970,7 +4225,7 @@ class QueueFeed:
         # The retry's scan is pushed and checked again: a cut-short mark of the old attempt goes.
         # The newer message's lease is the one held now (#2146).
         self.claims[page] = {**{key: value for key, value in self.claims[page].items()
-                                if key != "export_truncated" and key not in LEASE_KEYS},
+                                if key not in ("export_truncated", "other_message") and key not in LEASE_KEYS},
                              **{key: claim[key] for key in LEASE_KEYS if key in claim},
                              "message": claim["message"], "supersedes": job["id"]}
         self.state.setdefault("deadline_retries", {})[job["id"]] = {
@@ -4014,6 +4269,33 @@ class QueueFeed:
         self.persist()
         self.retry_releases()
         self.restore()
+
+    def settle_export_skipped(self, exported, records, selected, owned, conflicts):
+        """Claimed pages a finished export made no job for: each was answered in the ledger after
+        its claim (an `ocr-sync` pass can run meanwhile), and the export passed it over. Given back
+        as a page whose scan is gone is, so its lease isn't renewed and it takes no export slot
+        again; the next claim to receive the message deletes it, its page being answered. Returns
+        the pages given back. A page with any journal of this plan, or another plan's, stays. One whose
+        journal is still `prepared` was passed over too (an export that succeeds reserves the rest):
+        the journal would count as backlog for good, so the tick stops for an operator, as for a
+        prepared page found cut short, once the others are given back."""
+        journaled = {record["job"]["message"]["page"] for record in records if record["plan"] == self.config["plan"]}
+        skipped = sorted(page["page"] for page in exported
+                         if page["page"] in self.claims and page["page"] not in journaled
+                         and page["page"] not in owned and page["page"] not in conflicts)
+        if skipped:
+            try:
+                print(json.dumps({"event": "boinc_batch_export_skipped", "schema_version": 1, "pages": skipped,
+                                  "message": "answered since they were claimed: not exported, given back"},
+                                 sort_keys=True), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+            self.settle_export_gone(skipped, selected, owned)
+        prepared = sorted(page["page"] for page in exported
+                          if owned.get(page["page"], {}).get("stage") == "prepared")
+        require(not prepared, f"export passed over {', '.join(prepared)}, answered since the claim, but the plan "
+                "holds a prepared journal for it; reconcile the journal before the next tick")
+        return skipped
 
     def settle_export_truncated(self, truncated, selected, now, journaled=None):
         """Pages whose scan export found cut short when it pushed them again (#1457), `truncated`
@@ -4059,7 +4341,9 @@ class QueueFeed:
         page would be claimed again, and LoC's copy is no better to fetch again. Each claim is
         kept until its dead letter went, then listed in the state's `source_truncated`. Every
         tick tries, draining or not, so a failed step doesn't leave the lease to run out."""
-        pages = sorted(page for page, claim in self.claims.items() if "source_truncated" in claim)
+        # Not a claim whose hand-off file names a newer message: the step would refuse the held one.
+        pages = sorted(page for page, claim in self.claims.items()
+                       if "source_truncated" in claim and not claim.get("other_message"))
         if not pages:
             return
         require(all(isinstance(self.claims[page]["message"], str) and ID.fullmatch(self.claims[page]["message"])
@@ -4709,8 +4993,26 @@ def rebuilt_failed_first_attempt(record, remote):
             and bool(remote.get("spool")))
 
 
+def given_up_before(record, remote):
+    """The server settled an earlier reservation under this job id as failed (GIVE_UP_REFUSED,
+    docs/boinc/server/job-gate.md), and its entry is still there. That marker is not this record's
+    result. The job is neither collected nor submitted until the archive removes the entry."""
+    return (record["stage"] == "reserved" and bool(remote) and remote.get("stage") == "reserved"
+            and remote.get("spool_failed") is True and bool(remote.get("refused_stamp"))
+            and bool(record.get("stamp")) and remote["refused_stamp"] != record["stamp"])
+
+
 def archived_published_run(archive, job_id):
-    """The archive batch that holds a published run of `job_id`, or None (#2340 follow-up).
+    """The archive batch that holds a published run of `job_id`, or None (archived_run_of)."""
+    found = archived_run_of(archive, job_id)
+    return found[0] if found is not None and found[1] == "published" else None
+
+
+def archived_run_of(archive, job_id):
+    """The archive batch that holds a run of `job_id` that is over, and how it ended, as (batch,
+    "published" or "failed"), or None (#2340 follow-up, #2725). Only the latest batch with the job
+    counts: a job can run again under the same id once BOINC has purged its workunit, so an
+    earlier batch says nothing about a later run whose own batch isn't proven.
 
     The history archive (archive_history.py, held-archive.sh) takes a published page's journal
     and spool out of the hand-off, and its bridge journal and spool out of the BOINC host. It
@@ -4721,25 +5023,27 @@ def archived_published_run(archive, job_id):
 
     A batch counts only when `archive` is given (--archive-dir), its dispatch and bridge
     receipts are both complete for the batch's manifest, and the archived journal is the
-    same job at `published`. Anything else, or any error reading them, is None, and the tick
-    stops on the mismatch as before."""
+    same job at `published` or `failed`. Anything else, or any error reading them, is None, and
+    the tick stops on the mismatch as before. A page whose job failed for good is archived the same way
+    (`archive_history.py dispatch --include-failed`), with its journal at `failed`."""
     if archive is None or not ID.fullmatch(job_id):
         return None
     try:
-        for path in sorted(archive.glob(f"batches/[0-9]*/handoff/dispatch/jobs/{job_id}/record.json")):
-            batch = path.parents[4]
-            if path.is_symlink() or path.stat().st_size > 131072:  # read_journal_cache's journal limit
-                continue
-            record = json.loads(path.read_text())
-            if not (isinstance(record, dict) and record.get("stage") == "published"
-                    and isinstance(record.get("job"), dict) and record["job"].get("id") == job_id):
-                continue
-            manifest = hashlib.sha256((batch / "manifest.json").read_bytes()).hexdigest()
-            receipts = [json.loads((batch / "receipts" / name).read_text())
-                        for name in ("dispatch.json", "bridge.json")]
-            if all(isinstance(receipt, dict) and receipt.get("complete") is True
-                   and receipt.get("manifest_sha256") == manifest for receipt in receipts):
-                return batch.name
+        path = max(archive.glob(f"batches/[0-9]*/handoff/dispatch/jobs/{job_id}/record.json"),
+                   key=lambda found: int(found.parents[4].name), default=None)
+        if path is None or path.is_symlink() or path.stat().st_size > 131072:  # read_journal_cache's journal limit
+            return None
+        batch = path.parents[4]
+        record = json.loads(path.read_text())
+        if not (isinstance(record, dict) and record.get("stage") in ("published", "failed")
+                and isinstance(record.get("job"), dict) and record["job"].get("id") == job_id):
+            return None
+        manifest = hashlib.sha256((batch / "manifest.json").read_bytes()).hexdigest()
+        receipts = [json.loads((batch / "receipts" / name).read_text())
+                    for name in ("dispatch.json", "bridge.json")]
+        if all(isinstance(receipt, dict) and receipt.get("complete") is True
+               and receipt.get("manifest_sha256") == manifest for receipt in receipts):
+            return batch.name, record["stage"]
     except (OSError, ValueError):
         return None
     return None
@@ -4747,22 +5051,23 @@ def archived_published_run(archive, job_id):
 
 def settled(record):
     """Nothing more for the controller to do with this job: published, failed for good, kept
-    by a held trust scope, or a run the archive holds published (archived_published_run)."""
+    by a held trust scope, or a run the archive holds, published or failed (archived_run_of)."""
     return (record["stage"] in ("published", "failed") or kept_by_policy(record)
-            or bool(record.get("archived_run")))
+            or bool(record.get("archived_run")) or bool(record.get("archived_failed")))
 
 
 def retained_backlog(config, records, owned, selected, pending_jobs, passed=()):
     """Work the global cap counts beyond BOINC's pending workunits: journals of any plan that
     are neither settled nor pending on BOINC (uncollected results, recovered reservations),
-    and selected pages with no journal yet. `passed` are pages passed over for another plan's
+    and selected pages with no journal yet, less those that can't get one until their held
+    message is back (`other_message`). `passed` are pages passed over for another plan's
     journal (#1685): not missing work, though their unsettled journals still count."""
     uncollected = sum(
         not settled(record) and record["job"]["id"] not in pending_jobs
         for record in records
     )
     missing = [page for page in config["pages"] if page["page"] in selected and page["page"] not in owned
-               and page["page"] not in passed]
+               and page["page"] not in passed and not page.get("other_message")]
     return uncollected, missing
 
 
@@ -6284,6 +6589,21 @@ def container_spot_summary(config, state, step=None):
             "lock_busy": spot.get("lock_busy"), "step": step}
 
 
+# What the controller's workers add to a plan's name for their own locks on the BOINC host (SUFFIXES
+# in crates/usnm-controller/src/config.rs). The host takes names of up to 63 characters.
+WORKER_SCOPES = ("-refill", "-claim", "-collect")
+
+
+# What the collect worker does not follow (TICK_ONLY in crates/usnm-controller/src/settings.rs, and
+# the spot check): with one of these it would refuse a plan whose tick collects nothing.
+COLLECT_WORKER_REFUSES = (CONTAINER_SPOT_KEY, "native_hosts", "cohort", "cohorts", "reread_list",
+                          "reread_list_sha256")
+
+
+def collect_worker_refuses(config):
+    return any(config.get(key) is not None for key in COLLECT_WORKER_REFUSES)
+
+
 def validate_refill_first(config, refill_first_under, collect_budget_secs):
     """--refill-first-under and --collect-budget-secs, for container OCR plans only: a native
     plan's collect decides whether the plan is paused, so its refill must come after it."""
@@ -6304,17 +6624,26 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
          gold_refill_when_empty=False, backlog_refill_when_empty=False, backlog_refill_under=None,
          refill_first_under=None, collect_budget_secs=None,
          sibling_live=None, sibling_claimed=None, sibling_deadline_retries=None,
-         journal_high=None, journal_low=None, global_hard_cap=None, archive_dir=None, refill_worker=None):
+         journal_high=None, journal_low=None, global_hard_cap=None, archive_dir=None, refill_worker=None,
+         collect_worker=False):
     """One tick. `admission` (an Admission, #1836) is the lock of a plan that ticks beside others:
     gold, and publishing held pages through claims, exports, submits and spot replays, run only
     while it is held, after reading every plan's journals, claims (`refresh_sibling_claims`) and
     workunits again.
 
     `refill_worker` is the hand-over file of the worker that claims, exports and submits for this
-    plan: the tick takes the worker's claims into its state and does everything else."""
+    plan: the tick takes the worker's claims into its state and does everything else.
+
+    `collect_worker`: a worker collects this plan's results. The tick collects none, and notes in
+    its state that it leaves them, which the worker waits for."""
     require(refill_worker is None or (config.get("source") == "queue" and admission is not None
                                       and config.get("app", OCR_APP_NAME) == OCR_APP_NAME),
             f"--refill-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope")
+    require(not collect_worker or (config.get("source") == "queue" and admission is not None
+                                   and config.get("app", OCR_APP_NAME) == OCR_APP_NAME
+                                   and not collect_worker_refuses(config)),
+            f"--collect-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope and none of "
+            f"{', '.join(COLLECT_WORKER_REFUSES)}")
     if config.get("app") == SURYA_APP_NAME:
         require(admission is None, "--plan-scope is for hand-off plans")
         require(refill_cap is None, "--refill-cap is for OCR plans")
@@ -6374,6 +6703,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         state["refill_worker_file"] = str(refill_worker)
         state.setdefault("refill_worker_seq", 0)
         unsure = ()
+    if collect_worker:
+        state["collect_worker"] = True
+    else:
+        state.pop("collect_worker", None)
+        state.pop("superseded_reservations", None)
     snapshot = transport.inventory()
     now = time.time() if now is None else now
     tick_started = time.monotonic()
@@ -6451,7 +6785,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 and (job.get("spool") is None or isinstance(job["spool"], str))
                 and ("spool_failed" not in job
                      or (job["spool_failed"] is True and isinstance(job.get("spool"), str)))
-                and isinstance(job.get("refused_at", ""), str),
+                and isinstance(job.get("refused_at", ""), str)
+                and isinstance(job.get("refused_stamp", ""), str),
                 "invalid server job record")
     warn_near_cap("bridge_journals", len(server), MAX_JOBS, now)
     # Bundles whose journals are gone count as rows but add no pages, so warn on the larger.
@@ -6479,20 +6814,33 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # changed. Another plan's too: the global backlog counts every plan's unsettled journals.
     # Once proven, the job is kept in state["archived_runs"] (job -> batch) while its journal
     # is reserved, so a later purge of the workunit row doesn't make it new work again.
+    # A run the archive holds failed (#2725) is marked `archived_failed` instead: never submitted
+    # while BOINC has the workunit, but no result, so its message is not deleted as already read.
+    # It is kept in both state["archived_runs"], which the workers read as settled, and
+    # state["archived_failed_runs"], which tells the two apart. That goes for a retry too: a page
+    # that came back after the archive and failed again can get a retry with the id of its earlier
+    # one, whose workunit BOINC may still have.
     archived_runs = {}
     proven = state.get("archived_runs") if isinstance(state.get("archived_runs"), dict) else {}
+    proven_failed = (state.get("archived_failed_runs")
+                     if isinstance(state.get("archived_failed_runs"), dict) else {})
 
     def archived_run(record):
         job_id = record["job"]["id"]
-        if (archive_dir is None or record.get("stage") != "reserved" or record.get("retry")
+        if (archive_dir is None or record.get("stage") != "reserved"
                 or record.get("held") or job_id in pending_jobs or job_id in server):
             return None
-        if isinstance(proven.get(job_id), str):
-            return proven[job_id]
+        if record.get("retry"):
+            run = archived_run_of(archive_dir, job_id) if job_id in existing_jobs else None
+            return run if run is not None and run[1] == "failed" else None
+        if isinstance(proven.get(job_id), str) and job_id not in proven_failed:
+            return proven[job_id], "published"
         if job_id not in existing_jobs:
             return None
+        if isinstance(proven_failed.get(job_id), str):
+            return proven_failed[job_id], "failed"
         if job_id not in archived_runs:
-            archived_runs[job_id] = archived_published_run(archive_dir, job_id)
+            archived_runs[job_id] = archived_run_of(archive_dir, job_id)
         return archived_runs[job_id]
 
     def read_records():
@@ -6502,18 +6850,24 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     and not record.get("held") and archived_elsewhere(record)):
                 record["held"] = "archived as held by another plan with the same worker"
                 elsewhere_held.add(record["job"]["id"])
-            batch = archived_run(record)
-            if batch is not None:
-                record["archived_run"] = batch
+            run = archived_run(record)
+            if run is not None:
+                record["archived_run" if run[1] == "published" else "archived_failed"] = run[0]
         if archive_dir is not None:
+            keep_failed = {record["job"]["id"]: record["archived_failed"] for record in found
+                           if record.get("archived_failed")}
             keep = {record["job"]["id"]: record["archived_run"] for record in found
-                    if record.get("archived_run")}
-            if keep:
-                state["archived_runs"] = keep
-            else:
-                state.pop("archived_runs", None)
-            proven.clear()
-            proven.update(keep)
+                    if record.get("archived_run")} | keep_failed
+            for key, kept, known in (("archived_runs", keep, proven),
+                                     ("archived_failed_runs", keep_failed, proven_failed)):
+                if kept:
+                    state[key] = kept
+                else:
+                    state.pop(key, None)
+                known.clear()
+                known.update(kept)
+        if feed:
+            feed.drop_given_up(found)
         if feed and "refill_worker_file" in state:
             # After the journals: the worker names a claim there before it exports the page.
             feed.take_over(found, now)
@@ -6544,6 +6898,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     journal_count = len(records)
     journal_capped = journal_soft_cap(journal_count, bool(state.get("journal_soft_cap", False)))
     state["journal_soft_cap"] = journal_capped
+    # For held-archive.sh --yield-journals-under, which has no other cheap count.
+    state["journal_count"] = journal_count
     # A queue-fed plan passes over a claimed page another plan's journal is for (#1685): it
     # exports, submits and collects nothing for it, and logs it for `archive_history.py
     # reconcile`, so one stranded page doesn't stop the plan. A fixed page list still refuses.
@@ -6578,6 +6934,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 pass
         superseded.clear()
         superseded.update(taken)
+        if collect_worker:
+            # Its results are collected all the same, and only the tick knows which these are.
+            state["superseded_reservations"] = dict(superseded)
         new = sorted(set(superseded) - superseded_reported)
         if new:
             superseded_reported.update(new)
@@ -6629,6 +6988,14 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 sort_keys=True), file=sys.stderr, flush=True)
         except (OSError, ValueError):
             pass
+    archived_failed = sorted((page, record["job"]["id"], record["archived_failed"])
+                             for page, record in owned.items() if record.get("archived_failed"))
+    if archived_failed:
+        log_event({
+            "event": "boinc_batch_archived_failed_job", "schema_version": 1, "plan": config["plan"],
+            "pages": [{"page": page, "job": job_id, "batch": batch} for page, job_id, batch in archived_failed],
+            "message": "exported again under the job id of a job that failed for good and was archived: BOINC "
+                       "keeps its workunit, so it is never submitted. Settle the page by hand (#2725)"})
     rebuilt = sorted((page, record["job"]["id"]) for page, record in owned.items()
                      if rebuilt_failed_first_attempt(record, server.get(record["job"]["id"])))
     if rebuilt:
@@ -6803,7 +7170,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             continue  # its scope is held (#835): collected again only by hand, once lifted
         if job_id in kept_out:
             continue  # a cross-build spot pair is out of its limits: not imported until settled
-        if record["stage"] != "published" and remote and remote["spool"]:
+        if given_up_before(record, remote):
+            continue
+        if record["stage"] != "published" and remote and remote["spool"] and not collect_worker:
             if len(to_collect) >= collect_limit:
                 collect_truncated = True  # the rest is backlog, for the next tick
                 continue
@@ -6907,18 +7276,18 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             state["collect_after"] = to_collect[-1][0]
             persist()
 
-    def run_collect():
-        """Collect `to_collect` and read the journals again. Before the refill, or after it on a
-        refill-first tick."""
+    def run_collect(budget_secs=collect_budget_secs):
+        """Collect `to_collect`, for at most `budget_secs` if given, and read the journals again.
+        Before the refill, or after it on a refill-first tick."""
         nonlocal to_collect, collect_error, recollect_failed, records, owned
         attempted = None  # the jobs a failed collect got to, when it stops at the first failure
         collect_reported = False  # the failure path has already logged what the collect published
         try:
             if hasattr(transport, "collect_batch"):
-                if collect_budget_secs is None:
+                if budget_secs is None:
                     transport.collect_batch(to_collect)
                 else:
-                    to_collect = transport.collect_batch(to_collect, budget_seconds=collect_budget_secs)
+                    to_collect = transport.collect_batch(to_collect, budget_seconds=budget_secs)
                     mark_collected()
             else:
                 attempted = []
@@ -7194,6 +7563,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         backlog_open = True
     if refill_first:
         backlog_open = True  # this tick's collect comes after the refill
+    # With --collect-worker this tick has no collect to put the refill before, but the limit's
+    # promise is the same: a queue below it is refilled however many results wait.
+    if (collect_worker and refill_first_under is not None and has_ocr_attribution
+            and ocr_unsent < refill_first_under):
+        backlog_open = True
 
     was_refilling = bool(state.get("refilling", False))
     if high_target == 0:
@@ -7247,6 +7621,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             journal_count = len(records)
             journal_capped = journal_soft_cap(journal_count, journal_capped)
             state["journal_soft_cap"] = journal_capped
+            state["journal_count"] = journal_count
             room_inventory = fresh
             room_workunits = room_in_flight
             # The other apps' share as the fresh inventory has it, with the total it goes with.
@@ -7286,6 +7661,111 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # Every tick, so the list stays current when this one claims nothing (#1754).
         feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))
         feed.publish_settled()
+
+    def last_refused(record):
+        # A job the server's checks refused stays reserved (docs/boinc/server/job-gate.md). It
+        # goes after the others, the one refused longest ago first, so a prefix of refused
+        # jobs can't use up submit_limit tick after tick.
+        return server.get(record["job"]["id"], {}).get("refused_at") or ""
+
+    def submittable():
+        """The jobs of `owned` this tick may submit now, in order, with the set of all that wait
+        for a submission and the limit. What the tick already submitted (`submitted_jobs`) is in
+        neither: its journal is unsettled and not in the inventory, so it counts as backlog."""
+        # A held job (#835) stays `reserved` once collected. Its bridge journal says `submitted`
+        # until it is archived; restored from the archive it has none, and is never submitted.
+        candidates = {record["job"]["id"] for record in owned.values()
+                      if not record.get("retry") and record["stage"] == "reserved"
+                      and not kept_by_policy(record)
+                      and record["job"]["id"] not in existing_jobs
+                      and record["job"]["id"] not in submitted_jobs
+                      and server.get(record["job"]["id"], {}).get("stage") in (None, "reserved")
+                      and not given_up_before(record, server.get(record["job"]["id"]))}
+        backlog = sum(not settled(record) and
+                      record["job"]["id"] not in pending_jobs | candidates for record in records)
+        # Selected pages that still need a job. One that can't get it until its held message is
+        # back (`other_message`) takes no room from the jobs that can go now.
+        waiting = {page["page"] for page in config["pages"] if page.get("other_message")}
+        unjournaled = sum(page not in owned and page not in conflicts and page not in waiting
+                          for page in selected)
+        backlog += unjournaled
+        cohort_backlog = backlog
+        if native:
+            cohort_backlog = sum(not settled(record) and
+                                 record["job"]["id"] not in pending_jobs | candidates
+                                 for record in owned.values())
+            cohort_backlog += unjournaled
+        cohort_submit_room = max(0, target - ocr_in_flight - cohort_backlog)
+        # Every plan's unsettled journals not pending in the inventory the room is counted from.
+        global_backlog = (sum(not settled(record) and record["job"]["id"] not in room_pending | candidates
+                              for record in records)
+                          + unjournaled)
+        global_submit_room = max(0, global_room(cohort_info, room_in_flight + global_backlog, room_other)
+                                 - replay_reserve)
+        submit_limit = min(refill - submitted, cohort_submit_room, global_submit_room)
+        to_submit = []
+        for record in sorted(owned.values(), key=last_refused):
+            job_id = record["job"]["id"]
+            # A native plan scans every reserved job: one no admitted host has room for is passed
+            # over, and submit_limit bounds the ones assigned (#1780), so a prefix of such jobs
+            # can't hold back the rest tick after tick.
+            if not record.get("retry") and record["stage"] == "reserved" and \
+                    not settled(record) and job_id not in submitted_jobs and \
+                    server.get(job_id, {}).get("stage") in (None, "reserved") and \
+                    not given_up_before(record, server.get(job_id)) and \
+                    (native or len(to_submit) < submit_limit):
+                if not native:
+                    require(job_id not in existing_jobs,
+                            f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
+                to_submit.append(job_id)
+        if config.get("column_cut") and to_submit:
+            # Single pages and leftovers aren't pinned: refuse while an older worker could get
+            # them (#2122), after collection, as for a pin the scheduler won't send.
+            problem = column_cut_version_problem(snapshot, config["column_cut_app_version"])
+            require(problem is None, problem or "")
+            # A bridge older than HANDOFF_COLUMN_CUT exports the page whole: such a job is not
+            # submitted under the plan, nor bundled with its cut jobs.
+            jobs = {record["job"]["id"]: record["job"] for record in owned.values()}
+            whole = sorted(job_id for job_id in to_submit
+                           if jobs[job_id]["engine"].get("column_cut") is not True)
+            require(not whole, f"column_cut plan has {len(whole)} reserved job(s) without engine.column_cut "
+                               f"(first {whole[0] if whole else ''}): the bridge exported them whole; "
+                               "update the bridge image and reconcile them before submitting")
+        return to_submit, candidates, submit_limit
+
+    def submit_batched(to_submit, *, full_only=False):
+        """Submit these jobs through submit_batch and return the ones sent. `full_only` leaves out
+        those that don't fill a workunit yet: a later export may fill it."""
+        if max(config.get("pages_per_unit", {}).values(), default=1) > 1:
+            by_id = {record["job"]["id"]: record for record in owned.values()}
+            units = units_of(config, [by_id[j] for j in to_submit])
+            if full_only:
+                sizes = {**config["pages_per_unit"], **config.get("unit_pages_now", {})}
+
+                def full(unit):
+                    # Against its own queue's size, as units_of splits them.
+                    reason = by_id[unit[0]]["job"]["message"].get("reason")
+                    return len(unit) >= sizes.get(QUEUE_OF_REASON.get(reason, "ocr-bulk"), 1)
+
+                units = [unit for unit in units if full(unit)]
+                to_submit = [job_id for unit in units for job_id in unit]
+            if units:
+                # Pinned units the scheduler won't send starve the plan (#1687): refuse,
+                # after collection, so controller_tick pages and nothing is submitted.
+                if "ocr_app_versions" not in snapshot:
+                    print(json.dumps({
+                        "event": "boinc_batch_pin_unchecked", "schema_version": 1,
+                        "app_version_num": config["bundle_app_version"],
+                        "message": "the inventory has no ocr_app_versions (a server image from "
+                                   "before #1687): units submitted without checking their pin"},
+                        sort_keys=True), file=sys.stderr, flush=True)
+                problem = pinned_version_problem(snapshot, config["bundle_app_version"])
+                require(problem is None, problem or "")
+            transport.submit_batch(to_submit, units)
+        else:
+            transport.submit_batch(to_submit)
+        return to_submit
+
     if (allocating and target and (not held or backlog_open) and not drain and not gold_holds
             and not native_paused and refill_worker is None):
         if free > 0 and not journal_capped:
@@ -7297,8 +7777,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 # The fresh claims are allocated now: one another plan's journal is for is passed
                 # over and reported, even when nothing else is exported (#1685).
                 owned = own(records)
-            fresh = [page for page in config["pages"] if page["page"] not in selected][
-                :min(refill, free, journal_room())] if not sync_lock_busy else []
+            fresh = [page for page in config["pages"]
+                     if page["page"] not in selected and not page.get("other_message")][
+                :min(refill, free, journal_room())]
             for page in fresh:
                 selected[page["page"]] = now
             persist()
@@ -7318,22 +7799,23 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                    if record["plan"] != config["plan"]
                    and (record["plan"], record["job"]["id"]) not in read_past} - set(superseded)
         export = [page for page in config["pages"] if page["page"] in selected and
-                  not page.get("cut_short") and
+                  not page.get("cut_short") and not page.get("other_message") and
                   page["page"] not in foreign and page["page"] not in conflicts and
                   (page["page"] not in owned or retried(page) or
                    (owned[page["page"]]["stage"] == "prepared"
                     and not owned[page["page"]].get("retry")))]
-        if journal_capped or sync_lock_busy:
-            # No new journals at the soft cap: claimed pages wait for the next tick under it. Nor
-            # when the claim just found ocr-sync holding its lock (#2640): an export waits up to 15
-            # minutes for the same lock, with the hand-off lock held.
+        if journal_capped:
+            # No new journals at the soft cap: claimed pages wait for the next tick under it. A
+            # claim that gave up on ocr-sync's lock holds no export back: the export does not
+            # take that lock (#2729).
             export = []
         if export:
             # Never past the high mark (#2131): an exported page adds at most one journal (a
             # retry adds its own, a bundle one for all its pages), so the pages a tick exports
             # bound the journals it adds by the room left under the mark, counted under the lock.
             export = export[:min(refill, journal_room())]
-            for group in chunks(export, WIDE_STEP_IDS):  # an export step: WIDE_STEP_IDS pages and journals
+            groups = list(chunks(export, WIDE_STEP_IDS))  # an export step: WIDE_STEP_IDS pages and journals
+            for number, group in enumerate(groups, 1):
                 pages = {page["page"] for page in group}
                 # Each journal's page, so each execution reads only its own pages' journals. Not
                 # another plan's whole reading of a page on the re-read list (#2122): the plan
@@ -7352,69 +7834,38 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 if truncated and feed:
                     feed.settle_export_truncated(truncated, selected, now, owned)
                     export = [page for page in export if page["page"] not in truncated]
+                if number < len(groups) and not native and getattr(transport, "batch_submit", False):
+                    # A long export goes to BOINC group by group, so hosts get the first pages
+                    # while the rest are exported. The last group, and what doesn't fill a workunit
+                    # before it, go with the submission below, as a tick of one group does.
+                    try:
+                        read = read_records()
+                    except (RuntimeError, ValueError, OSError) as error:
+                        # Nothing depends on this read: the submission below has its own, which
+                        # still stops the tick on a journal it can't read.
+                        print(json.dumps({"event": "boinc_batch_group_submit_skipped", "schema_version": 1,
+                                          "plan": config["plan"], "group": number, "groups": len(groups),
+                                          "reason": f"{type(error).__name__}: {error}"[:300]},
+                                         sort_keys=True), file=sys.stderr, flush=True)
+                        continue
+                    records = read
+                    owned = own(records)
+                    ready, _, _ = submittable()
+                    sent = submit_batched(ready, full_only=True) if ready else []
+                    submitted += len(sent)
+                    submitted_jobs.update(sent)
             records = read_records()
+            # With this tick's exports, for the archive's --yield-journals-under. The event and the
+            # caps above keep the count the room was worked out from.
+            state["journal_count"] = len(records)
             owned = own(records)
+            if feed:
+                skipped = feed.settle_export_skipped(export, records, selected, owned, conflicts)
+                export = [page for page in export if page["page"] not in skipped]
             stuck = sorted(page["page"] for page in export if retried(page))
             require(not stuck, f"the deadline retry of {', '.join(stuck)} exported no job of its own; "
                     "reconcile it before the next tick")
-        # A held job (#835) stays `reserved` once collected. Its bridge journal says `submitted`
-        # until it is archived; restored from the archive it has none, and is never submitted.
-        candidates = {record["job"]["id"] for record in owned.values()
-                      if not record.get("retry") and record["stage"] == "reserved"
-                      and not kept_by_policy(record)
-                      and record["job"]["id"] not in existing_jobs
-                      and server.get(record["job"]["id"], {}).get("stage") in (None, "reserved")}
-        backlog = sum(not settled(record) and
-                      record["job"]["id"] not in pending_jobs | candidates for record in records)
-        backlog += sum(page not in owned and page not in conflicts for page in selected)
-        cohort_backlog = backlog
-        if native:
-            cohort_backlog = sum(not settled(record) and
-                                 record["job"]["id"] not in pending_jobs | candidates
-                                 for record in owned.values())
-            cohort_backlog += sum(page not in owned and page not in conflicts for page in selected)
-        cohort_submit_room = max(0, target - ocr_in_flight - cohort_backlog)
-        # Every plan's unsettled journals not pending in the inventory the room is counted from.
-        global_backlog = (sum(not settled(record) and record["job"]["id"] not in room_pending | candidates
-                              for record in records)
-                          + sum(page not in owned and page not in conflicts for page in selected))
-        global_submit_room = max(0, global_room(cohort_info, room_in_flight + global_backlog, room_other)
-                                 - replay_reserve)
-        submit_limit = min(refill, cohort_submit_room, global_submit_room)
-        to_submit = []
-
-        def last_refused(record):
-            # A job the server's checks refused stays reserved (docs/boinc/server/job-gate.md). It
-            # goes after the others, the one refused longest ago first, so a prefix of refused
-            # jobs can't use up submit_limit tick after tick.
-            return server.get(record["job"]["id"], {}).get("refused_at") or ""
-
-        for record in sorted(owned.values(), key=last_refused):
-            job_id = record["job"]["id"]
-            # A native plan scans every reserved job: one no admitted host has room for is passed
-            # over, and submit_limit bounds the ones assigned (#1780), so a prefix of such jobs
-            # can't hold back the rest tick after tick.
-            if not record.get("retry") and record["stage"] == "reserved" and \
-                    not settled(record) and \
-                    server.get(job_id, {}).get("stage") in (None, "reserved") and \
-                    (native or len(to_submit) < submit_limit):
-                if not native:
-                    require(job_id not in existing_jobs,
-                            f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
-                to_submit.append(job_id)
-        if config.get("column_cut") and to_submit:
-            # Single pages and leftovers aren't pinned: refuse while an older worker could get
-            # them (#2122), after collection, as for a pin the scheduler won't send.
-            problem = column_cut_version_problem(snapshot, config["column_cut_app_version"])
-            require(problem is None, problem or "")
-            # A bridge older than HANDOFF_COLUMN_CUT exports the page whole: such a job is not
-            # submitted under the plan, nor bundled with its cut jobs.
-            jobs = {record["job"]["id"]: record["job"] for record in owned.values()}
-            whole = sorted(job_id for job_id in to_submit
-                           if jobs[job_id]["engine"].get("column_cut") is not True)
-            require(not whole, f"column_cut plan has {len(whole)} reserved job(s) without engine.column_cut "
-                               f"(first {whole[0] if whole else ''}): the bridge exported them whole; "
-                               "update the bridge image and reconcile them before submitting")
+        to_submit, candidates, submit_limit = submittable()
         if native:
             # Each unit to one of the plan's hosts with room: its CPUs, at most pages_per_host,
             # less its units not yet settled. Recorded before submission, so a tick that stops
@@ -7508,24 +7959,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                         native_paused = state["native_paused"]
                     to_submit = []
         elif hasattr(transport, "submit_batch"):
-            if max(config.get("pages_per_unit", {}).values(), default=1) > 1:
-                by_id = {record["job"]["id"]: record for record in owned.values()}
-                units = units_of(config, [by_id[j] for j in to_submit])
-                if any(len(unit) > 1 for unit in units):
-                    # Pinned bundles the scheduler won't send starve the plan (#1687): refuse,
-                    # after collection, so controller_tick pages and nothing is submitted.
-                    if "ocr_app_versions" not in snapshot:
-                        print(json.dumps({
-                            "event": "boinc_batch_pin_unchecked", "schema_version": 1,
-                            "app_version_num": config["bundle_app_version"],
-                            "message": "the inventory has no ocr_app_versions (a server image from "
-                                       "before #1687): bundles submitted without checking their pin"},
-                            sort_keys=True), file=sys.stderr, flush=True)
-                    problem = pinned_version_problem(snapshot, config["bundle_app_version"])
-                    require(problem is None, problem or "")
-                transport.submit_batch(to_submit, units)
-            else:
-                transport.submit_batch(to_submit)
+            submit_batched(to_submit)
         else:
             for job_id in to_submit:
                 transport.submit(job_id)
@@ -7619,7 +8053,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             not settled(record) and record["job"]["id"] not in pending_jobs
             for record in (owned.values() if native else records)
         )
-        post_missing = sum(page not in owned and page not in conflicts for page in selected)
+        blocked = {page["page"] for page in config["pages"] if page.get("other_message")}
+        post_missing = sum(page not in owned and page not in conflicts and page not in blocked
+                           for page in selected)
         post_cohort_pending = ocr_in_flight + post_uncollected_not_pending + post_missing
         state["refilling"] = going_on and high_target != 0 and post_cohort_pending < high_target
 
@@ -7639,7 +8075,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         state["refilling"] = high_target != 0 and (refilling or was_refilling)
         persist()
         to_collect = [(job_id, spool) for job_id, spool in put_off if job_id not in resubmitted]
-        run_collect()
+        if sync_lock_busy and collect_budget_secs is not None:
+            run_collect(min(collect_budget_secs, SYNC_BUSY_COLLECT_SECONDS))
+        else:
+            run_collect()
         if CONTAINER_SPOT_KEY in config:
             container_spot_draw(config, state, persist, now, owned, server, [j for j, _ in to_collect])
         settle_failed(owned)
@@ -7723,6 +8162,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         alerts.append({"code": "ownership_conflict", "pages": len(disputed),
                        "first": [{"page": page, "other_plans": conflicts[page]["plans"]}
                                  for page in disputed[:5]]})
+    lasting = lasting_claim_conflicts(state, now, int(config.get("lease_hours") or 24))
+    if lasting:
+        alerts.append({"code": "claim_conflict", "pages": lasting})
     if native_paused:
         alerts.append({"code": "native_paused", "app": NATIVE_APP_NAME, **native_paused,
                        "message": "native OCR paused; inspect the held results, then --resume-native"})
@@ -7764,7 +8206,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "scope_held": scope_held,
         "scope_held_archived": len(state.get("archived_held", {})),
         "scope_held_elsewhere": len(elsewhere_held),
-        "ownership_conflicts": len(disputed),
+        "ownership_conflicts": len(disputed) + lasting,
+        "claim_conflicts": lasting,
         "settled_elsewhere": len(conflicts) - len(disputed),
         "superseded_reservations": len(superseded),
         "stood_down": sum(1 for entry in conflicts.values() if entry.get("stood_down")),
@@ -8078,10 +8521,18 @@ def run_main(argv=None):
                         help="with --plan-scope: usnm-controller claims, exports and submits for this plan and "
                              "names its claims in FILE; the tick takes them into its state, refills nothing and "
                              "does the rest. To take the refill back, stop the worker and drop the flag")
+    parser.add_argument("--collect-worker", action="store_true",
+                        help="with --plan-scope, --batch-spool-out, --batch-collect and --ssh-reads: usnm-controller "
+                             "collects this plan's results; the tick collects none and does the rest. To take the "
+                             "collection back, stop the worker and drop the flag")
     parser.add_argument("--onprem-handoff", action="append", choices=sorted(ONPREM_HANDOFF), default=[],
                         help="run this hand-off step (claim, with its release, or collect) on the on-prem BOINC "
                              "host through step_command instead of the Azure hand-off job; repeat for both (#967)")
     args = parser.parse_args(argv)
+    if args.collect_worker:
+        # The worker reads the same flags and knows only their full names.
+        parser.allow_abbrev = False
+        args = parser.parse_args(argv)
     timings = None
     state = None
     try:
@@ -8170,6 +8621,17 @@ def run_main(argv=None):
             args.plan_scope and args.refill_worker.is_absolute() and config.get("source") == "queue"
             and config.get("app", OCR_APP_NAME) == OCR_APP_NAME),
             f"--refill-worker is an absolute path, for queue-fed {OCR_APP_NAME} plans with --plan-scope")
+        require(not args.collect_worker or (
+            args.plan_scope and args.batch_spool_out and args.batch_collect and args.ssh_reads
+            and config.get("source") == "queue" and config.get("app", OCR_APP_NAME) == OCR_APP_NAME
+            and not collect_worker_refuses(config)),
+            f"--collect-worker is for queue-fed {OCR_APP_NAME} plans with --plan-scope, --batch-spool-out, "
+            f"--batch-collect and --ssh-reads, and with none of {', '.join(COLLECT_WORKER_REFUSES)}")
+        require(not args.collect_worker or len(config["plan"]) + len("-collect") <= 63,
+                "--collect-worker needs a plan name of at most 55 characters")
+        # The worker has the plan's flags and not the tick's environment.
+        require(not args.collect_worker or args.max_journals is not None or MAX_JOBS == DEFAULT_MAX_JOBS,
+                "--collect-worker needs --max-journals in the plan's flags in place of USNM_MAX_JOURNALS")
         if not args.apply and surya:
             # What-if: the steps a tick would run when the queue is empty, with the largest
             # SURYA_MAX the submit step can get. Nothing is read or run.
@@ -8195,6 +8657,7 @@ def run_main(argv=None):
                 "local_lock": args.local_lock, "ssh_reads": args.ssh_reads,
                 "plan_scope": args.plan_scope,
                 "refill_worker": args.refill_worker is not None,
+                "collect_worker": args.collect_worker,
                 "batch_size": config["batch_size"],
                 "refill_cap": config["batch_size"] if args.refill_cap is None else args.refill_cap,
             }
@@ -8257,12 +8720,15 @@ def run_main(argv=None):
                 step_lock_wait_secs=args.step_lock_wait_secs, local_lock=args.local_lock,
                 ssh_reads=args.ssh_reads, plan_scope=args.plan_scope,
                 refill_worker=args.refill_worker is not None,
+                collect_worker=args.collect_worker,
             )
             tick_kwargs = {"drain": args.drain, "dead_letter_failed": args.dead_letter_failed}
             if args.archive_dir is not None:
                 tick_kwargs["archive_dir"] = args.archive_dir
             if args.refill_worker is not None:
                 tick_kwargs["refill_worker"] = args.refill_worker
+            if args.collect_worker:
+                tick_kwargs["collect_worker"] = True
             if config.get("app") == NATIVE_APP_NAME and NATIVE_SPOT_KEY in config:
                 tick_kwargs["pair_log"] = PairStore(args.state_dir / NATIVE_SPOT_PAIR_LOG).append
                 tick_kwargs["resolution_log"] = PairStore(args.state_dir / NATIVE_SPOT_RESOLUTION_LOG,

@@ -99,7 +99,7 @@ impl Snapshot {
     }
 
     /// Fails if another index version was published since this one was read.
-    pub(crate) async fn ensure_current(&self, state: &State) -> anyhow::Result<()> {
+    pub async fn ensure_current(&self, state: &State) -> anyhow::Result<()> {
         anyhow::ensure!(
             state.current_version().await?.as_deref() == Some(&self.version),
             "published snapshot changed during export; repeat export"
@@ -414,58 +414,58 @@ pub async fn with_retry_reservation<T, F: std::future::Future<Output = anyhow::R
     Ok(output)
 }
 
-/// Check, under the same lock, that every page's ledger row is still the
-/// outstanding one a queue message carried, and write nothing: the row was
-/// written when the message was queued (`ocr-enqueue`, the seeder or the
-/// requests step), and the page's result will be imported against it. A row
-/// that has since been answered, replaced or never existed is refused.
+/// Check that every page's ledger row is still the outstanding one a queue
+/// message carried, and write nothing: the row was written when the message was
+/// queued (`ocr-enqueue`, the seeder or the requests step), and the page's
+/// result will be imported against it. Returns the doc ids of the pages whose
+/// row has since been answered or replaced, or never existed, for the caller to
+/// skip or refuse. Every other problem is an error for the whole call.
+///
+/// It takes no lock. The ledger's files are create-only, so a load during an
+/// `ocr-sync` pass reads whole files, and a pass could always answer a row
+/// right after this returned. Collecting a job checks for this exact row again,
+/// also without the lock, and the import checks under the lock that the page is
+/// still outstanding with the same batch and reason.
+/// Waiting here for a pass (up to 19 minutes) held the host's hand-off lock,
+/// and collection and archiving with it.
+///
+/// `tracked` is refreshed here. A caller that checks again later passes the same one, and only the
+/// files written since are read.
 pub async fn adopt(
     state: &State,
     curated: &dyn ObjectStore,
     snapshot: &Snapshot,
+    tracked: &mut ledger::Tracked,
     rows: &[ledger::Queued],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     anyhow::ensure!(
         !rows.is_empty() && rows.len() <= MAX_COHORT_PAGES,
         "adopt 1 to {MAX_COHORT_PAGES} pages"
     );
-    let owner = usnm_state::owner_id();
-    let lease = take_waiting(state, &owner).await?;
-    let result = async {
+    snapshot.ensure_current(state).await?;
+    tracked.refresh(curated).await?;
+    let mut seen = HashSet::new();
+    let mut answered = Vec::new();
+    for row in rows {
+        anyhow::ensure!(seen.insert(&row.doc_id), "duplicate cohort page");
         anyhow::ensure!(
-            state.current_version().await?.as_deref() == Some(&snapshot.version),
-            "published snapshot changed during export; repeat export"
+            snapshot.batch_version(&row.batch) == Some(row.batch_version),
+            "selected batch version is not published"
         );
-        let ledger = ledger::load(curated).await?;
-        let mut seen = HashSet::new();
-        for row in rows {
-            anyhow::ensure!(seen.insert(&row.doc_id), "duplicate cohort page");
-            anyhow::ensure!(
-                snapshot.batch_version(&row.batch) == Some(row.batch_version),
-                "selected batch version is not published"
-            );
-            let key = usnm_core::ids::PageKey::from_doc_id(&row.doc_id)?;
-            anyhow::ensure!(
-                snapshot.titles.contains_key(&key.lccn),
-                "selected title is not published"
-            );
-            anyhow::ensure!(
-                !snapshot.is_japanese(&key.lccn),
-                "Japanese titles use the existing Japanese OCR pipeline"
-            );
-            anyhow::ensure!(
-                ledger.outstanding(&row.doc_id) == Some(row),
-                "the queued page is no longer outstanding in the ledger"
-            );
+        let key = usnm_core::ids::PageKey::from_doc_id(&row.doc_id)?;
+        anyhow::ensure!(
+            snapshot.titles.contains_key(&key.lccn),
+            "selected title is not published"
+        );
+        anyhow::ensure!(
+            !snapshot.is_japanese(&key.lccn),
+            "Japanese titles use the existing Japanese OCR pipeline"
+        );
+        if tracked.ledger.outstanding(&row.doc_id) != Some(row) {
+            answered.push(row.doc_id.clone());
         }
-        lease.check()?;
-        Ok(())
     }
-    .await;
-    drop(lease);
-    let unlock = state.unlock(LOCK, &owner).await;
-    result?;
-    unlock
+    Ok(answered)
 }
 
 /// The `ocr-sync` lock held across a pass. Every producer writes a
@@ -570,13 +570,99 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            let adopted = adopt(&s, curated.as_ref(), &snapshot, &rows)
-                .await
-                .unwrap_err()
-                .to_string();
+            let adopted = adopt(
+                &s,
+                curated.as_ref(),
+                &snapshot,
+                &mut Default::default(),
+                &rows,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert_eq!(reserved == "reserve 1 to 500 pages", cap, "{n}: {reserved}");
             assert_eq!(adopted == "adopt 1 to 500 pages", cap, "{n}: {adopted}");
         }
+    }
+
+    #[tokio::test]
+    async fn adopt_does_not_wait_for_a_pass_and_names_an_answered_page() {
+        let s = state();
+        s.set_current_version("v1").await.unwrap();
+        // The hourly pass has the lock for longer than any test waits.
+        s.lock(LOCK, "ocr-sync-run", chrono::Duration::minutes(15))
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let curated = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
+        let snapshot = Snapshot {
+            version: "v1".into(),
+            batches: vec![RunBatch {
+                batch: "test_batch".into(),
+                curated: usnm_state::state::Curated {
+                    version: 1,
+                    parts: Vec::new(),
+                    counts: String::new(),
+                    pages: 2,
+                    ok_pages: 2,
+                    lccns: vec!["sn00000001".into()],
+                    source_sha256: String::new(),
+                    first: String::new(),
+                    last: String::new(),
+                },
+            }],
+            titles: HashMap::from([("sn00000001".into(), vec!["eng".into()])]),
+        };
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut rows = rows(2);
+        for row in &mut rows {
+            row.queued_at = at;
+        }
+        ledger::write_queued(curated.as_ref(), &rows, at, "seed")
+            .await
+            .unwrap();
+        let adopt = |rows: Vec<ledger::Queued>| {
+            let (s, curated, snapshot) = (&s, curated.as_ref(), &snapshot);
+            async move {
+                let mut tracked = ledger::Tracked::default();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    adopt(s, curated, snapshot, &mut tracked, &rows),
+                )
+                .await
+                .expect("adopt waited for the ocr-sync lock")
+            }
+        };
+        assert!(adopt(rows.clone()).await.unwrap().is_empty());
+
+        // The pass answers page 1 meanwhile: page 2 is still adopted, page 1 is named.
+        let later = at + chrono::Duration::minutes(1);
+        let imported = ledger::Outcome {
+            doc_id: rows[0].doc_id.clone(),
+            outcome: ledger::IMPORTED.into(),
+            cause: None,
+            kind: None,
+            source: "part".into(),
+            at: later,
+            run: "pass".into(),
+            message_sha256: None,
+        };
+        ledger::write_outcomes(curated.as_ref(), &[imported], later, "pass")
+            .await
+            .unwrap();
+        assert!(adopt(rows[1..].to_vec()).await.unwrap().is_empty());
+        let answered = rows[0].doc_id.clone();
+        assert_eq!(adopt(rows.clone()).await.unwrap(), [answered]);
+        // Any other problem still refuses the whole call, an answered page in it or not.
+        rows[1].batch_version += 1;
+        let refused = adopt(rows).await.unwrap_err().to_string();
+        assert!(refused.contains("not published"), "{refused}");
+
+        // The pass still has its lock.
+        assert!(Held::take_within(&s, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

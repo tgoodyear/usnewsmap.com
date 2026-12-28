@@ -5,6 +5,7 @@ reaches the network.
 """
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -55,6 +56,29 @@ class KvRetry(unittest.TestCase):
         done, calls, _ = self.run_lib('kv_get_optional name "$OUT" || echo missing', fails=0, NOT_FOUND="1")
         self.assertEqual((done.returncode, calls), (0, 1), done.stderr)
         self.assertIn("missing", done.stdout)
+
+    def test_a_mail_relay_that_cannot_be_read_never_stops_the_server(self):
+        script = 'chown() { :; }; SECRETS=$(dirname "$OUT"); fetch_mail_relay; ls "$SECRETS"/mail-relay.json*; echo on'
+        done, calls, _ = self.run_lib(script, fails=0)
+        self.assertEqual((done.returncode, calls), (0, 1), done.stderr)
+        self.assertIn("mail-relay.json\non\n", done.stdout)
+        for fails, extra in ((5, {}), (0, {"NOT_FOUND": "1"})):
+            with self.subTest(fails=fails):
+                done, _, _ = self.run_lib("set -euo pipefail; " + script.replace("ls ", "! ls "), fails=fails, **extra)
+                self.assertEqual((done.returncode, done.stdout), (0, "on\n"), done.stderr)
+                self.assertIn("the site sends no email", done.stderr)
+
+    def test_only_the_serving_container_reads_the_mail_relay(self):
+        self.assertNotIn("mail", LIB.read_text().split("fetch_secrets() {")[1].split("\n}\n")[0])
+        self.assertNotIn("fetch_mail_relay", LIB.with_name("bridge-job.sh").read_text())
+        serve = LIB.with_name("entrypoint.sh").read_text().split("\nserve() {")[1].split("\n}\n")[0]
+        self.assertIn("  fetch_secrets\n  fetch_mail_relay\n", serve)
+
+    def test_every_request_has_a_time_limit(self):
+        calls = [line for line in LIB.read_text().splitlines() if re.search(r"\bcurl (-|--)", line)]
+        self.assertEqual(len(calls), 5)
+        for line in calls:
+            self.assertIn("--max-time", line)
 
     def test_the_token_is_not_on_curls_command_line(self):
         body = LIB.read_text().split("kv_get() {")[1].split("\n}\n")[0]

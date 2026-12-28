@@ -1,6 +1,8 @@
 """Actual make_project, Apache/CGI and daemon lifecycle on an existing reviewed image."""
 import hashlib
 import argparse
+import gzip
+import http.server
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -370,6 +373,204 @@ def code_trees_locked():
     emit("code-trees-locked", locked=len(locked), unsigned_upload="rejected")
 
 
+def site_email():
+    """A private message and the daily summary, through BOINC's own PHP, PHP's mail() and the
+    image's sendmail, to a local stand-in for the mail Worker (docs/boinc/server/email.md)."""
+    received = []
+
+    class Relay(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            ok = self.headers["Authorization"] == "Bearer fixture-token" and "refused" not in body["to"]
+            received.append((ok, body))
+            if body["to"].startswith("slow"):
+                time.sleep(6)
+            reply = json.dumps({"id": "<fixture-id>"} if ok else {"error": "recipient_not_allowed"}).encode()
+            self.send_response(200 if ok else 403)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    relay = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+    threading.Thread(target=relay.serve_forever, daemon=True).start()
+    settings = Path("/dev/shm/boinc/mail-relay.json")
+    settings.write_text(json.dumps({"url": f"http://127.0.0.1:{relay.server_port}/send",
+                                    "token": "fixture-token"}))
+    settings.chmod(0o640)
+    shutil.chown(settings, user="root", group="boincadm")
+    log = Path(ET.parse(PROJECT / "config.xml").findtext("./config/log_dir")) / "mail.log"
+    log.unlink(missing_ok=True)
+    now = int(fixture.sql("SELECT UNIX_TIMESTAMP()"))
+    # pm_notification: 0 none, 1 immediate, 2 daily.
+    users = {}
+    for name, preference in (("sender", 0), ("silent", 0), ("immediate", 1), ("daily", 2), ("second", 2),
+                             ("refused", 1)):
+        users[name] = fixture.insert_row(
+            fixture.sql, "full_fixture", "user", create_time=now, name=f"mail-{name}",
+            email_addr=f"{name}-{now}@example.org", authenticator=f"mail-{name}-{now}")
+        fixture.insert_row(fixture.sql, "full_fixture", "forum_preferences", userid=users[name],
+                           pm_notification=preference)
+    forum = fixture.insert_row(fixture.sql, "full_fixture", "forum", title="Mail forum", description="")
+    try:
+        def message(name):
+            code = ('chdir($argv[1]); require_once("../inc/util.inc"); require_once("../inc/pm.inc"); '
+                    'require_once("../inc/email.inc"); pm_send_msg(BoincUser::lookup_id((int)$argv[2]), '
+                    'BoincUser::lookup_id((int)$argv[3]), "Grüße", "Zeile eins\\nZeile zwei", true);')
+            run("php", "-r", code, "--", str(PROJECT / "html/user"), str(users["sender"]), str(users[name]),
+                user="www-data", group="www-data", extra_groups=["boincadm"])
+
+        # The daily account's two notices have the second account's between them.
+        for name in ("silent", "immediate", "daily", "second", "refused"):
+            message(name)
+        fixture.insert_row(fixture.sql, "full_fixture", "notify", userid=users["daily"], create_time=now,
+                           type=5, opaque=forum)  # NOTIFY_SUBSCRIBED_FORUM
+        assert [(ok, body["to"]) for ok, body in received] == [
+            (True, f"immediate-{now}@example.org"), (False, f"refused-{now}@example.org")], received
+        assert received[0][1]["subject"].endswith("private message"), received[0]
+        assert "Subject: Grüße" in received[0][1]["text"], received[0]
+        assert "Zeile eins\nZeile zwei" in received[0][1]["text"], received[0]
+        received.clear()
+        # As bin/start runs the task: from bin/, as boincadm, appending to the log www-data made.
+        command = next(t.findtext("cmd") for t in ET.parse(PROJECT / "config.xml").iter("task")
+                       if "notify" in t.findtext("cmd"))
+        output = run("sh", "-c", f"./{command}", cwd=PROJECT / "bin", user="boincadm", group="boincadm",
+                     extra_groups=[]).stdout
+        assert [(ok, body["to"]) for ok, body in received] == [
+            (True, f"daily-{now}@example.org"), (True, f"second-{now}@example.org")], received
+        assert "mail-sender" in received[0][1]["text"], received[0]
+        assert "There are new threads in the forum 'Mail forum'" in received[0][1]["text"], received[0]
+        assert "Ending at" in output and "@" not in output, output
+        received.clear()
+        # An address change whose new address is refused still sends the old one its undo link.
+        code = ('chdir($argv[1]); require_once("../inc/util.inc"); require_once("../inc/email.inc"); '
+                '$user = BoincUser::lookup_id((int)$argv[2]); $user->previous_email_addr = $user->email_addr; '
+                '$user->email_addr = "refused-new@example.org"; $user->email_addr_change_time = time(); '
+                'echo "result=", var_export(send_changed_email($user), true);')
+        changed = run("php", "-r", code, "--", str(PROJECT / "html/user"), str(users["silent"]),
+                      user="www-data", group="www-data", extra_groups=["boincadm"]).stdout
+        sent = {body["to"]: (ok, body["text"]) for ok, body in received}
+        assert set(sent) == {"refused-new@example.org", f"silent-{now}@example.org"}, received
+        assert not sent["refused-new@example.org"][0] and sent[f"silent-{now}@example.org"][0], received
+        assert "recover_email.php?id=" in sent[f"silent-{now}@example.org"][1], received
+        assert "result=false" in changed, changed
+        with urllib.request.urlopen("http://127.0.0.1/info.php", timeout=10) as response:
+            policy = response.read().decode()
+        assert "Cloudflare delivers our email" in policy, "the privacy policy does not mention email"
+        assert "shared with organizations" not in policy and "visible only to" not in policy, policy
+        lines = log.read_text()
+        assert [line.split(" ", 1)[1] for line in lines.splitlines()] == [
+            "sent <fixture-id>", "failed http_403 recipient_not_allowed", "sent <fixture-id>",
+            "sent <fixture-id>", "sent <fixture-id>", "failed http_403 recipient_not_allowed"], lines
+        # One page load stops sending after 20 seconds: 4 messages of 6 seconds, then none.
+        received.clear()
+        page = PROJECT / "html/user/mail_limit_fixture.php"
+        page.write_text('<?php require_once("../inc/util.inc"); require_once("../inc/email.inc"); '
+                        '$user = new stdClass; $user->email_addr = "slow@example.org"; '
+                        'for ($i = 0; $i < 6; $i++) echo send_email($user, "s", "b") ? "sent " : "skipped ";')
+        page.chmod(0o644)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1/{page.name}", timeout=60) as response:
+                shown = response.read().decode()
+        finally:
+            page.unlink()
+        assert shown.split() == ["sent"] * 4 + ["skipped"] * 2 and len(received) == 4, (shown, len(received))
+        emit("site-email", immediate="sent", daily="sent", refused="logged", silent="not sent")
+    finally:
+        relay.shutdown()
+        relay.server_close()
+        settings.unlink()
+        ids = ",".join(map(str, users.values()))
+        for table, column in (("forum_preferences", "userid"), ("notify", "userid"),
+                              ("private_messages", "userid"), ("token", "userid"), ("user", "id")):
+            fixture.sql(f"DELETE FROM full_fixture.{table} WHERE {column} IN ({ids})")
+        fixture.sql(f"DELETE FROM full_fixture.forum WHERE id={forum}")
+
+
+def stats_export():
+    """Every account is in the public statistics export unless it opted out."""
+    query, schema = fixture.sql, "full_fixture"
+    kind = int(query(f"SELECT id FROM {schema}.consent_type WHERE shortname='STATSEXPORT'"))
+    rows = lambda user: query(f"SELECT CONCAT_WS(',',consent_time,consent_flag,consent_not_required,source) "
+                              f"FROM {schema}.consent WHERE userid={user} ORDER BY id").splitlines()
+
+    def add(name, authenticator=None):
+        return fixture.insert_row(query, schema, "user", create_time=1000, name=f"stats-{name}",
+                                  email_addr=f"stats-{name}@example.test", total_credit=5, cross_project_id=name,
+                                  authenticator=authenticator or f"stats-{name}")
+
+    def seed():
+        run("./run_in_ops", "./usnm_stats_consent.php", cwd=PROJECT / "bin", user="boincadm", group="boincadm")
+
+    def fetch(path):
+        with urllib.request.urlopen(f"http://127.0.0.1{path}", timeout=10) as response:
+            assert response.headers["Cache-Control"] == "public, max-age=3600", dict(response.headers)
+            return response.read()
+
+    users = {"included": add("included"), "out": add("out"), "deleted": add("deleted", "deleted_1_x")}
+    fixture.insert_row(query, schema, "consent", userid=users["out"], consent_type_id=kind,
+                       consent_time=1000, consent_flag=0, source="Webform")
+    try:
+        seed()
+        seed()
+        assert query(f"SELECT enabled FROM {schema}.consent_type WHERE id={kind}") == "1"
+        assert rows(users["included"]) == ["999,1,1,default"], rows(users["included"])
+        assert rows(users["out"]) == ["1000,0,0,Webform"], rows(users["out"])
+        assert rows(users["deleted"]) == [], rows(users["deleted"])
+        # A default loses to an opt-out saved in the account's first second.
+        users["tied"] = add("tied")
+        seed()
+        fixture.insert_row(query, schema, "consent", userid=users["tied"], consent_type_id=kind,
+                           consent_time=1000, consent_flag=0, source="Webform")
+        # An account newer than the last hourly run: its box is ticked the first time it is shown.
+        users["new"] = add("new")
+        ticked = {}
+        for name in ("new", "out"):
+            request = urllib.request.Request("http://127.0.0.1/prefs_edit.php?subset=project",
+                                             headers={"Cookie": f"auth=stats-{name}"})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                box = re.search(r"<input type=checkbox name=consent_STATSEXPORT ([a-z]*)>", response.read().decode())
+            assert box, f"no statistics-export box for {name}"
+            ticked[name] = box.group(1) == "checked"
+        assert ticked == {"new": True, "out": False}, ticked
+        assert rows(users["new"]) == ["999,1,1,default"], rows(users["new"])
+        shows, hides = add("shows"), add("hides")
+        users.update(shows=shows, hides=hides)
+        query(f"UPDATE {schema}.user SET show_hosts=1 WHERE id IN ({shows},{users['out']})")
+        seed()
+        hosts = {name: fixture.insert_row(query, schema, "host", create_time=1000, userid=users[name],
+                                          total_credit=5, domain_name=f"stats-{name}.example.test",
+                                          host_cpid=f"stats-{name}")
+                 for name in ("shows", "hides", "out", "tied")}
+        run("./db_dump", "-d", "2", "--dump_spec", "../db_dump_spec.xml", cwd=PROJECT / "bin",
+            user="boincadm", group="boincadm")
+        for prefix in ("/stats", "/usnmocr/stats"):
+            listing = fetch(f"{prefix}/")
+            for name in ("tables.xml", "user.gz", "host.gz", "team.gz"):
+                assert f'href="{name}"'.encode() in listing, f"{prefix}/ does not list {name}"
+            ET.fromstring(fetch(f"{prefix}/tables.xml"))
+        exported = gzip.decompress(fetch("/stats/user.gz")).decode()
+        names = sorted(name for name in re.findall(r"<name>(.*?)</name>", exported) if name.startswith("stats-"))
+        assert names == ["stats-hides", "stats-included", "stats-new", "stats-shows"], names
+        assert "example.test" not in exported, "an email address is in the export"
+        machines = gzip.decompress(fetch("/stats/host.gz")).decode()
+        owners = {int(host.findtext("id")): host.findtext("userid") for host in ET.fromstring(machines).iter("host")}
+        owners = {name: owners.get(host, "absent") for name, host in hosts.items()}
+        assert owners == {"shows": str(shows), "hides": None, "out": "absent", "tied": "absent"}, owners
+        assert "example.test" not in machines, "a computer name is in the export"
+        with urllib.request.urlopen("http://127.0.0.1/info.php", timeout=10) as response:
+            page = response.read()
+        validate_page("info.php", response.status, page)
+        assert b"Statistics sites" in page and b"Privacy policy" in page, "info.php lost a section"
+    finally:
+        ids = ",".join(map(str, users.values()))
+        query(f"DELETE FROM {schema}.host WHERE userid IN ({ids}); "
+              f"DELETE FROM {schema}.consent WHERE userid IN ({ids}); DELETE FROM {schema}.user WHERE id IN ({ids})")
+    emit("actual-stats-export", included=4, opted_out=2, deleted=1)
+
+
 def scheduler_rpc(case=None):
     request = urllib.request.Request("http://127.0.0.1/usnmocr_cgi/cgi",
                                     data=b"<scheduler_request><core_client_major_version>8</core_client_major_version>"
@@ -604,9 +805,11 @@ def main():
             feeder_allocation_guard()
         web()
         code_trees_locked()
+        site_email()
         connections()
         if args.phase == "init":
             qwen_tiebreak()
+            stats_export()
         stop_services()
         negatives()
         hashes = json.loads((ROOT / "copied-hashes.json").read_text())

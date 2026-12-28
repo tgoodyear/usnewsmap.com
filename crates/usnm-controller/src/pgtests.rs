@@ -46,6 +46,7 @@ async fn fixture() -> Option<(Db, Config)> {
         app: "app".into(),
         low_unsent: 100,
         refill: None,
+        collect: None,
     };
     let config = Config {
         server_status_url: "https://unused.invalid/".into(),

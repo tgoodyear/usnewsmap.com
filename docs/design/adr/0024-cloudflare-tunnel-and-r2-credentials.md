@@ -6,6 +6,8 @@
   the Cloudflare/Azure cutover.
 - **Amendment 2026-11-30 (maintainer):** a Terraform token for the zone's
   rulesets and tracing, read by CI from Key Vault (item 6).
+- **Amendment 2026-12-26 (the maintainer approved the mail setup):** the BOINC mail relay token
+  (item 7), and the operator token's use for Workers and Email Sending (item 3).
 - **Date:** 2026-10
 - **Relates to:** ADR-0009, ADR-0023; #942, #955; `docs/boinc/server/onprem.md`
 
@@ -32,7 +34,11 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
    the BOINC Key Vault with their managed identity; the BOINC host reads it with its Arc identity.
    It lives only in process environments and `/dev/shm` while a job runs.
 3. **The Cloudflare API token** used to manage the zone, the tunnel and the bucket. It is limited
-   to one client IP and is never given to a workload.
+   to one client IP and is never given to a workload. From 26 December 2026 an operator also uses it to
+   apply [`edge/boinc-mail/terraform`](../../../edge/boinc-mail/README.md): the BOINC mail Worker, its
+   sending domain, and that root's state in the R2 bucket `usnm-tfstate`. Cloudflare grants Workers
+   edits for the whole account, so this stays with the operator token and not with CI's
+   (item 6).
 4. **The tunnel token** for the `usnm-ocrdash` tunnel (added 25 October 2026). `cloudflared` in the
    LAN OCR dashboard's container runs the remotely managed tunnel with it. Its ingress is
    `ocr.usnewsmap.com` → the dashboard's public read-only listener on loopback, which serves only
@@ -73,6 +79,22 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
    allows exactly the two lines that name it. The home network's address, which one Configuration Rule
    names, is kept out of the public repository the same way: it is the secret `usnm-prod-home-egress-ip`
    in the same vault, read by the same identity, and Terraform takes it as a variable.
+
+7. **The mail relay token** (added 26 December 2026), which the BOINC server presents to the
+   `boinc-mail` Worker to send the site's email ([Email from the BOINC site](../../boinc/server/email.md)).
+   We made it, not Cloudflare: a random shared secret that opens only that Worker's `/send`. The
+   Worker sends from one fixed address, one recipient per request, and only to the recipients its
+   `ALLOWED_TO` allows. A leaked token could send mail as the project to those recipients until it is
+   replaced, and could do nothing else at Cloudflare.
+   - _Stored_ in the BOINC Key Vault, in the secret `boinc-mail-relay` with the Worker's address, and
+     as the Worker's secret `RELAY_TOKEN`. It is not in Terraform or its state.
+   - _Read_ by the serving container at each start, with the host's Arc identity, into
+     `/dev/shm/boinc/mail-relay.json` (root and group `boincadm`, mode 0640). Bridge jobs don't fetch it. The
+     vault grants access to the whole vault, so its other readers could read this secret too.
+   - _Expiry:_ none. The Worker checks no date, and an expired token would only stop the email.
+   - _Rotation_ is manual, and due at once if the token may have leaked: set the new value in both
+     places, then restart the server. Messages fail with `http_401` in between, and are logged. To
+     stop all email without a restart, delete the Worker's `ALLOWED_TO`.
 
 Rules for all applicable credentials:
 

@@ -418,6 +418,11 @@ pub async fn prepare(
         !crate::lines::is_ghn(&previous.job),
         "a GHN page's line job is not retried; export the page again in a new plan with another --timeout-secs"
     );
+    // Nor has a Penn State page (#1592).
+    ensure!(
+        !crate::is_psu(&previous.job),
+        "a Penn State page is not retried; export the page again in a new plan with another --timeout-secs"
+    );
     if previous.retry.is_none() && previous.ledger.is_some() {
         let key = previous.job.message.key()?;
         let bytes = opts
@@ -486,16 +491,19 @@ pub async fn prepare(
         );
     }
     let marker_path = opts.spool.join(format!("{workunit}_error"));
-    let marker = if marker_path.try_exists()? {
-        Some(read(&marker_path, boinc::MAX_JSON)?)
+    let timeout_secs = previous.job.engine.timeout_secs;
+    let (marker, reason) = if marker_path.try_exists()? {
+        let marker = read(&marker_path, boinc::MAX_JSON)?;
+        let reason = crate::terminal_reason(Some(&marker), timeout_secs);
+        (Some(marker), reason)
     } else {
+        let no_output = opts.spool.join(format!("{workunit}_no_output_files"));
         ensure!(
-            opts.spool
-                .join(format!("{workunit}_no_output_files"))
-                .try_exists()?,
+            no_output.try_exists()?,
             "no actual assimilator terminal marker"
         );
-        None
+        let note = read(&no_output, boinc::MAX_JSON)?;
+        (None, crate::no_output_reason(&note, timeout_secs))
     };
     let terminal = TerminalFailure::from_marker(marker.as_deref());
     ensure!(
@@ -514,9 +522,7 @@ pub async fn prepare(
     }
     ensure!(
         previous.terminal.as_ref() == Some(&terminal)
-            && previous.error.as_deref() == Some(crate::terminal_reason(
-                marker.as_deref(), previous.job.engine.timeout_secs
-            ).as_str()),
+            && previous.error.as_deref() == Some(reason.as_str()),
         "terminal proof is missing or changed; reconcile by collecting the actual terminal disposition"
     );
     let previous_row = previous.queued()?;
@@ -540,7 +546,7 @@ pub async fn prepare(
         previous_workunit: workunit,
         previous_ledger: LedgerRow::from_queued(&previous_row),
         terminal,
-        previous_error: crate::terminal_reason(marker.as_deref(), previous.job.engine.timeout_secs),
+        previous_error: reason,
         app_version_num: opts.app_version_num,
         reviewed_reason: opts.reviewed_reason.into(),
         native: opts.native_host.map(|target_host| NativeRetry {

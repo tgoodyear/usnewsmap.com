@@ -137,9 +137,16 @@
 #                               already past reserved is left. LoC is never asked.
 #                               JOB_IDS=<id>[,<id>...] (up to 100) does a tick's jobs in one
 #                               execution, stopping at the first failure (#932).
+#                               BUNDLE_APP_VERSION=<version_num> with JOB_ID or JOB_IDS pins
+#                               a page alone to its plan's worker, as JOB_UNITS pins bundles.
+#                               GIVE_UP_REFUSED=1 with JOB_IDS settles a job as failed that the
+#                               server's checks refuse again for a lasting reason, and prints
+#                               `given-up <id>` after its `refused <id>` (docs/boinc/server/job-gate.md).
 #                               A line job (#1621) needs LINE_APP_VERSION=<version_num>, the
 #                               docker_lines usnm_ocr version, and takes LINE_TARGET_HOST=<id>
 #                               to send it to one calibrated host; it goes in batch 1621.
+#                               A Penn State page (#1592) needs LINE_APP_VERSION too: a version
+#                               whose worker takes that site's scans.
 #                               A controller-side retry's child (#1938) takes RETRY_TARGET_HOST=<id>,
 #                               one of the hosts its journal names; usnm-boinc checks it against
 #                               $SHARE_DIR/gold/trust.json for the child's image.
@@ -148,7 +155,7 @@
 #                               $SHARE_DIR/gold/trust.json admits the host for the job's scope and
 #                               native digest; stops at the first failure, as JOB_IDS does. One job
 #                               alone takes JOB_ID and NATIVE_TARGET_HOST=<host>.
-#                               JOB_UNITS=<id>[+<id>...][,...] (up to 100 ids, up to 32 a unit)
+#                               JOB_UNITS=<id>[+<id>...][,...] (up to 256 ids, up to 32 a unit)
 #                               submits each +-joined group as one OCR bundle workunit (#1059,
 #                               docs/boinc/apps/ocr-bundles.md), pinned to BUNDLE_APP_VERSION (the
 #                               usnm_ocr version_num whose worker reads bundles; required). A
@@ -277,6 +284,11 @@ PULL_PARALLEL=${USNM_PULL_PARALLEL:-4}
 # its bridge.env (1 to 16).
 SUBMIT_PARALLEL=${USNM_SUBMIT_PARALLEL:-1}
 [[ $SUBMIT_PARALLEL =~ ^([1-9]|1[0-6])$ ]] || fail "USNM_SUBMIT_PARALLEL is a count from 1 to 16"
+# How many jobs of a spool-out batch run at once. The step holds the hand-off lock for all of
+# them, and each is mostly waiting for the disk or the database. A host sets USNM_SPOOL_PARALLEL
+# in its bridge.env (1 to 16).
+SPOOL_PARALLEL=${USNM_SPOOL_PARALLEL:-4}
+[[ $SPOOL_PARALLEL =~ ^([1-9]|1[0-6])$ ]] || fail "USNM_SPOOL_PARALLEL is a count from 1 to 16"
 # Whether a pulled job refers to its staged scan instead of copying it (usnm-boinc handoff pull
 # --share-scans, #2653, docs/boinc/server/batch-scheduler.md). Off unless the host's bridge.env
 # sets USNM_SHARE_SCANS=1. Submit needs no setting: it follows what the pull left.
@@ -285,7 +297,10 @@ SHARE_SCANS=${USNM_SHARE_SCANS:-0}
 scan_args=()
 if [ -d /project/handoff-scans/keep ]; then
   scan_args=(--scans /project/handoff-scans)
-  [ "$SHARE_SCANS" = 0 ] || scan_args+=(--share-scans)
+fi
+# With a kept store a job can refer to its original, staging tree or not.
+if [ "$SHARE_SCANS" = 1 ] && { [ -d /project/handoff-scans/keep ] || [ -n "${USNM_KEPT_SCANS:-}" ]; }; then
+  scan_args+=(--share-scans)
 fi
 if [ "$step" = submit-remote ] && { [ -n "${JOB_IDS:-}" ] || [ -n "${JOB_UNITS:-}" ] || [ -n "${NATIVE_UNITS:-}" ]; }; then
   fetch_secrets
@@ -342,7 +357,7 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_UNITS:-}" ]; then
   [ -z "${JOB_ID:-}" ] && [ -z "${JOB_IDS:-}" ] || fail "set one of JOB_ID, JOB_IDS or JOB_UNITS"
   unit_re='[0-9a-f]{64}(\+[0-9a-f]{64}){0,31}'
   [[ $JOB_UNITS =~ ^$unit_re(,$unit_re)*$ ]] || fail "JOB_UNITS is <id>[+<id>...][,...], up to 32 ids a unit"
-  [ "$(tr ',+' '\n' <<< "$JOB_UNITS" | wc -l)" -le 100 ] || fail "JOB_UNITS holds at most 100 ids"
+  [ "$(tr ',+' '\n' <<< "$JOB_UNITS" | wc -l)" -le 256 ] || fail "JOB_UNITS holds at most 256 ids"
   [[ ${BUNDLE_APP_VERSION:-} =~ ^[1-9][0-9]{0,8}$ ]] || fail "BUNDLE_APP_VERSION is the usnm_ocr version_num whose worker reads bundles"
   validate_handoff_location
   : "${HANDOFF_DIR:?}"
@@ -401,12 +416,50 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   [ -z "${JOB_ID:-}" ] && [ -z "${HANDOFF_SPOOL:-}" ] || fail "set JOB_ID and HANDOFF_SPOOL, or HANDOFF_SPOOLS, not both"
   IFS=, read -r -a batch_spools <<< "$HANDOFF_SPOOLS"
   [ "${#batch_spools[@]}" -le 100 ] || fail "HANDOFF_SPOOLS holds at most 100 jobs"
+  seen_jobs=""
+  for pair in "${batch_spools[@]}"; do
+    [[ $pair =~ ^[0-9a-f]{64}=/[A-Za-z0-9_./-]+$ ]] || fail "HANDOFF_SPOOLS is <job id>=<spool>[,...]"
+    # The single-job checks on the folder and the id, here so nothing starts on a bad batch.
+    case "${pair#*=}" in "$PROJ"/results/*) ;; *) fail "HANDOFF_SPOOLS: every spool must be under $PROJ/results" ;; esac
+    [[ "$pair" != *..* ]] || fail "HANDOFF_SPOOLS: a spool must not contain .."
+    [[ " $seen_jobs " != *" ${pair%%=*} "* ]] || fail "HANDOFF_SPOOLS names ${pair%%=*} twice"
+    seen_jobs+=" ${pair%%=*}"
+  done
+  # The jobs share one set of Azure access tokens, as a collect's do (handoff-job.sh, #1447):
+  # each fetching its own, side by side, draws HTTP 429 from the Arc agent.
+  if [ -z "${USNM_TOKEN_CACHE:-}" ]; then
+    token_cache=$(mktemp -d)
+    export USNM_TOKEN_CACHE=$token_cache
+    trap 'rm -rf "$token_cache"' EXIT
+  fi
+  spool_one() { # <job id>=<spool>
+    log "spool-out ${1%%=*}"
+    JOB_ID=${1%%=*} HANDOFF_SPOOL=${1#*=} HANDOFF_SPOOLS="" "${BASH_SOURCE[0]}"
+  }
+  # SPOOL_PARALLEL lanes, each taking every SPOOL_PARALLEL-th job in turn. A lane prints a job
+  # once it is done, so a job whose lane died counts as failed. The jobs' own output goes to
+  # the step's.
+  exec 3>&1
+  finished=$(
+    for ((lane = 0; lane < SPOOL_PARALLEL; lane++)); do
+      (
+        for ((i = lane; i < ${#batch_spools[@]}; i += SPOOL_PARALLEL)); do
+          if spool_one "${batch_spools[i]}" >&3; then echo "${batch_spools[i]%%=*}"; fi
+        done
+      ) &
+    done
+    wait
+  )
+  exec 3>&-
   failed=0
   for pair in "${batch_spools[@]}"; do
-    [[ $pair =~ ^([0-9a-f]{64})=(/[A-Za-z0-9_./-]+)$ ]] || fail "HANDOFF_SPOOLS is <job id>=<spool>[,...]"
-    log "spool-out ${BASH_REMATCH[1]}"
-    JOB_ID=${BASH_REMATCH[1]} HANDOFF_SPOOL=${BASH_REMATCH[2]} HANDOFF_SPOOLS="" "${BASH_SOURCE[0]}" ||
-      { log "spool-out failed for ${BASH_REMATCH[1]}"; failed=$((failed + 1)); }
+    [[ $'\n'$finished$'\n' != *$'\n'"${pair%%=*}"$'\n'* ]] || continue
+    # A page that failed in its bundle is requeued under the state directory's lock, which
+    # put-spool doesn't wait for: two at once fail one of them. So a job that failed beside
+    # others is tried once more on its own.
+    if [ "$SPOOL_PARALLEL" -gt 1 ] && spool_one "$pair"; then continue; fi
+    log "spool-out failed for ${pair%%=*}"
+    failed=$((failed + 1))
   done
   [ "$failed" -eq 0 ] || fail "spool-out failed for $failed of ${#batch_spools[@]} jobs"
   exit 0
@@ -716,7 +769,8 @@ if [ "$step" = spool-out ]; then
   [[ "$spool" != *..* ]] || fail "HANDOFF_SPOOL must not contain .."
   host_args=()
   mkdir -p "$SECRETS"; chmod 700 "$SECRETS"
-  mycnf="$SECRETS/mysql-runtime.cnf"
+  # Its own file: a batch runs several jobs at once, and each removes its file when it ends.
+  mycnf=$(mktemp "$SECRETS/mysql-runtime.XXXXXX")
   trap 'rm -f "$mycnf"' EXIT
   runtime_password
   (umask 077; { echo '[client]'; echo "host=$DB_HOST"; echo "user=$DB_RUNTIME_USER"; echo "password=$(cat "$SECRETS/db-runtime")"; } > "$mycnf")
@@ -970,9 +1024,19 @@ submit_ocr_job() {
   fi
   # A line job (#1621) is pinned to LINE_APP_VERSION, a docker_lines usnm_ocr version, and may
   # be targeted at one calibrated host with LINE_TARGET_HOST; usnm-boinc puts it in batch 1621.
+  # A Penn State page's job (#1592) is pinned the same way, without the target or the batch.
   if [ -n "${LINE_APP_VERSION:-}" ]; then
-    [[ $LINE_APP_VERSION =~ ^[1-9][0-9]{0,8}$ ]] || fail "LINE_APP_VERSION is the docker_lines usnm_ocr version_num"
+    [[ $LINE_APP_VERSION =~ ^[1-9][0-9]{0,8}$ ]] || fail "LINE_APP_VERSION is a usnm_ocr version_num"
     native_args+=(--app-version-num "$LINE_APP_VERSION")
+  elif [ -n "${BUNDLE_APP_VERSION:-}" ] && [ -z "${RETRY_TARGET_HOST:-}${NATIVE_TARGET_HOST:-}" ]; then
+    # A page alone from a plan that sends bundles goes to the same worker version as they do.
+    [[ $BUNDLE_APP_VERSION =~ ^[1-9][0-9]{0,8}$ ]] || fail "BUNDLE_APP_VERSION is a usnm_ocr version_num"
+    native_args+=(--page-app-version-num "$BUNDLE_APP_VERSION")
+  fi
+  if [ -n "${GIVE_UP_REFUSED:-}" ]; then
+    [ "$GIVE_UP_REFUSED" = 1 ] && [ -z "${RETRY_TARGET_HOST:-}${NATIVE_TARGET_HOST:-}" ] ||
+      fail "GIVE_UP_REFUSED is 1, for container jobs that go to any host"
+    native_args+=(--give-up-refused)
   fi
   if [ -n "${LINE_TARGET_HOST:-}" ]; then
     [ -n "${LINE_APP_VERSION:-}" ] || fail "LINE_TARGET_HOST goes with LINE_APP_VERSION"
@@ -1023,7 +1087,7 @@ submit_ocr_job() {
     local submitted
     submitted=$(usnm-boinc submit --root "$HANDOFF_DIR" --project "$PROJ" --job "$JOB_ID" ${native_args[@]+"${native_args[@]}"}) || return $?
     [ -z "$submitted" ] || printf '%s\n' "$submitted"
-    case "$submitted" in "exact-only $JOB_ID" | "refused $JOB_ID") return 0 ;; esac
+    case "$submitted" in "exact-only $JOB_ID" | "refused $JOB_ID"*) return 0 ;; esac
     set_fail_for_good "usnm_$JOB_ID"
     return $?
   fi

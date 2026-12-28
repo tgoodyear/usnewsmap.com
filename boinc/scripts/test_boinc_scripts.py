@@ -2054,13 +2054,15 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.calls()
-        claim_gets = [c for c in calls if "--path claims/" in c]
+        # The claims are read side by side, so in either order.
+        claim_gets = sorted((c for c in calls if "--path claims/" in c), key=lambda c: c.split("--path ")[1])
         self.assertEqual(len(claim_gets), 2, calls)
         self.assertIn("--path claims/sn83045462_1890-05-03_ed-1_seq-1.json", claim_gets[0])
+        self.assertIn("--path claims/sn83045462_1890-05-03_ed-1_seq-2.json", claim_gets[1])
         export = [c for c in calls if c.startswith("export ")]
         self.assertEqual(len(export), 1)
         self.assertIn("--claims ", export[0])
-        self.assertLess(calls.index(claim_gets[1]), calls.index(export[0]))
+        self.assertLess(max(map(calls.index, claim_gets)), calls.index(export[0]))
         self.assertNotIn("--deadline-retry", export[0])
         self.assertFalse([c for c in calls if "/deadline-retry" in c])
 
@@ -2134,6 +2136,122 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("among the scans pushed", r.stderr)
 
+    def test_handoff_export_reads_the_original_scans_in_place(self):
+        # #2653: each scan from its staged copy, else from the scan directories.
+        mount, tank, cold, away = (os.path.join(self.tmp, n) for n in ("scans-mount", "tank", "cold", "away"))
+        for root in (mount, tank, cold, away):
+            os.makedirs(root)
+
+        def write(root, name, body):
+            os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+            Path(root, name).write_text(body)
+            Path(root, name + ".json").write_text(body + " sidecar")
+
+        def tail(batch):
+            return f"{batch}/sn83045462/1890-05-03/1/1.jp2"
+
+        write(tank, "buffer/" + tail("dlc_here"), "here")
+        write(cold, "buffer/" + tail("dlc_cold"), "cold")
+        os.symlink(os.path.join(cold, "buffer/dlc_cold"), os.path.join(tank, "buffer/dlc_cold"))
+        write(mount, "keep/" + tail("dlc_staged"), "staged")
+        # Both have it: the staged copy is read, whatever the original is like.
+        write(tank, "keep/" + tail("psu_ada"), "original")
+        write(away, tail("dlc_out"), "original")
+        os.symlink(os.path.join(away, "dlc_out"), os.path.join(tank, "keep/dlc_out"))
+        write(tank, "keep/" + tail("dlc_bare"), "original")
+        os.remove(os.path.join(tank, "keep", tail("dlc_bare") + ".json"))
+        write(tank, "keep/" + tail("dlc_both"), "original")
+        for batch in ("psu_ada", "dlc_out", "dlc_bare", "dlc_both"):
+            write(mount, "keep/" + tail(batch), "staged")
+        # Two originals that are the same, and two that are not.
+        for root, body in ((tank, "one"), (cold, "other")):
+            write(root, "buffer/" + tail("dlc_twice"), "same")
+            write(root, "buffer/" + tail("dlc_differ"), body)
+        self.stub(self.COPY_STUB + "\n" +
+                  'if [ "$1" = export ]; then\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
+                  f'  mkdir -p "$root/jobs/{"a" * 64}"\n'
+                  f'  for f in page request.json record.json; do echo x > "$root/jobs/{"a" * 64}/$f"; done\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --scans ] && j=$((i + 1)) && scans=${!j}; done\n'
+                  '  (cd "$scans" && grep -r . . | sort | sed "s/^/copied /") >> "$STUB_LOG"\n'
+                  'fi')
+
+        def export(batches, **env):
+            if os.path.exists(self.log):
+                os.remove(self.log)
+            return self.handoff("export", **{
+                "HANDOFF_MANIFEST": "pages-v1/manifest.parquet",
+                "HANDOFF_PAGES": "sn83045462/1890-05-03/ed-1/seq-1", "HANDOFF_BATCH": batches[0],
+                "HANDOFF_SCANS": ",".join("keep/" + tail(b) for b in batches), "HANDOFF_PLAN": "queue-feed",
+                "ENGINE_IMAGE": "sha256:" + "a" * 64, "HANDOFF_CLAIMS": "1", "HANDOFF_LOCAL_SCANS": "1",
+                "USNM_HANDOFF_SCANS_MOUNT": mount, "HANDOFF_SCANS_IN_PLACE": "1",
+                "USNM_KEPT_SCANS": f"{tank}:{cold}", **env})
+
+        want = {"dlc_here": "here", "dlc_cold": "cold", "dlc_staged": "staged", "psu_ada": "staged",
+                "dlc_out": "staged", "dlc_bare": "staged", "dlc_both": "staged", "dlc_twice": "same"}
+        r = export(list(want))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            sorted(c for c in self.calls() if c.startswith("copied ")),
+            sorted(f"copied ./keep/{tail(b)}{end}:{body}{more}" for b, body in want.items()
+                   for end, more in (("", ""), (".json", " sidecar"))))
+        self.assertIn("reading 3 of 8 scans in place", r.stdout + r.stderr)
+        # The jobs are written to the dispatch directory, not to one of the scans'.
+        call = next(c for c in self.calls() if c.startswith("export ")).split()
+        root = call[call.index("--root") + 1]
+        self.assertFalse([d for d in (tank, cold, mount) if root.startswith(d)], root)
+        self.assertFalse([d for d in (tank, cold) if os.path.exists(os.path.join(d, "jobs"))])
+        r = export(["dlc_differ"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("different copies of keep/" + tail("dlc_differ"), r.stderr)
+        # The push's size limits hold for an original as well.
+        for name, size in ((tail("dlc_big"), (64 << 20) + 1), (tail("dlc_big") + ".json", (64 << 10) + 1)):
+            with self.subTest(over=name):
+                write(tank, "buffer/" + tail("dlc_big"), "big")
+                os.truncate(os.path.join(tank, "buffer", name), size)
+                r = export(["dlc_big"])
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("over the size limit", r.stderr)
+        # Without the setting only the staging tree is read, whatever is mounted.
+        r = export(["dlc_here"], HANDOFF_SCANS_IN_PLACE="")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("among the scans pushed", r.stderr)
+        # A scan in neither place stops the export before it runs.
+        r = export(["dlc_here", "dlc_none"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dlc_none/sn83045462/1890-05-03/1/1.jp2 among the scans pushed", r.stderr)
+        self.assertFalse(os.path.exists(self.log) and [c for c in self.calls() if c.startswith("export ")])
+        # With every scan read in place the prune may have emptied the staging tree.
+        shutil.rmtree(os.path.join(mount, "keep"))
+        self.assertEqual(export(["dlc_here"]).returncode, 0)
+        os.mkdir(os.path.join(mount, "keep"))
+        # Nor is an original read when a listed directory is away, which may hold another copy.
+        # A staged page still goes.
+        write(mount, "keep/" + tail("dlc_staged"), "staged")
+        # An empty mountpoint is away too.
+        empty = os.path.join(self.tmp, "empty")
+        os.mkdir(empty)
+        for kept, gone in ((f"{tank}:{cold}:/nowhere", "/nowhere"), ("/nowhere", "/nowhere"),
+                           (f"{tank}:{cold}:{empty}", empty), ("", "")):
+            with self.subTest(kept=kept):
+                r = export(["dlc_here"], USNM_KEPT_SCANS=kept)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("among the scans pushed", r.stderr)
+                self.assertEqual(f"{gone} is not mounted" in r.stdout + r.stderr, bool(kept))
+                self.assertEqual(export(["dlc_staged"], USNM_KEPT_SCANS=kept).returncode, 0)
+        # A copy behind a link in the staging tree is no staged copy.
+        away = os.path.join(self.tmp, "away")
+        write(away, tail("dlc_here").split("/", 1)[1], "linked")
+        os.symlink(away, os.path.join(mount, "keep", "dlc_here"))
+        self.assertEqual(export(["dlc_here"]).returncode, 0)
+        self.assertIn(f"copied ./keep/{tail('dlc_here')}:here", self.calls())
+        self.assertEqual(export(["dlc_here"], HANDOFF_SCANS_IN_PLACE="").returncode, 1)
+        for env in ({"HANDOFF_SCANS_IN_PLACE": "yes"}, {"HANDOFF_CLAIMS": ""}):
+            with self.subTest(env=env):
+                r = export(["dlc_here"], **env)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("HANDOFF_SCANS_IN_PLACE", r.stderr)
+
     def test_handoff_line_export_reads_the_staged_pages_alto_and_manifest(self):
         # #1621: a line export's scans, LoC ALTO and manifest all come from the staging tree.
         mount = os.path.join(self.tmp, "scans-mount")
@@ -2182,6 +2300,89 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn(message, r.stderr)
                 self.assertFalse([c for c in self.calls() if c.startswith("export ")])
+
+    def test_handoff_penn_state_export_reads_the_staged_pages_and_manifest(self):
+        # #1592: these scans and their manifest are only in the staging tree.
+        mount = os.path.join(self.tmp, "scans-mount")
+        scan = "keep/psu_pst_test/sn83031981/1900-01-01/1/1.jp2"
+        manifest = "psu-a/manifest.parquet"
+        for rel, body in ((scan, "jp2"), (scan + ".json", "{}"), ("manifests/" + manifest, "PAR1")):
+            os.makedirs(os.path.dirname(os.path.join(mount, rel)), exist_ok=True)
+            Path(mount, rel).write_text(body)
+        self.stub(self.COPY_STUB + "\n" +
+                  'if [ "$1" = export ]; then\n'
+                  '  for ((i = 1; i <= $#; i++)); do\n'
+                  '    [ "${!i}" = --manifest ] && j=$((i + 1)) && cat "${!j}" >> "$STUB_LOG"\n'
+                  '  done\n'
+                  '  echo >> "$STUB_LOG"\n'
+                  'fi')
+        psu = dict(HANDOFF_MANIFEST=manifest, HANDOFF_PAGES="sn83031981/1900-01-01/ed-1/seq-1",
+                   HANDOFF_BATCH="psu_pst_test", HANDOFF_SCANS=scan, HANDOFF_PLAN="psu-test",
+                   ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_LOCAL_SCANS="1",
+                   USNM_HANDOFF_SCANS_MOUNT=mount)
+        r = self.handoff("export", **psu)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertFalse([c for c in calls if c.startswith("handoff get")], calls)
+        (export,) = [c for c in calls if c.startswith("export ")]
+        self.assertIn("--batch psu_pst_test ", export)
+        self.assertNotIn("--line-read", export)
+        self.assertIn("PAR1", calls)
+        os.remove(self.log)
+        r = self.handoff("export", **{**psu, "HANDOFF_LOCAL_SCANS": ""})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("staged on the BOINC host", r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("export ")])
+
+    def test_handoff_penn_state_export_never_writes_over_an_earlier_record(self):
+        # #1592: the same export again makes the same job ids, whose jobs may be submitted.
+        mount, job = os.path.join(self.tmp, "scans-mount"), "b" * 64
+        scan, manifest = "keep/psu_pst_test/sn83031981/1900-01-01/1/1.jp2", "psu-a/manifest.parquet"
+        for rel in (scan, scan + ".json", "manifests/" + manifest):
+            os.makedirs(os.path.dirname(os.path.join(mount, rel)), exist_ok=True)
+            Path(mount, rel).write_text("{}")
+        export = ('if [ "$1" = export ]; then root=""\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
+                  f'  mkdir -p "$root/jobs/{job}"\n'
+                  f'  echo \'{{"page":"sn83031981/1900-01-01/ed-1/seq-1"}}\' > "$root/jobs/{job}/record.json"\n'
+                  f'  echo jp2 > "$root/jobs/{job}/page"\n'
+                  'fi\n')
+        to = 'to=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --to ] && j=$((i + 1)) && to=${!j}; done\n'
+        there = '[[ "$1 $2 $*" != "handoff get "*dispatch/jobs/* ]] || { mkdir -p "$to" && echo "{}" > "$to/record.json"; }\n'
+        get_file = '[ "$1 $2" != "handoff get-file" ] || { mkdir -p "$(dirname "$to")" && echo "{}" > "$to"; }\n'
+        psu = dict(HANDOFF_MANIFEST=manifest, HANDOFF_PAGES="sn83031981/1900-01-01/ed-1/seq-1",
+                   HANDOFF_BATCH="psu_pst_test", HANDOFF_SCANS=scan, HANDOFF_PLAN="psu-test",
+                   ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_LOCAL_SCANS="1",
+                   USNM_HANDOFF_SCANS_MOUNT=mount)
+        down = '[ "$1 $2" != "handoff get" ] || exit 1\n'
+
+        def owner(who):
+            return ('[[ "$1 $2 $*" != "handoff get "*psu-pages/psu-test/sn83031981_1900-01-01_ed-1_seq-1* ]] || '
+                    f'{{ mkdir -p "$to" && echo {who} > "$to/job"; }}\n')
+        # What goes back: the job keeps its own page, since the staged scan can be pruned.
+        sent = ('from=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --from ] && j=$((i + 1)) && from=${!j}; done\n'
+                '[ "$1 $2" != "handoff put" ] || (cd "$from" && find . -type f | sort >> "$STUB_LOG")\n')
+        for body, extra, code, puts in ((sent + export, {}, 0, 2), (to + there + export, {}, 1, 0),
+                                        # Its page's job, written down by an export that stopped.
+                                        (to + owner(job) + export, {}, 0, 2),
+                                        # Another job of the page: other settings make another id.
+                                        (to + owner("c" * 64) + export, {}, 1, 0),
+                                        (down + export, {}, 1, 0),
+                                        (to + there + get_file + export, {"HANDOFF_JOBS": job}, 0, 1)):
+            with self.subTest(code=code, extra=extra, body=body):
+                self.stub(body)
+                r = self.handoff("export", **{**psu, **extra})
+                self.assertEqual(r.returncode, code, r.stderr)
+                self.assertEqual(len([c for c in self.calls() if c.startswith("handoff put")]), puts)
+                if body == to + there + export:
+                    self.assertIn("HANDOFF_JOBS=" + job, r.stderr)
+                if body == sent + export:
+                    calls = self.calls()
+                    self.assertIn("./page", calls)
+                    self.assertIn("./sn83031981_1900-01-01_ed-1_seq-1/job", calls)
+                if body == to + owner("c" * 64) + export:
+                    self.assertIn("has job " + "c" * 64, r.stderr)
+                os.remove(self.log)
 
     def test_handoff_ghn_line_export_reads_the_staged_boxes(self):
         # #1622: a GHN page, by its wire key, takes its line boxes from the staging tree.
@@ -2291,6 +2492,168 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertTrue(any("scans/keep/dlc_aaa/sn1/1890-05-03/1/2.jp2" in c for c in scans), calls)
         claims = [c for c in calls if "--path claims/" in c]
         self.assertEqual(len(claims), 3)
+
+    def export_of_jobs(self, jobs, extra_stub="", keeps="record.json", **env):
+        """One batch of three pages, whose export makes `jobs`, each with a file `keeps`."""
+        self.stub(extra_stub + self.COPY_STUB + "\n"
+                  'if [ "$1" = export ]; then root=""\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
+                  f'  for j in {" ".join(jobs)}; do\n'
+                  '    mkdir -p "$root/jobs/$j" && echo "{}" > "$root/jobs/$j/record.json"\n'
+                  f'    echo "{{}}" > "$root/jobs/$j/{keeps}"\n'
+                  '  done\n'
+                  'fi\n')
+        return self.handoff(
+            "export",
+            HANDOFF_MANIFEST="pages-v1/manifest.parquet",
+            HANDOFF_PAGES=",".join(f"sn1/1890-05-03/ed-1/seq-{n}" for n in (1, 2, 3)),
+            HANDOFF_BATCHES="dlc_aaa,dlc_aaa,dlc_aaa",
+            HANDOFF_SCANS=",".join(f"keep/dlc_aaa/sn1/1890-05-03/1/{n}.jp2" for n in (1, 2, 3)),
+            HANDOFF_PLAN="queue-feed",
+            ENGINE_IMAGE="sha256:" + "a" * 64,
+            HANDOFF_CLAIMS="1",
+            **env,
+        )
+
+    def job_puts(self):
+        return sorted(c.split("--prefix dispatch/jobs/")[1].split()[0] for c in self.calls()
+                      if c.startswith("handoff put") and "--prefix dispatch/jobs/" in c)
+
+    def test_handoff_export_writes_every_job_back_once(self):
+        jobs = [f"{n:064x}" for n in range(1, 21)]
+        r = self.export_of_jobs(jobs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.job_puts(), jobs)
+        claims = sorted(c.split("--path claims/")[1].split()[0] for c in self.calls() if "--path claims/" in c)
+        self.assertEqual(claims, [f"sn1_1890-05-03_ed-1_seq-{n}.json" for n in (1, 2, 3)])
+
+    def test_handoff_export_retries_a_job_whose_write_failed(self):
+        # One failed write among those running together is made again, and no other job is.
+        jobs, bad = [f"{n:064x}" for n in range(1, 21)], f"{7:064x}"
+        once = os.path.join(self.tmp, "failed-once")
+        r = self.export_of_jobs(jobs, f'case "$*" in "handoff put "*dispatch/jobs/{bad}*)\n'
+                                      f'  [ -e "{once}" ] || {{ : > "{once}"; exit 1; }} ;; esac\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.job_puts(), sorted(jobs + [bad]))
+
+    def test_handoff_export_logs_every_job_it_could_not_write(self):
+        # Two jobs that can never be written: the others are, and both records are in the log.
+        jobs = [f"{n:064x}" for n in range(1, 21)]
+        bad = [f"{7:064x}", f"{12:064x}"]
+        nap = os.path.join(self.tmp, "bin", "sleep")  # the waits between tries
+        with open(nap, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(nap, 0o755)
+        r = self.export_of_jobs(jobs, 'case "$*" in ' + "|".join(f'"handoff put "*dispatch/jobs/{b}*' for b in bad)
+                                + ') exit 1 ;; esac\n')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        last = r.stderr.split("could not write 2 of 20 jobs back")[1].splitlines()[0]
+        self.assertEqual(set(re.findall(r"[0-9a-f]{64}", last)), set(bad))
+        self.assertEqual(set(self.job_puts()), set(jobs))
+        # Side by side once, or not at all if the other had failed before it started, then five
+        # tries for the first and one for the second. The export names its jobs in no set order.
+        self.assertIn(sorted(self.job_puts().count(b) for b in bad), ([1, 5], [1, 6], [2, 5], [2, 6]))
+        for b in bad:
+            self.assertRegex(r.stdout + r.stderr, rf"USNM-HANDOFF-RECORD \S*{b}/record.json ")
+
+    def test_handoff_export_logs_the_unwritten_jobs_before_it_tries_them_again(self):
+        # The store is down, and the run's time limit ends it at the first try after the parallel one.
+        jobs = [f"{n:064x}" for n in range(1, 41)]
+        r = self.export_of_jobs(jobs, 'case "$*" in "handoff put "*dispatch/jobs/*)\n'
+                                      '  case "$(ps -o args= -p $PPID)" in *handoff-job.sh*) kill -9 $PPID ;; esac\n'
+                                      '  exit 1 ;; esac\n')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("back failed (attempt", r.stderr)
+        for job in jobs:
+            self.assertRegex(r.stdout, rf"USNM-HANDOFF-RECORD \S*/jobs/{job}/record.json \{{\}}")
+        self.assertLess(len(self.job_puts()), len(jobs))
+
+    def test_handoff_export_starts_no_write_after_one_failed(self):
+        # The writer that failed is held at its log line: xargs hasn't seen it end, and a write
+        # that ends meanwhile makes room for another.
+        jobs = [f"{n:064x}" for n in range(1, 41)]
+        find = os.path.join(self.tmp, "bin", "find")
+        with open(find, "w") as f:
+            f.write(f'#!/bin/bash\ncase "$*" in *record.json*exec*) sleep 1 ;; esac\nexec {shutil.which("find")} "$@"\n')
+        os.chmod(find, 0o755)
+        failed = os.path.join(self.tmp, "failed-once")
+        r = self.export_of_jobs(jobs, 'case "$*" in "handoff put "*dispatch/jobs/*)\n'
+                                      f'  mkdir "{failed}" 2>/dev/null && exit 1\n'
+                                      '  case "$(ps -o args= -p $PPID)" in *put_one_of_many*) sleep 0.3 ;; esac ;; esac\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(set(self.job_puts()), set(jobs))
+        # Eight at most had started: the rest were written one by one afterwards.
+        self.assertGreaterEqual(r.stderr.count("back after all"), len(jobs) - 8)
+
+    def test_handoff_export_tries_no_job_again_before_every_writer_ended(self):
+        # All writers but one fail while that one still writes. xargs may not end before it does.
+        jobs = [f"{n:064x}" for n in range(1, 21)]
+        slow, ended, early = (os.path.join(self.tmp, name) for name in ("slow", "ended", "early"))
+        r = self.export_of_jobs(jobs, 'case "$*" in "handoff put "*dispatch/jobs/*)\n'
+                                      '  case "$(ps -o args= -p $PPID)" in\n'
+                                      f'    *put_one_of_many*) mkdir "{slow}" 2>/dev/null || {{ sleep 0.2; exit 1; }}\n'
+                                      f'      sleep 2; : > "{ended}" ;;\n'
+                                      f'    *) [ -e "{ended}" ] || : > "{early}" ;; esac ;; esac\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(ended), r.stderr)
+        self.assertFalse(os.path.exists(early), r.stderr)
+        self.assertEqual(set(self.job_puts()), set(jobs))
+
+    def test_handoff_export_logs_the_records_while_other_writes_still_wait(self):
+        # One write fails at once. Another starts with it and ends only when it sees the records.
+        jobs = [f"{n:064x}" for n in range(1, 21)]
+        bad, slow = jobs[0], jobs[1]
+        out, seen = os.path.join(self.tmp, "stdout"), os.path.join(self.tmp, "seen")
+        wait = (f'  for i in $(seq 100); do grep -q "{slow}/record.json" "{out}" && : > "{seen}" && break\n'
+                '    sleep 0.1; done ;;\n')
+        once = os.path.join(self.tmp, "failed-once")
+        real = subprocess.run
+
+        def run(*a, **kw):
+            with open(out, "w") as f:
+                kw.pop("capture_output", None)
+                r = real(*a, **{**kw, "stdout": f, "stderr": subprocess.PIPE})
+            with open(out) as f:
+                r.stdout = f.read()
+            return r
+
+        with mock.patch.object(subprocess, "run", run):
+            r = self.export_of_jobs(jobs, f'case "$*" in "handoff put "*dispatch/jobs/{bad}*)\n'
+                                          f'  [ -e "{once}" ] || {{ sleep 0.5; : > "{once}"; exit 1; }} ;;\n'
+                                          f'"handoff put "*dispatch/jobs/{slow}*)\n' + wait + 'esac\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(seen), r.stdout + r.stderr)
+        for job in (bad, slow):
+            self.assertIn(f"wrote dispatch/jobs/{job} back after all", r.stderr)
+
+    def test_handoff_export_works_in_a_directory_with_an_at_sign(self):
+        # xargs puts the name in place of every @ in its command.
+        jobs, scratch = [f"{n:064x}" for n in range(1, 4)], os.path.join(self.tmp, "a@b")
+        os.mkdir(scratch)
+        r = self.export_of_jobs(jobs, TMPDIR=scratch)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.job_puts(), jobs)
+        work = [c.split(" --to ")[1].split()[0] for c in self.calls() if "--path claims/" in c]
+        self.assertTrue(len(work) == 3 and all(w.startswith(scratch + "/") for w in work), work)
+
+    def test_handoff_export_writes_jobs_that_keep_their_scan_one_at_a_time(self):
+        # A put holds its files in memory, so eight scans at once could pass the job's limit.
+        jobs, busy = [f"{n:064x}" for n in range(1, 9)], os.path.join(self.tmp, "busy")
+        for scan, together in (("page", False), ("page.json", True)):
+            with self.subTest(scan=scan):
+                overlaps = os.path.join(self.tmp, f"overlaps-{scan}")
+                r = self.export_of_jobs(
+                    jobs, f'case "$*" in "handoff put "*dispatch/jobs/*) mkdir "{busy}" 2>/dev/null || : > "{overlaps}"\n'
+                          f'  sleep 0.2; rmdir "{busy}" 2>/dev/null ;; esac\n', keeps=scan)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(os.path.exists(overlaps), together)
+
+    def test_handoff_export_stops_when_a_claim_cannot_be_read(self):
+        r = self.export_of_jobs(["1" * 64], 'case "$*" in *"--path claims/"*seq-2.json*) exit 1 ;; esac\n')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("copying the pages' claims failed", r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("export ")])
+        self.assertEqual(self.job_puts(), [])
 
     def test_handoff_export_batches_reads_each_batchs_own_journals(self):
         # 29 Nov: with HANDOFF_JOB_PAGES, each base batch's run reads only its own pages' journals.
@@ -2995,6 +3358,23 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             return subprocess.run(["bash", "-euo", "pipefail", "-c", script], env={**env, **extra},
                                   capture_output=True, text=True)
 
+        # A page alone of a plan that sends bundles is pinned to their version; a line job, a
+        # Penn State page and a targeted unit keep the version they have.
+        r = run(BUNDLE_APP_VERSION="106")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(" --page-app-version-num 106", self.calls()[0])
+        r = run(BUNDLE_APP_VERSION="106", LINE_APP_VERSION="108")
+        self.assertIn(" --app-version-num 108", self.calls()[0])
+        self.assertNotIn("--page-app-version-num", self.calls()[0])
+        r = run(BUNDLE_APP_VERSION="1;2")
+        self.assertIn("BUNDLE_APP_VERSION is a usnm_ocr version_num", r.stderr)
+        self.assertEqual(self.calls(), [])
+        # A controller gives a refused job up; not one that goes to a host of its own.
+        self.assertIn(" --give-up-refused", (run(GIVE_UP_REFUSED="1"), self.calls()[0])[1])
+        for extra in ({"GIVE_UP_REFUSED": "yes"}, {"GIVE_UP_REFUSED": "1", "NATIVE_TARGET_HOST": "13"}):
+            r = run(**extra)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(self.calls(), [])
         r = run(NATIVE_TARGET_HOST="13")
         self.assertEqual(r.returncode, 1)
         self.assertIn("needs the trust list", r.stderr)
@@ -3526,18 +3906,103 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
 
     def test_bridge_spool_out_batch_goes_on_past_a_failed_job(self):
         j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
-        spools = {j: f"/project/usnmocr/results/{i}" for i, j in enumerate((j1, j2, j3))}
+        spools = {j: f"{self.tmp}/share/usnmocr/results/{i}" for i, j in enumerate((j1, j2, j3))}
         bridge, env = self.bridge_batch_copy(j2)
         r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "spool-out",
                                                     "HANDOFF_SPOOLS": ",".join(f"{j}={s}" for j, s in spools.items())},
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("spool-out failed for 1 of 3 jobs", r.stderr)
-        self.assertEqual([c.split()[1:4] for c in self.calls() if c.startswith("single ")],
-                         [["spool-out", j, spools[j]] for j in (j1, j2, j3)])
+        # They run side by side, in any order; the one that failed is tried once more at the end.
+        ran = [c.split()[1:4] for c in self.calls() if c.startswith("single ")]
+        self.assertEqual(sorted(ran[:3]), [["spool-out", j, spools[j]] for j in (j1, j2, j3)])
+        self.assertEqual(ran[3:], [["spool-out", j2, spools[j2]]])
+        self.assertEqual(r.stderr.count(f"spool-out failed for {j2}"), 1)
         # Spool-out needs only the database password, read once for the batch.
         stubs = [c for c in self.calls() if c.startswith("stub ")]
         self.assertEqual(stubs, ["stub kv_get mysql-runtime-password"])
+        # One at a time: in the order asked, with no second try.
+        os.remove(self.log)
+        r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "spool-out", "USNM_SPOOL_PARALLEL": "1",
+                                                    "HANDOFF_SPOOLS": ",".join(f"{j}={s}" for j, s in spools.items())},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("spool-out failed for 1 of 3 jobs", r.stderr)
+        self.assertEqual([c.split()[1:4] for c in self.calls() if c.startswith("single ")],
+                         [["spool-out", j, spools[j]] for j in (j1, j2, j3)])
+
+    def spool_batch(self, body, count, **extra):
+        """A spool-out batch of `count` jobs whose single-job path is the bash `body`."""
+        bridge, env = self.bridge_batch_copy("none")
+        with open(bridge) as f:
+            head = f.read().split("# End of the batch modes (#932).\n")[0]
+        with open(bridge, "w") as f:
+            f.write(head + body)
+        ids = [f"{i:064x}" for i in range(1, count + 1)]
+        r = subprocess.run([bridge], cwd=ROOT, env={
+            **env, "BRIDGE_STEP": "spool-out", **extra,
+            "HANDOFF_SPOOLS": ",".join(f"{j}={self.tmp}/share/usnmocr/results/b" for j in ids)},
+            capture_output=True, text=True, timeout=60)
+        return ids, r
+
+    def test_bridge_spool_out_batch_runs_jobs_side_by_side(self):
+        # 27 Dec 2026: 100 jobs one after another held the hand-off lock for 686 s on a slow disk.
+        # Each job here ends only once four have started, so one at a time would never finish.
+        started = os.path.join(self.tmp, "started")
+        os.makedirs(started)
+        body = (f'touch "{started}/$JOB_ID"\n'
+                f'for _ in $(seq 200); do [ "$(ls "{started}" | wc -l)" -lt 4 ] || {{ echo "out $JOB_ID"; exit 0; }}; '
+                'sleep 0.1; done\nexit 4\n')
+        ids, r = self.spool_batch(body, 9)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Each job ran once, and its own output reached the step's.
+        self.assertEqual(sorted(r.stdout.split()[1::2]), ids)
+        self.assertEqual(sorted(re.findall(r"spool-out ([0-9a-f]{64})", r.stderr)), ids)
+
+    def test_bridge_spool_out_batch_shares_one_token_cache(self):
+        body = '[ -d "$USNM_TOKEN_CACHE" ] || exit 4\necho "cache $USNM_TOKEN_CACHE"\nexit 0\n'
+        _, r = self.spool_batch(body, 6, USNM_TOKEN_CACHE="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("cache "), 6)
+        (cache,) = {line.split(" ", 1)[1] for line in r.stdout.splitlines() if line.startswith("cache ")}
+        self.assertFalse(os.path.exists(cache), "the batch removes its own cache")
+        # A cache the caller gave is used and left alone.
+        given = os.path.join(self.tmp, "tokens")
+        os.makedirs(given)
+        _, r = self.spool_batch(body, 2, USNM_TOKEN_CACHE=given)
+        self.assertEqual(r.stdout.splitlines(), [f"cache {given}"] * 2, r.stderr)
+        self.assertTrue(os.path.isdir(given))
+
+    def test_bridge_spool_out_batch_tries_a_job_that_failed_beside_others_again(self):
+        # put-spool requeues a page that failed in its bundle under a lock it doesn't wait for.
+        lock = os.path.join(self.tmp, "requeue-lock")
+        body = (f'mkdir "{lock}" 2>/dev/null || exit 4\nsleep 0.5\nrmdir "{lock}"\nexit 0\n')
+        ids, r = self.spool_batch(body, 4)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreater(len(re.findall(r"spool-out [0-9a-f]{64}", r.stderr)), len(ids))
+        self.assertNotIn("failed", r.stderr)
+
+    def test_bridge_spool_out_batch_checks_its_settings_before_any_job(self):
+        for extra, why in (({"USNM_SPOOL_PARALLEL": "0"}, "USNM_SPOOL_PARALLEL is a count from 1 to 16"),
+                           ({"USNM_SPOOL_PARALLEL": "17"}, "USNM_SPOOL_PARALLEL is a count from 1 to 16"),
+                           ({"USNM_SPOOL_PARALLEL": "x"}, "USNM_SPOOL_PARALLEL is a count from 1 to 16")):
+            with self.subTest(**extra):
+                _, r = self.spool_batch("echo ran\nexit 0\n", 2, **extra)
+                self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+                self.assertIn(why, r.stderr)
+        bridge, env = self.bridge_batch_copy("none")
+        good, results = (f"{digit * 64}={self.tmp}/share/usnmocr/results/b" for digit in "12")
+        for bad, why in (("bad", "HANDOFF_SPOOLS is <job id>=<spool>[,...]"),
+                         ("2" * 64 + "=/etc/passwd", "every spool must be under"),
+                         (results + "/../../outside", "must not contain .."),
+                         (good, "twice")):
+            with self.subTest(bad=bad):
+                r = subprocess.run([bridge], cwd=ROOT, env={**env, "BRIDGE_STEP": "spool-out",
+                                                            "HANDOFF_SPOOLS": f"{good},{bad}"},
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(why, r.stderr)
+                self.assertEqual([c for c in self.calls() if c.startswith("single ")], [])
 
     def test_bridge_submit_remote_units_bundle_each_group(self):
         # #1059: JOB_UNITS submits each +-joined group as one OCR bundle; pages the server already
@@ -3611,14 +4076,16 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         staged = os.path.join(self.tmp, "handoff-scans")
         os.makedirs(os.path.join(staged, "keep"))
         self.assertIn("/project/handoff-scans", text)
-        for share, scans, args in ((None, True, f"--scans {staged}"), ("0", True, f"--scans {staged}"),
-                                   ("1", True, f"--scans {staged} --share-scans"), ("1", False, ""), ("yes", True, None)):
-            with self.subTest(share=share, scans=scans):
+        for share, scans, kept, args in (
+                (None, True, "", f"--scans {staged}"), ("0", True, "/kept", f"--scans {staged}"),
+                ("1", True, "", f"--scans {staged} --share-scans"), ("1", False, "", ""),
+                ("1", False, "/kept", "--share-scans"), ("0", False, "/kept", ""), ("yes", True, "", None)):
+            with self.subTest(share=share, scans=scans, kept=kept):
                 with open(bridge, "w") as f:
                     f.write(text.replace("/project/handoff-scans", staged) if scans else text)
                 if os.path.exists(self.log):
                     os.remove(self.log)
-                setting = {} if share is None else {"USNM_SHARE_SCANS": share}
+                setting = {"USNM_KEPT_SCANS": kept, **({} if share is None else {"USNM_SHARE_SCANS": share})}
                 r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, **setting}, capture_output=True, text=True)
                 pulls = [c for c in self.calls() if c.startswith("handoff pull ")]
                 if args is None:
@@ -3655,7 +4122,8 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
                     self.assertEqual(len(bundles), 1, bundles)
                     self.assertTrue(bundles[0].endswith(submitted), bundles[0])
         for extra in ({"JOB_UNITS": f"{j1}+{j2}", "JOB_ID": j1}, {"JOB_UNITS": "x"},
-                      {"JOB_UNITS": "+".join([j1] * 33)}, {"BUNDLE_APP_VERSION": ""}):
+                      {"JOB_UNITS": "+".join([j1] * 33)},
+                      {"JOB_UNITS": ",".join([j1] * 257)}, {"BUNDLE_APP_VERSION": ""}):
             with self.subTest(extra=extra):
                 if os.path.exists(self.log):
                     os.remove(self.log)

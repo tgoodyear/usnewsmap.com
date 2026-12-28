@@ -383,7 +383,7 @@ test("every page tells AI agents to search the newspapers with the API", async (
   for (const path of ["/", "/privacy", "/examples/antietam"]) {
     const html = await (await request.get(path)).text();
     const tag = (name: string) => html.match(new RegExp(`<meta\\s+name="agent:${name}"\\s+content="([^"]*)"`))?.[1];
-    expect(tag("endpoint"), path).toBe(`${SITE}/v1/aggregate?q={query}`);
+    expect(tag("endpoint"), path).toBe(`${SITE}/v1/aggregate?via=agent-tag&q={query}`);
     expect(tag("method"), path).toBe("GET");
     expect(tag("documentation"), path).toBe(`${SITE}/llms.txt`);
     expect(tag("instructions"), path).toContain("/v1/hits");

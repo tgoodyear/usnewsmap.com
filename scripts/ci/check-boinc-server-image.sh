@@ -38,6 +38,11 @@ for f in security.txt trust.txt gpc.json assetlinks.json dnt-policy.txt; do
   [ -s "/usr/local/lib/usnm-boinc/well-known/$f" ] || { echo "missing .well-known/$f" >&2; exit 1; }
 done
 test -r /usr/local/lib/usnm-boinc/work-volume.py
+# PHP runs our sendmail, which reports an unsent message as a failure.
+[ "$(php -r "echo ini_get(\"sendmail_path\");")" = "/usr/sbin/sendmail -t -i" ] || { echo "PHP has another sendmail_path" >&2; exit 1; }
+if printf "To: a@example.org\nSubject: x\n\nx\n" | /usr/sbin/sendmail -t -i 2>/tmp/mail.err; then echo "sendmail reported an unsent message as sent" >&2; exit 1; fi
+grep -q "failed not_configured" /tmp/mail.err || { echo "sendmail did not log its failure" >&2; exit 1; }
+[ -x /usr/local/lib/usnm-boinc/html/ops/usnm_notify.php ] || { echo "missing usnm_notify.php" >&2; exit 1; }
 python3 /usr/local/lib/usnm-boinc/work-volume.py --help >/dev/null
 php -m | grep -qx mysqli
 apache2ctl -M 2>/dev/null | grep -q php

@@ -495,6 +495,10 @@ async fn submit_unit(
                 record.job.lines.is_none() && record.bundle.is_none(),
                 "line jobs and bundles are container work, never {NATIVE_APP} units"
             );
+            ensure!(
+                !crate::is_psu(&record.job),
+                "a Penn State page is container work, never a {NATIVE_APP} unit"
+            );
             if let Some(reason) = trust.refuse_native_job(&record.job, Some(host), builds) {
                 anyhow::bail!("trust refuses host {host} for this {NATIVE_APP} job: {reason}");
             }
@@ -518,6 +522,11 @@ async fn submit_unit(
     ensure!(
         record.job.lines.is_none() || is_retry || pin.is_some(),
         "a line job needs --app-version-num, the usnm_ocr version whose worker reads line jobs"
+    );
+    // Workers built before #2708 refuse the page's scan URL.
+    ensure!(
+        !crate::is_psu(&record.job) || pin.is_some(),
+        "a Penn State page needs --app-version-num, a usnm_ocr version whose worker takes its scan"
     );
     // A controller-side retry's child that goes to one host never gets a replacement result
     // either, so its first error must fail the workunit for good (#1919, #1938).
@@ -550,7 +559,11 @@ async fn submit_unit(
         !is_retry || native.is_some(),
         "retry submission requires native state and curated store for lease-bound revalidation"
     );
-    if !native_unit {
+    if native_unit {
+        if crate::gate::refuse_given_up(root, &record)? {
+            return Ok(());
+        }
+    } else {
         let version = record.retry.as_ref().map(|r| r.app_version_num).or(pin);
         let settings = crate::gate::Settings::from_env()?;
         if crate::gate::refuse(root, &record, version, false, settings)? {
@@ -697,7 +710,10 @@ async fn submit_unit(
             Ok(()) => {
                 record.stage = Stage::Submitted;
                 record.error = None;
-                save(root, &record)
+                save(root, &record)?;
+                // A caller that counts refusals in a row has to know when a job went out.
+                println!("taken {}", record.job.id);
+                Ok(())
             }
             Err(e) => {
                 record.error=Some("submission uncertain; inspect BOINC by deterministic workunit name before reconciling".into());
@@ -1067,6 +1083,41 @@ mod native_tests {
         // 1 and the bridge step sets the workunit row to 0 afterwards.
         assert!(calls[0].contains("--max_error_results 1 "), "{}", calls[0]);
         assert_eq!(stage(&s, &ids[0]), Stage::Submitted);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_was_given_up_gets_no_native_unit() {
+        let (s, ids) = Server::new(&[1]);
+        let trust = trust(&s.root, &[13]);
+        std::fs::write(s.project.join("config.xml"), ASSIGNMENT).unwrap();
+        publish(&s, "1.0", &job(1).engine.image);
+        std::fs::create_dir_all(s.project.join("results")).unwrap();
+        let mut record = crate::load(&s.root, &ids[0]).unwrap();
+        record.ledger = Some(crate::LedgerRow::from_queued(&record.queued().unwrap()));
+        crate::save(&s.root, &record).unwrap();
+        let on = crate::gate::Settings {
+            untested: crate::gate::Mode::On,
+            ..crate::gate::Settings::OFF
+        };
+        assert!(crate::gate::refuse(&s.root, &record, Some(999), false, on).unwrap());
+        crate::gate::give_up(&s.root, &s.project, &ids[0]).unwrap();
+        // Also without the marker: the refusal is written down first.
+        let marker = format!("results/0/usnm_{}_no_output_files", ids[0]);
+        std::fs::remove_file(s.project.join(marker)).unwrap();
+        submit_native(
+            &s.root,
+            &s.project,
+            &ids[0],
+            None,
+            Some(13),
+            &trust,
+            &builds(),
+            &[100],
+        )
+        .await
+        .unwrap();
+        assert!(s.calls().is_empty());
+        assert_eq!(stage(&s, &ids[0]), Stage::Reserved);
     }
 
     #[test]

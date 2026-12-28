@@ -53,6 +53,7 @@ pub mod memgate;
 pub mod native;
 pub mod ndlocr;
 pub mod pairlog;
+pub mod psu;
 pub mod quality;
 pub mod qwen;
 pub mod recall;
@@ -577,7 +578,18 @@ impl Record {
     /// would stop its plan's tick, and not a retry: every child has a ledger row, even one of a
     /// cohort, so its ledger says nothing about its plan. Their submit fails instead.
     pub fn settles_exact_only(&self) -> anyhow::Result<bool> {
-        Ok(self.retry.is_none() && self.ledger.is_some() && self.job.exact_only()?)
+        Ok(self.settles_unsent() && self.job.exact_only()?)
+    }
+
+    /// Whether the plan can dead-letter this job when it fails without a workunit
+    /// ([`Self::settles_exact_only`]).
+    pub(crate) fn settles_unsent(&self) -> bool {
+        self.retry.is_none() && self.ledger.is_some()
+    }
+
+    /// Whether the job was taken out of a bundle, whose workunit was made and may have results.
+    pub(crate) fn was_bundled(&self) -> bool {
+        self.unbundled.is_some() || self.left_bundle.is_some()
     }
 
     pub fn queued(&self) -> anyhow::Result<Queued> {
@@ -681,6 +693,17 @@ pub fn records(root: &Path) -> anyhow::Result<Vec<Record>> {
 }
 
 /// Find a full-resolution cached page in either set. Never fetches from LoC.
+/// Whether `batch` is one of Penn State's (`psu_...`, #1592). Its pages' `doc_id`s look like
+/// LoC's, so the batch name is what tells them apart.
+pub fn is_psu_batch(batch: &str) -> bool {
+    batch.starts_with(usnm_core::ids::PSU_BATCH_PREFIX)
+}
+
+/// Whether the job reads a Penn State scan (#1592).
+pub fn is_psu(job: &Job) -> bool {
+    is_psu_batch(&job.message.batch)
+}
+
 fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch::Sidecar)> {
     for set in ["keep", "buffer"] {
         for format in [ScanFormat::Jp2, ScanFormat::Jpeg] {
@@ -829,7 +852,7 @@ pub struct ExportOptions {
     /// With `claims`, each selected page's base batch, in place of `batch` (which is then
     /// empty): a text file of `<page key> <base batch>` lines, one for each page in `pages`
     /// and no other (#2387). Queued pages come about 2.5 to a base batch, and every export
-    /// run loads the ledger under the `ocr-sync` lock; with this, one run takes a tick's
+    /// run loads the whole ledger; with this, one run takes a tick's
     /// pages whatever their batches. Each page's claim must still name the batch given here.
     pub page_batches: Option<PathBuf>,
     /// Read only the page's lines in this language, one LoC ALTO line box at a time, with the
@@ -917,6 +940,10 @@ fn read_page_batches(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
             "invalid base batch for {page}"
         );
         ensure!(
+            !is_psu_batch(batch),
+            "{page} is in a Penn State batch; its pages are exported with --batch"
+        );
+        ensure!(
             batches.insert(page.to_owned(), batch.to_owned()).is_none(),
             "--page-batches names {page} twice"
         );
@@ -965,6 +992,16 @@ pub async fn export(
             None
         }
     };
+    // Penn State's pages (#1592) are not in the search pipeline yet: a cohort of their own, read
+    // whole, with no queue message, ledger row or published title behind them.
+    let psu = is_psu_batch(&opts.batch);
+    ensure!(
+        !psu || (opts.claims.is_none()
+            && opts.deadline_retries.is_empty()
+            && opts.line_read.is_none()
+            && !opts.column_cut),
+        "a Penn State batch is exported as whole pages of an explicit cohort"
+    );
     if let Some(language) = &opts.line_read {
         ensure!(
             boinc::LINE_LANGUAGES.contains(&language.as_str()),
@@ -1002,12 +1039,19 @@ pub async fn export(
     #[allow(clippy::type_complexity)]
     let mut kept: BTreeMap<String, (Option<chrono::DateTime<chrono::FixedOffset>>, u32, bool)> =
         BTreeMap::new();
+    // The (page, `queued_at`) of each message this plan has a job for past `prepared`: its
+    // ledger row was checked before the job was reserved.
+    let mut reserved = BTreeSet::new();
     if let Ok(entries) = std::fs::read_dir(opts.root.join("jobs")) {
         for entry in entries.flatten() {
             let id = entry.file_name().to_string_lossy().into_owned();
             if let Ok(old) = load(&opts.root, &id) {
                 let at = chrono::DateTime::parse_from_rfc3339(&old.job.message.queued_at).ok();
                 if old.plan == opts.plan {
+                    if old.stage != Stage::Prepared {
+                        let message = &old.job.message;
+                        reserved.insert((message.page.clone(), message.queued_at.clone()));
+                    }
                     let this = (at, old.job.engine.timeout_secs, old.job.engine.column_cut);
                     let latest = kept.entry(old.job.message.page.clone()).or_insert(this);
                     if this > *latest {
@@ -1105,7 +1149,44 @@ pub async fn export(
     let retried = deadline_retries(opts, &selected, claims.as_ref())?;
     let installed = installed_models();
     let snapshot = ocr_local::boinc::Snapshot::load(state, reference).await?;
+    // The queue-fed pages' ledger rows, checked together before any job is built. A page
+    // answered since it was claimed (an `ocr-sync` pass can run meanwhile) is passed over, so it
+    // doesn't hold up the others. All are checked again once their jobs are built.
+    let mut checked = false;
+    // The ledger as the last check read it.
+    let mut tracked = ledger::Tracked::default();
+    if let Some(claims) = &claims {
+        let mut rows = Vec::new();
+        for (page, row) in &chosen {
+            let claim = claims
+                .get(&row.doc_id)
+                .context("no claim for a selected page")?;
+            let message = (page.clone(), claim.message()?.queued_at);
+            if !retried.contains_key(page) && !reserved.contains(&message) {
+                rows.push(claim.ledger.to_queued(&row.doc_id, &row.batch)?);
+            }
+        }
+        if !rows.is_empty() {
+            let answered: BTreeSet<String> =
+                ocr_local::boinc::adopt(state, curated, &snapshot, &mut tracked, &rows)
+                    .await?
+                    .into_iter()
+                    .collect();
+            checked = true;
+            chosen.retain(|page, row| {
+                let skip = answered.contains(&row.doc_id);
+                if skip {
+                    eprintln!(
+                        "skipped {page}: its queued row is no longer outstanding in the ledger"
+                    );
+                }
+                !skip
+            });
+        }
+    }
     let mut records = Vec::new();
+    // The jobs this export journals itself: nothing has left this host for them yet.
+    let mut built = BTreeSet::new();
     for (page, row) in chosen {
         let listed = reread
             .as_ref()
@@ -1129,13 +1210,21 @@ pub async fn export(
             },
             |(_, _, cut, _)| *cut,
         );
+        // The plan may have journaled LoC's page of the same key with the cut.
+        ensure!(
+            !(psu && column_cut),
+            "a Penn State page is read whole, but this plan has a column-cut job of {page}: \
+             export it in a plan of its own"
+        );
         let (scan, side) = cached(&opts.scans, &row)?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
         let title_lccn = usnm_core::page_id::ghn_wire_lccn(&row.lccn).unwrap_or(&row.lccn);
-        let title_languages = snapshot
-            .titles
-            .get(title_lccn)
-            .context("selected title is not published")?;
+        // A Penn State page's title may not be published: its manifest row names the language.
+        let title_languages: &[String] = match snapshot.titles.get(title_lccn) {
+            _ if psu => &[],
+            Some(languages) => languages,
+            None => bail!("selected title is not published"),
+        };
         let now = Utc::now();
         // A queued page keeps its queue message and ledger row; a cohort page
         // gets a bulk message of its own now.
@@ -1222,7 +1311,7 @@ pub async fn export(
                     boxes_sha256: Some(boinc::sha256(&bytes)),
                     scan_height,
                     scan_width,
-                    title_languages: title_languages.clone(),
+                    title_languages: title_languages.to_vec(),
                 };
                 let read = boinc::LineRead {
                     language: language.clone(),
@@ -1259,7 +1348,7 @@ pub async fn export(
                     boxes_sha256: None,
                     scan_height,
                     scan_width,
-                    title_languages: title_languages.clone(),
+                    title_languages: title_languages.to_vec(),
                 };
                 let read = boinc::LineRead {
                     language: language.clone(),
@@ -1431,25 +1520,58 @@ pub async fn export(
                 exporter_build: gate::exporter_build(),
             };
             save(&opts.root, &record)?;
+            built.insert(record.job.id.clone());
             record
         };
         records.push(record);
+    }
+    if claims.is_some() {
+        // Their rows are in the ledger already: check, don't write. A pass can have answered one
+        // while the jobs were built, and a job prepared earlier can be for another queued row.
+        let rows = records
+            .iter()
+            .filter(|r| r.stage == Stage::Prepared)
+            .map(|r| r.queued())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if !rows.is_empty() {
+            let answered = ocr_local::boinc::adopt(state, curated, &snapshot, &mut tracked, &rows)
+                .await?
+                .iter()
+                .map(|id| PageKey::from_doc_id(id).map(|key| key.to_string()))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            // The failed job's journal waits for its retry.
+            let retries: Vec<_> = answered
+                .iter()
+                .filter(|page| retried.contains_key(*page))
+                .cloned()
+                .collect();
+            ensure!(
+                retries.is_empty(),
+                "the queued page is no longer outstanding in the ledger: {}",
+                retries.join(", ")
+            );
+            records = pass_over_answered(&opts.root, records, &answered, &built)?;
+        }
     }
     let pending: Vec<_> = records
         .iter()
         .filter(|r| r.stage == Stage::Prepared)
         .collect();
+    if pending.is_empty() && checked {
+        // Every checked page was passed over: that answer holds only for the published snapshot.
+        snapshot.ensure_current(state).await?;
+    }
     if !pending.is_empty() {
         let rows = pending
             .iter()
             .map(|r| r.queued())
             .collect::<anyhow::Result<Vec<_>>>()?;
-        if opts.line_boxes.is_some() {
-            // GHN pages (#1622) are not in the search pipeline, and a ledger row would give
-            // them a bare id there: nothing is reserved. `import` holds their pages.
+        if opts.line_boxes.is_some() || psu {
+            // GHN pages (#1622) and Penn State's (#1592) are not in the search pipeline, and a
+            // ledger row would give them a bare id there: nothing is reserved. `import` holds
+            // their pages.
         } else if opts.claims.is_some() {
-            // Their rows are in the ledger already: check, don't write.
-            ocr_local::boinc::adopt(state, curated, &snapshot, &rows).await?;
+            // Checked just above.
         } else {
             // Deterministic cohort name from full IDs; request times remain in
             // the persisted records. A retry can contain already-written
@@ -1467,6 +1589,33 @@ pub async fn export(
     }
     let ids = records.into_iter().map(|r| r.job.id).collect();
     Ok(ids)
+}
+
+/// An export's records without the prepared ones whose page is in `answered`: its queued row is no
+/// longer outstanding in the ledger. A job in `built`, which this export journaled, is removed, for
+/// nothing has been sent for it. One prepared by an earlier export keeps its journal, still
+/// `prepared`, to be reconciled.
+fn pass_over_answered(
+    root: &Path,
+    records: Vec<Record>,
+    answered: &BTreeSet<String>,
+    built: &BTreeSet<String>,
+) -> anyhow::Result<Vec<Record>> {
+    let (gone, kept): (Vec<_>, Vec<_>) = records
+        .into_iter()
+        .partition(|r| r.stage == Stage::Prepared && answered.contains(&r.job.message.page));
+    for record in &gone {
+        let own = built.contains(&record.job.id);
+        if own {
+            std::fs::remove_dir_all(dir(root, &record.job.id)?)?;
+        }
+        eprintln!(
+            "skipped {}: its queued row is no longer outstanding in the ledger{}",
+            record.job.message.page,
+            if own { "" } else { "; its job stays prepared" }
+        );
+    }
+    Ok(kept)
 }
 
 /// A returned result's `text.txt` as a job's page is stored: normalized for the
@@ -1892,6 +2041,25 @@ pub(crate) async fn import_with(
         }
         return Ok(());
     }
+    // A Penn State page (#1592) is not in the search pipeline, and its bare id could be taken for
+    // a LoC page's there: its checked result is kept and held here.
+    if is_psu(&record.job) {
+        if !accepted.join("result.json").exists() {
+            atomic(&accepted.join("text.txt"), &raw_text)?;
+            atomic(&accepted.join("layout.xml"), &raw_alto)?;
+            atomic(&accepted.join("result.json"), &result_bytes)?;
+        }
+        let reason = format!(
+            "Penn State page {} of {} is not ingested yet (#1592)",
+            key.doc_id(),
+            record.job.message.batch
+        );
+        if record.held.as_deref() != Some(reason.as_str()) {
+            record.held = Some(reason);
+            save(root, &record)?;
+        }
+        return Ok(());
+    }
     // A line job's result is its Cherokee lines: the page is LoC's, with them merged in
     // (#1621).
     let (text, alto) = if record.job.lines.is_some() {
@@ -2127,6 +2295,19 @@ fn terminal_mask(marker: Option<&[u8]>) -> Option<u32> {
         .and_then(|s| u32::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok())
 }
 
+/// Why a job without an `_error` marker failed, from its `_no_output_files` marker `note`: a job
+/// that the server's checks refused for good never had a workunit, and the reason says so. At most
+/// a dead letter's length.
+pub fn no_output_reason(note: &[u8], timeout_secs: u32) -> String {
+    match bundle::spool::refusal_reason(note) {
+        Some(reason) => format!("refused by the server's job checks, no workunit made: {reason}")
+            .chars()
+            .take(usnm_ocr_contract::message::MAX_ERROR_CHARS)
+            .collect(),
+        None => terminal_reason(None, timeout_secs),
+    }
+}
+
 pub fn terminal_reason(marker: Option<&[u8]>, timeout_secs: u32) -> String {
     let Some(mask) = terminal_mask(marker) else {
         return if marker.is_some() {
@@ -2288,16 +2469,24 @@ pub(crate) async fn collect_with(
     } else {
         None
     };
-    if marker.is_some()
-        || spool
-            .join(format!("{workunit}_no_output_files"))
-            .try_exists()?
-    {
+    let no_output = spool.join(format!("{workunit}_no_output_files"));
+    if marker.is_some() || no_output.try_exists()? {
         let _lock = Lock::take(root)?;
         let mut record = load(root, id)?;
         ensure!(record.stage != Stage::Published, "already published");
         let terminal = TerminalFailure::from_marker(marker.as_deref());
-        let error = terminal_reason(marker.as_deref(), job.engine.timeout_secs);
+        let error = match &marker {
+            Some(_) => terminal_reason(marker.as_deref(), job.engine.timeout_secs),
+            None => {
+                let note =
+                    read(&no_output, boinc::MAX_JSON).context("reading the no-output marker")?;
+                ensure!(
+                    !bundle::spool::refused_before(&note, &record),
+                    "the marker is of an earlier reservation of the job, which was given up"
+                );
+                no_output_reason(&note, job.engine.timeout_secs)
+            }
+        };
         ensure!(
             record
                 .terminal

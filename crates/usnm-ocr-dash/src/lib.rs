@@ -177,10 +177,11 @@ impl App {
             },
             now,
         );
-        self.queues
-            .lock()
-            .expect("queues lock")
-            .apply_to(&mut v.azure, now);
+        // The queue counts are read on their own loop, so they can be newer than
+        // `now` when building the view was slow. Take the time under the lock.
+        let queues = self.queues.lock().expect("queues lock");
+        queues.apply_to(&mut v.azure, Utc::now());
+        drop(queues);
         v
     }
 }
@@ -606,6 +607,34 @@ mod tests {
             )]
             .into(),
         })
+    }
+
+    /// The queue loop can store counts after `view` has read the clock and
+    /// before it takes the queue lock.
+    #[test]
+    fn counts_stored_while_the_view_is_being_built_are_fresh() {
+        let dir = std::env::temp_dir().join(format!("usnm-queue-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = app(&dir);
+        let mut queues = a.queues.lock().unwrap();
+        queues.source = Some(Arc::new(queues::tests::Metrics { fail: false }));
+        let view = std::thread::spawn({
+            let a = a.clone();
+            move || a.view()
+        });
+        // `view` keeps the fetch lock to its end, and it can't end without the
+        // queue lock held here.
+        while a.fetch.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        // Ages are in whole seconds, so the counts must be over a second newer.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        queues.apply(Ok(BTreeMap::new()), Utc::now());
+        drop(queues);
+        let v = view.join().unwrap();
+        assert!(v.azure.queues.is_some());
+        assert!(!v.azure.queues_stale);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

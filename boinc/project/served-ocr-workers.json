@@ -5,12 +5,18 @@
       "app_version_num": 106,
       "image": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:dac9c123a52d7b10281d3204a815233da1fe9819afdadd4341a034a95441eb34",
       "kinds": ["page", "page-score", "retry", "bundle"],
-      "refuses": {"exact-identity": "job identity mismatch"}
+      "refuses": {"exact-identity": "job identity mismatch", "page-psu": "invalid scan URL"}
     },
     {
       "app_version_num": 108,
       "image": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:840487b2aaa5a696dae61ded8fdcf0217cdf683e24c14e50ef0e728406aa122c",
       "kinds": ["lines"],
+      "refuses": {}
+    },
+    {
+      "app_version_num": 111,
+      "image": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:6ce678923d09aabb5bab30a4da37561e11cfe804fed91789c0dc3c88d905c69e",
+      "kinds": ["page", "page-score", "retry", "bundle", "page-psu"],
       "refuses": {}
     }
   ]

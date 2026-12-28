@@ -29,19 +29,20 @@ use serde::{Deserialize, Serialize};
 use crate::admission::Admission;
 use crate::config::{Plan, Refill};
 use crate::db::Db;
-use crate::host::{self, Host, Runner, RENEW};
+use crate::host::{self, Host, NotSent, Runner, RENEW};
 use crate::jobs::{self, Claimed};
 use crate::ledger::{self, Amounts, Fence, Mode, Resource};
+use crate::refill::{Live, Refusals};
 use crate::rules::{self, stop, Claims, Entry, Journal, Journals, Limits, Ready, View, Waiting};
 use crate::scans::{Pushed, Scan, ScanStore};
 use crate::settings::{Settings, Status};
 use crate::status::StatusPage;
-use crate::store::{self, Numbered, Waits};
+use crate::store::{self, Numbered, Tried, Waits};
 
 /// How long the job and the place under the plan's lease last without a renewal.
 pub(crate) const STAY: Duration = Duration::from_secs(120);
 /// The longest wait for the tick lock, and then for the admission lock.
-const TICK_LOCK_WAIT: Duration = Duration::from_secs(900);
+pub(crate) const TICK_LOCK_WAIT: Duration = Duration::from_secs(900);
 /// A tick keeps the admission lock for a whole gold run or refill. Shorter than the service's
 /// stop time.
 const ADMISSION_WAIT: Duration = if cfg!(test) {
@@ -50,9 +51,9 @@ const ADMISSION_WAIT: Duration = if cfg!(test) {
     Duration::from_secs(1800)
 };
 /// While waiting for one of those two locks: how often the worker looks whether to stop.
-const LOOK: Duration = Duration::from_secs(1);
+pub(crate) const LOOK: Duration = Duration::from_secs(1);
 /// Between two holds, for a tick that waits for the same locks.
-const BETWEEN: Duration = if cfg!(test) {
+pub(crate) const BETWEEN: Duration = if cfg!(test) {
     Duration::from_millis(5)
 } else {
     Duration::from_secs(5)
@@ -77,6 +78,8 @@ pub(crate) const IN_SHADOW: &str = "ledger_in_shadow";
 pub(crate) const SETTLED: &str = "settled";
 /// The host refused every job of a new slice.
 const JOBS_REFUSED: &str = "jobs_refused";
+/// The host refused so many jobs in a row (`refusals_pause`) that the worker leaves the plan alone.
+const REFUSALS_PAUSED: &str = "refusals_paused";
 /// The host's claim step takes no more.
 const CLAIM_MOST: usize = 500;
 /// How long the claims for one slice may go on, as the tick has it.
@@ -108,7 +111,7 @@ pub struct Done {
 }
 
 /// Ends [`Runner::keep`].
-struct Kept<'a, R: Runner>(&'a R);
+pub(crate) struct Kept<'a, R: Runner>(pub(crate) &'a R);
 
 impl<R: Runner> Drop for Kept<'_, R> {
     fn drop(&mut self) {
@@ -135,6 +138,7 @@ pub struct Worker<'a, R> {
     pub who: &'a str,
     /// Set from outside to stop the worker after its running steps.
     pub stopping: &'a Cell<bool>,
+    refusals: &'a Refusals,
     lost: Cell<bool>,
     /// The plan was on its way to its high mark at the last look.
     refilling: Cell<bool>,
@@ -155,7 +159,7 @@ struct HandoverEntry {
 }
 
 /// The hand-over file's entries; none when there is no file yet.
-fn read_handover(path: &Path, plan: &str) -> anyhow::Result<Vec<Numbered>> {
+pub(crate) fn read_handover(path: &Path, plan: &str) -> anyhow::Result<Vec<Numbered>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -199,7 +203,7 @@ fn write_handover(path: &Path, plan: &str, entries: &[Numbered]) -> anyhow::Resu
 }
 
 /// The tick lock, shared with ticks that run side by side. The held archive takes it alone.
-async fn tick_lock(path: &Path, at_most: Duration) -> anyhow::Result<Option<File>> {
+pub(crate) async fn tick_lock(path: &Path, at_most: Duration) -> anyhow::Result<Option<File>> {
     let lock = OpenOptions::new()
         .append(true)
         .create(true)
@@ -229,6 +233,8 @@ struct Work<'w, R> {
     journals: &'w Journals,
     room: ledger::Inventory,
     claims: RefCell<Claims>,
+    /// Jobs refused for a lasting reason.
+    refused: BTreeMap<String, Tried>,
     /// Not taken by the tick yet: what the hand-over file has.
     entries: RefCell<Vec<Numbered>>,
     /// Claimed pages of earlier holds and of the tick, to be exported first.
@@ -252,6 +258,8 @@ struct Prepared {
 enum Out<'j> {
     /// Jobs exported earlier that BOINC does not have.
     Exported(Vec<&'j Journal>),
+    /// Of those, the ones that the host refused too often: it settles them if it does so again.
+    LastTry(Vec<&'j Journal>),
     Ready(Vec<Ready>),
 }
 
@@ -263,19 +271,21 @@ struct Sent {
     settled: usize,
     /// Jobs left out, as their claims came too near their end.
     left: usize,
+    /// New pages that the export passed over: the room reserved for them is free again.
+    unused: usize,
     /// Why the hold ends with this slice.
     ends: Option<&'static str>,
 }
 
 impl<'a, R: Runner> Worker<'a, R> {
-    pub fn new(
+    pub fn new<M>(
         db: &'a Db,
         page: &'a StatusPage,
         runner: &'a R,
         job: Option<&'a Claimed>,
         plan: &'a Plan,
         who: &'a str,
-        stopping: &'a Cell<bool>,
+        live: &Live<'a, M>,
     ) -> Self {
         Self {
             db,
@@ -284,7 +294,8 @@ impl<'a, R: Runner> Worker<'a, R> {
             job,
             plan,
             who,
-            stopping,
+            stopping: live.stopping,
+            refusals: live.refusals,
             lost: Cell::new(false),
             refilling: Cell::new(false),
             fence: RefCell::new(None),
@@ -438,6 +449,9 @@ impl<'a, R: Runner> Worker<'a, R> {
         if refill.paused.try_exists()? {
             return Ok(Some("timers_paused"));
         }
+        if self.job.is_some() && self.all_refused(refill) {
+            return Ok(Some(REFUSALS_PAUSED));
+        }
         // A symlink is not the operator's file, as the tick's wrapper has it.
         match refill.side_by_side.symlink_metadata() {
             Ok(found) if found.is_file() => Ok(None),
@@ -447,6 +461,44 @@ impl<'a, R: Runner> Worker<'a, R> {
             }
             Err(error) => Err(error).context("the side-by-side file"),
         }
+    }
+
+    /// Whether the host refused `refusals_pause` jobs in a row.
+    fn all_refused(&self, refill: &Refill) -> bool {
+        let refusals = self.refusals.borrow();
+        let row = refusals.get(&self.plan.plan);
+        row.is_some_and(|jobs| jobs.len() >= refill.refusals_pause)
+    }
+
+    /// Notes what became of the jobs a step was `asked` for.
+    async fn note(
+        &self,
+        refill: &Refill,
+        work: &Work<'_, R>,
+        not_sent: &NotSent,
+        asked: &[String],
+    ) -> anyhow::Result<()> {
+        // First, as the ledger can fail and the host has refused the jobs all the same.
+        let before = self.all_refused(refill);
+        let (taken, in_a_row) = not_sent.in_a_row(asked);
+        if taken {
+            self.refusals.borrow_mut().remove(&self.plan.plan);
+        }
+        if !in_a_row.is_empty() {
+            let mut refusals = self.refusals.borrow_mut();
+            let row = refusals.entry(self.plan.plan.clone()).or_default();
+            row.extend(in_a_row.iter().map(|r| r.job.clone()));
+        }
+        if let (true, Some(last)) = (!before && self.all_refused(refill), not_sent.lasting.last()) {
+            tracing::warn!(
+                event = "boinc_refill_paused",
+                plan = self.plan.plan,
+                reason = last.reason,
+                count = self.refusals.borrow()[&self.plan.plan].len(),
+                "the BOINC host refused every job in a row: no refill until the worker is started again"
+            );
+        }
+        store::refused(self.db, work.fence, &not_sent.lasting).await
     }
 
     async fn hold(&self, refill: &Refill) -> anyhow::Result<Hold> {
@@ -644,6 +696,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 plan_workunits: None,
             },
             claims: RefCell::new(claims),
+            refused: BTreeMap::new(),
             entries: RefCell::new(left.entries),
             waiting: RefCell::default(),
         };
@@ -660,11 +713,20 @@ impl<'a, R: Runner> Worker<'a, R> {
 
         work.view.consistent(&journals)?;
         self.reconcile(&work).await?;
+        // Also those of a step that failed, or whose worker did not come to write them down. They
+        // count as no try.
+        let lasting = work.view.lasting(&journals);
+        work.refused = store::refusals(self.db, fence, &lasting).await?;
         let limits = work.view.limits(&journals, counts, self.refilling.get());
         self.refilling.set(limits.refilling);
         let settled = self.settle(&work).await?;
         if self.job.is_none() {
             return Ok(Hold::Nothing(SETTLED));
+        }
+        // `bad_job_gate_live` is an operator's word. The host says how its checks are set.
+        if let Some(off) = inventory.gates_off() {
+            tracing::warn!(plan = fence.plan, off, "nothing is refilled");
+            return Ok(Hold::Nothing("host_gate_off"));
         }
         tracing::info!(plan = fence.plan, ?limits, "refill");
         // The ledger takes what was settled under this ticket off once more, though this
@@ -758,9 +820,11 @@ impl<'a, R: Runner> Worker<'a, R> {
         }
         let (mut refused, mut exported): (Vec<_>, Vec<_>) =
             exported.into_iter().partition(|j| work.view.refused(j));
+        let tried = |j: &Journal| work.refused.get(&j.job.id);
         // The journals of all these are counted already, so past a cap only the excess waits.
         let room = limits.plan_room.min(limits.global_room);
         let counted = exported.len() + waiting.counted.len() + refused.len();
+        refused.retain(|j| tried(j).is_none_or(|t| t.due));
         let mut fit = whole(counted as i64 + room);
         let mut most = cap.min(refill.hold_slices * refill.slice_pages);
         exported.truncate(fit.min(most));
@@ -772,6 +836,9 @@ impl<'a, R: Runner> Worker<'a, R> {
         let others = most - waiting.counted.len();
         refused.truncate(fit.min(others / 2).min(refill.slice_pages));
         most -= refused.len();
+        let (last_tries, refused): (Vec<_>, Vec<_>) = refused
+            .into_iter()
+            .partition(|j| tried(j).is_some_and(|t| t.tries + 1 >= refill.refused_tries));
         let mut room = if limits.closed.is_some() {
             0
         } else {
@@ -783,12 +850,16 @@ impl<'a, R: Runner> Worker<'a, R> {
             .chunks(refill.slice_pages)
             .chain(refused.chunks(refill.slice_pages))
             .map(|jobs| Out::Exported(jobs.to_vec()))
+            .chain((!last_tries.is_empty()).then_some(Out::LastTry(last_tries)))
             .collect();
         let (mut pages, mut settled) = (0, 0);
         let mut last = false;
+        // Room that is given back makes for smaller slices, not for more of them. Jobs that wait for
+        // another try must not keep new pages out of every hold, so there is always one slice.
+        let mut slices = refill.hold_slices.saturating_sub(queue.len()).max(1);
         loop {
             let out = queue.pop_front();
-            let more = queue.is_empty() && !last;
+            let more = queue.is_empty() && !last && slices > 0;
             let (next, sent) = tokio::join!(
                 async {
                     if more {
@@ -800,7 +871,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 },
                 async {
                     match out {
-                        Some(out) => self.send(work, out).await,
+                        Some(out) => self.send(refill, work, out).await,
                         None => Ok(Sent::default()),
                     }
                 }
@@ -810,17 +881,26 @@ impl<'a, R: Runner> Worker<'a, R> {
             let next = next?;
             pages += sent.pages;
             settled += next.gone + sent.settled;
+            if self.all_refused(refill) {
+                why = REFUSALS_PAUSED;
+                break;
+            }
             if let Some(ended) = sent.ends {
                 why = ended;
                 break;
             }
-            // An export would wait for the same lock, with all of the worker's. The next hold
+            // An older server image's export would wait for the same lock, with all of the worker's. The next hold
             // offers the claimed pages again.
             if next.busy {
                 why = CLAIMS_LOCKED;
                 break;
             }
-            if last || (more && next.taken == 0) {
+            // Without room nothing was claimed, and this slice may have given some back.
+            if last || (more && next.taken == 0 && sent.unused == 0) {
+                break;
+            }
+            slices = slices.saturating_sub(usize::from(next.taken > 0));
+            if queue.is_empty() && next.ready.is_empty() && slices == 0 {
                 break;
             }
             // A room is only as good as its ticket, and the locks have others waiting. A slice
@@ -834,7 +914,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 last = true;
             }
             most = most.saturating_sub(next.taken);
-            room = room.saturating_sub(next.new);
+            room = room.saturating_sub(next.new) + sent.unused;
             if !next.ready.is_empty() {
                 queue.push_back(Out::Ready(next.ready));
             }
@@ -844,7 +924,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         }
         // Another hold would export more pages for the host to refuse.
         Ok(match why {
-            JOBS_REFUSED => Hold::Done(pages, Some(why)),
+            JOBS_REFUSED | REFUSALS_PAUSED => Hold::Done(pages, Some(why)),
             CLAIMS_LOCKED => Hold::Locked(pages),
             _ => Hold::Done(pages, None),
         })
@@ -1006,6 +1086,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 scan: None,
                 release: false,
                 source_truncated: None,
+                pushed_to: None,
             };
             let scan = scans
                 .remove(&claim.scan_base)
@@ -1014,6 +1095,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 Scan::Found(scan) => {
                     // As the tick's own claims have it.
                     entry.scan = Some(format!("{root}/{scan}"));
+                    entry.pushed_to = work.settings.controller.pushed_to();
                     made.ready.push(Ready {
                         page,
                         batch: claim.batch,
@@ -1046,10 +1128,16 @@ impl<'a, R: Runner> Worker<'a, R> {
         Ok(made)
     }
 
-    async fn send(&self, work: &Work<'_, R>, out: Out<'_>) -> anyhow::Result<Sent> {
+    async fn send(
+        &self,
+        refill: &Refill,
+        work: &Work<'_, R>,
+        out: Out<'_>,
+    ) -> anyhow::Result<Sent> {
         self.go()?;
+        let last_try = matches!(out, Out::LastTry(_));
         match out {
-            Out::Exported(mut jobs) => {
+            Out::Exported(mut jobs) | Out::LastTry(mut jobs) => {
                 let now = host::now();
                 jobs.retain(|j| Self::usable(work, j.page(), now));
                 if jobs.is_empty() {
@@ -1072,9 +1160,10 @@ impl<'a, R: Runner> Worker<'a, R> {
                     .into_iter()
                     .filter(|j| !others.iter().any(|page| page == j.page()))
                     .collect();
-                self.submit(work, slice, &jobs, true).await
+                self.submit(refill, work, slice, &jobs, true, last_try)
+                    .await
             }
-            Out::Ready(ready) => self.export(work, ready).await,
+            Out::Ready(ready) => self.export(refill, work, ready).await,
         }
     }
 
@@ -1086,7 +1175,12 @@ impl<'a, R: Runner> Worker<'a, R> {
     }
 
     /// Reserves room for the new pages, exports all, and submits the jobs the journals then have.
-    async fn export(&self, work: &Work<'_, R>, mut ready: Vec<Ready>) -> anyhow::Result<Sent> {
+    async fn export(
+        &self,
+        refill: &Refill,
+        work: &Work<'_, R>,
+        mut ready: Vec<Ready>,
+    ) -> anyhow::Result<Sent> {
         let now = host::now();
         ready.retain(|r| Self::usable(work, &r.page, now));
         if ready.is_empty() {
@@ -1094,12 +1188,12 @@ impl<'a, R: Runner> Worker<'a, R> {
         }
         let all = ready.len();
         let pages: Vec<String> = ready.iter().map(|r| r.page.clone()).collect();
-        let new: BTreeSet<&String> = ready
+        let new: BTreeSet<String> = ready
             .iter()
             .filter(|r| !r.counted)
-            .map(|r| &r.page)
+            .map(|r| r.page.clone())
             .collect();
-        let (slice, mine, full) = self
+        let (slice, mine, reservation, full) = self
             .db
             .transaction(async |t| {
                 // The room's lock goes before the pages', as the ledger has it.
@@ -1141,7 +1235,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 } else {
                     Some(store::add_slice(t, work.hold, reservation, &mine).await?)
                 };
-                Ok((slice, mine, !over.is_empty()))
+                Ok((slice, mine, reservation, !over.is_empty()))
             })
             .await?;
         let ends = full.then_some("ledger_full");
@@ -1170,11 +1264,35 @@ impl<'a, R: Runner> Worker<'a, R> {
             .view
             .unsent(&journals, &work.claims.borrow(), now, Some(&among))?;
         tracing::info!(slice, asked = all, exported = jobs.len(), "exported");
-        // A page without a job may still get its journal: the next hold looks it up.
-        let whole = exported.is_ok() && jobs.len() == among.len();
-        let mut sent = self.submit(work, slice, &jobs, whole).await?;
+        // After a failed export a page without a job may still get its journal: the next hold looks
+        // it up.
+        let passed = match exported {
+            Ok(()) => rules::passed_over(&journals, &among),
+            Err(_) => rules::PassedOver::default(),
+        };
+        let unused = passed.pages.iter().filter(|p| new.contains(*p)).count();
+        self.give_back(refill, work, &passed.pages, reservation, unused)
+            .await?;
+        let whole = exported.is_ok() && jobs.len() + passed.pages.len() == among.len();
+        let mut sent = self
+            .submit(refill, work, slice, &jobs, whole, false)
+            .await?;
         exported?;
+        if !passed.prepared.is_empty() {
+            // The tick stops for these too: such a journal would count as backlog for good.
+            return stop(format!(
+                "the export passed over {}, which has a prepared journal: reconcile the journal",
+                passed.prepared.join(", ")
+            ));
+        }
         if jobs.is_empty() {
+            if passed.pages.len() == among.len() {
+                // The next pages may well have jobs.
+                sent.settled = passed.pages.len();
+                sent.unused = unused;
+                sent.ends = ends;
+                return Ok(sent);
+            }
             return stop("an export made no job");
         }
         // More of the same would only fill the journals.
@@ -1183,22 +1301,81 @@ impl<'a, R: Runner> Worker<'a, R> {
         } else {
             ends
         };
+        sent.settled += passed.pages.len();
+        sent.unused = unused;
         Ok(sent)
     }
 
+    /// Gives back pages that the export passed over, as `prepare` does those without a scan: each was
+    /// answered in the ledger after its claim. The tick no longer renews their leases, and the next
+    /// claim that gets such a message deletes it. `unused` of them are new, with room in the
+    /// `reservation`: the export has ended, so no job can use it any more.
+    async fn give_back(
+        &self,
+        refill: &Refill,
+        work: &Work<'_, R>,
+        pages: &[String],
+        reservation: Option<i64>,
+        unused: usize,
+    ) -> anyhow::Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(?pages, "answered since they were claimed: given back");
+        let entries = {
+            let claims = work.claims.borrow();
+            pages
+                .iter()
+                .map(|page| {
+                    let claim = claims.get(page).context("a page without its claim")?;
+                    Ok(Entry {
+                        page: page.clone(),
+                        message: claim.message.clone(),
+                        item: None,
+                        scan: None,
+                        release: true,
+                        source_truncated: None,
+                        pushed_to: None,
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+        };
+        self.record(work, entries, false).await?;
+        write_handover(&refill.handover, &work.fence.plan, &work.entries.borrow())?;
+        self.db
+            .transaction(async |t| {
+                if let Some(reservation) = reservation.filter(|_| unused > 0) {
+                    let units = unused as i64;
+                    let units =
+                        Amounts::from([(Resource::Workunits, units), (Resource::Journals, units)]);
+                    ledger::unused(t, work.fence, reservation, &units).await?;
+                }
+                ledger::give_pages(t, work.fence, pages).await
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Submits the slice's jobs, and says what became of them. After an error, and when the slice
-    /// is not `whole`, its end is looked up by the next hold.
+    /// is not `whole`, its end is looked up by the next hold. On their `last_try` the host settles
+    /// the jobs that it refuses again.
     async fn submit(
         &self,
+        refill: &Refill,
         work: &Work<'_, R>,
         slice: i64,
         jobs: &[&Journal],
         whole: bool,
+        last_try: bool,
     ) -> anyhow::Result<Sent> {
         let mut refused = BTreeSet::new();
         let mut settled = BTreeSet::new();
         let mut left = BTreeSet::new();
-        let units = work.view.units(jobs)?;
+        let mut units = work.view.units(jobs)?;
+        if last_try {
+            // Each alone: one job's reason must not end another.
+            units = units.concat().into_iter().map(|id| vec![id]).collect();
+        }
         if !units.is_empty() {
             self.go()?;
             store::submitting(self.db, work.fence, slice, &units.concat()).await?;
@@ -1218,10 +1395,34 @@ impl<'a, R: Runner> Worker<'a, R> {
                     }
                     usable
                 });
+                if self.all_refused(refill) {
+                    left.extend(step.drain(..).flatten().cloned());
+                }
                 if step.is_empty() {
                     continue;
                 }
-                let not_sent = work.host.submit(&step).await?;
+                let ids = step.concat();
+                let not_sent = if last_try {
+                    match work.host.submit_or_give_up(&ids).await? {
+                        Some(not_sent) => not_sent,
+                        None => {
+                            store::put_off(self.db, work.fence, &ids).await?;
+                            left.extend(ids);
+                            continue;
+                        }
+                    }
+                } else {
+                    work.host.submit(&step).await?
+                };
+                self.note(refill, work, &not_sent, &ids).await?;
+                if last_try {
+                    let given_up = &not_sent.given_up;
+                    store::end_refusals(self.db, work.fence, given_up, "given_up").await?;
+                    let kept = not_sent.lasting.iter().map(|r| r.job.clone());
+                    let kept: Vec<_> = kept.filter(|id| !given_up.contains(id)).collect();
+                    store::end_refusals(self.db, work.fence, &kept, "kept").await?;
+                }
+                settled.extend(not_sent.given_up);
                 refused.extend(not_sent.refused);
                 settled.extend(not_sent.settled);
             }
@@ -1252,6 +1453,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             pages: taken,
             settled: settled_now,
             left: left.len(),
+            unused: 0,
             ends: None,
         })
     }

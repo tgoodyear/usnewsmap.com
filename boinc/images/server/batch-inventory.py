@@ -253,6 +253,14 @@ def ocr_app_versions(rows):
     return {"min_version": int(minver[0][1]), "versions": entries}
 
 
+def job_gates(env):
+    """How the submit step's checks are set (docs/boinc/server/job-gate.md), from the same
+    bridge.env: "1" refuses, "preview" only reports, "0" is off. The refill worker of
+    usnm-controller sends nothing unless both are "1"."""
+    return {"untested_kinds": env.get("USNM_REFUSE_UNTESTED_KINDS") or "0",
+            "pairings": env.get("USNM_PAIRING_GATE") or "0"}
+
+
 SPOOL_FILE = re.compile(
     r"usnm_([0-9a-f]{64})(__file_(result\.json|text\.txt|layout\.xml)|_error|_no_output_files)")
 # An OCR bundle's result (#1059): one workunit, usnm_ocrb_<bundle>, for several pages.
@@ -315,17 +323,24 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
     return found, count
 
 
-def refused_at(root, job_id):
-    """When the server's checks last refused the job a workunit, or None. The mark goes away when
-    a submit takes the job, so it may be gone by the time it is read."""
+def refusal(root, job_id, stamp):
+    """What the inventory says of the server's checks last refusing the job a workunit: when, and
+    for a reason that trying again can't change, that it lasts, what it is and the `stamp`. Empty without one:
+    the mark goes away when a submit takes the job, so it may be gone by the time it is read. One
+    with another `stamp` than the job's record is of an earlier reservation under the same id."""
     path = root / "gate" / "refused" / f"{job_id}.json"
     try:
-        at = json.loads(path.read_text())["at"]
+        refused = json.loads(path.read_text())
     except FileNotFoundError:
-        return None
-    if not isinstance(at, str):
+        return {}
+    if refused.get("stamp") not in (None, stamp):
+        return {}
+    said = {"refused_at": refused["at"]}
+    if refused.get("lasting") is True:
+        said.update(refused_lasting=True, refused_reason=refused["reason"], refused_stamp=stamp or "")
+    if any(not isinstance(said.get(key, ""), str) for key in ("refused_at", "refused_reason", "refused_stamp")):
         raise ValueError("invalid refused job")
-    return at
+    return said
 
 
 def _ids(values, message, limit=None):
@@ -394,8 +409,8 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
             members.setdefault(bundle, []).append(job_id)
         jobs[job_id] = {"stage": record["stage"], "spool": None}
         # When the server's checks last refused it a workunit (docs/boinc/server/job-gate.md).
-        if record["stage"] == "reserved" and (at := refused_at(root, job_id)):
-            jobs[job_id]["refused_at"] = at
+        if record["stage"] == "reserved":
+            jobs[job_id].update(refusal(root, job_id, record.get("stamp")))
     # A bundle workunit counts as its pages, so the controller sees every page as it does a
     # single-page unit's.
     pending = list(pending_ids) + [j for b in pending_bundles for j in sorted(members.get(b, ()))]
@@ -541,6 +556,7 @@ def main():
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # App -> its units assigned to one host with no result after their deadline (#1944).
     payload["assigned_no_result_by_app"] = stale_assigned(stale)
+    payload["job_gates"] = job_gates(os.environ)
     args.out.write_text(json.dumps(payload, sort_keys=True) + "\n")
 
 

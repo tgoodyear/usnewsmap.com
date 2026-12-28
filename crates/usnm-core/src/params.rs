@@ -115,6 +115,13 @@ pub const COMMON_KEYS: &[&str] = &[
     "source", "series",
 ];
 
+/// The parameter in the address the site's agent tags give (`agent:endpoint`
+/// in `web/index.html`), so requests from them can be counted. It changes no
+/// result, canonical URL or cache key.
+pub const VIA_KEY: &str = "via";
+/// The one value [`VIA_KEY`] takes.
+pub const VIA_AGENT_TAG: &str = "agent-tag";
+
 /// Raw query-string pairs with duplicate detection.
 #[derive(Debug, Clone, Default)]
 pub struct RawParams(Vec<(String, String)>);
@@ -143,6 +150,17 @@ impl RawParams {
     /// (`?key=`, `?key`). [`Self::get`] reads both of those as absent.
     pub fn has(&self, key: &str) -> bool {
         self.0.iter().any(|(k, _)| k == key)
+    }
+
+    /// Whether the address came from the site's agent tags. Another value of
+    /// [`VIA_KEY`] is an error: it would be a free-form, cache-busting parameter.
+    pub fn from_agent_tag(&self) -> Result<bool, ParamError> {
+        match self.get(VIA_KEY) {
+            Some(VIA_AGENT_TAG) => Ok(true),
+            // `get` reads an empty value as absent; here it's as wrong as any other.
+            None if !self.has(VIA_KEY) => Ok(false),
+            _ => Err(invalid(VIA_KEY, format!("must be {VIA_AGENT_TAG}"))),
+        }
     }
 
     /// Reject keys outside `COMMON_KEYS` + `extra` (prevents cache-busting parameters).
@@ -605,6 +623,20 @@ mod tests {
         assert_eq!(
             raw.reject_unknown(&[]).unwrap_err(),
             ParamError::Unknown("_".into())
+        );
+    }
+
+    #[test]
+    fn via_marks_the_agent_tags_and_changes_nothing_else() {
+        let marked = |q: &str| RawParams::parse(q).unwrap().from_agent_tag();
+        assert_eq!(marked("via=agent-tag&q=gold"), Ok(true));
+        assert_eq!(marked("q=gold"), Ok(false));
+        for q in ["q=gold&via=other", "q=gold&via=", "q=gold&via"] {
+            assert!(matches!(marked(q), Err(ParamError::Invalid { .. })), "{q}");
+        }
+        assert_eq!(
+            req("via=agent-tag&q=gold").unwrap().canonical(),
+            req("q=gold").unwrap().canonical()
         );
     }
 

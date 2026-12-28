@@ -307,7 +307,7 @@ pub struct Staged {
 /// must not exist yet: each page's scan from `scans` with its sidecar, its ALTO from
 /// `loc_alto`, and a prefetch manifest named `manifest_name`. Every file must be the one
 /// `inventory` recorded, and every page must have lines to read.
-fn check_manifest_name(manifest_name: &str) -> anyhow::Result<()> {
+pub(crate) fn check_manifest_name(manifest_name: &str) -> anyhow::Result<()> {
     ensure!(
         manifest_name.len() <= 64
             && manifest_name

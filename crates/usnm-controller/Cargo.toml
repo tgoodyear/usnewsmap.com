@@ -11,6 +11,7 @@ usnm-store.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+futures.workspace = true
 quick-xml.workspace = true
 reqwest.workspace = true
 serde.workspace = true

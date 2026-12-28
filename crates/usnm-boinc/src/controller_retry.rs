@@ -199,7 +199,8 @@ async fn parent_files(
 /// that would be a result.
 struct Spool {
     error_marker: Option<Vec<u8>>,
-    no_output_files: bool,
+    /// The bytes of the `_no_output_files` marker, which can say why ([`crate::no_output_reason`]).
+    no_output_files: Option<Vec<u8>>,
     outputs: Vec<String>,
 }
 
@@ -207,7 +208,7 @@ async fn spool(handoff: &dyn ObjectStore, id: &str) -> anyhow::Result<Spool> {
     let workunit = format!("usnm_{id}");
     let mut found = Spool {
         error_marker: None,
-        no_output_files: false,
+        no_output_files: None,
         outputs: Vec::new(),
     };
     for (name, max) in crate::handoff::spool_names(&workunit) {
@@ -218,7 +219,7 @@ async fn spool(handoff: &dyn ObjectStore, id: &str) -> anyhow::Result<Spool> {
         if name.ends_with("_error") {
             found.error_marker = Some(bytes);
         } else if name.ends_with("_no_output_files") {
-            found.no_output_files = true;
+            found.no_output_files = Some(bytes);
         } else {
             found.outputs.push(name);
         }
@@ -345,9 +346,21 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     let id = request.parent;
     // A parent is retried once from here: its child is named in the hand-off, and a repeat finds
     // it. A failed child is retried from its own journal, with a fresh review naming it.
+    // The index outlives an archived chain, and a later run of the page can have the same id
+    // (#2725): then the live journal's stamp isn't the index's, and this is a first retry.
     let index = format!("dispatch/retries/{id}.json");
-    if let Some(bytes) = stores.handoff.get(&index).await? {
-        let saved: Index = serde_json::from_slice(&bytes)?;
+    let saved = match stores.handoff.get(&index).await? {
+        Some(bytes) => Some(serde_json::from_slice::<Index>(&bytes)?),
+        None => None,
+    };
+    let live = match &saved {
+        Some(_) => live_record(stores.handoff, id).await?,
+        None => None,
+    };
+    let earlier = saved.as_ref().is_some_and(
+        |saved| matches!((&saved.stamp, &live), (Some(stamp), Some(live)) if *stamp != live.stamp),
+    );
+    if let Some(saved) = saved.filter(|_| !earlier) {
         ensure!(boinc::is_sha256(&saved.child), "the retry index is damaged");
         if request.reason == Reason::ExactIdentity {
             // A repeat still proves itself (#2600): the parent is exact-only and its child was
@@ -377,6 +390,14 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
             ensure!(
                 reason == Some((id, Reason::ExactIdentity)),
                 "{id} was retried for another reason (child {}); an exact-identity retry does not take it over",
+                saved.child
+            );
+        } else if saved.stamp.is_none() && live.is_some() {
+            // An index from before it had a stamp. The archive takes a parent and its child
+            // together, so a parent without its child is a later run.
+            ensure!(
+                live_record(stores.handoff, &saved.child).await?.is_some(),
+                "{id} was retried, but its child {} has no journal in the hand-off: the index {index} is probably an earlier run's; check the archive for that child, then move the index away",
                 saved.child
             );
         }
@@ -451,7 +472,7 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
         spooled.outputs.join(", ")
     );
     ensure!(
-        !spooled.no_output_files || request.reason == Reason::ExactIdentity,
+        spooled.no_output_files.is_none() || request.reason == Reason::ExactIdentity,
         "the parent's marker is no-output-files; use usnm-boinc retry --expected-no-output-files"
     );
     // A column-cut re-read (#2122) is queued for a page imported before: only an import of
@@ -612,16 +633,21 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     // page and request; a journal already there is the server's to move on and is never put back.
     let prefix = format!("dispatch/jobs/{child}");
     let exported = export_child(stores.handoff, &child_dir, &prefix).await?;
-    stores
-        .handoff
-        .put_new(
-            &index,
-            serde_json::to_vec(&Index {
-                child: child.clone(),
-            })?,
-            "application/json",
-        )
-        .await?;
+    let bytes = serde_json::to_vec(&Index {
+        child: child.clone(),
+        stamp: Some(parent.stamp.clone()),
+    })?;
+    if earlier {
+        stores
+            .handoff
+            .put(&index, bytes, "application/json")
+            .await?;
+    } else {
+        stores
+            .handoff
+            .put_new(&index, bytes, "application/json")
+            .await?;
+    }
     Ok(Outcome::Prepared { child, exported })
 }
 
@@ -691,44 +717,44 @@ fn exact_identity_terminal(
     spool_dir: &Path,
     workunit: &str,
 ) -> anyhow::Result<ExpectedTerminal> {
-    ensure!(
-        spooled.error_marker.is_some() != spooled.no_output_files,
-        "the parent's hand-off spool holds no terminal marker (or two); collect it first"
-    );
+    let timeout_secs = parent.job.engine.timeout_secs;
+    let (name, marker, reason) = match (&spooled.error_marker, &spooled.no_output_files) {
+        (Some(real), None) => (
+            "error",
+            real,
+            crate::terminal_reason(Some(real), timeout_secs),
+        ),
+        (None, Some(note)) => (
+            "no_output_files",
+            note,
+            crate::no_output_reason(note, timeout_secs),
+        ),
+        _ => anyhow::bail!(
+            "the parent's hand-off spool holds no terminal marker (or two); collect it first"
+        ),
+    };
     let terminal = TerminalFailure::from_marker(spooled.error_marker.as_deref());
     ensure!(
         parent.stage == Stage::Failed
             && parent.terminal.as_ref() == Some(&terminal)
             // The reason collect wrote for that marker, as `retry::prepare` checks, so a dry run
             // refuses what the real run would.
-            && parent.error.as_deref()
-                == Some(
-                    crate::terminal_reason(
-                        spooled.error_marker.as_deref(),
-                        parent.job.engine.timeout_secs,
-                    )
-                    .as_str(),
-                ),
+            && parent.error.as_deref() == Some(reason.as_str()),
         "the parent's journal is not failed with the terminal its marker gives; collect it first"
     );
     ensure!(
         terminal.retryable(),
         "unknown or zero error mask is not retryable"
     );
-    match &spooled.error_marker {
-        Some(real) => {
-            atomic(&spool_dir.join(format!("{workunit}_error")), real)?;
-            Ok(ExpectedTerminal::Mask(
-                terminal
-                    .error_mask
-                    .context("the marker has no error mask")?,
-            ))
-        }
-        None => {
-            atomic(&spool_dir.join(format!("{workunit}_no_output_files")), b"")?;
-            Ok(ExpectedTerminal::NoOutputFiles)
-        }
+    atomic(&spool_dir.join(format!("{workunit}_{name}")), marker)?;
+    if spooled.error_marker.is_none() {
+        return Ok(ExpectedTerminal::NoOutputFiles);
     }
+    Ok(ExpectedTerminal::Mask(
+        terminal
+            .error_mask
+            .context("the marker has no error mask")?,
+    ))
 }
 
 /// What an interrupted retry needs to be made again as it was: the time its child was made at,
@@ -905,6 +931,19 @@ async fn write_parent(
 #[serde(deny_unknown_fields)]
 struct Index {
     child: String,
+    /// The parent journal's `stamp`, which tells its run from a later one under the same id.
+    /// Absent in an index written before #2725.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
+}
+
+/// A job's journal in the live hand-off, if it is there.
+async fn live_record(handoff: &dyn ObjectStore, id: &str) -> anyhow::Result<Option<Record>> {
+    let path = format!("dispatch/jobs/{id}/record.json");
+    Ok(match handoff.get(&path).await? {
+        Some(bytes) => Some(serde_json::from_slice(&bytes)?),
+        None => None,
+    })
 }
 
 /// Writes the child to the hand-off: its page and request, checked against the scratch copies

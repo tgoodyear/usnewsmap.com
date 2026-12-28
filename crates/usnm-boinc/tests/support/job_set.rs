@@ -174,6 +174,14 @@ async fn kinds(version: u32, image: &str) -> BTreeMap<&'static str, Files> {
     assert_eq!(job.v, boinc::LINES_VERSION);
     assert_eq!(gate::kind(&job, false).unwrap(), "lines");
     set.insert("lines", files);
+
+    let mut fx = Fixture::new("eng").await;
+    fx.options.image = image.into();
+    fx.psu();
+    let id = fx.export().await;
+    let (job, files) = single(&fx.options.root, &id);
+    assert_eq!(gate::kind(&job, false).unwrap(), "page-psu");
+    set.insert("page-psu", files);
     set
 }
 

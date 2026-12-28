@@ -13,11 +13,15 @@ eligible. The mutable `catalog/titles.json` cannot make an unpublished title
 eligible. Published version IDs must be safe single path segments before any
 snapshot objects are read.
 
-Export stages all selected jobs locally before reserving the cohort under one
-renewable `ocr-sync` lock. If another owner holds the lock (the hourly
+Export stages all selected jobs locally before reserving a manifest's cohort under
+one renewable `ocr-sync` lock. If another owner holds the lock (the hourly
 `ocr-sync` pickup usually holds it for a few minutes), export tries again every
-10 seconds for up to 15 minutes before it fails. A claim tries for 30 seconds and
-then takes nothing, without failing the tick. Export reads the published metadata and native ledger
+10 seconds for up to 15 minutes before it fails. An export of claimed pages writes
+nothing to the ledger, so it takes no lock: it checks that each page's row is still
+outstanding. Collecting the job checks for that exact row again, also without the
+lock, and the import checks under the lock that the page is still outstanding with
+the same batch and reason. A claim tries for 30
+seconds and then takes nothing, without failing the tick. Export reads the published metadata and native ledger
 once, validates the whole cohort, and writes one create-only queued part for
 fresh reservations. If any row conflicts, no new reservations are written. It
 verifies that the published version has not changed since staging, checks batch,

@@ -746,6 +746,7 @@ mod tests {
         let Some(location) = location else {
             return;
         };
+        let _queue = crate::pgmq::LIVE_DEADLETTER.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let from = LocalQueue::new(dir.path());
         let tag = format!("queue-move test {}", crate::queue::random_token());

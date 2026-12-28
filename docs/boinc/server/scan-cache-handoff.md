@@ -6,6 +6,11 @@ Part of the [BOINC batch pilot guide](../README.md).
 
 Status, 18 December 2026: since the Azure exit on 19 November 2026 (#1367), prod's `boinc-handoff` state, `ocr-out` and work queues are local (hand-off state on the BOINC host, `ocr-out` a local on-prem directory, PostgreSQL with pgmq), so the Azure containers, roles and identities below describe the original design, not what prod runs.
 
+Queue-fed plans on the BOINC host copy each scan into a staging tree there, or, with
+`scan_in_place`, make jobs straight from the cached scans with no copy
+([batch-scheduler.md](batch-scheduler.md#reading-the-original-scans-in-place-2653) has how to turn
+that on and undo it).
+
 This is the route for one page (#469) when the scan cache, the services that reserve and
 publish work (Cosmos, the lake, `ocr-out`) and the BOINC server share no filesystem. One
 blob container, `boinc-handoff`, sits between them. Nothing reads `/tank/ocr` except the scan
@@ -135,6 +140,9 @@ dispatch root's `quarantine/<job>/` and the job marked held. Stop there: `ocr-sy
 marks the job failed. Each run writes back only the journal entries it touched; run one
 execution at a time all the same. If a write-back keeps failing, the job's log carries the
 record (`USNM-HANDOFF-RECORD` lines), since a lost reservation's record can't be made again.
+An export can log records of jobs it wrote later, and with `HANDOFF_BATCHES` its last message
+names no jobs. Restore a record only as
+[the export's recovery steps](../apps/ocr-bundles.md) describe.
 
 For pages taken off the Azure work queues, the controller runs two more steps, `claim`
 (`CLAIM_NONCE`, `HANDOFF_MANIFEST`, optionally `CLAIM_MAX`, `CLAIM_QUEUES`,

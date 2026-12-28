@@ -3,6 +3,7 @@ controller state directory, a bridge tree and a SQLite stand-in for the BOINC da
 
 import argparse
 import base64
+import collections
 import contextlib
 import email.utils
 import errno
@@ -16,6 +17,7 @@ import re
 import sqlite3
 import subprocess
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -78,6 +80,11 @@ def claim(number):
 
 class FakeContainer:
     """The hand-off container: blobs with ETags, Content-MD5 and Last-Modified, and the lease."""
+
+    excludes_retries = True  # as SshHandoff, the only store that failed pages are archived from
+
+    def confirm_lock(self):
+        assert self.lease is not None
 
     def __init__(self):
         self.blobs = {}
@@ -632,6 +639,706 @@ class DispatchTests(DispatchFixture):
 HELD = "scope deu/frak2021 is held from publication: not calibrated (#835)"
 
 
+class ShortPauseTests(DispatchFixture):
+    """dispatch --pre-copy, --apply --short-pause and --finish: most of a batch's time spent with the
+    controller running, and still no blob deleted without a verified copy in the batch."""
+
+    BATCH_JOBS = {job_id(n) for n in (1, 2, 3, 20, 30)}
+
+    def setUp(self):
+        super().setUp()
+        self.staging = self.archive_dir / "staging"
+        self.batch = self.archive_dir / "batches/0001"
+        self.total = sum(1 for name in self.container.blobs
+                         if (match := archive.JOB_BLOB.fullmatch(name)) and match[1] in self.BATCH_JOBS)
+        # Every delete, in every test here, is checked at the moment it is asked for.
+        real = archive.delete_blobs
+
+        def delete(container, doomed):
+            listed = archive.list_job_blobs(container)
+            for name, _ in doomed:
+                self.assertTrue(archive.verified_copy(self.batch / "handoff" / name,
+                                                      self.batch / "handoff-sha256" / (name + ".sha256"),
+                                                      listed[name]), f"{name} deleted without a verified copy")
+            return real(container, doomed)
+
+        patch = mock.patch.object(archive, "delete_blobs", delete)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def pre_copy(self, *extra, pages=10):
+        self.units = {"timer": "active", "service": "active"}
+        try:
+            return run(self.argv("--pre-copy", *extra, pages=pages))
+        finally:
+            self.units = {"timer": "inactive", "service": "inactive"}
+
+    def short(self, *extra):
+        return self.apply("--short-pause", *extra)
+
+    def finish(self):
+        self.units = {"timer": "active", "service": "active"}
+        try:
+            return run(self.argv("--finish"))
+        finally:
+            self.units = {"timer": "inactive", "service": "inactive"}
+
+    def marker(self):
+        return self.batch / "dispatch-drained.json"
+
+    def receipt(self):
+        return self.batch / "receipts/dispatch.json"
+
+    def staged_file(self, name):
+        return self.staging / "blobs" / name
+
+    def assert_archived(self, before):
+        """The batch is complete: every blob of its jobs is in it as it was, and gone from the store."""
+        self.assertTrue(self.receipt().is_file())
+        self.assertFalse(self.BATCH_JOBS & self.jobs_in_container())
+        held = {str(path.relative_to(self.batch / "handoff")): path.read_bytes()
+                for path in (self.batch / "handoff").rglob("*") if path.is_file()}
+        self.assertEqual(held, {name: blob["data"] for name, blob in before.items()
+                                if (match := archive.JOB_BLOB.fullmatch(name)) and match[1] in self.BATCH_JOBS})
+
+    def blobs_before(self):
+        return {name: dict(blob) for name, blob in self.container.blobs.items()}
+
+    @contextlib.contextmanager
+    def failing(self, function, when=lambda *args: True):
+        """The first call of archive.<function> that `when` picks raises, as a crash there would."""
+        real, failed, lock = getattr(archive, function), [], threading.Lock()
+
+        def call(*args, **kwargs):
+            with lock:
+                now = not failed and when(*args)
+                if now:
+                    failed.append(args)
+            if now:
+                raise OSError("injected")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(archive, function, call):
+            yield failed
+        self.assertTrue(failed, f"{function} was never made to fail")
+
+    def test_the_whole_way_uses_every_staged_copy(self):
+        before, state = self.blobs_before(), self.state_now()
+        code, copied, errors = self.pre_copy()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((copied["copied"], copied["reused"], copied["not_staged"]), (self.total, 0, 0))
+        # The pre-copy changed neither the hand-off nor the state, and planned no batch.
+        self.assertEqual((self.blobs_before(), self.state_now()), (before, state))
+        self.assertFalse(self.batch.exists())
+        with mock.patch.object(archive, "write_atomic", wraps=archive.write_atomic) as write:
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["batch"], drained["complete"], drained["drained"], drained["staged"],
+                          drained["deleted_now"]), ("0001", False, True, self.total, self.total))
+        self.assertFalse([call.args[0] for call in write.call_args_list if "handoff" in call.args[0].parts])
+        self.assertFalse(self.receipt().exists())
+        code, receipt, errors = self.finish()
+        self.assertEqual(code, 0, errors)
+        self.assert_archived(before)
+        self.assertEqual(json.loads(self.receipt().read_text()),
+                         {key: value for key, value in receipt.items() if key not in ("event", "apply")})
+        self.assertTrue(receipt["complete"])
+        self.assertEqual((receipt["handoff"]["blobs"], receipt["handoff"]["staged"], receipt["after"]["journals"]),
+                         (self.total, self.total, 3))
+        self.assertEqual(archive.dispatched(self.batch)["jobs"], sorted(self.BATCH_JOBS))
+        self.assertFalse(self.staged_file(f"dispatch/jobs/{job_id(1)}/record.json").exists())
+
+    def test_the_receipt_says_what_a_plain_dispatch_says(self):
+        self.pre_copy()
+        self.short()
+        _, short, _ = self.finish()
+        other = type(self)("test_the_receipt_says_what_a_plain_dispatch_says")
+        other.setUp()
+        try:
+            _, plain, _ = other.apply()
+        finally:
+            other.doCleanups()
+            other.tearDown()
+        self.assertEqual({key: short["handoff"][key] for key in plain["handoff"]}, plain["handoff"])
+        self.assertEqual(set(plain), set(short))
+        self.assertEqual(set(plain["after"]), set(short["after"]))
+        self.assertEqual({k: v for k, v in short["after"].items() if k != "state_sha256"},
+                         {k: v for k, v in plain["after"].items() if k != "state_sha256"})
+
+    def test_without_the_flag_the_staging_is_left_alone(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        staged = tree(self.staging)
+        code, receipt, errors = self.apply()
+        self.assertEqual(code, 0, errors)
+        self.assertTrue(receipt["complete"])
+        self.assertEqual(set(receipt["handoff"]), {"blobs", "bytes", "deleted_now", "archive_digest"})
+        self.assertEqual(tree(self.staging), staged)
+        self.assertFalse(self.marker().exists())
+        self.assert_archived(before)
+
+    def test_without_the_flags_no_staging_is_made(self):
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(sorted(path.name for path in self.archive_dir.iterdir()), ["batches"])
+
+    def test_short_pause_without_a_pre_copy_copies_every_blob(self):
+        before = self.blobs_before()
+        code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (0, self.total))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_staged_copy_that_is_not_the_planned_blob_is_not_used(self):
+        name = f"dispatch/jobs/{job_id(1)}/request.json"
+        data = self.container.blobs[name]["data"]
+
+        def other_version():
+            # Written again at the same length: another ETag, so another version.
+            self.container.put(name, data[:-1] + b"?", time.time() - 10 * DAY + 5)
+
+        def index(value):
+            path = self.staging / "index" / f"{job_id(1)}.json"
+            etags = json.loads(path.read_text())
+            etags[name] = value
+            path.write_text(json.dumps(etags))
+
+        def link():
+            real = Path(self.tmp.name) / "elsewhere"
+            real.write_bytes(data)
+            self.staged_file(name).unlink()
+            self.staged_file(name).symlink_to(real)
+
+        def linked_digest():
+            digest = self.staging / "sha256" / (name + ".sha256")
+            real = Path(self.tmp.name) / "digest"
+            digest.rename(real)
+            digest.symlink_to(real)
+
+        cases = {
+            "a linked digest": linked_digest,
+            "changed ETag": other_version,
+            "index names another ETag": lambda: index("0x0"),
+            "wrong size": lambda: self.staged_file(name).write_bytes(data + b"!"),
+            "corrupt content": lambda: self.staged_file(name).write_bytes(data[:-1] + b"!"),
+            "missing copy": lambda: self.staged_file(name).unlink(),
+            "missing digest": lambda: (self.staging / "sha256" / (name + ".sha256")).unlink(),
+            "digest that is not text": lambda: (self.staging / "sha256" / (name + ".sha256")).write_bytes(b"\xff\xfe"),
+            "a link": link,
+        }
+        for said, spoil in cases.items():
+            with self.subTest(said):
+                self.doCleanups()
+                self.tearDown()
+                self.setUp()
+                self.pre_copy()
+                spoil()
+                before = self.blobs_before()
+                code, drained, errors = self.short()
+                self.assertEqual(code, 0, errors)
+                self.assertEqual((drained["staged"], drained["deleted_now"]), (self.total - 1, self.total))
+                self.assertEqual(self.finish()[0], 0)
+                self.assert_archived(before)
+
+    @contextlib.contextmanager
+    def staged_reads(self):
+        """The staged copies that are read while this is open."""
+        real, read = archive.verified_copy, []
+
+        def verified(path, digest, blob):
+            if path.is_relative_to(self.staging):
+                read.append(blob["name"])
+            return real(path, digest, blob)
+
+        with mock.patch.object(archive, "verified_copy", verified):
+            yield read
+
+    def test_the_pause_neither_reads_the_copies_again_nor_moves_them_one_by_one(self):
+        before = self.blobs_before()
+        with self.staged_reads() as read:
+            self.assertEqual(self.pre_copy()[0], 0)
+        self.assertEqual(len(read), self.total)
+        job = f"dispatch/jobs/{job_id(1)}"
+        inode = (self.staging / "blobs" / job).stat().st_ino
+        with self.staged_reads() as read:
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((read, drained["staged"]), ([], self.total))
+        self.assertEqual((self.batch / "handoff" / job).stat().st_ino, inode)
+        self.assertFalse((self.staging / "blobs" / job).exists())
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_copy_written_since_it_was_read_back_is_not_used(self):
+        name = f"dispatch/jobs/{job_id(1)}/request.json"
+        before = self.blobs_before()
+        self.pre_copy()
+        path = self.staged_file(name)
+        times, data = path.stat(), path.read_bytes()
+        path.write_bytes(data[:-1] + b"!")
+        os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+        with self.staged_reads() as read:
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((read, drained["staged"]), ([name], self.total - 1))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_an_older_tools_index_has_its_copies_read_again(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        for path in (self.staging / "index").iterdir():
+            path.write_text(json.dumps({name: entry["etag"] for name, entry in json.loads(path.read_text()).items()}))
+        with self.staged_reads() as read:
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((len(read), drained["staged"]), (self.total, self.total))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_job_directory_with_anything_else_in_it_is_not_moved_whole(self):
+        outside = Path(self.tmp.name) / "outside"
+        for said, add in {
+            "a file": lambda directory: (directory / "other").write_bytes(b"other"),
+            "a link": lambda directory: (directory / "other").symlink_to(outside),
+        }.items():
+            with self.subTest(said):
+                self.doCleanups()
+                self.tearDown()
+                self.setUp()
+                before = self.blobs_before()
+                self.pre_copy()
+                add(self.staging / "blobs/dispatch/jobs" / job_id(1))
+                code, drained, errors = self.short()
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(drained["staged"], self.total)
+                self.assertEqual(self.finish()[0], 0)
+                self.assert_archived(before)
+
+    def test_an_empty_directory_where_a_missing_copy_goes_is_not_moved(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        name = next(name for name in sorted(before) if name.startswith(f"dispatch/jobs/{job_id(1)}/"))
+        copy, digest = archive.staged_paths(self.staging, name)
+        copy.unlink()
+        digest.unlink()
+        copy.mkdir()
+        code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (self.total - 1, self.total))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_job_whose_second_directory_cannot_be_moved_is_copied_again(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        job = f"dispatch/jobs/{job_id(1)}"
+        count = sum(1 for name in before if name.startswith(job + "/"))
+        real = os.rename
+
+        def rename(source, target):
+            if Path(source) == self.staging / "blobs" / job:
+                raise OSError("injected")
+            return real(source, target)
+
+        with mock.patch.object(archive.os, "rename", rename):
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (self.total - count, self.total))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_half_moved_job_is_made_durable_when_nothing_was_adopted(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        real, order = os.rename, []
+
+        def rename(source, target):
+            if Path(source).is_relative_to(self.staging / "blobs"):
+                raise OSError("injected")
+            return real(source, target)
+
+        def sync(path, sync_tree=archive.sync_tree):
+            order.append("sync")
+            return sync_tree(path)
+
+        def write(path, data, write_atomic=archive.write_atomic):
+            if "handoff" in Path(path).parts:
+                order.append("copy")
+            return write_atomic(path, data)
+
+        with mock.patch.object(archive.os, "rename", rename), \
+                mock.patch.object(archive, "sync_tree", sync), \
+                mock.patch.object(archive, "write_atomic", write):
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (0, self.total))
+        self.assertLess(order.index("sync"), order.index("copy"))
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_job_directory_that_cannot_be_read_through_is_not_moved_whole(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        job = Path("dispatch/jobs") / job_id(1)
+        hidden = self.staging / "blobs" / job / "hidden"
+        hidden.mkdir()
+        (hidden / "other").write_bytes(b"other")
+        real = os.scandir
+
+        def scandir(path="."):
+            if Path(path) == hidden:
+                raise PermissionError("injected")
+            return real(path)
+
+        with mock.patch.object(archive.os, "scandir", scandir):
+            code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(drained["staged"], self.total)
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_an_unreadable_index_leaves_the_job_to_be_copied(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        (self.staging / "index" / f"{job_id(1)}.json").write_text("{")
+        code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(drained["staged"], self.total - 5)
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_second_pre_copy_does_not_read_unchanged_copies_again(self):
+        self.pre_copy()
+        with self.staged_reads() as read:
+            code, summary, errors = self.pre_copy()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((summary["copied"], summary["reused"], read), (0, self.total, []))
+
+    def test_a_pre_copy_keeps_good_copies_and_removes_stale_ones_inside_the_staging_only(self):
+        self.pre_copy()
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "kept").write_text("kept")
+        stale = f"dispatch/jobs/{job_id(1)}/request.json"
+        self.staged_file(stale).write_bytes(b"spoiled")
+        old = self.staging / "blobs/dispatch/jobs" / ("f" * 64)
+        old.mkdir()
+        (old / "page").write_bytes(b"old")
+        (old / "page.partial").write_bytes(b"ol")
+        (self.staging / "blobs/spool/link").symlink_to(outside)
+        (self.staging / "index" / ("f" * 64 + ".json")).write_text("{}")
+        code, summary, errors = self.pre_copy()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((summary["copied"], summary["reused"]), (1, self.total - 1))
+        # The spoiled copy and its digest, the two old files, the link and the old index.
+        self.assertEqual(summary["stale_removed"], 6)
+        self.assertFalse(old.exists())
+        self.assertFalse((self.staging / "blobs/spool/link").is_symlink())
+        self.assertEqual((outside / "kept").read_text(), "kept")
+        self.assertEqual(self.short()[1]["staged"], self.total)
+
+    def test_a_staging_that_is_a_link_is_refused_and_not_used(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        elsewhere = Path(self.tmp.name) / "elsewhere"
+        self.staging.rename(elsewhere)
+        self.staging.symlink_to(elsewhere)
+        held = tree(elsewhere)
+        code, _, errors = self.pre_copy()
+        self.assertEqual(code, 1)
+        self.assertIn("not a directory of its own", errors[-1]["error"])
+        code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(drained["staged"], 0)
+        self.assertEqual(tree(elsewhere), held)
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_staged_copy_behind_a_linked_directory_is_not_used(self):
+        for part in ("blobs", "sha256"):
+            with self.subTest(part):
+                self.doCleanups()
+                self.tearDown()
+                self.setUp()
+                before = self.blobs_before()
+                self.pre_copy()
+                directory = self.staging / part / "dispatch/jobs" / job_id(1)
+                elsewhere = Path(self.tmp.name) / "elsewhere"
+                directory.rename(elsewhere)
+                directory.symlink_to(elsewhere)
+                held = tree(elsewhere)
+                code, drained, errors = self.short()
+                self.assertEqual(code, 0, errors)
+                self.assertLess(drained["staged"], self.total)
+                self.assertEqual(drained["deleted_now"], self.total)
+                self.assertEqual(tree(elsewhere), held)
+                self.assertEqual(self.finish()[0], 0)
+                self.assert_archived(before)
+
+    def test_a_finish_refuses_an_archived_blob_or_sha256_behind_a_link(self):
+        self.pre_copy()
+        code, _, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        for part in ("handoff", "handoff-sha256"):
+            file = next(path for path in sorted((self.batch / part).rglob("*")) if path.is_file())
+            for held in (file, file.parent):
+                with self.subTest(part=part, directory=held != file):
+                    elsewhere = Path(self.tmp.name) / "elsewhere"
+                    held.rename(elsewhere)
+                    held.symlink_to(elsewhere)
+                    code, _, errors = self.finish()
+                    self.assertNotEqual(code, 0)
+                    self.assertRegex(str(errors), "is a link|does not hold every blob")
+                    held.unlink()
+                    elsewhere.rename(held)
+        self.assertEqual(self.finish()[0], 0)
+
+    def test_a_staging_lock_that_cannot_be_taken_leaves_every_blob_to_be_copied(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        lock = self.archive_dir / archive.STAGING_LOCK
+        lock.unlink()
+        lock.mkdir()
+        code, drained, errors = self.short()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((drained["staged"], drained["deleted_now"]), (0, self.total))
+        lock.rmdir()
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_staging_in_use_is_not_used(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        with archive.staging_lock(self.archive_dir) as mine:
+            self.assertTrue(mine)
+            self.assertEqual(self.pre_copy()[0], 1)
+            code, drained, errors = self.short()
+            self.assertEqual(code, 0, errors)
+            self.assertEqual(drained["staged"], 0)
+            self.assertEqual(self.finish()[0], 1)
+            self.assertFalse(self.receipt().exists())
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_journal_a_tick_changes_does_not_stop_the_pre_copy(self):
+        real, moved = archive.list_job_blobs, []
+
+        def listing(container):
+            listed = real(container)
+            if len(moved) % 2 == 0:
+                record = journal(6, page_key(6), "submitted")
+                self.container.put(f"dispatch/jobs/{job_id(6)}/record.json", json.dumps(record).encode(),
+                                   time.time() - len(moved))
+            moved.append(1)
+            return listed
+
+        with mock.patch.object(archive, "list_job_blobs", listing):
+            code, summary, errors = self.pre_copy()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual((len(moved), summary["copied"]), (1, self.total))
+
+    def test_a_pre_copy_that_cannot_read_fails_and_deletes_nothing(self):
+        before = self.blobs_before()
+        with mock.patch.object(archive, "PRE_COPY_FAILURES", 1), \
+                mock.patch.object(archive, "plan_batch", wraps=archive.plan_batch) as plan:
+            real = archive.fetch_blobs
+
+            def fetch(container, items, workers=1):
+                if plan.call_count and any(not name.endswith("record.json") for name, _ in items):
+                    raise RuntimeError("injected")
+                return real(container, items, workers)
+
+            with mock.patch.object(archive, "fetch_blobs", fetch):
+                self.assertEqual(self.pre_copy()[0], 1)
+        self.assertEqual(self.blobs_before(), before)
+        self.assertEqual(self.short()[1]["staged"], 0)
+
+    def test_a_store_with_one_blob_to_a_request_is_read_several_at_a_time(self):
+        class Store:
+            both = threading.Barrier(2, timeout=10)
+
+            def get(self, name):
+                self.both.wait()  # passes only with two reads under way
+                return name.encode(), "etag"
+
+        self.assertEqual(archive.fetch_blobs(Store(), [("a", 1), ("b", 1)], 2),
+                         {"a": (b"a", "etag"), "b": (b"b", "etag")})
+
+    def test_no_room_stops_the_pre_copy(self):
+        usage = mock.Mock(free=1 << 20)
+        with mock.patch.object(archive.shutil, "disk_usage", lambda path: usage):
+            code, _, errors = self.pre_copy()
+        self.assertEqual(code, 1)
+        self.assertIn("free space", errors[-1]["error"])
+        self.assertEqual([path for path in self.staging.rglob("*") if path.is_file()], [])
+
+    def test_a_stop_at_any_point_is_resumed(self):
+        def named(name):
+            return lambda path, *_: path.name == name
+
+        def write(times):
+            seen = []
+            return lambda path, *_: "blobs" in path.parts and (seen.append(1) or len(seen) > times)
+
+        stops = {
+            "pre-copy, part way": ("pre", "write_atomic", write(5)),
+            "pre-copy, before its index": ("pre", "write_json", lambda path, *_: path.parent.name == "index"),
+            "state archived, before anything is moved in": ("short", "adopt_staged", lambda *_: True),
+            "copies moved in, not made durable": ("short", "sync_tree", lambda *_: True),
+            "before the first delete": ("short", "delete_blobs", lambda *_: True),
+            "blobs deleted, no marker": ("short", "write_json", named("dispatch-drained.json")),
+            "marker written, final check stopped": ("finish", "archived_entries", lambda *_: True),
+            "final check done, no receipt": ("finish", "write_json", named("dispatch.json")),
+        }
+        for said, (step, function, when) in stops.items():
+            for flag in (["--short-pause"], []):
+                with self.subTest(said, flag=flag):
+                    self.doCleanups()
+                    self.tearDown()
+                    self.setUp()
+                    before = self.blobs_before()
+                    steps = {"pre": self.pre_copy, "short": self.short, "finish": self.finish}
+                    for name in ("pre", "short", "finish"):
+                        if name == step:
+                            with self.failing(function, when):
+                                self.assertEqual(steps[name]()[0], 1)
+                            break
+                        self.assertEqual(steps[name]()[0], 0)
+                    self.assertFalse(self.receipt().exists())
+                    if step == "pre":
+                        self.assertEqual(self.blobs_before(), before)
+                        self.assertEqual(self.pre_copy()[0], 0)
+                    with mock.patch.object(archive, "sync_tree", wraps=archive.sync_tree) as sync:
+                        code, _, errors = self.apply(*flag)
+                    self.assertEqual(code, 0, errors)
+                    if step == "short":
+                        sync.assert_called()  # a stopped run's renames may not be on disk yet
+                    if not self.receipt().exists():
+                        self.assertEqual(flag, ["--short-pause"])
+                        self.assertEqual(self.finish()[0], 0)
+                    self.assert_archived(before)
+
+    def test_a_delete_that_fails_half_way_is_resumed(self):
+        for flag in (["--short-pause"], []):
+            with self.subTest(flag=flag):
+                self.doCleanups()
+                self.tearDown()
+                self.setUp()
+                before = self.blobs_before()
+                self.pre_copy()
+                self.container.fail_deletes_after = 7
+                self.assertEqual(self.short()[0], 1)
+                self.assertFalse(self.marker().exists())
+                self.container.fail_deletes_after = None
+                code, result, errors = self.apply(*flag)
+                self.assertEqual(code, 0, errors)
+                if flag:
+                    self.assertTrue(result["drained"])
+                    self.assertEqual(self.finish()[0], 0)
+                self.assert_archived(before)
+
+    def test_nothing_is_deleted_when_the_moves_cannot_be_made_durable(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        with self.failing("sync_tree"):
+            self.assertEqual(self.short()[0], 1)
+        self.assertEqual(self.blobs_before(), before)
+
+    def test_directories_are_synced_one_by_one_without_syncfs(self):
+        before = self.blobs_before()
+        self.pre_copy()
+        with mock.patch.object(archive.ctypes, "CDLL", lambda *args, **kwargs: object()), \
+                mock.patch.object(archive, "fsync_dir", wraps=archive.fsync_dir) as sync:
+            self.assertEqual(self.short()[0], 0)
+        synced = {Path(call.args[0]) for call in sync.call_args_list}
+        self.assertLessEqual({path.parent for path in (self.batch / "handoff").rglob("*")}, synced)
+        self.assertIn(self.batch / "handoff-sha256", synced)
+        self.assertEqual(self.finish()[0], 0)
+        self.assert_archived(before)
+
+    def test_a_drained_batch_is_only_finished_even_after_ticks(self):
+        for step in (self.finish, self.apply, self.short):
+            with self.subTest(step=step.__name__):
+                self.doCleanups()
+                self.tearDown()
+                self.setUp()
+                before = self.blobs_before()
+                self.pre_copy()
+                self.short()
+                # The controller ticked: one more claim and journal.
+                state = self.state_now()
+                state["claims"][page_key(8)] = claim(8)
+                (self.state_dir / "state.json").write_text(json.dumps(state))
+                self.container.put(f"dispatch/jobs/{job_id(8)}/record.json",
+                                   json.dumps(journal(8, page_key(8), "submitted")).encode(), time.time())
+                # Until it is finished, no other batch is staged.
+                self.assertIn("unfinished", self.pre_copy()[1]["message"])
+                code, receipt, errors = step()
+                self.assertEqual(code, 0, errors)
+                self.assertEqual((receipt["complete"], receipt["after"]["journals"]), (True, 4))
+                self.assertEqual(self.state_now(), state)
+                self.assert_archived(before)
+
+    def test_the_final_check_refuses_what_a_dispatch_refuses(self):
+        name = f"dispatch/jobs/{job_id(1)}/request.json"
+
+        def appended(path):
+            path.write_bytes(path.read_bytes() + b" ")
+
+        def same_size(path):
+            data = path.read_bytes()
+            path.write_bytes(data[:-1] + b"!")
+
+        cases = {
+            "still in the container": lambda: self.container.put(name, b"{}", time.time()),
+            "no longer matches the sha256": lambda: same_size(self.batch / "handoff" / name),
+            "does not hold every blob": lambda: (self.batch / "handoff" / name).unlink(),
+            "does not hold every blob ": lambda: appended(self.batch / "handoff" / name),
+            "manifest changed": lambda: appended(self.batch / "manifest.json"),
+            "state entries changed": lambda: appended(self.batch / "controller/state-entries.json"),
+        }
+        for said, spoil in cases.items():
+            with self.subTest(said):
+                self.doCleanups()
+                self.tearDown()
+                self.setUp()
+                self.pre_copy()
+                self.assertEqual(self.short()[0], 0)
+                spoil()
+                for step in (self.finish, self.apply):
+                    code, _, errors = step()
+                    self.assertEqual(code, 1)
+                    self.assertIn(said.strip(), errors[-1]["error"])
+                    self.assertFalse(self.receipt().exists())
+
+    def test_a_blob_left_by_the_deletes_stops_the_batch_before_the_marker(self):
+        self.pre_copy()
+        real = archive.delete_blobs
+        with mock.patch.object(archive, "delete_blobs", lambda container, doomed: real(container, doomed[1:])):
+            code, _, errors = self.short()
+        self.assertEqual(code, 1)
+        self.assertIn("still in the container", errors[-1]["error"])
+        self.assertFalse(self.marker().exists())
+        self.assertEqual(self.short()[0], 0)
+        self.assertEqual(self.finish()[0], 0)
+
+    def test_nothing_waits_for_a_final_check(self):
+        for make in (lambda: None, self.archive_dir.mkdir, self.apply):
+            make()
+            code, summary, _ = self.finish()
+            self.assertEqual((code, summary["batch"]), (0, None))
+        self.assertEqual(len(archive.batch_dirs(self.archive_dir)), 1)
+
+    def test_options_that_do_not_go_together(self):
+        for extra in (["--pre-copy", "--finish"], ["--pre-copy", "--apply"], ["--finish", "--apply"], ["--short-pause"]):
+            with self.subTest(extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                archive.main(self.argv(*extra))
+        bare = ["dispatch", "--config", str(self.config_path), "--state-dir", str(self.state_dir)]
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            archive.main([*bare, "--pre-copy"])
+
+
 class RereadCollisionTests(unittest.TestCase):
     """#2122: a journal another plan's re-read list reads past is no collision, and an
     archived held page records whether it was read with the cut."""
@@ -731,6 +1438,290 @@ class RereadCollisionTests(unittest.TestCase):
         entries = archive.state_entries({"plan": "p"}, state, chosen, 5)
         self.assertEqual({page: entry["column_cut"] for page, entry in entries["archived_held"].items()},
                          {page_key(1): True, page_key(2): False})
+
+
+class FailedTests(DispatchFixture):
+    """--include-failed (#2725): pages whose job failed for good and was dead-lettered."""
+
+    # Page: what keeps it from the batch, or None. Page 15 is a retry chain that ended failed.
+    PAGES = {8: None, 15: None, 9: "failed_not_dead_lettered", 10: "failed_too_recently",
+             11: "failed_retried_or_superseded", 12: "failed_retried_or_superseded",
+             13: "failed_retried_or_superseded", 14: "failed_retried_or_superseded",
+             21: "failed_for_another_plan"}
+
+    def setUp(self):
+        super().setUp()
+        now = time.time()
+        for number in self.PAGES:
+            page, modified = page_key(number), now - (2 if number == 10 else 9) * DAY
+            chain = [journal(number, page, "failed", plan="older-plan" if number == 21 else "batch-test")]
+            if number == 15:
+                chain.append(journal(150, page, "failed", parent=15))
+            for record in chain:
+                job = record["job"]["id"]
+                self.container.put(f"dispatch/jobs/{job}/record.json", json.dumps(record).encode(), modified)
+                self.container.put(f"dispatch/jobs/{job}/page", b"synthetic page " + job.encode(), modified)
+            last = chain[-1]["job"]["id"]
+            if number != 21:
+                self.state["claims"][page] = claim(number)
+                self.state["selected"][page] = int(now - 12 * DAY)
+            if number not in (9, 21):
+                self.state["dead_lettered"][last] = int(modified)
+        self.state["claims"][page_key(11)]["supersedes"] = {"job": job_id(11)}
+        self.state["deadline_retries"] = {job_id(12): int(now)}
+        self.container.put(f"dispatch/jobs/{job_id(13)}/superseding/letter.json", b"{}", now)
+        self.container.put(f"dispatch/jobs/{job_id(14)}/deadline-retry/request.json", b"{}", now)
+        (self.state_dir / "state.json").write_text(json.dumps(self.state, sort_keys=True) + "\n")
+
+    def test_failed_pages_stay_unless_asked_for(self):
+        code, summary, _ = run(self.argv())
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["pages"]["skipped"]["current_journal_failed"], len(self.PAGES))
+        self.assertEqual((summary["pages"]["eligible_failed"], summary["batch"]["failed_pages"]), (0, 0))
+
+    def test_dry_run_takes_only_jobs_that_failed_for_good(self):
+        before = self.snapshot()
+        code, summary, _ = run(self.argv("--include-failed"))
+        self.assertEqual(code, 0)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual((summary["pages"]["eligible_failed"], summary["batch"]["failed_pages"]), (2, 2))
+        self.assertEqual({why: n for why, n in summary["pages"]["skipped"].items() if why.startswith("failed_")},
+                         dict(collections.Counter(why for why in self.PAGES.values() if why)))
+        self.assertTrue(summary["outstanding_pages"]["unchanged"])
+        # Its own minimum age, not --min-age-hours.
+        code, summary, _ = run(self.argv("--include-failed", "--failed-min-age-hours", "24"))
+        self.assertEqual(summary["pages"]["eligible_failed"], 3)
+        code, summary, _ = run(self.argv("--include-failed", "--min-age-hours", "2400"))
+        self.assertEqual(summary["pages"]["eligible_failed"], 2)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            archive.main(self.argv("--include-failed", "--failed-min-age-hours", "-1"))
+
+    def test_a_failed_page_another_plan_claimed_stays(self):
+        other = self.state_dir.parent / "other-plan-state"
+        other.mkdir()
+        (other / "state.json").write_text(json.dumps({"claims": {page_key(8): claim(8)}, "selected": {}}))
+        code, summary, _ = run(self.argv("--include-failed", "--check-state-dir", str(other)))
+        self.assertEqual(code, 0)
+        self.assertEqual((summary["pages"]["skipped"]["claimed_by_another_plan"],
+                          summary["batch"]["failed_pages"]), (1, 1))
+
+    def test_apply_moves_the_records_and_the_state_out(self):
+        jobs = {job_id(8), job_id(15), job_id(150)}
+        originals = {name: data for name, (_, data) in self.container.snapshot()[0].items()
+                     if archive.JOB_BLOB.fullmatch(name) and archive.JOB_BLOB.fullmatch(name)[1] in jobs}
+        code, receipt, _ = self.apply("--include-failed")
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse(self.jobs_in_container() & jobs)
+        self.assertLessEqual({job_id(n) for n, why in self.PAGES.items() if why}, self.jobs_in_container())
+        batch = self.archive_dir / "batches/0001"
+        self.assertTrue(originals)
+        for name, data in originals.items():
+            self.assertEqual((batch / "handoff" / name).read_bytes(), data)
+        state = self.state_now()
+        gone = {page_key(8), page_key(15)}
+        self.assertFalse(gone & (set(state["claims"]) | set(state["selected"])))
+        self.assertFalse(jobs & set(state["dead_lettered"]))
+        self.assertIn(job_id(10), state["dead_lettered"])
+        # Never published, so the count only drops by the published pages archived.
+        self.assertEqual(state["published"], 1)
+        self.assertNotIn("archived_held", state)
+        manifest = json.loads((batch / "manifest.json").read_text())
+        self.assertEqual({page["page"] for page in manifest["pages"] if page.get("failed")}, gone)
+        self.assertEqual((manifest["include_failed"], manifest["failed_min_age_hours"], manifest["state"]["failed"]),
+                         (True, 168, 2))
+        # The controller accepts what is left, and a second run finds nothing more.
+        code, summary, _ = self.apply("--include-failed")
+        self.assertEqual(code, 0)
+        self.assertIsNone(summary["batch"])
+
+    def test_a_stopped_batch_is_finished_by_the_next_run(self):
+        with self.damaged_write():
+            code, _, _ = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        code, receipt, _ = self.apply("--include-failed")
+        self.assertEqual(code, 0, receipt)
+        self.assertFalse(self.jobs_in_container() & {job_id(8), job_id(15), job_id(150)})
+        self.assertEqual(self.state_now()["published"], 1)
+
+    def put_retry(self, number, intent=False, modified=None):
+        self.container.put(f"dispatch/retries/{job_id(number)}{'.intent' if intent else ''}.json", b"{}",
+                           modified or time.time())
+
+    def test_a_page_the_retry_step_has_begun_with_stays(self):
+        def failed():
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual(code, 0)
+            return summary["pages"]["eligible_failed"]
+
+        # The finished retry 15 -> 150 is the chain itself.
+        self.put_retry(15, intent=True)
+        self.assertEqual(failed(), 1)
+        self.put_retry(15)
+        self.assertEqual(failed(), 2)
+        self.put_retry(8, intent=True)  # its child is reserved at most
+        self.assertEqual(failed(), 1)
+        self.put_retry(150)  # its child's journal is missing
+        self.assertEqual(failed(), 0)
+        self.assertEqual(run(self.argv())[0], 0)
+
+    def test_a_retry_of_an_earlier_run_under_the_same_job_id_does_not_count(self):
+        exported = archive.reserved_at(journal(8, page_key(8), "failed")["stamp"])
+        for modified, eligible in ((exported - 60, 2), (exported, 1), (exported + 60, 1)):
+            self.put_retry(8, modified=modified)
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, eligible))
+        retries = (frozenset(), {job_id(8): exported - 60})
+        self.assertTrue(archive.retry_under_way([job_id(8)], "no time", retries))
+        self.assertTrue(archive.retry_under_way([job_id(8)], None, retries))
+
+    def test_a_request_beside_an_earlier_job_of_the_chain_keeps_the_page(self):
+        self.container.put(f"dispatch/jobs/{job_id(15)}/superseding/letter.json", b"{}", time.time())
+        code, summary, _ = run(self.argv("--include-failed"))
+        self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, 1))
+
+    def test_a_retry_begun_again_beside_an_earlier_runs_index_keeps_the_page(self):
+        exported = archive.reserved_at(journal(8, page_key(8), "failed")["stamp"])
+        self.put_retry(8, modified=exported - 60)
+        for modified, eligible in ((exported - 90, 2), (exported + 60, 1)):
+            self.put_retry(8, intent=True, modified=modified)
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, eligible))
+
+    def test_a_request_made_while_the_listing_waits_is_seen(self):
+        # The listing of dispatch/retries/ waits for a running step, which may write one.
+        store = getattr(self.container, "box", self.container)
+        listing, name = store.list, f"dispatch/jobs/{job_id(8)}/deadline-retry/request.json"
+
+        def waits(prefix):
+            if prefix == archive.RETRIES_ROOT:
+                self.container.put(name, b"{}", time.time())
+            return listing(prefix)
+
+        with mock.patch.object(store, "list", waits):
+            code, summary, _ = run(self.argv("--include-failed"))
+            self.assertEqual((code, summary["pages"]["eligible_failed"]), (0, 1))
+        del self.container.blobs[name]
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        with mock.patch.object(store, "list", waits):
+            code, _, errors = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        self.assertIn("were retried or superseded since it was planned", errors[-1]["error"])
+
+    def test_failed_pages_are_not_taken_from_the_azure_container(self):
+        self.assertFalse(archive.RestContainer.excludes_retries)
+        before = self.snapshot()
+        store = getattr(self.container, "box", self.container)
+        with mock.patch.object(store, "excludes_retries", False):
+            code, _, errors = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        self.assertIn("only from the hand-off root on the BOINC host", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_no_claim_is_taken_out_once_the_lock_is_lost(self):
+        store = getattr(self.container, "box", self.container)
+        state = (self.state_dir / "state.json").read_bytes()
+        before = self.snapshot()
+        for _ in range(2):  # a new batch, then the same one resumed
+            with mock.patch.object(store, "confirm_lock", side_effect=RuntimeError("the lock was lost")):
+                code, _, errors = self.apply("--include-failed")
+            self.assertEqual(code, 1)
+            self.assertIn("the lock was lost", errors[-1]["error"])
+            self.assertEqual((self.state_dir / "state.json").read_bytes(), state)
+        self.assertEqual(before[0], self.snapshot()[0])
+        self.assertEqual(self.apply("--include-failed")[0], 0)
+
+    def test_failed_pages_of_a_plan_with_a_live_refill_worker_stay(self):
+        path = self.state_dir / "state.json"
+        handover = self.state_dir.parent / "handover.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "refill_worker_file": str(handover)}))
+        code, _, errors = run(self.argv("--include-failed"))
+        self.assertEqual(code, 1)
+        self.assertIn("refill worker is live", errors[-1]["error"])
+        self.assertEqual(run(self.argv())[0], 0)
+
+    def test_a_stopped_batch_is_not_resumed_over_a_retry_begun_since(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        self.put_retry(8, intent=True)
+        before = self.snapshot()
+        code, _, errors = self.apply("--include-failed")
+        self.assertEqual(code, 1)
+        self.assertIn("were retried or superseded since it was planned", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_a_stopped_batch_is_not_resumed_over_an_operators_request(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        path, now = self.state_dir / "state.json", time.time()
+        saved = path.read_text()
+        state = json.loads(saved)
+
+        def refused():
+            before = self.snapshot()
+            code, _, errors = self.apply("--include-failed")
+            self.assertEqual(code, 1)
+            self.assertIn("were retried or superseded since it was planned", errors[-1]["error"])
+            self.assertEqual(before, self.snapshot())
+
+        for change in ({"deadline_retries": {job_id(8): int(now)}},
+                       {"claims": {**state["claims"], page_key(8): {**claim(8), "supersedes": {"job": job_id(8)}}}}):
+            path.write_text(json.dumps({**state, **change}))
+            refused()
+        path.write_text(saved)
+        for root in ("superseding", "deadline-retry"):
+            name = f"dispatch/jobs/{job_id(15)}/{root}/request.json"
+            self.container.put(name, b"{}", now)
+            refused()
+            del self.container.blobs[name]
+        self.assertEqual(self.apply("--include-failed")[0], 0)
+
+    def test_a_stopped_batch_is_not_resumed_with_a_short_pause(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        before = self.snapshot()
+        code, _, errors = self.apply("--short-pause")
+        self.assertEqual(code, 1)
+        self.assertIn("--short-pause can't resume it", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_a_stopped_batch_is_not_resumed_beside_an_older_controller(self):
+        with self.damaged_write():
+            self.assertEqual(self.apply("--include-failed")[0], 1)
+        before, load_scheduler = self.snapshot(), archive.load_scheduler
+
+        def older(*args, **kwargs):
+            module = load_scheduler(*args, **kwargs)
+            del module.archived_run_of
+            return module
+
+        with mock.patch.object(archive, "load_scheduler", older):
+            code, _, errors = self.apply()  # the batch's own manifest says what it holds
+        self.assertEqual(code, 1)
+        self.assertIn("predates --include-failed", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_it_is_refused_with_a_pause_that_ends_before_the_bridge_step(self):
+        for extra in (("--apply", "--short-pause"), ("--pre-copy",)):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as errors:
+                archive.main(self.argv("--include-failed", "--archive-dir", str(self.archive_dir), *extra))
+            self.assertIn("--include-failed does not go with", errors.getvalue())
+
+    def test_an_older_controller_is_refused(self):
+        before, load_scheduler = self.snapshot(), archive.load_scheduler
+
+        def older(*args, **kwargs):
+            module = load_scheduler(*args, **kwargs)
+            del module.archived_run_of
+            return module
+
+        with mock.patch.object(archive, "load_scheduler", older):
+            code, _, errors = self.apply("--include-failed")
+            self.assertEqual(code, 1)
+            self.assertIn("predates --include-failed", errors[-1]["error"])
+            self.assertEqual(before[0], self.snapshot()[0])
+            self.assertEqual(self.state_now(), self.state)
+            self.assertEqual(run(self.argv())[0], 0)  # without the flag it works as before
 
 
 class HeldTests(DispatchFixture):
@@ -1309,6 +2300,14 @@ class OnpremScopedDispatchTests(OnpremMixin, DispatchTests):
     plan_scope = True
 
 
+class OnpremShortPauseTests(OnpremMixin, ShortPauseTests):
+    """The same over the step runner, several objects to a read and to a delete."""
+
+
+class OnpremFailedTests(OnpremMixin, FailedTests):
+    """--include-failed with the hand-off on the BOINC host."""
+
+
 class OnpremHeldTests(OnpremMixin, HeldTests):
     """--include-held and restore-held over the step runner."""
 
@@ -1605,6 +2604,81 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("not drained", errors[-1]["error"])
         self.assertEqual(before[:2], self.snapshot()[:2])
 
+    def test_a_job_given_up_without_a_workunit_is_archived(self):
+        job, plan = job_id(5), "batch-test"
+        record = journal(5, page_key(5), "reserved")
+        refusal = {"job": job, "plan": plan, "stamp": record["stamp"], "reason": "worker 9 is unknown", "lasting": True, "given_up": True}
+        journal_path = self.handoff / "jobs" / job / "record.json"
+        gate = self.handoff / "gate/refused" / f"{job}.json"
+        gate.parent.mkdir(parents=True)
+        marker = self.results / "0" / f"usnm_{job}_no_output_files"
+        other = self.results / "0" / f"usnm_{job}_error"
+        note = archive.GIVEN_UP_NOTE.decode() + "worker 9 is unknown" + archive.GIVEN_UP_END.format(record["stamp"])
+        # The text is the server's own.
+        source = Path(__file__).parents[2] / "crates/usnm-boinc/src/bundle/spool.rs"
+        self.assertIn(f'"{archive.GIVEN_UP_NOTE.decode()}"', source.read_text())
+        for part in archive.GIVEN_UP_END[:-1].split("{}"):
+            self.assertIn(f'"{part}', source.read_text())
+        for path in (self.results / "0").glob(f"usnm_{job}*"):
+            path.unlink()
+
+        def write(record=record, refusal=refusal, note=note):
+            journal_path.write_text(json.dumps(record))
+            for path, text in ((gate, refusal and json.dumps(refusal)), (marker, note)):
+                path.unlink(missing_ok=True)
+                if text is not None:
+                    path.write_text(text)
+
+        for what, changed in {
+            "no refusal": {"refusal": None},
+            "tried again": {"refusal": {**refusal, "given_up": False}},
+            "can change": {"refusal": {**refusal, "lasting": False}},
+            "another job": {"refusal": {**refusal, "job": job_id(6)}},
+            "another plan": {"refusal": {**refusal, "plan": "other"}},
+            "another reservation": {"refusal": {**refusal, "stamp": "20261019T000000000000Z"}},
+            "no stamp": {"refusal": {key: value for key, value in refusal.items() if key != "stamp"}},
+            "in a bundle": {"record": {**record, "bundle": "d" * 64}},
+            "requeued out of a bundle": {"record": {**record, "left_bundle": "d" * 64}},
+            "alone after a bundle": {"record": {**record, "unbundled": "d" * 64}},
+            "a retry": {"record": {**record, "retry": {"previous_job": job_id(6)}}},
+            "submitting": {"record": {**record, "stage": "submitting"}},
+            "no marker": {"note": None},
+            "a unit's marker": {"note": ""},
+            "the marker of another reservation": {"note": note.replace(record["stamp"], "20261019T000000000000Z")},
+            "a marker without a reservation": {"note": note.replace(f"; reservation {record['stamp']}", "")},
+        }.items():
+            with self.subTest(what):
+                write(**changed)
+                before = self.snapshot()
+                self.refused(job, "not drained")
+                self.assertEqual(before[:2], self.snapshot()[:2])
+                self.assertFalse((self.batch / "bridge-plan.json").exists())
+        write()
+        other.write_text("0x1")
+        self.refused(job, "not drained")
+        other.unlink()
+        # The marker goes just before the journal, in the same lock hold: a job with neither can be
+        # reserved again. A run that stops between the two is taken up again.
+        move, moved = archive.move, []
+
+        def stop_at_the_journal(source, *rest):
+            if source == journal_path and not moved:
+                moved.append(marker.exists())
+                raise OSError("stopped here")
+            return move(source, *rest)
+
+        with mock.patch.object(archive, "move", stop_at_the_journal):
+            self.assertEqual(run(self.argv(*self.APPLY))[0], 1)
+        self.assertEqual((moved, journal_path.exists(), marker.exists()), ([False], True, False))
+        # Its outputs are looked up, and not every output held against every such job.
+        with mock.patch.object(archive, "is_output_of", wraps=archive.is_output_of) as asked:
+            code, receipt, errors = run(self.argv(*self.APPLY))
+        self.assertNotIn({job}, [call.args[1] for call in asked.call_args_list])
+        self.assertEqual((code, receipt["spool"]["files"]), (0, 4), errors)
+        self.assertFalse(journal_path.exists() or marker.exists())
+        self.assertTrue(gate.exists())
+        self.assertEqual((self.batch / "spool/0" / marker.name).read_text(), note)
+
     def test_a_stale_partial_link_never_writes_through_to_the_source(self):
         source = self.handoff / "jobs" / job_id(1) / "page"
         target = self.batch / "bridge/jobs" / job_id(1) / "page"
@@ -1892,6 +2966,69 @@ class BridgeTests(unittest.TestCase):
             store.spent = 3
             self.assertRaises(TimeoutError, store.ask, {})
         self.assertLessEqual(waits[0], 2)
+
+    def test_time_with_several_questions_open_counts_once(self):
+        clock = [100.0]
+        with mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            with store.timed():
+                clock[0] += 3
+                with store.timed():
+                    clock[0] += 4
+                    self.assertEqual(store.used(), 7)
+                clock[0] += 2
+            clock[0] += 30
+            self.assertEqual(store.used(), 9)
+
+    def test_a_reader_that_did_not_answer_is_not_asked_again(self):
+        # Its late answer would be taken for the next page's.
+        with archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            with mock.patch.object(archive.select, "select", lambda *_args: ([], [], [])):
+                self.assertRaises(TimeoutError, store.ask, {})
+            self.assertEqual((len(store.children), store.idle), (1, []))
+
+    def test_no_question_is_asked_once_another_has_stopped_the_store(self):
+        with mock.patch.object(archive.subprocess, "Popen") as popen, \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            store.stop("injected")
+            self.assertIsNone(store.ask({}))
+            popen.return_value.stdin.write.assert_not_called()
+            self.assertEqual((len(store.children), store.idle), (1, []))
+            popen.return_value.kill.assert_called()  # started after the stop, which did not see it
+
+    def test_a_store_that_stops_ends_every_reader(self):
+        # One waits for a question and one is still answering, as when another's answer is late.
+        with archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            readers = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE) for _ in range(2)]
+            store.children, store.idle = list(readers), readers[:1]
+            store.stop("injected")
+            for reader in readers:
+                self.assertEqual(reader.wait(timeout=10), -signal.SIGKILL)
+
+    def test_a_store_that_stops_as_a_question_is_written_does_not_wait_for_its_answer(self):
+        # A pipe nothing is written to stands for a reader that does not answer.
+        silent, other = os.pipe()
+        self.addCleanup(os.close, other)
+        with mock.patch.object(archive.subprocess, "Popen") as popen, \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            popen.return_value.stdout = open(silent, "rb", buffering=0)
+            popen.return_value.stdin.write.side_effect = lambda _question: store.stop("injected")
+            started = time.monotonic()
+            self.assertIsNone(store.ask({}))
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual((len(store.children), store.idle), (1, []))
+
+    def test_an_answer_that_comes_after_the_store_stopped_is_not_used(self):
+        with mock.patch.object(archive.subprocess, "Popen"), \
+                archive.KeptStore(["/kept"], [], "/stage", 50) as store:
+            def answer(_fd, _size):
+                store.stopped = "injected"
+                return b'{"path": "/kept/a"}\n'
+
+            with mock.patch.object(archive.select, "select", lambda read, *_args: (read[:1], [], [])), \
+                    mock.patch.object(archive.os, "read", answer):
+                self.assertIsNone(store.ask({}))
 
     def test_a_record_changed_since_the_plan_leaves_no_page_out(self):
         with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
@@ -2808,8 +3945,9 @@ class SlicedBridgeTests(BridgeTests):
             archive.in_slices(contextlib.nullcontext, lambda: checks.append(1), item, ["a", "b"], 20, 0)
         self.assertEqual((seen, len(checks)), (["a", "a", "b"], 2))
 
-    def test_kept_reads_end_by_the_slices_deadline(self):
-        # Four reads of 8 seconds each, one after another: a third in the same slice would end after it.
+    def kept_reads(self, slice_secs):
+        """The time limit of each read and the length of each lock hold, for four reads of 8 seconds,
+        one after another."""
         clock, reads, holds = [1000.0], [], []
         real = archive.flocked
 
@@ -2827,12 +3965,32 @@ class SlicedBridgeTests(BridgeTests):
             return False
 
         with mock.patch.object(archive, "flocked", flocked), mock.patch.object(archive, "leave_kept", leave), \
+                mock.patch.object(archive, "KEPT_READERS", 1), \
                 mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(archive.time, "sleep"):
-            code, _, errors = run(self.leave("--slice-secs", "20", *self.APPLY))
+            code, _, errors = run(self.leave("--slice-secs", str(slice_secs), *self.APPLY))
         self.assertEqual(code, 0, errors)
+        return reads, holds
+
+    def test_kept_reads_end_by_the_slices_deadline(self):
+        # A third read in the same slice would end after it.
+        reads, holds = self.kept_reads(20)
         self.assertEqual(reads, [10] * 4)
-        self.assertLessEqual(max(holds), 20)
+        self.assertEqual(max(holds), 16)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_a_long_slice_keeps_only_a_short_reserve_for_a_read(self):
+        # All four fit in one slice.
+        reads, holds = self.kept_reads(60)
+        self.assertEqual(reads, [15] * 4)
+        self.assertEqual(max(holds), 32)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_the_reserve_for_a_read_is_not_half_of_a_long_slice(self):
+        # The fourth read starts 24 seconds in: 16 are left, and a reserve of half the slice asks for 20.
+        reads, holds = self.kept_reads(40)
+        self.assertEqual(reads, [15] * 4)
+        self.assertEqual(max(holds), 32)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
     def test_jobs_that_waited_for_a_read_past_the_deadline_wait_for_the_next_slice(self):
@@ -2856,12 +4014,52 @@ class SlicedBridgeTests(BridgeTests):
             return False
 
         with mock.patch.object(archive, "flocked", flocked), mock.patch.object(archive, "leave_kept", leave), \
+                mock.patch.object(archive, "KEPT_READERS", 1), \
                 mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(archive.time, "sleep"):
             code, _, errors = run(self.leave("--slice-secs", "20", *self.APPLY))
         self.assertEqual(code, 0, errors)
         self.assertEqual(late, [False] * 4)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_several_pages_are_compared_at_a_time(self):
+        for number in (1, 2, 3, 5):
+            self.keep(number)
+        together, children = threading.Barrier(4, timeout=20), []
+        real = subprocess.Popen
+
+        def start(command, *args, **kwargs):
+            if "kept-reader" in command:
+                together.wait()  # breaks, and stops the store, unless four questions are open at once
+                children.append(command)
+            return real(command, *args, **kwargs)
+
+        with mock.patch.object(archive.subprocess, "Popen", start):
+            code, receipt, errors = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 0, errors)
+        self.assertIsNone(receipt["left_out_pages"]["stopped"])
+        self.assertEqual((self.archived_pages(), len(children)), ([], 4))
+        lines = [json.loads(line) for line in (self.batch / "bridge-left-out.jsonl").read_text().splitlines()]
+        self.assertEqual((len(lines), len({line["path"] for line in lines})), (4, 4))
+
+    def test_no_more_pages_are_compared_at_a_time_than_there_are_readers(self):
+        guard, open_now, most, second = threading.Lock(), [0], [0], threading.Event()
+
+        def leave(*_args):
+            with guard:
+                open_now[0] += 1
+                most[0] = max(most[0], open_now[0])
+                if open_now[0] == 2:
+                    second.set()
+            second.wait(20)
+            threading.Event().wait(0.1)  # time for a third, which must not come
+            with guard:
+                open_now[0] -= 1
+            return False
+
+        with mock.patch.object(archive, "KEPT_READERS", 2), mock.patch.object(archive, "leave_kept", leave):
+            code, _, errors = run(self.leave(*self.APPLY))
+        self.assertEqual((code, most[0]), (0, 2), errors)
 
     def test_the_slice_is_bounded(self):
         for bad in ("0", str(archive.MAX_SLICE_SECS + 1)):
@@ -3036,18 +4234,111 @@ class LockWaitTests(unittest.TestCase):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
         held = self.hold(self.locks[0])
         self.addCleanup(held.close)
-        real, waits = time.sleep, []
+        real, waits = archive.queued_lock, []
 
-        def sleep(secs):
-            self.hold(lock.with_name(lock.name + ".gate")).close()
-            waits.append(secs)
-            real(secs)
+        def queued(path, secs):
+            for free in (lock.with_name(lock.name + ".gate"), lock):
+                self.hold(free).close()
+            waits.append(path)
+            return real(path, secs)
 
-        with mock.patch.object(archive.time, "sleep", sleep), \
+        with mock.patch.object(archive, "queued_lock", queued), \
                 self.assertRaisesRegex(archive.Refused, "step.lock is locked"):
             with archive.flocked([self.locks[0], lock], wait_secs=0.2, gated=True):
                 self.fail("took a held lock")
-        self.assertTrue(waits)
+        self.assertEqual(set(waits), {self.locks[0]})
+
+    def lock_waiters(self, path):
+        """How many opens of `path` the kernel has queued for its lock."""
+        inode = f":{path.stat().st_ino}"
+        with open("/proc/locks") as locks:
+            return sum(1 for line in locks if " -> " in line and line.split()[6].endswith(inode))
+
+    @unittest.skipUnless(os.path.exists("/proc/locks"), "needs /proc/locks")
+    def test_steps_that_queue_one_after_another_do_not_keep_it_waiting(self):
+        # Two steps that take the step lock in turn, each queued before the other lets go: the lock
+        # is never free for a try that doesn't queue.
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        done = threading.Event()
+        held = self.hold(self.locks[0])
+        turns = []
+
+        def step():
+            while not done.is_set():
+                with open(self.locks[0], "a") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                    turns.append(time.monotonic())
+                    # Lets go only once another taker is queued, so no try finds the lock free.
+                    until = time.monotonic() + 2
+                    while not done.is_set() and time.monotonic() < until and not self.lock_waiters(self.locks[0]):
+                        time.sleep(0.01)
+                    time.sleep(0.05)
+
+        def let_go():  # once both steps and the bridge step are queued behind the first holder
+            until = time.monotonic() + 4
+            while time.monotonic() < until and self.lock_waiters(self.locks[0]) < 3:
+                time.sleep(0.01)
+            queued.append(self.lock_waiters(self.locks[0]))
+            held.close()
+
+        queued = []
+        threads = [threading.Thread(target=step) for _ in range(2)]
+        try:
+            for thread in threads:
+                thread.start()
+            until = time.monotonic() + 5
+            while self.lock_waiters(self.locks[0]) < 2:
+                self.assertLess(time.monotonic(), until, "the steps never queued")
+                time.sleep(0.01)
+            threads.append(threading.Thread(target=let_go))
+            threads[-1].start()
+            with archive.flocked([self.locks[0], lock], wait_secs=10, gated=True):
+                for path in (self.locks[0], lock):
+                    with open(path, "a") as other, self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = len(turns)
+        finally:
+            done.set()
+            held.close()  # a step still queued behind it would never end
+            for thread in threads:
+                if thread.ident:
+                    thread.join()
+        self.assertEqual(queued, [3])  # the bridge step queued behind both
+        self.assertGreaterEqual(got, 2)  # and they handed the lock on while it waited
+        self.hold(self.locks[0]).close()  # let go
+        phases = [(event["phase"], event["lock"]) for event in self.lock_events()]
+        self.assertEqual(phases[-6:], [("acquired", "step.lock"), ("acquired", lock.name + ".gate"),
+                                       ("acquired", lock.name), ("released", lock.name + ".gate"),
+                                       ("released", "step.lock"), ("released", lock.name)])
+
+    def test_a_queued_lock_is_let_go_when_the_gate_is_held(self):
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        gate = lock.with_name(lock.name + ".gate")
+        held = self.hold(self.locks[0])
+        real, seen = archive.queued_lock, []
+
+        def queued(path, secs):
+            held.close()
+            handle = real(path, secs)
+            seen.append(self.hold(gate))  # another step comes to the gate meanwhile
+            return handle
+
+        real_sleep = time.sleep
+
+        def sleep(secs):
+            self.hold(self.locks[0]).close()  # nothing but the gate is waited for
+            seen[0].close()
+            real_sleep(min(secs, 0.02))
+
+        with mock.patch.object(archive, "queued_lock", queued), mock.patch.object(archive.time, "sleep", sleep):
+            with archive.flocked([self.locks[0], lock], wait_secs=5, gated=True):
+                pass
+        self.assertEqual(len(seen), 1)
+        # The second time it is free: the first wait isn't counted again.
+        waits = [event["secs"] for event in self.lock_events()
+                 if (event["phase"], event["lock"]) == ("acquired", "step.lock")]
+        self.assertEqual(len(waits), 2)
+        self.assertEqual(waits[1], 0)
 
     def test_no_other_lock_is_touched_while_the_hand_off_lock_or_its_gate_is_held(self):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"

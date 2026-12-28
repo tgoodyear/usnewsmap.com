@@ -65,8 +65,14 @@ common=(
 
 fetch() { # name url tag commit
   git -c init.defaultBranch=pinned init -q "$src/$1"
-  git -C "$src/$1" fetch -q --depth 1 "$2" "refs/tags/$3"
-  local got
+  # A download that fails is tried again: one lost connection ended a 40-minute CI job.
+  local got attempt=1
+  until git -C "$src/$1" fetch -q --depth 1 "$2" "refs/tags/$3"; do
+    [ "$attempt" -lt 5 ] || { echo "$1 $3 could not be fetched in $attempt attempts" >&2; exit 1; }
+    echo "$1 $3: attempt $attempt failed, trying again in $((attempt * 15)) s" >&2
+    sleep $((attempt * 15))
+    attempt=$((attempt + 1))
+  done
   got=$(git -C "$src/$1" rev-parse 'FETCH_HEAD^{commit}')
   [ "$got" = "$4" ] || { echo "$1 $3 is $got, the lock says $4" >&2; exit 1; }
   git -C "$src/$1" -c advice.detachedHead=false checkout -q "$4"

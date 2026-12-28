@@ -22,6 +22,6 @@ Environment=QUALITY_COLLECTOR=/project/ops/quality-results/usnm-boinc
 Environment="CROP_STATES_ARGS=--qwen-crop-states /project/usnmocr/qwen/crop-states"
 Environment="QWEN_PAGES_ARGS=--qwen-pages /project/usnmocr/qwen/pages"
 EnvironmentFile=/etc/usnm/quality-results-x08.env
-ExecStart=/usr/bin/python3 /opt/usnm-quality-feed/quality_results.py $X08_QWEN_ARGS $CROP_STATES_ARGS $QWEN_PAGES_ARGS --hold --engine-image ${ENGINE_IMAGE} --ctid ${CTID} --incremental --collector ${QUALITY_COLLECTOR} --step-lock-wait-secs 60 --lock /run/usnm-quality-results-x08.lock
+ExecStart=/usr/bin/python3 /opt/usnm-quality-feed/quality_results.py $X08_QWEN_ARGS $CROP_STATES_ARGS $QWEN_PAGES_ARGS --hold --engine-image ${ENGINE_IMAGE} --ctid ${CTID} --incremental --collector ${QUALITY_COLLECTOR} --step-lock-wait-secs 180 --lock /run/usnm-quality-results-x08.lock
 TimeoutStartSec=100min
 Nice=10
