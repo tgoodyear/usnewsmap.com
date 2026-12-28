@@ -51,6 +51,13 @@ fn subscriber(console: &Captured) -> impl tracing::Subscriber + Send + Sync {
         }))
 }
 
+/// A subscriber for tests that don't check the log. Without one, a test
+/// that logs a line first can leave the line's callsite disabled for a test
+/// on another thread that counts it.
+fn quiet() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(tracing_subscriber::registry())
+}
+
 /// The searcher metrics in uploads `from..`: `(name, attributes, value)`,
 /// sorted. The attributes are the values of `cache`, `pool`, `state` and
 /// `runtime` that the row has, joined by spaces.
@@ -500,6 +507,7 @@ async fn a_missing_sidecar_is_logged_once_and_the_loop_keeps_going() {
 /// once: a searcher in its own app restarts without the API (#267).
 #[tokio::test]
 async fn the_loop_reports_a_restart_once() {
+    let _guard = quiet();
     let footers = |misses| {
         let mut m = SearcherMetrics::default();
         m.caches
@@ -555,6 +563,7 @@ async fn the_loop_reports_a_restart_once() {
 /// metrics text.
 #[tokio::test]
 async fn reads_a_sidecar_over_http() {
+    let _guard = quiet();
     let text = include_str!("../../usnm-search/tests/data/quickwit-0.9.1-metrics.txt");
     let app =
         axum::Router::new().route("/metrics", axum::routing::get(move || async move { text }));
