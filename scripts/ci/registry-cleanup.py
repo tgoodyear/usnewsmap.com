@@ -12,16 +12,17 @@ A tagged image stays when any of these holds:
   - it has a tag that isn't a 40-digit commit, such as `main`;
   - it was pushed or tagged in the last --keep-days days;
   - it's one of the repository's --keep-newest newest tagged images;
-  - a container app in --resource-group names it, by tag or digest;
+  - a container app in --resource-group, or one of its active revisions, names it by tag or digest;
   - a *_IMAGE_TAG setting in --settings names its tag;
-  - it's locked (deleteEnabled is false).
+  - it or one of its tags is locked (deleteEnabled or writeEnabled is false).
 So does every manifest a kept image lists. Builds that change nothing share a manifest
 between commits, which is why this isn't `acr purge`: that deletes a shared manifest along
 with the first old commit that lists it, and breaks the newer ones (acr-cli, 28 December 2026).
 Untagged manifests nothing kept lists go once they are --keep-days days old.
 
 Any read that fails, or an image in use that the registry doesn't have, stops the run before
-the first delete. On-prem serving isn't asked: it follows `main`, and runs the copy it pulled.
+the first delete, and a delete that fails ends it. On-prem serving isn't asked: it follows
+`main`. A build held there by hand needs a lock (scripts/onprem/serving/README.md).
 """
 
 import argparse
@@ -52,6 +53,12 @@ def az(*args):
 def when(text):
     """An ACR time; it has up to seven decimals, which fromisoformat can't take."""
     return dt.datetime.fromisoformat(re.sub(r"\.\d+", "", text).replace("Z", "+00:00"))
+
+
+def is_locked(entry):
+    """ACR refuses to delete a manifest or tag when either of these is off."""
+    a = entry["changeableAttributes"]
+    return not (a["deleteEnabled"] and a["writeEnabled"])
 
 
 class Registry:
@@ -85,17 +92,24 @@ class Registry:
             body = r.read()
         return json.loads(body) if body else None
 
-    def manifests(self, repo):
-        """Every manifest of repo, with the digests an index lists under `children`."""
+    def entries(self, repo, kind, key):
+        """Every entry of repo's _manifests or _tags list, whose pages continue after `key`."""
         found, last = [], ""
         while True:
             query = urllib.parse.urlencode({"n": 500, **({"last": last} if last else {})})
-            page = self.call("GET", repo, f"/acr/v1/{repo}/_manifests?{query}").get("manifests") or []
+            page = self.call("GET", repo, f"/acr/v1/{repo}/_{kind}?{query}").get(kind) or []
             found += page
             if len(page) < 500:
-                break
-            last = page[-1]["digest"]
+                return found
+            last = page[-1][key]
+
+    def manifests(self, repo):
+        """Every manifest of repo, with `locked`, and the digests an index lists as `children`."""
+        # A tag has its own lock, which its manifest doesn't show.
+        locked = {t["digest"] for t in self.entries(repo, "tags", "name") if is_locked(t)}
+        found = self.entries(repo, "manifests", "digest")
         for m in found:
+            m["locked"] = m["digest"] in locked or is_locked(m)
             m["children"] = []
             if m["mediaType"] in INDEX_TYPES:
                 index = self.call("GET", repo, f"/v2/{repo}/manifests/{m['digest']}", m["mediaType"])
@@ -110,13 +124,15 @@ def references(host, group, settings):
     """{repo: tags and digests container apps run}, and the tags the settings pin."""
     used = {repo: set() for repo in REPOSITORIES}
     for app in az("containerapp", "list", "--resource-group", group):
-        template = app["properties"]["template"]
-        for c in (template.get("containers") or []) + (template.get("initContainers") or []):
-            server, _, image = c["image"].partition("/")
-            repo, sep, ref = image.partition("@") if "@" in image else image.partition(":")
-            repo = repo.split(":")[0]
-            if server == host and repo in used:
-                used[repo].add(ref if sep else "latest")
+        # After a roll that failed, the app names the new image and an older revision still serves.
+        revisions = az("containerapp", "revision", "list", "--resource-group", group, "--name", app["name"])
+        for template in [r["properties"]["template"] for r in (app, *revisions)]:
+            for c in (template.get("containers") or []) + (template.get("initContainers") or []):
+                server, _, image = c["image"].partition("/")
+                repo, sep, ref = image.partition("@") if "@" in image else image.partition(":")
+                repo = repo.split(":")[0]
+                if server == host and repo in used:
+                    used[repo].add(ref if sep else "latest")
     with open(settings, encoding="utf-8") as f:
         pins = {v for k, v in json.load(f).items() if k.endswith("_IMAGE_TAG") and v}
     return used, pins
@@ -134,7 +150,7 @@ def plan(manifests, used, pins, cutoff, newest):
 
     def reason(m):
         tags = set(m.get("tags") or [])
-        if not m["changeableAttributes"]["deleteEnabled"]:
+        if m["locked"]:
             return "locked"
         if (tags | {m["digest"]}) & used:
             return "in use"
@@ -193,19 +209,19 @@ def main():
     if not a.delete:
         print("Dry run: nothing was deleted.")
         return 0
-    failed = 0
+    done = 0
     for repo, gone in plans.items():
         for d in gone:
             try:
                 registry.delete(repo, d)
             except urllib.error.HTTPError as e:
+                # Going on could delete what an index that is still there lists.
                 if e.code != 404:
-                    failed += 1
-                    print(f"::error::{repo}@{d}: HTTP {e.code}")
-                    if e.code in (401, 403):
-                        return 1
-    print(f"Deleted {sum(map(len, plans.values())) - failed} manifests; {failed} failed.")
-    return 1 if failed else 0
+                    print(f"::error::{repo}@{d}: HTTP {e.code}. Stopped after {done} manifests; run it again.")
+                    return 1
+            done += 1
+    print(f"Deleted {done} manifests.")
+    return 0
 
 
 if __name__ == "__main__":

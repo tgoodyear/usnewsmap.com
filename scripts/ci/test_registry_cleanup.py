@@ -7,6 +7,7 @@ import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -27,7 +28,7 @@ def manifest(digest, age, tags=(), children=(), locked=False):
     m = {
         "digest": digest,
         "lastUpdateTime": (NOW - dt.timedelta(days=age)).strftime("%Y-%m-%dT%H:%M:%S.1234567Z"),
-        "changeableAttributes": {"deleteEnabled": not locked},
+        "locked": locked,
         "children": list(children),
     }
     return {**m, "tags": list(tags)} if tags else m
@@ -107,19 +108,42 @@ class References(unittest.TestCase):
             f"other.azurecr.io/usnewsmap-api:{commit(3)}",
         ]
         apps = [{"properties": {"template": {"containers": [{"image": i} for i in images], "initContainers": None}}}]
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(mod, "az", return_value=apps):
+        apps[0]["name"] = "api"
+        serving = f"r.azurecr.io/usnewsmap-ja-ocr:{commit(5)}"
+        revisions = [{"properties": {"template": {"containers": None, "initContainers": [{"image": serving}]}}}]
+
+        def az(*args):
+            return revisions if "revision" in args else apps
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(mod, "az", az):
             settings = Path(tmp) / "prod.json"
             settings.write_text(json.dumps({"USNM_API_IMAGE_TAG": commit(4), "USNM_REGION": "x"}))
             used, pins = mod.references("r.azurecr.io", "rg", settings)
         self.assertEqual(used["usnewsmap-api"], {commit(1), "sha256:aa"})
         self.assertEqual(used["usnewsmap-ingest"], {"sha256:bb"})
-        self.assertEqual(used["usnewsmap-ja-ocr"], set())
+        self.assertEqual(used["usnewsmap-ja-ocr"], {commit(5)})
         self.assertEqual(pins, {commit(4)})
 
 
+class Locks(unittest.TestCase):
+    def test_a_lock_on_the_manifest_or_a_tag_counts(self):
+        def entry(delete=True, write=True, **more):
+            return {"changeableAttributes": {"deleteEnabled": delete, "writeEnabled": write}, **more}
+
+        registry = mod.Registry.__new__(mod.Registry)
+        lists = {
+            "tags": [entry(digest="a"), entry(digest="b", delete=False)],
+            "manifests": [entry(digest=d, mediaType="image") for d in "ab"]
+            + [entry(digest="c", mediaType="image", write=False)],
+        }
+        registry.entries = lambda repo, kind, key: lists[kind]
+        self.assertEqual({m["digest"]: m["locked"] for m in registry.manifests("r")}, {"a": False, "b": True, "c": True})
+
+
 class Main(unittest.TestCase):
-    def run_main(self, *flags, missing=False):
+    def run_main(self, *flags, missing=False, error=None):
         registry = mock.Mock(host="r.azurecr.io")
+        registry.delete.side_effect = error
         registry.manifests.return_value = [manifest("new", 1, [commit(1)]), manifest("old", 30, [commit(2)])]
         # The last repository read is the one that has a problem.
         used = {r: set() for r in mod.REPOSITORIES}
@@ -141,6 +165,13 @@ class Main(unittest.TestCase):
     def test_deletes_only_when_asked(self):
         self.assertEqual(self.run_main(), [])
         self.assertEqual(self.run_main("--delete"), [(r, "old") for r in mod.REPOSITORIES])
+
+    def test_a_failed_delete_ends_the_run(self):
+        def error(code):
+            return urllib.error.HTTPError("u", code, "", None, None)
+
+        self.assertEqual(self.run_main("--delete", error=error(500)), [(mod.REPOSITORIES[0], "old")])
+        self.assertEqual(len(self.run_main("--delete", error=error(404))), len(mod.REPOSITORIES))
 
     def test_nothing_is_deleted_when_any_repository_has_a_problem(self):
         self.assertEqual(self.run_main("--delete", missing=True), [])
