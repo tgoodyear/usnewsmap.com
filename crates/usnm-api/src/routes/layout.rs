@@ -131,7 +131,7 @@ struct LayoutResponse {
     engine: Option<String>,
     /// Whose ALTO the layout is from: `ours`; `merged` for a stored file
     /// that is LoC's page with some lines read again by us (the file
-    /// doesn't say which lines); or `loc` for LoC's, which is given only
+    /// has no mark on those lines); or `loc` for LoC's, which is given only
     /// when `fallback=loc` asked for it and we hold no stored ALTO for the
     /// page.
     source: &'static str,
@@ -502,7 +502,8 @@ const MERGED: &str = "merged";
 const LOC: &str = "loc";
 
 /// A stored file's label: `merged` for a line merge, which is LoC's page
-/// with some lines of ours and doesn't say which, and `ours` otherwise.
+/// with some lines of ours, and `ours` otherwise. The layout doesn't label
+/// lines; `/words` does (`usnm_alto::line_merge_lines`).
 fn stored_label(xml: &[u8]) -> &'static str {
     if usnm_alto::is_line_merge(xml) {
         MERGED
