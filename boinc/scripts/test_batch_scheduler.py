@@ -9589,11 +9589,13 @@ class QueueTransportTests(unittest.TestCase):
                                                  "--refill-cap", bad]), 1)
                 self.assertIn("--refill-cap", err.getvalue())
             # A refill above MARGIN_TICK_PAGES needs as many journals above the high mark: the default
-            # marks leave 1000 of 10,000, --max-journals 150000 leaves 15,000, and a high mark can take
+            # marks leave a tenth of the cap, which is enough at the ceiling, and a high mark can take
             # them away again.
             over = str(batch.MARGIN_TICK_PAGES + 1)
-            for flags, code in (([], 1), (["--max-journals", "150000"], 0),
-                                (["--max-journals", "150000", "--journal-high-mark", "149500"], 1)):
+            most = batch.MAX_JOURNALS_CEILING
+            for flags, code in (([], 1), (["--max-journals", str(most)], 0),
+                                (["--max-journals", str(most), "--journal-high-mark",
+                                  str(most - batch.MARGIN_TICK_PAGES)], 1)):
                 out, err = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main(["--config", f.name, "--state-dir", state,

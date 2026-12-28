@@ -945,6 +945,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_plan_the_worker_does_not_follow_is_refused() {
+        let past_ceiling = format!("--max-journals {}", MAX_JOURNALS_CEILING + 1);
         for more in [
             "--new-limit 3",
             "--refill-cap",
@@ -953,7 +954,7 @@ pub(crate) mod tests {
             "--global-hard-cap 5000",
             "--other-app-budget 5000",
             "--journal-high-mark 10 --journal-low-mark 10",
-            "--max-journals 300001",
+            &past_ceiling,
             "--claim-language x,y",
             "--low-watermark 1001",
             "--low-watermark 6 --high-watermark 5",
