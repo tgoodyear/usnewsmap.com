@@ -59,6 +59,10 @@ pub struct Refill {
     /// Slices before the locks are given back.
     #[serde(default = "hold_slices")]
     pub hold_slices: usize,
+    /// Pages to claim beyond those of the next slice, for the times when the fetcher holds its
+    /// lock and nothing can be claimed. None unless set.
+    #[serde(default)]
+    pub claim_ahead: usize,
     /// So many refusals of a job by the BOINC host's checks, each for a reason that trying again
     /// can't change, and the worker has the host settle it as failed.
     #[serde(default = "refused_tries")]
@@ -178,6 +182,7 @@ impl Refill {
             (1..=20).contains(&self.hold_slices),
             "hold_slices is 1 to 20"
         );
+        ensure!(self.claim_ahead <= 10_000, "claim_ahead is at most 10000");
         ensure!(
             self.slice_pages * self.hold_slices > 1,
             "a hold needs room for two pages, one of them for a refused job"
@@ -329,6 +334,7 @@ mod tests {
             ("\"flags\"", "\"slice_pages\":501,\"flags\""),
             ("\"flags\"", "\"slice_pages\":1,\"hold_slices\":1,\"flags\""),
             ("\"flags\"", "\"hold_slices\":0,\"flags\""),
+            ("\"flags\"", "\"claim_ahead\":10001,\"flags\""),
             ("\"flags\"", "\"refused_tries\":1,\"flags\""),
             ("\"flags\"", "\"refusals_pause\":0,\"flags\""),
             ("\"flags\"", "\"alive\":true,\"flags\""),

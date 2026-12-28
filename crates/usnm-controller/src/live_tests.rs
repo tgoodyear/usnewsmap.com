@@ -65,6 +65,8 @@ struct World {
     clock_jumped: bool,
     /// Jobs BOINC has, and how often each was submitted.
     submitted: BTreeMap<String, usize>,
+    /// Those of them that are done and published. BOINC still knows them.
+    finished: BTreeSet<String>,
     /// Jobs whose submit has no known end.
     submitting: BTreeSet<String>,
     no_scan: BTreeSet<usize>,
@@ -225,6 +227,11 @@ impl World {
             }
             "batch-inventory" => {
                 let jobs: Vec<&String> = self.submitted.keys().collect();
+                let pending: Vec<&String> = jobs
+                    .iter()
+                    .copied()
+                    .filter(|job| !self.finished.contains(*job))
+                    .collect();
                 let existing: Vec<&String> = jobs.iter().copied().chain(&self.failed).collect();
                 let mut stages: BTreeMap<&String, Value> = jobs
                     .iter()
@@ -253,8 +260,8 @@ impl World {
                     stages.insert(job, remote);
                 }
                 self.inventory = json!({"schema_version": 1, "nonce": var("BATCH_NONCE"),
-                    "created_at": host::now(), "pending_workunits": jobs.len(), "active_hosts": 5,
-                    "pending_ocr_workunits": jobs.len(), "pending_jobs": jobs,
+                    "created_at": host::now(), "pending_workunits": pending.len(), "active_hosts": 5,
+                    "pending_ocr_workunits": pending.len(), "pending_jobs": pending,
                     "existing_jobs": existing, "jobs": stages,
                     "ocr_app_versions": {"min_version": 0, "versions": [
                         {"platform": "l", "plan_class": "", "version_num": 7}]},
@@ -273,6 +280,8 @@ impl World {
                             "prepared"
                         } else if self.collected && self.failed.contains(&id(*n)) {
                             "failed"
+                        } else if self.finished.contains(&id(*n)) {
+                            "published"
                         } else {
                             "reserved"
                         };
@@ -1847,10 +1856,9 @@ async fn pg_controller_a_tick_that_keeps_the_admission_lock_is_no_failure() {
     bench.all_done(1..=5, "").await;
 }
 
-/// An export waits for the fetcher's lock too, so pages that are ready wait without the locks.
-/// Jobs that have been exported need no such lock.
+/// Pages claimed before the fetcher took its lock still go out: only a claim needs that lock.
 #[tokio::test]
-async fn pg_controller_nothing_is_exported_under_the_fetchers_lock() {
+async fn pg_controller_claimed_pages_go_out_under_the_fetchers_lock() {
     let _one = ONE_AT_A_TIME.lock().await;
     let Some(bench) = Bench::new(3, Mode::Live, "").await else {
         return;
@@ -1858,17 +1866,87 @@ async fn pg_controller_nothing_is_exported_under_the_fetchers_lock() {
     claimed_by_the_tick(&bench, &[11, 12]);
     bench.fake.world.borrow_mut().busy = usize::MAX;
     bench.step("w1").await;
-    assert_eq!(bench.result().await["refill"]["ended"], "claims_locked");
-    assert_eq!(bench.ran("export"), 0);
-    bench.fake.world.borrow_mut().journals.insert(11);
-    bench.job().await;
-    bench.step("w1").await;
-    assert_eq!(bench.ran("export"), 0);
-    assert_eq!(bench.result().await["refill"]["submitted"], 1);
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["ended"], "claims_locked");
+    assert_eq!(result["refill"]["submitted"], 2);
     bench.fake.world.borrow_mut().busy = 0;
     bench.job().await;
     bench.step("w1").await;
     bench.all_done([1, 2, 3, 11, 12].into_iter(), "").await;
+}
+
+/// The queue may give a page again that is already part of the slice. It goes out once.
+#[tokio::test]
+async fn pg_controller_a_page_claimed_again_is_in_the_slice_once() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(3, Mode::Live, "").await else {
+        return;
+    };
+    claimed_by_the_tick(&bench, &[2, 11]);
+    bench.step("w1").await;
+    bench.all_done([1, 2, 3, 11].into_iter(), "").await;
+    assert!(bench.submitted().values().all(|times| *times == 1));
+}
+
+/// Pages claimed ahead take no room, and later holds export them.
+#[tokio::test]
+async fn pg_controller_pages_are_claimed_ahead_of_the_room() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 4";
+    let Some(mut bench) = Bench::new(30, Mode::Live, flags).await else {
+        return;
+    };
+    bench.refill().claim_ahead = 8;
+    bench.step("w1").await;
+    assert_eq!(bench.submitted().len(), 4);
+    assert_eq!(bench.fake.world.borrow().queue.len(), 30 - 4 - 8);
+    // BOINC is done with those jobs, and the fetcher is at work: two more holds' worth is there.
+    for sent in [8, 12, 12] {
+        {
+            let mut world = bench.fake.world.borrow_mut();
+            world.busy = usize::MAX;
+            world.finished = world.submitted.keys().cloned().collect();
+        }
+        bench.job().await;
+        bench.step("w1").await;
+        assert_eq!(bench.submitted().len(), sent);
+        assert!(bench.submitted().values().all(|times| *times == 1));
+    }
+}
+
+/// Each claim waits for the fetcher's lock, so a hold with pages left does not try at every slice.
+#[tokio::test]
+async fn pg_controller_a_busy_fetcher_holds_up_one_slice_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 10";
+    let Some(mut bench) = Bench::new(60, Mode::Live, flags).await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().slice_pages = 2;
+    bench.refill().hold_slices = 20;
+    bench.step("w1").await;
+    assert_eq!(bench.submitted().len(), 10);
+    let claims = {
+        let mut world = bench.fake.world.borrow_mut();
+        world.busy = usize::MAX;
+        world.finished = world.submitted.keys().cloned().collect();
+        world.ran["claim"]
+    };
+    bench.job().await;
+    bench.step("w1").await;
+    assert_eq!(bench.submitted().len(), 20);
+    assert_eq!(bench.ran("claim"), claims + 1);
+}
+
+#[test]
+fn the_stock_of_claimed_pages_grows_while_slices_use_it() {
+    assert_eq!(crate::live::ahead(4000, 0, 0), 500);
+    // A full slice was drawn from 500: those, and a step more.
+    assert_eq!(crate::live::ahead(4000, 0, 500), 1000);
+    assert_eq!(crate::live::ahead(4000, 3500, 500), 500);
+    assert_eq!(crate::live::ahead(4000, 4000, 0), 0);
+    assert_eq!(crate::live::ahead(0, 0, 500), 0);
 }
 
 /// The job does not wait for good, and does not call the queues empty.

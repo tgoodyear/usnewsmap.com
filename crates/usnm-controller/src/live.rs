@@ -86,6 +86,9 @@ const REFUSALS_PAUSED: &str = "refusals_paused";
 const CLAIM_MOST: usize = 500;
 /// How long the claims for one slice may go on, as the tick has it.
 const CLAIM_SECS: Duration = Duration::from_secs(1200);
+/// How long pages go out without another try to claim, after the fetcher was found at work: each
+/// try waits for its lock, and holds the slice up.
+const LOCKED_SECS: Duration = Duration::from_secs(120);
 /// A hold begins no further slice after this. The ledger takes a ticket for an hour.
 const HOLD_MOST: Duration = Duration::from_secs(50 * 60);
 /// After this even a slice that is ready waits for the next hold, and its own ticket.
@@ -243,6 +246,23 @@ struct Work<'w, R> {
     waiting: RefCell<Waiting>,
     /// Pages made ready in this hold. The journals above are older than their jobs.
     prepared: RefCell<BTreeSet<String>>,
+    /// When a claim last found the fetcher at work.
+    locked: Cell<Option<Instant>>,
+}
+
+/// Takes up to `most` waiting pages, of which `room` may be new, and says which have a journal.
+fn draw(waiting: &mut Waiting, room: usize, most: usize) -> Vec<(String, bool)> {
+    let counted = most.min(waiting.counted.len());
+    let new = room.min(most - counted).min(waiting.new.len());
+    let counted = waiting.counted.drain(..counted).map(|page| (page, true));
+    let new = waiting.new.drain(..new).map(|page| (page, false));
+    counted.chain(new).collect()
+}
+
+/// How many pages to claim beyond the slice, with `waiting` left and `drawn` just taken from them:
+/// what was drawn, and up to a step more, so that the stock grows and no slice waits long for it.
+pub(crate) fn ahead(most: usize, waiting: usize, drawn: usize) -> usize {
+    most.saturating_sub(waiting).min(drawn + CLAIM_MOST)
 }
 
 #[derive(Default)]
@@ -725,6 +745,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             entries: RefCell::new(left.entries),
             waiting: RefCell::default(),
             prepared: RefCell::default(),
+            locked: Cell::default(),
         };
         if let Some(nonce) = left.claim {
             // An earlier worker's claim step. Its end is known now, so without its summary it took
@@ -940,7 +961,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 why = JOBS_REFUSED;
                 break;
             }
-            // An older server image's export would wait for the same lock, with all of the worker's.
+            // Nothing is left that was claimed before.
             if next.busy {
                 why = CLAIMS_LOCKED;
                 closing = true;
@@ -1021,8 +1042,10 @@ impl<'a, R: Runner> Worker<'a, R> {
         &self,
         refill: &Refill,
         work: &Work<'_, R>,
-        want: usize,
+        needed: usize,
+        ahead: usize,
     ) -> anyhow::Result<(BTreeSet<String>, bool)> {
+        let want = needed + ahead;
         let from = Instant::now();
         let mut pages = BTreeSet::new();
         while pages.len() < want {
@@ -1050,9 +1073,11 @@ impl<'a, R: Runner> Worker<'a, R> {
             ran?;
             known?;
             if busy {
+                work.locked.set(Some(Instant::now()));
                 return Ok((pages, true));
             }
-            if (got < pull && !spent) || from.elapsed() > CLAIM_SECS {
+            // Only what the slice needs is worth another try after a short step.
+            if (got < pull && (!spent || pages.len() >= needed)) || from.elapsed() > CLAIM_SECS {
                 break;
             }
         }
@@ -1060,7 +1085,7 @@ impl<'a, R: Runner> Worker<'a, R> {
     }
 
     /// Makes up to `most` pages ready, of which `room` may be new: those that wait already, and
-    /// then claimed ones.
+    /// then claimed ones. What is claimed ahead waits for the next slices, or the next hold.
     async fn prepare(
         &self,
         refill: &Refill,
@@ -1068,40 +1093,53 @@ impl<'a, R: Runner> Worker<'a, R> {
         room: usize,
         most: usize,
     ) -> anyhow::Result<Prepared> {
-        let mut pages: Vec<(String, bool)> = Vec::new();
-        {
-            let mut waiting = work.waiting.borrow_mut();
-            let counted = most.min(waiting.counted.len());
-            let new = room.min(most - counted).min(waiting.new.len());
-            pages.extend(waiting.counted.drain(..counted).map(|page| (page, true)));
-            pages.extend(waiting.new.drain(..new).map(|page| (page, false)));
-        }
-        let mut made = Prepared {
-            taken: pages.len(),
-            new: pages.iter().filter(|(_, counted)| !counted).count(),
-            ..Prepared::default()
+        let mut pages = draw(&mut work.waiting.borrow_mut(), room, most);
+        let new = |pages: &[(String, bool)]| pages.iter().filter(|(_, counted)| !counted).count();
+        let mut made = Prepared::default();
+        let short = (room - new(&pages)).min(most - pages.len());
+        // The fetcher keeps its lock for minutes at a time, and nothing can be claimed meanwhile.
+        // Pages claimed before that keep the exports going, and do not wait for its lock.
+        let locked = work
+            .locked
+            .get()
+            .is_some_and(|at| at.elapsed() < LOCKED_SECS);
+        let (short, ahead) = if locked && !pages.is_empty() {
+            (0, 0)
+        } else if room > 0 {
+            let waiting = work.waiting.borrow().new.len();
+            (short, ahead(refill.claim_ahead, waiting, new(&pages)))
+        } else {
+            (short, 0)
         };
-        let more = (room - made.new).min(most - made.taken);
-        if more > 0 {
-            let (claimed, busy) = self.claim(refill, work, more).await?;
-            if busy {
-                made.busy = true;
-                return Ok(made);
-            }
-            made.taken += claimed.len();
-            made.new += claimed.len();
-            let waiting = work
+        let mut busy = false;
+        if short + ahead > 0 {
+            let claimed;
+            (claimed, busy) = self.claim(refill, work, short, ahead).await?;
+            let found = work
                 .view
                 .waiting(work.journals, &work.claims.borrow(), host::now())?;
-            let of = |all: Vec<String>, counted| {
-                all.into_iter()
-                    .filter(|page| claimed.contains(page))
-                    .map(move |page| (page, counted))
-                    .collect::<Vec<_>>()
+            let mut waiting = work.waiting.borrow_mut();
+            let mut kept = 0;
+            let mut keep = |found: Vec<String>, waiting: &mut Vec<String>| {
+                let drawn = pages.iter().map(|(page, _)| page);
+                let known: BTreeSet<String> = waiting.iter().chain(drawn).cloned().collect();
+                for page in found.into_iter().filter(|page| claimed.contains(page)) {
+                    kept += 1;
+                    // The queue may have a page twice.
+                    if !known.contains(&page) {
+                        waiting.push(page);
+                    }
+                }
             };
-            pages.extend(of(waiting.counted, true));
-            pages.extend(of(waiting.new, false));
+            keep(found.counted, &mut waiting.counted);
+            keep(found.new, &mut waiting.new);
+            // Claims without a page to export are no sign of an empty queue.
+            made.taken = claimed.len() - kept;
+            let (room, most) = (room - new(&pages), most - pages.len());
+            pages.extend(draw(&mut waiting, room, most));
         }
+        made.taken += pages.len();
+        made.new = new(&pages);
         // The queue may have a page twice. The slice that has it may be on its way out, and
         // another export would write over its files.
         pages.retain(|(page, _)| !work.prepared.borrow().contains(page));
@@ -1118,7 +1156,11 @@ impl<'a, R: Runner> Worker<'a, R> {
             }
             asked
         };
+        // Nothing goes out, and nothing else waits.
+        let locked =
+            |ready: &[Ready]| busy && ready.is_empty() && work.waiting.borrow().new.is_empty();
         if asked.is_empty() {
+            made.busy = locked(&made.ready);
             return Ok(made);
         }
         self.go()?;
@@ -1183,6 +1225,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         if let Some(page) = lost {
             return stop(format!("{page} has a prepared journal and no usable scan"));
         }
+        made.busy = locked(&made.ready);
         Ok(made)
     }
 
