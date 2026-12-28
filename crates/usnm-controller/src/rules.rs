@@ -14,6 +14,8 @@ use crate::store::{Lasting, Refusal};
 
 /// Job ids or pages in one submit, push or read step.
 pub const STEP_IDS: usize = 100;
+/// Job ids in one submit step of bundles, as bridge-job.sh takes them (`JOB_UNITS`).
+const UNIT_STEP_IDS: usize = 256;
 /// Pages in one claim or export step.
 pub const WIDE_STEP_IDS: usize = 500;
 /// Base batches in one export: together, or each on its own.
@@ -1279,16 +1281,19 @@ impl View<'_> {
     }
 }
 
-/// Units in steps of at most `STEP_IDS` jobs, none split.
+/// Units in steps of at most `UNIT_STEP_IDS` jobs, none split. At most `STEP_IDS` of a step's
+/// units are pages alone: a step left with only those goes as `JOB_IDS`, which takes no more.
 pub fn steps(units: &[Vec<String>]) -> Vec<Vec<&[String]>> {
     let mut steps: Vec<Vec<&[String]>> = Vec::new();
-    let mut ids = STEP_IDS;
+    let (mut ids, mut alone) = (0, 0);
     for unit in units {
-        if ids + unit.len() > STEP_IDS {
+        let single = usize::from(unit.len() == 1);
+        if steps.is_empty() || ids + unit.len() > UNIT_STEP_IDS || alone + single > STEP_IDS {
             steps.push(Vec::new());
-            ids = 0;
+            (ids, alone) = (0, 0);
         }
         ids += unit.len();
+        alone += single;
         steps.last_mut().expect("just pushed").push(unit);
     }
     steps
@@ -2263,7 +2268,19 @@ mod tests {
 
         let units: Vec<Vec<String>> = (0..7).map(|n| vec![id(n); 32]).collect();
         let sizes: Vec<usize> = steps(&units).iter().map(Vec::len).collect();
-        assert_eq!(sizes, [3, 3, 1]);
+        assert_eq!(sizes, [7]);
+        let sizes = |units: &[(usize, usize)]| -> Vec<usize> {
+            let units: Vec<Vec<String>> = units
+                .iter()
+                .flat_map(|&(count, pages)| vec![vec![id(1); pages]; count])
+                .collect();
+            steps(&units).iter().map(Vec::len).collect()
+        };
+        assert_eq!(sizes(&[(9, 32)]), [8, 1]);
+        assert_eq!(sizes(&[(50, 10)]), [25, 25]);
+        // Pages alone keep the smaller step, also behind a bundle.
+        assert_eq!(sizes(&[(201, 1)]), [100, 100, 1]);
+        assert_eq!(sizes(&[(1, 32), (101, 1)]), [101, 1]);
         assert!(steps(&[]).is_empty());
     }
 
