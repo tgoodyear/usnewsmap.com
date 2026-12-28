@@ -65,6 +65,8 @@ struct World {
     clock_jumped: bool,
     /// Jobs BOINC has, and how often each was submitted.
     submitted: BTreeMap<String, usize>,
+    /// Those of them that are done and published. BOINC still knows them.
+    finished: BTreeSet<String>,
     /// Jobs whose submit has no known end.
     submitting: BTreeSet<String>,
     no_scan: BTreeSet<usize>,
@@ -225,6 +227,11 @@ impl World {
             }
             "batch-inventory" => {
                 let jobs: Vec<&String> = self.submitted.keys().collect();
+                let pending: Vec<&String> = jobs
+                    .iter()
+                    .copied()
+                    .filter(|job| !self.finished.contains(*job))
+                    .collect();
                 let existing: Vec<&String> = jobs.iter().copied().chain(&self.failed).collect();
                 let mut stages: BTreeMap<&String, Value> = jobs
                     .iter()
@@ -253,8 +260,8 @@ impl World {
                     stages.insert(job, remote);
                 }
                 self.inventory = json!({"schema_version": 1, "nonce": var("BATCH_NONCE"),
-                    "created_at": host::now(), "pending_workunits": jobs.len(), "active_hosts": 5,
-                    "pending_ocr_workunits": jobs.len(), "pending_jobs": jobs,
+                    "created_at": host::now(), "pending_workunits": pending.len(), "active_hosts": 5,
+                    "pending_ocr_workunits": pending.len(), "pending_jobs": pending,
                     "existing_jobs": existing, "jobs": stages,
                     "ocr_app_versions": {"min_version": 0, "versions": [
                         {"platform": "l", "plan_class": "", "version_num": 7}]},
@@ -273,6 +280,8 @@ impl World {
                             "prepared"
                         } else if self.collected && self.failed.contains(&id(*n)) {
                             "failed"
+                        } else if self.finished.contains(&id(*n)) {
+                            "published"
                         } else {
                             "reserved"
                         };
@@ -1879,15 +1888,16 @@ async fn pg_controller_pages_are_claimed_ahead_of_the_room() {
     assert_eq!(bench.submitted().len(), 4);
     assert_eq!(bench.fake.world.borrow().queue.len(), 30 - 4 - 8);
     // BOINC is done with those jobs, and the fetcher is at work: two more holds' worth is there.
-    for sent in [4, 4, 0] {
+    for sent in [8, 12, 12] {
         {
             let mut world = bench.fake.world.borrow_mut();
             world.busy = usize::MAX;
-            world.submitted.clear();
+            world.finished = world.submitted.keys().cloned().collect();
         }
         bench.job().await;
         bench.step("w1").await;
         assert_eq!(bench.submitted().len(), sent);
+        assert!(bench.submitted().values().all(|times| *times == 1));
     }
 }
 
