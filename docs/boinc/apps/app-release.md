@@ -1231,6 +1231,7 @@ maintainer publishes and signs from the merged commit.
    `boinc/scripts/patch-wrapper-cpu-limit.py` so the wrapper reports why Podman failed
    ([#2748](https://github.com/tgoodyear/usnewsmap.com/issues/2748)), and
    `boinc/scripts/patch-wrapper-build-retry.py` so it can build with an older Podman
+   and doesn't fail a task over a build that worked or could work
    ([#2675](https://github.com/tgoodyear/usnewsmap.com/issues/2675)). It then
    builds both Mach-O executables and records checksums. The artifact is a BOINC
    code-signing candidate, not an Apple-notarized installer. The checksum file and the

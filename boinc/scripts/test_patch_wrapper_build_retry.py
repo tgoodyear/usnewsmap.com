@@ -120,10 +120,13 @@ int build_image() {
 }
 '''
 
-# What the wrapper has around it. The stand-in prints each command it gets. A build with --retry
-# fails as in Podman 3.4.4 when $OLD is set, and any build fails with $REFUSAL. As in BOINC's
-# library, a failed command returns its output but doesn't print it. On Windows it returns 0
-# ($WINDOWS).
+# What the wrapper has around it. The stand-in prints each build command it gets and the seconds
+# slept. A build with --retry fails as in Podman 3.4.4 when $OLD is set. One without
+# ignore_chown_errors fails when $NO_IDS is set, with that text. The first $FAILURES builds fail with
+# $REFUSAL. $NOISE is printed by a build that works. As in BOINC's library, a failed command returns
+# its output but doesn't print it. On Windows it returns 0 and ends the output with EOM ($WINDOWS).
+# "images -q" isn't printed. It prints the image's id if there is one, or $LISTING instead when set,
+# and fails when $NO_LIST is set.
 HARNESS = r'''
 #include <cstdio>
 #include <cstdlib>
@@ -141,8 +144,15 @@ static void check_exit_request() {}
 static void boinc_get_status(BOINC_STATUS* s) { s->network_suspended = false; }
 static void boinc_waiting_for_network(bool) {}
 static void boinc_report_app_status(double, double, double) {}
-static void boinc_sleep(double) {}
-static bool network_connected() { return true; }
+static int slept = 0;
+static void boinc_sleep(double s) { slept += (int)s; }
+// $NETWORK has a digit for each check, 0 for no connection. The network is there after the last one.
+static size_t network_checks = 0;
+static bool network_connected() {
+    string checks = getenv("NETWORK") ? getenv("NETWORK") : "";
+    size_t i = network_checks++;
+    return i >= checks.size() || checks[i] != '0';
+}
 static bool verbose_std() { return false; }
 static bool verbose_all() { return false; }
 static bool output_has_str(vector<string> &out, const char* s) {
@@ -152,14 +162,29 @@ static bool output_has_str(vector<string> &out, const char* s) {
 static void show_output(vector<string> &out, const char*) {
     for (const string &line: out) fprintf(stderr, "   %s", line.c_str());
 }
+static bool image_there = false;
+static int builds = 0;
 static struct {
     int command(const char* cmd, vector<string> &out, bool) {
-        printf("%s\n", cmd);
         out.clear();
+        if (!strcmp(cmd, "images -q job")) {
+            if (getenv("NO_LIST")) return -1;
+            if (getenv("LISTING")) out.push_back(string(getenv("LISTING")) + "\n");
+            else if (image_there) out.push_back("62fb3ecf4ae7\n");
+            if (getenv("WINDOWS")) out.push_back("EOM");
+            return 0;
+        }
+        printf("%s\n", cmd);
+        builds++;
         string error;
         if (getenv("OLD") && strstr(cmd, "--retry")) error = "Error: unknown flag: --retry";
-        else if (getenv("REFUSAL")) error = getenv("REFUSAL");
-        if (error.empty()) return 0;
+        else if (getenv("NO_IDS") && !strstr(cmd, "ignore_chown_errors")) error = getenv("NO_IDS");
+        else if (getenv("REFUSAL") && builds <= atoi(getenv("FAILURES"))) error = getenv("REFUSAL");
+        if (error.empty()) {
+            image_there = true;
+            if (getenv("NOISE")) out.push_back(string(getenv("NOISE")) + "\n");
+            return 0;
+        }
         out.push_back(error + "\n");
         return getenv("WINDOWS") ? 0 : -1;
     }
@@ -168,10 +193,15 @@ static struct {
 MAIN = r'''
 int main(int, char** argv) {
     docker_type = strcmp(argv[1], "podman") ? DOCKER : PODMAN;
-    return build_image() ? 1 : 0;
+    int code = build_image() ? 1 : 0;
+    printf("slept %d\n", slept);
+    return code;
 }
 '''
 REFUSAL = "Error: writing blob: no space left on device"
+TIMEOUT = "failed to do request: Head https://ghcr.io/v2/: net/http: TLS handshake timeout"
+UNPACK = ("Error: creating build container: unable to copy from source docker://image: writing blob: "
+          "potentially insufficient UIDs or GIDs available in user namespace")
 
 
 class BuildRetry(unittest.TestCase):
@@ -201,7 +231,7 @@ class BuildRetry(unittest.TestCase):
             source = load(name).patch_source(source)
 
     @unittest.skipUnless(shutil.which("g++"), "needs g++")
-    def test_only_an_unknown_retry_flag_is_dropped_and_every_failure_is_reported(self):
+    def test_a_build_that_worked_or_can_work_does_not_fail_the_task(self):
         with tempfile.TemporaryDirectory() as d:
             def build(name, source):
                 cpp = Path(d, f"{name}.cpp")
@@ -213,27 +243,61 @@ class BuildRetry(unittest.TestCase):
 
             def run(binary, runtime="podman", **env):
                 done = subprocess.run([binary, runtime], env=env, capture_output=True, text=True, timeout=20)
-                return done.returncode, [" ".join(c.split()) for c in done.stdout.splitlines()], done.stderr
+                *commands, slept = [" ".join(line.split()) for line in done.stdout.splitlines()]
+                return done.returncode, commands, int(slept.split()[1]), done.stderr
 
             first = 'build "/slot" --retry 0 -t job -f Dockerfile'
             without = 'build "/slot" -t job -f Dockerfile'
+            option = "--storage-opt .ignore_chown_errors=true "
 
-            code, commands, stderr = run(stock, OLD="1")  # the fault
+            # The faults.
+            code, commands, _, stderr = run(stock, OLD="1")
             self.assertEqual((code, commands), (1, [first]))
             self.assertNotIn("unknown flag", stderr)
+            code, _, _, stderr = run(stock, NO_IDS=UNPACK)
+            self.assertEqual(code, 1)
+            self.assertNotIn("insufficient UIDs", stderr)
+            self.assertEqual(run(stock, "docker", REFUSAL=TIMEOUT, FAILURES="1")[0], 1)
 
-            self.assertEqual(run(patched), (0, [first], ""))
-            self.assertEqual(run(patched, "docker"), (0, [without], ""))
+            self.assertEqual(run(patched), (0, [first], 0, ""))
+            self.assertEqual(run(patched, "docker"), (0, [without], 0, ""))
+
+            for noise in (f"Failed, retrying in 2s ... Error: {TIMEOUT}", "unable to copy", "unreachable"):
+                with self.subTest(noise=noise):
+                    self.assertEqual(run(stock, NOISE=noise)[0], 1)
+                    self.assertEqual(run(patched, NOISE=noise), (0, [first], 0, ""))
+            # If the images can't be listed, the text decides, as in the stock wrapper.
+            self.assertEqual(run(patched, NO_LIST="1")[0], 0)
+            self.assertEqual(run(patched, NO_LIST="1", NOISE="Error: x")[0], 1)
+            self.assertEqual(run(patched, LISTING="WARN[0000] a warning")[0], 0)
+            self.assertEqual(run(patched, LISTING="WARN[0000] a warning", NOISE="Error: x")[0], 1)
+
             for env in ({}, {"WINDOWS": "1"}):
                 with self.subTest(env=env):
-                    self.assertEqual(run(patched, OLD="1", **env)[:2], (0, [first, without]))
-                    # The build without the flag can fail too: no third try.
-                    code, commands, stderr = run(patched, OLD="1", REFUSAL=REFUSAL, **env)
-                    self.assertEqual((code, commands), (1, [first, without]))
-                    self.assertIn(REFUSAL, stderr)
-                    # Any other failure isn't tried again.
-                    code, commands, stderr = run(patched, REFUSAL=REFUSAL, **env)
-                    self.assertEqual((code, commands), (1, [first]))
+                    self.assertEqual(run(patched, OLD="1", **env)[:3], (0, [first, without], 0))
+                    self.assertEqual(run(patched, NO_IDS=UNPACK, **env)[:3], (0, [first, option + first], 0))
+                    self.assertEqual(run(patched, OLD="1", NO_IDS=UNPACK, **env)[:3],
+                                     (0, [first, without, option + without], 0))
+                    # Docker has no such option.
+                    self.assertEqual(run(patched, "docker", NO_IDS=UNPACK, **env)[:3], (1, [without] * 4, 210))
+
+                    # Each failed build's output is reported, the ones that are changed at once too.
+                    stderr = run(patched, OLD="1", NO_IDS=UNPACK, **env)[3]
+                    self.assertEqual((stderr.count("unknown flag: --retry"), stderr.count(UNPACK)), (1, 1))
+                    # The network is lost at two failed builds: reported once, and not counted as tries.
+                    copy = "Error: unable to copy from source: no route to host"
+                    code, commands, slept, stderr = run(patched, REFUSAL=copy, FAILURES="2", NETWORK="010", **env)
+                    self.assertEqual((code, commands, slept, stderr.count(copy)), (0, [first] * 3, 20, 1))
+                    # TIMEOUT alone has none of the words that the stock wrapper looks for.
+                    for refusal in (TIMEOUT, "Error: " + TIMEOUT, "Error: unable to copy from source: i/o timeout"):
+                        self.assertEqual(run(patched, REFUSAL=refusal, FAILURES="3", **env)[:3],
+                                         (0, [first] * 4, 210))
+                        code, commands, slept, stderr = run(patched, REFUSAL=refusal, FAILURES="9", **env)
+                        self.assertEqual((code, commands, slept), (1, [first] * 4, 210))
+                        self.assertEqual(stderr.count(refusal), 4)
+                    # The changed command is kept for the later tries.
+                    code, commands, _, stderr = run(patched, OLD="1", REFUSAL=REFUSAL, FAILURES="9", **env)
+                    self.assertEqual((code, commands), (1, [first] + [without] * 4))
                     self.assertIn(REFUSAL, stderr)
 
 
