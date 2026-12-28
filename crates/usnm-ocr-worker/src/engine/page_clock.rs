@@ -81,15 +81,17 @@ impl PageClock {
             };
             seen.running
         };
+        // First: a pause this long can also use up the last seconds of `limit`, and the page still
+        // isn't known to be slow.
+        if let Some(wall) = self.wall {
+            if now.saturating_duration_since(self.started) >= wall {
+                return Err(Over::Wall(wall));
+            }
+        }
         if used >= self.limit {
             return Err(Over::Limit(self.limit));
         }
-        match self.wall {
-            Some(wall) if now.saturating_duration_since(self.started) >= wall => {
-                Err(Over::Wall(wall))
-            }
-            _ => Ok(self.limit - used),
-        }
+        Ok(self.limit - used)
     }
 
     /// `work`'s output, if it ends within the page's time. Dropped when it doesn't.
@@ -173,10 +175,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_page_paused_past_the_outer_limit_ends() {
-        let clock = PageClock::new(LIMIT, Some(WALL));
-        let over = paused(&clock, 600, 10, WALL).await.unwrap_err();
-        assert_eq!(over, Over::Wall(WALL));
-        assert!(!over.to_string().contains("tesseract took over"), "{over}");
+        // Also when the pause's own 5 seconds reach the running-time limit.
+        for before in [10, 1796] {
+            let clock = PageClock::new(LIMIT, Some(WALL));
+            let over = paused(&clock, 2000, before, WALL).await.unwrap_err();
+            assert_eq!(over, Over::Wall(WALL), "{before}");
+            assert!(!over.to_string().contains("tesseract took over"), "{over}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
