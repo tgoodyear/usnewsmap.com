@@ -98,12 +98,13 @@ wrangler() {
     WRANGLER_SEND_METRICS=false npx --yes "$WRANGLER" "$@")
 }
 new=""
-# Leaves a version this run didn't make alone: someone else deployed it in the meantime.
+# Acts only when the live version is the one this run made. Any other may be someone else's.
 put_back() {
   local now
   now=$(live_version) || now=""
   [ "$now" != "$previous" ] || die "$1; version $previous is still live"
-  [ -z "$now" ] || [ "$now" = "$new" ] || die "$1; version $now is live and isn't known to be this run's: $WORKER needs a person"
+  [ -n "$now" ] && [ "$now" = "$new" ] ||
+    die "$1; the live version (${now:-unknown}) isn't known to be this run's: $WORKER needs a person"
   echo "error: $1; putting version $previous back" >&2
   wrangler rollback "$previous" --yes --message "edge/boinc-feed $build failed its check" ||
     die "the rollback to $previous failed too: $WORKER needs a person"

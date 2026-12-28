@@ -45,7 +45,8 @@ esac
 case "$url" in
   */workers/subdomain) printf '%s' '{"result":{"subdomain":"example"}}' ;;
   */scripts/usnm-boinc-feed-test/deployments)
-    if [ -e "$STUB_DIR/deployed" ]; then printf '%s' "$STUB_DEPLOYMENTS" | sed "s/${PREVIOUS}/\${STUB_NEW_VERSION:-${NEW}}/"
+    if [ -e "$STUB_DIR/deployed" ] && [ -n "\${STUB_SPLIT_AFTER:-}" ]; then printf '%s' '{"result":{"deployments":[]}}'
+    elif [ -e "$STUB_DIR/deployed" ]; then printf '%s' "$STUB_DEPLOYMENTS" | sed "s/${PREVIOUS}/\${STUB_NEW_VERSION:-${NEW}}/"
     else printf '%s' "$STUB_DEPLOYMENTS"; fi ;;
   https://usnm-boinc-feed-test.example.workers.dev/feed.json*)
     printf 'HTTP/2 200\\r\\nx-feed-build: %s\\r\\nx-feed-version: %s\\r\\n' "$(cat "$STUB_DIR/live")" "$(cat "$STUB_DIR/version")" > "$headers"
@@ -171,6 +172,7 @@ test("nothing is put back when the old version is still live, or someone else's 
     [{ STUB_NEW_VERSION: PREVIOUS }, /still live/],
     [{ STUB_NEW_VERSION: other }, /needs a person/],
     [{ STUB_NO_ID: "1" }, /needs a person/],
+    [{ STUB_SPLIT_AFTER: "1" }, /unknown.*needs a person/],
   ]) {
     const result = deploy({ env });
     assert.equal(result.status, 1, JSON.stringify(env));
