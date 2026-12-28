@@ -26,11 +26,17 @@ def rows(**parts):
 
 class FailureTests(unittest.TestCase):
     def test_the_journal_gets_the_error_and_not_the_trace(self):
-        stderr = "PHP Fatal error:  Uncaught mysqli_sql_exception: too slow\nStack trace:\n#0 connect('secret')\n"
-        text = collector.failure(subprocess.CalledProcessError(255, ["podman", "exec"], stderr=stderr))
-        self.assertEqual(text, "podman ended with status 255: PHP Fatal error:  "
-                               "Uncaught mysqli_sql_exception: too slow")
-        self.assertIn("no message", collector.failure(subprocess.CalledProcessError(1, ["podman"])))
+        stderr = "PHP Fatal error:  too slow\nStack trace:\n#0 connect('secret')\n"
+        failed = subprocess.CalledProcessError(255, ["podman", "exec"], stderr=stderr)
+        self.assertEqual(collector.failure(failed), "podman ended with status 255: PHP Fatal error:  too slow")
+        failed = subprocess.CalledProcessError(1, ["podman"])
+        self.assertEqual(collector.failure(failed), "podman ended with status 1: no message")
+
+    def test_a_time_out_is_one_line_too(self):
+        late = subprocess.TimeoutExpired(["podman", "exec"], 100, stderr=b"warning\nmore\n")
+        self.assertEqual(collector.failure(late), "podman ran past 100 s: warning")
+        self.assertEqual(collector.failure(subprocess.TimeoutExpired(["podman"], 100)),
+                         "podman ran past 100 s: no message")
 
 
 class EdgesTests(unittest.TestCase):

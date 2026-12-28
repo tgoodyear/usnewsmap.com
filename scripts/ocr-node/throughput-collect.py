@@ -212,8 +212,13 @@ class Window:
 def failure(error):
     """The first line a failed command wrote, for the journal. Not the trace under it, which can
     hold a call's arguments."""
-    lines = (error.stderr or "").strip().splitlines()
-    return f"{error.cmd[0]} ended with status {error.returncode}: {lines[0][:300] if lines else 'no message'}"
+    said = error.stderr or ""
+    if isinstance(said, bytes):  # a time-out keeps what was read so far undecoded
+        said = said.decode(errors="replace")
+    lines = said.strip().splitlines()
+    how = (f"ran past {error.timeout} s" if isinstance(error, subprocess.TimeoutExpired)
+           else f"ended with status {error.returncode}")
+    return f"{error.cmd[0]} {how}: {lines[0][:300] if lines else 'no message'}"
 
 
 def run(command, stdin=None):
@@ -676,5 +681,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except subprocess.CalledProcessError as error:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         sys.exit(failure(error))
