@@ -2,6 +2,7 @@ from datetime import datetime
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import unittest
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,15 @@ APPS = {str(OCR): "usnm_ocr", str(QWEN): "usnm_qwen", "9": "Not An App"}
 
 def rows(**parts):
     return {"active": [], "apps": APPS, "completed": [], "entered": [], "left": [], **parts}
+
+
+class FailureTests(unittest.TestCase):
+    def test_the_journal_gets_the_error_and_not_the_trace(self):
+        stderr = "PHP Fatal error:  Uncaught mysqli_sql_exception: too slow\nStack trace:\n#0 connect('secret')\n"
+        text = collector.failure(subprocess.CalledProcessError(255, ["podman", "exec"], stderr=stderr))
+        self.assertEqual(text, "podman ended with status 255: PHP Fatal error:  "
+                               "Uncaught mysqli_sql_exception: too slow")
+        self.assertIn("no message", collector.failure(subprocess.CalledProcessError(1, ["podman"])))
 
 
 class EdgesTests(unittest.TestCase):

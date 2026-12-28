@@ -39,9 +39,10 @@ HOUR = 3600
 BUCKET_HOURS = 3
 DAYS = 7
 EASTERN = ZoneInfo("America/New_York")
-COMMAND_TIMEOUT = 60
+# Room for the four queries at their own limit, inside the unit's two minutes.
+COMMAND_TIMEOUT = 100
 APP_NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
-# Aggregates by hour only. The session is read-only, each statement is cut off after five seconds,
+# Aggregates by hour only. The session is read-only, each statement is cut off after 20 seconds,
 # and the row limits hold even if the grouping were wrong. Each query is one pass over `result`
 # (some 80,000 rows while db_purge keeps 30 days). The active machines' ids stay on this host:
 # they are counted here and never sent.
@@ -62,15 +63,15 @@ $apps = [];
 $found = $db->do_query("SELECT id, name FROM app");
 while ($row = $found->fetch_row()) $apps[(int)$row[0]] = $row[1];
 $before = $from - 3600;
-$entered = $read("SELECT /*+ MAX_EXECUTION_TIME(5000) */ appid,
+$entered = $read("SELECT /*+ MAX_EXECUTION_TIME(20000) */ appid,
     GREATEST(FLOOR(create_time/3600)*3600, $before), COUNT(*)
   FROM result GROUP BY 1, 2 LIMIT 20000");
-$left = $read("SELECT /*+ MAX_EXECUTION_TIME(5000) */ appid,
+$left = $read("SELECT /*+ MAX_EXECUTION_TIME(20000) */ appid,
     GREATEST(FLOOR(IF(sent_time > 0, sent_time, UNIX_TIMESTAMP(mod_time))/3600)*3600, $before), COUNT(*)
   FROM result WHERE sent_time > 0 OR server_state = 5 GROUP BY 1, 2 LIMIT 20000");
-$completed = $read("SELECT /*+ MAX_EXECUTION_TIME(5000) */ appid, FLOOR(received_time/3600)*3600, COUNT(*)
+$completed = $read("SELECT /*+ MAX_EXECUTION_TIME(20000) */ appid, FLOOR(received_time/3600)*3600, COUNT(*)
   FROM result WHERE outcome = 1 AND received_time >= $from GROUP BY 1, 2 LIMIT 20000");
-$active = $read("SELECT /*+ MAX_EXECUTION_TIME(5000) */ h, userid, hostid FROM (
+$active = $read("SELECT /*+ MAX_EXECUTION_TIME(20000) */ h, userid, hostid FROM (
     SELECT FLOOR(sent_time/3600)*3600 h, userid, hostid FROM result WHERE sent_time >= $from AND hostid > 0
     UNION SELECT FLOOR(received_time/3600)*3600, userid, hostid FROM result
       WHERE received_time >= $from AND hostid > 0) x LIMIT 200000");
@@ -162,6 +163,13 @@ def aggregate(rows, now):
             "generated_utc_offset_minutes": offset_minutes(now), "schema": SCHEMA}
 
 
+def failure(error):
+    """The first line a failed command wrote, for the journal. Not the trace under it, which can
+    hold a call's arguments."""
+    lines = (error.stderr or "").strip().splitlines()
+    return f"{error.cmd[0]} ended with status {error.returncode}: {lines[0][:300] if lines else 'no message'}"
+
+
 def boinc_rows(since):
     output = subprocess.run(
         ["podman", "exec", "--workdir", "/project/usnmocr/html/inc", "usnm-boinc-server",
@@ -202,4 +210,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as error:
+        sys.exit(failure(error))

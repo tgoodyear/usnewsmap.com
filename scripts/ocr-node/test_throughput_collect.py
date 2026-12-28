@@ -537,7 +537,7 @@ class BoincTests(unittest.TestCase):
     def test_the_query_only_reads_aggregates(self):
         upper = collector.PHP.upper()
         self.assertIn("SET SESSION TRANSACTION READ ONLY", upper)
-        self.assertEqual(upper.count("MAX_EXECUTION_TIME(5000)"), 2)
+        self.assertEqual(upper.count("MAX_EXECUTION_TIME(20000)"), 2)
         self.assertEqual(upper.count("LIMIT 20000"), 2)
         for word in ("INSERT ", "UPDATE ", "DELETE ", "DROP ", "XML_DOC", "STDERR_OUT"):
             self.assertNotIn(word, upper)
