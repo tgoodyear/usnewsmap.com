@@ -184,7 +184,7 @@ Offboard every node before turning `USNM_OCR_NODES` off; the provision stops bef
 
 ### Worker publication catch-up
 
-The `ocr-worker-*` release still carries the binary the scan archive and scan-fetch hosts install, and the LAN dashboard. The release job publishes for `main`, or an older commit if nothing since changes either build (`scripts/ci/head-of-main.sh --unless-changed ocr_worker,ocr_dash`, #1074). A release can still be missing: a newer build-changing commit's run failed or was cancelled, and the older commit's run skipped because the newer one would release. To publish current main without the API rollout:
+The `ocr-worker-*` release still carries the binary the scan archive and scan-fetch hosts install, and the LAN dashboard, which [deploys itself](#binary-updates) from it. The release job publishes for `main`, or an older commit if nothing since changes either build (`scripts/ci/head-of-main.sh --unless-changed ocr_worker,ocr_dash`, #1074). A release can still be missing: a newer build-changing commit's run failed or was cancelled, and the older commit's run skipped because the newer one would release. To publish current main without the API rollout:
 
 ```sh
 gh workflow run ci.yml --repo tgoodyear/usnewsmap.com --ref main \
@@ -598,4 +598,14 @@ Don't hand-edit checkpoints or evidence.
 
 ### Binary updates
 
-Build with `cargo build --locked --release -p usnm-ocr-dash --bin usnm-ocrdash`; deploy with infrastructure tooling, keeping rollback and settings. Check `/healthz`, `/api/pipeline.json`, `/api/nodes.json` and the UI (health alone doesn't prove fresh evidence). After a restart it reads the fetcher's files for a few minutes (about six and a half with 1,983 queued manifests): `/readyz` on the LAN listener answers 503 `warming`, the view's `warming` is set and queue totals are partial. Wait for 200 `ready`. The data-flow observer records `local-ocr-warming` for warm-ups under 30 minutes (scan stages unknown, run not failed) and `local-ocr-unavailable` beyond.
+A merge to `main` that changes the dashboard goes live by itself. The `ocr worker release` job of `ci.yml` publishes the binary (`usnm-ocrdash` in the `ocr-worker-*` release), and an updater on the dashboard's host, in the infrastructure repository, looks for a new release every 10 minutes. It installs a release only if:
+
+- its commit is ahead of the live one, and the whole CI run of that commit on `main` succeeded;
+- the binary matches the release's `SHA256SUMS`, and its build attestation names this repository, `ci.yml`, `main` and that commit;
+- the binary differs from the live one in more than the embedded commit, since a release is also made when only the OCR worker changed.
+
+Then it switches to the new version, restarts the service and checks `/healthz`, `/api/pipeline.json`, `/api/view.json` and which binary is running. If a check fails, the previous version comes back and that release is not tried again: fix the problem on `main`, and the next release replaces it. So these are what a change must keep working: the three paths on the public listener, `snapshot` in `pipeline.json`, `generated_at` in `view.json`, and the full commit in the binary (`USNM_GIT_SHA`), which the updater reads without running it. A change to one of them needs the updater changed first.
+
+If CI failed on the commit that changed the dashboard, a later commit that only fixes CI makes no new release. Rerun the failed jobs of the first run once they can pass. The maintainer can pause the updater, roll back or pin a release on the host.
+
+A deploy proves the service answers, not that its evidence is fresh: for a change to a source, look at `/api/nodes.json` and the UI too. To try a change locally, build with `cargo build --locked --release -p usnm-ocr-dash --bin usnm-ocrdash`. After a restart it reads the fetcher's files for a few minutes (about six and a half with 1,983 queued manifests): `/readyz` on the LAN listener answers 503 `warming`, the view's `warming` is set and queue totals are partial. Wait for 200 `ready`. The data-flow observer records `local-ocr-warming` for warm-ups under 30 minutes (scan stages unknown, run not failed) and `local-ocr-unavailable` beyond.
