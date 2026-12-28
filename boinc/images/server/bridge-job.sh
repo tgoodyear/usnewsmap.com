@@ -165,6 +165,10 @@
 #                               result's host id to spool/<id>/, and $SHARE_DIR/gold/trust.json
 #                               (when there) to gold/trust.json. HANDOFF_SPOOLS=<id>=<spool>[,...]
 #                               (up to 100) does a tick's results in one execution (#932).
+#                               The trust list goes up again after the last job's files (#2738); the
+#                               step fails if it can't. With BATCH_NONCE=<32 hex>, a batch whose
+#                               list went up says "trust list current <nonce>" on stderr, also when
+#                               some of its jobs failed: only then may its results be collected.
 #                               A page submitted in an OCR bundle gets its share of the bundle's
 #                               result under the single-page names, or, if it failed there, goes
 #                               back to reserved (to be submitted alone) with a spool/<id>/requeued
@@ -255,6 +259,14 @@ validate_handoff_location() {
   [[ "${HANDOFF_URL:-}" =~ ^https://[a-z0-9]{3,24}\.blob\.core\.windows\.net/boinc-handoff$ ||
     ( "${HANDOFF_URL:-}" = /handoff-state && -d /handoff-state ) ]] ||
     fail "HANDOFF_URL must name the Azure hand-off container or the mounted /handoff-state"
+}
+# The last thing a spool-out does (#2738). Each job's put-spool sends the trust list before the
+# job's files, so a hold recorded after that would not be in the list the job is collected with.
+send_trust() {
+  validate_handoff_location
+  [ -f "$SHARE_DIR/gold/trust.json" ] || { log "no gold/trust.json on the share; none sent"; return 0; }
+  usnm-boinc handoff put-trust --to-url "$HANDOFF_URL" --trust "$SHARE_DIR/gold/trust.json" ||
+    fail "the trust list did not go up after the results; they must not be collected yet"
 }
 # A tick's jobs in one execution (#932): JOB_IDS for submit-remote, HANDOFF_SPOOLS for
 # spool-out. Each job runs this script's single-job path again, so every check is the same.
@@ -414,6 +426,7 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_UNITS:-}" ]; then
 fi
 if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   [ -z "${JOB_ID:-}" ] && [ -z "${HANDOFF_SPOOL:-}" ] || fail "set JOB_ID and HANDOFF_SPOOL, or HANDOFF_SPOOLS, not both"
+  [[ "${BATCH_NONCE:-}" =~ ^([0-9a-f]{32})?$ ]] || fail "BATCH_NONCE must be 32 hex"
   IFS=, read -r -a batch_spools <<< "$HANDOFF_SPOOLS"
   [ "${#batch_spools[@]}" -le 100 ] || fail "HANDOFF_SPOOLS holds at most 100 jobs"
   seen_jobs=""
@@ -434,7 +447,7 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   fi
   spool_one() { # <job id>=<spool>
     log "spool-out ${1%%=*}"
-    JOB_ID=${1%%=*} HANDOFF_SPOOL=${1#*=} HANDOFF_SPOOLS="" "${BASH_SOURCE[0]}"
+    JOB_ID=${1%%=*} HANDOFF_SPOOL=${1#*=} HANDOFF_SPOOLS="" SPOOL_IN_BATCH=1 "${BASH_SOURCE[0]}"
   }
   # SPOOL_PARALLEL lanes, each taking every SPOOL_PARALLEL-th job in turn. A lane prints a job
   # once it is done, so a job whose lane died counts as failed. The jobs' own output goes to
@@ -461,6 +474,10 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
     log "spool-out failed for ${pair%%=*}"
     failed=$((failed + 1))
   done
+  send_trust
+  # The controller collects a batch with a failed job only when it reads this line. The nonce
+  # keeps a job's own output, which can quote a volunteer's, from passing for it.
+  [ -z "${BATCH_NONCE:-}" ] || log "trust list current $BATCH_NONCE"
   [ "$failed" -eq 0 ] || fail "spool-out failed for $failed of ${#batch_spools[@]} jobs"
   exit 0
 fi
@@ -819,6 +836,8 @@ if [ "$step" = spool-out ]; then
   fi
   usnm-boinc handoff put-spool --to-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --spool "$spool" --job "$JOB_ID" \
     ${host_args[@]+"${host_args[@]}"} ${trust_args[@]+"${trust_args[@]}"} ${failed_args[@]+"${failed_args[@]}"}
+  # A batch sends it once, after its last job.
+  [ "${SPOOL_IN_BATCH:-}" = 1 ] || send_trust
   exit 0
 fi
 # share_readable <stamp> <dir>...: makes files a step created since <stamp> readable by the

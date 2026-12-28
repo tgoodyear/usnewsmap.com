@@ -1609,14 +1609,21 @@ class Transport:
             seconds, used = self.timings.clock() - start, self.timings.cpu() - cpu
             self.timings.command(kind, seconds, used, passed, execution_route)
         if not passed:
-            self.retain_failure(label, returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
+            text = done.stderr.decode("utf-8", errors="replace") if isinstance(done.stderr, bytes) else done.stderr or ""
+            # Whether a spool-out with failed jobs still sent the trust list after the others.
+            trust_current = re.findall(r"^(?:.*\s)?trust list current ([0-9a-f]{32})\s*$", text, re.M)
+            try:
+                self.retain_failure(label, returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
+            except FailureReceiptError as failure:
+                failure.trust_current = trust_current
+                raise
             if step_lock_timeout(done.returncode, done.stderr):
                 raise StepLockTimeout(f"{label} failed: the BOINC host's step lock stayed held; "
                                       "nothing ran")
             failure = RuntimeError(f"{label} failed; inspect the execution privately before retrying")
             # Kept off the message, which is logged: the tick reads which jobs a collect failed on.
             # Those lines only, from all of its output: the receipt's tail can start after them.
-            text = done.stderr.decode("utf-8", errors="replace") if isinstance(done.stderr, bytes) else done.stderr or ""
+            failure.trust_current = trust_current
             failure.collect_failed_lines = "\n".join(re.findall(r"collect failed for (?:[0-9a-f]{64}\b|\d+ of \d+ jobs)", text))
             raise failure
         log_job_gate(label, done.stderr)
@@ -2911,10 +2918,12 @@ class Transport:
     def collect_batch(self, pairs, budget_seconds=None):
         """Collect these (job, spool) pairs. `budget_seconds` (both flags on) is collect_budgeted's
         time limit; it returns the pairs tried, all of them otherwise. With both flags off, exactly the per-job flow
-        (spool-out then collect, job by job, stopping at the first failure). Batched, a failed
-        spool-out doesn't stop collection: every job is still collected (one whose spool-out
-        failed then fails in its own collect), and the first failure is raised only after all
-        of them were tried, so one held page never keeps the others unpublished."""
+        (spool-out then collect, job by job, stopping at the first failure). Batched, a job
+        whose spool-out failed doesn't stop collection: every job is still collected (that one
+        then fails in its own collect), and the first failure is raised only after all of them
+        were tried, so one held page never keeps the others unpublished. But a group is collected
+        only if its spool-out sent the trust list after the group's results (#2738): with an older
+        list, a result of a host held since could be published."""
         if not pairs:
             return pairs
         if budget_seconds is not None:
@@ -2932,21 +2941,23 @@ class Transport:
                     raise
             return pairs
         url = self.handoff_url
-        errors = []
+        errors, ready = [], []
         if self.batch_spool_out:
             for group in chunks(pairs):
-                self.spool_out_group(group, errors)
+                if self.spool_out_group(group, errors):
+                    ready += group
         else:
             for job_id, spool in pairs:
                 try:
                     self.step("bridge", "spool-out", JOB_ID=job_id, HANDOFF_SPOOL=spool, HANDOFF_URL=url)
+                    ready.append((job_id, spool))
                 except RuntimeError as error:
                     errors.append(error)
         if self.batch_collect:
-            for group in chunks(pairs):
+            for group in chunks(ready):
                 self.collect_group(group, errors)
         else:
-            for job_id, _ in pairs:
+            for job_id, _ in ready:
                 try:
                     self.step("handoff", "collect", JOB_ID=job_id)
                 except RuntimeError as error:
@@ -2956,11 +2967,16 @@ class Transport:
         return pairs
 
     def spool_out_group(self, group, errors):
+        """Whether the group may be collected: its trust list went up after its results. The step
+        succeeds only then; one that failed says so, with this call's nonce, when only jobs did."""
+        nonce = uuid.uuid4().hex
         try:
-            self.step("bridge", "spool-out",
+            self.step("bridge", "spool-out", BATCH_NONCE=nonce,
                       HANDOFF_SPOOLS=",".join(f"{j}={s}" for j, s in group), HANDOFF_URL=self.handoff_url)
         except RuntimeError as error:
             errors.append(error)
+            return nonce in getattr(error, "trust_current", ())
+        return True
 
     def collect_group(self, group, errors):
         parallel = {"COLLECT_PARALLEL": str(self.collect_parallel)} if self.collect_parallel > 1 else {}
@@ -2982,8 +2998,8 @@ class Transport:
             if tried and time.monotonic() - started >= budget_seconds:
                 break
             tried += group
-            self.spool_out_group(group, errors)
-            self.collect_group(group, errors)
+            if self.spool_out_group(group, errors):
+                self.collect_group(group, errors)
         if errors:
             for error in errors:
                 error.tried = tried

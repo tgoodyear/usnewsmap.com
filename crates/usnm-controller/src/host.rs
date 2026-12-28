@@ -189,6 +189,21 @@ impl std::fmt::Display for NoGiveUp {
 
 impl std::error::Error for NoGiveUp {}
 
+/// A step that ended with a failure, and what it said.
+#[derive(Debug)]
+struct Failed {
+    step: String,
+    stderr: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed", self.step)
+    }
+}
+
+impl std::error::Error for Failed {}
+
 /// What a submit step said of its jobs, above all of those that got no workunit.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct NotSent {
@@ -460,7 +475,10 @@ impl<'a, R: Runner> Host<'a, R> {
             if done.stderr.contains(NO_GIVE_UP) {
                 bail!(NoGiveUp);
             }
-            anyhow::bail!("{target}/{step} failed");
+            bail!(Failed {
+                step: format!("{target}/{step}"),
+                stderr: done.stderr,
+            });
         }
         Ok(done.stdout)
     }
@@ -695,11 +713,25 @@ impl<'a, R: Runner> Host<'a, R> {
         vars
     }
 
-    /// Copies these jobs' results (job, spool) from the BOINC host to the hand-off store.
-    pub async fn spool_out(&self, jobs: &[(String, String)]) -> anyhow::Result<()> {
+    /// Copies these jobs' results (job, spool) from the BOINC host to the hand-off store. Also
+    /// whether they may be collected: only when the trust list went up after them (#2738). The
+    /// step succeeds only then. One that failed says so, with this call's nonce, when only jobs did.
+    pub async fn spool_out(&self, jobs: &[(String, String)]) -> (anyhow::Result<()>, bool) {
+        let nonce = match nonce() {
+            Ok(nonce) => nonce,
+            Err(error) => return (Err(error), false),
+        };
+        let current = format!("trust list current {nonce}");
         let spools: Vec<_> = jobs.iter().map(|(id, at)| format!("{id}={at}")).collect();
-        let vars = [("HANDOFF_SPOOLS", spools.join(","))];
-        self.step("bridge", "spool-out", &vars).await.map(drop)
+        let vars = [("HANDOFF_SPOOLS", spools.join(",")), ("BATCH_NONCE", nonce)];
+        let done = self.step("bridge", "spool-out", &vars).await.map(drop);
+        let fresh = match &done {
+            Ok(()) => true,
+            Err(error) => error
+                .downcast_ref::<Failed>()
+                .is_some_and(|f| f.stderr.lines().any(|l| l.trim_end().ends_with(&current))),
+        };
+        (done, fresh)
     }
 
     /// Imports and publishes these jobs' results, and writes their journals last.

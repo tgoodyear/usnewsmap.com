@@ -421,7 +421,8 @@ pub enum Spooled {
 /// Server side: writes job `id`'s spool files from `spool` to `spool/<id>/`, the canonical
 /// result's host id (when known) to `spool/<id>/host_id`, and `trust` (when given) to
 /// `gold/trust.json`. The trust list goes first: the collector takes any job whose spool files
-/// are there, so a job whose trust list could not be sent must leave none. With the server's
+/// are there, so a job whose trust list could not be sent must leave none. The caller sends it
+/// again with [`put_trust`] after its last job, for a hold recorded meanwhile. With the server's
 /// hand-off `root`, a page submitted in an OCR bundle (#1059) gets its own share of the bundle's result, under the names a single-page unit's
 /// would have; or, if it failed in the bundle, it is requeued.
 pub async fn put_spool(
@@ -557,7 +558,7 @@ const TRUST_UPLOAD_WAIT: Duration = Duration::from_secs(120);
 /// opened for reading, so a list that is mounted read-only works too. It is the uploads' own,
 /// not the `.lock` file of the list's writers: they replace the list whole, and give up at
 /// once when theirs is held.
-async fn put_trust(store: &dyn ObjectStore, path: Option<&Path>) -> anyhow::Result<()> {
+pub async fn put_trust(store: &dyn ObjectStore, path: Option<&Path>) -> anyhow::Result<()> {
     let Some(path) = path else { return Ok(()) };
     let lock_path = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,

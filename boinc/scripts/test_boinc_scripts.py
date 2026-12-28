@@ -3727,6 +3727,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         with open(os.path.join(secrets, "db-runtime"), "w") as f:
             f.write("pw")
         script = ('fail() { echo "error: $*" >&2; exit 1; }\nlog() { echo "$*" >&2; }\nruntime_password() { :; }\n'
+                  'send_trust() { [ ! -f "$SHARE_DIR/gold/trust.json" ] || usnm-boinc handoff put-trust; }\n'
                   'step=spool-out\n  # Reads the spool' + block + "\n")
         env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
                "STUB_WU": wu, "STUB_ROW": "1\tABCD", "PROJ": proj, "SECRETS": secrets, "DB_HOST": "db",
@@ -3839,6 +3840,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         with open(os.path.join(secrets, "db-runtime"), "w") as f:
             f.write("pw")
         script = ('fail() { echo "error: $*" >&2; exit 1; }\nlog() { echo "$*" >&2; }\nruntime_password() { :; }\n'
+                  'send_trust() { [ ! -f "$SHARE_DIR/gold/trust.json" ] || usnm-boinc handoff put-trust; }\n'
                   'step=spool-out\n  # Reads the spool' + block + "\n")
         env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
                "STUB_WU": wu, "PROJ": proj, "SECRETS": secrets, "DB_HOST": "db", "DB_RUNTIME_USER": "u",
@@ -3930,6 +3932,47 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertIn("spool-out failed for 1 of 3 jobs", r.stderr)
         self.assertEqual([c.split()[1:4] for c in self.calls() if c.startswith("single ")],
                          [["spool-out", j, spools[j]] for j in (j1, j2, j3)])
+
+    def trust_bin(self, fails=False):
+        """A share with a trust list, and a usnm-boinc that logs its arguments. Returns the PATH."""
+        gold = os.path.join(self.tmp, "share", "gold")
+        os.makedirs(gold)
+        with open(os.path.join(gold, "trust.json"), "w") as f:
+            f.write("{}")
+        bindir = os.path.join(self.tmp, f"trust-bin-{fails}")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write(f'#!/bin/bash\nprintf "%s\\n" "$*" >> "$STUB_LOG"\nexit {int(fails)}\n')
+        os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
+        return bindir + os.pathsep + self.env["PATH"]
+
+    def test_bridge_spool_out_batch_sends_the_trust_list_after_its_last_job(self):
+        # #2738: a hold recorded between a job's files and its collection has to be in the list.
+        nonce = "c" * 32
+        path = self.trust_bin()
+        body = 'printf "single %s\\n" "$SPOOL_IN_BATCH" >> "$STUB_LOG"\n[ "$JOB_ID" != "$BAD" ] || exit 4\nexit 0\n'
+        for bad, code in (("none", 0), (f"{2:064x}", 1)):
+            with self.subTest(bad=bad):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                _, r = self.spool_batch(body, 3, PATH=path, BATCH_NONCE=nonce, BAD=bad)
+                self.assertEqual(r.returncode, code, r.stderr)
+                calls = [c for c in self.calls() if not c.startswith("stub ")]
+                self.assertEqual(calls[:-1], ["single 1"] * (3 + code))
+                self.assertRegex(calls[-1], r"^handoff put-trust --to-url \S+ --trust \S+/gold/trust\.json$")
+                self.assertRegex(r.stderr, rf"(?m)^usnm-boinc: trust list current {nonce}$")
+
+    def test_bridge_spool_out_batch_fails_without_its_line_when_the_trust_list_does_not_go_up(self):
+        # The jobs' files are all there, as they are after an earlier attempt.
+        _, r = self.spool_batch("exit 0\n", 2, PATH=self.trust_bin(fails=True), BATCH_NONCE="c" * 32)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("must not be collected yet", r.stderr)
+        self.assertNotIn("trust list current", r.stderr)
+
+    def test_bridge_spool_out_batch_refuses_a_bad_nonce(self):
+        _, r = self.spool_batch("echo ran\nexit 0\n", 2, BATCH_NONCE="x")
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn("BATCH_NONCE must be 32 hex", r.stderr)
 
     def spool_batch(self, body, count, **extra):
         """A spool-out batch of `count` jobs whose single-job path is the bash `body`."""

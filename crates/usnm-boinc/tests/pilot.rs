@@ -3228,6 +3228,19 @@ async fn remote_handoff_round_trip_through_the_container() {
     assert_eq!(sent.unwrap(), handoff::Spooled::Files(3));
     let there = container.get("gold/trust.json").await.unwrap().unwrap();
     assert_eq!(serde_json::from_slice::<Trust>(&there).unwrap(), held);
+    // A hold recorded after the job's files went up is in the list sent after them (#2738).
+    let mut later = held.clone();
+    later
+        .hosts
+        .get_mut(&record.job.engine.image)
+        .unwrap()
+        .insert(44);
+    usnm_boinc::atomic(&trust_path, &serde_json::to_vec_pretty(&later).unwrap()).unwrap();
+    handoff::put_trust(container.as_ref(), Some(&trust_path))
+        .await
+        .unwrap();
+    let there = container.get("gold/trust.json").await.unwrap().unwrap();
+    assert_eq!(serde_json::from_slice::<Trust>(&there).unwrap(), later);
     // Uploads leave nothing beside the list, which may be mounted read-only.
     assert_eq!(
         std::fs::read_dir(trust_path.parent().unwrap())

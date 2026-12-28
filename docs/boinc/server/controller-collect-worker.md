@@ -10,7 +10,7 @@ The worker looks for finished pages every 30 seconds (`--poll-secs`), and goes o
 
 1. It takes the tick lock (shared) and its own lock record on the BOINC host, `<plan>-collect`.
 2. It reads the inventory, the journals and the tick's state, and lists the plan's pages that have a result and no published journal. Pages kept back by a held scope, passed over by the plan or already archived are left out, as in the tick. So is a page whose journal does not match the allocation in the tick's state, or whose jobs are not one chain of retries, until the tick or an operator has dealt with it. A reservation of another plan that the tick passed over counts again as soon as that plan holds the message again.
-3. For one group of up to 100 pages after another, it brings the results to the hand-off store and publishes them, with the tick's own two steps (`spool-out` and `collect`).
+3. For one group of up to 100 pages after another, it brings the results to the hand-off store and publishes them, with the tick's own two steps (`spool-out` and `collect`). It publishes a group only when `spool-out` sent the trust list after the group's results. If not, the next hold tries the group again.
 4. After `hold_groups` groups, or after 20 minutes with at least one group done, it begins no other group and gives the locks back.
 
 - **Beside the tick.** The tick has a lock record of its own, so it can refill while the worker collects. On the BOINC host, the steps of both share the hand-off lock, and each has a lock for its own scope, so they overlap. Only the few steps that take the hand-off lock alone, such as renewing claims, wait for the worker's running step.
