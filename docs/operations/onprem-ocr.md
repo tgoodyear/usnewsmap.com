@@ -604,7 +604,7 @@ A merge to `main` that changes the dashboard goes live by itself. The `ocr worke
 - the binary matches the release's `SHA256SUMS`, and its build attestation names this repository, `ci.yml`, `main` and that commit;
 - the binary differs from the live one in more than the embedded commit, since a release is also made when only the OCR worker changed.
 
-Then it switches to the new version, restarts the service and checks `/healthz`, `/api/pipeline.json`, `/api/view.json` and which binary is running. If a check fails, the previous version comes back and that release is not tried again: fix the problem on `main`, and the next release replaces it. So these are what a change must keep working: the three paths on the public listener, `snapshot` in `pipeline.json`, `generated_at` in `view.json`, and `--version` naming the commit. A change to one of them needs the updater changed first.
+Then it switches to the new version, restarts the service and checks `/healthz`, `/api/pipeline.json`, `/api/view.json` and which binary is running. If a check fails, the previous version comes back and that release is not tried again: fix the problem on `main`, and the next release replaces it. So these are what a change must keep working: the three paths on the public listener, `snapshot` in `pipeline.json`, `generated_at` in `view.json`, and the full commit in the binary (`USNM_GIT_SHA`), which the updater reads without running it. A change to one of them needs the updater changed first.
 
 If CI failed on the commit that changed the dashboard, a later commit that only fixes CI makes no new release. Rerun the failed jobs of the first run once they can pass. The maintainer can pause the updater, roll back or pin a release on the host.
 
