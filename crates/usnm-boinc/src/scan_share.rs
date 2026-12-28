@@ -106,9 +106,9 @@ pub(crate) fn staged_paths(scans: &Path, job: &Job) -> anyhow::Result<[PathBuf; 
 
 /// Puts a reference to the staged scan in `job`'s folder `dir`, when sharing is on and the job
 /// can share. False means the caller copies the page. Of the staged file only the size is looked
-/// at, since submit checks its bytes. With no staged file the reference names the original in the
-/// kept store. The kept copy is read and checked: it stands in for the
-/// job's own copy from here on.
+/// at, since submit checks its bytes, and the kept copy is read and checked: it stands in for the
+/// job's own copy from here on. With no staged file the reference names the original in the kept
+/// store. Of that one, too, only the size is looked at: submit reads and checks all of it.
 pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool> {
     if !scans.share {
         return Ok(false);
@@ -576,8 +576,25 @@ mod tests {
         f.scans.staged = Some(f.scans.kept[0].join("keep"));
         assert!(!f.refer());
         f.scans.staged = None;
-        std::fs::write(&f.kept, vec![9; scan(1).len()]).unwrap();
+        std::fs::write(&f.kept, vec![9; scan(1).len() + 1]).unwrap();
         assert!(!f.refer());
+        // One of the right size is not read by the pull. Submit refuses it, and the next pull
+        // does not refer to it again.
+        std::fs::write(&f.kept, vec![9; scan(1).len()]).unwrap();
+        assert!(f.refer());
+        assert!(f.open().is_err());
+        assert!(!f.refer());
+        std::fs::remove_file(f.dir.join(REFERENCE)).unwrap();
+        // With the scan's bytes under its other name, submit takes those.
+        let other = f.kept.with_extension("jpg");
+        assert_ne!(other, f.kept);
+        std::fs::write(&other, scan(1)).unwrap();
+        assert!(f.refer());
+        assert_eq!(f.open().unwrap().bytes, scan(1));
+        assert!(f.dir.join("page").exists());
+        std::fs::remove_file(f.dir.join("page")).unwrap();
+        std::fs::remove_file(f.dir.join(REFERENCE)).unwrap();
+        std::fs::remove_file(&other).unwrap();
         std::fs::write(&f.kept, scan(1)).unwrap();
         assert!(f.refer());
         std::fs::remove_file(f.dir.join(REFERENCE)).unwrap();

@@ -128,17 +128,30 @@ pub(crate) fn holds(job: &boinc::Job, roots: &[PathBuf], tree: &Path, staged: &P
     find(job, roots).is_ok_and(|(path, _)| own(&path).unwrap_or(false))
 }
 
-/// The job's original scan, for a job that reads it in place (#2653): read and checked as
-/// [`kept_scan`] does, by the name that no link is part of. It has to be inside one of `roots`
-/// and outside the staging tree. A Penn State page is not read in place: its file can change
-/// under the same name.
+/// The job's original scan, for a job that reads it in place (#2653): the first kept file of the
+/// scan's size, by the name that no link is part of. It has to be inside one of `roots` and
+/// outside the staging tree. A Penn State page is not read in place: its file can change under
+/// the same name.
+///
+/// The bytes are not read here. Submit reads the whole file and checks its sha256 before anything
+/// is made of it, and turns to [`kept_scan`] when they are not the scan's.
 pub(crate) fn original(
     job: &boinc::Job,
     roots: &[PathBuf],
     tree: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
     ensure!(!job.message.batch.starts_with("psu_"), "a Penn State page");
-    let path = find(job, roots)?.0.canonicalize()?;
+    let relative = relative(job)?;
+    let of_size = |path: &PathBuf| {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == job.scan.bytes)
+    };
+    let path = roots
+        .iter()
+        .flat_map(|root| SETS.map(|set| root.join(set).join(&relative)))
+        .flat_map(|path| EXTENSIONS.map(|extension| path.with_extension(extension)))
+        .find(of_size)
+        .context("the kept-scans store holds no file of the scan's size")?
+        .canonicalize()?;
     let inside = |root: &Path| root.canonicalize().is_ok_and(|root| path.starts_with(root));
     ensure!(
         roots.iter().any(|root| inside(root)) && !tree.is_some_and(inside),
