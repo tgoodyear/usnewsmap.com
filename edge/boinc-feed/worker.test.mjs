@@ -234,15 +234,15 @@ test("what's next gives the fetch queue's figures and the pages-left arithmetic 
   const v = view();
   const s = card(buildFeed(pipeline(), v, NOW), "What's next");
   const f = figures(s);
-  assert.equal(f["Pages still to fetch"].value, v.fetch.queue_summary.pages_left);
+  assert.equal(f["Pages on our download list"].value, v.fetch.queue_summary.pages_left);
   // The fixture's short queue: queued 3 quality manifests, 1 ocr, the fetching and cooling ones.
   const left = (m) => m.pages - m.fetched;
   const by = (kind) =>
     v.fetch.queue.filter((m) => ["queued", "fetching", "cooling"].includes(m.state) && m.kind === kind).reduce((n, m) => n + left(m), 0);
-  assert.equal(f["Pages still to fetch for our OCR"].value, by("ocr"));
-  assert.equal(f["Pages still to fetch for the quality checks"].value, by("quality"));
+  assert.equal(f["Pages on our download list for our OCR"].value, by("ocr"));
+  assert.equal(f["Pages on our download list for the quality checks"].value, by("quality"));
   assert.ok(by("ocr") > 0 && by("quality") > 0);
-  assert.equal(f["Days to fetch the rest at the last day's pace"].value, Math.ceil(v.fetch.queue_summary.pages_left / v.fetch.last_day.pages));
+  assert.equal(f["Days to fetch the list at the last day's pace"].value, Math.ceil(v.fetch.queue_summary.pages_left / v.fetch.last_day.pages));
   assert.equal(s.updated, Math.floor(Date.parse(v.generated_at) / 1000));
 });
 
@@ -321,7 +321,7 @@ test("a missing pipeline snapshot leaves the stage figures unknown and keeps the
     assert.equal(card(doc, "Jobs in flight").updated, undefined, "no observation time to claim");
     assert.equal(figures(card(doc, "What's been done"))["Pages searchable with our OCR"].value, null);
     assert.equal(figures(card(doc, "What's been done"))["Page scans fetched so far"].value, 500000);
-    assert.equal(figures(card(doc, "What's next"))["Pages still to fetch"].value, 610000);
+    assert.equal(figures(card(doc, "What's next"))["Pages on our download list"].value, 610000);
     assert.ok(card(doc, "Throughput").series.length === 2);
   }
 });
@@ -414,19 +414,19 @@ test("the queue's figures need a configured queue without an error", () => {
   const v = view();
   delete v.fetch.queue;
   const f = figures(card(buildFeed(pipeline(), v, NOW), "What's next"));
-  assert.equal(f["Pages still to fetch"].value, 610000, "the total does not need the list");
-  assert.equal(f["Pages still to fetch for our OCR"].value, null);
-  assert.equal(f["Pages still to fetch for the quality checks"].value, null);
+  assert.equal(f["Pages on our download list"].value, 610000, "the total does not need the list");
+  assert.equal(f["Pages on our download list for our OCR"].value, null);
+  assert.equal(f["Pages on our download list for the quality checks"].value, null);
   v.fetch.queue = [{ state: "queued", kind: "ocr", pages: "many", fetched: 0 }];
-  assert.equal(figures(card(buildFeed(pipeline(), v, NOW), "What's next"))["Pages still to fetch for our OCR"].value, null);
+  assert.equal(figures(card(buildFeed(pipeline(), v, NOW), "What's next"))["Pages on our download list for our OCR"].value, null);
 });
 
 test("no pace, no days: a last day without fetches gives no estimate", () => {
   const v = view();
   v.fetch.last_day.pages = 0;
   const f = figures(card(buildFeed(pipeline(), v, NOW), "What's next"));
-  assert.equal(f["Days to fetch the rest at the last day's pace"].value, null);
-  assert.equal(f["Pages still to fetch"].value, 610000);
+  assert.equal(f["Days to fetch the list at the last day's pace"].value, null);
+  assert.equal(f["Pages on our download list"].value, 610000);
   assert.equal(figures(card(buildFeed(pipeline(), v, NOW), "Throughput"))["Scans fetched"].value, 0, "a real 0 stays 0");
 });
 
