@@ -128,7 +128,8 @@ def main():
         task.send(CONTROL, "<resume/>")
         check(task.wait(lambda: "Up" in container() and "paused" not in container().lower(), 30), "resume unpauses it")
     if a.restart and not task.exited():
-        done = lambda: any(p.stat().st_size for p in task.dir.glob("*texts*"))
+        # The worker writes its checkpoint after each page; the output files come only at the end.
+        done = (task.dir / "ocr_checkpoint.json").exists
         check(task.wait(lambda: task.exited() or done(), a.timeout_secs) and not task.exited(), "a page was done before the restart")
         task.send(CONTROL, "<quit/>")
         check(task.wait(task.exited, 60), "the wrapper quits when asked")
