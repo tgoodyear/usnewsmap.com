@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 jobs:
-  # Every run deploys the newest main commit whose ci passed, chosen once the run has its turn. So
-  # it doesn't matter which run waits for the one before it, or takes another's place in the queue.
+  # Every run deploys the newest commit still on main whose ci passed, chosen once the run has its
+  # turn. Waiting runs keep their place, so a forced run isn't dropped for a later one.
   deploy:
     if: >-
       github.ref == 'refs/heads/main' &&
@@ -34,6 +34,7 @@ jobs:
     concurrency:
       group: boinc-feed-prod
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       actions: read
@@ -45,17 +46,22 @@ jobs:
         name: Find the newest main commit whose ci passed
         env:
           GH_TOKEN: ${{ github.token }}
-          TRIGGER: ${{ github.event.workflow_run.head_sha }}
+          TRIGGER: ${{ github.event.workflow_run.run_number }}
         run: |
-          # The list can lag behind the ci run that started this one: wait until it is there.
+          # The list can lag behind the ci run that started this one: wait until that run or a
+          # later one is there. A commit that a force push took off main is passed over.
           for attempt in 1 2 3 4 5 6; do
             passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=50" \
-              --jq '.workflow_runs[].head_sha')
-            if [ -n "$passed" ] && { [ -z "$TRIGGER" ] || grep -qx "$TRIGGER" <<< "$passed"; }; then
-              sha=$(head -n 1 <<< "$passed")
-              [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit"; exit 1; }
-              echo "sha=$sha" >> "$GITHUB_OUTPUT"
-              exit 0
+              --jq '.workflow_runs[] | "\(.run_number) \(.head_sha)"')
+            newest=$(sort -rn <<< "$passed" | sed -n '1s/ .*//p')
+            if [ -n "$newest" ] && [ "$newest" -ge "${TRIGGER:-0}" ]; then
+              while read -r _ sha; do
+                [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit"; exit 1; }
+                place=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...main" --jq .status)
+                case "$place" in ahead | identical) echo "sha=$sha" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
+              done < <(sort -rn <<< "$passed")
+              echo "::error::no listed commit is still on main"
+              exit 1
             fi
             sleep "$((attempt * 5))"
           done

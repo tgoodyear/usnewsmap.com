@@ -927,6 +927,15 @@ test("the default export is a module Worker with only a fetch handler", async (t
   assert.equal(tagged.status, 404);
   assert.equal(tagged.headers.get("x-feed-build"), "abc123");
   assert.equal(tagged.headers.get("x-feed-version"), "1-2");
+  const asked = globalThis.fetch.mock.callCount();
+  const feed = () => new Request("https://feed.example.workers.dev/feed.json");
+  await worker.fetch(feed(), { VERSION: { id: "1-2" } });
+  const once = globalThis.fetch.mock.callCount();
+  assert.ok(once > asked, "a new version starts with nothing remembered");
+  await worker.fetch(feed(), { VERSION: { id: "1-2" } });
+  assert.equal(globalThis.fetch.mock.callCount(), once, "the same version remembers the failure");
+  await worker.fetch(feed(), { VERSION: { id: "1-3" } });
+  assert.ok(globalThis.fetch.mock.callCount() > once, "the next version doesn't");
   delete globalThis.caches;
 });
 

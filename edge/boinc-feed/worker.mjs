@@ -565,12 +565,17 @@ export function createHandler({
 }
 
 let handler;
+let handlerVersion;
 
 export default {
   // x-feed-build is the tag deploy.sh gave this version, and x-feed-version the version's own ID.
   async fetch(request, env) {
     const { id, tag } = env?.VERSION ?? {};
-    handler ??= createHandler({ fetchImpl: fetch, cache: caches.default, version: id });
+    // An isolate can outlive a deploy that changes only the version: start again with an empty memo.
+    if (!handler || handlerVersion !== id) {
+      handler = createHandler({ fetchImpl: fetch, cache: caches.default, version: id });
+      handlerVersion = id;
+    }
     const answered = await handler(request);
     const response = new Response(answered.body, answered);
     if (tag) response.headers.set("x-feed-build", tag);

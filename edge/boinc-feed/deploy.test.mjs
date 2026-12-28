@@ -60,7 +60,9 @@ echo "token=$CLOUDFLARE_API_TOKEN account=$CLOUDFLARE_ACCOUNT_ID cwd=$(basename 
 case "$3" in
   deploy) [ -z "\${STUB_DEPLOY_FAIL:-}" ] || exit 3
     : > "$STUB_DIR/deployed"
-    [ -n "\${STUB_NEVER_SHOWS:-}" ] || { printf '%s' "$5" > "$STUB_DIR/live"; printf '%s' "${NEW}" > "$STUB_DIR/version"; } ;;
+    [ -n "\${STUB_NO_ID:-}" ] || printf '{"type":"wrangler-session"}\\n{"type":"deploy","version_id":"%s"}\\n' "${NEW}" > "$WRANGLER_OUTPUT_FILE_PATH"
+    [ -n "\${STUB_NEVER_SHOWS:-}" ] || { printf '%s' "$5" > "$STUB_DIR/live"; printf '%s' "${NEW}" > "$STUB_DIR/version"; }
+    [ -z "\${STUB_FAIL_AFTER:-}" ] || exit 5 ;;
   rollback) [ -z "\${STUB_ROLLBACK_FAIL:-}" ] || exit 4 ;;
 esac
 `,
@@ -77,7 +79,7 @@ function git(cwd, ...args) {
 
 // live: the build the feed serves before the deploy ("tree" for this tree's own). actions: run as
 // GitHub Actions does.
-function deploy({ args = [], live = "", env = {}, actions = false, dirty = false } = {}) {
+function deploy({ args = [], live = "", version = PREVIOUS, env = {}, actions = false, dirty = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "feed-deploy-test-"));
   try {
     const repo = join(dir, "repo");
@@ -94,7 +96,7 @@ function deploy({ args = [], live = "", env = {}, actions = false, dirty = false
     git(repo, "commit", "-q", "-m", "x");
     const build = git(repo, "rev-parse", "HEAD:edge/boinc-feed").slice(0, 12);
     writeFileSync(join(dir, "live"), live === "tree" ? build : live);
-    writeFileSync(join(dir, "version"), PREVIOUS);
+    writeFileSync(join(dir, "version"), version);
     if (dirty) writeFileSync(join(repo, "edge/boinc-feed/new.mjs"), "");
     const result = spawnSync("bash", [join(repo, "edge/boinc-feed/deploy.sh"), ...args], {
       cwd: dir,
@@ -148,8 +150,7 @@ test("a version that never shows, or serves no usable document, is rolled back",
     { STUB_BODY: '{"schema":1,"sections":[null]}' },
     { STUB_BODY: '{"schema":1,"sections":[{"title":" "}]}' },
     { STUB_BODY: `{"schema":1,"sections":[{"title":"${"x".repeat(81)}"}]}` },
-    { STUB_NEW_VERSION: PREVIOUS },
-    { STUB_DEPLOY_FAIL: "1" },
+    { STUB_FAIL_AFTER: "1" },
   ]) {
     const result = deploy({ env });
     assert.equal(result.status, 1, JSON.stringify(env));
@@ -157,6 +158,25 @@ test("a version that never shows, or serves no usable document, is rolled back",
     assert.match(result.stderr, /was rolled back/);
   }
   assert.match(deploy({ env: { STUB_STATUS: "502", STUB_ROLLBACK_FAIL: "1" } }).stderr, /needs a person/);
+});
+
+test("the tree's build answering from a version that isn't the live one is not proof", () => {
+  assert.equal(deploy({ live: "tree", version: NEW }).deployed, true);
+});
+
+test("nothing is put back when the old version is still live, or someone else's is", () => {
+  const other = "77777777-2222-3333-4444-555555555555";
+  for (const [env, reason] of [
+    [{ STUB_DEPLOY_FAIL: "1" }, /still live/],
+    [{ STUB_NEW_VERSION: PREVIOUS }, /still live/],
+    [{ STUB_NEW_VERSION: other }, /needs a person/],
+    [{ STUB_NO_ID: "1" }, /needs a person/],
+  ]) {
+    const result = deploy({ env });
+    assert.equal(result.status, 1, JSON.stringify(env));
+    assert.equal(result.rolledBack, false, JSON.stringify(env));
+    assert.match(result.stderr, reason);
+  }
 });
 
 test("a forced deploy of the same files waits for the new version, not the old one's answer", () => {

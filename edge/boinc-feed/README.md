@@ -44,14 +44,14 @@ The project site fetches the feed about once a minute for each data center. The 
 
 ## Deploy
 
-The [`boinc-feed-deploy`](../../.github/workflows/boinc-feed-deploy.yml) workflow deploys the Worker after `ci` passes for a push to `main`. Each run takes the newest commit of `main` whose `ci` passed. It runs the tests, then [`deploy.sh`](deploy.sh), which:
+The [`boinc-feed-deploy`](../../.github/workflows/boinc-feed-deploy.yml) workflow deploys the Worker after `ci` passes for a push to `main`. Each run takes the newest commit still on `main` whose `ci` passed. It runs the tests, then [`deploy.sh`](deploy.sh), which:
 
-1. compares the git tree of this directory with the `x-feed-build` header of the live feed, and stops if they match;
+1. compares the git tree of this directory with the `x-feed-build` header of the live feed, and stops if they match and the version that answered is the one serving all requests;
 2. deploys with Wrangler, tagging the version with the start of the tree hash;
 3. waits up to ten minutes for the feed to answer from the new version (the `x-feed-version` header) with a document that has titled cards;
-4. puts the previous version back and fails if it doesn't.
+4. puts the previous version back and fails if it doesn't. It leaves the Worker alone and asks for a person if a version it didn't make is live by then.
 
-To deploy again without a change, run the workflow by hand with `force`. To run the script by hand, sign in with `az` as an account that can read the vault's secrets, and use Node 22 or later. To return to an older version, revert the change on `main`.
+To deploy again without a change, run the workflow by hand with `force`. To run the script by hand, sign in with `az` as an account that can read the vault's secrets, and use Node 22 or later. Check first that the workflow isn't running, because only its own runs wait for each other. To return to an older version, revert the change on `main`.
 
 `wrangler.jsonc` enables the `workers.dev` name and binds the version's own metadata, which the headers need. The script needs a live version to return to, so a Worker with a new name must first be deployed by hand with `npx wrangler deploy`.
 

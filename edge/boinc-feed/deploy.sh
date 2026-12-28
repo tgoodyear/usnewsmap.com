@@ -75,41 +75,57 @@ usable() {
     < "$scratch/body" 2> /dev/null
 }
 
-probe "$FEED"
-if [ "$served" = "$build" ] && ! $FORCE; then
-  echo "$WORKER already runs edge/boinc-feed $build"
-  exit 0
-fi
-echo "deploying edge/boinc-feed $build (live: ${served:-untagged})"
-
-# The version to put back: the one serving all requests now. Without one there is nothing to
-# compare with or return to, so stop before changing anything.
+# The ID of the version serving all requests now; empty when there is no single one.
 live_version() {
   api "scripts/$WORKER/deployments" | node -e '
     const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
     const v = d.result?.deployments?.[0]?.versions ?? [];
     console.log(v.length === 1 && v[0].percentage === 100 ? v[0].version_id : "")'
 }
+# The version to put back. Without one there is nothing to compare with or return to, so stop
+# before changing anything. An answer from any other version says nothing about what is live.
 previous=$(live_version)
 [[ $previous =~ ^[0-9a-f-]{36}$ ]] || die "$WORKER has no single live version to return to"
+probe "$FEED"
+if [ "$served" = "$build" ] && [ "$version" = "$previous" ] && ! $FORCE; then
+  echo "$WORKER already runs edge/boinc-feed $build"
+  exit 0
+fi
+echo "deploying edge/boinc-feed $build (live: ${served:-untagged})"
 
 wrangler() {
   (cd edge/boinc-feed && CLOUDFLARE_ACCOUNT_ID="$ACCOUNT" CLOUDFLARE_API_TOKEN="$TOKEN" \
     WRANGLER_SEND_METRICS=false npx --yes "$WRANGLER" "$@")
 }
+new=""
+# Leaves a version this run didn't make alone: someone else deployed it in the meantime.
 put_back() {
+  local now
+  now=$(live_version) || now=""
+  [ "$now" != "$previous" ] || die "$1; version $previous is still live"
+  [ -z "$now" ] || [ "$now" = "$new" ] || die "$1; version $now is live and isn't known to be this run's: $WORKER needs a person"
   echo "error: $1; putting version $previous back" >&2
   wrangler rollback "$previous" --yes --message "edge/boinc-feed $build failed its check" ||
     die "the rollback to $previous failed too: $WORKER needs a person"
   die "edge/boinc-feed $build was rolled back"
 }
-wrangler deploy --tag "$build" --message "edge/boinc-feed $tree" || put_back "the deploy failed"
+# Wrangler writes what it did to this file, one JSON object a line; the deploy's has the version ID.
+deployed=0
+WRANGLER_OUTPUT_FILE_PATH="$scratch/wrangler.ndjson" \
+  wrangler deploy --tag "$build" --message "edge/boinc-feed $tree" || deployed=$?
+if [ -s "$scratch/wrangler.ndjson" ]; then
+  new=$(node -e '
+    const lines = require("fs").readFileSync(0, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    console.log(lines.find((l) => l.type === "deploy")?.version_id ?? "")' < "$scratch/wrangler.ndjson")
+fi
+[ "$deployed" = 0 ] || put_back "the deploy failed"
+[[ $new =~ ^[0-9a-f-]{36}$ ]] || put_back "Wrangler gave no version ID"
 for _ in 1 2 3 4 5 6; do
-  new=$(live_version) || new=""
-  [ -z "$new" ] || [ "$new" = "$previous" ] || break
+  now=$(live_version) || now=""
+  [ "$now" != "$new" ] || break
   sleep 5
 done
-[[ $new =~ ^[0-9a-f-]{36}$ && $new != "$previous" ]] || put_back "the new version is not the live one"
+[ "$now" = "$new" ] || put_back "the new version is not the live one"
 
 # A new version can take minutes to reach every request. FEED_DEPLOY_WAIT_SECONDS shortens the
 # wait for deploy.test.mjs.
