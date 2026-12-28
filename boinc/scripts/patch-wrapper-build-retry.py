@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Let docker_wrapper build its image with a Podman that has no `build --retry` (#2675).
+"""Keep docker_wrapper from failing a task over an image build that worked or could work (#2675).
 
-The stock wrapper always runs `podman build --retry 0`. Podman 3.4.4, which Ubuntu 22.04 ships,
-answers "unknown flag: --retry", and the task fails before it reads a page. With this patch the
-wrapper builds again without the flag. Podman then uses its own default for retries.
+What the stock wrapper does, and what it does with this patch:
 
-The stock wrapper also drops what Podman or Docker printed when the build fails. The patched one
-reports it.
+- It always runs `podman build --retry 0`. Podman 3.4.4, which Ubuntu 22.04 ships, answers
+  "unknown flag: --retry". The patched wrapper then builds without the flag.
+- It fails the task when the output holds "Error", "unable to copy" or "unreachable", even if the
+  image was built after a download was retried. The patched wrapper goes by whether the image is
+  there.
+- It gives up at the first failure, such as a timeout at the registry. The patched wrapper tries
+  three more times, after 30, 60 and 120 seconds.
+- Podman can't unpack an image that has files of several owners for a user without subordinate user
+  ids. The patched wrapper then builds with Podman's `ignore_chown_errors`, which gives all files to
+  that user. The worker runs as the container's root, which is that user either way.
+- It drops what Podman or Docker printed. The patched wrapper reports it for every failed build.
 
 Applied to the Linux build (boinc/images/base/Containerfile) and the Mac build
 (build-mac-wrapper.sh).
@@ -15,26 +22,87 @@ import argparse
 from pathlib import Path
 
 REPLACEMENTS = (
+    ('int build_image() {\n',
+     '// After a failed build: wait, then return true if it should be tried again.\n'
+     '//\n'
+     'static bool wait_to_build_again(int &failures) {\n'
+     '    static const int waits[] = {30, 60, 120};\n'
+     '    if (failures == 3) return false;\n'
+     '    int seconds = waits[failures++];\n'
+     '    fprintf(stderr, "building again in %d seconds\\n", seconds);\n'
+     '    for (int i=0; i<seconds; i++) {\n'
+     '        check_exit_request();\n'
+     '        boinc_sleep(1);\n'
+     '    }\n'
+     '    return true;\n'
+     '}\n\n'
+     'int build_image() {\n'),
     ('    bool test_host_unreachable = false;\n',
+     '    int failures = 0;\n'
      '    bool no_retry_flag = false;\n'
      '        // set when Podman is too old for "build --retry"\n'
+     '    bool one_owner = false;\n'
+     '        // set when this user has no subordinate ids for the owners of the files\n'
      '    bool test_host_unreachable = false;\n'),
     ('        retval = docker_conn.command(cmd, out, verbose_std());\n'
-     '        if (\n',
+     '        if (\n'
+     '            output_has_str(out, "unable to copy")   // podman\n'
+     '            || output_has_str(out, "unreachable")   // docker?\n'
+     '        ) {\n',
      '        retval = docker_conn.command(cmd, out, verbose_std());\n'
-     '        if (!no_retry_flag && output_has_str(out, "unknown flag: --retry")) {\n'
+     '        // The output of a build that worked can hold the error of a download that was\n'
+     '        // retried, and on Windows retval is 0 for a failed build too.\n'
+     '        bool built = false;\n'
+     '        if (!retval && image_exists(built)) built = false;\n'
+     '        bool change = false;\n'
+     '        if (!built && !no_retry_flag && output_has_str(out, "unknown flag: --retry")) {\n'
      '            fprintf(stderr, "this Podman has no build --retry; building without it\\n");\n'
-     '            no_retry_flag = true;\n'
+     '            no_retry_flag = change = true;\n'
+     '        }\n'
+     '        if (!built && !one_owner && docker_type == PODMAN\n'
+     '            && output_has_str(out, "insufficient UIDs or GIDs")\n'
+     '        ) {\n'
+     '            fprintf(stderr, "this user has too few subordinate ids (/etc/subuid, /etc/subgid);"\n'
+     '                " building with one owner for all files\\n");\n'
+     '            one_owner = change = true;\n'
+     '        }\n'
+     '        if (change) {\n'
      '            snprintf(cmd, sizeof(cmd),\n'
-     '                "build \\"%s\\" -t %s -f %s %s",\n'
-     '                escaped_cwd, image_name, dockerfile, config.build_args.c_str()\n'
+     '                "%sbuild \\"%s\\" %s -t %s -f %s %s",\n'
+     '                one_owner?"--storage-opt .ignore_chown_errors=true ":"",\n'
+     '                escaped_cwd,\n'
+     '                docker_type == PODMAN && !no_retry_flag?"--retry 0":"",\n'
+     '                image_name, dockerfile, config.build_args.c_str()\n'
      '            );\n'
      '            continue;\n'
      '        }\n'
-     '        if (\n'),
-    ('            fprintf(stderr, "build command failed: %d\\n", retval);\n',
+     '        if (!built && (\n'
+     '            output_has_str(out, "unable to copy")   // podman\n'
+     '            || output_has_str(out, "unreachable")   // docker?\n'
+     '        )) {\n'),
+    ('                    fprintf(stderr, "... but test server is reachable; quitting\\n");\n'
+     '                }\n'
+     '                return -1;\n',
+     '                    fprintf(stderr, "... but test server is reachable\\n");\n'
+     '                }\n'
+     '                show_output(out, "build");\n'
+     '                if (wait_to_build_again(failures)) continue;\n'
+     '                return -1;\n'),
+    ('            fprintf(stderr, "build command failed: %d\\n", retval);\n'
+     '            return -1;\n'
+     '        }\n'
+     '        if (output_has_str(out, "Error")) {\n'
+     '            show_output(out, "build");\n'
+     '            return -1;\n',
      '            fprintf(stderr, "build command failed: %d\\n", retval);\n'
-     '            show_output(out, "build");\n'),
+     '            show_output(out, "build");\n'
+     '            if (wait_to_build_again(failures)) continue;\n'
+     '            return -1;\n'
+     '        }\n'
+     '        if (!built && output_has_str(out, "Error")) {\n'
+     '            show_output(out, "build");\n'
+     '            if (wait_to_build_again(failures)) continue;\n'
+     '            return -1;\n'),
 )
 
 
