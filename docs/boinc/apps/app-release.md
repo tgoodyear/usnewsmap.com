@@ -1218,9 +1218,11 @@ maintainer publishes and signs from the merged commit.
    applies `boinc/scripts/patch-mac-wrapper.py` to fix the `Run_Podman` `--format` pipe
    quoting bug in `samples/docker_wrapper/docker_wrapper.cpp` (`get_container_state`),
    `boinc/scripts/patch-wrapper-temporary-exit.py` so a task short of memory can be
-   retried later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)), and
+   retried later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)),
    `boinc/scripts/patch-wrapper-cpu-limit.py` so the wrapper reports why Podman failed
-   ([#2748](https://github.com/tgoodyear/usnewsmap.com/issues/2748)). It then
+   ([#2748](https://github.com/tgoodyear/usnewsmap.com/issues/2748)), and
+   `boinc/scripts/patch-wrapper-build-retry.py` so it can build with an older Podman
+   ([#2675](https://github.com/tgoodyear/usnewsmap.com/issues/2675)). It then
    builds both Mach-O executables and records checksums. The artifact is a BOINC
    code-signing candidate, not an Apple-notarized installer. The checksum file and the
    source-pin file check integrity and consistency; use artifacts from a trusted, reviewed
@@ -1261,7 +1263,7 @@ The repository has no build for the `aarch64-unknown-linux-gnu` and `windows_x86
 wrappers. Build them from the BOINC commit pinned by the server Containerfile, after
 patching the source with `python3 boinc/scripts/patch-wrapper-temporary-exit.py --source
 samples/docker_wrapper/docker_wrapper.cpp` and then the same command with
-`patch-wrapper-cpu-limit.py`. The release script refuses a wrapper without the first
+`patch-wrapper-cpu-limit.py` and `patch-wrapper-build-retry.py`. The release script refuses a wrapper without the first
 patch on every platform, because a stock one can lose a task that asks to be retried
 later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)).
 
