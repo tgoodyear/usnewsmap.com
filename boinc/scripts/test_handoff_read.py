@@ -502,7 +502,8 @@ class HelperTests(unittest.TestCase):
 
     def test_object_limit_follows_the_journal_cap(self):
         self.assertEqual(read.object_limit(), read.MAX_OBJECT)
-        for journals, parts in ((1, 1), (10000, 1), (10001, 2), (100000, 10), (150000, 15)):
+        step, most = read.MAX_JOBS, read.MAX_JOURNALS_CEILING
+        for journals, parts in ((1, 1), (step, 1), (step + 1, 2), (10 * step, 10), (most, most // step)):
             with patch.object(read, "MAX_JOBS", journals):
                 self.assertEqual(read.object_limit(), read.MAX_OBJECT * parts)
 

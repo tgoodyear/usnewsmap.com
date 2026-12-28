@@ -6,7 +6,7 @@ host. onprem-step.sh runs these for `--target handoff --step read-object|read-jo
     handoff_read.py --root DIR [--max-journals N] [--settle-secs S] [--plan NAME] read-journals
 
 read-object prints the JSON document (at most 16 MiB), or `null` when --optional and it is absent.
---max-journals (10,000 by default, at most 150,000) is the most journals read-journals reads; a
+--max-journals (10,000 by default, at most 300,000) is the most journals read-journals reads; a
 larger one also raises read-object's limit by 16 MiB for each 10,000 or part of them, since the
 inventory names every journal.
 read-journals prints {"journals": {name: {"sha256": ..., "record": ...}}} for every
@@ -34,7 +34,7 @@ MAX_OBJECT = 16 * 1024 * 1024
 MAX_JOURNAL = 131072
 MAX_JOBS = 10000
 # The most --max-journals may raise MAX_JOBS to, as batch_scheduler.py's --max-journals.
-MAX_JOURNALS_CEILING = 150000
+MAX_JOURNALS_CEILING = 300000
 # A collect or export on the host rewrites a journal now and then while a snapshot is read; the
 # read checks again until a round finds nothing moved (#1367). A round after the first reads only
 # what changed, so it costs a listing and a stat of each journal, not a read of all of them.

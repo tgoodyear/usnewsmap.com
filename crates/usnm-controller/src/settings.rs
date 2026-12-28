@@ -34,7 +34,7 @@ const TICK_ONLY: [&str; 5] = [
 ];
 /// The tick's most journals, unless `--max-journals` says otherwise, and the most it takes.
 const DEFAULT_MAX_JOURNALS: i64 = 10_000;
-const MAX_JOURNALS_CEILING: i64 = 150_000;
+const MAX_JOURNALS_CEILING: i64 = 300_000;
 /// The feeder's slots: every app's work stays under it unless `--global-hard-cap` raises it.
 const FEEDER_SLOTS: i64 = 4096;
 const MAX_GLOBAL_PENDING: i64 = 100_000;
@@ -945,6 +945,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_plan_the_worker_does_not_follow_is_refused() {
+        let past_ceiling = format!("--max-journals {}", MAX_JOURNALS_CEILING + 1);
         for more in [
             "--new-limit 3",
             "--refill-cap",
@@ -953,7 +954,7 @@ pub(crate) mod tests {
             "--global-hard-cap 5000",
             "--other-app-budget 5000",
             "--journal-high-mark 10 --journal-low-mark 10",
-            "--max-journals 150001",
+            &past_ceiling,
             "--claim-language x,y",
             "--low-watermark 1001",
             "--low-watermark 6 --high-watermark 5",
