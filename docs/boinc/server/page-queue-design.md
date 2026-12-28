@@ -10,13 +10,13 @@ Leased messages suit many workers that compete for one queue and can vanish. Our
 
 The same facts are now kept in several places:
 
-| Record | Says |
-| ------ | ---- |
+| Record                                     | Says                                                |
+| ------------------------------------------ | --------------------------------------------------- |
 | `queued` and `outcomes` files (the ledger) | Which pages were asked for, and what became of them |
-| Queue message | The page is waiting, or hidden under a lease |
-| Claim file and the plan's `state.json` | Which plan holds the message, and until when |
-| Journal | Which job the page is in |
-| BOINC database | How that job is doing |
+| Queue message                              | The page is waiting, or hidden under a lease        |
+| Claim file and the plan's `state.json`     | Which plan holds the message, and until when        |
+| Journal                                    | Which job the page is in                            |
+| BOINC database                             | How that job is doing                               |
 
 Most of the claim code keeps these in step: renewals, lost leases, pages answered while claimed, newer messages for a claimed page, and re-reads.
 
@@ -24,17 +24,17 @@ Most of the claim code keeps these in step: renewals, lost leases, pages answere
 
 The main plan's log, 27 December 01:30 to 28 December 01:36 UTC:
 
-| Phase | Runs | Minutes |
-| ----- | ---- | ------- |
-| Export | 121 | 384 |
-| Read journals | 199 | 265 |
-| Submit | 133 | 210 |
-| **Claim** | 17 | 186 |
-| Inventory | 79 | 104 |
-| Push page lists | 585 | 54 |
-| **Retire settled claims** | 31 | 44 |
-| Wait for admission | 48 | 20 |
-| **Renew claims** | 30 | 15 |
+| Phase                     | Runs | Minutes |
+| ------------------------- | ---- | ------- |
+| Export                    | 121  | 384     |
+| Read journals             | 199  | 265     |
+| Submit                    | 133  | 210     |
+| **Claim**                 | 17   | 186     |
+| Inventory                 | 79   | 104     |
+| Push page lists           | 585  | 54      |
+| **Retire settled claims** | 31   | 44      |
+| Wait for admission        | 48   | 20      |
+| **Renew claims**          | 30   | 15      |
 
 - The three claim phases took 245 minutes, about a fifth of the time measured.
 - 48 of 184 claim steps took nothing because `ocr-sync` held its lock.
@@ -49,14 +49,14 @@ The main plan's log, 27 December 01:30 to 28 December 01:36 UTC:
 
 One row per piece of work, in the PostgreSQL database that holds the queues now:
 
-| Column | Meaning |
-| ------ | ------- |
-| `page`, `work` | Primary key. `work` is `first` for a first reading, or the name of a re-read list |
-| `state` | `waiting`, `assigned`, `submitted`, `done` or `failed` |
-| `blocked` | Why a waiting page can't go yet, such as no cached scan or no route. Empty when it can |
-| `batch`, `batch_version`, `language`, `reason`, `queued_at`, `attempt` | As in the ledger's queued row |
-| `plan`, `generation`, `job` | Who took it, under which plan lease generation, and for which job |
-| `outcome`, `cause`, `changed_at` | How it ended, and when the row last changed |
+| Column                                                                 | Meaning                                                                                |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `page`, `work`                                                         | Primary key. `work` is `first` for a first reading, or the name of a re-read list      |
+| `state`                                                                | `waiting`, `assigned`, `submitted`, `done` or `failed`                                 |
+| `blocked`                                                              | Why a waiting page can't go yet, such as no cached scan or no route. Empty when it can |
+| `batch`, `batch_version`, `language`, `reason`, `queued_at`, `attempt` | As in the ledger's queued row                                                          |
+| `plan`, `generation`, `job`                                            | Who took it, under which plan lease generation, and for which job                      |
+| `outcome`, `cause`, `changed_at`                                       | How it ended, and when the row last changed                                            |
 
 A second unique index allows one open row per page (`waiting`, `assigned` or `submitted`), whatever its `work`. That is today's rule, that a page has one outstanding request. It also makes `page_owners` unnecessary, which is still empty.
 
@@ -73,11 +73,11 @@ A second unique index allows one open row per page (`waiting`, `assigned` or `su
 
 An assigned row never expires by time. The next holder of the plan's lease has a higher generation. It waits for the old steps to end, as stage 4 does now, and then checks each assigned row from an older generation:
 
-| Found for its job | Then |
-| ----------------- | ---- |
-| A workunit | `submitted` |
+| Found for its job      | Then                                      |
+| ---------------------- | ----------------------------------------- |
+| A workunit             | `submitted`                               |
 | A journal, no workunit | Submit that job again under the same name |
-| Neither | `waiting` |
+| Neither                | `waiting`                                 |
 
 If the BOINC database can't be read, nothing changes.
 
@@ -91,17 +91,17 @@ Today a page without a cached scan is received, hidden and received again. With 
 
 ## What happens to each part of today's claims
 
-| Today | Then |
-| ----- | ---- |
-| Claim, pop receipt, claim file | The row, set to `assigned` |
-| Renew, lost lease | Gone |
-| Release | Set back to `waiting` |
-| Dead letter | `failed`, with the cause |
-| Deadline retry | The same row, back to `waiting` with `attempt` raised |
-| Held pages | The row stays `submitted` until the held result is settled |
-| Re-read of an answered page | A new row with its own `work` |
-| Retire a settled claim | Gone: `done` is the end |
-| Journals, admission lock, room reservations | Unchanged |
+| Today                                       | Then                                                       |
+| ------------------------------------------- | ---------------------------------------------------------- |
+| Claim, pop receipt, claim file              | The row, set to `assigned`                                 |
+| Renew, lost lease                           | Gone                                                       |
+| Release                                     | Set back to `waiting`                                      |
+| Dead letter                                 | `failed`, with the cause                                   |
+| Deadline retry                              | The same row, back to `waiting` with `attempt` raised      |
+| Held pages                                  | The row stays `submitted` until the held result is settled |
+| Re-read of an answered page                 | A new row with its own `work`                              |
+| Retire a settled claim                      | Gone: `done` is the end                                    |
+| Journals, admission lock, room reservations | Unchanged                                                  |
 
 ## Stages
 
