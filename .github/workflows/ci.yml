@@ -583,9 +583,9 @@ jobs:
   # The fallback Worker in front of the tunnel (ADR-0027, #1098): its node:test tests, which
   # run offline on Node's own test runner, native Cache API/HTMLRewriter integration with
   # pinned Wrangler, and shellcheck of its deploy script. No package.json or npm cache. The BOINC
-  # dashboard feed Worker (edge/boinc-feed) has only its node:test tests, run here by path, and so
-  # do the BOINC mail Worker (edge/boinc-mail) and the validator Container's Worker
-  # (edge/validator-container).
+  # dashboard feed Worker (edge/boinc-feed) has its node:test tests and shellcheck of its deploy
+  # script; boinc-feed-deploy.yml deploys it after main's ci. The BOINC mail Worker (edge/boinc-mail) and the
+  # validator Container's Worker (edge/validator-container) have only node:test tests.
   edge:
     name: edge (fallback worker tests)
     needs: changes
@@ -600,13 +600,13 @@ jobs:
         with:
           node-version: 24
       - run: node --test edge/fallback-worker/*.test.mjs
-      - run: node --test edge/boinc-feed/worker.test.mjs
+      - run: node --test edge/boinc-feed/worker.test.mjs edge/boinc-feed/deploy.test.mjs
       - run: node --test edge/boinc-mail/worker.test.mjs
       - run: node --test edge/validator-container/route.test.mjs
       - run: npx --yes --package=wrangler@4.154.0 --call 'node edge/fallback-worker/native-integration.mjs'
         env:
           WRANGLER_SEND_METRICS: "false"
-      - run: shellcheck -x -S warning edge/fallback-worker/deploy.sh edge/fallback-worker/drift.sh
+      - run: shellcheck -x -S warning edge/fallback-worker/deploy.sh edge/fallback-worker/drift.sh edge/boinc-feed/deploy.sh
 
   # check.usnewsmap.com (edge/check, #1620): the Worker's and page layout's node:test tests
   # (layout.test.mjs needs Chrome, which GitHub's runner has and the on-prem ones have as Debian's

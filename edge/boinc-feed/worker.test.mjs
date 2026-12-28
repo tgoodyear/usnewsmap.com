@@ -905,6 +905,15 @@ test("other paths are 404 and other methods 405, with no upstream request", asyn
   assert.equal(calls.length, 2);
 });
 
+test("a version does not answer with a document that another version cached", async () => {
+  const { fetchImpl, calls } = upstreamStub();
+  const cache = memoryCache();
+  for (const [version, asked] of [["1", 2], ["2", 4], ["2", 4]]) {
+    assert.equal((await ask(createHandler({ fetchImpl, cache, version }))).status, 200);
+    assert.equal(calls.length, asked, version);
+  }
+});
+
 test("the default export is a module Worker with only a fetch handler", async (t) => {
   assert.deepEqual(Object.keys(worker), ["fetch"]);
   t.mock.method(globalThis, "fetch", async () => new Response("down", { status: 503 }));
@@ -913,6 +922,20 @@ test("the default export is a module Worker with only a fetch handler", async (t
   const response = await worker.fetch(new Request("https://feed.example.workers.dev/feed.json"));
   assert.equal(response.status, 502);
   assert.equal((await worker.fetch(new Request("https://feed.example.workers.dev/other"))).status, 404);
+  assert.equal(response.headers.get("x-feed-build"), null, "no tag, no header");
+  const tagged = await worker.fetch(new Request("https://feed.example.workers.dev/other"), { VERSION: { id: "1-2", tag: "abc123" } });
+  assert.equal(tagged.status, 404);
+  assert.equal(tagged.headers.get("x-feed-build"), "abc123");
+  assert.equal(tagged.headers.get("x-feed-version"), "1-2");
+  const asked = globalThis.fetch.mock.callCount();
+  const feed = () => new Request("https://feed.example.workers.dev/feed.json");
+  await worker.fetch(feed(), { VERSION: { id: "1-2" } });
+  const once = globalThis.fetch.mock.callCount();
+  assert.ok(once > asked, "a new version starts with nothing remembered");
+  await worker.fetch(feed(), { VERSION: { id: "1-2" } });
+  assert.equal(globalThis.fetch.mock.callCount(), once, "the same version remembers the failure");
+  await worker.fetch(feed(), { VERSION: { id: "1-3" } });
+  assert.ok(globalThis.fetch.mock.callCount() > once, "the next version doesn't");
   delete globalThis.caches;
 });
 
@@ -925,6 +948,7 @@ test("the Worker reads only the dashboard's two public endpoints", () => {
     "https://ocr.usnewsmap.com/api/view.json",
   ]);
   const code = source.replace(/^\s*\/\/.*$/gm, "");
-  assert.ok(!/\benv\b|\.log\(|authorization|secret/i.test(code), "no bindings, secrets or logging of bodies");
+  assert.deepEqual(code.match(/\benv\b[\w?.]*/g), ["env", "env?.VERSION"], "no binding but the version's own metadata");
+  assert.ok(!/\.log\(|authorization|secret/i.test(code), "no secrets or logging of bodies");
   assert.ok(!/console\.error\([^)]*(body|text|url)/i.test(code), "a reason is logged, never an address or a body");
 });

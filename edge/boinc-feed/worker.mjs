@@ -1,7 +1,7 @@
 // A dashboard feed for a cloud-boinc project site: GET /feed.json answers the JSON document
 // cloud-boinc's work.php shows as panels (schema 1; README.md). It is built from the two public
 // endpoints of the OCR dashboard, /api/pipeline.json and /api/view.json, and from nothing else:
-// no secrets, no bindings, and nothing is logged but a reason.
+// no secrets, no binding but its own version's metadata, and nothing is logged but a reason.
 //
 // Every figure is a value the dashboard shows, or a plain sum its own code defines, under the
 // label the dashboard uses (shortened only to fit the feed's limits). A figure the dashboard
@@ -456,6 +456,7 @@ export function createHandler({
   now = () => Date.now(),
   timeoutMs = UPSTREAM_TIMEOUT_MS,
   maxBytes = UPSTREAM_MAX_BYTES,
+  version = "",
 }) {
   // The last document built in this isolate, and the build in progress, so a burst of requests
   // makes one round of upstream requests.
@@ -502,7 +503,8 @@ export function createHandler({
 
     if (fresh()) return answer(memo);
     if (failing()) return unavailable();
-    const key = new Request(`${url.origin}/feed.json`);
+    // Each version caches its own documents, so a new one never answers with what the last one built.
+    const key = new Request(`${url.origin}/feed.json${version ? `?version=${version}` : ""}`);
     const cached = await lookup(key);
     if (cached) return cached;
     // The lookup took time: another request may have built the feed, or failed to, meanwhile.
@@ -563,10 +565,21 @@ export function createHandler({
 }
 
 let handler;
+let handlerVersion;
 
 export default {
-  async fetch(request) {
-    handler ??= createHandler({ fetchImpl: fetch, cache: caches.default });
-    return handler(request);
+  // x-feed-build is the tag deploy.sh gave this version, and x-feed-version the version's own ID.
+  async fetch(request, env) {
+    const { id, tag } = env?.VERSION ?? {};
+    // An isolate can outlive a deploy that changes only the version: start again with an empty memo.
+    if (!handler || handlerVersion !== id) {
+      handler = createHandler({ fetchImpl: fetch, cache: caches.default, version: id });
+      handlerVersion = id;
+    }
+    const answered = await handler(request);
+    const response = new Response(answered.body, answered);
+    if (tag) response.headers.set("x-feed-build", tag);
+    if (id) response.headers.set("x-feed-version", id);
+    return response;
   },
 };

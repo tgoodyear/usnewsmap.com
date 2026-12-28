@@ -1,0 +1,89 @@
+name: boinc-feed-deploy
+
+# Deploys the BOINC dashboard feed Worker (edge/boinc-feed) after main's ci passes. deploy.sh
+# does nothing when the live version was built from the same files.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Deploy even when the live version was built from the same files
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Every run deploys the newest commit still on main whose ci passed, chosen once the run has its
+  # turn. Waiting runs keep their place, so a forced run isn't dropped for a later one.
+  deploy:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    environment: prod
+    # deploy.sh waits up to ten minutes for the new version, then may put the old one back.
+    timeout-minutes: 25
+    concurrency:
+      group: boinc-feed-prod
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - id: commit
+        name: Find the newest main commit whose ci passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGER: ${{ github.event.workflow_run.run_number }}
+        run: |
+          # The list can lag behind the ci run that started this one: wait until that run or a
+          # later one is there. A commit that a force push took off main is passed over.
+          for attempt in 1 2 3 4 5 6; do
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=50" \
+              --jq '.workflow_runs[] | "\(.run_number) \(.head_sha)"')
+            newest=$(sort -rn <<< "$passed" | sed -n '1s/ .*//p')
+            if [ -n "$newest" ] && [ "$newest" -ge "${TRIGGER:-0}" ]; then
+              while read -r _ sha; do
+                [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit"; exit 1; }
+                place=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...main" --jq .status)
+                case "$place" in ahead | identical) echo "sha=$sha" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
+              done < <(sort -rn <<< "$passed")
+              echo "::error::no listed commit is still on main"
+              exit 1
+            fi
+            sleep "$((attempt * 5))"
+          done
+          echo "::error::the passed ci run isn't listed"
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.commit.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      # ci skips the edge job when a push doesn't touch edge/, so its success alone doesn't
+      # show that this tree passed its tests: run them on the commit being deployed.
+      - run: node --test edge/boinc-feed/worker.test.mjs edge/boinc-feed/deploy.test.mjs
+      - run: shellcheck -x -S warning edge/boinc-feed/deploy.sh
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.USNM_CI_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy the feed Worker
+        env:
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: edge/boinc-feed/deploy.sh $FORCE
