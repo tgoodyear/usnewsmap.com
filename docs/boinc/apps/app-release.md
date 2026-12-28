@@ -863,8 +863,9 @@ validates. If any check fails, hold the version again at once.
 
 That version is `usnm_ocr` 1.13 (113), on worker `2b2d43d7`. Version 1.12 has the same worker, but
 failed on a computer with Podman 3.4.4, which doesn't know `podman build --retry`. It stays on hold
-for good. In 1.13 the wrapper builds without that option when Podman refuses it (#2761). Three
-things come before the release of 1.13:
+for good. In 1.13 the wrapper builds without that option when Podman refuses it (#2761). It also
+starts the container without the CPU limit when Podman refuses the limit (#2753), the other failure
+seen with Podman 3.4.4. Three things come before the release of 1.13:
 
 - the BOINC server runs an image built from a commit that binds this worker in
   `gold-engine-platforms.json`,
