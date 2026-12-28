@@ -345,7 +345,11 @@ if [ "$TARGET" = handoff ]; then
           *:MAX_JOURNALS=*)
             [[ ${v#*=} =~ ^[1-9][0-9]{0,5}$ ]] || die "MAX_JOURNALS is a count of journals"
             max_args=(--max-journals "${v#*=}") ;;
-          *) die "--step $STEP takes only OBJECT=<path> and OBJECT_OPTIONAL=1 (read-object) and MAX_JOURNALS=<n>, nothing else" ;;
+          # Only the journals written in the last <n> seconds, by this host's clock.
+          read-journals:CHANGED_WITHIN=*)
+            [[ ${v#*=} =~ ^[1-9][0-9]{0,5}$ ]] || die "CHANGED_WITHIN is a number of seconds"
+            read_args+=(--changed-within "${v#*=}") ;;
+          *) die "--step $STEP takes only OBJECT=<path> and OBJECT_OPTIONAL=1 (read-object), CHANGED_WITHIN=<secs> (read-journals) and MAX_JOURNALS=<n>, nothing else" ;;
         esac
       done
       [ -f "$READ_TOOL" ] || die "no $READ_TOOL: install handoff_read.py beside this script"

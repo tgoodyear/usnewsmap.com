@@ -4,6 +4,7 @@ host. onprem-step.sh runs these for `--target handoff --step read-object|read-jo
 
     handoff_read.py --root DIR read-object --object scheduler/inventory.json [--optional]
     handoff_read.py --root DIR [--max-journals N] [--settle-secs S] [--plan NAME] read-journals
+                   [--changed-within SECS]
 
 read-object prints the JSON document (at most 16 MiB), or `null` when --optional and it is absent.
 --max-journals (10,000 by default, at most 300,000) is the most journals read-journals reads; a
@@ -18,6 +19,9 @@ thousands of journals settle while other plans' collects rewrite a few.
 of another named plan that is added or rewritten during the round is taken as it was read, and
 the output then carries "tolerated": <count>. A journal of the reading plan, or of no plan, must
 still be quiet.
+--changed-within leaves out the journals last written more than SECS seconds before this read
+began, by this host's clock, so a caller that holds an earlier full read pays for the few written
+since and not for all of them. The limit on their number still counts every journal.
 """
 
 import argparse
@@ -143,31 +147,33 @@ def read_object(root, name, optional=False):
     return text.strip()
 
 
-def listing(root):
+def listing(root, since=None):
+    """The journals' names; with `since` (seconds of this host's clock), those written from then on.
+    A write is a rename, which sets the ctime, so an mtime that was carried over hides nothing."""
     jobs = root / "dispatch/jobs"
     if not jobs.is_dir() or jobs.resolve() != jobs:
         raise ReadError("dispatch inventory is missing or unsafe")
-    names = []
-    for entry in jobs.iterdir():
-        if not JOB.fullmatch(entry.name):
-            continue
-        try:
-            info = entry.lstat()
-        except FileNotFoundError:
-            # Gone since the directory was listed (the archive removes emptied job directories):
-            # the job is no longer in the inventory, as a listing a moment later would show.
-            continue
-        if not stat.S_ISDIR(info.st_mode):
+    names, count = [], 0
+    with os.scandir(jobs) as entries:
+        found = [entry for entry in entries if JOB.fullmatch(entry.name)]
+    for entry in found:
+        # From the directory itself, without a stat of each.
+        if not entry.is_dir(follow_symlinks=False):
+            if not os.path.lexists(entry.path):
+                continue
             raise ReadError("unsafe job directory")
-        path = entry / "record.json"
         try:
-            info = path.lstat()
+            info = os.lstat(f"{entry.path}/record.json")
         except FileNotFoundError:
+            # No journal, or the job is gone since the directory was listed (the archive removes
+            # emptied job directories), as a listing a moment later would show.
             continue
         if not stat.S_ISREG(info.st_mode):
             raise ReadError("unsafe journal")
-        names.append(f"dispatch/jobs/{entry.name}/record.json")
-    if len(names) > MAX_JOBS:
+        count += 1
+        if since is None or max(info.st_mtime, info.st_ctime) >= since:
+            names.append(f"dispatch/jobs/{entry.name}/record.json")
+    if count > MAX_JOBS:
         raise ReadError("dispatch inventory limit; reconcile drained journals")
     return sorted(names)
 
@@ -193,7 +199,7 @@ def foreign(record, plan):
     return plan is not None and isinstance(owner, str) and PLAN.fullmatch(owner) is not None and owner != plan
 
 
-def snapshot_round(root, held, plan=None, tolerate=False):
+def snapshot_round(root, held, plan=None, tolerate=False, since=None):
     """One round over the journals: list them, read each that is new or no longer the file held
     from an earlier round, then list again and check every one is still the file read. Raises
     ChangedError when a journal was added or rewritten; `held` keeps what was read for the next
@@ -204,8 +210,8 @@ def snapshot_round(root, held, plan=None, tolerate=False):
 
     With `tolerate` (and a `plan`), a journal of another plan added or rewritten during the round
     is taken as it was read, each one whole and checked against its name, instead of failing the
-    round; one of `plan` or of no plan still raises ChangedError."""
-    names = listing(root)
+    round; one of `plan` or of no plan still raises ChangedError. `since` is listing's."""
+    names = listing(root, since)
     for name in set(held) - set(names):
         del held[name]
     for name in list(names):
@@ -214,7 +220,7 @@ def snapshot_round(root, held, plan=None, tolerate=False):
                 held[name] = read_journal(root, name)
             except GoneError:
                 held.pop(name, None)
-    again = listing(root)
+    again = listing(root, since)
     tolerated = set()
     if set(again) - set(names) and not tolerate:
         raise ChangedError("journal inventory changed during read")
@@ -254,7 +260,7 @@ def snapshot_round(root, held, plan=None, tolerate=False):
 
 
 def read_journals(root, budget=SNAPSHOT_BUDGET, attempts=None, pause=SNAPSHOT_PAUSE,
-                  sleep=time.sleep, clock=time.monotonic, plan=None):
+                  sleep=time.sleep, clock=time.monotonic, plan=None, since=None):
     """snapshot_round, again while a journal changed during the read; any other failure is
     raised at once. Rounds go on while fewer than SNAPSHOT_ATTEMPTS have run or `budget` seconds
     have not passed since the first began, and stop at `attempts` rounds when that is given; the
@@ -264,14 +270,14 @@ def read_journals(root, budget=SNAPSHOT_BUDGET, attempts=None, pause=SNAPSHOT_PA
     only the few another plan rewrote meanwhile are read. Every round checks the whole set, so a
     snapshot is returned only when one round found every journal still the file it read and the
     inventory unchanged, except that with a `plan`, rounds from TOLERATE_FROM on take another
-    plan's added or rewritten journals as they were read (snapshot_round)."""
+    plan's added or rewritten journals as they were read (snapshot_round). With `since`, only journals written from then on count."""
     held = {}
     deadline = clock() + budget
     attempt = 0
     while True:
         attempt += 1
         try:
-            return snapshot_round(root, held, plan, plan is not None and attempt >= TOLERATE_FROM)
+            return snapshot_round(root, held, plan, plan is not None and attempt >= TOLERATE_FROM, since)
         except ChangedError:
             left = deadline - clock()
             if attempts is not None and attempt >= attempts:
@@ -299,7 +305,9 @@ def main(argv=None):
     one = sub.add_parser("read-object")
     one.add_argument("--object", required=True)
     one.add_argument("--optional", action="store_true")
-    sub.add_parser("read-journals")
+    many = sub.add_parser("read-journals")
+    many.add_argument("--changed-within", type=int, default=None, metavar="SECS",
+                      help="only journals written in the SECS seconds before this read, or during it")
     args = parser.parse_args(argv)
     if args.max_journals is not None and not 1 <= args.max_journals <= MAX_JOURNALS_CEILING:
         print(f"error: --max-journals is 1 to {MAX_JOURNALS_CEILING}", file=sys.stderr)
@@ -310,6 +318,12 @@ def main(argv=None):
     if args.plan is not None and not PLAN.fullmatch(args.plan):
         print("error: --plan is a plan name: lower-case letters, digits and dashes", file=sys.stderr)
         return 1
+    since = None
+    if args.command == "read-journals" and args.changed_within is not None:
+        if args.changed_within < 1:
+            print("error: --changed-within is at least 1 second", file=sys.stderr)
+            return 1
+        since = time.time() - args.changed_within
     default = MAX_JOBS
     if args.max_journals is not None:
         MAX_JOBS = args.max_journals
@@ -320,7 +334,7 @@ def main(argv=None):
         if args.command == "read-object":
             print(read_object(args.root, args.object, args.optional))
         else:
-            print(read_journals(args.root, budget=args.settle_secs, plan=args.plan))
+            print(read_journals(args.root, budget=args.settle_secs, plan=args.plan, since=since))
     except (ReadError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

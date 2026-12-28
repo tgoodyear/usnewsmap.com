@@ -4,8 +4,8 @@
 //! One job is a run of *holds*. A hold takes the locks, reads the inventory and the journals,
 //! settles what earlier work left, and then makes a few slices ready, exports and submits them:
 //! while one slice is exported and submitted, the next one is claimed and its scans are put in
-//! place. The journals are read again after each export, whole, because only they say which jobs it
-//! made. The locks are given back between holds, so ticks and other workers get their turn. The
+//! place. After each export the journals written since the hold began are read again, because only
+//! they say which jobs it made. The locks are given back between holds, so ticks and other workers get their turn. The
 //! job ends with the first hold that finds nothing to do.
 //!
 //! What may be killed at any point, and what the next hold then does:
@@ -1326,7 +1326,10 @@ impl<'a, R: Runner> Worker<'a, R> {
             }
         }
         self.go()?;
-        let journals = work.host.journals().await?;
+        // With those of the hold's first read, of which `from` is before the start. One that the
+        // archive took since is still among them, as finished as it was.
+        let mut journals = work.journals.clone();
+        journals.extend(work.host.journals_within(work.from.elapsed()).await?);
         let jobs = work
             .view
             .unsent(&journals, &work.claims.borrow(), now, Some(&among))?;

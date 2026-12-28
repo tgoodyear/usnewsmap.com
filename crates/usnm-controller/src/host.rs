@@ -28,6 +28,8 @@ const DISPATCH_MARGIN: Duration = Duration::from_secs(150);
 pub const RENEW: Duration = Duration::from_secs(30);
 const HANDOFF_URL: &str = "/handoff-state";
 const DEFAULT_MAX_JOURNALS: i64 = 10_000;
+/// Seconds that a read of the journals may take, with its start.
+const JOURNALS_LIMIT: u64 = 600;
 
 #[derive(Clone, Debug, Default)]
 pub struct Output {
@@ -391,7 +393,7 @@ impl<'a, R: Runner> Host<'a, R> {
             }
         }
         let (mut mins, mut secs) = match step {
-            "read-journals" => (10, 600),
+            "read-journals" => (10, JOURNALS_LIMIT),
             _ if locking || reading => (2, 120),
             _ => (30, 2100),
         };
@@ -624,6 +626,14 @@ impl<'a, R: Runner> Host<'a, R> {
 
     pub async fn journals(&self) -> anyhow::Result<Journals> {
         rules::journals(&self.step("handoff", "read-journals", &[]).await?)
+    }
+
+    /// The journals written in the last `past`, by the BOINC host's clock. The time that the step
+    /// takes to start there is added, which its own limit bounds.
+    pub async fn journals_within(&self, past: Duration) -> anyhow::Result<Journals> {
+        let secs = past.as_secs() + 1 + JOURNALS_LIMIT;
+        let vars = [("CHANGED_WITHIN", secs.to_string())];
+        rules::journals(&self.step("handoff", "read-journals", &vars).await?)
     }
 
     /// Takes up to `count` pages from the queues. After a failure, [`Host::claimed`] may still
