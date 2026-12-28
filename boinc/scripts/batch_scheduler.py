@@ -44,7 +44,7 @@ STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "faile
 # (handoff_read.py --max-journals); the bridge's batch-inventory takes USNM_MAX_JOURNALS from
 # bridge.env, which should match.
 DEFAULT_MAX_JOBS = 10000
-MAX_JOURNALS_CEILING = 150000
+MAX_JOURNALS_CEILING = 300000
 # The smallest cap whose default soft-cap marks are valid (90% and 85% of it, low below high,
 # both at least 1): 3 gives 2 and 1.
 MIN_MAX_JOURNALS = 3
@@ -87,7 +87,7 @@ def journal_marks(high=None, low=None):
 MAX_ARCHIVED_HELD = 200000
 # The bridge reports its existing-workunit cap (batch-inventory.py, #1483); an older bridge that
 # doesn't report one keeps MAX_JOBS. The controller accepts no report above this ceiling.
-MAX_EXISTING_WORKUNITS_CEILING = 200000
+MAX_EXISTING_WORKUNITS_CEILING = 400000
 MAX_GLOBAL_PENDING = 100000
 DEFAULT_MAX_GLOBAL_PENDING = 1000
 # The sanity bound on a counter in BOINC's server status (parse_server_status). The counters are

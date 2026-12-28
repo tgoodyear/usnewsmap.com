@@ -18,7 +18,7 @@ STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "faile
 # --max-journals should match.
 DEFAULT_MAX_JOBS = 10000
 MAX_JOBS = DEFAULT_MAX_JOBS
-MAX_JOURNALS_CEILING = 150000
+MAX_JOURNALS_CEILING = 300000
 # Entries the spool lookup may visit before the inventory fails closed (#1483). USNM_MAX_SPOOL_ENTRIES
 # in bridge.env overrides it, within 1..MAX_SPOOL_ENTRIES_CEILING (#1864).
 DEFAULT_MAX_SPOOL_ENTRIES = 100000
@@ -32,7 +32,7 @@ MAX_LOOKUPS = 5000000
 # existing-workunit count runs well ahead of the journals and needs its own, larger cap (#1483).
 # USNM_MAX_EXISTING_WORKUNITS in bridge.env overrides it, within 1..MAX_EXISTING_WORKUNITS_CEILING.
 DEFAULT_MAX_EXISTING_WORKUNITS = 50000
-MAX_EXISTING_WORKUNITS_CEILING = 200000
+MAX_EXISTING_WORKUNITS_CEILING = 400000
 
 
 def max_existing_workunits(environ=None):
