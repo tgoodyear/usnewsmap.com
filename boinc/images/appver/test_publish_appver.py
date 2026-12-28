@@ -337,6 +337,10 @@ class BoincAppVersion {
             self.assertNotIn('APPVER_HOLD is only', passed.stderr)
             self.assertNotIn('APPVER_HOLD must', passed.stderr)
             self.assertNotIn('is not supported on', passed.stderr)
+        # Native OCR has no plan class, and is held without one.
+        ocr = subprocess.run(['bash', str(self.script)], capture_output=True, text=True,
+                             env={**native, 'APPVER_APP': 'usnm_ocr_native', 'APPVER_PLAN_CLASS': ''})
+        self.assertNotIn('APPVER_HOLD', ocr.stderr)
 
     def test_container_publication_rejects_wrong_or_legacy_model_classes(self):
         for app, plan, platform in (

@@ -67,7 +67,9 @@ case "${APPVER_HOLD:-0}:$APPVER_KIND:$APPVER_APP:$APPVER_PLAN_CLASS" in
   # Native Qwen (#1672): a version for a class with general admission is sent at once, so a new
   # platform goes out held until a real client has run it.
   1:native:usnm_qwen:?*) ;;
-  1:*) fail "APPVER_HOLD is only for usnm_ocr and usnm_gold container versions and native usnm_qwen versions" ;;
+  # Native OCR has no plan class; it is held for the platform test (version-checkout.md).
+  1:native:usnm_ocr_native:) ;;
+  1:*) fail "APPVER_HOLD is only for usnm_ocr and usnm_gold container versions and native usnm_qwen and usnm_ocr_native versions" ;;
   *) fail "APPVER_HOLD must be 0 or 1" ;;
 esac
 [ -e "$PROJ/.usnm-initialised" ] || fail "project is not initialised"

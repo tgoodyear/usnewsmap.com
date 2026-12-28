@@ -776,6 +776,8 @@ So `usnm_ocr` and `usnm_gold` releases take one of two flags:
   first, and verification refuses a row it finds live.
 - `--outrank-pinned` publishes it live, for an app with no pinned work.
 
+Native `usnm_qwen` and `usnm_ocr_native` versions may take `--hold` too, but don't have to.
+
 Native `usnm_qwen` versions may take `--hold` too (#1672). A class with general admission (on
 Linux, `nvidia_vulkan_8b`, `amd_vulkan_8b` and `intel_vulkan_8b`) sends a new version at once,
 so a version for a platform no real client has run yet, such as `nvidia_vulkan_8b` on
