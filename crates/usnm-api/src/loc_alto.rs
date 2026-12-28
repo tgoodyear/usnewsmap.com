@@ -13,13 +13,16 @@
 //! served index version ([`open_for`]), held with that version's snapshot
 //! ([`Pinned`]). A release with no label of its own serves no LoC ALTO.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use usnm_store::pack::{Entry, PackError, PackIndex};
+use tokio::sync::Semaphore;
+use usnm_store::pack::{Entry, PackError, PackIndex, KIND_LOC_ALTO};
 
 use crate::error::ApiError;
 
@@ -175,6 +178,81 @@ fn problem(e: PackError) -> ApiError {
     }
 }
 
+/// The longest a page of hits waits for [`held`]. The index is a file that
+/// can be on a mounted filesystem, and a search never waits long for a link.
+const HELD_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How many of [`held`]'s lookups run at once. A read that has started can't
+/// be stopped, so one that outlives [`HELD_TIMEOUT`] keeps its permit until
+/// it ends, and [`with_words`] starts no other: on a filesystem that hangs,
+/// at most this many threads of the blocking pool wait for it, however many
+/// searches ask.
+const HELD_AT_ONCE: usize = 8;
+static HELD_PERMITS: Semaphore = Semaphore::const_new(HELD_AT_ONCE);
+
+/// The pages of `doc_ids` whose entry says LoC's ALTO has words. `None` once
+/// `deadline` has passed: nobody waits for the answer any more, so the pages
+/// that are left aren't looked up.
+fn with_words(
+    doc_ids: Vec<String>,
+    deadline: Instant,
+    mut kind_of: impl FnMut(&str) -> Result<Option<u8>, PackError>,
+) -> Result<Option<HashSet<String>>, PackError> {
+    let mut found = HashSet::new();
+    for id in doc_ids {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if kind_of(&id)? == Some(KIND_LOC_ALTO) {
+            found.insert(id);
+        }
+    }
+    Ok(Some(found))
+}
+
+/// Which of `doc_ids` (bare LoC ids) the index has ALTO with words for: one
+/// small read each, all in one turn on the blocking pool. A page the packs
+/// say has no words is left out, since its layout has nothing to show. An
+/// entry is found by the id's hash, and only reading its document tells
+/// whether it is that page's, so an answer can, very rarely, name a page the
+/// packs don't hold. An index that can't be read, or not in time, is a
+/// warning in the log and no pages.
+/// `left` is what remains of the caller's time: at most half of it is used,
+/// so a slow lookup never costs the caller its finished search.
+pub(crate) async fn held(
+    index: &Arc<PackIndex>,
+    doc_ids: Vec<String>,
+    left: Duration,
+) -> HashSet<String> {
+    let wait = HELD_TIMEOUT.min(left / 2);
+    if doc_ids.is_empty() {
+        return HashSet::new();
+    }
+    let index = index.clone();
+    let deadline = Instant::now() + wait;
+    let found = async {
+        // Never closed, so always a permit in the end.
+        let permit = HELD_PERMITS.acquire().await.ok();
+        tokio::task::spawn_blocking(move || {
+            // Dropped when the reads end, not when the caller gives up.
+            let _permit = permit;
+            with_words(doc_ids, deadline, |id| Ok(index.find(id)?.map(|e| e.kind)))
+        })
+        .await
+    };
+    let error = match tokio::time::timeout(wait, found).await {
+        Ok(Ok(Ok(Some(found)))) => return found,
+        Ok(Ok(Err(e))) => e.to_string(),
+        Ok(Err(e)) => e.to_string(),
+        Ok(Ok(Ok(None))) | Err(_) => format!("no answer in {wait:?}"),
+    };
+    tracing::warn!(
+        error,
+        "LoC ALTO packs: hits are served without links to LoC's layouts"
+    );
+    HashSet::new()
+}
+
 /// One page's place in the packs.
 pub(crate) struct LocPage {
     index: Arc<PackIndex>,
@@ -291,6 +369,69 @@ mod tests {
         for release in ["", "..", "../index/2026-12-01-01", "a/b"] {
             assert!(open_for(dir.path(), release).is_err(), "{release:?}");
         }
+    }
+
+    #[test]
+    fn a_lookup_out_of_time_starts_no_further_read() {
+        let ids = || vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        // The first read outlives the caller's wait: the others never start.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut reads = 0;
+        let found = with_words(ids(), deadline, |_| {
+            reads += 1;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(Some(KIND_LOC_ALTO))
+        });
+        assert!(found.unwrap().is_none());
+        assert!(reads <= 1, "{reads}");
+        // In time, every page is looked up.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let found = with_words(ids(), deadline, |id| {
+            Ok((id != "b").then_some(KIND_LOC_ALTO))
+        });
+        assert_eq!(
+            found.unwrap(),
+            Some(HashSet::from(["a".to_owned(), "c".to_owned()]))
+        );
+    }
+
+    #[tokio::test]
+    async fn held_names_the_pages_the_index_has_and_none_when_it_cant_be_read() {
+        const LEFT: Duration = Duration::from_secs(60);
+        let dir = tempfile::tempdir().unwrap();
+        label(dir.path(), "v1", whole("v1"));
+        let index = Arc::new(open_for(dir.path(), "v1").unwrap().unwrap());
+        let ids = || {
+            vec![
+                "sn1_1900-01-01_ed-1_seq-1".to_owned(),
+                "sn1_1900-01-01_ed-1_seq-2".to_owned(),
+            ]
+        };
+        assert_eq!(
+            held(&index, ids(), LEFT).await,
+            HashSet::from(["sn1_1900-01-01_ed-1_seq-1".to_owned()])
+        );
+        assert!(held(&index, Vec::new(), LEFT).await.is_empty());
+        // Every permit is held by a read that hangs: no pages, after the
+        // timeout, and no further read is started.
+        let hung = HELD_PERMITS.acquire_many(HELD_AT_ONCE as u32).await;
+        assert!(held(&index, ids(), LEFT).await.is_empty());
+        // With little time left, it gives up well before that time is over.
+        let left = Duration::from_millis(400);
+        let found = tokio::time::timeout(left, held(&index, ids(), left)).await;
+        assert!(found.expect("in time").is_empty());
+        drop(hung);
+        assert_eq!(held(&index, ids(), LEFT).await.len(), 1);
+        // The file is cut short under the open index: no pages, and no error.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("index/v1.idx"))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(held(&index, ids(), LEFT).await.is_empty());
     }
 
     #[test]

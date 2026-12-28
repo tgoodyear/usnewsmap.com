@@ -14,7 +14,10 @@ use usnm_store::LocalStore;
 use crate::common::{
     config, curated_dir, fixture_backend, get, header_str, layout_state, refdata, LAYOUT_DOC,
 };
-use crate::page_text::{state_with_packs, BROKEN_DOC, LOC_ONLY_DOC, NO_WORDS_DOC, PACK};
+use crate::page_text::{
+    packs_of, state_with_packs, BROKEN_DOC, LOC_ALTO, LOC_ALTO_NO_WORDS, LOC_ONLY_DOC,
+    NO_WORDS_DOC, PACK,
+};
 
 const STAMP: &str = "20261101T120000Z";
 /// The fixture reference data's index version, the last part of every ETag.
@@ -598,6 +601,48 @@ async fn a_hit_links_its_layout_only_when_the_page_has_stored_alto() {
         with,
         [(doc.clone(), Some(format!("/v1/pages/{doc}/layout")))]
     );
+}
+
+#[tokio::test]
+async fn a_hit_whose_only_layout_is_locs_links_the_fallback() {
+    use usnm_store::pack::{KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
+    let plain = crate::common::state_with(None).await;
+    let ids = layout_links(&plain).await;
+    assert!(ids.len() > 3);
+    // The first page has our ALTO and LoC's, the second only LoC's, the third
+    // only a file of LoC's without words, and the others nothing.
+    let (both, only) = (ids[0].0.clone(), ids[1].0.clone());
+    let (index, _dir) = packs_of(&[
+        (&both, KIND_LOC_ALTO, LOC_ALTO),
+        (&only, KIND_LOC_ALTO, LOC_ALTO),
+        (&ids[2].0, KIND_LOC_ALTO_NO_WORDS, LOC_ALTO_NO_WORDS),
+    ]);
+    let s = state_over(
+        "loc-links",
+        &[(format!("{both}.node1.{STAMP}.xml"), fixture_xml())],
+    )
+    .await;
+    s.layout_ids
+        .refresh(s.alto.as_deref().unwrap())
+        .await
+        .unwrap();
+    // The release's label is found only after the search was answered: that
+    // response is cached with the link to our own layout alone.
+    let ours = Some(format!("/v1/pages/{both}/layout"));
+    let links = layout_links(&s).await;
+    assert_eq!(links[0].1, ours);
+    assert!(links[1..].iter().all(|(_, l)| l.is_none()), "{links:?}");
+    s.snapshot.load().loc_alto.set(index);
+
+    // The next one has LoC's as well, from a cache key of its own.
+    let links = layout_links(&s).await;
+    assert_eq!(links[0].1, ours);
+    let fallback = format!("/v1/pages/{only}/layout?fallback=loc");
+    assert_eq!(links[1].1.as_deref(), Some(fallback.as_str()));
+    assert!(links[2..].iter().all(|(_, l)| l.is_none()), "{links:?}");
+    let (status, _, body) = get(&s, &fallback).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "loc");
 }
 
 #[tokio::test]

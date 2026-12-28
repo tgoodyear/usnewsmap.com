@@ -642,7 +642,7 @@ async fn a_browser_on_the_site_may_read_the_provenance_headers() {
 }
 
 /// A page of LoC's ALTO as the bulk archives hold it: `inch1200`, one line.
-const LOC_ALTO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+pub(crate) const LOC_ALTO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <alto xmlns="http://schema.ccs-gmbh.com/ALTO">
   <Description><MeasurementUnit>inch1200</MeasurementUnit></Description>
   <Layout><Page ID="P1" HEIGHT="26400" WIDTH="19200"><PrintSpace>
@@ -656,7 +656,7 @@ const LOC_ALTO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 
 /// LoC's ALTO for a page it gave no words.
-const LOC_ALTO_NO_WORDS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+pub(crate) const LOC_ALTO_NO_WORDS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <alto xmlns="http://schema.ccs-gmbh.com/ALTO">
   <Description><MeasurementUnit>inch1200</MeasurementUnit></Description>
   <Layout><Page ID="P1" HEIGHT="26400" WIDTH="19200"><PrintSpace/></Page></Layout>
@@ -674,18 +674,26 @@ pub(crate) const PACK: &str = "batch_fixture_ver01.pack";
 /// holding LoC's ALTO for the fixture page, a page we never read, a page
 /// with no words and a page whose file isn't ALTO. The directory lives as long as the returned guard.
 fn loc_packs() -> (Arc<usnm_store::pack::PackIndex>, tempfile::TempDir) {
-    use usnm_store::pack::{self, PackWriter, KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
+    use usnm_store::pack::{KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
+    packs_of(&[
+        (LAYOUT_DOC, KIND_LOC_ALTO, LOC_ALTO),
+        (LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO),
+        (NO_WORDS_DOC, KIND_LOC_ALTO_NO_WORDS, LOC_ALTO_NO_WORDS),
+        (BROKEN_DOC, KIND_LOC_ALTO, "<alto><Layout>"),
+    ])
+}
+
+/// A pack and its index of `pages` (id, kind and file), as [`loc_packs`].
+pub(crate) fn packs_of(
+    pages: &[(&str, u8, &str)],
+) -> (Arc<usnm_store::pack::PackIndex>, tempfile::TempDir) {
+    use usnm_store::pack::{self, PackWriter};
     let dir = tempfile::tempdir().unwrap();
     let (packs, index) = (dir.path().join("packs"), dir.path().join("index"));
     std::fs::create_dir_all(&packs).unwrap();
     std::fs::create_dir_all(&index).unwrap();
     let mut w = PackWriter::new(std::fs::File::create(packs.join(PACK)).unwrap()).unwrap();
-    for (id, kind, body) in [
-        (LAYOUT_DOC, KIND_LOC_ALTO, LOC_ALTO),
-        (LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO),
-        (NO_WORDS_DOC, KIND_LOC_ALTO_NO_WORDS, LOC_ALTO_NO_WORDS),
-        (BROKEN_DOC, KIND_LOC_ALTO, "<alto><Layout>"),
-    ] {
+    for &(id, kind, body) in pages {
         assert!(w.add(id, kind, body.as_bytes(), 3).unwrap());
     }
     w.finish(b"{}").unwrap();

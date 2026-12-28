@@ -265,7 +265,7 @@ export interface HitItem {
    * viewer, and it has no `ocr`.
    */
   congress?: HitCongress;
-  /** `layout` is present only when we have the page's stored layout (#2026). */
+  /** `layout` is present only when the page view has a layout to show: ours (#2026) or LoC's (#1907). */
   links: { viewer: string | null; layout?: string };
 }
 
