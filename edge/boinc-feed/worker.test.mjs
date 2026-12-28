@@ -905,6 +905,15 @@ test("other paths are 404 and other methods 405, with no upstream request", asyn
   assert.equal(calls.length, 2);
 });
 
+test("a version does not answer with a document that another version cached", async () => {
+  const { fetchImpl, calls } = upstreamStub();
+  const cache = memoryCache();
+  for (const [version, asked] of [["1", 2], ["2", 4], ["2", 4]]) {
+    assert.equal((await ask(createHandler({ fetchImpl, cache, version }))).status, 200);
+    assert.equal(calls.length, asked, version);
+  }
+});
+
 test("the default export is a module Worker with only a fetch handler", async (t) => {
   assert.deepEqual(Object.keys(worker), ["fetch"]);
   t.mock.method(globalThis, "fetch", async () => new Response("down", { status: 503 }));
