@@ -1330,6 +1330,12 @@ impl<'a, R: Runner> Worker<'a, R> {
         // archive took since is still among them, as finished as it was.
         let mut journals = work.journals.clone();
         journals.extend(work.host.journals_within(work.from.elapsed()).await?);
+        // A page given back on a journal that was missed would be read again, as a second job. So a
+        // read of all of them decides.
+        if exported.is_ok() && rules::passed_over(&journals, &among) != rules::PassedOver::default()
+        {
+            journals = work.host.journals().await?;
+        }
         let jobs = work
             .view
             .unsent(&journals, &work.claims.borrow(), now, Some(&among))?;

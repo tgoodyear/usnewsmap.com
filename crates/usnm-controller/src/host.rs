@@ -628,11 +628,10 @@ impl<'a, R: Runner> Host<'a, R> {
         rules::journals(&self.step("handoff", "read-journals", &[]).await?)
     }
 
-    /// The journals written in the last `past`, by the BOINC host's clock. The time that the step
-    /// takes to start there is added, which its own limit bounds.
+    /// The journals written in the last `past`, by the BOINC host's clock. If that clock was set
+    /// forward meanwhile, some can be missing: only [`Host::journals`] shows that a job has none.
     pub async fn journals_within(&self, past: Duration) -> anyhow::Result<Journals> {
-        let secs = past.as_secs() + 1 + JOURNALS_LIMIT;
-        let vars = [("CHANGED_WITHIN", secs.to_string())];
+        let vars = [("CHANGED_WITHIN", changed_within(past).to_string())];
         rules::journals(&self.step("handoff", "read-journals", &vars).await?)
     }
 
@@ -761,10 +760,25 @@ impl<'a, R: Runner> Host<'a, R> {
     }
 }
 
+/// `CHANGED_WITHIN` for what was written in the last `past`. The time that the step takes to start
+/// is added, which its own limit bounds.
+fn changed_within(past: Duration) -> u64 {
+    past.as_secs() + 1 + JOURNALS_LIMIT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::tests::{config, settings};
+
+    #[test]
+    fn a_read_of_new_journals_reaches_back_past_the_steps_own_start() {
+        let secs = |ms| changed_within(Duration::from_millis(ms));
+        assert_eq!(secs(0), 601);
+        assert_eq!(secs(1), 601);
+        assert_eq!(secs(1_999), 602);
+        assert_eq!(secs(3_000_000), 3_601);
+    }
 
     fn words(argv: &[String], key: &str) -> Vec<String> {
         argv.iter()

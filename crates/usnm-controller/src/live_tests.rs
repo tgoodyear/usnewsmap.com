@@ -61,6 +61,8 @@ struct World {
     /// What the last read of all journals gave, and how many such reads there were.
     read: serde_json::Map<String, Value>,
     whole_reads: usize,
+    /// The host's clock was set forward, so a read of the new journals finds none.
+    clock_jumped: bool,
     /// Jobs BOINC has, and how often each was submitted.
     submitted: BTreeMap<String, usize>,
     /// Jobs whose submit has no known end.
@@ -286,6 +288,8 @@ impl World {
                 if var("CHANGED_WITHIN").is_empty() {
                     self.whole_reads += 1;
                     self.read = all.clone();
+                } else if self.clock_jumped {
+                    all.clear();
                 } else {
                     // Only what was written since.
                     all.retain(|name, journal| self.read.get(name) != Some(journal));
@@ -666,7 +670,7 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
         let world = bench.fake.world.borrow();
         let count = |step: &str| world.ran[step];
         assert_eq!(count("read-journals") - world.whole_reads, count("export"));
-        assert!(world.whole_reads <= count("batch-inventory"));
+        assert_eq!(world.whole_reads, count("batch-inventory"));
     }
 
     // Every claim is handed over, and what became of it.
@@ -1113,6 +1117,24 @@ async fn pg_controller_pages_answered_since_their_claim_are_given_back() {
         bench.step("w1").await;
         assert_eq!(bench.fake.world.borrow().ran["export"], exports);
     }
+}
+
+#[tokio::test]
+async fn pg_controller_a_clock_set_forward_hides_no_job() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.fake.world.borrow_mut().clock_jumped = true;
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    bench.all_done(1..=PAGES, "").await;
+    assert_eq!(given_back(&bench), BTreeSet::new());
+    let world = bench.fake.world.borrow();
+    let count = |step: &str| world.ran[step];
+    assert_eq!(
+        world.whole_reads,
+        count("batch-inventory") + count("export")
+    );
 }
 
 #[tokio::test]
