@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -184,10 +184,31 @@ const HELD_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How many of [`held`]'s lookups run at once. A read that has started can't
 /// be stopped, so one that outlives [`HELD_TIMEOUT`] keeps its permit until
-/// it ends: on a filesystem that hangs, at most this many threads of the
-/// blocking pool wait for it, however many searches ask.
+/// it ends, and [`with_words`] starts no other: on a filesystem that hangs,
+/// at most this many threads of the blocking pool wait for it, however many
+/// searches ask.
 const HELD_AT_ONCE: usize = 8;
 static HELD_PERMITS: Semaphore = Semaphore::const_new(HELD_AT_ONCE);
+
+/// The pages of `doc_ids` whose entry says LoC's ALTO has words. `None` once
+/// `deadline` has passed: nobody waits for the answer any more, so the pages
+/// that are left aren't looked up.
+fn with_words(
+    doc_ids: Vec<String>,
+    deadline: Instant,
+    mut kind_of: impl FnMut(&str) -> Result<Option<u8>, PackError>,
+) -> Result<Option<HashSet<String>>, PackError> {
+    let mut found = HashSet::new();
+    for id in doc_ids {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if kind_of(&id)? == Some(KIND_LOC_ALTO) {
+            found.insert(id);
+        }
+    }
+    Ok(Some(found))
+}
 
 /// Which of `doc_ids` (bare LoC ids) the index has ALTO with words for: one
 /// small read each, all in one turn on the blocking pool. A page the packs
@@ -208,27 +229,22 @@ pub(crate) async fn held(
         return HashSet::new();
     }
     let index = index.clone();
+    let deadline = Instant::now() + wait;
     let found = async {
         // Never closed, so always a permit in the end.
         let permit = HELD_PERMITS.acquire().await.ok();
         tokio::task::spawn_blocking(move || {
             // Dropped when the reads end, not when the caller gives up.
             let _permit = permit;
-            let mut found = HashSet::new();
-            for id in doc_ids {
-                if index.find(&id)?.is_some_and(|e| e.kind == KIND_LOC_ALTO) {
-                    found.insert(id);
-                }
-            }
-            Ok::<_, PackError>(found)
+            with_words(doc_ids, deadline, |id| Ok(index.find(id)?.map(|e| e.kind)))
         })
         .await
     };
     let error = match tokio::time::timeout(wait, found).await {
-        Ok(Ok(Ok(found))) => return found,
+        Ok(Ok(Ok(Some(found)))) => return found,
         Ok(Ok(Err(e))) => e.to_string(),
         Ok(Err(e)) => e.to_string(),
-        Err(_) => format!("no answer in {wait:?}"),
+        Ok(Ok(Ok(None))) | Err(_) => format!("no answer in {wait:?}"),
     };
     tracing::warn!(
         error,
@@ -353,6 +369,32 @@ mod tests {
         for release in ["", "..", "../index/2026-12-01-01", "a/b"] {
             assert!(open_for(dir.path(), release).is_err(), "{release:?}");
         }
+    }
+
+    #[test]
+    fn a_lookup_out_of_time_starts_no_further_read() {
+        let ids = || vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        // The first read outlives the caller's wait: the others never start.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut reads = 0;
+        let found = with_words(ids(), deadline, |_| {
+            reads += 1;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(Some(KIND_LOC_ALTO))
+        });
+        assert!(found.unwrap().is_none());
+        assert!(reads <= 1, "{reads}");
+        // In time, every page is looked up.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let found = with_words(ids(), deadline, |id| {
+            Ok((id != "b").then_some(KIND_LOC_ALTO))
+        });
+        assert_eq!(
+            found.unwrap(),
+            Some(HashSet::from(["a".to_owned(), "c".to_owned()]))
+        );
     }
 
     #[tokio::test]
