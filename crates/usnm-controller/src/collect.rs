@@ -278,15 +278,19 @@ impl<'a, R: Runner> Worker<'a, R> {
             }
             host.check()?;
             // As in the tick, the jobs that did arrive are published although others did not, and
-            // a failed group does not keep the next one waiting.
-            let brought = host.spool_out(group).await;
+            // a failed group does not keep the next one waiting. A group whose trust list did not
+            // go up after its results is not published: a host may be held since the last list.
+            let (brought, fresh) = host.spool_out(group).await;
             host.check()?;
             // The service's stop time and the archive's wait have room for one long step. The next
             // hold brings the group again.
             if self.idle()?.is_some() {
                 break;
             }
-            let published = host.collect(group).await;
+            let published = match fresh {
+                true => host.collect(group).await,
+                false => Ok(()),
+            };
             for (step, said) in [("spool-out", &brought), ("collect", &published)] {
                 if let Err(error) = said {
                     tracing::warn!(
@@ -394,6 +398,8 @@ mod tests {
         bad: BTreeSet<usize>,
         /// Jobs whose results do not arrive.
         lost: BTreeSet<usize>,
+        /// The trust list does not go up after these jobs' results. What the step says instead.
+        stale: BTreeMap<usize, String>,
         /// Steps that ran, with their jobs.
         ran: RefCell<Vec<(String, Vec<usize>)>>,
         locked: Cell<bool>,
@@ -471,8 +477,15 @@ mod tests {
                     if let Some(then) = self.at_spool_out.borrow_mut().take() {
                         then();
                     }
+                    let nonce = vars["BATCH_NONCE"];
+                    assert_eq!(nonce.len(), 32);
+                    if let Some(said) = jobs.iter().find_map(|n| self.stale.get(n)) {
+                        return Err(said.clone());
+                    }
                     match jobs.iter().any(|n| self.lost.contains(n)) {
-                        true => Err("not all arrived".into()),
+                        true => Err(format!(
+                            "usnm-boinc: trust list current {nonce}\nnot all arrived"
+                        )),
                         false => Ok(json!("")),
                     }
                 }
@@ -718,6 +731,24 @@ mod tests {
         let first: Vec<usize> = steps.iter().map(|jobs| jobs[0]).collect();
         assert_eq!(first, [1, 101, 201, 1]);
         assert_eq!(worker.hold().await.unwrap(), done(1, 1, 100, 0));
+    }
+
+    #[tokio::test]
+    async fn a_group_without_a_new_trust_list_is_not_published() {
+        // The second says it with a nonce that is not this call's.
+        let forged = format!("usnm-boinc: trust list current {}", "0".repeat(32));
+        for said in ["the trust list did not go up".to_owned(), forged] {
+            let mut bench = Bench::new(1..=200);
+            bench.fake.stale = [(50, said)].into();
+            let worker = bench.worker();
+            assert_eq!(worker.hold().await.unwrap(), done(2, 1, 200, 0));
+            let firsts: Vec<usize> = bench.fake.collected().iter().map(|j| j[0]).collect();
+            assert_eq!(firsts, [101]);
+            // The next hold brings it again, with a list that does go up.
+            bench.fake.stale.clear();
+            assert_eq!(bench.worker().hold().await.unwrap(), done(1, 0, 100, 0));
+            assert_eq!(bench.fake.collected().len(), 2);
+        }
     }
 
     #[tokio::test]

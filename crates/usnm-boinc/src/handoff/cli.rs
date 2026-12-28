@@ -93,6 +93,15 @@ pub enum HandoffCommands {
         #[arg(long)]
         failed_result: Option<PathBuf>,
     },
+    /// Server side: write trust.json to the container, as it is now. The spool-out step runs it
+    /// after its last put-spool, so that a hold recorded meanwhile is in the list its results are
+    /// collected with (#2738).
+    PutTrust {
+        #[arg(long)]
+        to_url: String,
+        #[arg(long)]
+        trust: PathBuf,
+    },
     /// Server side, by an operator (#2518): settle a submitted single-page job whose own
     /// workunit BOINC assimilated without result.json or text.txt as a terminal failure. Writes
     /// the `_no_output_files` marker in its assimilator spool and nothing else, so the next tick
@@ -232,6 +241,10 @@ pub async fn run(command: HandoffCommands) -> anyhow::Result<()> {
                     println!("requeued");
                 }
             }
+        }
+        HandoffCommands::PutTrust { to_url, trust } => {
+            let store = usnm_store::open(&to_url)?;
+            x::put_trust(store.as_ref(), Some(&trust)).await?;
         }
         HandoffCommands::SettleMissingOutput { root, spool, job } => {
             use crate::bundle::spool::Settled;

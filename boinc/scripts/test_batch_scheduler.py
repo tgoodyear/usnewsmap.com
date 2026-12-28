@@ -8,6 +8,7 @@ import itertools
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -3238,6 +3239,29 @@ class NativePlanTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
             self.tick(resume_native=True)
         self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertNotIn("native_recollect", self.state)
+
+    def test_a_kept_result_left_for_want_of_the_trust_list_keeps_its_one_try(self):
+        # #2738: nothing was tried on these, so they are not off the list, but the tick still fails.
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        ids = sorted(self.state["native_paused"]["jobs"])
+        for combined in (False, True):
+            def collect_batch(pairs):
+                error = RuntimeError("bridge/spool-out failed")
+                error.uncollected = ids[:3]
+                batch.raise_transport_errors([error, *([batch.FailureReceiptError("no receipt")] if combined else [])])
+            self.fake.collect_batch = collect_batch
+            with self.assertRaisesRegex(RuntimeError, "spool-out failed"):
+                self.tick(resume_native=not combined)
+            self.assertEqual(self.state["native_recollect"], ids[:3])
+        del self.fake.collect_batch
+        self.fake.actions.clear()
+        self.tick()
+        self.assertEqual(sorted(a[1] for a in self.fake.actions if a[0] == "collect"), ids[:3])
         self.assertNotIn("native_recollect", self.state)
 
     def test_a_failed_second_collect_fails_the_tick_even_beside_another_unpublished_result(self):
@@ -7457,9 +7481,9 @@ class BatchedStepsTests(unittest.TestCase):
                          [("bridge", "submit-remote", self.J1), ("bridge", "submit-remote", self.J2)])
         sent = self.steps(t, lambda: t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)]))
         # Off: the per-job flow, spool-out then collect for each job in turn.
-        self.assertEqual([(x[0], x[1], x[2]["JOB_ID"]) for x in sent], [
-            ("bridge", "spool-out", self.J1), ("handoff", "collect", self.J1),
-            ("bridge", "spool-out", self.J2), ("handoff", "collect", self.J2)])
+        self.assertEqual([(x[0], x[1], x[2].get("JOB_ID") or x[2]["HANDOFF_SPOOLS"]) for x in sent], [
+            ("bridge", "spool-out", f"{self.J1}={self.S1}"), ("handoff", "collect", self.J1),
+            ("bridge", "spool-out", f"{self.J2}={self.S2}"), ("handoff", "collect", self.J2)])
 
     def test_off_a_failure_says_which_jobs_it_got_to(self):
         t = batch.Transport(queue_config(), Path("."))
@@ -7477,17 +7501,23 @@ class BatchedStepsTests(unittest.TestCase):
         sent = []
 
         def step(target, name, **v):
-            sent.append((target, name, v.get("JOB_ID")))
-            if (name, v.get("JOB_ID")) == ("spool-out", self.J1):
+            sent.append((target, name, v.get("JOB_ID") or v["HANDOFF_SPOOLS"]))
+            if (name, v.get("JOB_ID") or v["HANDOFF_SPOOLS"]) == ("spool-out", f"{self.J1}={self.S1}"):
                 raise RuntimeError("bridge/spool-out failed")
 
         with patch.object(t, "step", side_effect=step), self.assertRaises(RuntimeError):
             t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)])
-        self.assertEqual(sent, [("bridge", "spool-out", self.J1)])
+        self.assertEqual(sent, [("bridge", "spool-out", f"{self.J1}={self.S1}")])
+
+    @staticmethod
+    def spool_out_failure(nonce=None):
+        error = RuntimeError("bridge/spool-out failed")
+        error.trust_current = [nonce] if nonce else []
+        return error
 
     def test_batched_spool_out_failure_still_collects_every_job_then_fails(self):
         # A failed batch spool-out (B's) must not keep A unpublished: collection runs for all,
-        # and the spool-out error is raised afterwards.
+        # and the spool-out error is raised afterwards. The step says the trust list went up.
         for collect_flag in (True, False):
             with self.subTest(batch_collect=collect_flag):
                 t = batch.Transport(queue_config(), Path("."), batch_spool_out=True,
@@ -7497,7 +7527,8 @@ class BatchedStepsTests(unittest.TestCase):
                 def step(target, name, **v):
                     sent.append((target, name, v.get("JOB_ID") or v.get("JOB_IDS")))
                     if name == "spool-out":
-                        raise RuntimeError("bridge/spool-out failed")
+                        self.assertRegex(v["BATCH_NONCE"], r"\A[0-9a-f]{32}\Z")
+                        raise self.spool_out_failure(v["BATCH_NONCE"])
 
                 with patch.object(t, "step", side_effect=step), \
                         self.assertRaisesRegex(RuntimeError, "spool-out"):
@@ -7507,6 +7538,77 @@ class BatchedStepsTests(unittest.TestCase):
                     self.assertEqual(collects, [("handoff", "collect", f"{self.J1},{self.J2}")])
                 else:
                     self.assertEqual(collects, [("handoff", "collect", self.J1), ("handoff", "collect", self.J2)])
+
+    def test_without_a_new_trust_list_nothing_of_the_group_is_collected(self):
+        # #2738: a complete result of an earlier attempt could be there, and the list from before a hold.
+        for nonce in (None, "0" * 32):
+            for flags in ({"batch_collect": True}, {}):
+                with self.subTest(nonce=nonce, **flags):
+                    t = batch.Transport(queue_config(), Path("."), batch_spool_out=True, **flags)
+                    sent = []
+
+                    def step(target, name, **v):
+                        sent.append((name, v.get("HANDOFF_SPOOLS") or v.get("JOB_ID") or v.get("JOB_IDS")))
+                        if name == "spool-out" and self.J1 in v["HANDOFF_SPOOLS"]:
+                            raise self.spool_out_failure(nonce)
+
+                    with patch.object(batch, "STEP_IDS", 1), patch.object(t, "step", side_effect=step), \
+                            self.assertRaisesRegex(RuntimeError, "spool-out"):
+                        t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)])
+                    self.assertEqual([x for x in sent if x[0] == "collect"], [("collect", self.J2)])
+
+    def test_a_job_whose_own_spool_out_failed_is_left_out_of_a_batched_collect(self):
+        t = batch.Transport(queue_config(), Path("."), batch_collect=True)
+        sent = []
+
+        def step(target, name, **v):
+            sent.append((name, v.get("HANDOFF_SPOOLS") or v.get("JOB_IDS")))
+            if sent[-1] == ("spool-out", f"{self.J1}={self.S1}"):
+                raise RuntimeError("bridge/spool-out failed")
+
+        with patch.object(t, "step", side_effect=step), self.assertRaisesRegex(RuntimeError, "spool-out"):
+            t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)])
+        self.assertEqual([x for x in sent if x[0] == "collect"], [("collect", self.J2)])
+
+    def test_a_failed_collect_names_the_jobs_nothing_was_tried_on(self):
+        # The tick gives a kept native result among them its one try later (#2738).
+        def said(nonce):
+            return self.spool_out_failure(nonce)
+
+        both = {"batch_spool_out": True, "batch_collect": True}
+        cases = (("spool-out", lambda v: said(None), True),  # whatever the reason: no line, no try
+                 ("spool-out", lambda v: said("0" * 32), True),
+                 ("spool-out", lambda v: batch.StepLockTimeout("spool-out: nothing ran"), True),
+                 ("spool-out", lambda v: said(v["BATCH_NONCE"]), False),  # the job's own failure
+                 ("collect", lambda v: batch.StepLockTimeout("collect: nothing ran"), True),
+                 ("collect", lambda v: RuntimeError("collect failed"), False))
+        for flags, budget in (({}, None), ({"batch_collect": True}, None), ({"batch_spool_out": True}, None),
+                              (both, None), (both, 100)):
+            for number, (failing, failure, left) in enumerate(cases):
+                with self.subTest(case=number, budget=budget, **flags):
+                    t = batch.Transport(queue_config(), Path("."), **flags)
+
+                    def step(target, name, **v):
+                        if name == failing and self.J1 in (v.get("HANDOFF_SPOOLS") or v.get("JOB_IDS") or v["JOB_ID"]):
+                            raise failure(v)
+
+                    with patch.object(batch, "STEP_IDS", 1), patch.object(t, "step", side_effect=step), \
+                            self.assertRaisesRegex(RuntimeError, failing) as raised:
+                        t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)], budget_seconds=budget)
+                    self.assertEqual(list(getattr(raised.exception, "uncollected", [])), [self.J1] if left else [])
+
+    def test_a_failed_step_says_which_trust_list_went_up(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        t = batch.Transport(queue_config(), Path(state.name))
+        nonce = "ab" * 16
+        for line, expected in ((f"usnm-boinc: trust list current {nonce}", [nonce]),
+                               (f"trust list current {nonce}", [nonce]),
+                               (f"trust list current {nonce}0", []), ("the trust list did not go up", [])):
+            with self.subTest(line=line), self.assertRaises(RuntimeError) as raised:
+                t.run(["sh", "-c", 'printf "%s\\nspool-out failed for 1 of 3 jobs\\n" "$1" >&2; exit 1', "sh", line],
+                      "bridge/spool-out")
+            self.assertEqual(raised.exception.trust_current, expected)
 
     def test_per_job_collect_goes_on_past_a_failure_when_spool_out_is_batched(self):
         t = batch.Transport(queue_config(), Path("."), batch_spool_out=True)
@@ -7566,7 +7668,8 @@ class BatchedStepsTests(unittest.TestCase):
         self.assertEqual(collect(10, 1), (group, pairs[:1], None))
         # A failed group doesn't stop the next one, and the failure says which pairs were tried.
         sent, tried, error = collect(10, 30, fail=(1,))
-        self.assertEqual((sent, tried, str(error)), (group * 2, pairs[:2], "spool-out failed"))
+        # Its trust list did not go up, so it is not collected.
+        self.assertEqual((sent, tried, str(error)), (["spool-out"] + group, pairs[:2], "spool-out failed"))
         for flags in ({}, {"batch_spool_out": True}, {"batch_collect": True}):
             with self.assertRaisesRegex(ValueError, "--collect-budget-secs needs"):
                 batch.Transport(queue_config(), Path("."), **flags).collect_batch(pairs, budget_seconds=5)
@@ -8149,6 +8252,12 @@ class TimingsTests(unittest.TestCase):
         self.assertEqual(receipt["stdout_tail"], "out\ufffd")
         self.assertEqual(receipt["stderr_tail"], "err\ufffd")
 
+    @staticmethod
+    def failed_output(argv):
+        """Of a step that failed for some jobs only: a spool-out says its trust list went up."""
+        nonce = re.search(r"BATCH_NONCE=([0-9a-f]{32})", " ".join(argv))
+        return "private-output" + (f"\nusnm-boinc: trust list current {nonce[1]}\n" if nonce else "")
+
     def test_batch_keeps_collecting_and_reports_later_receipt_write_failure(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         t = batch.Transport(queue_config(), directory, batch_spool_out=True)
@@ -8156,7 +8265,7 @@ class TimingsTests(unittest.TestCase):
 
         def run(argv, **kwargs):
             calls.append(argv)
-            return subprocess.CompletedProcess(argv, 1, "", "private-output")
+            return subprocess.CompletedProcess(argv, 1, "", self.failed_output(argv))
 
         replace = batch.os.replace
         replacements = []
@@ -8194,7 +8303,6 @@ class TimingsTests(unittest.TestCase):
     def test_receipt_cleanup_failure_still_allows_remaining_batch_collection(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         t = batch.Transport(queue_config(), directory, batch_spool_out=True)
-        failed = subprocess.CompletedProcess([], 1, "", "private-output")
         unlink = Path.unlink
         leftover = []
 
@@ -8202,7 +8310,10 @@ class TimingsTests(unittest.TestCase):
             leftover.append(path)
             raise OSError("private-path")
 
-        with patch.object(batch.subprocess, "run", return_value=failed) as run, \
+        def fail(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 1, "", self.failed_output(argv))
+
+        with patch.object(batch.subprocess, "run", side_effect=fail) as run, \
                 patch.object(batch.os, "replace", side_effect=OSError("private-path")), \
                 patch.object(Path, "unlink", refuse_cleanup), \
                 self.assertRaises(batch.FailureReceiptError) as caught:
@@ -10787,7 +10898,7 @@ class StepChunkingTests(unittest.TestCase):
         def step(target, name, **v):
             sent.append(name)
             if name == "spool-out" and not sent.count("spool-out") - 1:
-                raise RuntimeError("bridge/spool-out failed")
+                raise BatchedStepsTests.spool_out_failure(v["BATCH_NONCE"])
 
         with patch.object(t, "step", side_effect=step), self.assertRaisesRegex(RuntimeError, "spool-out"):
             t.collect_batch(pairs)
