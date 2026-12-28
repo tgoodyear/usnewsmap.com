@@ -105,6 +105,8 @@ struct World {
     busy: usize,
     /// The second claim goes on once an export runs, so it hangs if they do not overlap.
     overlap: bool,
+    /// This submit goes on once so many exports have begun, or fails the test.
+    submit_beside: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -377,6 +379,16 @@ impl Runner for Fake {
             while !self.world.borrow().ran.contains_key("export") {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+        }
+        let beside = self.world.borrow().submit_beside;
+        if let Some((_, exports)) = beside.filter(|(n, _)| step == "submit-remote" && nth == *n) {
+            let begun = async {
+                while self.world.borrow().ran.get("export").copied() < Some(exports) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let begun = tokio::time::timeout(Duration::from_secs(20), begun).await;
+            begun.expect("no export ran beside the submit");
         }
         let out = if step == "push" {
             self.world.borrow().push(argv)
@@ -671,13 +683,65 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
     assert_eq!(line["open_slices"], 0);
 }
 
-/// Kills the worker before and after each step that a whole refill takes.
+/// The third slice is exported while the second is submitted. The first goes out alone, as BOINC may
+/// refuse all of it.
+#[tokio::test]
+async fn pg_controller_a_slice_is_exported_beside_a_submit() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().submit_beside = Some((2, 3));
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    bench.all_done(1..=PAGES, "").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["submitted"], PAGES);
+    assert_eq!(result["refill"]["ended"], "dry");
+    let log = bench.fake.world.borrow().log.clone();
+    let nth = |step: &str, begins: bool, n: usize| {
+        log.iter()
+            .enumerate()
+            .filter(|(_, (s, b))| s == step && *b == begins)
+            .nth(n - 1)
+            .unwrap()
+            .0
+    };
+    assert!(nth("submit-remote", false, 1) < nth("export", true, 2));
+    assert!(nth("export", true, 3) < nth("submit-remote", false, 2));
+}
+
+/// BOINC refuses a slice while the next is exported. That one waits for the next hold, and none of
+/// its jobs is lost or sent twice.
+#[tokio::test]
+async fn pg_controller_a_slice_exported_beside_a_refused_one_goes_out_later() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().refuse = (11..=20).collect();
+    bench.step("w1").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["ended"], "jobs_refused");
+    assert_eq!(result["refill"]["submitted"], 10);
+    assert_eq!(bench.ran("export"), 3);
+    assert_eq!(bench.submitted().len(), 10);
+    bench.fake.world.borrow_mut().refuse.clear();
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done(1..=PAGES, "").await;
+}
+
+/// Kills the worker before and after each step that a whole refill takes, also where a slice is
+/// exported beside a submit.
 #[tokio::test]
 async fn pg_controller_a_worker_killed_anywhere_submits_no_job_twice() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
         return;
     };
+    bench.refill().hold_slices = 4;
     without_scans(&bench).for_each(drop);
     bench.step("w1").await;
     let ran = bench.fake.world.borrow().ran.clone();
@@ -686,7 +750,8 @@ async fn pg_controller_a_worker_killed_anywhere_submits_no_job_twice() {
         for nth in 1..=times {
             for done in [false, true] {
                 let at = (known(&step), nth, done);
-                let bench = Bench::new(PAGES, Mode::Live, "").await.unwrap();
+                let mut bench = Bench::new(PAGES, Mode::Live, "").await.unwrap();
+                bench.refill().hold_slices = 4;
                 let pages = without_scans(&bench);
                 let note = format!("{at:?}");
                 assert!(bench.killed(at).await, "{note} was not reached");
