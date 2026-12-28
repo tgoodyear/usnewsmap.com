@@ -75,8 +75,22 @@ python3 check_old_podman.py --wrapper docker_wrapper --dockerfile Dockerfile --j
 Exit status 0 means that the image was built, pause, resume and a restart worked, and the task
 finished. Then compare the outputs in `EMPTY_DIR/slots/0` as in step 5.
 
-**Row 6.** That script is for Linux only. Start the native app in a folder with the same two
-input files, check that it ends with `boinc_finish_called` there, and compare the outputs. A new
+The script removes the image name an earlier check left, so the wrapper has to build its own.
+
+**Row 6.** That script is for Linux only. A native build refuses a job that names another build or
+the container's worker, so first make the bundle's manifest into one for this build. The `pages`
+file stays the same.
+
+```sh
+python3 boinc/scripts/native_test_bundle.py --bundle ocr_bundle.json --build usnm_native_build.json \
+  --out native/ocr_bundle.json
+```
+
+Start the native app in a folder with the build's files, `pages` and the new `ocr_bundle.json`, and
+check that it ends with `boinc_finish_called` there. Compare the outputs as in step 5, with
+`--by-scan`. Do the same with the long bundle: stop the app after about 5 pages, start it again in
+the same folder, and check that it goes on from there. The Windows test jobs in step 3 are single
+pages, too short for that. A new
 Windows build also needs its [challenge run](native-ocr.md#trust-per-build) recorded before it can
 be published.
 
@@ -105,9 +119,12 @@ These two rows fail most, and this step costs no database write and no release w
 
 **Native app.** `usnm_ocr_native` has no plan class and takes single pages, not bundles. Submit the
 three short pages, each as a job of its own, through `usnm-boinc submit --app usnm_ocr_native
---target-host`. It pins the version and leaves the batch at 0. It needs a
-[trusted](native-ocr.md#trust) test computer, and it only picks a version that isn't on hold, so
-submit inside the window of step 4.
+--target-host`. It pins the version and leaves the batch at 0. It also needs:
+
+- `--trust`, the trust file, in which the test computer is [trusted](native-ocr.md#trust) for this build.
+- `--native-versions`, the versions the feeder can load now. `bridge-job.sh` reads them from the
+  database when it submits; without them there is no version to pick. A version on hold isn't
+  among them, so submit inside the window of step 4.
 
 Creating jobs writes to the production database, so it needs approval. Ask once for the whole
 test: the jobs, the window, the pause and resume, and deleting the test outputs.
@@ -116,24 +133,27 @@ test: the jobs, the window, the pause and resume, and deleting the test outputs.
 
 1. Release the version with `app-version-hold.php --action release --apply`. It takes both apps.
 2. Ask each test computer to contact the project.
-3. When every test job has been sent, or after 15 minutes, hold the version again.
-4. Check that no other job was sent on it.
+3. When every test job has been sent, or after 15 minutes, hold the version again with
+   `--action hold --accept-stranded --apply`. The test jobs are pinned to the version and not
+   finished yet, and the tool refuses to hold it without that option.
+4. Check that the hold took effect: the tool ended with 0, and every row of the version is held.
+5. Check that no other job was sent on it.
 
 A hold doesn't affect jobs already on a computer. Hold at once if an ordinary job goes out on
 the new version.
 
 ### 5. Watch and compare
 
-| Check                        | Pass                                                                                                                                            |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Version                      | the result's app version is the one under test                                                                                                  |
-| Outcome                      | success, exit status 0, validated                                                                                                               |
-| Engine                       | no `usnm_engine_failure` line in stderr                                                                                                         |
-| Pause and resume             | the long job, paused mid-page after about 5 pages, continues from that page                                                                     |
-| Pages                        | every page of the bundle is in the result, none twice                                                                                           |
-| Text and layout              | `compare_ocr_version.py` says PASS, or REVIEW and a person accepted the listed pages                                                            |
-| Graphics card (rows 2, 3, 7) | a graphics card task that was running keeps running and validates                                                                               |
-| Low memory (row 5)           | when the machine or Podman's virtual machine runs out of memory, the page is retried after a few minutes and the job doesn't fail with exit 137 |
+| Check                        | Pass                                                                                                                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Version                      | the result's app version is the one under test                                                                                                               |
+| Outcome                      | success, exit status 0, validated                                                                                                                            |
+| Engine                       | no `usnm_engine_failure` line in stderr                                                                                                                      |
+| Pause and resume             | the long job, paused mid-page after about 5 pages, continues from that page. Rows 6 and 7: the stop and restart of step 1, and a page job paused and resumed |
+| Pages                        | every page of the bundle is in the result, none twice                                                                                                        |
+| Text and layout              | `compare_ocr_version.py` says PASS, or REVIEW and a person accepted the listed pages                                                                         |
+| Graphics card (rows 2, 3, 7) | a graphics card task that was running keeps running and validates                                                                                            |
+| Low memory (row 5)           | when the machine or Podman's virtual machine runs out of memory, the page is retried after a few minutes and the job doesn't fail with exit 137              |
 
 A page that goes over the container's own memory limit fails at once, by design, and isn't a pass
 for the last check. Don't force a memory shortage on a computer in use. If none happens, row 5 is
@@ -149,7 +169,10 @@ python3 boinc/scripts/compare_ocr_version.py --baseline OLD_RESULTS_JSON OLD_TEX
 
 The image digest in `results.json` is the one the job names. A test job made from one of these
 bundles names the 1.06 worker whichever worker ran, so the version check above is what shows that.
-For the native app, compare the outputs of step 1, because its test jobs are single pages. The script exits with 0 (PASS), 1 (FAIL) or 2 (REVIEW).
+
+For the native app, compare the outputs of step 1 with `--by-scan`. Then compare what its test jobs
+returned, with one `--new-page RESULT_JSON TEXT LAYOUT` for each of the three pages in place of
+`--new`. The script exits with 0 (PASS), 1 (FAIL) or 2 (REVIEW).
 Its limits are at the top of the file. They were set before any 1.12 result was seen. If a
 version misses them, report that; don't change the limits to fit.
 

@@ -92,6 +92,12 @@ class Task:
     def exited(self):
         return self.wrapper.poll() is not None
 
+    def stop(self):
+        """Kills a wrapper that is still running, and waits until it is gone."""
+        if self.wrapper and not self.exited():
+            self.wrapper.kill()
+            self.wrapper.wait()
+
 
 def container():
     return podman("ps", "--all", "--filter", "name=check_0", "--format", "{{.Names}}|{{.Status}}")
@@ -107,6 +113,8 @@ def main():
     a = parser.parse_args()
     if container():
         sys.exit("a container of an earlier check is still here")
+    # An image an earlier check left would be used as it is, and the build never tried.
+    podman("untag", "localhost/boinc__check__check:latest")
     version = podman("--version")
     print(version, flush=True)
     task, failed = Task(a, version.split()[-1]), []
@@ -116,10 +124,28 @@ def main():
         if not ok:
             failed.append(what)
 
+    try:
+        exercise(a, task, check)
+    finally:
+        # After a timeout or an error, nothing of the check stays behind.
+        task.stop()
+        left = container()
+        if left:
+            podman("rm", "--force", left.split("|")[0])
+    log = (task.dir / "stderr.txt").read_text() if (task.dir / "stderr.txt").exists() else ""
+    check("build succeeded" in log, "the image was built in this run")
+    print(log)
+    print(json.dumps({"podman": version, "failed": failed}))
+    return 1 if failed else 0
+
+
+def exercise(a, task, check):
     task.start()
     up = task.wait(lambda: task.exited() or "Up" in container(), 600)
-    check(up and not task.exited(), "the image was built and the container started")
-    if a.pause and not task.exited():
+    check(up and not task.exited(), "the container started")
+    if a.pause and task.exited():
+        check(False, "the wrapper ended before the pause was tried")
+    elif a.pause:
         task.wait(lambda: False, 5)
         task.send(CONTROL, "<suspend/>")
         check(task.wait(lambda: "paused" in container().lower(), 30), "suspend pauses the container")
@@ -127,12 +153,17 @@ def main():
         check("paused" in container().lower() and not task.exited(), "it stays paused, and the wrapper stays")
         task.send(CONTROL, "<resume/>")
         check(task.wait(lambda: "Up" in container() and "paused" not in container().lower(), 30), "resume unpauses it")
-    if a.restart and not task.exited():
+    if a.restart and task.exited():
+        check(False, "the wrapper ended before the restart was tried")
+    elif a.restart:
         # The worker writes its checkpoint after each page; the output files come only at the end.
         done = (task.dir / "ocr_checkpoint.json").exists
         check(task.wait(lambda: task.exited() or done(), a.timeout_secs) and not task.exited(), "a page was done before the restart")
         task.send(CONTROL, "<quit/>")
-        check(task.wait(task.exited, 60), "the wrapper quits when asked")
+        stopped = task.wait(task.exited, 60)
+        check(stopped, "the wrapper quits when asked")
+        if not stopped:  # A second wrapper must not start beside this one.
+            task.stop()
         print("     container after the quit:", container(), flush=True)
         task.shared[:] = bytes(8 * CHANNEL)
         task.start()
@@ -141,9 +172,6 @@ def main():
     code = finish.read_text().split()[0] if finish.exists() else "none"
     check(code == "0", f"the wrapper finished with {code}")
     check(not container(), "the container was removed")
-    print((task.dir / "stderr.txt").read_text())
-    print(json.dumps({"podman": version, "failed": failed}))
-    return 1 if failed else 0
 
 
 if __name__ == "__main__":
