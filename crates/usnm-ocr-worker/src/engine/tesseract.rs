@@ -8,6 +8,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use usnm_core::ocr_engine::{Digest, Fields, OcrEngineTag, TagError};
 
+use super::page_clock::{Over, PageClock};
 use super::{
     check_image_ref, column_cut, image_digest, invalid_output, models_digest, models_from_lock,
     read_output, route_with_catalog, tail, Engine, EngineError, EngineOutput, Exited, ReadFailed,
@@ -27,6 +28,8 @@ pub struct Tesseract {
     pub(super) dpi: u32,
     pub(super) threads: u32,
     pub(super) timeout: Duration,
+    /// As [`TesseractOptions::wall_limit`].
+    pub(super) wall_limit: Option<Duration>,
     /// Reads each page as column strips (`column_cut`), off by default.
     pub(super) column_cut: bool,
 }
@@ -152,7 +155,11 @@ pub struct TesseractOptions {
     pub dpi: u32,
     /// OpenMP threads per page (`OMP_THREAD_LIMIT`): 1 when pages run in parallel.
     pub threads: u32,
+    /// The limit on one page, by the system's clock unless `wall_limit` is set.
     pub timeout: Duration,
+    /// For a worker that is paused together with its engine, such as a BOINC container: `timeout`
+    /// then counts only the time the worker runs, and this limits the page by the system's clock.
+    pub wall_limit: Option<Duration>,
 }
 
 impl Default for TesseractOptions {
@@ -163,6 +170,7 @@ impl Default for TesseractOptions {
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(600),
+            wall_limit: None,
         }
     }
 }
@@ -187,6 +195,11 @@ async fn output_killed_first(
     #[cfg(not(target_os = "linux"))]
     let _ = host;
     child.wait_with_output().await
+}
+
+/// The failure of a read whose time ended.
+fn timed_out(over: Over) -> EngineError {
+    ReadFailed::error("timeout", "engine_timeout", over.to_string()).into()
 }
 
 async fn run(runner: &Runner, args: &[&str]) -> anyhow::Result<String> {
@@ -259,6 +272,7 @@ impl Tesseract {
             dpi: opts.dpi,
             threads: opts.threads.max(1),
             timeout: opts.timeout,
+            wall_limit: opts.wall_limit,
             column_cut: false,
         })
     }
@@ -334,15 +348,11 @@ impl Tesseract {
             .args(["-c", "tessedit_create_tsv=1"])
             .kill_on_drop(true);
         let child = output_killed_first(child, matches!(self.runner, Runner::Host(_)));
-        let out = tokio::time::timeout(self.timeout, child)
+        let out = self
+            .page_clock()
+            .within(child)
             .await
-            .map_err(|_| {
-                ReadFailed::error(
-                    "timeout",
-                    "engine_timeout",
-                    format!("tesseract took over {:?}", self.timeout),
-                )
-            })?
+            .map_err(timed_out)?
             .context("running tesseract")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
@@ -542,7 +552,7 @@ impl Tesseract {
         self.read_page_by(image, models, work, level, None).await
     }
 
-    /// [`Self::read_page`] by `deadline` when given: the copy of the scan
+    /// [`Self::read_page`] on `clock` when given: the copy of the scan
     /// and Tesseract's run share what's left of it. Without one, Tesseract
     /// gets the whole page timeout, as before the column cut.
     async fn read_page_by(
@@ -551,7 +561,7 @@ impl Tesseract {
         models: &str,
         work: &Path,
         level: Option<&str>,
-        deadline: Option<tokio::time::Instant>,
+        clock: Option<&PageClock>,
     ) -> Result<EngineOutput, EngineError> {
         // Tesseract runs in `work`, on paths relative to it, so the same
         // arguments serve the host binary and a container with `work` as
@@ -562,10 +572,8 @@ impl Tesseract {
                 let ext = image.extension().and_then(|e| e.to_str()).unwrap_or("img");
                 let copy = work.join(format!("input.{ext}"));
                 let copied = tokio::fs::copy(image, &copy);
-                let copied = match deadline {
-                    Some(d) => tokio::time::timeout_at(d, copied)
-                        .await
-                        .map_err(|_| self.timed_out())?,
+                let copied = match clock {
+                    Some(c) => c.within(copied).await.map_err(timed_out)?,
                     None => copied.await,
                 };
                 copied.map_err(|e| {
@@ -581,38 +589,27 @@ impl Tesseract {
             .and_then(|n| n.to_str())
             .context("scan file name isn't UTF-8")?
             .to_owned();
-        let timeout = match deadline {
-            Some(d) => self.left(d)?,
-            None => self.timeout,
+        let whole;
+        let clock = match clock {
+            Some(c) => c,
+            None => {
+                whole = self.page_clock();
+                &whole
+            }
         };
         let (text, alto) = self
-            .run_page(&input_name, "page", models, work, level, timeout)
+            .run_page(&input_name, "page", models, work, level, clock)
             .await?;
         self.output(models, text, alto)
     }
 
-    /// The read's timeout failure: the page took longer than `self.timeout`.
-    fn timed_out(&self) -> EngineError {
-        ReadFailed::error(
-            "timeout",
-            "engine_timeout",
-            format!("tesseract took over {:?}", self.timeout),
-        )
-        .into()
-    }
-
-    /// What's left until `deadline`, or the timeout failure when nothing is.
-    fn left(&self, deadline: tokio::time::Instant) -> Result<Duration, EngineError> {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            Err(self.timed_out())
-        } else {
-            Ok(left)
-        }
+    /// The time one page may take, starting now.
+    fn page_clock(&self) -> PageClock {
+        PageClock::new(self.timeout, self.wall_limit)
     }
 
     /// Runs Tesseract on `input` in `work`, which writes `<base>.txt` and
-    /// `<base>.xml` there, within `timeout`.
+    /// `<base>.xml` there, within what's left on `clock`.
     async fn run_page(
         &self,
         input: &str,
@@ -620,7 +617,7 @@ impl Tesseract {
         models: &str,
         work: &Path,
         level: Option<&str>,
-        timeout: Duration,
+        clock: &PageClock,
     ) -> Result<(String, Vec<u8>), EngineError> {
         let (mut cmd, mut guard) = self.runner.command(self.threads, Some(work), level);
         // `txt` and `alto` are Tesseract's config files for the two outputs
@@ -632,15 +629,10 @@ impl Tesseract {
             .args(["txt", "alto"])
             .kill_on_drop(true);
         let child = output_killed_first(child, matches!(self.runner, Runner::Host(_)));
-        let out = tokio::time::timeout(timeout, child)
+        let out = clock
+            .within(child)
             .await
-            .map_err(|_| {
-                ReadFailed::error(
-                    "timeout",
-                    "engine_timeout",
-                    format!("tesseract took over {:?}", self.timeout),
-                )
-            })?
+            .map_err(timed_out)?
             .context("running tesseract")?;
         let oom = match guard.as_mut() {
             Some(g) => g.finish().await,
@@ -734,10 +726,11 @@ impl Tesseract {
         work: &Path,
         level: Option<&str>,
     ) -> Result<EngineOutput, EngineError> {
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let bytes = tokio::time::timeout_at(deadline, tokio::fs::read(image))
+        let clock = self.page_clock();
+        let bytes = clock
+            .within(tokio::fs::read(image))
             .await
-            .map_err(|_| self.timed_out())?
+            .map_err(timed_out)?
             .map_err(|e| {
                 anyhow::Error::new(crate::worker::ScratchError(format!(
                     "reading the scan for the column cut: {e}"
@@ -745,23 +738,21 @@ impl Tesseract {
             })?;
         // On a timeout the blocking task is left to finish on its own: it
         // only decodes into memory, which it frees when it ends.
-        let cut = tokio::time::timeout_at(
-            deadline,
-            tokio::task::spawn_blocking(move || {
+        let cut = clock
+            .within(tokio::task::spawn_blocking(move || {
                 column_cut::decode_gray(&bytes).map(|g| {
                     let cut = column_cut::cut(&g);
                     (g, cut)
                 })
-            }),
-        )
-        .await
-        .map_err(|_| self.timed_out())?
-        .context("the column cut's task")?;
+            }))
+            .await
+            .map_err(timed_out)?
+            .context("the column cut's task")?;
         let (gray, cut) = match cut {
             Ok((g, c)) if c.strips.len() > 1 => (g, std::sync::Arc::new(c)),
             Ok((_, c)) => {
                 let out = self
-                    .read_page_by(image, models, work, level, Some(deadline))
+                    .read_page_by(image, models, work, level, Some(&clock))
                     .await?;
                 return Ok(cut_options(out, &c.describe(), Some(c.slope)));
             }
@@ -771,7 +762,7 @@ impl Tesseract {
                     "column cut: can't decode the scan, reading it whole: {e:#}"
                 );
                 let out = self
-                    .read_page_by(image, models, work, level, Some(deadline))
+                    .read_page_by(image, models, work, level, Some(&clock))
                     .await?;
                 return Ok(cut_options(out, "not decoded", None));
             }
@@ -787,28 +778,25 @@ impl Tesseract {
             let (g, c) = (gray.clone(), cut.clone());
             // Encoded in memory, so a task left running after a timeout
             // writes nothing into the scratch directory.
-            let (x0, png) = tokio::time::timeout_at(
-                deadline,
-                tokio::task::spawn_blocking(move || {
+            let (x0, png) = clock
+                .within(tokio::task::spawn_blocking(move || {
                     let mut png = std::io::Cursor::new(Vec::new());
                     let (x0, strip) = c.crop(&g, k);
                     strip
                         .write_to(&mut png, image::ImageFormat::Png)
                         .map(|()| (x0, png.into_inner()))
-                }),
-            )
-            .await
-            .map_err(|_| self.timed_out())?
-            .context("the column cut's task")?
-            .context("encoding a column strip")?;
+                }))
+                .await
+                .map_err(timed_out)?
+                .context("the column cut's task")?
+                .context("encoding a column strip")?;
             if let Err(e) = write_new(&path, &png).await {
                 let _ = tokio::fs::remove_file(&path).await;
                 return Err(e);
             }
-            let read = match self.left(deadline) {
-                Ok(left) => self.run_page(&name, &base, models, work, level, left).await,
-                Err(e) => Err(e),
-            };
+            let read = self
+                .run_page(&name, &base, models, work, level, &clock)
+                .await;
             let _ = tokio::fs::remove_file(&path).await;
             let (text, alto) = read?;
             text_bytes += text.len() as u64;
@@ -1178,7 +1166,7 @@ esac
         let lines = t.read_lines(&crops, "eng", work.path()).await.unwrap_err();
         assert!(lines.to_string().ends_with(": 1000\n"), "{lines}");
         let page = t
-            .run_page("page", "page", "eng", work.path(), None, t.timeout)
+            .run_page("page", "page", "eng", work.path(), None, &t.page_clock())
             .await
             .unwrap_err();
         assert!(page.to_string().ends_with(": 1000\n"), "{page}");
@@ -1200,6 +1188,29 @@ esac
         );
         assert!(e.contains("tesseract took over 200ms"), "{e}");
         // It did not wait for the stand-in to finish.
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_past_the_outer_limit_is_stopped_and_not_called_slow() {
+        let bin = tempfile::tempdir().unwrap();
+        let mut t = fake_tesseract(bin.path(), "hang").await;
+        t.timeout = Duration::from_secs(600);
+        t.wall_limit = Some(Duration::from_millis(200));
+        let work = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let e = t
+            .run_page("page", "page", "eng", work.path(), None, &t.page_clock())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("unfinished after 200ms"), "{e}");
+        assert!(!e.contains("tesseract took over"), "{e}");
         assert!(
             started.elapsed() < Duration::from_secs(25),
             "{:?}",

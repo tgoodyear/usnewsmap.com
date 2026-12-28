@@ -57,6 +57,7 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
         dpi: job.engine.dpi.into(),
         threads: 1,
         timeout: Duration::from_secs(job.engine.timeout_secs.into()),
+        wall_limit: None,
     })
     .await?;
     ensure!(

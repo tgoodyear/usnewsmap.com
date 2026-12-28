@@ -172,6 +172,7 @@ pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
                 dpi: opts.dpi,
                 threads: 1,
                 timeout: Duration::from_secs(opts.timeout_secs.into()),
+                wall_limit: None,
             })
             .await?,
         )
