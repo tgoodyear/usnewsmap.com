@@ -267,8 +267,10 @@ send_trust() {
   # Only a list that is known to be missing is none: with a share or a folder that can't be read,
   # collection would go on with the older list in the hand-off store.
   local seen
-  if ! seen=$(LC_ALL=C stat -L -c %F -- "$SHARE_DIR/gold/trust.json" 2>&1); then
-    [[ "$seen" == *": No such file or directory" ]] ||
+  # ls, not stat: its options and this message are the same on Linux and macOS.
+  if ! seen=$(LC_ALL=C ls -dL -- "$SHARE_DIR/gold/trust.json" 2>&1); then
+    # A link whose target is missing gives the same message, but a list was meant to be there.
+    [[ "$seen" == *": No such file or directory" ]] && [ ! -L "$SHARE_DIR/gold/trust.json" ] ||
       fail "the trust list can't be read ($seen); the results must not be collected yet"
     log "no gold/trust.json on the share; none sent"; return 0
   fi

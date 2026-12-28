@@ -4004,6 +4004,7 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
                 ("list", "", "put-trust", 1, both, "the trust list did not go up after the results"),
                 ("list", "", "put-spool", 1, both[:1], ""),
                 ("none", "", "", 0, both[:1], "none sent"),
+                ("dangling", "", "", 1, both[:1], "the trust list can't be read"),
                 ("unreadable", "", "", 1, both[:1], "the trust list can't be read")):
             with self.subTest(case=case, batched=batched, fails=fails):
                 for path in (trust, self.log):
@@ -4012,8 +4013,10 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
                 if case == "list":
                     with open(trust, "w") as f:
                         f.write("{}")
+                elif case == "dangling":
+                    os.symlink(trust + ".gone", trust)
                 elif case == "unreadable":
-                    # A link to itself: stat fails, for another reason than a missing file, as root too.
+                    # A link to itself: ls fails, for another reason than a missing file, as root too.
                     os.symlink(trust, trust)
                 r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True,
                                    env={**env, "SPOOL_IN_BATCH": batched, "STUB_FAILS": fails})
