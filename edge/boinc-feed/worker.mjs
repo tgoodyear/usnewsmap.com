@@ -1,7 +1,7 @@
 // A dashboard feed for a cloud-boinc project site: GET /feed.json answers the JSON document
 // cloud-boinc's work.php shows as panels (schema 1; README.md). It is built from the two public
 // endpoints of the OCR dashboard, /api/pipeline.json and /api/view.json, and from nothing else:
-// no secrets, no bindings, and nothing is logged but a reason.
+// no secrets, no binding but its own version's metadata, and nothing is logged but a reason.
 //
 // Every figure is a value the dashboard shows, or a plain sum its own code defines, under the
 // label the dashboard uses (shortened only to fit the feed's limits). A figure the dashboard
@@ -565,8 +565,15 @@ export function createHandler({
 let handler;
 
 export default {
-  async fetch(request) {
+  // x-feed-build is the tag deploy.sh gave this version. It is added here, after any cache, so it
+  // names the version that answered and not the one that filled the cache.
+  async fetch(request, env) {
     handler ??= createHandler({ fetchImpl: fetch, cache: caches.default });
-    return handler(request);
+    const answered = await handler(request);
+    const tag = env?.VERSION?.tag;
+    if (!tag) return answered;
+    const response = new Response(answered.body, answered);
+    response.headers.set("x-feed-build", tag);
+    return response;
   },
 };

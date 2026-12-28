@@ -1,0 +1,84 @@
+name: boinc-feed-deploy
+
+# Deploys the BOINC dashboard feed Worker (edge/boinc-feed) after main's ci passes. deploy.sh
+# does nothing when the live version was built from the same files.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Deploy even when the live version was built from the same files
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Outside the deploy queue: a run for a commit that is no longer main's head stops here, so it
+  # can never take the place of a pending deploy for the current head and then stand down.
+  current:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      current: ${{ steps.head.outputs.current }}
+    env:
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
+          persist-credentials: false
+      - id: head
+        name: Still main's head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: GITHUB_SHA="$DEPLOY_SHA" scripts/ci/head-of-main.sh
+
+  deploy:
+    needs: current
+    if: needs.current.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    environment: prod
+    # deploy.sh waits up to ten minutes for the new version, then may put the old one back.
+    timeout-minutes: 25
+    concurrency:
+      group: boinc-feed-prod
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      # ci skips the edge job when a push doesn't touch edge/, so its success alone doesn't
+      # show that this tree passed its tests: run them on the commit being deployed.
+      - run: node --test edge/boinc-feed/worker.test.mjs edge/boinc-feed/deploy.test.mjs
+      - run: shellcheck -x -S warning edge/boinc-feed/deploy.sh
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.USNM_CI_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy the feed Worker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: edge/boinc-feed/deploy.sh $FORCE

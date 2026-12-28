@@ -7,7 +7,7 @@ It reads two public endpoints and nothing else:
 - `https://ocr.usnewsmap.com/api/pipeline.json`: the corpus data-flow stages.
 - `https://ocr.usnewsmap.com/api/view.json`: the fetch queue, volunteer activity and throughput.
 
-It has no bindings and no secrets, sends nothing but a plain `GET` to those two addresses, and logs only a reason when one fails (never an address or a body). It changes nothing on the dashboard or anywhere else.
+It has no secrets and no binding but its own version's metadata, sends nothing but a plain `GET` to those two addresses, and logs only a reason when one fails (never an address or a body). It changes nothing on the dashboard or anywhere else.
 
 ## What the feed shows
 
@@ -44,14 +44,16 @@ The project site fetches the feed about once a minute for each data center. The 
 
 ## Deploy
 
-The Worker is one file with no dependencies and no build step. With Wrangler:
+The [`boinc-feed-deploy`](../../.github/workflows/boinc-feed-deploy.yml) workflow deploys the Worker after `ci` passes for a push to `main`, for the head of `main` only. It runs the tests, then [`deploy.sh`](deploy.sh), which:
 
-```sh
-cd edge/boinc-feed
-npx wrangler deploy
-```
+1. compares the git tree of this directory with the `x-feed-build` header of the live feed, and stops if they match;
+2. deploys with Wrangler, tagging the version with the start of the tree hash;
+3. waits up to ten minutes for the feed to answer from the new version with a document that has cards;
+4. puts the previous version back and fails if it doesn't.
 
-`wrangler.jsonc` enables the `workers.dev` name and nothing else. With the API instead, upload `worker.mjs` as a module Worker: `PUT /accounts/<account>/workers/scripts/<name>` with a multipart form holding a `metadata` part (`{"main_module": "worker.mjs", "compatibility_date": "2026-10-01"}`, no bindings) and the module, then `POST /accounts/<account>/workers/scripts/<name>/subdomain` with `{"enabled": true, "previews_enabled": false}`.
+To deploy again without a change, run the workflow by hand with `force`. To run the script by hand, sign in with `az` as an account that can read the vault's secrets, and use Node 22 or later. To return to an older version, revert the change on `main`.
+
+`wrangler.jsonc` enables the `workers.dev` name and binds the version's own metadata, which the header needs. The script needs a live version to return to, so a Worker with a new name must first be deployed by hand with `npx wrangler deploy`.
 
 The feed's address is then `https://<name>.<account subdomain>.workers.dev/feed.json`. The project site needs a feed on a hostname other than its own, and `workers.dev` is one.
 
@@ -69,7 +71,7 @@ cboinc config-set --url https://<project site> --token-file <admin token file> \
 ## Tests
 
 ```sh
-node --test edge/boinc-feed/worker.test.mjs
+node --test edge/boinc-feed/worker.test.mjs edge/boinc-feed/deploy.test.mjs
 ```
 
 They run offline on Node's own test runner. `fixtures/` holds two small documents shaped like the dashboard's, with made-up values on a fixed day and only the fields the Worker reads and a few beside them; `fixtures/make-fixtures.mjs --out <directory>` writes them again. The test file carries a validator for every rule of the feed schema (limits, types, unknown fields, times, size), and checks that each document the Worker builds passes it: from the fixtures, with each source missing or stale, and with odd input. The fetching and caching run against stand-ins for `fetch` and the Cache API: one round of upstream requests per minute, requests arriving together, a cache that fails, a slow or oversized upstream and the 404 and 405 answers.
