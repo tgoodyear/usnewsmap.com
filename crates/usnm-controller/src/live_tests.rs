@@ -1875,6 +1875,19 @@ async fn pg_controller_claimed_pages_go_out_under_the_fetchers_lock() {
     bench.all_done([1, 2, 3, 11, 12].into_iter(), "").await;
 }
 
+/// The queue may give a page again that is already part of the slice. It goes out once.
+#[tokio::test]
+async fn pg_controller_a_page_claimed_again_is_in_the_slice_once() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(3, Mode::Live, "").await else {
+        return;
+    };
+    claimed_by_the_tick(&bench, &[2, 11]);
+    bench.step("w1").await;
+    bench.all_done([1, 2, 3, 11].into_iter(), "").await;
+    assert!(bench.submitted().values().all(|times| *times == 1));
+}
+
 /// Pages claimed ahead take no room, and later holds export them.
 #[tokio::test]
 async fn pg_controller_pages_are_claimed_ahead_of_the_room() {
@@ -1899,6 +1912,41 @@ async fn pg_controller_pages_are_claimed_ahead_of_the_room() {
         assert_eq!(bench.submitted().len(), sent);
         assert!(bench.submitted().values().all(|times| *times == 1));
     }
+}
+
+/// Each claim waits for the fetcher's lock, so a hold with pages left does not try at every slice.
+#[tokio::test]
+async fn pg_controller_a_busy_fetcher_holds_up_one_slice_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 10";
+    let Some(mut bench) = Bench::new(60, Mode::Live, flags).await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().slice_pages = 2;
+    bench.refill().hold_slices = 20;
+    bench.step("w1").await;
+    assert_eq!(bench.submitted().len(), 10);
+    let claims = {
+        let mut world = bench.fake.world.borrow_mut();
+        world.busy = usize::MAX;
+        world.finished = world.submitted.keys().cloned().collect();
+        world.ran["claim"]
+    };
+    bench.job().await;
+    bench.step("w1").await;
+    assert_eq!(bench.submitted().len(), 20);
+    assert_eq!(bench.ran("claim"), claims + 1);
+}
+
+#[test]
+fn the_stock_of_claimed_pages_grows_while_slices_use_it() {
+    assert_eq!(crate::live::ahead(4000, 0, 0), 500);
+    // A full slice was drawn from 500: those, and a step more.
+    assert_eq!(crate::live::ahead(4000, 0, 500), 1000);
+    assert_eq!(crate::live::ahead(4000, 3500, 500), 500);
+    assert_eq!(crate::live::ahead(4000, 4000, 0), 0);
+    assert_eq!(crate::live::ahead(0, 0, 500), 0);
 }
 
 /// The job does not wait for good, and does not call the queues empty.
