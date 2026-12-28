@@ -56,7 +56,8 @@ class World:
         self.sqlite.executescript("""
             CREATE TABLE workunit (id INTEGER PRIMARY KEY, name TEXT, xml_doc TEXT, canonical_resultid INT,
                 error_mask INT, assimilate_state INT, file_delete_state INT, transition_time INT);
-            CREATE TABLE result (id INTEGER PRIMARY KEY, workunitid INT, server_state INT, report_deadline INT);
+            CREATE TABLE result (id INTEGER PRIMARY KEY, workunitid INT, server_state INT, report_deadline INT,
+                received_time INT);
             CREATE TABLE settings (value INT); INSERT INTO settings VALUES (0);""")
         self.mysql = self.base / "mysql"
         self.mysql.write_text(FAKE_MYSQL.format(python=sys.executable, db=self.base / "db"))
@@ -105,7 +106,8 @@ class World:
         row = {**DONE, **changes}
         unit = self.sql(f"INSERT INTO workunit (name, xml_doc, {', '.join(row)}) VALUES (?, ?, ?, ?, ?, ?, ?)",
                         name, xml, *row.values())
-        self.sql("INSERT INTO result (workunitid, server_state, report_deadline) VALUES (?, 5, ?)", unit, PAST)
+        self.sql("INSERT INTO result (workunitid, server_state, report_deadline, received_time) VALUES (?, 5, ?, ?)",
+                 unit, PAST, PAST - 10)
         return unit
 
     def kept_path(self, job, ext="jp2"):
@@ -122,7 +124,8 @@ class World:
         attempt = self.archive / "batches/0001/db/chunk-0000-attempt-1"
         attempt.mkdir(parents=True)
         unit = {"id": 7, "name": "usnm_ocrb_" + bundle, "xml_doc": f"<a>\\n{bundle}_pages", **DONE}
-        result = {"id": 9, "workunitid": 7, "server_state": 5, "report_deadline": PAST, **changes}
+        result = {"id": 9, "workunitid": 7, "server_state": 5, "report_deadline": PAST,
+                  "received_time": PAST - 10, **changes}
         for name, row in (("workunit.tsv", unit), ("result.tsv", result)):
             (attempt / name).write_text("\t".join(row) + "\n" + "\t".join(map(str, row.values())) + "\n")
         chunk = {"chunk": 0, "ids": 1, "deleted": [7], "deleted_earlier": [], "deferred": [], "vanished": [],
@@ -279,6 +282,31 @@ class DryRun(Case):
         bundle, _ = self.w.bundle(row=False)
         self.w.archive_rows(bundle, report_deadline=NOW + 1000)
         self.kept("a result's deadline has not passed")
+
+    def test_the_seven_days_start_when_the_last_result_was_over(self):
+        self.w.bundle()
+        recent, old = NOW - 6 * 86400, NOW - 8 * 86400
+        late, unknown = "its workunit finished too recently", "when its workunit finished is not known"
+        for received, deadline, why in (
+                (recent, old, late), (old, recent, None), (0, recent, late), (0, old, None),
+                (0, 0, unknown), (None, old, unknown)):
+            with self.subTest(received=received, deadline=deadline):
+                self.w.sql("UPDATE result SET received_time = ?, report_deadline = ?", received, deadline)
+                self.kept(why) if why else self.assertEqual(self.w.run()["bundles"], 1)
+        self.w.sql("UPDATE result SET received_time = ?, report_deadline = ?", recent, old)
+        self.assertEqual(self.w.run("--min-finished-days", "5")["bundles"], 1)
+        # A second result: one that was never sent does not count, one that came in late does.
+        self.w.sql("UPDATE result SET received_time = ?", old)
+        self.w.sql("INSERT INTO result (workunitid, server_state, report_deadline, received_time) "
+                   "SELECT workunitid, 5, 0, 0 FROM result")
+        self.assertEqual(self.w.run()["bundles"], 1)
+        self.w.sql("UPDATE result SET received_time = ? WHERE report_deadline = 0", recent)
+        self.kept(late)
+
+    def test_an_archived_result_that_came_in_too_recently_keeps_the_bundle(self):
+        bundle, _ = self.w.bundle(row=False)
+        self.w.archive_rows(bundle, received_time=NOW - 6 * 86400)
+        self.kept("its workunit finished too recently")
 
     def test_keeps_a_file_another_workunit_names(self):
         bundle, _ = self.w.bundle()
