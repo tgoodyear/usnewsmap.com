@@ -13,7 +13,8 @@ What the stock wrapper does, and what it does with this patch:
 - Podman can't unpack an image that has files of several owners for a user without subordinate user
   ids. The patched wrapper then builds with Podman's `ignore_chown_errors`, which gives all files to
   that user. The worker runs as the container's root, which is that user either way.
-- It drops what Podman or Docker printed. The patched wrapper reports it for every failed build.
+- It drops what Podman or Docker printed. The patched wrapper reports it for every failed build, but
+  only once while it waits for a lost network connection.
 
 Applied to the Linux build (boinc/images/base/Containerfile) and the Mac build
 (build-mac-wrapper.sh).
@@ -85,6 +86,7 @@ REPLACEMENTS = (
      '            one_owner = change = true;\n'
      '        }\n'
      '        if (change) {\n'
+     '            show_output(out, "build");\n'
      '            snprintf(cmd, sizeof(cmd),\n'
      '                "%sbuild \\"%s\\" %s -t %s -f %s %s",\n'
      '                one_owner?"--storage-opt .ignore_chown_errors=true ":"",\n'
@@ -106,6 +108,9 @@ REPLACEMENTS = (
      '                show_output(out, "build");\n'
      '                if (wait_to_build_again(failures)) continue;\n'
      '                return -1;\n'),
+    ('            test_host_unreachable = true;\n',
+     '            if (!test_host_unreachable) show_output(out, "build");\n'
+     '            test_host_unreachable = true;\n'),
     ('            fprintf(stderr, "build command failed: %d\\n", retval);\n'
      '            return -1;\n'
      '        }\n'

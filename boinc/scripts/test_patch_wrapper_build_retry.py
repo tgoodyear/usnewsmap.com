@@ -146,7 +146,13 @@ static void boinc_waiting_for_network(bool) {}
 static void boinc_report_app_status(double, double, double) {}
 static int slept = 0;
 static void boinc_sleep(double s) { slept += (int)s; }
-static bool network_connected() { return true; }
+// $NETWORK has a digit for each check, 0 for no connection. The network is there after the last one.
+static size_t network_checks = 0;
+static bool network_connected() {
+    string checks = getenv("NETWORK") ? getenv("NETWORK") : "";
+    size_t i = network_checks++;
+    return i >= checks.size() || checks[i] != '0';
+}
 static bool verbose_std() { return false; }
 static bool verbose_all() { return false; }
 static bool output_has_str(vector<string> &out, const char* s) {
@@ -275,6 +281,13 @@ class BuildRetry(unittest.TestCase):
                     # Docker has no such option.
                     self.assertEqual(run(patched, "docker", NO_IDS=UNPACK, **env)[:3], (1, [without] * 4, 210))
 
+                    # Each failed build's output is reported, the ones that are changed at once too.
+                    stderr = run(patched, OLD="1", NO_IDS=UNPACK, **env)[3]
+                    self.assertEqual((stderr.count("unknown flag: --retry"), stderr.count(UNPACK)), (1, 1))
+                    # The network is lost at two failed builds: reported once, and not counted as tries.
+                    copy = "Error: unable to copy from source: no route to host"
+                    code, commands, slept, stderr = run(patched, REFUSAL=copy, FAILURES="2", NETWORK="010", **env)
+                    self.assertEqual((code, commands, slept, stderr.count(copy)), (0, [first] * 3, 20, 1))
                     # TIMEOUT alone has none of the words that the stock wrapper looks for.
                     for refusal in (TIMEOUT, "Error: " + TIMEOUT, "Error: unable to copy from source: i/o timeout"):
                         self.assertEqual(run(patched, REFUSAL=refusal, FAILURES="3", **env)[:3],
