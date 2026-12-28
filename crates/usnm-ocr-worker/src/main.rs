@@ -996,324 +996,6 @@ fn fetched_source(
         .context("publish-fetched needs --scan-cache-url or --scans-db")
 }
 
-#[cfg(test)]
-mod cli_tests {
-    use super::*;
-
-    /// Held by every test here that sets the environment: parsing reads
-    /// all of the flags' variables, and tests run in parallel.
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    #[test]
-    fn fetch_commands_parse_with_their_defaults() {
-        let _env = env_lock();
-        let parse = |args: &[&str]| {
-            let all = ["usnm-ocr-worker", "fetch"].iter().chain(args);
-            match Cli::try_parse_from(all).map(|c| c.command) {
-                Ok(Command::Fetch { command }) => Ok(command),
-                Ok(_) => panic!("not the fetch command"),
-                Err(e) => Err(e.to_string()),
-            }
-        };
-        let at = ["--db", "postgres://db.example/q", "--queue", "q"];
-        let with = |first: &[&'static str]| [first, &at[..]].concat();
-        match parse(&with(&["alerts"])).unwrap() {
-            FetchCommand::Alerts {
-                at,
-                egress,
-                stalled_mins,
-            } => {
-                assert_eq!((at.queue.as_str(), egress), ("q", None));
-                assert_eq!(stalled_mins, 360);
-            }
-            _ => panic!("not alerts"),
-        }
-        assert!(matches!(
-            parse(&with(&["status"])).unwrap(),
-            FetchCommand::Status { .. }
-        ));
-        // Who asked is never assumed, and a job gets at least one try.
-        let add = with(&["add", "--urls-file", "jobs.txt"]);
-        assert!(parse(&add).unwrap_err().contains("--requested-by"));
-        let add = [&add[..], &["--requested-by", "me"]].concat();
-        assert!(matches!(
-            parse(&add).unwrap(),
-            FetchCommand::Add {
-                max_attempts: 5,
-                priority: 0,
-                dry_run: false,
-                ..
-            }
-        ));
-        assert!(parse(&[&add[..], &["--max-attempts", "0"]].concat()).is_err());
-        // A pass names its egress and itself.
-        let run = with(&["run", "--part-dir", "/p", "--out", "/o"]);
-        assert!(parse(&run).is_err());
-        let run = [&run[..], &["--egress", "home", "--owner", "one"]].concat();
-        // Where it may write is never assumed either.
-        assert!(parse(&run).unwrap_err().contains("--dest-root"));
-        let run = [&run[..], &["--dest-root", "/o/a", "--dest-root", "/o/b"]].concat();
-        assert!(matches!(
-            parse(&run).unwrap(),
-            FetchCommand::Run {
-                workers: 2,
-                lease_mins: 15,
-                retry_mins: 60,
-                limit: None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn publish_fetched_reads_the_scans_db_when_named() {
-        let _env = env_lock();
-        const NAMES: [&str; 2] = ["USNM_OCR_SCAN_CACHE_URL", "USNM_OCR_SCANS_DB"];
-        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (name, value) in self.0.drain(..) {
-                    match value {
-                        Some(v) => std::env::set_var(name, v),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-        }
-        let _restore = Restore(NAMES.map(|n| (n, std::env::var_os(n))).to_vec());
-        for n in NAMES {
-            std::env::remove_var(n);
-        }
-        let source = |extra: &[&str]| {
-            let args = [
-                "usnm-ocr-worker",
-                "publish-fetched",
-                "--out-url",
-                "o",
-                "--node-id",
-                "node",
-                "--manifest",
-                "pages-v20261010-2",
-            ];
-            match Cli::try_parse_from(args.iter().chain(extra))
-                .unwrap()
-                .command
-            {
-                Command::PublishFetched {
-                    scan_cache_url,
-                    scans_db,
-                    ..
-                } => fetched_source(scan_cache_url, scans_db),
-                _ => panic!("expected publish-fetched"),
-            }
-        };
-        let server = "http://scans.example:8380";
-        let db = "postgres://db.example:5432/usnm_fetch?user=fetch_publisher";
-        // Neither: an error, not a guess.
-        assert!(source(&[]).is_err());
-        assert!(source(&["--scan-cache-url", "", "--scans-db", ""]).is_err());
-        // The index, as before.
-        assert_eq!(
-            source(&["--scan-cache-url", server]).unwrap(),
-            publish::Source::Index(server.into())
-        );
-        // The inventory wins when named, and an empty one is unset.
-        assert_eq!(
-            source(&["--scan-cache-url", server, "--scans-db", db]).unwrap(),
-            publish::Source::ScansDb(db.into())
-        );
-        assert_eq!(
-            source(&["--scans-db", db]).unwrap(),
-            publish::Source::ScansDb(db.into())
-        );
-        assert_eq!(
-            source(&["--scan-cache-url", server, "--scans-db", ""]).unwrap(),
-            publish::Source::Index(server.into())
-        );
-        // From the environment, as a unit sets it.
-        std::env::set_var(NAMES[0], server);
-        assert_eq!(source(&[]).unwrap(), publish::Source::Index(server.into()));
-        std::env::set_var(NAMES[1], db);
-        let s = source(&[]).unwrap();
-        assert_eq!(s, publish::Source::ScansDb(db.into()));
-        assert_eq!(s.name(), "scans-db");
-        // The location stays out of debug output.
-        assert!(!format!("{s:?}").contains("db.example"));
-        std::env::set_var(NAMES[1], "");
-        assert_eq!(source(&[]).unwrap().name(), "index");
-    }
-
-    #[test]
-    fn run_metadata_flag_and_environment_are_opt_in() {
-        let _env = env_lock();
-        const NAME: &str = "USNM_OCR_RUN_METADATA_DIR";
-        struct Restore(Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(value) => std::env::set_var(NAME, value),
-                    None => std::env::remove_var(NAME),
-                }
-            }
-        }
-        let _restore = Restore(std::env::var_os(NAME));
-        std::env::remove_var(NAME);
-        let args = [
-            "usnm-ocr-worker",
-            "run",
-            "--queue-url",
-            "queue",
-            "--out-url",
-            "output",
-            "--node-id",
-            "node",
-        ];
-        let path = |cli: Cli| match cli.command {
-            Command::Run {
-                run_metadata_dir, ..
-            } => run_metadata_dir,
-            _ => panic!("expected run"),
-        };
-        assert!(path(Cli::try_parse_from(args).unwrap()).is_none());
-        std::env::set_var(NAME, "environment-metadata");
-        assert_eq!(
-            path(Cli::try_parse_from(args).unwrap()),
-            Some(PathBuf::from("environment-metadata"))
-        );
-        assert_eq!(
-            path(
-                Cli::try_parse_from(
-                    args.into_iter()
-                        .chain(["--run-metadata-dir", "flag-metadata"])
-                )
-                .unwrap()
-            ),
-            Some(PathBuf::from("flag-metadata"))
-        );
-    }
-
-    #[test]
-    fn drain_on_stop_can_be_enabled_through_environment() {
-        let _env = env_lock();
-        struct RestoreEnv(Option<std::ffi::OsString>);
-
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(value) => std::env::set_var("USNM_OCR_DRAIN_ON_STOP", value),
-                    None => std::env::remove_var("USNM_OCR_DRAIN_ON_STOP"),
-                }
-            }
-        }
-
-        let _restore = RestoreEnv(std::env::var_os("USNM_OCR_DRAIN_ON_STOP"));
-        std::env::set_var("USNM_OCR_DRAIN_ON_STOP", "true");
-        let cli = Cli::try_parse_from([
-            "usnm-ocr-worker",
-            "run",
-            "--queue-url",
-            "https://example.queue.core.windows.net",
-            "--out-url",
-            "https://example.blob.core.windows.net/ocr-out",
-            "--node-id",
-            "node",
-        ])
-        .expect("parse environment-backed drain setting");
-        match cli.command {
-            Command::Run { drain_on_stop, .. } => assert!(drain_on_stop),
-            _ => panic!("expected run command"),
-        }
-    }
-
-    #[test]
-    fn locs_bucket_is_off_unless_named_and_never_under_a_second_apart() {
-        let _env = env_lock();
-        const NAMES: [&str; 2] = [
-            "USNM_PREFETCH_LOC_BUCKET",
-            "USNM_PREFETCH_LOC_BUCKET_GAP_MS",
-        ];
-        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (name, value) in self.0.drain(..) {
-                    match value {
-                        Some(v) => std::env::set_var(name, v),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-        }
-        let _restore = Restore(NAMES.map(|n| (n, std::env::var_os(n))).to_vec());
-        for n in NAMES {
-            std::env::remove_var(n);
-        }
-        let bucket = |extra: &[&str]| {
-            let args = [
-                "usnm-ocr-worker",
-                "prefetch",
-                "--manifest",
-                "m",
-                "--out",
-                "o",
-            ];
-            let cli = Cli::try_parse_from(args.iter().chain(extra)).unwrap();
-            match cli.command {
-                Command::Prefetch {
-                    loc_bucket,
-                    loc_bucket_gap_ms,
-                    loc_bucket_concurrency,
-                    ..
-                } => loc_bucket_config(
-                    loc_bucket.as_deref(),
-                    loc_bucket_gap_ms,
-                    loc_bucket_concurrency,
-                ),
-                _ => panic!("expected prefetch"),
-            }
-        };
-        // Off by default, and when empty.
-        assert!(bucket(&[]).unwrap().is_none());
-        assert!(bucket(&["--loc-bucket", ""]).unwrap().is_none());
-        // The flag, 2 s apart unless told otherwise.
-        let root = usnm_ocr_worker::loc::bucket::ROOT;
-        let b = bucket(&["--loc-bucket", root]).unwrap().unwrap();
-        assert_eq!((b.root.as_str(), b.gap), (root, Duration::from_secs(2)));
-        let b = bucket(&["--loc-bucket", root, "--loc-bucket-gap-ms", "9000"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(b.gap, Duration::from_secs(9));
-        assert!(bucket(&["--loc-bucket", root, "--loc-bucket-gap-ms", "0"]).is_err());
-        assert!(bucket(&["--loc-bucket", "https://tile.loc.gov/"]).is_err());
-        // One request at a time unless told otherwise, at most 16.
-        assert_eq!(bucket(&["--loc-bucket", root]).unwrap().unwrap().lanes, 1);
-        let b = bucket(&["--loc-bucket", root, "--loc-bucket-concurrency", "8"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(b.lanes, 8);
-        assert!(bucket(&["--loc-bucket", root, "--loc-bucket-concurrency", "0"]).is_err());
-        assert!(bucket(&["--loc-bucket", root, "--loc-bucket-concurrency", "17"]).is_err());
-        // The environment, as the unit sets it.
-        std::env::set_var(NAMES[0], root);
-        std::env::set_var(NAMES[1], "7000");
-        let b = bucket(&[]).unwrap().unwrap();
-        assert_eq!((b.root.as_str(), b.gap), (root, Duration::from_secs(7)));
-        std::env::set_var(NAMES[1], "500");
-        assert_eq!(
-            bucket(&[]).unwrap().unwrap().gap,
-            Duration::from_millis(500)
-        );
-        std::env::set_var(NAMES[1], "499");
-        assert!(bucket(&[]).is_err());
-        std::env::set_var(NAMES[0], "");
-        assert!(bucket(&[]).unwrap().is_none(), "empty: off");
-    }
-}
-
 #[derive(Subcommand)]
 enum RoutesCommand {
     /// Refuse production candidates whose code or models fail the licence
@@ -2807,5 +2489,323 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             engine.shutdown().await;
             done
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    /// Held by every test here that sets the environment: parsing reads
+    /// all of the flags' variables, and tests run in parallel.
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn fetch_commands_parse_with_their_defaults() {
+        let _env = env_lock();
+        let parse = |args: &[&str]| {
+            let all = ["usnm-ocr-worker", "fetch"].iter().chain(args);
+            match Cli::try_parse_from(all).map(|c| c.command) {
+                Ok(Command::Fetch { command }) => Ok(command),
+                Ok(_) => panic!("not the fetch command"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let at = ["--db", "postgres://db.example/q", "--queue", "q"];
+        let with = |first: &[&'static str]| [first, &at[..]].concat();
+        match parse(&with(&["alerts"])).unwrap() {
+            FetchCommand::Alerts {
+                at,
+                egress,
+                stalled_mins,
+            } => {
+                assert_eq!((at.queue.as_str(), egress), ("q", None));
+                assert_eq!(stalled_mins, 360);
+            }
+            _ => panic!("not alerts"),
+        }
+        assert!(matches!(
+            parse(&with(&["status"])).unwrap(),
+            FetchCommand::Status { .. }
+        ));
+        // Who asked is never assumed, and a job gets at least one try.
+        let add = with(&["add", "--urls-file", "jobs.txt"]);
+        assert!(parse(&add).unwrap_err().contains("--requested-by"));
+        let add = [&add[..], &["--requested-by", "me"]].concat();
+        assert!(matches!(
+            parse(&add).unwrap(),
+            FetchCommand::Add {
+                max_attempts: 5,
+                priority: 0,
+                dry_run: false,
+                ..
+            }
+        ));
+        assert!(parse(&[&add[..], &["--max-attempts", "0"]].concat()).is_err());
+        // A pass names its egress and itself.
+        let run = with(&["run", "--part-dir", "/p", "--out", "/o"]);
+        assert!(parse(&run).is_err());
+        let run = [&run[..], &["--egress", "home", "--owner", "one"]].concat();
+        // Where it may write is never assumed either.
+        assert!(parse(&run).unwrap_err().contains("--dest-root"));
+        let run = [&run[..], &["--dest-root", "/o/a", "--dest-root", "/o/b"]].concat();
+        assert!(matches!(
+            parse(&run).unwrap(),
+            FetchCommand::Run {
+                workers: 2,
+                lease_mins: 15,
+                retry_mins: 60,
+                limit: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn publish_fetched_reads_the_scans_db_when_named() {
+        let _env = env_lock();
+        const NAMES: [&str; 2] = ["USNM_OCR_SCAN_CACHE_URL", "USNM_OCR_SCANS_DB"];
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    match value {
+                        Some(v) => std::env::set_var(name, v),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(NAMES.map(|n| (n, std::env::var_os(n))).to_vec());
+        for n in NAMES {
+            std::env::remove_var(n);
+        }
+        let source = |extra: &[&str]| {
+            let args = [
+                "usnm-ocr-worker",
+                "publish-fetched",
+                "--out-url",
+                "o",
+                "--node-id",
+                "node",
+                "--manifest",
+                "pages-v20261010-2",
+            ];
+            match Cli::try_parse_from(args.iter().chain(extra))
+                .unwrap()
+                .command
+            {
+                Command::PublishFetched {
+                    scan_cache_url,
+                    scans_db,
+                    ..
+                } => fetched_source(scan_cache_url, scans_db),
+                _ => panic!("expected publish-fetched"),
+            }
+        };
+        let server = "http://scans.example:8380";
+        let db = "postgres://db.example:5432/usnm_fetch?user=fetch_publisher";
+        // Neither: an error, not a guess.
+        assert!(source(&[]).is_err());
+        assert!(source(&["--scan-cache-url", "", "--scans-db", ""]).is_err());
+        // The index, as before.
+        assert_eq!(
+            source(&["--scan-cache-url", server]).unwrap(),
+            publish::Source::Index(server.into())
+        );
+        // The inventory wins when named, and an empty one is unset.
+        assert_eq!(
+            source(&["--scan-cache-url", server, "--scans-db", db]).unwrap(),
+            publish::Source::ScansDb(db.into())
+        );
+        assert_eq!(
+            source(&["--scans-db", db]).unwrap(),
+            publish::Source::ScansDb(db.into())
+        );
+        assert_eq!(
+            source(&["--scan-cache-url", server, "--scans-db", ""]).unwrap(),
+            publish::Source::Index(server.into())
+        );
+        // From the environment, as a unit sets it.
+        std::env::set_var(NAMES[0], server);
+        assert_eq!(source(&[]).unwrap(), publish::Source::Index(server.into()));
+        std::env::set_var(NAMES[1], db);
+        let s = source(&[]).unwrap();
+        assert_eq!(s, publish::Source::ScansDb(db.into()));
+        assert_eq!(s.name(), "scans-db");
+        // The location stays out of debug output.
+        assert!(!format!("{s:?}").contains("db.example"));
+        std::env::set_var(NAMES[1], "");
+        assert_eq!(source(&[]).unwrap().name(), "index");
+    }
+
+    #[test]
+    fn run_metadata_flag_and_environment_are_opt_in() {
+        let _env = env_lock();
+        const NAME: &str = "USNM_OCR_RUN_METADATA_DIR";
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(NAME, value),
+                    None => std::env::remove_var(NAME),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os(NAME));
+        std::env::remove_var(NAME);
+        let args = [
+            "usnm-ocr-worker",
+            "run",
+            "--queue-url",
+            "queue",
+            "--out-url",
+            "output",
+            "--node-id",
+            "node",
+        ];
+        let path = |cli: Cli| match cli.command {
+            Command::Run {
+                run_metadata_dir, ..
+            } => run_metadata_dir,
+            _ => panic!("expected run"),
+        };
+        assert!(path(Cli::try_parse_from(args).unwrap()).is_none());
+        std::env::set_var(NAME, "environment-metadata");
+        assert_eq!(
+            path(Cli::try_parse_from(args).unwrap()),
+            Some(PathBuf::from("environment-metadata"))
+        );
+        assert_eq!(
+            path(
+                Cli::try_parse_from(
+                    args.into_iter()
+                        .chain(["--run-metadata-dir", "flag-metadata"])
+                )
+                .unwrap()
+            ),
+            Some(PathBuf::from("flag-metadata"))
+        );
+    }
+
+    #[test]
+    fn drain_on_stop_can_be_enabled_through_environment() {
+        let _env = env_lock();
+        struct RestoreEnv(Option<std::ffi::OsString>);
+
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("USNM_OCR_DRAIN_ON_STOP", value),
+                    None => std::env::remove_var("USNM_OCR_DRAIN_ON_STOP"),
+                }
+            }
+        }
+
+        let _restore = RestoreEnv(std::env::var_os("USNM_OCR_DRAIN_ON_STOP"));
+        std::env::set_var("USNM_OCR_DRAIN_ON_STOP", "true");
+        let cli = Cli::try_parse_from([
+            "usnm-ocr-worker",
+            "run",
+            "--queue-url",
+            "https://example.queue.core.windows.net",
+            "--out-url",
+            "https://example.blob.core.windows.net/ocr-out",
+            "--node-id",
+            "node",
+        ])
+        .expect("parse environment-backed drain setting");
+        match cli.command {
+            Command::Run { drain_on_stop, .. } => assert!(drain_on_stop),
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
+    fn locs_bucket_is_off_unless_named_and_never_under_a_second_apart() {
+        let _env = env_lock();
+        const NAMES: [&str; 2] = [
+            "USNM_PREFETCH_LOC_BUCKET",
+            "USNM_PREFETCH_LOC_BUCKET_GAP_MS",
+        ];
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    match value {
+                        Some(v) => std::env::set_var(name, v),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(NAMES.map(|n| (n, std::env::var_os(n))).to_vec());
+        for n in NAMES {
+            std::env::remove_var(n);
+        }
+        let bucket = |extra: &[&str]| {
+            let args = [
+                "usnm-ocr-worker",
+                "prefetch",
+                "--manifest",
+                "m",
+                "--out",
+                "o",
+            ];
+            let cli = Cli::try_parse_from(args.iter().chain(extra)).unwrap();
+            match cli.command {
+                Command::Prefetch {
+                    loc_bucket,
+                    loc_bucket_gap_ms,
+                    loc_bucket_concurrency,
+                    ..
+                } => loc_bucket_config(
+                    loc_bucket.as_deref(),
+                    loc_bucket_gap_ms,
+                    loc_bucket_concurrency,
+                ),
+                _ => panic!("expected prefetch"),
+            }
+        };
+        // Off by default, and when empty.
+        assert!(bucket(&[]).unwrap().is_none());
+        assert!(bucket(&["--loc-bucket", ""]).unwrap().is_none());
+        // The flag, 2 s apart unless told otherwise.
+        let root = usnm_ocr_worker::loc::bucket::ROOT;
+        let b = bucket(&["--loc-bucket", root]).unwrap().unwrap();
+        assert_eq!((b.root.as_str(), b.gap), (root, Duration::from_secs(2)));
+        let b = bucket(&["--loc-bucket", root, "--loc-bucket-gap-ms", "9000"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.gap, Duration::from_secs(9));
+        assert!(bucket(&["--loc-bucket", root, "--loc-bucket-gap-ms", "0"]).is_err());
+        assert!(bucket(&["--loc-bucket", "https://tile.loc.gov/"]).is_err());
+        // One request at a time unless told otherwise, at most 16.
+        assert_eq!(bucket(&["--loc-bucket", root]).unwrap().unwrap().lanes, 1);
+        let b = bucket(&["--loc-bucket", root, "--loc-bucket-concurrency", "8"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.lanes, 8);
+        assert!(bucket(&["--loc-bucket", root, "--loc-bucket-concurrency", "0"]).is_err());
+        assert!(bucket(&["--loc-bucket", root, "--loc-bucket-concurrency", "17"]).is_err());
+        // The environment, as the unit sets it.
+        std::env::set_var(NAMES[0], root);
+        std::env::set_var(NAMES[1], "7000");
+        let b = bucket(&[]).unwrap().unwrap();
+        assert_eq!((b.root.as_str(), b.gap), (root, Duration::from_secs(7)));
+        std::env::set_var(NAMES[1], "500");
+        assert_eq!(
+            bucket(&[]).unwrap().unwrap().gap,
+            Duration::from_millis(500)
+        );
+        std::env::set_var(NAMES[1], "499");
+        assert!(bucket(&[]).is_err());
+        std::env::set_var(NAMES[0], "");
+        assert!(bucket(&[]).unwrap().is_none(), "empty: off");
     }
 }

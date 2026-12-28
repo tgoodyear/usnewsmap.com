@@ -605,7 +605,7 @@ impl Counted {
 /// earlier one was zero.
 pub fn trend(now: Counted, before: Counted) -> Option<f64> {
     let (n, b) = (now.per_hour()?, before.per_hour()?);
-    (b > 0.0).then(|| (n - b) / b * 100.0)
+    (b > 0.0).then_some((n - b) / b * 100.0)
 }
 
 /// Why a step failed, and how often.
@@ -1042,7 +1042,7 @@ pub fn view(
             last_hour: count_at(end),
             last_day,
             day_hours_known,
-            seconds_per_page: (pages > 0.0).then(|| secs / pages),
+            seconds_per_page: (pages > 0.0).then_some(secs / pages),
             failed_day,
             limit: limits
                 .get(r.id)

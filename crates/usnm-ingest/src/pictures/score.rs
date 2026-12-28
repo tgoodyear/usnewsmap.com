@@ -555,7 +555,7 @@ pub struct Tally {
 
 impl Tally {
     fn new(annotated: usize, predicted: usize, matched: usize) -> Tally {
-        let ratio = |n: usize, d: usize| (d > 0).then(|| n as f64 / d as f64);
+        let ratio = |n: usize, d: usize| (d > 0).then_some(n as f64 / d as f64);
         Tally {
             annotated,
             predicted,

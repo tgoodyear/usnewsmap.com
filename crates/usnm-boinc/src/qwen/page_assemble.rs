@@ -514,7 +514,7 @@ pub fn assemble(inputs: &Inputs<'_>) -> anyhow::Result<Assembled> {
             && e.kept != Some(Keep::Failed)
     };
     let counted: Vec<&BlockEntry> = entries.iter().filter(|e| with_text(e)).collect();
-    let share = |num: usize, den: usize| (den > 0).then(|| num as f64 / den as f64);
+    let share = |num: usize, den: usize| (den > 0).then_some(num as f64 / den as f64);
     let agree_regions = counted.iter().filter(|e| e.source == "xiaomi").count();
     let agree_chars: usize = counted
         .iter()

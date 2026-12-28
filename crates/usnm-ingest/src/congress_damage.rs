@@ -569,7 +569,7 @@ pub struct Rollup {
 
 impl Rollup {
     pub fn of(t: &Tally) -> Self {
-        let share = |n: u64| (t.rated > 0).then(|| n as f64 / t.rated as f64);
+        let share = |n: u64| (t.rated > 0).then_some(n as f64 / t.rated as f64);
         Self {
             pages: t.pages,
             no_text: t.no_text,

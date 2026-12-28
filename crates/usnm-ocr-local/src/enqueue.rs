@@ -37,310 +37,6 @@ use crate::ocr_damage::{self, StoredScore};
 /// The most pages one `ocr-enqueue` or `ocr-requeue` queues.
 pub const MAX_PAGES: usize = 10_000;
 
-#[cfg(test)]
-mod cache_tests {
-    use super::*;
-
-    #[derive(Debug)]
-    struct StalledStore;
-
-    #[async_trait::async_trait]
-    impl ObjectStore for StalledStore {
-        async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
-            std::future::pending().await
-        }
-        async fn put_new(
-            &self,
-            _: &str,
-            _: Vec<u8>,
-            _: &str,
-        ) -> Result<bool, usnm_store::StoreError> {
-            panic!("deadline during lookup must not write queued rows");
-        }
-        async fn put(&self, _: &str, _: Vec<u8>, _: &str) -> Result<(), usnm_store::StoreError> {
-            panic!("deadline during lookup must not write");
-        }
-        async fn list(&self, _: &str) -> Result<Vec<String>, usnm_store::StoreError> {
-            std::future::pending().await
-        }
-    }
-
-    #[tokio::test]
-    async fn deadline_during_lookup_pauses_without_creating_outstanding_rows() {
-        let state = State::new(Arc::new(usnm_state::docs::MemoryDocs::default()));
-        state.set_current_version("v1").await.unwrap();
-        let queue: Arc<dyn Queue> = Arc::new(usnm_store::queue::LocalQueue::new(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/deadline-unused"),
-        ));
-        let report = enqueue_with_policy(
-            &state,
-            &StalledStore,
-            &StalledStore,
-            &queue,
-            &EnqueueOptions {
-                pages: vec!["sn83045462_1890-05-03_ed-1_seq-7".into()],
-                reason: Reason::User,
-                plan: "hit-results".into(),
-                batch: None,
-                include_outstanding: false,
-                column_cut_reread: None,
-                dry_run: false,
-            },
-            None,
-            QueuePolicy {
-                deadline: Some(Instant::now() + std::time::Duration::from_millis(10)),
-                ..QueuePolicy::default()
-            },
-            &ScanGate::Unavailable(String::new()),
-            &crate::seed::Settled::Off,
-        )
-        .await
-        .unwrap();
-        assert!(report.paused);
-        assert_eq!(report.queued, 0);
-        assert!(report.ledger.is_none());
-    }
-
-    #[derive(Debug, Default)]
-    struct CountingStore {
-        objects: std::sync::Mutex<HashMap<String, Vec<u8>>>,
-        reads: std::sync::Mutex<HashMap<String, usize>>,
-        stall_b: std::sync::atomic::AtomicBool,
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for CountingStore {
-        async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
-            *self.reads.lock().unwrap().entry(path.into()).or_default() += 1;
-            if path == "b" && self.stall_b.load(std::sync::atomic::Ordering::SeqCst) {
-                std::future::pending::<()>().await;
-            }
-            Ok(self.objects.lock().unwrap().get(path).cloned())
-        }
-        async fn put_new(
-            &self,
-            path: &str,
-            body: Vec<u8>,
-            _: &str,
-        ) -> Result<bool, usnm_store::StoreError> {
-            let mut objects = self.objects.lock().unwrap();
-            if objects.contains_key(path) {
-                return Ok(false);
-            }
-            objects.insert(path.into(), body);
-            Ok(true)
-        }
-        async fn put(
-            &self,
-            path: &str,
-            body: Vec<u8>,
-            _: &str,
-        ) -> Result<(), usnm_store::StoreError> {
-            self.objects.lock().unwrap().insert(path.into(), body);
-            Ok(())
-        }
-        async fn list(&self, _: &str) -> Result<Vec<String>, usnm_store::StoreError> {
-            Ok(Vec::new())
-        }
-    }
-
-    #[tokio::test]
-    async fn tables_are_scanned_once_and_partial_lookup_progress_survives_deadline() {
-        let day = NaiveDate::from_ymd_opt(1890, 5, 3).unwrap();
-        let mut rows = Vec::new();
-        for seq in 1..=200 {
-            let key = PageKey::new("sn83045462", day, 1, seq).unwrap();
-            let row = usnm_overlay::curated::CuratedRow::from_ocr(
-                key,
-                "the newspaper and the people",
-                "batch",
-                1,
-                "loc",
-                Utc::now(),
-            );
-            rows.push(ocr_damage::score_row(&row, &["eng"]));
-        }
-        let store = CountingStore::default();
-        rows[0].batch = "nbu_a".into();
-        store
-            .put("a", ocr_damage::encode_table(&rows[..1]).unwrap(), "x")
-            .await
-            .unwrap();
-        for row in &mut rows {
-            row.batch = "nbu_b".into();
-        }
-        store
-            .put("b", ocr_damage::encode_table(&rows).unwrap(), "x")
-            .await
-            .unwrap();
-        let batches: Vec<RunBatch> = ["a", "b"]
-            .into_iter()
-            .map(|batch| RunBatch {
-                batch: batch.into(),
-                curated: usnm_state::state::Curated {
-                    version: 1,
-                    parts: Vec::new(),
-                    counts: String::new(),
-                    pages: 200,
-                    ok_pages: 200,
-                    lccns: vec!["sn83045462".into()],
-                    source_sha256: String::new(),
-                    first: String::new(),
-                    last: String::new(),
-                },
-            })
-            .collect();
-        store
-            .put(
-                "v1/batches.json",
-                serde_json::to_vec(&batches).unwrap(),
-                "x",
-            )
-            .await
-            .unwrap();
-        store
-            .put(
-                "v1/titles.json",
-                serde_json::to_vec(&serde_json::json!([
-                    {"lccn":"sn83045462","languages":["eng"]}
-                ]))
-                .unwrap(),
-                "x",
-            )
-            .await
-            .unwrap();
-        store
-            .put(
-                &ocr_damage::versions_path("v1"),
-                serde_json::to_vec(&serde_json::json!({
-                    "metric_version": usnm_core::damage::VERSION,
-                    "index_version": "v1",
-                    "batches": [
-                        {"batch":"a","version":1,"table":"a","summary":""},
-                        {"batch":"b","version":1,"table":"b","summary":""}
-                    ]
-                }))
-                .unwrap(),
-                "x",
-            )
-            .await
-            .unwrap();
-        let state = State::new(Arc::new(usnm_state::docs::MemoryDocs::default()));
-        state.set_current_version("v1").await.unwrap();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("test-request-checkpoint-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let queue: Arc<dyn Queue> = Arc::new(usnm_store::queue::LocalQueue::new(&root));
-        let options = EnqueueOptions {
-            pages: rows[..10].iter().map(|row| row.doc_id.clone()).collect(),
-            reason: Reason::User,
-            plan: "hit-results".into(),
-            batch: None,
-            include_outstanding: false,
-            column_cut_reread: None,
-            dry_run: false,
-        };
-        let policy = QueuePolicy {
-            request_day: Some(day),
-            deadline: Some(Instant::now() + std::time::Duration::from_millis(100)),
-            ..QueuePolicy::default()
-        };
-        store
-            .stall_b
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let gate = ScanGate::for_pages(rows[..10].iter().flat_map(|row| {
-            [
-                ("nbu_a", row.doc_id.as_str()),
-                ("nbu_b", row.doc_id.as_str()),
-            ]
-        }));
-        let paused = enqueue_with_policy(
-            &state,
-            &store,
-            &store,
-            &queue,
-            &options,
-            None,
-            policy,
-            &gate,
-            &crate::seed::Settled::Off,
-        )
-        .await
-        .unwrap();
-        assert!(paused.paused);
-        assert_eq!(paused.queued, 0);
-        let checkpoint = format!("{ROOT}/requests/{day}/lookup.json");
-        let saved = store.get(&checkpoint).await.unwrap().unwrap();
-        let cache: ScoreCache = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(cache.next_batch, 1);
-        assert_eq!(
-            cache.scores.len(),
-            1,
-            "resolved candidate was persisted before timeout"
-        );
-        store
-            .stall_b
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        let resumed = enqueue_with_policy(
-            &state,
-            &store,
-            &store,
-            &queue,
-            &options,
-            None,
-            QueuePolicy {
-                deadline: None,
-                ..policy
-            },
-            &gate,
-            &crate::seed::Settled::Off,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            resumed.queued, 10,
-            "previously resolved candidates survive the deadline: {resumed:?}"
-        );
-        for row in &rows[..10] {
-            let message = queue
-                .receive(PRIORITY, std::time::Duration::from_secs(60))
-                .await
-                .unwrap()
-                .unwrap();
-            let (_, key) = usnm_ocr_contract::message::decode(&message.text).unwrap();
-            assert_eq!(
-                key.doc_id(),
-                row.doc_id,
-                "original shuffled enqueue order is preserved"
-            );
-        }
-        let cache: ScoreCache =
-            serde_json::from_slice(&store.get(&checkpoint).await.unwrap().unwrap()).unwrap();
-        assert_eq!(
-            cache.scores.len(),
-            10,
-            "unrequested scores are never retained"
-        );
-        assert_eq!(
-            cache.scores[&rows[0].doc_id].batch, "nbu_a",
-            "first published batch wins"
-        );
-        assert_eq!(cache.next_batch, 2);
-        let reads = store.reads.lock().unwrap();
-        assert_eq!(
-            reads["a"], 1,
-            "completed table is not reread after resuming"
-        );
-        assert_eq!(
-            reads["b"], 2,
-            "one canceled read and one completed read for all nine pages"
-        );
-        drop(reads);
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
-
 pub fn queue_for(reason: Reason) -> &'static str {
     match reason {
         Reason::User => PRIORITY,
@@ -1566,4 +1262,308 @@ async fn requeue_locked(
     }
     tracing::info!(queued = report.queued, skipped = ?report.skipped, ledger = ?report.ledger, "ocr-requeue finished");
     Ok(report)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct StalledStore;
+
+    #[async_trait::async_trait]
+    impl ObjectStore for StalledStore {
+        async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+            std::future::pending().await
+        }
+        async fn put_new(
+            &self,
+            _: &str,
+            _: Vec<u8>,
+            _: &str,
+        ) -> Result<bool, usnm_store::StoreError> {
+            panic!("deadline during lookup must not write queued rows");
+        }
+        async fn put(&self, _: &str, _: Vec<u8>, _: &str) -> Result<(), usnm_store::StoreError> {
+            panic!("deadline during lookup must not write");
+        }
+        async fn list(&self, _: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_during_lookup_pauses_without_creating_outstanding_rows() {
+        let state = State::new(Arc::new(usnm_state::docs::MemoryDocs::default()));
+        state.set_current_version("v1").await.unwrap();
+        let queue: Arc<dyn Queue> = Arc::new(usnm_store::queue::LocalQueue::new(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/deadline-unused"),
+        ));
+        let report = enqueue_with_policy(
+            &state,
+            &StalledStore,
+            &StalledStore,
+            &queue,
+            &EnqueueOptions {
+                pages: vec!["sn83045462_1890-05-03_ed-1_seq-7".into()],
+                reason: Reason::User,
+                plan: "hit-results".into(),
+                batch: None,
+                include_outstanding: false,
+                column_cut_reread: None,
+                dry_run: false,
+            },
+            None,
+            QueuePolicy {
+                deadline: Some(Instant::now() + std::time::Duration::from_millis(10)),
+                ..QueuePolicy::default()
+            },
+            &ScanGate::Unavailable(String::new()),
+            &crate::seed::Settled::Off,
+        )
+        .await
+        .unwrap();
+        assert!(report.paused);
+        assert_eq!(report.queued, 0);
+        assert!(report.ledger.is_none());
+    }
+
+    #[derive(Debug, Default)]
+    struct CountingStore {
+        objects: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+        reads: std::sync::Mutex<HashMap<String, usize>>,
+        stall_b: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingStore {
+        async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+            *self.reads.lock().unwrap().entry(path.into()).or_default() += 1;
+            if path == "b" && self.stall_b.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            Ok(self.objects.lock().unwrap().get(path).cloned())
+        }
+        async fn put_new(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            _: &str,
+        ) -> Result<bool, usnm_store::StoreError> {
+            let mut objects = self.objects.lock().unwrap();
+            if objects.contains_key(path) {
+                return Ok(false);
+            }
+            objects.insert(path.into(), body);
+            Ok(true)
+        }
+        async fn put(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            _: &str,
+        ) -> Result<(), usnm_store::StoreError> {
+            self.objects.lock().unwrap().insert(path.into(), body);
+            Ok(())
+        }
+        async fn list(&self, _: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn tables_are_scanned_once_and_partial_lookup_progress_survives_deadline() {
+        let day = NaiveDate::from_ymd_opt(1890, 5, 3).unwrap();
+        let mut rows = Vec::new();
+        for seq in 1..=200 {
+            let key = PageKey::new("sn83045462", day, 1, seq).unwrap();
+            let row = usnm_overlay::curated::CuratedRow::from_ocr(
+                key,
+                "the newspaper and the people",
+                "batch",
+                1,
+                "loc",
+                Utc::now(),
+            );
+            rows.push(ocr_damage::score_row(&row, &["eng"]));
+        }
+        let store = CountingStore::default();
+        rows[0].batch = "nbu_a".into();
+        store
+            .put("a", ocr_damage::encode_table(&rows[..1]).unwrap(), "x")
+            .await
+            .unwrap();
+        for row in &mut rows {
+            row.batch = "nbu_b".into();
+        }
+        store
+            .put("b", ocr_damage::encode_table(&rows).unwrap(), "x")
+            .await
+            .unwrap();
+        let batches: Vec<RunBatch> = ["a", "b"]
+            .into_iter()
+            .map(|batch| RunBatch {
+                batch: batch.into(),
+                curated: usnm_state::state::Curated {
+                    version: 1,
+                    parts: Vec::new(),
+                    counts: String::new(),
+                    pages: 200,
+                    ok_pages: 200,
+                    lccns: vec!["sn83045462".into()],
+                    source_sha256: String::new(),
+                    first: String::new(),
+                    last: String::new(),
+                },
+            })
+            .collect();
+        store
+            .put(
+                "v1/batches.json",
+                serde_json::to_vec(&batches).unwrap(),
+                "x",
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                "v1/titles.json",
+                serde_json::to_vec(&serde_json::json!([
+                    {"lccn":"sn83045462","languages":["eng"]}
+                ]))
+                .unwrap(),
+                "x",
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &ocr_damage::versions_path("v1"),
+                serde_json::to_vec(&serde_json::json!({
+                    "metric_version": usnm_core::damage::VERSION,
+                    "index_version": "v1",
+                    "batches": [
+                        {"batch":"a","version":1,"table":"a","summary":""},
+                        {"batch":"b","version":1,"table":"b","summary":""}
+                    ]
+                }))
+                .unwrap(),
+                "x",
+            )
+            .await
+            .unwrap();
+        let state = State::new(Arc::new(usnm_state::docs::MemoryDocs::default()));
+        state.set_current_version("v1").await.unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("test-request-checkpoint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let queue: Arc<dyn Queue> = Arc::new(usnm_store::queue::LocalQueue::new(&root));
+        let options = EnqueueOptions {
+            pages: rows[..10].iter().map(|row| row.doc_id.clone()).collect(),
+            reason: Reason::User,
+            plan: "hit-results".into(),
+            batch: None,
+            include_outstanding: false,
+            column_cut_reread: None,
+            dry_run: false,
+        };
+        let policy = QueuePolicy {
+            request_day: Some(day),
+            deadline: Some(Instant::now() + std::time::Duration::from_millis(100)),
+            ..QueuePolicy::default()
+        };
+        store
+            .stall_b
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let gate = ScanGate::for_pages(rows[..10].iter().flat_map(|row| {
+            [
+                ("nbu_a", row.doc_id.as_str()),
+                ("nbu_b", row.doc_id.as_str()),
+            ]
+        }));
+        let paused = enqueue_with_policy(
+            &state,
+            &store,
+            &store,
+            &queue,
+            &options,
+            None,
+            policy,
+            &gate,
+            &crate::seed::Settled::Off,
+        )
+        .await
+        .unwrap();
+        assert!(paused.paused);
+        assert_eq!(paused.queued, 0);
+        let checkpoint = format!("{ROOT}/requests/{day}/lookup.json");
+        let saved = store.get(&checkpoint).await.unwrap().unwrap();
+        let cache: ScoreCache = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(cache.next_batch, 1);
+        assert_eq!(
+            cache.scores.len(),
+            1,
+            "resolved candidate was persisted before timeout"
+        );
+        store
+            .stall_b
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let resumed = enqueue_with_policy(
+            &state,
+            &store,
+            &store,
+            &queue,
+            &options,
+            None,
+            QueuePolicy {
+                deadline: None,
+                ..policy
+            },
+            &gate,
+            &crate::seed::Settled::Off,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resumed.queued, 10,
+            "previously resolved candidates survive the deadline: {resumed:?}"
+        );
+        for row in &rows[..10] {
+            let message = queue
+                .receive(PRIORITY, std::time::Duration::from_secs(60))
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, key) = usnm_ocr_contract::message::decode(&message.text).unwrap();
+            assert_eq!(
+                key.doc_id(),
+                row.doc_id,
+                "original shuffled enqueue order is preserved"
+            );
+        }
+        let cache: ScoreCache =
+            serde_json::from_slice(&store.get(&checkpoint).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            cache.scores.len(),
+            10,
+            "unrequested scores are never retained"
+        );
+        assert_eq!(
+            cache.scores[&rows[0].doc_id].batch, "nbu_a",
+            "first published batch wins"
+        );
+        assert_eq!(cache.next_batch, 2);
+        let reads = store.reads.lock().unwrap();
+        assert_eq!(
+            reads["a"], 1,
+            "completed table is not reread after resuming"
+        );
+        assert_eq!(
+            reads["b"], 2,
+            "one canceled read and one completed read for all nine pages"
+        );
+        drop(reads);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

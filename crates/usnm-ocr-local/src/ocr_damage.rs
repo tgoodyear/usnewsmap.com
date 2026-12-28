@@ -918,7 +918,7 @@ pub fn compare_with_csv(
             g.differing.push(key.0.clone());
         }
     }
-    g.agreement = (g.csv_rows > 0).then(|| g.agree as f64 / g.csv_rows as f64);
+    g.agreement = (g.csv_rows > 0).then_some(g.agree as f64 / g.csv_rows as f64);
     g.passed = g.agreement.is_some_and(|a| a >= GATE_AGREEMENT);
     g
 }

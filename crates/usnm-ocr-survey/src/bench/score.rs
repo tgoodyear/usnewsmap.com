@@ -46,7 +46,7 @@ pub struct Tally {
 
 impl Tally {
     pub(super) fn cer(&self) -> Option<f64> {
-        (self.reference_chars > 0).then(|| self.edits as f64 / self.reference_chars as f64)
+        (self.reference_chars > 0).then_some(self.edits as f64 / self.reference_chars as f64)
     }
     pub(super) fn cer_missing_as_empty(&self) -> Option<f64> {
         let chars = self.reference_chars + self.missing_chars;
