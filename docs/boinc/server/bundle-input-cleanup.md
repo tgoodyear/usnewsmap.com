@@ -22,7 +22,10 @@ counts it under the reason.
    digest of the member job ids, and its scans fill the file with no gap.
 2. **The workunit is finished.** There is one row of that name. It is assimilated, it has a
    canonical result or an error mask, input deletion is marked done, and no transition is
-   scheduled. Every result is over and its report deadline has passed.
+   scheduled. Every result is over and its report deadline has passed. The last result came
+   in at least `--min-finished-days` ago (default 7). For a result that never came back, its
+   deadline counts instead, and a result that was never sent does not count. If no time is
+   recorded, the file stays.
 3. **No other workunit names the file** in its `xml_doc`.
 4. **Every page is settled.** Each member's dispatch record is `published` or `failed` and
    not held. No live bridge journal has the page at a stage before `submitted`, or names a later

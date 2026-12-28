@@ -27,7 +27,8 @@ A file is eligible when all of these hold:
      scans end to end over the whole file;
   2. there is exactly one workunit of that name and it is finished: assimilated, input deletion
      marked done, a canonical result or an error mask, no transition scheduled, and every result
-     over (server_state 5) with its report deadline past. The row comes from the database or,
+     over (server_state 5) with its report deadline past. The last result came in, or its
+     deadline passed with nothing sent back, at least --min-finished-days ago. The row comes from the database or,
      when the archive step has deleted it, from that step's own export (batches/NNNN/db/: a
      recorded chunk that names the row as deleted, whose files still have their recorded
      digests). A bundle with a row in neither place is kept: db_purge may have taken it;
@@ -313,7 +314,7 @@ class Database:
                     "SELECT w.id, w.name, w.canonical_resultid, w.error_mask, w.assimilate_state, w.file_delete_state, "
                     f"w.transition_time, "
                     f"LOCATE(CONCAT(SUBSTRING(w.name, {len(WORKUNIT) + 1}), '_pages'), w.xml_doc) > 0, "
-                    "COALESCE(r.server_state, -1), COALESCE(r.report_deadline, -1) "
+                    "COALESCE(r.server_state, -1), COALESCE(r.report_deadline, -1), COALESCE(r.received_time, -1) "
                     f"FROM workunit w LEFT JOIN result r ON r.workunitid = w.id WHERE w.name IN ({names})"):
                 units = found.setdefault(row[1].decode()[len(WORKUNIT):], {})
                 unit = units.setdefault(int(row[0]), {
@@ -321,7 +322,7 @@ class Database:
                     "file_delete": int(row[5]), "transition": int(row[6]), "names_file": row[7] == b"1",
                     "results": []})
                 if row[8] != b"-1":
-                    unit["results"].append((int(row[8]), int(row[9])))
+                    unit["results"].append((int(row[8]), int(row[9]), int(row[10])))
         return {bundle: list(units.values()) for bundle, units in found.items()}
 
     def references(self):
@@ -434,7 +435,7 @@ class Archive:
             for row in self._table(os.path.dirname(path), part, digest):
                 if not part.endswith("workunit.tsv"):
                     results.setdefault(int(row["workunitid"]), []).append(
-                        (int(row["server_state"]), int(row["report_deadline"])))
+                        (int(row["server_state"]), int(row["report_deadline"]), int(row.get("received_time", -1))))
                 elif int(row["id"]) in gone and row["name"].startswith(WORKUNIT):
                     bundle = row["name"][len(WORKUNIT):]
                     rows.setdefault(bundle, []).append({
@@ -469,8 +470,17 @@ class Archive:
 
 # --- the conditions --------------------------------------------------------------------------
 
-def unfinished(units, now):
-    """Why the bundle's workunit is not known to be finished for good, or None."""
+def finished_at(results):
+    """When the last of a workunit's results was over: the time the server received it, or the
+    deadline of one that never came back. One that was never sent has neither and does not count.
+    None when that leaves no result, or a row does not say when it was received."""
+    if any(received < 0 for _, _, received in results):
+        return None
+    return max((received or deadline for _, deadline, received in results), default=0) or None
+
+
+def unfinished(units, now, min_days):
+    """Why the bundle's workunit is not known to be finished for good, and for `min_days`, or None."""
     if not units:
         return "no workunit row in the database or the archive"
     if len({unit["id"] for unit in units}) != 1:
@@ -480,9 +490,9 @@ def unfinished(units, now):
             return "its workunit does not name the file"
         if unit["assimilate"] != ASSIMILATE_DONE or not (unit["canonical"] > 0 or unit["error"] != 0):
             return "its workunit is not assimilated"
-        if any(state != RESULT_OVER for state, _ in unit["results"]):
+        if any(state != RESULT_OVER for state, _, _ in unit["results"]):
             return "a result is not over"
-        if any(deadline >= now for _, deadline in unit["results"]):
+        if any(deadline >= now for _, deadline, _ in unit["results"]):
             return "a result's deadline has not passed"
         if unit["canonical"] > 0 and not unit["results"]:
             return "its canonical result has no row"
@@ -490,6 +500,11 @@ def unfinished(units, now):
             return "file_deleter has not marked its workunit"
         if unit["transition"] != NO_TRANSITION:
             return "a transition is scheduled"
+        ended = finished_at(unit["results"])
+        if ended is None:
+            return "when its workunit finished is not known"
+        if now - ended < min_days * 86400:
+            return "its workunit finished too recently"
     return None
 
 
@@ -591,7 +606,8 @@ class Checker:
             return st, None, "newer than the minimum age"
         scans, why = scans_of(self.tree.manifest(bundle), bundle, st.st_size)
         # The archive's rows are read only for a bundle the database does not have.
-        why = why or unfinished(units or self.archive.workunits(bundle, again), self.now()) \
+        why = why or unfinished(units or self.archive.workunits(bundle, again), self.now(),
+                                self.a.min_finished_days) \
             or ("another workunit names it" if bundle in self.referenced else None) \
             or unsettled(self.a, self.archive, scans)
         return st, scans, why
@@ -841,7 +857,9 @@ def main(argv=None):
                     help="host, user, password and TLS settings, for an account that can only read")
     ap.add_argument("--database", required=True)
     ap.add_argument("--db-secs", type=float, default=1800.0, help="give up a query after this long")
-    ap.add_argument("--min-age-days", type=float, default=7.0)
+    ap.add_argument("--min-age-days", type=float, default=7.0, help="the file's own age")
+    ap.add_argument("--min-finished-days", type=float, default=7.0,
+                    help="days since the workunit's last result came in, or passed its deadline unreturned")
     ap.add_argument("--max-checks", type=int, default=100, help="bundles to read in one run")
     ap.add_argument("--max-read-mib-per-sec", type=float, default=20.0,
                     help="every scan and export read is counted; 0: no limit")
@@ -866,8 +884,8 @@ def main(argv=None):
     act.add_argument("--max-bytes", type=int, default=10 * 10**9)
     act.add_argument("--max-plan-age-hours", type=float, default=72.0)
     a = ap.parse_args(argv)
-    numbers = (a.min_age_days, a.max_read_mib_per_sec, a.max_plan_age_hours, a.kept_read_secs, a.stall_secs, a.db_secs,
-               a.max_checks, a.max_examined, a.sample, a.max_bundles, a.max_bytes)
+    numbers = (a.min_age_days, a.min_finished_days, a.max_read_mib_per_sec, a.max_plan_age_hours, a.kept_read_secs,
+               a.stall_secs, a.db_secs, a.max_checks, a.max_examined, a.sample, a.max_bundles, a.max_bytes)
     if not all(math.isfinite(n) and n >= 0 for n in numbers) or a.fanout < 1:
         ap.error("limits are finite and not negative")
     if not 0 < a.kept_read_secs < a.stall_secs:
