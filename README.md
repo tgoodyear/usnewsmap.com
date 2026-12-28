@@ -7,7 +7,7 @@
 
 [![The map for "cross of gold" in 1896](web/public/og-image.png)](https://usnewsmap.com)
 
-The pages come from [Chronicling America](https://www.loc.gov/collections/chronicling-america/), the Library of Congress and National Endowment for the Humanities collection of digitized newspapers, 1736–1963. This is a rebuild of the original US News Map (2015–2016, Georgia Tech Research Institute and eHistory.org at the University of Georgia), whose code is preserved at [`tgoodyear/usnewsmap`](https://github.com/tgoodyear/usnewsmap).
+The aim is to include any historic American newspaper, whoever holds it. Today the pages come primarily from [Chronicling America](https://www.loc.gov/collections/chronicling-america/), the Library of Congress and National Endowment for the Humanities collection of digitized newspapers, 1736–1963. This is a rebuild of the original US News Map (2015–2016, Georgia Tech Research Institute and eHistory.org at the University of Georgia), whose code is preserved at [`tgoodyear/usnewsmap`](https://github.com/tgoodyear/usnewsmap).
 
 **For AI agents:** connect to `https://usnewsmap.com/mcp` (alias: `https://api.usnewsmap.com/mcp`)
 using Streamable HTTP. Search the corpus, inspect historical page snippets and follow source

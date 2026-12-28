@@ -16,8 +16,9 @@ and explore where and when matches were printed.</p>
 recognition (OCR). Faded ink, damaged paper, unusual typefaces and complex columns
 can hide names, places and passages from search. Better text can help genealogists
 find family names, historians trace stories across towns, and students explore
-how language and public discussion changed over time. Our newspaper scans come
-from <a href="https://www.loc.gov/collections/chronicling-america/">Chronicling
+how language and public discussion changed over time.</p>
+<p>We aim to include any historic American newspaper, whoever holds it. Today the
+scans come primarily from <a href="https://www.loc.gov/collections/chronicling-america/">Chronicling
 America</a>, the Library of Congress and National Endowment for the Humanities
 newspaper collection.</p>
 

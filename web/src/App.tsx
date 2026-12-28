@@ -807,12 +807,8 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
         <main className="empty">
           <h1>Where and when did America's newspapers print it?</h1>
           <p className="empty__intro">
-            Type a word or phrase to search{" "}
-            <a href="https://chroniclingamerica.loc.gov/" target="_blank" rel="noopener noreferrer">
-              Chronicling America
-            </a>
-            , the Library of Congress collection of digitized American newspapers. Every matching page goes on the map
-            by where and when it was printed; play it through time to watch a story spread.
+            Type a word or phrase to search historic American newspapers. Every matching page goes on the map by where
+            and when it was printed; play it through time to watch a story spread.
           </p>
           <Examples
             order={EXAMPLE_ORDER}
