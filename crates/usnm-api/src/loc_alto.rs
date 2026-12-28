@@ -22,7 +22,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use tokio::sync::Semaphore;
-use usnm_store::pack::{Entry, PackError, PackIndex};
+use usnm_store::pack::{Entry, PackError, PackIndex, KIND_LOC_ALTO};
 
 use crate::error::ApiError;
 
@@ -189,12 +189,21 @@ const HELD_TIMEOUT: Duration = Duration::from_secs(1);
 const HELD_AT_ONCE: usize = 8;
 static HELD_PERMITS: Semaphore = Semaphore::const_new(HELD_AT_ONCE);
 
-/// Which of `doc_ids` (bare LoC ids) the index has an entry for: one small
-/// read each, all in one turn on the blocking pool. An entry is found by the
-/// id's hash, and only reading its document tells whether it is that page's,
-/// so an answer can, very rarely, name a page the packs don't hold. An index
-/// that can't be read, or not in time, is a warning in the log and no pages.
-pub(crate) async fn held(index: &Arc<PackIndex>, doc_ids: Vec<String>) -> HashSet<String> {
+/// Which of `doc_ids` (bare LoC ids) the index has ALTO with words for: one
+/// small read each, all in one turn on the blocking pool. A page the packs
+/// say has no words is left out, since its layout has nothing to show. An
+/// entry is found by the id's hash, and only reading its document tells
+/// whether it is that page's, so an answer can, very rarely, name a page the
+/// packs don't hold. An index that can't be read, or not in time, is a
+/// warning in the log and no pages.
+/// `left` is what remains of the caller's time: at most half of it is used,
+/// so a slow lookup never costs the caller its finished search.
+pub(crate) async fn held(
+    index: &Arc<PackIndex>,
+    doc_ids: Vec<String>,
+    left: Duration,
+) -> HashSet<String> {
+    let wait = HELD_TIMEOUT.min(left / 2);
     if doc_ids.is_empty() {
         return HashSet::new();
     }
@@ -207,7 +216,7 @@ pub(crate) async fn held(index: &Arc<PackIndex>, doc_ids: Vec<String>) -> HashSe
             let _permit = permit;
             let mut found = HashSet::new();
             for id in doc_ids {
-                if index.find(&id)?.is_some() {
+                if index.find(&id)?.is_some_and(|e| e.kind == KIND_LOC_ALTO) {
                     found.insert(id);
                 }
             }
@@ -215,11 +224,11 @@ pub(crate) async fn held(index: &Arc<PackIndex>, doc_ids: Vec<String>) -> HashSe
         })
         .await
     };
-    let error = match tokio::time::timeout(HELD_TIMEOUT, found).await {
+    let error = match tokio::time::timeout(wait, found).await {
         Ok(Ok(Ok(found))) => return found,
         Ok(Ok(Err(e))) => e.to_string(),
         Ok(Err(e)) => e.to_string(),
-        Err(_) => format!("no answer in {HELD_TIMEOUT:?}"),
+        Err(_) => format!("no answer in {wait:?}"),
     };
     tracing::warn!(
         error,
@@ -348,6 +357,7 @@ mod tests {
 
     #[tokio::test]
     async fn held_names_the_pages_the_index_has_and_none_when_it_cant_be_read() {
+        const LEFT: Duration = Duration::from_secs(60);
         let dir = tempfile::tempdir().unwrap();
         label(dir.path(), "v1", whole("v1"));
         let index = Arc::new(open_for(dir.path(), "v1").unwrap().unwrap());
@@ -358,16 +368,20 @@ mod tests {
             ]
         };
         assert_eq!(
-            held(&index, ids()).await,
+            held(&index, ids(), LEFT).await,
             HashSet::from(["sn1_1900-01-01_ed-1_seq-1".to_owned()])
         );
-        assert!(held(&index, Vec::new()).await.is_empty());
+        assert!(held(&index, Vec::new(), LEFT).await.is_empty());
         // Every permit is held by a read that hangs: no pages, after the
         // timeout, and no further read is started.
         let hung = HELD_PERMITS.acquire_many(HELD_AT_ONCE as u32).await;
-        assert!(held(&index, ids()).await.is_empty());
+        assert!(held(&index, ids(), LEFT).await.is_empty());
+        // With little time left, it gives up well before that time is over.
+        let left = Duration::from_millis(400);
+        let found = tokio::time::timeout(left, held(&index, ids(), left)).await;
+        assert!(found.expect("in time").is_empty());
         drop(hung);
-        assert_eq!(held(&index, ids()).await.len(), 1);
+        assert_eq!(held(&index, ids(), LEFT).await.len(), 1);
         // The file is cut short under the open index: no pages, and no error.
         std::fs::OpenOptions::new()
             .write(true)
@@ -375,7 +389,7 @@ mod tests {
             .unwrap()
             .set_len(0)
             .unwrap();
-        assert!(held(&index, ids()).await.is_empty());
+        assert!(held(&index, ids(), LEFT).await.is_empty());
     }
 
     #[test]

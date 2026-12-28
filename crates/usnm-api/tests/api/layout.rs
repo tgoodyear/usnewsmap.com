@@ -15,7 +15,8 @@ use crate::common::{
     config, curated_dir, fixture_backend, get, header_str, layout_state, refdata, LAYOUT_DOC,
 };
 use crate::page_text::{
-    packs_of, state_with_packs, BROKEN_DOC, LOC_ALTO, LOC_ONLY_DOC, NO_WORDS_DOC, PACK,
+    packs_of, state_with_packs, BROKEN_DOC, LOC_ALTO, LOC_ALTO_NO_WORDS, LOC_ONLY_DOC,
+    NO_WORDS_DOC, PACK,
 };
 
 const STAMP: &str = "20261101T120000Z";
@@ -604,16 +605,17 @@ async fn a_hit_links_its_layout_only_when_the_page_has_stored_alto() {
 
 #[tokio::test]
 async fn a_hit_whose_only_layout_is_locs_links_the_fallback() {
-    use usnm_store::pack::KIND_LOC_ALTO;
+    use usnm_store::pack::{KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
     let plain = crate::common::state_with(None).await;
     let ids = layout_links(&plain).await;
-    assert!(ids.len() > 2);
-    // The first page has our ALTO and LoC's, the second only LoC's, and the
-    // others neither.
+    assert!(ids.len() > 3);
+    // The first page has our ALTO and LoC's, the second only LoC's, the third
+    // only a file of LoC's without words, and the others nothing.
     let (both, only) = (ids[0].0.clone(), ids[1].0.clone());
     let (index, _dir) = packs_of(&[
         (&both, KIND_LOC_ALTO, LOC_ALTO),
         (&only, KIND_LOC_ALTO, LOC_ALTO),
+        (&ids[2].0, KIND_LOC_ALTO_NO_WORDS, LOC_ALTO_NO_WORDS),
     ]);
     let s = state_over(
         "loc-links",

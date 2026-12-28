@@ -656,7 +656,7 @@ pub(crate) const LOC_ALTO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 
 /// LoC's ALTO for a page it gave no words.
-const LOC_ALTO_NO_WORDS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+pub(crate) const LOC_ALTO_NO_WORDS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <alto xmlns="http://schema.ccs-gmbh.com/ALTO">
   <Description><MeasurementUnit>inch1200</MeasurementUnit></Description>
   <Layout><Page ID="P1" HEIGHT="26400" WIDTH="19200"><PrintSpace/></Page></Layout>

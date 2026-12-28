@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -426,7 +426,13 @@ pub async fn hits(
             None => None,
         });
         let next_cursor = offset_cursor(offset, &result, st.config.max_offset);
-        let loc = loc.held(&st.layout_ids, &result.hits).await;
+        let loc = loc
+            .held(
+                &st.layout_ids,
+                &result.hits,
+                st.config.compute_cap.saturating_sub(t.elapsed()),
+            )
+            .await;
         Ok::<_, ApiError>(respond(
             rd,
             &st.layout_ids,
@@ -586,8 +592,9 @@ impl LocLayouts {
     }
 
     /// The hits whose only layout is LoC's: pages of LoC's that `ours`
-    /// doesn't list and the packs hold.
-    async fn held(&self, ours: &LayoutIndex, hits: &[Hit]) -> HashSet<String> {
+    /// doesn't list and the packs hold with words. `left` is what remains of
+    /// the computation's time.
+    async fn held(&self, ours: &LayoutIndex, hits: &[Hit], left: Duration) -> HashSet<String> {
         let Some(index) = &self.0 else {
             return HashSet::new();
         };
@@ -601,7 +608,7 @@ impl LocLayouts {
             })
             .map(|h| h.doc_id.clone())
             .collect();
-        loc_alto::held(index, ask).await
+        loc_alto::held(index, ask, left).await
     }
 }
 
@@ -742,7 +749,13 @@ async fn browse(
             .last()
             .filter(|_| (result.hits.len() as u64) < result.total)
             .map(|last| BrowseCursor::encode(BrowseKey::of(last), sort));
-        let loc = loc.held(&st.layout_ids, &result.hits).await;
+        let loc = loc
+            .held(
+                &st.layout_ids,
+                &result.hits,
+                st.config.compute_cap.saturating_sub(t.elapsed()),
+            )
+            .await;
         // No words to highlight: the viewer links have no `q`.
         Ok::<_, ApiError>(respond(
             rd,
