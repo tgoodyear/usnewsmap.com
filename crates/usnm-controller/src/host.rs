@@ -28,6 +28,8 @@ const DISPATCH_MARGIN: Duration = Duration::from_secs(150);
 pub const RENEW: Duration = Duration::from_secs(30);
 const HANDOFF_URL: &str = "/handoff-state";
 const DEFAULT_MAX_JOURNALS: i64 = 10_000;
+/// Seconds that a read of the journals may take, with its start.
+const JOURNALS_LIMIT: u64 = 600;
 
 #[derive(Clone, Debug, Default)]
 pub struct Output {
@@ -391,7 +393,7 @@ impl<'a, R: Runner> Host<'a, R> {
             }
         }
         let (mut mins, mut secs) = match step {
-            "read-journals" => (10, 600),
+            "read-journals" => (10, JOURNALS_LIMIT),
             _ if locking || reading => (2, 120),
             _ => (30, 2100),
         };
@@ -626,6 +628,13 @@ impl<'a, R: Runner> Host<'a, R> {
         rules::journals(&self.step("handoff", "read-journals", &[]).await?)
     }
 
+    /// The journals written in the last `past`, by the BOINC host's clock. If that clock was set
+    /// forward meanwhile, some can be missing: only [`Host::journals`] shows that a job has none.
+    pub async fn journals_within(&self, past: Duration) -> anyhow::Result<Journals> {
+        let vars = [("CHANGED_WITHIN", changed_within(past).to_string())];
+        rules::journals(&self.step("handoff", "read-journals", &vars).await?)
+    }
+
     /// Takes up to `count` pages from the queues. After a failure, [`Host::claimed`] may still
     /// find what it took.
     pub async fn claim(&self, nonce: &str, count: usize) -> anyhow::Result<()> {
@@ -751,10 +760,25 @@ impl<'a, R: Runner> Host<'a, R> {
     }
 }
 
+/// `CHANGED_WITHIN` for what was written in the last `past`. The time that the step takes to start
+/// is added, which its own limit bounds.
+fn changed_within(past: Duration) -> u64 {
+    past.as_secs() + 1 + JOURNALS_LIMIT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::tests::{config, settings};
+
+    #[test]
+    fn a_read_of_new_journals_reaches_back_past_the_steps_own_start() {
+        let secs = |ms| changed_within(Duration::from_millis(ms));
+        assert_eq!(secs(0), 601);
+        assert_eq!(secs(1), 601);
+        assert_eq!(secs(1_999), 602);
+        assert_eq!(secs(3_000_000), 3_601);
+    }
 
     fn words(argv: &[String], key: &str) -> Vec<String> {
         argv.iter()

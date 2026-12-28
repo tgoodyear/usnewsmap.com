@@ -58,6 +58,11 @@ struct World {
     inventory: Value,
     /// Exported pages, by number.
     journals: BTreeSet<usize>,
+    /// What the last read of all journals gave, and how many such reads there were.
+    read: serde_json::Map<String, Value>,
+    whole_reads: usize,
+    /// The host's clock was set forward, so a read of the new journals finds none.
+    clock_jumped: bool,
     /// Jobs BOINC has, and how often each was submitted.
     submitted: BTreeMap<String, usize>,
     /// Jobs whose submit has no known end.
@@ -260,7 +265,7 @@ impl World {
             "read-object" if var("OBJECT").ends_with("claims.json") => ok(&self.claims),
             "read-object" => ok(&self.inventory),
             "read-journals" => {
-                let all: serde_json::Map<String, Value> = self
+                let mut all: serde_json::Map<String, Value> = self
                     .journals
                     .iter()
                     .map(|n| {
@@ -280,6 +285,15 @@ impl World {
                         )
                     })
                     .collect();
+                if var("CHANGED_WITHIN").is_empty() {
+                    self.whole_reads += 1;
+                    self.read = all.clone();
+                } else if self.clock_jumped {
+                    all.clear();
+                } else {
+                    // Only what was written since.
+                    all.retain(|name, journal| self.read.get(name) != Some(journal));
+                }
                 ok(json!({"journals": all}))
             }
             "claim" => {
@@ -651,6 +665,13 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
     assert_eq!(result["refill"]["submitted"], 23);
     assert_eq!(result["refill"]["ended"], "dry");
     assert_eq!(result["shadow"], false);
+    // Each hold reads all journals once, and each export only those written since.
+    {
+        let world = bench.fake.world.borrow();
+        let count = |step: &str| world.ran[step];
+        assert_eq!(count("read-journals") - world.whole_reads, count("export"));
+        assert_eq!(world.whole_reads, count("batch-inventory"));
+    }
 
     // Every claim is handed over, and what became of it.
     let entries = bench.handover();
@@ -1096,6 +1117,43 @@ async fn pg_controller_pages_answered_since_their_claim_are_given_back() {
         bench.step("w1").await;
         assert_eq!(bench.fake.world.borrow().ran["export"], exports);
     }
+}
+
+#[tokio::test]
+async fn pg_controller_a_clock_set_forward_hides_no_job() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.fake.world.borrow_mut().clock_jumped = true;
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    bench.all_done(1..=PAGES, "").await;
+    assert_eq!(given_back(&bench), BTreeSet::new());
+    let world = bench.fake.world.borrow();
+    let count = |step: &str| world.ran[step];
+    assert_eq!(
+        world.whole_reads,
+        count("batch-inventory") + count("export")
+    );
+}
+
+/// The first read has the page's journal as prepared, and the export finishes it.
+#[tokio::test]
+async fn pg_controller_a_clock_set_forward_hides_no_finished_journal() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(0, Mode::Live, "").await else {
+        return;
+    };
+    claimed_by_the_tick(&bench, &[1]);
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.journals = [1].into();
+        world.prepared = [1].into();
+        world.clock_jumped = true;
+    }
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    bench.all_done(1..=1, "").await;
+    assert_eq!(given_back(&bench), BTreeSet::new());
 }
 
 #[tokio::test]
