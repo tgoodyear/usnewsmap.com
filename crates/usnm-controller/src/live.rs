@@ -241,6 +241,8 @@ struct Work<'w, R> {
     entries: RefCell<Vec<Numbered>>,
     /// Claimed pages of earlier holds and of the tick, to be exported first.
     waiting: RefCell<Waiting>,
+    /// Pages made ready in this hold. The journals above are older than their jobs.
+    prepared: RefCell<BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -722,6 +724,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             refused: BTreeMap::new(),
             entries: RefCell::new(left.entries),
             waiting: RefCell::default(),
+            prepared: RefCell::default(),
         };
         if let Some(nonce) = left.claim {
             // An earlier worker's claim step. Its end is known now, so without its summary it took
@@ -1099,6 +1102,9 @@ impl<'a, R: Runner> Worker<'a, R> {
             pages.extend(of(waiting.counted, true));
             pages.extend(of(waiting.new, false));
         }
+        // The queue may have a page twice. The slice that has it may be on its way out, and
+        // another export would write over its files.
+        pages.retain(|(page, _)| !work.prepared.borrow().contains(page));
         let asked: Vec<(String, bool, rules::Claim)> = {
             let claims = work.claims.borrow();
             let now = host::now();
@@ -1147,6 +1153,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                     // As the tick's own claims have it.
                     entry.scan = Some(format!("{root}/{scan}"));
                     entry.pushed_to = work.settings.controller.pushed_to();
+                    work.prepared.borrow_mut().insert(page.clone());
                     made.ready.push(Ready {
                         page,
                         batch: claim.batch,

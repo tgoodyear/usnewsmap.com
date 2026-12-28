@@ -107,12 +107,17 @@ struct World {
     overlap: bool,
     /// This submit goes on once so many exports have begun, or fails the test.
     submit_beside: Option<(usize, usize)>,
+    /// This submit tells the test, and goes on when the test says so.
+    submit_waits: Option<usize>,
+    /// Pages of all exports.
+    exported: Vec<usize>,
 }
 
 #[derive(Clone, Default)]
 struct Fake {
     world: Rc<RefCell<World>>,
     hung: Rc<tokio::sync::Notify>,
+    go_on: Rc<tokio::sync::Notify>,
 }
 
 impl Fake {
@@ -300,6 +305,7 @@ impl World {
                     pages.truncate(3);
                 }
                 pages.retain(|page| !self.answered.contains(page));
+                self.exported.extend(&pages);
                 for page in pages {
                     self.prepared.remove(&page);
                     self.journals.insert(page);
@@ -379,6 +385,11 @@ impl Runner for Fake {
             while !self.world.borrow().ran.contains_key("export") {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+        }
+        let waits = self.world.borrow().submit_waits;
+        if step == "submit-remote" && waits == Some(nth) {
+            self.hung.notify_one();
+            self.go_on.notified().await;
         }
         let beside = self.world.borrow().submit_beside;
         if let Some((_, exports)) = beside.filter(|(n, _)| step == "submit-remote" && nth == *n) {
@@ -728,6 +739,84 @@ async fn pg_controller_a_slice_exported_beside_a_refused_one_goes_out_later() {
     assert_eq!(bench.ran("export"), 3);
     assert_eq!(bench.submitted().len(), 10);
     bench.fake.world.borrow_mut().refuse.clear();
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done(1..=PAGES, "").await;
+}
+
+/// A message that the queue has twice gives a page to one slice of the hold only.
+#[tokio::test]
+async fn pg_controller_a_page_claimed_twice_in_a_hold_is_exported_once() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(0, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    // Page 15 is on its way out as the third slice is claimed, and page 5 was submitted.
+    bench.fake.world.borrow_mut().queue = (1..=20).chain([15, 5]).chain(21..=25).collect();
+    bench.step("w1").await;
+    bench.all_done(1..=25, "").await;
+    let mut exported = bench.fake.world.borrow().exported.clone();
+    exported.sort_unstable();
+    assert_eq!(exported, (1..=25).collect::<Vec<_>>());
+}
+
+/// Another plan takes room while a slice goes out. What fits of the next slice is submitted, and the
+/// other pages, also those claimed meanwhile, keep their claims for a later hold.
+#[tokio::test]
+async fn pg_controller_a_ledger_that_fills_up_in_a_hold_loses_no_page() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "--max-global-pending 30").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().submit_waits = Some(1);
+    let plan = format!("{}-other", bench.plan());
+    let ttl = Duration::from_secs(60);
+    crate::lease::acquire(&bench.db, &plan, "h", ttl)
+        .await
+        .unwrap();
+    let other = ledger::join(&bench.db, &plan, "o", ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    let units = ledger::Amounts::from([(ledger::Resource::Workunits, 15)]);
+    let take = async {
+        bench.fake.hung.notified().await;
+        let ticket = ledger::ticket(&bench.db).await.unwrap();
+        let room = ledger::Inventory {
+            ticket,
+            room: ledger::Amounts::from([(ledger::Resource::Workunits, 30)]),
+            plan_workunits: None,
+        };
+        let id = bench
+            .db
+            .transaction(async |t| {
+                let mut room = ledger::open_room(t, &other, &room).await?;
+                room.reserve(t, &units, "test").await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        bench.fake.go_on.notify_one();
+        id
+    };
+    let (_, reservation) = tokio::join!(bench.step("w1"), take);
+    assert_eq!(bench.result().await["refill"]["ended"], "ledger_full");
+    let sent: BTreeMap<String, usize> = (1..=15).map(|n| (id(n), 1)).collect();
+    assert_eq!(bench.submitted(), sent);
+    let claimed = bench.handover();
+    let kept = |n: usize| {
+        let mut of = claimed.iter().filter(|e| e["entry"]["page"] == page(n));
+        of.clone().count() > 0 && of.all(|e| e["entry"]["release"] != true)
+    };
+    assert!((1..=PAGES).all(kept));
+
+    bench
+        .db
+        .transaction(async |t| ledger::unused(t, &other, reservation, &units).await)
+        .await
+        .unwrap();
     bench.job().await;
     bench.step("w1").await;
     bench.all_done(1..=PAGES, "").await;
