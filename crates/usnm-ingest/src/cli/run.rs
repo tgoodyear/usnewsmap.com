@@ -54,6 +54,9 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     single_text_field: bool,
     /// As for `release`.
+    #[arg(long, env = "USNM_LONG_S_SEARCH", requires = "single_text_field")]
+    long_s_search: bool,
+    /// As for `release`.
     #[arg(long)]
     page_language: bool,
     /// As for `release`.
@@ -97,6 +100,7 @@ pub(crate) async fn run_command(
         congress_manual,
         partition_decade,
         single_text_field,
+        long_s_search,
         page_language,
         split_docs,
         curate_max_runtime_secs,
@@ -149,6 +153,7 @@ pub(crate) async fn run_command(
         *congress_manual,
         *partition_decade,
         *single_text_field,
+        *long_s_search,
         *page_language,
         *split_docs,
         titles_left,
@@ -198,6 +203,7 @@ mod tests {
             congress,
             partition_decade,
             single_text_field,
+            long_s_search,
             page_language,
             split_docs,
             ..
@@ -215,6 +221,7 @@ mod tests {
                 congress,
                 partition_decade,
                 single_text_field,
+                long_s_search,
                 page_language,
                 split_docs
             ),
@@ -227,6 +234,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 true,
                 Some(120_000)
             )

@@ -810,6 +810,7 @@ async fn our_latin_text_follows_the_decade_layout() {
     let release = |day, full| Release {
         partition_decade: true,
         single_text_field: false,
+        long_s_search: false,
         page_language: false,
         split_docs: None,
         ja_latin: true,

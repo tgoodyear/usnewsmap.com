@@ -15,6 +15,7 @@ use usnm_core::query::Node;
 use usnm_core::time::BucketSpec;
 
 use crate::cache_metrics::{self, CacheReport};
+use crate::memory::Scoring;
 use crate::thread_metrics::{self, ThreadReport};
 use crate::{
     BrowseKey, Capabilities, CubeCell, HitsPage, HitsQuery, IndexSet, SearchBackend, SearchError,
@@ -262,7 +263,13 @@ impl SearchBackend for QuickwitBackend {
         let resp = self
             .search(indexes, &hits_request(query, filters, indexes, page)?)
             .await?;
-        parse_hits(resp, query, indexes, page.snippet_length)
+        parse_hits(
+            resp,
+            query,
+            indexes,
+            page.snippet_length,
+            Scoring::of(page.sort),
+        )
     }
 
     async fn browse(

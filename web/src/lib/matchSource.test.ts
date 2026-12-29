@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { americanStoriesNote, americanStoriesOnlyNote, locOriginalNote } from "./matchSource";
+import { americanStoriesNote, americanStoriesOnlyNote, locOriginalNote, longSNote } from "./matchSource";
 
 describe("americanStoriesNote", () => {
   it("explains a page that matched only in American Stories' text, with its snippet", () => {
@@ -61,6 +61,33 @@ describe("locOriginalNote", () => {
     for (const snippet_source of ["loc_original", "american_stories", undefined] as const) {
       expect(locOriginalNote({ matched_in: ["loc_original"], snippet_source })).not.toMatch(/—/);
     }
+  });
+});
+
+describe("longSNote", () => {
+  it("explains a page found by a word whose f may be a misread long s, with the only badge", () => {
+    for (const matched_in of [
+      ["long_s"],
+      ["long_s", "american_stories"],
+      ["long_s", "loc_original"],
+      // A word from the text as read and one only corrected ("madifon madison").
+      ["loc", "long_s"],
+      ["loc", "long_s", "loc_original"],
+    ] as const) {
+      const h = { matched_in: [...matched_in] };
+      expect(longSNote(h)).toMatch(/^Our OCR may have read a long s \(ſ\) as f in a word that matches here\./);
+      expect(longSNote(h)).toMatch(/shown as our OCR read it\./);
+      expect(longSNote(h)).not.toMatch(/—/);
+      expect(locOriginalNote(h)).toBeNull();
+      expect(americanStoriesNote(h)).toBeNull();
+    }
+  });
+
+  it("says nothing when the text as read has the match, or no text needed it", () => {
+    expect(longSNote({ matched_in: ["loc"] })).toBeNull();
+    expect(longSNote({ matched_in: ["loc", "loc_original"] })).toBeNull();
+    expect(longSNote({ matched_in: ["loc_original"] })).toBeNull();
+    expect(longSNote({})).toBeNull();
   });
 });
 

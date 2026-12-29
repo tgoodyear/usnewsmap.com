@@ -691,6 +691,7 @@ async fn releases_a_base_laid_out_by_decade_into_a_quickwit_writer_node() {
         let r = Release {
             partition_decade: true,
             single_text_field: false,
+            long_s_search: false,
             page_language: false,
             split_docs: None,
             ..e.releaser(day, full)

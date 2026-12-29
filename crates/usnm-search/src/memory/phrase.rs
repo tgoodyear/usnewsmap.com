@@ -14,6 +14,8 @@
 
 use std::cmp::Ordering;
 
+use crate::HitSort;
+
 /// Whether the engine scores the search. It decides how the last term of a
 /// phrase of three or more words with slop is matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +24,18 @@ pub enum Scoring {
     Off,
     /// Hits by relevance (`_score`): how often does the phrase occur?
     On,
+}
+
+impl Scoring {
+    /// How the engine runs a search whose hits have this order: it scores
+    /// only to sort by relevance (`_score`), and then finds the pages, and
+    /// counts them, as it scores them.
+    pub fn of(sort: HitSort) -> Self {
+        match sort {
+            HitSort::Relevant => Self::On,
+            HitSort::Oldest | HitSort::Newest => Self::Off,
+        }
+    }
 }
 
 /// `PhraseScorer::phrase_match` and `phrase_count` for one text: given each

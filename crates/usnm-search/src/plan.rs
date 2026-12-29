@@ -340,6 +340,7 @@ mod tests {
             ocr_engine: None,
             text_as: None,
             text_loc: None,
+            text_long_s: None,
             page_language: Vec::new(),
             page_language_set: None,
             congress: Default::default(),

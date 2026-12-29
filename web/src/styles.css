@@ -1803,6 +1803,26 @@ body:has(#root[hidden]) #page-footer {
   color: var(--accent);
   font-weight: 500;
 }
+/* A badge that opens its note (#2400). */
+.badge-note {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+}
+.badge-note > summary {
+  cursor: pointer;
+}
+.badge-note > summary::after {
+  content: " \25B8";
+  content: " \25B8" / "";
+}
+.badge-note[open] > summary::after {
+  content: " \25BE";
+  content: " \25BE" / "";
+}
+.badge-note > p {
+  margin: 4px 0;
+}
 .progress {
   height: 14px;
   border-radius: 999px;

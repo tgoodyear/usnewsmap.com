@@ -106,12 +106,15 @@ impl Ctx {
 /// Cherokee type (ᎾᏍᎩ finds ᏩᏍᎩ), so the same request returns other pages
 /// (#1620).
 /// 10: hits say which pages have a stored layout (`links.layout`, #2026).
+/// 11: which texts a hit's words come from (`matched_in`) follows the scored
+/// match when hits are sorted by relevance, so a search for words near each
+/// other can name fewer texts than before (#2400).
 /// Also bump it when `usnm_core::query_language`'s rule or word lists change:
 /// they decide a search's baselines from its canonical request, so a body
 /// cached under the old rule would be wrong under the new one. The same goes
 /// for a change to which pages a canonical request finds: the cache key holds
 /// the index version, not the API's.
-pub(crate) const RESPONSE_FORMAT: u32 = 10;
+pub(crate) const RESPONSE_FORMAT: u32 = 11;
 
 /// A persistent-cache read slower than this is abandoned and the response computed.
 const PERSISTED_READ_TIMEOUT: Duration = Duration::from_secs(2);

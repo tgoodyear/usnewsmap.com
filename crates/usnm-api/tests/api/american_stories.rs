@@ -473,6 +473,57 @@ async fn the_original_text_of_a_replaced_page_is_searched_and_reported() {
     assert_eq!(meta["american_stories"], true);
 }
 
+/// The fixtures on the layout with long-s words (4, #2400), with the
+/// text of one page as an early page is read, and the same with the long-s
+/// misreads corrected.
+pub(crate) async fn long_s_state() -> Arc<AppState> {
+    let mut backend = MemoryBackend::new();
+    for id in ["pages-base-fixture", "pages-delta-fixture-1"] {
+        let mut docs = load_docs(id);
+        if id == "pages-base-fixture" {
+            let page = docs.iter_mut().find(|d| d.text_as.is_none()).unwrap();
+            page.text = "Mr. Madifon of the Houfe".to_owned();
+            page.text_long_s = Some("Mr. Madison of the House".to_owned());
+        }
+        backend.add_index(id, docs);
+    }
+    let mut rd = refdata().await;
+    rd.current.american_stories = Some(usnm_core::american_stories::VERSION);
+    rd.current.text_layout = Some(TextLayout::SingleWithLongS.version());
+    Arc::new(AppState::new(config(), Arc::new(backend), rd))
+}
+
+/// The fixture page [`long_s_state`] gives an early text, as its `lccn`.
+pub(crate) fn long_s_lccn() -> String {
+    load_docs("pages-base-fixture")
+        .into_iter()
+        .find(|d| d.text_as.is_none())
+        .unwrap()
+        .lccn
+}
+
+/// On the layout with long-s words (4, #2400), a word the reading has with an
+/// f for its long s is found as it was meant, and the hit shows the text as
+/// read and says how it was found.
+#[tokio::test]
+async fn a_long_s_word_is_found_and_the_text_is_shown_as_read() {
+    let state = long_s_state().await;
+    let lccn = long_s_lccn();
+    for (q, matched_in) in [("%22madison+of%22", "long_s"), ("%22madifon+of%22", "loc")] {
+        let (status, _, body) = get(&state, &format!("/v1/hits?q={q}&lccn={lccn}&limit=50")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1, "{q}: {body}");
+        let item = &body["items"][0];
+        assert_eq!(item["matched_in"], json!([matched_in]), "{item}");
+        assert!(item.get("snippet_source").is_none(), "{item}");
+        let snippet = item["snippets"][0].as_str().unwrap();
+        assert!(snippet.contains("<mark>Madifon"), "{snippet}");
+        assert!(!body.to_string().contains("Madison"), "{body}");
+    }
+    let (_, _, meta) = get(&state, "/v1/meta").await;
+    assert_eq!(meta["text_layout"], 4);
+}
+
 /// A version with a text layout newer than the API's isn't loaded: its
 /// fields may not be the ones a search would name.
 #[tokio::test]
@@ -481,7 +532,7 @@ async fn a_text_layout_this_api_does_not_know_is_not_loaded() {
     let mut current = refdata().await.current;
     current.common_grams = Some(usnm_core::common_grams::VERSION);
     current.american_stories = Some(usnm_core::american_stories::VERSION);
-    for known in [None, Some(1), Some(2), Some(3)] {
+    for known in [None, Some(1), Some(2), Some(3), Some(4)] {
         current.text_layout = known;
         assert!(
             RefData::load_for(&store, current.clone()).await.is_ok(),
@@ -489,13 +540,14 @@ async fn a_text_layout_this_api_does_not_know_is_not_loaded() {
         );
     }
     let mut newer = current.clone();
-    newer.text_layout = Some(usnm_core::text_layout::TextLayout::LATEST.version() + 1);
+    let newest = TextLayout::ALL.iter().map(|l| l.version()).max().unwrap();
+    newer.text_layout = Some(newest + 1);
     let err = RefData::load_for(&store, newer).await.unwrap_err();
     assert!(err.contains("text_layout"), "{err}");
     // One field for both texts holds words folded by the version's
     // analyzer, and American Stories' text of its version: both must be
     // ones the API knows, or queries would silently miss.
-    for layout in [2, 3] {
+    for layout in [2, 3, 4] {
         for (grams, stories) in [
             (None, Some(usnm_core::american_stories::VERSION)),
             (Some(usnm_core::common_grams::VERSION + 1), None),

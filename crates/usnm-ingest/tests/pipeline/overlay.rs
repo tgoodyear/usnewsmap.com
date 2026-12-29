@@ -747,6 +747,7 @@ async fn our_ocr_replaces_locs_text_where_rule_v1_prefers_it() {
         congress: false,
         congress_manual: false,
         single_text_field: true,
+        long_s_search: false,
         ..e.releaser(7, true)
     };
     let mut sink = JsonlSink::new(e.root.join("reference/indexes"));

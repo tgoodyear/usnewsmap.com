@@ -3,7 +3,7 @@
 - **Status:** Accepted (built behind a setting; the full rebuild that turns it on waits for #283's measurements)
 - **Date:** 2026-10
 - **Amends:** 05 §5.5.4 (American Stories' text in fields of its own)
-- **Amended by:** the [October 2026 amendment](#amendment-october-2026-locs-original-text-beside-our-ocrs-925) below (a third text in layout 3)
+- **Amended by:** the [October 2026 amendment](#amendment-october-2026-locs-original-text-beside-our-ocrs-925) below (a third text in layout 3), and the [December 2026 amendment](#amendment-december-2026-long-s-words-of-early-pages-2400) (layout 4)
 
 ## Context
 
@@ -64,3 +64,23 @@ Two more facts shaped the design. Quickwit 0.9.1's `remove_long` filter in our `
 - **A search that matches only LoC's text** lists the page with the snippet from that text, so a reader can tell it from a match in ours.
 - **`total.american_stories_only` stays absent** on one-field versions, as for layout 2.
 - **CI checks layout 3** on the fixtures loaded a third time with `text_loc` on some pages, against the reference on every query, and the pipeline tests build it with `--ocr-local`.
+
+## Amendment, December 2026: long-s words of early pages (#2400)
+
+**Context.** Our English OCR model reads the long s of early printing as f, so a page that prints "Madiſon" is found by "Madifon" and not by "Madison". A dictionary rule frozen before its test gave the printed word for 89% of the words it changed on pages up to 1799 and 91% on pages of the 1800s. That is too many errors for a page's text, which the test also decided, and useful for finding pages.
+
+**Decision.** Add the corrected words for searching only, off by default (05 §5.5.7).
+
+- **Layout 4** (`text_layout: 4`, `TextLayout::SingleWithLongS`) is layout 3 with one more text, on the kind of page the rule was tested on: dated up to 1809, read by our own Tesseract with its English profile, detected as English. The corrected text goes last in `text_all`, after a gap, and is stored in `text_long_s`, not indexed. `text` is unchanged.
+- **It has to be asked for.** `--single-text-field` still means layout 3. Only `--long-s-search` with it builds layout 4, in a full rebuild, and a full rebuild without it goes back to layout 3. The API that knows layout 4 has to be serving before such a version is published.
+- **Hits say so.** `matched_in` has `long_s` when the page isn't found by its texts as read, taken together, and needs a correction. The snippet shows the text as read, and marks corrected matches only then.
+
+**Alternatives.**
+
+| Option                                      | Why not                                                                                                       |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Correct `text` itself                       | The rule didn't pass as a page's text, and `text` is what the engine read                                     |
+| Expand queries (`madison` to `madifon` too) | It would apply to every page and date, and add terms to every search with an s in it                          |
+| Put the words in layout 3                   | Published layout-3 versions would no longer match what the code writes, and it couldn't be switched off apart |
+
+**Consequences.** About one added word in ten is wrong, so a search can list a page that doesn't print the word. The badge and the snippet show it. The page's own words count twice in the relevance order.

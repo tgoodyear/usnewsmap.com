@@ -36,17 +36,18 @@ pub fn query_string(
 
 /// The query string for `indexes`, as their text layout has the texts
 /// (05 §5.5.7): [`query_string`] on a field per text, and on one field for
-/// all of them (layouts 2 and 3), each term or phrase once in `text_all`
+/// all of them (every later layout), each term or phrase once in `text_all`
 /// (and `text_all_cg`). The release puts a gap between the texts there, so a
 /// phrase still can't span them, and `NOT x` still excludes a page with `x`
 /// in any. LoC's original text beside our OCR's (layout 3, #925) is one of
-/// those texts, so its query is the same as layout 2's.
+/// those texts, as are a page's words with their long-s misreads corrected
+/// (layout 4, #2400), so their query is the same as layout 2's.
 pub fn query_for(node: &Node, indexes: &IndexSet) -> Result<String, SearchError> {
     match indexes.text_layout() {
         TextLayout::Separate => {
             query_string(node, indexes.common_grams(), indexes.american_stories())
         }
-        TextLayout::Single | TextLayout::SingleWithLoc => {
+        TextLayout::Single | TextLayout::SingleWithLoc | TextLayout::SingleWithLongS => {
             render(node, indexes.common_grams(), &[&BOTH])
         }
     }

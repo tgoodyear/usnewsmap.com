@@ -99,6 +99,15 @@ class DbHolds(ReleaseScript):
         self.assertEqual(args[args.index("--expect-revoked") + 1], "31786")
         self.assertNotIn("--no-db-holds", args)
 
+    def test_long_s_search_is_passed_only_when_asked_for(self):
+        for asked in (False, True):
+            option = ["--long-s-search"] if asked else []
+            p = self.build("release", "--no-db-holds", *option)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            args = self.ingest_args()
+            self.assertEqual("--long-s-search" in args, asked)
+            self.assertIn("--single-text-field", args)
+
     def test_the_opt_out_is_passed_and_conflicts_with_a_count(self):
         p = self.build("release", "--no-db-holds")
         self.assertEqual(p.returncode, 0, p.stderr)

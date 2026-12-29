@@ -144,9 +144,11 @@ pub(crate) struct Item {
     snippet_source: Option<&'static str>,
     /// Which of the page's texts the whole query matches: `loc` (the page's
     /// own text, the Library of Congress's, or ours where it replaced it),
-    /// `american_stories`, and `loc_original` (the Library of Congress's
-    /// text of a page our OCR replaced it on), one or more (05 §5.5.4,
-    /// §5.5.7). Only when the version searches American Stories' text or
+    /// `long_s` (the page is found only with the long s read as `f` corrected
+    /// in that text, on some pages printed before 1810: the snippets show the
+    /// text as it was read), `american_stories`, and `loc_original` (the Library of
+    /// Congress's text of a page our OCR replaced it on), one or more (05
+    /// §5.5.4, §5.5.7). Only when the version searches American Stories' text or
     /// keeps the original text, and not on Japanese pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     matched_in: Option<Vec<&'static str>>,

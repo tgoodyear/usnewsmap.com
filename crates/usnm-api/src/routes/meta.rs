@@ -149,7 +149,7 @@ pub(crate) fn meta_schema(gen: &mut schemars::SchemaGenerator) -> serde_json::Va
             "anyOf": [gen.subschema_for::<crate::refdata::JaIndexes>(), { "type": "null" }],
         },
         "american_stories": { "type": "boolean", "description": "Searches cover American Stories' text as well as the Library of Congress's OCR." },
-        "text_layout": { "type": "integer", "enum": [1, 2, 3], "description": "A searched field per text (1), one for both texts (2), or one that also holds the Library of Congress's original text of the pages our OCR replaced it on (3)." },
+        "text_layout": { "type": "integer", "enum": [1, 2, 3, 4], "description": "A searched field per text (1), one for both texts (2), one that also holds the Library of Congress's original text of the pages our OCR replaced it on (3), or one that also holds the words of some pages printed before 1810 with the long s read as `f` corrected (4)." },
         "congress": {
             "description": "The Congress pages, searched with `source=congress` or `all`; `null` unless the version has them and this API searches them.",
             "anyOf": [
