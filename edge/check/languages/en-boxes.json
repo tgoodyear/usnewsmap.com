@@ -5,12 +5,12 @@
     "Two words joined by a dash with no space get one box. Initials with spaces between them get a box each.",
     "Numbers and prices count as words.",
     "If you can see a word but can't read it, box it anyway.",
-    "To fix a box, click or tap it, then drag its corners."
+    "If a box shrinks to the wrong place, click or tap it, then drag its corners. It stays where you put it."
   ],
   "intro": "Each picture comes from an English-language page in Chronicling America. The boxes people draw show us how well OCR finds where words are on the page.",
   "name": "English word boxes",
   "question": "Draw a box round each word in the bright strip.",
-  "rules": "Drag from one corner of a word to the opposite corner. Make the box just big enough to hold all of the word's ink, including tall letters and tails. Box every word in the bright strip and none outside it, then pick Done.",
+  "rules": "Drag from one corner of a word to the opposite corner. Make sure all of the word is inside, including tall letters and tails: when you let go, the box shrinks to fit the ink. Box every word in the bright strip and none outside it, then pick Done.",
   "title": "English newspaper word boxes",
   "unit": "lines",
   "unlisted": true

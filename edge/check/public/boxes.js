@@ -1,6 +1,8 @@
 // The drawing surface of a word box task (README.md, "Word boxes"): a picture with one strip left bright, on which the volunteer
-// draws a box round each word by mouse, finger, pen or keyboard. Boxes are fractions of the picture and stay as drawn: nothing here
-// snaps or suggests, because a suggestion would carry a machine's idea of where words are into the answer.
+// draws a box round each word by mouse, finger, pen or keyboard. Boxes are fractions of the picture. Nothing is suggested, because a
+// suggestion would carry a machine's idea of where words are into the answer. A box let go shrinks to the ink in it (tighten.js), and
+// keeps what was drawn behind it: [x0, y0, x1, y1] and then the four edges as drawn. A box changed after that stays as the person left it.
+import { pieces, tighten } from "./tighten.js";
 const TAP_PX = 6;          // a drag that goes no further than this, across or down, is a tap, not a box
 const MIN_PX = 2;          // the least width and height of a box: an "I" or an "l" is only a few pixels wide on a small screen
 const STRIP_PX = 48;       // the bright strip is drawn at least this tall, so a finger can draw in it
@@ -35,7 +37,22 @@ export function boxSurface({ src, focus, boxes, live, changed }) {
   }
   img.addEventListener("load", size); frame.addEventListener("scroll", ends);
   if (typeof ResizeObserver === "function") new ResizeObserver(size).observe(frame);
-  let sel = -1, drag = null;
+  let sel = -1, drag = null, ink;
+  // The picture's ink, read once. Without a picture that can be read, boxes stay as drawn.
+  function inkOf() {
+    if (ink || !img.complete || !img.naturalWidth) return ink;
+    try {
+      const w = img.naturalWidth, h = img.naturalHeight, c = Object.assign(document.createElement("canvas"), { width: w, height: h }), g = c.getContext("2d");
+      g.drawImage(img, 0, 0);
+      const rgba = g.getImageData(0, 0, w, h).data;
+      ink = pieces(Uint8Array.from({ length: w * h }, (_, i) => rgba[4 * i]), w, h); // the pictures are grey, so any channel will do
+    } catch { ink = null; }
+    return ink;
+  }
+  function shrink(k) {
+    const p = inkOf(), b = boxes[k].slice(0, 4), drawn = boxes[k].slice(4);
+    if (p) boxes[k] = [...tighten(p, b), ...(drawn.length ? drawn : b)];
+  }
 
   function draw(focusSel = false) {
     layer.textContent = "";
@@ -43,7 +60,7 @@ export function boxSurface({ src, focus, boxes, live, changed }) {
       const d = el("div", "wbox" + (k === sel ? " sel" : "")); pct(d, b); d.dataset.k = k;
       if (live) d.tabIndex = 0;
       d.setAttribute("role", "button"); d.setAttribute("aria-pressed", String(k === sel));
-      d.setAttribute("aria-label", `Box ${k + 1} of ${boxes.length}. Arrow keys move it, Shift and arrow keys resize it, Delete removes it.`);
+      d.setAttribute("aria-label", `Box ${k + 1} of ${boxes.length}. Arrow keys move it, Shift and arrow keys resize it, Enter shrinks it to the word, Delete removes it.`);
       d.addEventListener("focus", () => { if (sel !== k) { sel = k; draw(true); } });
       if (k === sel && live) for (const c of CORNERS) { const h = el("span", "whandle " + c); h.dataset.c = c; d.appendChild(h); }
       layer.appendChild(d);
@@ -74,12 +91,12 @@ export function boxSurface({ src, focus, boxes, live, changed }) {
     const [x, y, r] = at(e), [u, v] = drag.from;
     if (drag.kind === "move") {
       const o = drag.old, dx = Math.min(1 - o[2], Math.max(-o[0], x - u)), dy = Math.min(1 - o[3], Math.max(-o[1], y - v));
-      boxes[drag.k] = [o[0] + dx, o[1] + dy, o[2] + dx, o[3] + dy];
+      boxes[drag.k] = [o[0] + dx, o[1] + dy, o[2] + dx, o[3] + dy, ...o.slice(4)];
     } else {
       const w = Math.abs(x - u) * r.width, h = Math.abs(y - v) * r.height;
       if (w < MIN_PX || h < MIN_PX || (drag.k < 0 && Math.max(w, h) < TAP_PX)) return;
       if (drag.k < 0) { boxes.push([0, 0, 0, 0]); drag.k = boxes.length - 1; }
-      boxes[drag.k] = [Math.min(u, x), Math.min(v, y), Math.max(u, x), Math.max(v, y)];
+      boxes[drag.k] = [Math.min(u, x), Math.min(v, y), Math.max(u, x), Math.max(v, y), ...(drag.old || []).slice(4)];
     }
     draw();
   });
@@ -89,6 +106,7 @@ export function boxSurface({ src, focus, boxes, live, changed }) {
     // a gesture the browser took over leaves things as they were
     if (e.type === "pointercancel" && d.k >= 0) { if (d.old) boxes[d.k] = d.old; else { boxes.splice(d.k, 1); sel = -1; } }
     else if (e.type === "pointerup" && d.kind === "draw" && d.k < 0) sel = d.tap;
+    else if (e.type === "pointerup" && !d.old) shrink(d.k);
     draw(sel >= 0); changed();
   };
   root.addEventListener("pointerup", end); root.addEventListener("pointercancel", end);
@@ -109,12 +127,13 @@ export function boxSurface({ src, focus, boxes, live, changed }) {
   root.addEventListener("keydown", (e) => {
     if (!live || sel < 0 || !e.target.closest(".wbox") || e.ctrlKey || e.metaKey || e.altKey) return;
     const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-    if (!step && e.key !== "Delete" && e.key !== "Backspace") return;
+    if (!step && !["Delete", "Backspace", "Enter"].includes(e.key)) return;
     e.preventDefault(); e.stopPropagation(); // the page's own keys: the left arrow and Backspace mean Back there
+    if (e.key === "Enter") { shrink(sel); draw(true); return changed(); }
     if (!step) return remove();
     const r = root.getBoundingClientRect(), dx = 2 * step[0] / r.width, dy = 2 * step[1] / r.height, b = boxes[sel];
-    if (e.shiftKey) boxes[sel] = [b[0], b[1], dx ? grow(b[0], b[2] + dx, MIN_PX / r.width) : b[2], dy ? grow(b[1], b[3] + dy, MIN_PX / r.height) : b[3]];
-    else if (b[0] + dx >= 0 && b[2] + dx <= 1 && b[1] + dy >= 0 && b[3] + dy <= 1) boxes[sel] = [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy];
+    if (e.shiftKey) boxes[sel] = [b[0], b[1], dx ? grow(b[0], b[2] + dx, MIN_PX / r.width) : b[2], dy ? grow(b[1], b[3] + dy, MIN_PX / r.height) : b[3], ...b.slice(4)];
+    else if (b[0] + dx >= 0 && b[2] + dx <= 1 && b[1] + dy >= 0 && b[3] + dy <= 1) boxes[sel] = [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy, ...b.slice(4)];
     draw(true); changed();
   });
   draw();

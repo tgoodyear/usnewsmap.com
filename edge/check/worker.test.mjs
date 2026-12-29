@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { BOXES_MAX, cleanBoxes, consensus, iou, settleBoxes } from "./boxes.mjs";
+import { pieces, tighten } from "./public/tighten.js";
 import worker, { DISPLAY_REVISION, NOTES_TABLE_SQL, NOTE_MAX, SUGGEST_MAX, cleanNote, cleanSuggestion, settle, signSession, verifySession } from "./worker.mjs";
 
 test("a word settles at three answers with two thirds agreeing", () => {
@@ -1626,6 +1627,46 @@ test("a drawing must be 1 to BOXES_MAX boxes with room inside the picture, and i
   assert.equal(cleanBoxes(Array(BOXES_MAX).fill([0, 0, 1, 1])).length, BOXES_MAX);
 });
 
+test("a shrunk box keeps its edges as drawn, and only the shrunk ones are compared", () => {
+  const drawn = [0.05, 0.2, 0.3, 0.9], shrunk = [...W[0], ...drawn];
+  assert.deepEqual(cleanBoxes([W[1], shrunk]), [shrunk, W[1]]);
+  for (const bad of [[...W[0], 0, 0], [...W[0], 0.3, 0.2, 0.05, 0.9], [...W[0], 0, 0, 2, 1]]) assert.equal(cleanBoxes([bad]), null, JSON.stringify(bad));
+  const c = consensus([[shrunk], [W[0]], [[...W[0], 0, 0, 1, 1]]]);
+  assert.deepEqual(c, { words: [{ box: W[0], people: 3 }], share: 1 });
+});
+
+// A picture of 100 by 40: paper 230, ink 20 in the rectangles [x0, y0, x1, y1] given in pixels.
+const print = (...rects) => {
+  const g = new Uint8Array(4000).fill(230);
+  for (const [x0, y0, x1, y1] of rects) for (let y = y0; y < y1; y++) g.fill(20, y * 100 + x0, y * 100 + x1);
+  return pieces(g, 100, 40);
+};
+const px = ([x0, y0, x1, y1]) => [x0 / 100, y0 / 40, x1 / 100, y1 / 40];
+const near = (a, b, why) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < 1e-9, `${why || ""} ${a} is not ${b}`));
+
+test("a box shrinks to the ink inside it, dots and full stops included, and never grows", () => {
+  const word = [[20, 12, 24, 26], [28, 16, 34, 26], [30, 11, 32, 13], [37, 24, 39, 26]]; // a tall letter, a letter with a dot, a full stop
+  near(tighten(print(...word), px([10, 5, 50, 33])), px([20, 11, 39, 26]));
+  near(tighten(print(...word), px([22, 14, 33, 25])), px([22, 14, 33, 25]), "a box inside the ink stays");
+  const p = print(...word);
+  near(tighten(p, tighten(p, px([10, 5, 50, 33]))), px([20, 11, 39, 26]), "shrinking twice changes nothing");
+  const empty = px([60, 5, 90, 33]);
+  assert.equal(tighten(p, empty), empty, "a box without ink stays as drawn");
+  assert.equal(tighten(print(), empty), empty, "a blank picture");
+});
+
+test("ink from the next word or the lines above and below, and specks, don't hold a box open", () => {
+  const word = [20, 12, 34, 26];
+  near(tighten(print(word, [47, 12, 60, 26]), px([10, 5, 48, 33])), px(word), "the next word's edge");
+  near(tighten(print(word, [15, 0, 40, 7], [15, 31, 40, 40]), px([10, 5, 45, 33])), px(word), "the lines above and below");
+  near(tighten(print(word, [15, 0, 40, 4]), px([10, 0, 45, 33])), px(word), "a line cut by the picture's edge");
+  near(tighten(print(word, [42, 24, 45, 28]), px([10, 5, 50, 27])), px([20, 12, 45, 27]), "a full stop the edge just cuts is kept");
+  const big = new Uint8Array(400 * 160).fill(230);
+  for (let y = 40; y < 120; y++) big.fill(20, y * 400 + 100, y * 400 + 200);
+  big[60 * 400 + 250] = 20;
+  near(tighten(pieces(big, 400, 160), [0.1, 0.1, 0.9, 0.9]), [0.25, 0.25, 0.5, 0.75], "a speck");
+});
+
 test("consensus joins boxes on the same word, takes the median edge, and leaves out what most people didn't draw", () => {
   assert.equal(iou([0, 0, 1, 1], [0, 0, 1, 1]), 1);
   assert.equal(iou([0, 0, 0.5, 1], [0.5, 0, 1, 1]), 0);
@@ -1678,7 +1719,7 @@ test("a word box answer needs boxes, other choices need none, and neither and b 
   assert.equal(db.prepare("SELECT COUNT(*) AS k FROM answers").get().k, 0);
   assert.equal((await post("c1", "a", W)).status, 200);
   assert.equal(db.prepare("SELECT COUNT(*) AS k FROM box_answers").get().k, 1);
-  assert.equal((await post("c1", "a", Array(BOXES_MAX).fill([0.12345, 0.12345, 0.98765, 0.98765]))).status, 200, "the largest drawing fits in a request");
+  assert.equal((await post("c1", "a", Array(BOXES_MAX).fill([0.1 + 0.2, 0.1 + 0.2, 0.7 + 0.1, 0.7 + 0.1, 0.1 + 0.2, 0.1 + 0.2, 0.7 + 0.1, 0.7 + 0.1]))).status, 200, "the largest drawing fits in a request");
   assert.equal(db.prepare("SELECT COUNT(*) AS k FROM box_answers").get().k, 1, "a changed drawing replaces the first");
 });
 
