@@ -9841,7 +9841,7 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
         self.assertEqual(len(qfake.jobs), 2)
 
     def test_a_backlog_in_another_app_past_the_global_cap_is_backpressure_not_a_failure(self):
-        # #1698: status counters were bounded by MAX_GLOBAL_PENDING (100,000), so a larger
+        # #1698: status counters were bounded by MAX_GLOBAL_PENDING (then 100,000), so a larger
         # backlog in another app failed every OCR tick with "out-of-range BOINC status".
         big = batch.MAX_GLOBAL_PENDING + 50_000
         self.fake.other = big
@@ -10113,7 +10113,8 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
                      "--global-hard-cap needs --other-app-budget"),
                     (["--max-global-pending", "800", "--other-app-budget", "500", "--global-hard-cap", "4095"],
                      f"--global-hard-cap is {batch.FEEDER_SHMEM_SLOTS} to {batch.MAX_GLOBAL_PENDING}"),
-                    (["--max-global-pending", "9000", "--other-app-budget", "4500", "--global-hard-cap", "100001"],
+                    (["--max-global-pending", "9000", "--other-app-budget", "4500", "--global-hard-cap",
+                      str(batch.MAX_GLOBAL_PENDING + 1)],
                      f"--global-hard-cap is {batch.FEEDER_SHMEM_SLOTS} to {batch.MAX_GLOBAL_PENDING}"),
                     (["--max-global-pending", "9000", "--other-app-budget", "4500"],
                      "invalid other_app_budget"),

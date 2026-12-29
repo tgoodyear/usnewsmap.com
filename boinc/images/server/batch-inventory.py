@@ -19,7 +19,7 @@ STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "faile
 # --max-journals should match.
 DEFAULT_MAX_JOBS = 10000
 MAX_JOBS = DEFAULT_MAX_JOBS
-MAX_JOURNALS_CEILING = 300000
+MAX_JOURNALS_CEILING = 500000
 # Journals read at a time, and journals to a read.
 READERS = 16
 READ_PART = 250

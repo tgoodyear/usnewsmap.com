@@ -34,10 +34,10 @@ const TICK_ONLY: [&str; 5] = [
 ];
 /// The tick's most journals, unless `--max-journals` says otherwise, and the most it takes.
 const DEFAULT_MAX_JOURNALS: i64 = 10_000;
-const MAX_JOURNALS_CEILING: i64 = 300_000;
+const MAX_JOURNALS_CEILING: i64 = 500_000;
 /// The feeder's slots: every app's work stays under it unless `--global-hard-cap` raises it.
 const FEEDER_SLOTS: i64 = 4096;
-const MAX_GLOBAL_PENDING: i64 = 100_000;
+const MAX_GLOBAL_PENDING: i64 = 300_000;
 const DEFAULT_MAX_GLOBAL_PENDING: i64 = 1000;
 const MAX_TICK_PAGES: i64 = 6000;
 /// The longest a host step waits for the step lock.
