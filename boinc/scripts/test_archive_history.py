@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -3430,8 +3431,8 @@ class SlicedBridgeTests(BridgeTests):
             # A slice for each job and each output.
             with mock.patch.object(archive, "LOCK_RETRY_SECS", 0.01), \
                     mock.patch.object(archive, "FILE_WORKERS", 1), \
-                    mock.patch.object(archive, "in_slices", lambda hold, check, function, items, secs, gap:
-                                      real(hold, check, function, items, 0, 0.2)):
+                    mock.patch.object(archive, "in_slices", lambda hold, check, function, items, secs, gap, ahead:
+                                      real(hold, check, function, items, 0, 0.2, ahead)):
                 self.finish()
         finally:
             done.set()
@@ -3933,7 +3934,7 @@ class SlicedBridgeTests(BridgeTests):
                 yield
 
         with mock.patch.object(archive, "flocked", flocked), \
-                mock.patch.object(archive.time, "sleep", events.append):
+                mock.patch.object(archive.time, "sleep", lambda secs: events.append(math.ceil(secs))):
             code, _, errors = run(self.argv(*self.APPLY, "--slice-gap-secs", "7"))
         self.assertEqual(code, 0, errors)
         # The plan's check, the journals, the outputs, the last check before the receipt.
@@ -3976,6 +3977,61 @@ class SlicedBridgeTests(BridgeTests):
             archive.in_slices(hold, lambda: None, item, list(range(16)), 20, 5)
         self.assertEqual((holds, done), ([20.0] * 4, list(range(16))))
 
+    def test_a_long_check_leaves_half_a_slice_for_the_items(self):
+        clock, done, checks = [0.0], [], []
+
+        def check():
+            clock[0] += 100
+            checks.append(len(done))
+
+        def item(name, _turn):
+            clock[0] += 5
+            done.append(name)
+
+        with mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(archive.time, "sleep"), mock.patch.object(archive, "FILE_WORKERS", 1):
+            archive.in_slices(contextlib.nullcontext, check, item, [1, 2, 3, 4], 20, 5)
+        self.assertEqual((done, checks), ([1, 2, 3, 4], [0, 2]))
+
+    def test_the_look_ahead_runs_without_the_locks_and_in_the_gap(self):
+        clock, held, seen, slept = [0.0], [False], [], []
+
+        @contextlib.contextmanager
+        def hold():
+            held[0] = True
+            yield
+            held[0] = False
+
+        def ahead():
+            seen.append(held[0])
+            clock[0] += 3 if len(seen) == 1 else 30
+
+        with mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(archive.time, "sleep", slept.append), mock.patch.object(archive, "FILE_WORKERS", 1):
+            archive.in_slices(hold, lambda: None, lambda _item, _turn: None, [1, 2], 0, 5, ahead)
+        self.assertEqual((seen, slept), ([False, False], [2.0, 0]))
+
+    def test_the_look_ahead_leaves_a_refusal_to_the_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            handoff, results = Path(directory) / "handoff", Path(directory) / "results"
+            for path in (handoff / "jobs", results):
+                path.mkdir(parents=True)
+            for n in range(5):
+                (handoff / "jobs" / job_id(n)).mkdir()
+                (handoff / "jobs" / job_id(n) / "record.json").write_text("{}")
+            guard = archive.BatchGuard({"jobs": {}}, handoff, results)
+            plan = {"jobs": {}, "spool": [], "drained_bundles": [], "marks": {"jobs": {}, "spool": {}}}
+            with mock.patch.object(archive, "bundle_refs", lambda record: set()), \
+                    mock.patch.object(archive, "server_record", lambda path: {}), \
+                    mock.patch.object(archive, "LOOK_PART", 2), \
+                    mock.patch.object(guard, "as_planned", side_effect=archive.Refused("changed")), \
+                    mock.patch.object(guard, "unplanned_outputs", side_effect=archive.Refused("another")):
+                guard.look_ahead(plan)
+                ahead = guard.seen
+                guard.look()
+            self.assertEqual(set(ahead), {job_id(n) for n in range(5)})
+            self.assertEqual(guard.seen, ahead)
+
     def test_a_check_as_long_as_the_slice_still_lets_one_item_go(self):
         clock, seen = [0.0], []
 
@@ -3983,7 +4039,7 @@ class SlicedBridgeTests(BridgeTests):
             clock[0] += 100
 
         with mock.patch.object(archive.time, "monotonic", lambda: clock[0]), mock.patch.object(archive.time, "sleep"):
-            archive.in_slices(contextlib.nullcontext, check, lambda item, turn: seen.append(item), [1, 2], 20, 5)
+            archive.in_slices(contextlib.nullcontext, check, lambda item, turn: seen.append(item), [1, 2], 0, 5)
         self.assertEqual((seen, clock[0]), ([1, 2], 200.0))
 
     def test_an_item_put_off_is_done_in_a_later_slice(self):

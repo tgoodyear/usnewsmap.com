@@ -719,6 +719,11 @@ def workers_for(container):
     return getattr(container, "parallel", REQUESTS)
 
 
+# BatchGuard.look: journals to a call, and calls at a time where the locks are not held.
+LOOK_PART = 2000
+LOOK_WORKERS = 8
+
+
 def in_parallel(function, items, workers=REQUESTS, on_stop=lambda: None):
     """[function(item) for each item], `workers` at a time. A stop waits for the calls under way;
     on_stop() is called before that wait, for a function that would take more work meanwhile."""
@@ -2799,20 +2804,36 @@ class BatchGuard:
     def note(self, job, mark, record):
         self.seen[job] = (mark, bundle_refs(record))
 
-    def look(self):
-        """Reads the journals of the jobs outside the batch that are new or changed."""
-        now = {}
+    def look(self, workers=1):
+        """Reads the journals of the jobs outside the batch that are new or changed, `workers` at a time."""
+        def read(jobs):
+            now = {}
+            for job in jobs:
+                path = self.jobs_root / job / "record.json"
+                try:
+                    mark = mark_of(path)
+                    known = self.seen.get(job)
+                    now[job] = known if known and known[0] == mark else (mark, bundle_refs(server_record(path)))
+                except (FileNotFoundError, NotADirectoryError):
+                    pass  # no journal there (or, without the locks, no more)
+            return now
+
         with os.scandir(self.jobs_root) as found:
             others = [entry.name for entry in found if entry.name not in self.jobs]
-        for job in others:
-            path = self.jobs_root / job / "record.json"
-            try:
-                mark = mark_of(path)
-                known = self.seen.get(job)
-                now[job] = known if known and known[0] == mark else (mark, bundle_refs(server_record(path)))
-            except (FileNotFoundError, NotADirectoryError):
-                pass  # no journal there (or, without the locks, no more)
-        self.seen = now
+        parts = [others[at:at + LOOK_PART] for at in range(0, len(others), LOOK_PART)]
+        found = in_parallel(read, parts, workers) if workers > 1 else map(read, parts)
+        self.seen = {job: known for part in found for job, known in part.items()}
+
+    def look_ahead(self, plan):
+        """Before the locks are taken: looks at what check() will look at, so that check() finds it in
+        memory and is short. With a few hundred thousand journals and a cold cache it takes minutes,
+        in which nothing else on the host could take the locks. Nothing is concluded from it but what
+        look() keeps, whose marks check() compares again; what is wrong is for check() to refuse."""
+        self.look(LOOK_WORKERS)
+        with contextlib.suppress(Refused, OSError):
+            self.as_planned(plan)
+        with contextlib.suppress(Refused, OSError):
+            self.unplanned_outputs(plan, "")
 
     def check(self, plan, said="since the batch was planned; stop and reconcile"):
         """Refuses, with the bridge's locks held, unless all of this is so. The hand-off lock is
@@ -3119,14 +3140,16 @@ class Turn:
         return self.left() > 0 or not (self.reads or self.finished)
 
 
-def in_slices(hold, check, function, items, slice_secs, gap_secs):
+def in_slices(hold, check, function, items, slice_secs, gap_secs, look_ahead=lambda: None):
     """function(item, turn) on every item, FILE_WORKERS at a time, holding `hold()` (the bridge's
     locks) for about slice_secs at a stretch, with gap_secs before each one, the first too (the
-    caller has just let the locks go), in which a waiting step takes them. Each stretch starts with
-    check(), whose time counts. No item starts after the stretch's time is up, except the first of a
-    stretch, and none is split between two: one under way is finished. A function that returns False
-    has left its item untouched for the next stretch, and ends this one. The first failure ends it
-    all, after the items under way have ended, with the locks let go."""
+    caller has just let the locks go), in which a waiting step takes them. look_ahead() runs in the
+    gap, and can make it longer. Each stretch starts with check(), whose time counts, but the items
+    get at least half of slice_secs after it, so that a slow check doesn't leave one item to a
+    stretch. No item starts after the stretch's time is up, except the first of a stretch, and none
+    is split between two: one under way is finished. A function that returns False has left its item
+    untouched for the next stretch, and ends this one. The first failure ends it all, after the
+    items under way have ended, with the locks let go."""
     waiting, guard = collections.deque(items), threading.Lock()
 
     def work(turn):
@@ -3149,10 +3172,13 @@ def in_slices(hold, check, function, items, slice_secs, gap_secs):
                     turn.finished += 1
 
     while waiting:
-        time.sleep(gap_secs)
+        until = time.monotonic() + gap_secs
+        look_ahead()
+        time.sleep(max(0, until - time.monotonic()))
         with hold():
             turn = Turn(slice_secs)
             check()
+            turn.deadline = max(turn.deadline, time.monotonic() + slice_secs / 2)
             in_parallel(work, [turn] * FILE_WORKERS, FILE_WORKERS, on_stop=lambda: setattr(turn, "ended", True))
 
 
@@ -3662,6 +3688,8 @@ def bridge(args):
             batch.mkdir(parents=True, exist_ok=True, mode=0o700)
             require(shutil.disk_usage(batch).free > need * 1.1 + (64 << 20),
                     "not enough free space in --batch-dir for the batch")
+            if sliced:
+                guard.look_ahead(plan)
             with hold() if sliced else contextlib.nullcontext():
                 confirm_plan(plan, guard)
                 write_json(plan_path, plan)
@@ -3730,6 +3758,9 @@ def bridge(args):
             def check():
                 guard.check(plan)
 
+            def look_ahead():
+                guard.look_ahead(plan)
+
             def check_and_adopt():
                 # The root first, so that a refusal below doesn't lose it for the next run.
                 if dispatch_root and adopt_root(plan, dispatch_root):
@@ -3748,15 +3779,17 @@ def bridge(args):
                 if sliced:
                     if resumed:
                         # Most of the reading, before the locks.
-                        guard.look()
+                        guard.look(LOOK_WORKERS)
                         if "marks" not in plan:
                             read_in_place(plan, guard, read)
                         with hold():
                             check_and_adopt()
                     # Every job and output, whether or not it seems to be in place now: that is asked
                     # under the locks.
-                    in_slices(hold, check, archive_job, plan["jobs"], args.slice_secs, args.slice_gap_secs)
-                    in_slices(hold, check, archive_spool, plan["spool"], args.slice_secs, args.slice_gap_secs)
+                    in_slices(hold, check, archive_job, plan["jobs"], args.slice_secs, args.slice_gap_secs,
+                              look_ahead)
+                    in_slices(hold, check, archive_spool, plan["spool"], args.slice_secs, args.slice_gap_secs,
+                              look_ahead)
                 else:
                     # The locks were let go since the plan was made. A new one was just confirmed.
                     if resumed:
@@ -3799,7 +3832,7 @@ def bridge(args):
             # The receipt says the batch is drained, so it is written under the locks, after a last
             # check: a sliced run let them go while it read the archive.
             if sliced:
-                in_slices(hold, check, finish, [None], args.slice_secs, args.slice_gap_secs)
+                in_slices(hold, check, finish, [None], args.slice_secs, args.slice_gap_secs, look_ahead)
             else:
                 check()
                 finish()
