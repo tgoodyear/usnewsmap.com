@@ -218,6 +218,64 @@ TESS8 = ["The", "the", "cot", "sot", "an", "rnat", "dop", "rum"]
 QWEN8 = {1: "the", 2: "Cat.", 4: " ", 5: "—", 6: "big dog", 7: "ran"}
 
 
+class MaybeSpeck(unittest.TestCase):
+    def test_box_size_and_ink(self):
+        self.assertTrue(tp.maybe_speck([0, 0, 19, 18], 0.1))  # the L'Italia mark read as 9 and mm
+        self.assertTrue(tp.maybe_speck([0, 0, 46, 20], 0.6))
+        self.assertFalse(tp.maybe_speck([0, 0, 46, 20], 0.59))
+        self.assertFalse(tp.maybe_speck([0, 0, 61, 20], 0.9))
+        self.assertFalse(tp.maybe_speck([0, 0, 8, 20], 0.9))  # a narrow letter: i, l, 1
+
+    @unittest.skipUnless(HAVE_PIL, "needs Pillow")
+    def test_dark_share_counts_the_box_not_its_padding(self):
+        from PIL import Image
+        img = Image.new("L", (200, 100), 230)
+        img.paste(20, (50, 40, 70, 60))
+        self.assertAlmostEqual(tp.dark_share(img, [50, 40, 40, 20]), 0.5)
+
+
+@unittest.skipUnless(HAVE_PIL, "needs Pillow")
+class SpeckReview(unittest.TestCase):
+    """speck-review.jsonl lists what a person should look at; --leave-out takes out what they found unreadable."""
+
+    def build(self, d, out, *extra):
+        out = os.path.join(d, out)
+        tp.main(["--pages", os.path.join(d, "pages.jsonl"), "--lang", "it", "--set", "t", "--per-page", "1", "--language-config",
+                 os.path.join(HERE, "..", "languages", "it.json"), "--out-dir", out, *extra])
+        read = lambda n: [json.loads(l) for l in open(os.path.join(out, n))]
+        return read("tasks.jsonl"), read("speck-review.jsonl"), json.load(open(os.path.join(out, "report.json")))
+
+    def test_listed_then_left_out(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as d:
+            img = Image.new("L", (500, 200), 230)
+            for k in range(8):
+                img.paste(20, (12 + 60 * k, 11, 58 + 60 * k, 29))  # every word a solid blob
+            img.save(os.path.join(d, "p.png"))
+            open(os.path.join(d, "p.xml"), "w").write(ALTO8)
+            open(os.path.join(d, "p.tsv"), "w").write(TSV_HEAD + "".join(
+                f"5\t1\t1\t1\t1\t{k}\t{12 + 60 * (k - 1)}\t11\t48\t19\t91.5\t{t}\n" for k, t in enumerate(TESS8, 1)))
+            with open(os.path.join(d, "pages.jsonl"), "w") as f:
+                f.write(json.dumps(page(alto="p.xml", image="p.png", tsv="p.tsv", damage_rate=0.1)) + "\n")
+            tasks, review, rep = self.build(d, "first")
+            self.assertEqual([r["id"] for r in review], [tasks[0]["id"]])
+            self.assertEqual(review[0]["word"], tasks[0]["word"])
+            self.assertEqual(rep["speck_review"], 1)
+
+            ids = os.path.join(d, "unreadable.txt")
+            open(ids, "w").write("# looked at\n" + tasks[0]["id"] + "\n")
+            again, _, rep2 = self.build(d, "second", "--leave-out", ids)
+            self.assertEqual(len(again), 1)  # the page's next word stands in
+            self.assertNotEqual(again[0]["id"], tasks[0]["id"])
+            self.assertEqual((rep2["left_out_unreadable"], rep2["disagree"]), (1, rep["disagree"]))
+            self.assertEqual(rep2["candidates"], rep["candidates"] - 1)
+            self.assertEqual(again[0]["private"]["page_candidates"], rep["candidates"] - 1)
+
+            open(ids, "a").write("it/t/no-such-word~1\n")
+            with self.assertRaises(SystemExit):
+                self.build(d, "third", "--leave-out", ids)
+
+
 @unittest.skipUnless(HAVE_PIL, "needs Pillow")
 class OursReadings(unittest.TestCase):
     """--list-ours-crops and --ours-readings (#2309): Qwen's reading of a disputed word's crop as ours."""

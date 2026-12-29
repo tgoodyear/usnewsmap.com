@@ -49,10 +49,18 @@ clip keys. Readings, pairs, ids and sampling are unchanged; the report counts `c
 Sampling. Per page, up to --per-page candidates, those first by sha256(seed:task id:rank) (a simple random sample of
 the page's disagreements, with no de-duplication, so each page's tasks can be weighted back to its candidates).
 
+Specks. Both engines can read a speck, a blob or broken print as a word, and the pair is then a disagreement like any
+other. The build lists the sampled tasks whose picture may be one (maybe_speck: box size and share of ink, never the
+readings) in OUT_DIR/speck-review.jsonl and counts them as `speck_review`. The rule is only a pointer: on the Italian
+sets it found 36 of 63 bad pictures and also flagged 37 good short words, so it drops nothing. A person looks at each
+listed word clip and puts the ids of the unreadable ones in a file; a second run with --leave-out FILE (one id per line)
+takes those words out before sampling, so the page's next word stands in, and counts them as `left_out_unreadable`.
+They still count in `disagree`, but not in `candidates` or `page_candidates`. A stand-in can be listed too, so look again.
+
 Which reading is `a` is drawn from a secret side key and the task id, as en_pick.py does: --side-key FILE (default:
 OUT_DIR/side-key.private, kept if it exists, else a new random key; never loaded, stays on the build host).
 
-Writes OUT_DIR/clips/<lang>/<set>/{lines,words}/..., OUT_DIR/tasks.jsonl, OUT_DIR/language.json, OUT_DIR/report.json
+Writes OUT_DIR/clips/<lang>/<set>/{lines,words}/..., OUT_DIR/tasks.jsonl, OUT_DIR/language.json, OUT_DIR/speck-review.jsonl, OUT_DIR/report.json
 (totals and what was left out and why) and OUT_DIR/pages.jsonl (the same counts per page: the denominators for a
 word error rate difference).
 
@@ -547,10 +555,49 @@ def clip_keys(r: dict, args, size: tuple) -> tuple:
     return box, cut, f"{prefix}/words/{stem}.jpg", f"{prefix}/lines/{stem}.jpg"
 
 
-def write_word_clip(img, box: list, key: str, args, out_dir: str) -> None:
+SPECK_AREA = 350  # scan pixels, width times height
+SPECK_DARK, SPECK_DARK_WIDTH = 0.6, 60
+
+
+def dark_share(img, box: list) -> float:
+    """The share of the word box darker than halfway between the 2nd and 90th percentile grey of its word clip."""
+    clip_img, (cx0, cy0, _, _) = en_pick.clip(img, box, *word_pads(box))
+    hist = clip_img.convert("L").histogram()
+    total = sum(hist)
+
+    def percentile(q):
+        seen = 0
+        for grey, n in enumerate(hist):
+            seen += n
+            if seen >= q * total:
+                return grey
+        return 255
+    middle = (percentile(0.02) + percentile(0.90)) / 2
     x, y, w, h = box
+    inside = clip_img.convert("L").crop((int(x - cx0), int(y - cy0), int(x - cx0 + w), int(y - cy0 + h))).histogram()
+    return sum(n for grey, n in enumerate(inside) if grey < middle) / (sum(inside) or 1)
+
+
+def maybe_speck(box: list, dark: float) -> bool:
+    """Whether a person should look at this word's picture before it is loaded: a box at least half as wide as it is
+    tall that is tiny, or narrow and mostly ink. Narrower boxes are nearly all real letters (i, l, 1)."""
+    _, _, w, h = box
+    return w >= 0.5 * h and (w * h <= SPECK_AREA or (dark >= SPECK_DARK and w <= SPECK_DARK_WIDTH))
+
+
+def load_leave_out(path: str) -> set:
+    """Task ids to leave out, one per line; blank lines and lines starting with # are skipped."""
+    with open(path, encoding="utf-8") as f:
+        return {ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")}
+
+
+def word_pads(box: list) -> tuple:
+    return max(4, box[3] // 4), max(3, box[3] // 6)
+
+
+def write_word_clip(img, box: list, key: str, args, out_dir: str) -> None:
     os.makedirs(os.path.dirname(os.path.join(out_dir, "clips", key)), exist_ok=True)
-    wimg, _ = en_pick.clip(img, [x, y, w, h], max(4, h // 4), max(3, h // 6))
+    wimg, _ = en_pick.clip(img, box, *word_pads(box))
     wimg.save(os.path.join(out_dir, "clips", key), quality=args.quality)
 
 
@@ -641,6 +688,8 @@ def main(argv=None) -> None:
                     "clip keys (--clip-suffix), since served clips are cached as immutable")
     ap.add_argument("--clip-shrink", type=float, default=0.25)
     ap.add_argument("--clip-suffix", default="_b")
+    ap.add_argument("--leave-out", metavar="FILE", help="task ids whose picture a person found unreadable (from "
+                    "speck-review.jsonl), one per line; taken out before sampling")
     ap.add_argument("--no-clips", action="store_true", help="count only: write the reports and no tasks or images")
     ap.add_argument("--list-ours-crops", metavar="FILE", help="write the word clip of every candidate (not only the "
                     "sampled ones) and list them in FILE (JSON lines: crop_key, id, page), for another reader to read; "
@@ -655,6 +704,8 @@ def main(argv=None) -> None:
     if args.list_ours_crops and args.no_clips:
         ap.error("--list-ours-crops writes clips; it cannot be used with --no-clips")
     reader, ours = load_ours(args.ours_readings) if args.ours_readings else (None, None)
+    leave_out = load_leave_out(args.leave_out) if args.leave_out else set()
+    left_out = set()
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None  # newspaper scans are large
 
@@ -680,6 +731,15 @@ def main(argv=None) -> None:
         if ours is not None:
             rows = use_ours(rows, ours, reader, args, size, c, seen)
             stats.update({k: c[k] for k in OURS_COUNTS})
+        if leave_out:
+            out = {r["id"] for r in rows} & leave_out
+            left_out |= out
+            rows = [r for r in rows if r["id"] not in out]
+            c["left_out_unreadable"] = len(out)
+            stats["left_out_unreadable"] += len(out)
+            count = "ours_candidates" if ours is not None else "candidates"
+            c[count] -= len(out)
+            stats[count] -= len(out)
         all_rows[page["page"]] = rows
         per_page.append({"page": page["page"], "page_id": page.get("page_id"), "date": page["date"],
                          "damage_rate": page.get("damage_rate"), **dict(sorted(c.items()))})
@@ -689,6 +749,9 @@ def main(argv=None) -> None:
         if stats["ours_rows_unmatched"]:
             print(f"warning: {stats['ours_rows_unmatched']} of {len(ours)} --ours-readings rows matched no "
                   "disputed word; is the file from this page set and crop rule?", file=sys.stderr)
+    if leave_out - left_out:
+        raise SystemExit(f"--leave-out {args.leave_out}: {len(leave_out - left_out)} ids match no disputed word of "
+                         f"these pages, e.g. {min(leave_out - left_out)}")
     if args.list_ours_crops:
         with open(args.list_ours_crops, "w", encoding="utf-8") as f:
             for page in pages:
@@ -711,14 +774,23 @@ def main(argv=None) -> None:
         for r in picked_by_page.get(p["page"], []):
             if "truth" in r:
                 stats["sampled_truth_" + r["truth"]] += 1
+    review = []
     for page in pages:
         picked = picked_by_page.get(page["page"], [])
         if tasks and picked:
             img = Image.open(os.path.join(root, page["image"])).convert("L")
             for r in sorted(picked, key=lambda r: r["id"]):
                 stats["clipped_to_line"] += write_task(r, args, img, args.out_dir, tasks)
+                box, _, word_key, _ = clip_keys(r, args, img.size)
+                dark = dark_share(img, box)
+                if maybe_speck(box, dark):
+                    review.append({"id": r["id"], "word": word_key, "width": round(box[2]), "height": round(box[3]),
+                                   "dark": round(dark, 3)})
     if tasks:
         tasks.close()
+        stats["speck_review"] = len(review)
+        with open(os.path.join(args.out_dir, "speck-review.jsonl"), "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(row) + "\n" for row in review)
         cfg = json.load(open(args.language_config, encoding="utf-8"))
         language = {k: v for k, v in cfg.items() if k not in bt.BUILD_ONLY}
         language["examples"] = {}
