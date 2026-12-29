@@ -871,13 +871,17 @@ pub async fn renew_all(
     } else {
         1
     };
-    let mut asked = futures::stream::iter(claims)
-        .map(|&(doc_id, message_sha256, claimed_at)| async move {
+    // As each one ends the next begins, so a slow one holds up only itself.
+    let mut results: Vec<_> = futures::stream::iter(claims.iter().enumerate())
+        .map(|(at, &(doc_id, message_sha256, claimed_at))| async move {
             let result = renew(handoff, queue, doc_id, message_sha256, claimed_at, lease).await;
-            (doc_id, message_sha256, result)
+            (at, doc_id, message_sha256, result)
         })
-        .buffered(together);
-    while let Some((doc_id, message_sha256, result)) = asked.next().await {
+        .buffer_unordered(together)
+        .collect()
+        .await;
+    results.sort_by_key(|(at, ..)| *at);
+    for (_, doc_id, message_sha256, result) in results {
         match result {
             Ok(Renewed::Renewed(claim)) => {
                 report.renewed.push(serde_json::json!({

@@ -148,6 +148,9 @@ pub struct Settings {
     pub collect_group_jobs: Option<i64>,
 }
 
+/// What the tick takes for `--renew-batch`: held claims a renew step.
+const RENEW_BATCH: std::ops::RangeInclusive<i64> = 100..=500;
+
 fn whole(flags: &BTreeMap<String, Vec<String>>, name: &str) -> anyhow::Result<Option<i64>> {
     let Some(values) = flags.get(name) else {
         return Ok(None);
@@ -564,6 +567,11 @@ impl Settings {
             step_lock_wait_secs.is_none_or(|secs| secs <= MAX_STEP_LOCK_WAIT_SECS),
             "--step-lock-wait-secs is out of range"
         );
+        // The tick's own, but a value it refuses would stop its renewals while the worker claims on.
+        ensure!(
+            whole(&flags, "--renew-batch")?.is_none_or(|n| RENEW_BATCH.contains(&n)),
+            "--renew-batch is out of range"
+        );
         let collect_parallel = whole(&flags, "--collect-parallel")?.unwrap_or(1);
         let collect_group_jobs = whole(&flags, "--collect-group-jobs")?;
         ensure!(
@@ -963,6 +971,9 @@ pub(crate) mod tests {
             "--low-watermark 6 --high-watermark 5",
             "--check-state-dir here",
             "--step-lock-wait-secs 1201",
+            "--renew-batch 99",
+            "--renew-batch 501",
+            "--renew-batch abc",
         ] {
             assert!(settings(&config(), more).is_err(), "{more}");
         }
