@@ -1,3 +1,5 @@
+import { Bars } from "../charts";
+
 Many people ask why we don't just use AI to reread every historic newspaper. We do use it, and for some jobs it is the best tool we have. Pointing it at the whole collection is a different matter. This post covers where AI is useful, where it falls short, and how we plan to use it to improve OCR (optical character recognition, the software that turns scans into searchable text) at the scale of 23.8 million pages.
 
 By AI we mean two kinds of model that read text from a picture. Frontier models, such as Claude, are run by a company that charges for each use. Open models, such as Qwen3-VL and Xiaomi-OCR-0, can be downloaded and run on our own graphics cards. Most of the text in our search comes from the Library of Congress's OCR, and most of our own rereading uses Tesseract, a free OCR program that runs on ordinary processors.
@@ -16,21 +18,103 @@ When Tesseract cannot read a word, it usually leaves something that looks wrong,
 
 We tested this by blurring 300 blocks of newspaper text until they could hardly be read. Tesseract wrote three or more real words that were not there on 11% of them. Three Claude models did so on 17%, 29% and 47%. Two of those models also read much more of the blurred print correctly, so part of this is the price of trying harder. Blurring is an artificial test, too: it shows what a model does when it cannot read, not how often that happens on real pages.
 
+<Bars
+  title="Blurred blocks that came back with three or more real words that were not printed"
+  format="percent"
+  digits={1}
+  data={[
+    { label: "Tesseract", value: 10.7 },
+    { label: "Claude Haiku 5.5", value: 16.9 },
+    { label: "Claude Haiku 5.5, two readings", value: 5.3, note: "only the words both agree on" },
+    { label: "Claude Opus 5.6", value: 28.5 },
+    { label: "Claude Sonnet 5.6", value: 47.0 },
+  ]}
+>
+  300 blocks from French, Finnish, Swedish and German newspapers. Each figure is the average of the four languages and
+  leaves out blocks the model refused to read.{" "}
+  <a
+    href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md#made-up-text"
+    target="_blank"
+    rel="noreferrer"
+  >
+    Report
+  </a>{" "}
+  and{" "}
+  <a
+    href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/data-notes.md"
+    target="_blank"
+    rel="noreferrer"
+  >
+    full data
+  </a>
+  .
+</Bars>
+
 ### It costs too much
 
 At the prices of 23 December 2026, the cheapest Claude setup we would consider comes to about $134,000 for the whole collection. The most capable model we priced comes to about $2.8 million. That pays for one reading, with nothing left over for mistakes or a better model next year.
+
+<Bars
+  title="Estimated price for 23.8 million pages"
+  format="dollars"
+  data={[
+    { label: "Claude Haiku 5.5", value: 134000 },
+    { label: "Claude Haiku 5.5, two readings", value: 328000 },
+    { label: "Claude Sonnet 5.6", value: 1475000 },
+    { label: "Claude Opus 5.6", value: 2761000 },
+  ]}
+>
+  Worked out from what 82 test pages cost at the prices of 23 December 2026. Haiku was sent one block of text at a time,
+  Sonnet and Opus the whole page.{" "}
+  <a
+    href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md#results"
+    target="_blank"
+    rel="noreferrer"
+  >
+    Report
+  </a>{" "}
+  and{" "}
+  <a
+    href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/data-notes.md"
+    target="_blank"
+    rel="noreferrer"
+  >
+    full data
+  </a>
+  .
+</Bars>
 
 Open models have no fee per page, but they need graphics cards, and the time depends on how they are run. In our early tests, Xiaomi-OCR-0 took about 30 minutes to read a full page one piece at a time, which is how our volunteers' computers run it. A rented card reading many pieces at once got through 676 pieces in 23 seconds. If a page were 12 pieces, that would be about 8,800 pages an hour. Full pages can hold much more text than that, and we have not timed the faster setup on them, so we do not know yet how long the whole collection would take.
 
 ### It does not give the same answer twice
 
-We had one Claude model read the same 1,009 pieces of newspaper two times. Only 591 of the readings were identical. The overall error rate hardly moved, but the text did. Open models vary too: the same model on two different graphics cards gave identical text for 566 of 612 pieces.
+We had one Claude model read the same 1,009 pieces of newspaper two times. Only 591 of the readings were identical. The overall error rate hardly moved, but the text did. Open models vary too: the same model on two different graphics cards gave identical text for 566 of 612 pieces. Both counts are in our reports, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md#refusals-and-repeatability" target="_blank" rel="noreferrer">for Claude</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#validation-across-cards" target="_blank" rel="noreferrer">for Xiaomi-OCR-0</a>.
 
 That makes results harder to check and to reproduce. For a historical record, we want to be able to say how each word got there.
 
 ### Old typefaces and other languages are uneven
 
 Good results in one language or typeface say little about another. On 104 pages from Yiddish books, Qwen3-VL got 30% of the characters wrong and Tesseract got 9% wrong, even though Qwen was handed each line already cut out. We have no typed-out Yiddish newspapers to test against, so we do not know how either does on those.
+
+<Bars
+  title="Characters read wrong in Yiddish books"
+  format="percent"
+  digits={1}
+  data={[
+    { label: "Tesseract", value: 8.72 },
+    { label: "Qwen3-VL", value: 30.15 },
+  ]}
+>
+  104 pages.{" "}
+  <a
+    href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#book-accuracy"
+    target="_blank"
+    rel="noreferrer"
+  >
+    Report
+  </a>
+  .
+</Bars>
 
 ## How AI can improve OCR at scale
 
@@ -39,8 +123,36 @@ Good results in one language or typeface say little about another. On 104 pages 
 - **Read twice and compare.** When we kept only the words that two Claude readings agreed on, made-up text on the blurred blocks fell from 17% to 5%. It costs twice as much, which is another reason to choose pages carefully.
 - **Let people decide.** Volunteers at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> look at the scan and pick between two unlabeled readings. Their answers show whether a new reader is better on real pages.
 
+<Bars
+  title="Characters read wrong in German Fraktur newspapers, before and after training"
+  format="percent"
+  digits={1}
+  data={[
+    { label: "Tesseract before training", value: 10.21 },
+    { label: "Tesseract after training", value: 4.62 },
+  ]}
+>
+  115 pages from 18 newspapers.{" "}
+  <a
+    href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-fraktur-training/report.md#result"
+    target="_blank"
+    rel="noreferrer"
+  >
+    Report
+  </a>{" "}
+  and{" "}
+  <a
+    href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-fraktur-training/report.md#data"
+    target="_blank"
+    rel="noreferrer"
+  >
+    full data
+  </a>
+  .
+</Bars>
+
 ## What we don't know yet
 
 We do not yet have a large enough test to say how our own readings, the Library's text and AI models compare across American newspapers. Volunteer tests on English and German pages are open until 19 January 2027, and we will not look at the results before then.
 
-The figures above come from our <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md" target="_blank" rel="noreferrer">Claude tests</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md" target="_blank" rel="noreferrer">graphics card studies</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/issues/2127#issuecomment-7130309126" target="_blank" rel="noreferrer">German training test</a>. A Claude-based coding assistant ran the tests, with the rules written down before the scores were read.
+The figures above come from our <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md" target="_blank" rel="noreferrer">Claude tests</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md" target="_blank" rel="noreferrer">graphics card studies</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-fraktur-training/report.md" target="_blank" rel="noreferrer">German training test</a>. A Claude-based coding assistant ran the tests, with the rules written down before the scores were read.
