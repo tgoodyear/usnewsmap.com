@@ -16,6 +16,7 @@ use clap::Args;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use usnm_ocr_contract::boinc;
+use usnm_ocr_local::ledger::Tracked;
 use usnm_state::state::State;
 use usnm_store::ObjectStore;
 
@@ -342,6 +343,18 @@ fn check_targets(
 
 /// Runs the retry of `request.parent`. See the module docs for what it checks.
 pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<Outcome> {
+    run_tracked(request, stores, &mut Tracked::default()).await
+}
+
+/// [`run`] with a ledger the caller keeps between jobs. The ledger is thousands of small files,
+/// and reading all of them is nearly all of a retry's time, so a list of jobs reads them once.
+/// It is refreshed for each job before the first check that needs it, and again under the native
+/// lease before anything is reserved.
+pub async fn run_tracked(
+    request: &Request<'_>,
+    stores: &Stores<'_>,
+    tracked: &mut Tracked,
+) -> anyhow::Result<Outcome> {
     check_request(request)?;
     let id = request.parent;
     // A parent is retried once from here: its child is named in the hand-off, and a repeat finds
@@ -478,10 +491,9 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     // A column-cut re-read (#2122) is queued for a page imported before: only an import of
     // its own attempt, or an ALTO its own job published, is a result for it.
     let parent_row = parent.queued()?;
+    tracked.refresh(stores.curated).await?;
     ensure!(
-        !usnm_ocr_local::ledger::load(stores.curated)
-            .await?
-            .imported_for(&parent_row),
+        !tracked.ledger.imported_for(&parent_row),
         "{doc_id} was imported: it has a result"
     );
     let alto = if parent_row.column_cut_reread.is_some() {
@@ -537,8 +549,10 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     if let Some(saved) = saved {
         let at = DateTime::parse_from_rfc3339(&saved.queued_at)?.with_timezone(&Utc);
         let attempt = parent.queued()?.attempt;
-        let reserved = usnm_ocr_local::ledger::load(stores.curated)
-            .await?
+        // Another run may have reserved its child since the read above. Its intent is then live.
+        tracked.refresh(stores.curated).await?;
+        let reserved = tracked
+            .ledger
             .queued
             .get(&doc_id)
             .is_some_and(|row| row.queued_at == at && row.attempt > attempt);
@@ -554,7 +568,7 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     // reservation would otherwise move it past, leaving the intent short of the ledger's row.
     let mut settled_at = None;
     if resumed.is_none() {
-        settled_at = Some(preflight(&parent, stores).await?);
+        settled_at = Some(preflight(&parent, stores, tracked).await?);
     }
     // The controller reads a retry's lineage from the live journals: the parent is there, failed.
     // Checked before anything is reserved, written after the child is.
@@ -598,7 +612,7 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
         }
     };
 
-    let child = retry::prepare(
+    let child = retry::prepare_tracked(
         &retry::Options {
             root: &root,
             spool: &spool_dir,
@@ -617,6 +631,7 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
         stores.state,
         stores.curated,
         stores.reference,
+        tracked,
     )
     .await?;
     // A resumed reservation does not rewrite the child's files; they are the parent's page and
@@ -785,7 +800,11 @@ fn fingerprint(request: &Request<'_>, timeout: Option<u32>) -> String {
 /// run says what a real one would: a queue-fed parent's claim is conclusively dead-lettered, the
 /// page's batch and title are still published, and the parent's row is the latest in the ledger
 /// with a message-bound permanent failure. The reservation checks them again under the lease.
-async fn preflight(parent: &Record, stores: &Stores<'_>) -> anyhow::Result<DateTime<Utc>> {
+async fn preflight(
+    parent: &Record,
+    stores: &Stores<'_>,
+    tracked: &mut Tracked,
+) -> anyhow::Result<DateTime<Utc>> {
     let key = parent.job.message.key()?;
     let doc_id = key.doc_id();
     let previous = parent.queued()?;
@@ -812,7 +831,9 @@ async fn preflight(parent: &Record, stores: &Stores<'_>) -> anyhow::Result<DateT
         snapshot.titles.contains_key(&key.lccn) && !snapshot.is_japanese(&key.lccn),
         "the page's title is unavailable or uses the Japanese OCR pipeline"
     );
-    let ledger = usnm_ocr_local::ledger::load(stores.curated).await?;
+    // The claim and the snapshot take time to read; a row written meanwhile counts too.
+    tracked.refresh(stores.curated).await?;
+    let ledger = &tracked.ledger;
     ensure!(
         !ledger.imported_for(&previous),
         "{doc_id} was imported: it has a result"
@@ -1005,8 +1026,13 @@ async fn put_retrying(handoff: &dyn ObjectStore, path: &str, body: Vec<u8>) -> a
 #[derive(Args)]
 pub struct ControllerRetryArgs {
     /// The failed parent's job id.
-    #[arg(long)]
-    job: String,
+    #[arg(long, required_unless_present = "jobs", conflicts_with = "jobs")]
+    job: Option<String>,
+    /// Comma-separated parents, for exact-identity only (#2600): each is checked and retried on
+    /// its own, and a refusal stops none of the others. Prints a line per job (`checked <id>`,
+    /// `retried <id> <child>` or `refused <id>`) and a count, and fails if any was refused.
+    #[arg(long, value_delimiter = ',')]
+    jobs: Vec<String>,
     /// An archive or evidence copy of the parent's journal (and page), when the live hand-off
     /// has none.
     #[arg(long)]
@@ -1068,31 +1094,37 @@ pub async fn controller_retry(args: ControllerRetryArgs) -> anyhow::Result<()> {
     let mut hosts = args.target_hosts;
     hosts.sort_unstable();
     hosts.dedup();
-    let outcome = run(
-        &Request {
-            parent: &args.job,
-            journal_dir: args.journal_dir.as_deref(),
-            nonce: args.nonce.as_deref().unwrap_or(""),
-            image: &args.image,
-            app_version_num: args.app_version_num,
-            timeout_secs: args.timeout_secs,
-            reason: args.reason,
-            reviewed_reason: &args.reviewed_reason,
-            target_hosts: &hosts,
-            dry_run: args.dry_run,
+    let request = Request {
+        parent: args.job.as_deref().unwrap_or(""),
+        journal_dir: args.journal_dir.as_deref(),
+        nonce: args.nonce.as_deref().unwrap_or(""),
+        image: &args.image,
+        app_version_num: args.app_version_num,
+        timeout_secs: args.timeout_secs,
+        reason: args.reason,
+        reviewed_reason: &args.reviewed_reason,
+        target_hosts: &hosts,
+        dry_run: args.dry_run,
+    };
+    let stores = Stores {
+        handoff: handoff.as_ref(),
+        curated: curated.as_ref(),
+        reference: reference.as_ref(),
+        out: Out {
+            store: out.as_ref(),
         },
-        &Stores {
-            handoff: handoff.as_ref(),
-            curated: curated.as_ref(),
-            reference: reference.as_ref(),
-            out: Out {
-                store: out.as_ref(),
-            },
-            state: &state,
-        },
-    )
-    .await?;
-    match outcome {
+        state: &state,
+    };
+    if !args.jobs.is_empty() {
+        let refused = run_list(&args.jobs, &request, &stores, |line| println!("{line}")).await?;
+        ensure!(
+            refused == 0,
+            "{refused} of {} exact-identity jobs refused; see above",
+            args.jobs.len()
+        );
+        return Ok(());
+    }
+    match run(&request, &stores).await? {
         Outcome::Checked => eprintln!("dry run: every check passed; nothing reserved"),
         Outcome::Prepared { child, exported } => {
             if !exported {
@@ -1102,6 +1134,51 @@ pub async fn controller_retry(args: ControllerRetryArgs) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Retries each of `jobs` with `base`'s settings, all against one ledger. A refusal is reported and
+/// stops none of the others. Returns how many were refused.
+async fn run_list(
+    jobs: &[String],
+    base: &Request<'_>,
+    stores: &Stores<'_>,
+    mut say: impl FnMut(String),
+) -> anyhow::Result<usize> {
+    ensure!(
+        base.reason == Reason::ExactIdentity,
+        "--jobs is for --reason exact-identity"
+    );
+    let mut tracked = Tracked::default();
+    let mut refused = 0;
+    for id in jobs {
+        let request = Request {
+            parent: id,
+            ..*base
+        };
+        match run_tracked(&request, stores, &mut tracked).await {
+            Ok(Outcome::Checked) => say(format!("checked {id}")),
+            // Its child was made by an earlier run.
+            Ok(Outcome::Prepared { .. }) if base.dry_run => say(format!("checked {id}")),
+            Ok(Outcome::Prepared { child, exported }) => {
+                if !exported {
+                    eprintln!("{id}: the child was already in the hand-off; left as it is");
+                }
+                say(format!("retried {id} {child}"));
+            }
+            Err(error) => {
+                refused += 1;
+                eprintln!("{id}: {error:#}");
+                say(format!("refused {id}"));
+            }
+        }
+    }
+    say(format!(
+        "exact-identity: {} jobs, {} {}, {refused} refused",
+        jobs.len(),
+        jobs.len() - refused,
+        if base.dry_run { "checked" } else { "retried" },
+    ));
+    Ok(refused)
 }
 
 #[cfg(test)]

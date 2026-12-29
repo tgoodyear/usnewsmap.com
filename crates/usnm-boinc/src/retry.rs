@@ -405,6 +405,18 @@ pub async fn prepare(
     curated: &dyn ObjectStore,
     reference: &dyn ObjectStore,
 ) -> anyhow::Result<String> {
+    let mut tracked = usnm_ocr_local::ledger::Tracked::default();
+    prepare_tracked(opts, state, curated, reference, &mut tracked).await
+}
+
+/// [`prepare`] with a ledger the caller keeps between jobs; the reservation refreshes it.
+pub async fn prepare_tracked(
+    opts: &Options<'_>,
+    state: &State,
+    curated: &dyn ObjectStore,
+    reference: &dyn ObjectStore,
+    tracked: &mut usnm_ocr_local::ledger::Tracked,
+) -> anyhow::Result<String> {
     let _lock = Lock::take(opts.root)?;
     let previous = load(opts.root, opts.previous_job)?;
     ensure!(
@@ -614,13 +626,14 @@ pub async fn prepare(
             crate::lines::copy_sidecars(&previous_dir, &child_dir)?;
         }
         let expected = record.queued()?;
-        usnm_ocr_local::boinc::retry(
+        usnm_ocr_local::boinc::retry_tracked(
             state,
             curated,
             &snapshot,
             &previous_row,
             &expected,
             &previous.job.message,
+            tracked,
             |next| {
                 ensure!(
                     record.stage == Stage::Prepared,

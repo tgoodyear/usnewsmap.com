@@ -1083,21 +1083,11 @@ case "${HANDOFF_STEP:-}" in
         retry_args+=(--journal-dir /retry-journal)
       fi
       [ "${RETRY_DRY_RUN:-}" != 1 ] || retry_args+=(--dry-run)
-      IFS=, read -r -a retry_jobs <<< "$RETRY_JOBS"
-      ok=0 refused=0
-      for id in "${retry_jobs[@]}"; do
-        if child=$(usnm-boinc controller-retry --handoff-url "$HANDOFF_URL" --curated-url "$CURATED_URL" \
-          --reference-url "$REFERENCE_URL" --out-url "$OUT_URL" --cosmos "$COSMOS_ENDPOINT" \
-          --job "$id" "${retry_args[@]}"); then
-          ok=$((ok + 1))
-          if [ "${RETRY_DRY_RUN:-}" = 1 ]; then echo "checked $id"; else echo "retried $id $child"; fi
-        else
-          refused=$((refused + 1))
-          echo "refused $id"
-        fi
-      done
-      echo "exact-identity: ${#retry_jobs[@]} jobs, $ok $([ "${RETRY_DRY_RUN:-}" = 1 ] && echo checked || echo retried), $refused refused"
-      [ "$refused" = 0 ] || fail "$refused of ${#retry_jobs[@]} exact-identity jobs refused; see above"
+      # One process for the whole list: reading the ledger is nearly all of a job's time, and the
+      # jobs share it. It prints a line per job and the count, and fails if any was refused.
+      usnm-boinc controller-retry --handoff-url "$HANDOFF_URL" --curated-url "$CURATED_URL" \
+        --reference-url "$REFERENCE_URL" --out-url "$OUT_URL" --cosmos "$COSMOS_ENDPOINT" \
+        --jobs "$RETRY_JOBS" "${retry_args[@]}"
       exit 0
     fi
     [ -z "${RETRY_JOBS:-}" ] || fail "RETRY_JOBS is for RETRY_REASON=exact-identity"

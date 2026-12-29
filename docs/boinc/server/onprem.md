@@ -530,7 +530,9 @@ operator's cancel, or no output files) is still in the hand-off spool and gives 
 it has no output anywhere (as for any retry from here); and, for a first attempt, its claim ended
 `dead_lettered`. No wu-terminal proof or nonce is read, and the reason takes no deadline or target
 hosts: the child keeps the parent's settings. A repeat for a job already retried checks again that
-it is exact-only and that its child was made for this reason. The step prints `checked`,
+it is exact-only and that its child was made for this reason. One process
+(`controller-retry --jobs`) takes the whole list and reads the ledger once, then only what was
+written since, for each job and again before each reservation. The step prints `checked`,
 `retried` or `refused` with each id (and the child's id), then a count line, and fails if any was
 refused. A dry run reserves nothing.
 
