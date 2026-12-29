@@ -1,4 +1,4 @@
-"""Tests for single-page-timeouts.py (#2518): one attempt for a page that times out alone."""
+"""Tests for single-page-timeouts.py (#2518): three tries for a page that times out alone."""
 import binascii
 import importlib.util
 import io
@@ -80,6 +80,7 @@ class Database:
                     if self.workunits.get(name, {}).get("max_error_results") == 0]
         after = int(MODULE.re.search(r"r\.id > (\d+)", statement).group(1))
         page = int(MODULE.re.search(r"LIMIT (\d+)", statement).group(1))
+        tries = int(MODULE.re.search(r">= (\d+)", statement).group(1))
         rows = []
         for result in self.results:
             name = result["name"]
@@ -92,12 +93,14 @@ class Database:
             if result["id"] != max(r["id"] for r in self.results if r["name"] == name
                                    and r["server_state"] == 5 and r["outcome"] == 3):
                 continue
-            errors = sum(1 for r in self.results
-                         if r["name"] == name and r["server_state"] == 5 and r["outcome"] == 3)
-            tail = result["stderr"].encode()[-MODULE.TAIL_BYTES:]
+            errors = [r for r in reversed(self.results)
+                      if r["name"] == name and r["server_state"] == 5 and r["outcome"] == 3]
+            if len(errors) < tries:
+                continue
+            tails = [r["stderr"].encode()[-MODULE.TAIL_BYTES:] for r in errors]
             rows.append([name, str(result["id"]), str(result["host"]),
-                         str(result["exit_status"]), binascii.hexlify(tail).decode().upper(),
-                         str(errors)])
+                         str(result["exit_status"]), ",".join(binascii.hexlify(t).decode().upper() for t in tails),
+                         str(len(errors))])
         return rows[:page]
 
 
@@ -109,7 +112,11 @@ class SinglePageTimeouts(unittest.TestCase):
         self.handoff = Path(self.dir.name) / "handoff"
         self.db = Database()
 
-    def settle(self, *extra):
+    def settle(self, *extra, tries=1):
+        # One timeout is enough in most tests, which are about how a page is set aside. None
+        # leaves the number of tries at the step's own default.
+        if tries is not None:
+            extra = ("--tries", str(tries), *extra)
         out = io.StringIO()
         code = MODULE.main(["settle", "--mysql-defaults-file", "unused", "--database", "usnm",
                             "--journal", self.journal, "--handoff", str(self.handoff), *extra],
@@ -242,7 +249,7 @@ class SinglePageTimeouts(unittest.TestCase):
                 raise Stop()
             return rows
         with self.assertRaises(Stop):
-            MODULE.settle(stops_after_update, self.journal, "", 10, True, "t0")
+            MODULE.settle(stops_after_update, self.journal, "", 10, True, "t0", tries=1)
         # Both units are closed and neither is listed yet: only the planned lines exist.
         self.assertEqual(self.listed(), [])
         state["fail"] = False
@@ -342,7 +349,7 @@ class SinglePageTimeouts(unittest.TestCase):
                 return True
         self.db.workunit(f"usnm_{JOB}")
         self.db.result(f"usnm_{JOB}", TIMEOUT)
-        self.assertEqual(MODULE.settle(self.db, self.journal, "", 10, True, "t0", Over()), ([], []))
+        self.assertEqual(MODULE.settle(self.db, self.journal, "", 10, True, "t0", Over(), 1), ([], []))
         self.assertEqual(self.db.updates, [])
         with self.assertRaises(TimeoutError):
             MODULE.mysql("unused", "usnm", Over())("SELECT 1")
@@ -380,11 +387,38 @@ class SinglePageTimeouts(unittest.TestCase):
     def test_a_row_with_an_odd_name_is_never_written_into_a_statement(self):
         rows = [["usnm_x' OR 1=1 --", "1", "1", "1",
                  binascii.hexlify(TIMEOUT.encode()).decode(), "1"]]
-        self.assertEqual(MODULE.find(lambda _statement: rows, 10), [])
+        self.assertEqual(MODULE.find(lambda _statement: rows, 10, tries=1), [])
 
-    def test_the_limit_is_bounded(self):
+    def test_the_limits_are_bounded(self):
         with self.assertRaises(SystemExit):
             self.settle("--limit", "0")
+        for tries in (0, 4):
+            with self.assertRaises(SystemExit):
+                self.settle(tries=tries)
+
+    def test_a_page_is_set_aside_after_its_third_timeout(self):
+        self.db.workunit(f"usnm_{JOB}")
+        for host in (3, 4):
+            self.db.result(f"usnm_{JOB}", TIMEOUT, host=host)
+            self.assertEqual(self.settle("--apply", tries=None)["found"], 0)
+            self.assertEqual(self.db.workunits[f"usnm_{JOB}"]["max_error_results"], 3)
+        self.db.result(f"usnm_{JOB}", TIMEOUT, host=5)
+        self.assertEqual(self.settle("--apply", tries=None)["set_aside"], 1)
+        self.assertEqual(self.db.workunits[f"usnm_{JOB}"]["max_error_results"], 0)
+        listed = self.listed()[0]
+        self.assertEqual((listed["host"], listed["error_results"], listed["timeouts"]), (5, 3, 3))
+
+    def test_only_timeouts_count_as_tries(self):
+        # Two timeouts and another failure that quotes the message: a try is left.
+        self.db.workunit(f"usnm_{JOB}")
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        self.db.result(f"usnm_{JOB}", "note: tesseract took over 5s to start\n"
+                                      'usnm_engine_failure {"class":"memory"}\n')
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        self.assertEqual(self.settle("--apply", tries=None)["found"], 0)
+        self.assertEqual(self.db.updates, [])
+        self.assertEqual(self.settle("--apply", tries=2)["set_aside"], 1)
+        self.assertEqual((self.listed()[0]["error_results"], self.listed()[0]["timeouts"]), (3, 2))
 
 
 @unittest.skipUnless(os.environ.get("USNM_WORK_VOLUME_MYSQL_PORT"),
@@ -451,12 +485,12 @@ INSERT INTO result VALUES (9,9,5,3,19,1,UNHEX('{quoted}')),
 
     def test_only_an_open_single_page_unit_with_a_timeout_and_nothing_pending_is_closed(self):
         with unittest.mock.patch.object(MODULE, "PAGE", 2):
-            found = MODULE.find(self.sql, 10)
+            found = MODULE.find(self.sql, 10, tries=1)
         self.assertEqual([(e["workunit"], e["result"], e["host"], e["exit_status"], e["error_results"])
                           for e in found],
                          [(self.name("1"), 10, 12, 1, 1), (self.name("b"), 110, 14, 137, 1)])
         before = self.units()
-        found, done = MODULE.settle(self.sql, self.journal, "", 10, True, "t0")
+        found, done = MODULE.settle(self.sql, self.journal, "", 10, True, "t0", tries=1)
         self.assertEqual([line["workunit"] for line in done], [self.name("1"), self.name("b")])
         after = self.units()
         self.assertEqual((after[1], after[11]), ((0, True), (0, True)))
@@ -470,12 +504,26 @@ INSERT INTO result VALUES (9,9,5,3,19,1,UNHEX('{quoted}')),
         # The transitioner adds a result to unit 1 after the fact, and unit 2 is not ours.
         self.sql("INSERT INTO result VALUES (12,1,2,0,0,0,''),(22,2,2,0,0,0,'');"
                  "UPDATE workunit SET transition_time = 1 WHERE id IN (1, 2)")
-        self.assertEqual(MODULE.settle(self.sql, self.journal, "", 10, True, "t1"), ([], []))
+        self.assertEqual(MODULE.settle(self.sql, self.journal, "", 10, True, "t1", tries=1), ([], []))
         self.assertEqual(len(MODULE.read_list(self.journal)), 2)
         self.assertEqual(self.sql("SELECT id, server_state, outcome FROM result WHERE id IN (12, 22) ORDER BY id"),
                          [["12", "5", "5"], ["22", "2", "0"]])
         self.assertEqual(self.sql("SELECT id, transition_time > 1 FROM workunit WHERE id IN (1, 2) ORDER BY id"),
                          [["1", "1"], ["2", "0"]])
+
+    def test_the_timeouts_of_a_unit_are_counted(self):
+        # Unit 11 has one timeout. Two more come back, with more output than the 1,024 bytes
+        # GROUP_CONCAT returns by default, and the page is found at the third only.
+        long = binascii.hexlify(b"x" * 5000 + TIMEOUT.encode()).decode()
+        self.assertEqual(MODULE.find(self.sql, 10), [])
+        self.sql(f"INSERT INTO result VALUES (111,11,5,3,15,1,UNHEX('{long}'))")
+        self.assertEqual(MODULE.find(self.sql, 10), [])
+        self.sql(f"INSERT INTO result VALUES (112,11,5,3,16,1,UNHEX('{long}'))")
+        # Unit 1 has three errors too, but one of them has no output and is no timeout.
+        self.sql(f"INSERT INTO result VALUES (12,1,5,3,15,1,NULL),(13,1,5,3,16,1,UNHEX('{long}'))")
+        found = MODULE.find(self.sql, 10)
+        self.assertEqual([(e["workunit"], e["result"], e["error_results"], e["timeouts"])
+                          for e in found], [(self.name("b"), 112, 3, 3)])
 
     def test_the_server_ends_a_read_or_a_lock_wait_past_the_limits(self):
         limits = MODULE.session_limits(1)
@@ -506,7 +554,7 @@ INSERT INTO result VALUES (9,9,5,3,19,1,UNHEX('{quoted}')),
             if "START TRANSACTION" in statement:
                 self.sql("UPDATE result SET server_state = 4, hostid = 15 WHERE id = 11")
             return self.sql(statement)
-        found, done = MODULE.settle(sent_meanwhile, self.journal, "", 10, True, "t0")
+        found, done = MODULE.settle(sent_meanwhile, self.journal, "", 10, True, "t0", tries=1)
         self.assertEqual(len(found), 2)
         self.assertEqual([line["workunit"] for line in done], [self.name("b")])
         self.assertEqual(self.units()[1], (3, False))
@@ -514,7 +562,7 @@ INSERT INTO result VALUES (9,9,5,3,19,1,UNHEX('{quoted}')),
         # A run that stopped after its update is finished by the next one.
         Path(self.journal).write_text(json.dumps(
             {"workunit": self.name("b"), "job": "b" * 64, "state": "planned"}) + "\n")
-        found, done = MODULE.settle(self.sql, self.journal, "", 10, True, "t1")
+        found, done = MODULE.settle(self.sql, self.journal, "", 10, True, "t1", tries=1)
         self.assertEqual([(line["workunit"], line["recovered"]) for line in done], [(self.name("b"), True)])
 
 

@@ -195,11 +195,12 @@
 #                               with BATCH_SCOPE=<plan> to scheduler/plans/<plan>/ (#1836), as
 #                               native-spot and container-spot do their reports
 #                               Before the inventory it gives a single page that ran past the
-#                               Tesseract limit one attempt (#2518): single-page-timeouts.py
+#                               Tesseract limit three tries (#2518): single-page-timeouts.py
 #                               closes the workunit to further results and lists it in
 #                               maintenance/single-page-timeouts.jsonl on the project share
 #                               (USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=0 in bridge.env skips it,
-#                               preview only prints)
+#                               preview only prints, USNM_SINGLE_PAGE_TIMEOUT_TRIES=1 or 2
+#                               gives fewer tries)
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -965,11 +966,12 @@ PY
       log "could not list the native trusted hosts; the inventory leaves them out"
       trusted_args=()
     }
-    # One attempt for a single page that ran past the Tesseract limit (#2518): its workunit is
+    # Three tries for a single page that runs past the Tesseract limit (#2518): then its unit is
     # closed to further results and listed in a journal, before the inventory counts the queue.
     # USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE in bridge.env: unset or 1 applies, preview only prints
-    # what it would do, 0 skips the step. Any other value is logged and skips the step. A
-    # failure here never stops the inventory.
+    # what it would do, 0 skips the step. USNM_SINGLE_PAGE_TIMEOUT_TRIES is the number of tries,
+    # 1 to 3, unset is 3. Any other value of either is logged and skips the step. A failure
+    # here never stops the inventory.
     set_aside=${USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE-1}
     case "$set_aside" in
       1) set_aside_args=(--apply) ;;
@@ -978,11 +980,17 @@ PY
       *) log "USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE must be 1, preview or 0; the step is skipped"
          set_aside=skip ;;
     esac
+    tries=${USNM_SINGLE_PAGE_TIMEOUT_TRIES-3}
+    case "$tries" in
+      1|2|3) ;;
+      *) log "USNM_SINGLE_PAGE_TIMEOUT_TRIES must be 1, 2 or 3; the step is skipped"
+         set_aside=skip ;;
+    esac
     if [ "$set_aside" != skip ]; then
       # The step stops itself after 120 s. The outer limit is for a step that cannot.
       timeout 180 python3 "$TEMPLATES/single-page-timeouts.py" settle \
         --mysql-defaults-file "$mycnf" --database "$DB_NAME" --handoff "$HANDOFF_DIR" \
-        --deadline-secs 120 \
+        --deadline-secs 120 --tries "$tries" \
         --journal "$SHARE_DIR/maintenance/single-page-timeouts.jsonl" \
         ${set_aside_args[@]+"${set_aside_args[@]}"} >&2 ||
         log "could not set aside the timed out single pages; the inventory carries on"
