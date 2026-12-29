@@ -42,9 +42,10 @@
 <pre>export USNM_BENCH_TOKEN=...
 export MODEL_API_KEY=...
 python3 run.py --site <span id="site"></span> --provider openai \
-  --endpoint https://api.example.com/v1 --model MODEL_NAME \
+  --endpoint https://api.example.com/v1 --model MODEL_NAME --where SERVICE_NAME \
   --count 300 --price-in 1.00 --price-out 5.00 --max-cost 2</pre></li>
     </ol>
+    <p>The service name is where the model runs, such as <code>openai</code>. Everyone here sees it. Give each service its own name, and use the same name every time.</p>
     <p>Your provider's key stays on your computer. You pay your provider, and the script stops at the cost you set.</p>
   </section>
 </div>

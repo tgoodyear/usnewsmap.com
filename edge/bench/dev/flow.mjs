@@ -123,6 +123,8 @@ assert.equal(heap.placed, 1); assert.equal(heap.refused, 0);
 assert.equal((await call("/api/results?lang=xx", undefined, ann2)).status, 400);
 // a stopped account can't send, and its readings leave every figure
 const { accounts } = (await call("/admin/accounts", {}, ADMIN)).body, id = accounts.find((a) => a.name === "Ben").id;
+for (const x of ["own", "nobody"]) assert.equal((await call("/admin/disable", { account: x }, ADMIN)).status, 404, "our own readings can't be taken out this way");
+assert.equal((await call("/api/results", undefined, ann2)).body.rows.find((r) => r.name === "Tesseract").tasks, N);
 assert.equal((await call("/admin/disable", { account: id }, ADMIN)).status, 200);
 assert.equal((await call("/api/readings", { model, task: "t1", text: "x" }, ben)).status, 401);
 fake.close();

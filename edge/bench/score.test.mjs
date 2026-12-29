@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { compare, distance, normalise, pairs, piled, place, share, wordAt } from "./score.mjs";
-import { BOX_INSTRUCTION, INSTRUCTION, boxesOf, held, modelRow, ranks, unfit } from "./worker.mjs";
+import { BOX_INSTRUCTION, INSTRUCTION, boxesOf, held, modelRow, ranks, results, unfit } from "./worker.mjs";
 
 test("line breaks, split words and the long s don't count as differences", () => {
   assert.equal(normalise("The news-\npaper  of\r\nBoſton "), "The newspaper of Boston");
@@ -104,4 +106,32 @@ test("a share of too few pages is held back, and a place needs three people who 
   assert.equal(ranks(word, repeat, [one, one, one]), true);
   for (const bad of [[word, repeat, [one, one, { ...one, pages: 99 }]], [word, repeat, [one, one, { ...one, d: 6 }]], [word, { value: 0.94 }, [one, one, one]], [{ ...word, pages: 299 }, repeat, [one, one, one]], [null, repeat, [one, one, one]], [word, null, []]])
     assert.ok(!ranks(...bad));
+});
+
+// The figures on a real SQLite database: one model with settled words on 300 pages, and the given rows [page, account, other, d, m].
+const figures = async (rows) => {
+  const db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: false });
+  db.exec(readFileSync(new URL("schema.sql", import.meta.url), "utf8"));
+  const task = db.prepare("INSERT INTO tasks (id, ord, lang, page, image, width, height) VALUES (?, ?, 'eng', ?, ?, 1, 1)");
+  const reading = db.prepare("INSERT INTO readings (task, model, account, text, status, word_ok, at) VALUES (?, 'm', 'a', 'x', 'ok', 1, 1)");
+  const row = db.prepare("INSERT INTO compared (task, model, account, against, other, d, m) VALUES (?, 'm', ?, 'self', ?, ?, ?)");
+  db.exec("INSERT INTO models (id, name, provider, settings, own, created) VALUES ('m', 'one', 'x', '{}', 0, 1)");
+  for (let i = 0; i < 300; i++) { task.run("t" + i, i, "p" + i, "i" + i); reading.run("t" + i); }
+  for (const [page, ...r] of rows) row.run("t" + page, ...r);
+  const prepare = (sql) => ({ bind: (...v) => ({ all: () => db.prepare(sql).all(...v) }) });
+  const env = { DB: { prepare, batch: async (qs) => qs.map((q) => ({ results: q.all() })) } };
+  return (await results(env, null)).rows[0];
+};
+const each = (n, f) => Array.from({ length: n }, (_, i) => f(i)).flat();
+test("an account's repeat counts a picture once, however many others read it", async () => {
+  // a differs from b and c by 7.2%. d agrees with everyone on 90 pages: counted by row, a would reach 95.03%. By picture it is 94.96%.
+  const rows = (off) => each(100, (i) => [[i, "a", "b", off, 10000], [i, "a", "c", off, 10000], [i, "b", "c", 0, 10000], ...(i < 90 ? ["a", "b", "c"].map((x) => [i, x, "d", 0, 10000]) : [])]);
+  assert.equal((await figures(rows(720))).ranked, false);
+  assert.equal((await figures(rows(700))).ranked, true);
+});
+test("two empty readings of a picture don't count as a page", async () => {
+  const m = await figures(each(100, (i) => [[i, "a", "b", 0, i ? 0 : 20]]));
+  assert.deepEqual(m.repeat, { pages: 1 });
+  const three = each(100, (i) => [["a", "b"], ["a", "c"], ["b", "c"]].map((x) => [i, ...x, 0, i ? 0 : 20]));
+  assert.equal((await figures(three)).ranked, false);
 });

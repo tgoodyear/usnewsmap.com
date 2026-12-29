@@ -135,7 +135,8 @@ def main():
     p.add_argument("--provider", required=True, choices=["openai", "anthropic"], help="openai covers every server with an OpenAI-style API, such as vLLM, Ollama and llama.cpp")
     p.add_argument("--endpoint", required=True, help="for openai, up to and including /v1; for anthropic, the host")
     p.add_argument("--model", required=True)
-    p.add_argument("--where", help="where the model runs, as shown in the results (default: the endpoint's host)")
+    p.add_argument("--where", required=True, help="a name for the service the model runs on, such as openai or my-server. "
+                   "Everyone sees it. Use another name for each service, and the same one each time you go on with a model")
     p.add_argument("--count", type=int, default=50, help="pictures to read in this run")
     p.add_argument("--lang", help="only this language, for example ger")
     p.add_argument("--boxes", action="store_true", help="also ask for a box round each line; counts as a different model from a run without it")
@@ -157,9 +158,8 @@ def main():
     if not a.accept_terms and input("Do your account's terms let you share this model's output publicly? [y/N] ").strip().lower() != "y":
         raise SystemExit("stopped")
     site, auth = a.site.rstrip("/"), {"authorization": "Bearer " + token}
-    host = a.where or urllib.parse.urlparse(a.endpoint).hostname
     settings = {"max_tokens": a.max_tokens, **({"boxes": "line"} if a.boxes else {}), **a.extra}
-    model = json.loads(call(site + "/api/models", {"name": a.model, "provider": host, "settings": settings, "terms": True}, auth))["model"]
+    model = json.loads(call(site + "/api/models", {"name": a.model, "provider": a.where, "settings": settings, "terms": True}, auth))["model"]
     done, spent, dearest = 0, 0.0, 0.0
     full = a.extra.get(a.max_tokens_name if a.provider == "openai" else "max_tokens", a.max_tokens) * (a.price_out or 0) / 1e6   # the longest answer
     while done < a.count:

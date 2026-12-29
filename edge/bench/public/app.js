@@ -44,8 +44,8 @@ async function results() {
   const placed = readers.filter((o) => o.placed);
   least = r.show_pages;
   if (!r.rows.length) table($("results"), ["No readings yet"], []);
-  else table($("results"), ["Place", "Model", "Read", ...readers.map((o) => "Same text as " + o.name), ...placed.map((o) => "Same places as " + o.name), "Settled words right", "Repeat runs agree"], r.rows.map((m, i) => [
-    cell("td", m.ranked ? String(i + 1) : "–"),
+  else table($("results"), ["Place", "Model", "Read", ...readers.map((o) => "Same text as " + o.name), ...placed.map((o) => "Same places as " + o.name), "Settled words right", "Repeat runs agree"], r.rows.map((m) => [
+    cell("td", m.ranked ? String(1 + r.rows.filter((o) => o.ranked && o.word.value > m.word.value).length) : "–"),   // equal shares share a place
     cell("td", m.name, [m.own ? "ours" : m.provider, settingsOf(m.settings)].filter(Boolean).join(", ")),
     cell("td", num(m.tasks), `${pages(m)}${m.own ? "" : `, ${m.accounts} ${m.accounts === 1 ? "person" : "people"}`}${m.refused ? `, ${num(m.refused)} refused` : ""}${m.cut_off ? `, ${num(m.cut_off)} cut off` : ""}`),
     ...readers.map((o) => (o.id === m.id ? cell("td", "–") : figure(m.agreement[o.id], pages))),

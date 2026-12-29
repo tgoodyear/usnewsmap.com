@@ -272,14 +272,15 @@ export const held = (f, least, digits = 3) => {
 export async function results(env, lang) {
   const least = Number(env.SHOW_PAGES) || SHOW_PAGES;
   // Runs of one picture are averaged first, so a picture counts once however many people ran it. Pictures are then added up by page.
+  // Two empty readings say nothing about agreement, so they count as no page (m is 0).
   const sums = "COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm";
-  const pairs = (d, m, where = "1") => env.DB.prepare(`SELECT model, against, ${sums} FROM
+  const pairs = (d, m, where = "c.m > 0") => env.DB.prepare(`SELECT model, against, ${sums} FROM
     (SELECT model, against, page, SUM(d) AS d, SUM(m) AS m FROM
       (SELECT c.model, c.against, t.page, AVG(${d}) AS d, AVG(${m}) AS m FROM compared c JOIN tasks t ON t.id = c.task
        WHERE ${where} AND (?1 IS NULL OR t.lang = ?1) GROUP BY c.model, c.against, c.task)
      GROUP BY model, against, page) GROUP BY model, against`).bind(lang);
   const spot = (hit, of) => pairs(`c.${of} - c.${hit}`, `c.${of}`, `c.${of} > 0`);   // boxes without a partner over all boxes
-  const run = (who) => `SELECT c.model, c.${who} AS who, t.page, c.d, c.m FROM compared c JOIN tasks t ON t.id = c.task WHERE c.against = 'self' AND (?1 IS NULL OR t.lang = ?1)`;
+  const run = (who) => `SELECT c.model, c.${who} AS who, c.task, t.page, c.d, c.m FROM compared c JOIN tasks t ON t.id = c.task WHERE c.against = 'self' AND c.m > 0 AND (?1 IS NULL OR t.lang = ?1)`;
   const [models, agree, words, inLines, inWords, sameWords, runs] = (await env.DB.batch([
     env.DB.prepare(`SELECT m.id, m.name, m.provider, m.settings, m.own, COUNT(DISTINCT r.task) AS tasks, COUNT(DISTINCT t.page) AS pages,
       COUNT(DISTINCT r.account) AS accounts, SUM(r.status = 'refused') AS refused, SUM(r.status = 'cut_off') AS cut_off,
@@ -291,7 +292,8 @@ export async function results(env, lang) {
        WHERE r.word_ok IS NOT NULL AND (?1 IS NULL OR t.lang = ?1) GROUP BY r.model, r.task)
       GROUP BY model, page) GROUP BY model`).bind(lang),
     spot("lines", "lines_of"), spot("words", "words_of"), spot("words_same", "words_of"),
-    env.DB.prepare(`SELECT model, who, COUNT(DISTINCT page) AS pages, SUM(d) AS d, SUM(m) AS m FROM (${run("account")} UNION ALL ${run("other")}) GROUP BY model, who`).bind(lang),
+    env.DB.prepare(`SELECT model, who, COUNT(DISTINCT page) AS pages, SUM(d) AS d, SUM(m) AS m FROM
+      (SELECT model, who, page, AVG(d) AS d, AVG(m) AS m FROM (${run("account")} UNION ALL ${run("other")}) GROUP BY model, who, task) GROUP BY model, who`).bind(lang),
   ])).map((x) => x.results);
   const own = models.filter((m) => m.own).sort((a, b) => a.name.localeCompare(b.name));
   const rows = models.map((m) => {
@@ -336,6 +338,7 @@ async function admin(request, env, path) {
   }
   if (route === "POST disable") {   // stops the account and takes its readings out of every figure
     const id = str((await readJson(request)).account, "account", 40);
+    if (!await env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?1").bind(id).first()) throw new HttpError(404, "no such account");   // 'own' marks this project's readings
     await env.DB.batch(["UPDATE accounts SET disabled = 1 WHERE id = ?1", "DELETE FROM compared WHERE account = ?1 OR other = ?1", "DELETE FROM readings WHERE account = ?1"].map((q) => env.DB.prepare(q).bind(id)));
     return json({ ok: true });
   }
