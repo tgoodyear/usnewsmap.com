@@ -318,7 +318,8 @@ fn union_rect(lines: &[(String, Line)]) -> Option<Rect> {
     Rect::union_all(lines.iter().map(|(_, l)| &l.rect))
 }
 
-fn loc_software(alto: &[u8]) -> usnm_alto::Software {
+/// The software an ALTO file names as its reader, LoC's OCR when it names none.
+pub(crate) fn loc_software(alto: &[u8]) -> usnm_alto::Software {
     use quick_xml::{events::Event, Reader};
     let mut sw = usnm_alto::Software::default();
     let Ok(text) = std::str::from_utf8(alto) else {
