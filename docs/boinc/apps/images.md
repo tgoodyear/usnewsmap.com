@@ -58,6 +58,8 @@ It does the same when the client asks it to quit or stops answering, and when it
 
 A new wrapper may find a container that an earlier one left. If Podman doesn't answer at that moment, the wrapper asks again for about five minutes. A suspend, a quit or a signal in that time stops the container as soon as Podman answers. If the earlier wrapper had frozen only some of the processes, the new one first freezes the rest.
 
+On Windows, BOINC's code doesn't tell the wrapper whether a Podman command failed. So the wrapper has the shell print `usnm_command_done` after a command that worked, and counts a pause, a kill or a look at the container as failed without it.
+
 Two gaps are left. A wrapper that is itself killed can't stop anything: its container runs until the client starts the task again. A suspend also doesn't interrupt an image build. The container that comes out of the build waits for the resume.
 
 `boinc/scripts/check_wrapper_suspend.py` tests a built wrapper with a real Podman. It looks at the container's processes after a suspend, a quit, a lost client, a signal and an abort, also while Podman fails for a time or a new wrapper takes over, and fails if any of them uses the CPU. The `contrib-images` job in `ci.yml` runs it on the server image's wrapper, once for each of the three ways. For the third, a stand-in for `podman` hides the container's process IDs, as when Podman is a client of another machine.

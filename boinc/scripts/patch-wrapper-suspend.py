@@ -433,6 +433,19 @@ WAIT_FOR_CLIENT = '''    nothing_started = false;
     }
 '''
 
+CHECKED_COMMAND = '''// Run a Podman command. On Windows, DOCKER_CONN::command() returns 0 also when the command failed.
+// So let the shell confirm that it worked.
+//
+static int checked_command(const char *cmd, vector<string> &out, bool verbose) {
+    const char *done = "usnm_command_done";
+    string checked = string(cmd) + " 2>&1 && echo " + done;
+    int retval = docker_conn.command(checked.c_str(), out, verbose);
+    if (retval) return retval;
+    return output_has_str(out, done) ? 0 : -1;
+}
+
+'''
+
 REPLACEMENTS = (
     ('// check for commands from the client\n//\nint poll_client_msgs() {\n',
      FUNCTIONS + '// check for commands from the client\n//\nint poll_client_msgs() {\n'),
@@ -510,11 +523,19 @@ REPLACEMENTS = (
     ('"creating container %s\\n", container_name);\n        }\n',
      '"creating container %s\\n", container_name);\n        }\n        nothing_started = true;\n'
      '#ifndef _WIN32\n        if (pause_and_exit) exit(0);\n#endif\n'),
+    # On Windows a failed look seemed to show that there is no container, and a failed pause that it worked.
+    ('int get_container_state(int &state) {\n', CHECKED_COMMAND + 'int get_container_state(int &state) {\n'),
+    ('    retval = docker_conn.command(cmd, out, verbose_all());\n    if (retval) return retval;\n    for (string line: out) {\n'
+     '        char buf[1024];\n',
+     '    retval = checked_command(cmd, out, verbose_all());\n    if (retval) return retval;\n    for (string line: out) {\n'
+     '        char buf[1024];\n'),
+    ('"%s %s", op, container_name);\n    int retval = docker_conn.command(',
+     '"%s %s", op, container_name);\n    int retval = checked_command('),
     # One failed look at the container ended the task and lost its work.
     ('    retval = docker_conn.command(cmd, out, verbose_all());\n    if (retval) return JOB_FAIL;\n',
      '    // Podman may only be busy. This is called every 10 s, so ask for about 5 minutes.\n'
      '    static int failed_looks = 0;\n'
-     '    retval = docker_conn.command(cmd, out, verbose_all());\n'
+     '    retval = checked_command(cmd, out, verbose_all());\n'
      '    if (retval) return ++failed_looks < 30 ? JOB_IN_PROGRESS : JOB_FAIL;\n'
      '    failed_looks = 0;\n'),
     # A signal while the wrapper waited for Podman made the command look failed, and so the task.

@@ -79,7 +79,7 @@ matches() {{ [ -e {folder}/$1 ] && echo "$command" | grep -q -e "$(cat {folder}/
 command=$*
 if matches broken; then
   if [ "$1" = kill ] && [ -e {folder}/mend ]; then rm {folder}/broken {folder}/mend; fi
-  echo "broken for the check" >&2; exit 125
+  echo "Error: broken for the check" >&2; exit 125
 fi
 if matches hold; then mv {folder}/hold {folder}/held; sleep 5; fi
 if matches hold-after; then
