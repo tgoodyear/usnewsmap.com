@@ -39,6 +39,10 @@ restored from a backup, the ledger has to be rebuilt before any controller
 worker starts: `usnm-controller restore`, in the design's section 10.
 `refill.sql` adds the tables of the Refill worker and is run after it.
 
+`pages.sql` adds the [page table](../../../docs/boinc/server/page-table.md) in
+its own schema, `usnm_pages`, and is run by hand after `setup.sql`. Nothing
+takes work from it, and a restored backup catches up by itself on the next run.
+
 Each role logs in only with a certificate whose CN is the role
 (`queue-ct.sh --issue-client --role <name>`), and none has a password. Tested
 on 2026-10-22: each role did what its row says and was refused the rest. A
