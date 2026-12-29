@@ -210,7 +210,7 @@ pub async fn pull_with(
     scans: impl Into<Scans>,
 ) -> anyhow::Result<Pulled> {
     dir(root, id)?;
-    let _lock = Lock::take(root)?;
+    let _lock = Lock::take_for_submit(root).await?;
     pull_locked(store, root, id, &scans.into()).await
 }
 
@@ -240,7 +240,7 @@ pub async fn pull_many(
         ensure!(seen.insert(id), "job {id} is listed twice");
     }
     let scans = scans.into();
-    let _lock = Lock::take(root)?;
+    let _lock = Lock::take_for_submit(root).await?;
     let gate = Arc::new(tokio::sync::Semaphore::new(parallel));
     let mut tasks = tokio::task::JoinSet::new();
     for (at, id) in ids.iter().enumerate() {
@@ -703,5 +703,41 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p.ends_with("record.json")));
+    }
+
+    /// A pull that meets another process at work waits for it, and then looks for its job.
+    #[tokio::test]
+    async fn a_pull_waits_for_the_state_directory() {
+        let id = "a".repeat(64);
+        let empty = || Puts {
+            fails: "",
+            done: Mutex::default(),
+        };
+        for many in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let owner = Lock::take(dir.path()).unwrap();
+            let other = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(owner);
+            });
+            let error = if many {
+                pull_many(
+                    Arc::new(empty()),
+                    dir.path(),
+                    std::slice::from_ref(&id),
+                    Scans::default(),
+                    1,
+                )
+                .await
+                .unwrap_err()
+            } else {
+                pull(&empty(), dir.path(), &id).await.unwrap_err()
+            };
+            other.join().unwrap();
+            assert!(
+                !format!("{error:#}").contains("owns this state"),
+                "{error:#}"
+            );
+        }
     }
 }

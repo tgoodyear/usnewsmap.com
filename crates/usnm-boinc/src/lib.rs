@@ -245,7 +245,26 @@ impl Lock {
             }
         }
     }
+
+    /// [`Lock::take_within`] for the steps of a submit, which have [`SUBMIT_WAIT`]. Gives the
+    /// thread back while it waits, so a holder in the same task can finish and let go.
+    pub(crate) async fn take_for_submit(root: &Path) -> anyhow::Result<Self> {
+        let deadline = tokio::time::Instant::now() + SUBMIT_WAIT;
+        loop {
+            match Self::take(root) {
+                Err(error) if error.is::<LockHeld>() && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                taken => return taken,
+            }
+        }
+    }
 }
+
+/// How long a submit waits for a state directory that another process is changing. The others
+/// hold it for one page's or one step's bundles, seconds each, and a submit that gives up leaves
+/// all its remaining units for the next round, half an hour later.
+pub(crate) const SUBMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Another process holds a state directory's lock.
 #[derive(Debug)]
