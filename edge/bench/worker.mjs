@@ -10,6 +10,7 @@ export const BOX_INSTRUCTION = INSTRUCTION.replace("Output only the transcriptio
   "Give one entry for each printed line, from top to bottom, with a box drawn closely round that line. Output only a JSON array of " +
   '{"text": "...", "box": [left, top, right, bottom]}, where the numbers run from 0 to 1000 across the width and down the height of the image.');
 export const RANK_PAGES = 300;    // pages with a settled answer before a model gets a place
+const SHOW_PAGES = 100;   // a share of fewer pages than this is not shown, only how many there are
 export const RANK_ACCOUNTS = 3;   // people who ran it
 export const RANK_REPEAT = 0.95;  // how closely their runs must agree
 const TEXT_MAX = 8000, BOXES_MAX = 1000;
@@ -241,7 +242,7 @@ export async function results(env, lang) {
       ranked: !m.own && !!word && word.pages >= RANK_PAGES && m.accounts >= RANK_ACCOUNTS && repeat?.value >= RANK_REPEAT };
   });
   rows.sort((a, b) => b.ranked - a.ranked || (a.ranked ? b.word.value - a.word.value : a.own - b.own || a.name.localeCompare(b.name)));
-  return { rank_pages: RANK_PAGES, rank_accounts: RANK_ACCOUNTS, readers: own.map(({ id, name }) => ({ id, name })), rows };
+  return { show_pages: SHOW_PAGES, rank_pages: RANK_PAGES, rank_accounts: RANK_ACCOUNTS, readers: own.map(({ id, name, placed }) => ({ id, name, placed: placed > 0 })), rows };
 }
 
 async function image(request, env, key) {

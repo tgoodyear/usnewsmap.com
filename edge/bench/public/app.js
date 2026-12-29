@@ -2,7 +2,8 @@ const $ = (id) => document.getElementById(id);
 const KEY = "usnm-bench-token";
 let token = localStorage.getItem(KEY);
 const NAMES = new Intl.DisplayNames(["en"], { type: "language" });
-const langName = (l) => { try { return NAMES.of(l); } catch { return l; } };
+const EXTRA = { nav: "Navajo", nv: "Navajo" };   // some browsers don't know it
+const langName = (l) => { if (EXTRA[l]) return EXTRA[l]; try { return NAMES.of(l); } catch { return l; } };
 const num = (n) => Number(n).toLocaleString("en-US");
 const pct = (v) => (v * 100).toFixed(1) + "%";
 
@@ -30,18 +31,21 @@ function table(el, heads, rows) {
   el.replaceChildren(h, b);
 }
 const settingsOf = (s) => Object.entries(JSON.parse(s)).map(([k, v]) => `${k} ${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ");
-const figure = (f, unit) => (f ? cell("td", pct(f.value), `${f.low == null ? "" : `${pct(f.low)} to ${pct(f.high)}, `}${unit(f)}`) : cell("td", "–"));
+let least = 0;   // pages a share needs before it is shown
+const figure = (f, unit) => (f && f.pages < least ? cell("td", "–", `${pages(f)} of the ${least} needed`) : f ? cell("td", pct(f.value), `${f.low == null ? "" : `${pct(f.low)} to ${pct(f.high)}, `}${unit(f)}`) : cell("td", "–"));
 const pages = (f) => `${num(f.pages)} ${f.pages === 1 ? "page" : "pages"}`;
 
 async function results() {
   const r = await call("results?lang=" + encodeURIComponent($("lang").value));
+  const placed = r.readers.filter((o) => o.placed);
+  least = r.show_pages;
   if (!r.rows.length) table($("results"), ["No readings yet"], []);
-  else table($("results"), ["Place", "Model", "Read", ...r.readers.map((o) => "Same text as " + o.name), ...r.readers.map((o) => "Same places as " + o.name), "Settled words right", "Repeat runs agree"], r.rows.map((m, i) => [
+  else table($("results"), ["Place", "Model", "Read", ...r.readers.map((o) => "Same text as " + o.name), ...placed.map((o) => "Same places as " + o.name), "Settled words right", "Repeat runs agree"], r.rows.map((m, i) => [
     cell("td", m.ranked ? String(i + 1) : "–"),
     cell("td", m.name, [m.own ? "ours" : m.provider, settingsOf(m.settings)].filter(Boolean).join(", ")),
     cell("td", num(m.tasks), `${num(m.pages)} pages${m.own ? "" : `, ${m.accounts} ${m.accounts === 1 ? "person" : "people"}`}${m.refused ? `, ${num(m.refused)} refused` : ""}${m.cut_off ? `, ${num(m.cut_off)} cut off` : ""}`),
     ...r.readers.map((o) => (o.id === m.id ? cell("td", "–") : figure(m.agreement[o.id], pages))),
-    ...r.readers.map((o) => {
+    ...placed.map((o) => {
       const p = m.position[o.id];
       if (!p?.lines) return cell("td", "–", m.placed ? "" : "no positions");
       return figure(p.lines, (f) => `lines, ${pages(f)}${p.words ? `; words ${pct(p.words.value)}, with the same text ${pct(p.same.value)}` : ""}${m.aligned ? "; boxes added afterwards" : ""}`);
@@ -49,7 +53,7 @@ async function results() {
     figure(m.word, (f) => `${num(f.words)} words, ${pages(f)}`),
     figure(m.repeat, pages),
   ]));
-  $("rule").textContent = `A model gets a place after ${r.rank_pages} pages with settled words, run by at least ${r.rank_accounts} people whose readings agree. Ranges are 95% confidence.`;
+  $("rule").textContent = `Shares are shown from ${r.show_pages} pages. A model gets a place after ${r.rank_pages} pages with settled words, run by at least ${r.rank_accounts} people whose readings agree. Ranges are 95% confidence.`;
 }
 
 async function show() {
