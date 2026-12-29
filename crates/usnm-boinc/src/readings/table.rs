@@ -68,8 +68,14 @@ fn batch(rows: &[Row]) -> anyhow::Result<RecordBatch> {
         ("app_id", ints(&|r| r.attempt.app)),
         ("app_version", ints(&|r| r.attempt.app_version)),
         ("host_id", ints(&|r| r.attempt.host)),
-        ("outcome", texts(&|r| Some(r.attempt.outcome.to_owned()))),
-        ("reason", texts(&|r| r.attempt.reason.map(str::to_owned))),
+        (
+            "job_outcome",
+            texts(&|r| Some(r.attempt.outcome.to_owned())),
+        ),
+        (
+            "job_reason",
+            texts(&|r| r.attempt.reason.map(str::to_owned)),
+        ),
         ("exit_status", ints(&|r| r.attempt.exit_status)),
         ("validate_state", ints(&|r| r.attempt.validate_state)),
         (
@@ -192,14 +198,14 @@ pub struct Count {
 
 pub fn count(path: &Path) -> anyhow::Result<Count> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-    let mask = ProjectionMask::columns(builder.parquet_schema(), ["result_id", "outcome"]);
+    let mask = ProjectionMask::columns(builder.parquet_schema(), ["result_id", "job_outcome"]);
     let (mut count, mut seen) = (Count::default(), BTreeSet::new());
     for rows in builder.with_projection(mask).build()? {
         let rows = rows?;
         let outcomes: &StringArray = rows
-            .column_by_name("outcome")
+            .column_by_name("job_outcome")
             .and_then(|c| c.as_any().downcast_ref())
-            .context("no outcome column")?;
+            .context("no job_outcome column")?;
         count.rows += rows.num_rows() as u64;
         for (id, outcome) in ids(&rows)?.values().iter().zip(outcomes) {
             if seen.insert(*id) {

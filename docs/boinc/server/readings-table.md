@@ -1,8 +1,8 @@
 # The readings table
 
-`usnm-boinc readings` keeps one table of every attempt at reading a page on BOINC, failures included. It answers questions the kept text can't: which pages a reader failed on, how often and why, and with which model and settings each page was read.
+`usnm-boinc readings` keeps one table of every attempt at reading a page on BOINC, failures included. It answers questions the kept text can't: which jobs failed, how often and why, which pages were in them, and with which model and settings each page was read.
 
-A row is one page of one attempt. An attempt whose page list is gone has a single row with no page.
+A row is one page of one attempt. `job_outcome` and `job_reason` are the attempt's, the same on all its rows. A job can finish as `ok` with an error on one of its pages. The exports don't show that and neither does this table, so don't count failed pages from it. An attempt whose page list is gone has a single row with no page.
 
 It isn't installed anywhere yet.
 
@@ -25,12 +25,12 @@ usnm-boinc readings --archives <project>/archives --download <project>/download 
 
 A run reads only the exports the table doesn't hold yet. It passes over the newest one while `db_purge` may still be writing it. It writes a new table, `readings-<UTC time>.parquet`, with the old rows and the new ones. Then it reads that table back and compares its attempts, by outcome, with the exports. Only when they agree does it point `current.json` at the new table. Read `current.json` first to find the table in use.
 
-If a source can't be read, a count differs, an older export has only one of its two files, or an export that was already read has changed size or is gone, the run fails and `current.json` stays as it was.
+If a source can't be read, a count differs, an older export has lost one of its two files (or both, with an index file still there), or an export that was already read has changed size or is gone, the run fails and `current.json` stays as it was.
 
 | Option               | Meaning                                                                                                                                                                                                                        |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `--withhold <file>`  | Workunit names, one per line, that stay out of the table, for a study that must not be looked at yet. Can be repeated                                                                                                          |
-| `--keep <n>`         | Dated tables that stay, the new one included (7)                                                                                                                                                                               |
+| `--keep <n>`         | Dated tables that stay, the new one included (7, at least 2)                                                                                                                                                                   |
 | `--from-scratch`     | Reads every export again. Jobs whose page lists have gone since then lose their pages, so compare the counts afterwards                                                                                                        |
 | `--max-attempts <n>` | Takes no further export once the run has added this many attempts, to spread the first load over several runs. Exports are taken whole, oldest first; `waiting` in `current.json` counts those left. Not with `--from-scratch` |
 
@@ -44,8 +44,8 @@ An export is read once, so `--withhold` must name a study's work before its expo
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `result_id`, `workunit_id`, `workunit`             | The attempt and its job in BOINC                                                                                                                                                                                                                        |
 | `app_id`, `app_version`, `host_id`                 | What ran it and where                                                                                                                                                                                                                                   |
-| `outcome`                                          | `ok`, `client_error`, `no_reply`, `not_needed`, `validate_error` and BOINC's other outcomes                                                                                                                                                             |
-| `reason`                                           | Why it failed, as one fixed word: from BOINC's exit status, then the line the worker writes about its own failure, then the rest of its log. `unknown` when nothing matched                                                                             |
+| `job_outcome`                                      | `ok`, `client_error`, `no_reply`, `not_needed`, `validate_error` and BOINC's other outcomes                                                                                                                                                             |
+| `job_reason`                                       | Why it failed, as one fixed word: from BOINC's exit status, then the line the worker writes about its own failure, then the rest of its log. `unknown` when nothing matched                                                                             |
 | `exit_status`, `validate_state`                    | BOINC's codes                                                                                                                                                                                                                                           |
 | `accepted`                                         | BOINC took this attempt as the job's result                                                                                                                                                                                                             |
 | `sent`, `received`                                 | UTC                                                                                                                                                                                                                                                     |
@@ -61,4 +61,4 @@ An export is read once, so `--withhold` must name a study's work before its expo
 
 An `ok` attempt ran to its end. BOINC may still have judged it invalid, which `validate_state` shows, and it says nothing about how good its text is.
 
-No text from a volunteer's computer is kept, only the fixed word in `reason`. The table has host ids and no names or user ids. LoC's words, which some page lists carry, are left out too.
+No text from a volunteer's computer is kept, only the fixed word in `job_reason`. The table has host ids and no names or user ids. LoC's words, which some page lists carry, are left out too.

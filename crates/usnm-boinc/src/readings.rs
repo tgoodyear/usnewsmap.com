@@ -51,8 +51,9 @@ pub struct ReadingsArgs {
     /// study that must not be looked at yet. Repeatable.
     #[arg(long = "withhold")]
     pub withhold: Vec<PathBuf>,
-    /// Dated tables that stay, the new one included.
-    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+    /// Dated tables that stay, the new one included. At least two: someone may have read
+    /// `current.json` just before it changed and still have to open the table it named.
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(2..))]
     pub keep: u32,
     /// Ignore the table in use and read every export again. The exports it was made from must
     /// all still be there. Jobs whose page lists are gone by now lose their pages, so look at
@@ -125,10 +126,16 @@ fn finished_exports(dir: &Path) -> anyhow::Result<Vec<u64>> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let name = entry?.file_name();
         let name = name.to_string_lossy();
-        // Both kinds count, so a pair that lost one of its files is noticed.
-        let rest = ["result_archive_", "wu_archive_"]
-            .iter()
-            .find_map(|kind| name.strip_prefix(kind));
+        // `db_purge` writes an index beside each of the two files. All four count, so an export
+        // that lost one or both of the files read here is noticed.
+        let rest = [
+            "result_archive_",
+            "wu_archive_",
+            "result_index_",
+            "wu_index_",
+        ]
+        .iter()
+        .find_map(|kind| name.strip_prefix(kind));
         if let Some(rest) = rest {
             let stamp = rest.strip_suffix(".xml").and_then(|s| s.parse().ok());
             // A compressed export, say, must not be passed over in silence.

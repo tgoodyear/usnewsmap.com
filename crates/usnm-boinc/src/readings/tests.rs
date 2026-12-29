@@ -134,7 +134,7 @@ impl Project {
             for i in 0..b.num_rows() {
                 rows.push(json!({
                     "id": int("result_id", i), "host": int("host_id", i),
-                    "outcome": text("outcome", i), "reason": text("reason", i),
+                    "outcome": text("job_outcome", i), "reason": text("job_reason", i),
                     "doc": text("doc_id", i), "reader": text("reader", i),
                     "regions": int("regions", i), "pages": int("pages_in_job", i),
                     "accepted": b.column_by_name("accepted").unwrap().as_boolean().value(i),
@@ -676,6 +676,21 @@ fn an_export_that_lost_one_file_is_an_error_unless_it_is_the_newest() {
         let error = update(&p.args(), at(0)).unwrap_err().to_string();
         assert!(error.contains("export 100 has lost"), "{error}");
     }
+}
+
+#[test]
+fn an_export_with_only_its_index_files_left_is_an_error() {
+    let p = Project::new();
+    for stamp in [100, 200] {
+        p.export(stamp, &[(1, BUNDLE)], &[], END);
+    }
+    for kind in ["result", "wu"] {
+        let index = p.path(&format!("archives/{kind}_index_100.xml"));
+        std::fs::write(&index, "").unwrap();
+        std::fs::remove_file(p.path(&format!("archives/{kind}_archive_100.xml"))).unwrap();
+    }
+    let error = update(&p.args(), at(0)).unwrap_err().to_string();
+    assert!(error.contains("export 100 has lost"), "{error}");
 }
 
 #[test]
