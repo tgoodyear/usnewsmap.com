@@ -155,12 +155,18 @@ fn whole(flags: &BTreeMap<String, Vec<String>>, name: &str) -> anyhow::Result<Op
     let Some(values) = flags.get(name) else {
         return Ok(None);
     };
-    let value: i64 = values
-        .last()
-        .and_then(|v| v.parse().ok())
-        .with_context(|| format!("{name} takes a whole number"))?;
-    ensure!(value >= 0, "{name} is not negative");
-    Ok(Some(value))
+    // The last one counts, but the tick refuses its flags over any of them.
+    let mut value = None;
+    for v in values {
+        let v: i64 = v
+            .parse()
+            .with_context(|| format!("{name} takes a whole number"))?;
+        ensure!(v >= 0, "{name} is not negative");
+        value = Some(v);
+    }
+    Ok(value
+        .with_context(|| format!("{name} takes a whole number"))?
+        .into())
 }
 
 /// The flags file: words between blanks, `#` comment lines, and `@` lines for the timer. An
@@ -974,6 +980,7 @@ pub(crate) mod tests {
             "--renew-batch 99",
             "--renew-batch 501",
             "--renew-batch abc",
+            "--renew-batch abc --renew-batch 100",
         ] {
             assert!(settings(&config(), more).is_err(), "{more}");
         }
