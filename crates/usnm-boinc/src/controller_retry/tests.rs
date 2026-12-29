@@ -321,23 +321,23 @@ impl Fx {
     }
 
     async fn run_with(&self, request: &Request<'_>, blob_like: bool) -> anyhow::Result<Outcome> {
-        run(
-            request,
-            &Stores {
-                handoff: self.handoff.as_ref(),
-                curated: self.curated.as_ref(),
-                reference: self.reference.as_ref(),
-                out: Out {
-                    store: if blob_like {
-                        &self.out_named
-                    } else {
-                        self.out.as_ref()
-                    },
+        run(request, &self.stores(blob_like)).await
+    }
+
+    fn stores(&self, blob_like: bool) -> Stores<'_> {
+        Stores {
+            handoff: self.handoff.as_ref(),
+            curated: self.curated.as_ref(),
+            reference: self.reference.as_ref(),
+            out: Out {
+                store: if blob_like {
+                    &self.out_named
+                } else {
+                    self.out.as_ref()
                 },
-                state: &self.state,
             },
-        )
-        .await
+            state: &self.state,
+        }
     }
 
     /// Nothing was reserved or written for the page.
@@ -1690,6 +1690,75 @@ async fn an_exact_only_parent_gets_a_legacy_id_child_from_its_journal_and_marker
         let error = format!("{:#}", fx.run(&request).await.unwrap_err());
         assert!(error.contains("retried for another reason"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn a_list_reports_each_job_and_a_refusal_stops_none_of_the_others() {
+    let fx = exact_parent(Some(b"0x10\n")).await;
+    let stores = fx.stores(true);
+    // The first has no journal, so it is refused.
+    let jobs = ["0".repeat(64), fx.id().to_owned()];
+    let dry = Request {
+        dry_run: true,
+        ..exact_request(&fx)
+    };
+    let mut said = Vec::new();
+    let refused = run_list(&jobs, &dry, &stores, |line| said.push(line))
+        .await
+        .unwrap();
+    assert_eq!(refused, 1);
+    assert_eq!(
+        said,
+        [
+            format!("refused {}", jobs[0]),
+            format!("checked {}", jobs[1]),
+            "exact-identity: 2 jobs, 1 checked, 1 refused".to_owned(),
+        ]
+    );
+    fx.assert_untouched().await;
+
+    said.clear();
+    let request = exact_request(&fx);
+    let refused = run_list(&jobs, &request, &stores, |line| said.push(line))
+        .await
+        .unwrap();
+    assert_eq!(refused, 1);
+    let Outcome::Prepared { child, .. } = fx.run(&request).await.unwrap() else {
+        panic!("expected a prepared child");
+    };
+    assert_eq!(said[1], format!("retried {} {child}", jobs[1]));
+    assert_eq!(said[2], "exact-identity: 2 jobs, 1 retried, 1 refused");
+
+    // The list is for this reason only.
+    let other = fx.request(None);
+    assert!(run_list(&jobs, &other, &stores, |_| ()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_ledger_kept_between_jobs_sees_rows_written_since() {
+    let fx = exact_parent(Some(b"0x10\n")).await;
+    let stores = fx.stores(true);
+    let dry = Request {
+        dry_run: true,
+        ..exact_request(&fx)
+    };
+    let mut tracked = Tracked::default();
+    let checked = run_tracked(&dry, &stores, &mut tracked).await.unwrap();
+    assert_eq!(checked, Outcome::Checked);
+    // Another writer queues the page again after the ledger was read.
+    let previous = fx.parent.queued().unwrap();
+    let at = Utc::now() + chrono::Duration::seconds(1);
+    let next = usnm_ocr_local::boinc::next_attempt(&previous, at, "boinc-000000000000").unwrap();
+    ledger::write_queued(fx.curated.as_ref(), &[next], at, "another-writer")
+        .await
+        .unwrap();
+    let error = run_tracked(&exact_request(&fx), &stores, &mut tracked)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("latest ledger row"),
+        "{error:#}"
+    );
 }
 
 #[tokio::test]

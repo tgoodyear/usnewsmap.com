@@ -287,6 +287,37 @@ pub async fn retry<F>(
 where
     F: FnOnce(&ledger::Queued) -> anyhow::Result<()>,
 {
+    let mut tracked = ledger::Tracked::default();
+    retry_tracked(
+        state,
+        curated,
+        snapshot,
+        previous,
+        next,
+        parent_message,
+        &mut tracked,
+        prepare,
+    )
+    .await
+}
+
+/// [`retry`] with a ledger the caller keeps between pages. It is refreshed here, under the lease,
+/// so the reservation is checked against every row [`retry`] would see, and only the files
+/// written since the caller's last refresh are read.
+#[allow(clippy::too_many_arguments)]
+pub async fn retry_tracked<F>(
+    state: &State,
+    curated: &dyn ObjectStore,
+    snapshot: &Snapshot,
+    previous: &ledger::Queued,
+    next: &ledger::Queued,
+    parent_message: &usnm_ocr_contract::message::OcrMessage,
+    tracked: &mut ledger::Tracked,
+    prepare: F,
+) -> anyhow::Result<ledger::Queued>
+where
+    F: FnOnce(&ledger::Queued) -> anyhow::Result<()>,
+{
     let node = next
         .retry_run
         .as_deref()
@@ -313,7 +344,8 @@ where
             snapshot.titles.contains_key(&key.lccn) && !snapshot.is_japanese(&key.lccn),
             "retry title is unavailable or uses the Japanese OCR pipeline"
         );
-        let ledger = ledger::load(curated).await?;
+        tracked.refresh(curated).await?;
+        let ledger = &tracked.ledger;
         // A marked re-read's older reading is not its settlement (#2122).
         anyhow::ensure!(!ledger.imported_for(previous), "page was already imported");
         if ledger.queued.get(&next.doc_id) == Some(next) {

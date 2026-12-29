@@ -1942,34 +1942,29 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertNotEqual(self.handoff("dead-letter", QUEUE_URL=queue, **bad).returncode, 0)
 
-    def test_handoff_exact_identity_retry_checks_each_listed_job_on_its_own(self):
-        # #2600: one controller-retry per id, the dry run forwarded to each; a refusal stops none
-        # of the others but fails the step after the count line.
+    def test_handoff_exact_identity_retry_gives_one_process_the_list(self):
+        # #2600: one controller-retry for all ids, which share its ledger; the dry run is
+        # forwarded, its lines are the step's, and a refusal it reports fails the step.
         a, b, c = "a" * 64, "b" * 64, "c" * 64
-        self.stub(f'case "$*" in *"--job {b}"*) echo "refused: not exact-only" >&2; exit 1;; esac\necho "{"d" * 64}"')
+        self.stub(f'echo "checked {a}"\ncase "$*" in *"{b}"*) echo "1 of 3 refused" >&2; exit 1;; esac')
         base = {"RETRY_REASON": "exact-identity", "RETRY_IMAGE": "sha256:" + "e" * 64,
                 "RETRY_APP_VERSION": "106", "RETRY_REVIEWED": "reviewed"}
         r = self.handoff("retry", **base, RETRY_JOBS=f"{a},{c}", RETRY_DRY_RUN="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.calls()
-        self.assertEqual(len(calls), 2, calls)
-        for call, job in zip(calls, (a, c)):
-            self.assertTrue(call.startswith("controller-retry "), call)
-            self.assertIn(f"--job {job} ", call)
-            self.assertIn("--reason exact-identity", call)
-            self.assertTrue(call.endswith("--dry-run"), call)
-            self.assertNotIn("--nonce", call)
-        self.assertEqual(r.stdout.splitlines(),
-                         [f"checked {a}", f"checked {c}", "exact-identity: 2 jobs, 2 checked, 0 refused"])
+        self.assertEqual(len(calls), 1, calls)
+        self.assertTrue(calls[0].startswith("controller-retry "), calls)
+        self.assertIn(f"--jobs {a},{c} ", calls[0])
+        self.assertIn("--reason exact-identity", calls[0])
+        self.assertTrue(calls[0].endswith("--dry-run"), calls)
+        self.assertNotIn("--nonce", calls[0])
+        self.assertEqual(r.stdout.splitlines(), [f"checked {a}"])
         os.remove(self.log)
         r = self.handoff("retry", **base, RETRY_JOBS=f"{a},{b},{c}")
         self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(len(self.calls()), 1)
         self.assertNotIn("--dry-run", "".join(self.calls()))
-        self.assertEqual(r.stdout.splitlines(),
-                         [f"retried {a} {'d' * 64}", f"refused {b}", f"retried {c} {'d' * 64}",
-                          "exact-identity: 3 jobs, 2 retried, 1 refused"])
-        self.assertIn("1 of 3 exact-identity jobs refused", r.stderr)
+        self.assertIn("1 of 3 refused", r.stderr)
         # It takes only its own settings, and the other reasons don't take its list.
         for extra in ({"RETRY_JOB": a}, {"RETRY_NONCE": "f" * 32}, {"RETRY_TIMEOUT_SECS": "600"},
                       {"RETRY_TARGET_HOSTS": "9"}, {"RETRY_JOBS": "x"}, {"RETRY_JOBS": ""}):
