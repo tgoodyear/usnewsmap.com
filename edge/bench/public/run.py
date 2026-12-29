@@ -179,7 +179,7 @@ def main():
                 raise SystemExit(f"{a.endpoint} answered 422: {e}")
             except Blocked as e:
                 print(f"\nthe provider's filter turned this picture down: {e}", file=sys.stderr)
-                text, status, tin, tout = "", "refused", 0, 0
+                text, status, tin, tout = "", "refused", None, None   # it may still be charged for
             blind = priced and (tin is None or tout is None)
             if priced and not blind:
                 spent, dearest = spent + (tin * a.price_in + tout * a.price_out) / 1e6, max(dearest, tin * a.price_in / 1e6)

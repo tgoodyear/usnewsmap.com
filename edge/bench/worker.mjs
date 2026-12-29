@@ -120,10 +120,13 @@ const boxText = (boxes) => (boxes?.items ?? []).map((x) => x[0]).join("\n");
 // What must never be stored: an e-mail address, or the tool's own instructions in place of the page.
 const plain = (s) => s.toLowerCase().replace(/\s+/g, " ");
 const OURS = [INSTRUCTION, BOX_INSTRUCTION].flatMap((s) => plain(s).split(/(?<=\.) /)).filter((s) => s.length >= 40);
-// Market reports quote prices as 18@20c.doz. or 1.10@1.15.per bu.: figures on both sides, and cents, shillings or pence after them.
-const PRICE = /^[\d.,¼-¾⅐-⅞-]+@\d+(?:[¼-¾⅐-⅞]?(?:c|cts?|s|d)\.|\.\d+[¼-¾⅐-⅞]?(?:c|cts?|s|d)?\.)/iu;
+// Market reports quote prices as 18@20c.doz. or 1.10@1.15.per bu.: figures on both sides, then a unit that ends there and isn't part of a longer address.
+const PRICE = /[\d.,¼-¾⅐-⅞-]+@\d+(?:\.\d+)?[¼-¾⅐-⅞]?(?:c|cts?|cp|s|d)?\.(?:per|for|doz(?:en)?|lbs?|bu(?:sh|š)?|bbls?|cwt|tons?|yds?|pfund|dle)(?![\p{L}\p{N}]|[.-][\p{L}\p{N}])/iuy;
+const HOST = String.raw`@[\p{L}\p{N}-]{1,63}(?:\.[\p{L}\p{N}-]{1,63}){0,8}\.\p{L}{2}`;
+const EMAIL = new RegExp(String.raw`[\p{L}\p{N}._%+-]{1,64}` + HOST, "gu"), QUOTED = new RegExp(String.raw`["“”][^"“”\n]{1,64}["“”]` + HOST, "u");
+const isPrice = (text, at) => { PRICE.lastIndex = at; return PRICE.test(text); };
 export function unfit(text) {
-  if ([...text.matchAll(/[\p{L}\p{N}._%+-]{1,64}@[\p{L}\p{N}-]{1,63}(?:\.[\p{L}\p{N}-]{1,63}){0,8}\.\p{L}{2}/gu)].some((m) => !PRICE.test(m[0]))) return "the text holds an e-mail address";
+  if (QUOTED.test(text) || [...text.matchAll(EMAIL)].some((m) => !isPrice(text, m.index))) return "the text holds an e-mail address";
   if (/<\/?(?:system|function_calls|tool_use|antml|invoke)|system-reminder|<\|im_(?:start|end)\|>/i.test(text) || OURS.some((s) => plain(text).includes(s)))
     return "the text holds instructions given to the model";
   return null;
@@ -354,8 +357,9 @@ async function admin(request, env, path) {
         if (!(await env.DB.prepare("SELECT own FROM models WHERE id = ?1").bind(m.id).first()).own) throw new HttpError(409, `a contributor already runs ${m.name} with these settings`);
         seen.set(key, m.id);
       }
-      const task = await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(r.task).first();
-      const boxes = boxesOf(r.boxes);
+      const task = typeof r.task === "string" && await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(r.task).first();
+      let boxes;
+      try { boxes = boxesOf(r.boxes); } catch { skipped++; continue; }   // one bad row doesn't stop the rest
       if (!task || typeof r.text !== "string" || r.text.length > TEXT_MAX || unfit(r.text) || unfit(boxText(boxes))) { skipped++; continue; }
       await store(env, task, { model: seen.get(key), account: "own", text: r.text, boxes, status: "ok", tokens_in: null, tokens_out: null });
     }

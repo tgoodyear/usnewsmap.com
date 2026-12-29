@@ -69,6 +69,8 @@ assert.equal((await call("/api/models", { name: "x", provider: "y" }, ann)).stat
 assert.equal((await call("/api/readings", { model: ours, task: "t1", text: "x" }, ann)).status, 404, "nobody can send readings for one of our readers");
 assert.equal((await call("/admin/readings", jl([{ reader: { name: "stand-in", provider: "test", settings: { max_tokens: 4096 } }, task: "t1", text: "x" }]), ADMIN, true)).status, 409, "a contributor's model doesn't become ours");
 assert.equal((await call("/admin/readings", jl([{ reader: tess, task: "t1", text: "x", boxes: { unit: "line", source: "native", items: [["a@b.com", 0, 0, 1, 1]] } }]), ADMIN, true)).body.skipped, 1);
+// bad rows are counted and the good one after them still goes in
+assert.deepEqual((await call("/admin/readings", jl([{ reader: tess, text: "x" }, { reader: tess, task: "t1", text: "x", boxes: { unit: "line", source: "native", items: [["a", 1, 0, 0, 1]] } }, { reader: tess, task: tasks[0].id, text: "the white house here", boxes: { unit: "word", source: "native", items: [["the", 0, 0, 0.2, 0.5, 0], ["house", 0.3, 0, 1, 0.5, 0]] } }]), ADMIN, true)).body, { rows: 3, skipped: 2 });
 assert.equal((await call("/admin/accounts", {}, "")).status, 401);
 // one of our readers that arrives late is compared with everything already there
 assert.ok((await call("/admin/accounts", {}, ADMIN)).body.accounts.every((a) => a.id && !("token_hash" in a)));
@@ -107,6 +109,7 @@ assert.equal((await call("/api/results", undefined, ben)).body.rows.find((r) => 
 reply = { head: [400], body: '{"error":{"code":"content_filter","message":"blocked"}}' };
 assert.equal((await run(ben, "--count", "2", "--extra", '{"seed":2}')).code, 0);
 assert.equal((await call("/api/results", undefined, ben)).body.rows.find((r) => r.settings.includes('"seed":2')).refused, 2);
+assert.match((await run(ben, "--count", "2", "--extra", '{"seed":2}', "--price-in", "1", "--price-out", "1", "--max-cost", "5")).out, /stopped after 1: .* doesn't say how many tokens/);
 reply = { head: [307, { location: "http://localhost:9/v1/chat/completions" }], body: "" };
 const sent = await run(ben, "--count", "1", "--extra", '{"seed":3}');
 assert.ok(sent.code !== 0 && /sends requests on to http:\/\/localhost:9/.test(sent.out), sent.out);

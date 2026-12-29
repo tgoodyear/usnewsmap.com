@@ -76,8 +76,8 @@ test("personal data and prompts are refused, newspaper text is not", () => {
   for (const c of ["a", "a@", "a.", "@a."]) unfit(c.repeat(8000 / c.length));
   assert.ok(Date.now() - at < 1000, "a long run of letters is checked quickly");
   for (const s of [INSTRUCTION, BOX_INSTRUCTION]) for (const part of s.split(". ").filter((x) => x.length > 45)) assert.ok(unfit("x " + part.toUpperCase().replaceAll(" ", "\n") + ". y"), part);
-  for (const s of ["Eggs 18@20c.doz.", "Wheat 95@96c.per bu", "oats 1.10@1.15.per bu", "corn 40½@41½c.per bu"]) assert.equal(unfit(s), null, s);
-  for (const s of ["12345@163.com", "18@20c.doz. or a@b.com", "joe18@20c.com", "18@3dprint.com"]) assert.ok(unfit(s), s);
+  for (const s of ["Eggs 18@20c.doz.", "Wheat 95@96c.per bu", "oats 1.10@1.15.per bu", "corn 40½@41½c.per bu", "99½@99ct.lb\nComestible"]) assert.equal(unfit(s), null, s);
+  for (const s of ["12345@163.com", "18@20c.doz. or a@b.com", "joe18@20c.com", "18@3dprint.com", "18@20c.com", "18@20c.per.com", "18@20c.perl", '"jane doe"@example.com', "“jane doe”@example.com"]) assert.ok(unfit(s), s);
   assert.equal(unfit("Wheat @ 95c. per bu. <A. B. Smith & Co.>"), null);
 });
 test("a model is its name, place and settings, whatever order the settings come in", async () => {
