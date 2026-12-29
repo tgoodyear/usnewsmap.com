@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS readings (
   account TEXT NOT NULL,          -- "own" for this project's readers
   text TEXT NOT NULL,             -- untrusted: plain text, never shown as HTML
   status TEXT NOT NULL CHECK (status IN ('ok', 'cut_off', 'refused')),
+  boxes TEXT,                     -- JSON {unit: line|word, source: native|aligned, items: [[text, x0, y0, x1, y1, line]]}; null: no positions
   word_ok INTEGER,                -- check lines: 1 if the settled word is there
   tokens_in INTEGER,
   tokens_out INTEGER,
@@ -62,6 +63,11 @@ CREATE TABLE IF NOT EXISTS compared (
   other TEXT NOT NULL,            -- the other reading's account
   d INTEGER NOT NULL,
   m INTEGER NOT NULL,
+  lines INTEGER,                  -- boxes that pair up, and boxes in all; null unless both readings have positions
+  lines_of INTEGER,
+  words INTEGER,                  -- null unless both have word boxes
+  words_same INTEGER,             -- of those, the ones with the same text
+  words_of INTEGER,
   PRIMARY KEY (task, model, account, against, other)
 );
 CREATE INDEX IF NOT EXISTS compared_by ON compared (model, against);

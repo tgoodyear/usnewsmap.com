@@ -18,7 +18,7 @@ assert.equal((await call("/admin/image/" + IMG, "picture", ADMIN, true)).status,
 assert.equal((await call("/admin/image/x.jpg", "picture", ADMIN, true)).status, 400);
 assert.equal((await call("/admin/tasks", jl(tasks), ADMIN, true)).body.rows, N);
 const tess = { name: "Tesseract", provider: "ours", settings: {} }, qwen = { name: "Qwen", provider: "ours", settings: {} };
-assert.equal((await call("/admin/readings", jl(tasks.map((t) => ({ reader: tess, task: t.id, text: "the white house here" }))), ADMIN, true)).body.skipped, 0);
+assert.equal((await call("/admin/readings", jl(tasks.map((t) => ({ reader: tess, task: t.id, text: "the white house here", boxes: { unit: "word", source: "native", items: [["the", 0, 0, 0.2, 0.5, 0], ["house", 0.3, 0, 1, 0.5, 0]] } }))), ADMIN, true)).body.skipped, 0);
 
 assert.equal((await call("/api/me")).status, 401);
 const join = async (name) => {
@@ -29,13 +29,13 @@ const join = async (name) => {
 };
 const ann = await join("Ann"), ben = await join("Ben");
 
-let calls = 0;
+let calls = 0, answer = "the white horse here";
 const fake = createServer((q, s) => {
   let b = ""; q.on("data", (c) => (b += c)).on("end", () => {
     calls++;
     assert.equal(q.headers.authorization, "Bearer provider-key");
     if (calls === 2) { s.writeHead(429, { "retry-after": "0" }); return s.end("{}"); }
-    s.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: calls === 3 ? "mail me@example.com" : "the white horse here" } }], usage: { prompt_tokens: 1000, completion_tokens: 100 } }));
+    s.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: calls === 3 ? "mail me@example.com" : answer } }], usage: { prompt_tokens: 1000, completion_tokens: 100 } }));
   });
 }).listen(0);
 await new Promise((r) => fake.on("listening", r));
@@ -62,8 +62,8 @@ assert.equal((await call("/api/models", { ...tess, terms: true }, ann)).status, 
 assert.equal((await call("/api/models", { name: "x", provider: "y" }, ann)).status, 400);
 // one of our readers that arrives late is compared with everything already there
 await call("/admin/readings", jl(tasks.map((t) => ({ reader: qwen, task: t.id, text: "the white horse here" }))), ADMIN, true);
-const batch = JSON.stringify((await call("/api/batch?size=5&model=" + (await call("/api/models", { name: "other", provider: "y", settings: {}, terms: true }, ann)).body.model, undefined, ann)).body);
-assert.ok(!/house|"page"|word|"p0"|lang/.test(batch.replace(/"instruction":"[^"]*"/, "")), "a batch says nothing about the page or the answer");
+const batch = JSON.stringify((await call("/api/batch?size=5&model=" + (await call("/api/models", { name: "other", provider: "y", settings: {}, terms: true }, ann)).body.model, undefined, ann)).body.items);
+assert.ok(batch.length > 100 && !/house|"page"|word|"p0"|lang/.test(batch), "a batch says nothing about the page or the answer");
 
 const res = (await call("/api/results", undefined, ann)).body, me = res.rows.find((r) => r.id === model);
 const by = Object.fromEntries(res.readers.map((r) => [r.name, r.id]));
@@ -80,5 +80,11 @@ near(res.rows.find((r) => r.name === "Qwen").agreement[by.Tesseract].value, 0.95
 assert.equal((await call("/api/results?lang=ger", undefined, ann)).body.rows.find((r) => r.id === model).tasks, 8);
 assert.equal((await call("/api/token", {}, ann)).status, 200);
 assert.equal((await call("/api/me", undefined, ann)).status, 401, "the old token stops working");
+assert.equal(me.placed, 0); assert.equal(me.position[by.Tesseract].lines, null);
+answer = JSON.stringify([{ text: "the white house here", box: [0, 0, 1000, 500] }, { text: "made up", box: [0, 700, 1000, 900] }]);
+assert.equal((await run(ben, "--count", "50", "--boxes")).code, 0);
+const boxes = (await call("/api/results", undefined, ben)).body.rows.find((r) => r.placed === N && !r.own);
+near(boxes.position[by.Tesseract].lines.value, 2 / 3); near(boxes.agreement[by.Tesseract].value, 20 / 28);
+assert.equal(boxes.position[by.Tesseract].words, null); assert.equal(boxes.position[by.Qwen].lines, null);
 fake.close();
 console.log("flow ok");

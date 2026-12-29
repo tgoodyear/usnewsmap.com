@@ -36,11 +36,16 @@ const pages = (f) => `${num(f.pages)} ${f.pages === 1 ? "page" : "pages"}`;
 async function results() {
   const r = await call("results?lang=" + encodeURIComponent($("lang").value));
   if (!r.rows.length) table($("results"), ["No readings yet"], []);
-  else table($("results"), ["Place", "Model", "Read", ...r.readers.map((o) => "Agrees with " + o.name), "Settled words right", "Repeat runs agree"], r.rows.map((m, i) => [
+  else table($("results"), ["Place", "Model", "Read", ...r.readers.map((o) => "Same text as " + o.name), ...r.readers.map((o) => "Same places as " + o.name), "Settled words right", "Repeat runs agree"], r.rows.map((m, i) => [
     cell("td", m.ranked ? String(i + 1) : "–"),
     cell("td", m.name, [m.own ? "ours" : m.provider, settingsOf(m.settings)].filter(Boolean).join(", ")),
     cell("td", num(m.tasks), `${num(m.pages)} pages${m.own ? "" : `, ${m.accounts} ${m.accounts === 1 ? "person" : "people"}`}${m.refused ? `, ${num(m.refused)} refused` : ""}${m.cut_off ? `, ${num(m.cut_off)} cut off` : ""}`),
     ...r.readers.map((o) => (o.id === m.id ? cell("td", "–") : figure(m.agreement[o.id], pages))),
+    ...r.readers.map((o) => {
+      const p = m.position[o.id];
+      if (!p?.lines) return cell("td", "–", m.placed ? "" : "no positions");
+      return figure(p.lines, (f) => `lines, ${pages(f)}${p.words ? `; words ${pct(p.words.value)}, with the same text ${pct(p.same.value)}` : ""}${m.aligned ? "; boxes added afterwards" : ""}`);
+    }),
     figure(m.word, (f) => `${num(f.words)} words, ${pages(f)}`),
     figure(m.repeat, pages),
   ]));

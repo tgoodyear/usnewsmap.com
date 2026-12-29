@@ -4,7 +4,7 @@
 Your provider's key is read from MODEL_API_KEY and goes only to --endpoint. The site token comes from USNM_BENCH_TOKEN.
 Stop it at any time: the next run carries on where this one stopped. Needs only Python 3.9 or later.
 """
-import argparse, base64, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, base64, json, math, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 
 class Refused(Exception):
@@ -52,6 +52,26 @@ def read(a, key, instruction, image):
     return c["message"].get("content") or "", status, u.get("prompt_tokens") or 0, u.get("completion_tokens") or 0
 
 
+def boxed(answer):
+    """Turns a JSON answer into plain text and boxes as fractions of the picture. An answer that isn't such JSON keeps its text and has no boxes."""
+    items, lines = [], []
+    m = re.search(r"\[.*\]", answer, re.S)
+    try:
+        rows = json.loads(m.group(0)) if m else None
+    except ValueError:
+        rows = None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("text"), str) for r in rows):
+        return answer, items
+    for r in rows:
+        lines.append(r["text"])
+        b = r.get("box")
+        if isinstance(b, list) and len(b) == 4 and all(type(v) in (int, float) and math.isfinite(v) for v in b):
+            x0, y0, x1, y1 = (min(1, max(0, v / 1000)) for v in b)
+            if x1 - x0 > 1e-4 and y1 - y0 > 1e-4:
+                items.append([r["text"], x0, y0, x1, y1])
+    return "\n".join(lines), items[:1000]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--site", required=True)
@@ -61,6 +81,7 @@ def main():
     p.add_argument("--where", help="where the model runs, as shown in the results (default: the endpoint's host)")
     p.add_argument("--count", type=int, default=50, help="pictures to read in this run")
     p.add_argument("--lang", help="only this language, for example ger")
+    p.add_argument("--boxes", action="store_true", help="also ask for a box round each line; counts as a different model from a run without it")
     p.add_argument("--max-tokens", type=int, default=4096)
     p.add_argument("--max-tokens-name", default="max_tokens", help="some models want max_completion_tokens")
     p.add_argument("--extra", type=json.loads, default={}, help='more request settings as JSON, for example \'{"temperature": 0}\'')
@@ -79,7 +100,7 @@ def main():
         raise SystemExit("stopped")
     site, auth = a.site.rstrip("/"), {"authorization": "Bearer " + token}
     host = a.where or urllib.parse.urlparse(a.endpoint).hostname
-    settings = {"max_tokens": a.max_tokens, **a.extra}
+    settings = {"max_tokens": a.max_tokens, **({"boxes": "line"} if a.boxes else {}), **a.extra}
     model = json.loads(call(site + "/api/models", {"name": a.model, "provider": host, "settings": settings, "terms": True}, auth))["model"]
     done, spent, worst = 0, 0.0, 0.0
     while done < a.count:
@@ -94,18 +115,22 @@ def main():
                 raise SystemExit(f"stopped at ${spent:.4f}: the next picture could pass --max-cost")
             picture = call(site + item["image"], headers=auth)
             try:
-                text, status, tin, tout = read(a, key, batch["instruction"], picture)
+                text, status, tin, tout = read(a, key, batch["box_instruction" if a.boxes else "instruction"], picture)
             except Refused as e:
                 raise SystemExit(f"{a.endpoint} answered 422: {e}")
             if priced:
                 cost = (tin * a.price_in + tout * a.price_out) / 1e6
                 spent, worst = spent + cost, max(worst, cost)
-            body = {"model": model, "task": item["task"], "text": text[:8000], "status": status, "tokens_in": tin, "tokens_out": tout}
+            extra = {}
+            if a.boxes:
+                text, items = boxed(text)
+                extra = {"boxes": {"unit": "line", "source": "native", "items": items}}
+            body = {"model": model, "task": item["task"], "text": text[:8000], "status": status, "tokens_in": tin, "tokens_out": tout, **extra}
             try:
                 call(site + "/api/readings", body, auth)
             except Refused as e:
                 print(f"\nnot accepted: {e}", file=sys.stderr)
-                call(site + "/api/readings", {**body, "text": "", "status": "refused"}, auth)
+                call(site + "/api/readings", {**body, "text": "", "status": "refused", **({"boxes": {**extra["boxes"], "items": []}} if a.boxes else {})}, auth)
             done += 1
             if done == 5 and priced:
                 print(f"\nabout ${spent / 5 * a.count:.2f} for {a.count} pictures at this rate")

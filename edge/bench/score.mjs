@@ -42,6 +42,44 @@ export function compare(a, b) {
   return { d: distance(x, y), m: Math.max(Array.from(x).length, Array.from(y).length) };
 }
 
+// Pairs two lists of boxes one to one, best overlap first. A box is [text, x0, y0, x1, y1, line], corners as fractions of the picture.
+export function pairs(a, b, least = 0.5) {
+  const area = (r) => (r[3] - r[1]) * (r[4] - r[2]), all = [];
+  a.forEach((p, i) => b.forEach((q, j) => {
+    const w = Math.min(p[3], q[3]) - Math.max(p[1], q[1]), h = Math.min(p[4], q[4]) - Math.max(p[2], q[2]);
+    if (w <= 0 || h <= 0) return;
+    const over = (w * h) / (area(p) + area(q) - w * h);
+    if (over >= least) all.push([over, i, j]);
+  }));
+  all.sort((x, y) => y[0] - x[0] || x[1] - y[1] || x[2] - y[2]);
+  const left = new Set(), right = new Set(), out = [];
+  for (const [, i, j] of all) if (!left.has(i) && !right.has(j)) { left.add(i); right.add(j); out.push([i, j]); }
+  return out;
+}
+
+// Words of one line become one box, so a reader that gives words can be compared with one that gives lines.
+export function toLines({ unit, items }) {
+  if (unit === "line") return items;
+  const by = new Map();
+  for (const [t, x0, y0, x1, y1, n] of items) {
+    const l = by.get(n);
+    by.set(n, l ? [l[0] + " " + t, Math.min(l[1], x0), Math.min(l[2], y0), Math.max(l[3], x1), Math.max(l[4], y1), n] : [t, x0, y0, x1, y1, n]);
+  }
+  return [...by.values()];
+}
+
+// Boxes found and boxes in both readings: twice found over the total is 1 when every box has its pair.
+export function place(a, b) {
+  const la = toLines(a), lb = toLines(b), out = { lines: 2 * pairs(la, lb).length, lines_of: la.length + lb.length, words: null, words_same: null, words_of: null };
+  if (a.unit === "word" && b.unit === "word") {
+    const p = pairs(a.items, b.items);
+    out.words = 2 * p.length;
+    out.words_same = 2 * p.filter(([i, j]) => normalise(a.items[i][0]) === normalise(b.items[j][0])).length;
+    out.words_of = a.items.length + b.items.length;
+  }
+  return out;
+}
+
 const bare = (w) => normalise(w).replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
 
 // Does the reading of a line have the settled word near where it is printed? at: the word's middle, 0 to 1 across the line.

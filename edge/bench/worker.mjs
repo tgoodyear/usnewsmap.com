@@ -1,14 +1,18 @@
 // The open reading test (README.md). People bring their own model; this Worker never sees a provider's key.
-import { compare, share, wordAt } from "./score.mjs";
+import { compare, place, share, wordAt } from "./score.mjs";
 
 export const INSTRUCTION =
   "Transcribe exactly the printed text in the image. Keep the original spelling, punctuation, line breaks and hyphenation. " +
   "Do not correct or modernise anything, and do not add anything that is not printed. If a word is unreadable, write [?] for it. " +
   "Output only the transcription.";
+// For models that can say where the text is. Asking changes how a model reads, so runs with boxes count as another model.
+export const BOX_INSTRUCTION = INSTRUCTION.replace("Output only the transcription.",
+  "Give one entry for each printed line, from top to bottom, with a box drawn closely round that line. Output only a JSON array of " +
+  '{"text": "...", "box": [left, top, right, bottom]}, where the numbers run from 0 to 1000 across the width and down the height of the image.');
 export const RANK_PAGES = 300;    // pages with a settled answer before a model gets a place
 export const RANK_ACCOUNTS = 3;   // people who ran it
 export const RANK_REPEAT = 0.95;  // how closely their runs must agree
-const TEXT_MAX = 8000;
+const TEXT_MAX = 8000, BOXES_MAX = 1000;
 const enc = new TextEncoder();
 
 export class HttpError extends Error {
@@ -86,6 +90,21 @@ export async function modelRow({ name, provider, settings = {} }) {
   return { id: "m_" + (await sha256(JSON.stringify([n.toLowerCase(), p.toLowerCase(), s]))).slice(0, 20), name: n, provider: p, settings: s };
 }
 
+// Checks the boxes sent with a reading. Coordinates are fractions of the picture; anything past its edge is cut back to it.
+export function boxesOf(v) {
+  if (v === undefined || v === null) return null;
+  const bad = (why) => { throw new HttpError(400, "boxes: " + why); };
+  if (typeof v !== "object" || !["line", "word"].includes(v.unit) || !["native", "aligned"].includes(v.source) || !Array.isArray(v.items)) bad("send unit, source and items");
+  if (v.items.length > BOXES_MAX) bad(`at most ${BOXES_MAX}`);
+  const items = v.items.map((b, i) => {
+    if (!Array.isArray(b) || typeof b[0] !== "string" || b[0].length > TEXT_MAX || !b.slice(1, 5).every(Number.isFinite) || b.length < 5) bad("each is [text, left, top, right, bottom, line]");
+    if (v.unit === "word" && !Number.isSafeInteger(b[5])) bad("a word needs its line number");
+    const [x0, y0, x1, y1] = b.slice(1, 5).map((n) => Math.round(Math.min(1, Math.max(0, n)) * 1e5) / 1e5);
+    return x1 > x0 && y1 > y0 ? [b[0].replace(/[\u0000-\u001f]/g, " "), x0, y0, x1, y1, v.unit === "word" ? b[5] : i] : bad("right must be past left and bottom past top");
+  });
+  return { unit: v.unit, source: v.source, items };
+}
+
 // What must never be stored: an e-mail address, or the tool's own instructions in place of the page.
 export function unfit(text) {
   if (/[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}/u.test(text)) return "the text holds an e-mail address";
@@ -127,7 +146,7 @@ async function api(request, env, url) {
       const lang = url.searchParams.get("lang") || null;
       const { results } = await env.DB.prepare(`SELECT id AS task, image, width, height FROM tasks t WHERE (?3 IS NULL OR lang = ?3)
         AND NOT EXISTS (SELECT 1 FROM readings r WHERE r.task = t.id AND r.model = ?1 AND r.account = ?2) ORDER BY ord LIMIT ?4`).bind(model, me.id, lang, size).all();
-      return json({ instruction: INSTRUCTION, items: results.map((r) => ({ ...r, image: "/img/" + r.image })) });
+      return json({ instruction: INSTRUCTION, box_instruction: BOX_INSTRUCTION, items: results.map((r) => ({ ...r, image: "/img/" + r.image })) });
     }
     case "POST readings": return send(request, env, me);
     case "GET results": return json(await results(env, url.searchParams.get("lang") || null));
@@ -156,44 +175,51 @@ async function memberOf(env, model, account) {
 const langs = async (env) => (await env.DB.prepare("SELECT lang, COUNT(*) AS tasks, COUNT(DISTINCT page) AS pages FROM tasks GROUP BY lang ORDER BY tasks DESC").all()).results;
 
 async function send(request, env, me) {
-  const b = await readJson(request);
+  const b = await readJson(request, 262144);
   const model = await memberOf(env, b.model, me.id);
   if (typeof b.text !== "string" || b.text.length > TEXT_MAX) throw new HttpError(400, `text must be at most ${TEXT_MAX} characters`);
   const status = b.status ?? "ok";
   if (!["ok", "cut_off", "refused"].includes(status)) throw new HttpError(400, "status must be ok, cut_off or refused");
   const text = b.text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
-  const why = unfit(text);
+  const boxes = boxesOf(b.boxes);
+  const why = unfit(text) ?? unfit((boxes?.items ?? []).map((x) => x[0]).join("\n"));
   if (why) throw new HttpError(422, why);
   const task = await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(String(b.task)).first();
   if (!task) throw new HttpError(404, "no such task");
-  await store(env, task, { model, account: me.id, text, status, tokens_in: count(b.tokens_in), tokens_out: count(b.tokens_out) });
+  await store(env, task, { model, account: me.id, text, boxes, status, tokens_in: count(b.tokens_in), tokens_out: count(b.tokens_out) });
   return json({ ok: true });   // no score, so nobody tunes to one picture
 }
 
 // Saves a reading with its comparisons. The first reading of a task by an account and model stays.
 async function store(env, task, r) {
-  const { results: others } = await env.DB.prepare(`SELECT r.model, r.account, r.text, m.own FROM readings r JOIN models m ON m.id = r.model
+  const { results: others } = await env.DB.prepare(`SELECT r.model, r.account, r.text, r.boxes, m.own FROM readings r JOIN models m ON m.id = r.model
     WHERE r.task = ?1 AND (?3 = 'own' OR m.own = 1 OR (r.model = ?2 AND r.account != ?3))`).bind(task.id, r.model, r.account).all();
   const ok = task.word ? Number(wordAt(r.text, task.word, task.word_at)) : null;
-  const put = "INSERT INTO compared (task, model, account, against, other, d, m) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3 AND at = ?8 AND text = ?9) ON CONFLICT DO NOTHING";
-  const at = Date.now(), sql = [env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING`).bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, at)];
+  const put = "INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?10, ?11, ?12, ?13, ?14 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3 AND at = ?8 AND text = ?9) ON CONFLICT DO NOTHING";
+  const at = Date.now(), sql = [env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at, boxes)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING`).bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, at, r.boxes ? JSON.stringify(r.boxes) : null)];
   const own = r.account === "own";
   for (const o of others) {
     if (o.model === r.model && o.account === r.account) continue;
-    const { d, m } = compare(r.text, o.text);
-    if (o.own || o.model === r.model) sql.push(env.DB.prepare(put).bind(task.id, r.model, r.account, o.model === r.model ? "self" : o.model, o.account, d, m, at, r.text));
+    const { d, m } = compare(r.text, o.text), p = r.boxes && o.boxes ? place(r.boxes, JSON.parse(o.boxes)) : {};
+    const spots = ["lines", "lines_of", "words", "words_same", "words_of"].map((k) => p[k] ?? null);
+    if (o.own || o.model === r.model) sql.push(env.DB.prepare(put).bind(task.id, r.model, r.account, o.model === r.model ? "self" : o.model, o.account, d, m, at, r.text, ...spots));
     // a reader of ours that arrives later is compared with what is already there
-    if (own) sql.push(env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m) SELECT ?1, ?2, ?3, ?4, 'own', ?5, ?6
-      WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?4 AND account = 'own' AND at = ?7 AND text = ?8) ON CONFLICT DO NOTHING`).bind(task.id, o.model, o.account, r.model, d, m, at, r.text));
+    if (own) sql.push(env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of) SELECT ?1, ?2, ?3, ?4, 'own', ?5, ?6, ?9, ?10, ?11, ?12, ?13
+      WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?4 AND account = 'own' AND at = ?7 AND text = ?8) ON CONFLICT DO NOTHING`).bind(task.id, o.model, o.account, r.model, d, m, at, r.text, ...spots));
   }
   await env.DB.batch(sql);
 }
 
 export async function results(env, lang) {
-  const [models, agree, words] = (await env.DB.batch([
+  // Position figures per pair of models: boxes without a partner over all boxes, page by page.
+  const spot = (hit, of) => env.DB.prepare(`SELECT model, against, COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm FROM
+    (SELECT c.model, c.against, SUM(c.${of} - c.${hit}) * 1.0 / COUNT(DISTINCT c.account) AS d, SUM(c.${of}) * 1.0 / COUNT(DISTINCT c.account) AS m
+     FROM compared c JOIN tasks t ON t.id = c.task WHERE c.${of} > 0 AND (?1 IS NULL OR t.lang = ?1) GROUP BY c.model, c.against, t.page) GROUP BY model, against`).bind(lang);
+  const [models, agree, words, inLines, inWords, sameWords] = (await env.DB.batch([
     env.DB.prepare(`SELECT m.id, m.name, m.provider, m.settings, m.own, COUNT(DISTINCT r.task) AS tasks, COUNT(DISTINCT t.page) AS pages,
-      COUNT(DISTINCT r.account) AS accounts, SUM(r.status = 'refused') AS refused, SUM(r.status = 'cut_off') AS cut_off
+      COUNT(DISTINCT r.account) AS accounts, SUM(r.status = 'refused') AS refused, SUM(r.status = 'cut_off') AS cut_off,
+      SUM(r.boxes IS NOT NULL) AS placed, SUM(COALESCE(json_extract(r.boxes, '$.source') = 'aligned', 0)) AS aligned
       FROM readings r JOIN models m ON m.id = r.model JOIN tasks t ON t.id = r.task WHERE ?1 IS NULL OR t.lang = ?1 GROUP BY m.id`).bind(lang),
     env.DB.prepare(`SELECT model, against, COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm FROM
       (SELECT c.model, c.against, SUM(c.d) * 1.0 / COUNT(DISTINCT c.account) AS d, SUM(c.m) * 1.0 / COUNT(DISTINCT c.account) AS m
@@ -201,15 +227,17 @@ export async function results(env, lang) {
     env.DB.prepare(`SELECT model, COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm FROM
       (SELECT r.model, SUM(1 - r.word_ok) * 1.0 / COUNT(DISTINCT r.account) AS d, COUNT(*) * 1.0 / COUNT(DISTINCT r.account) AS m
        FROM readings r JOIN tasks t ON t.id = r.task WHERE r.word_ok IS NOT NULL AND (?1 IS NULL OR t.lang = ?1) GROUP BY r.model, t.page) GROUP BY model`).bind(lang),
+    spot("lines", "lines_of"), spot("words", "words_of"), spot("words_same", "words_of"),
   ])).map((x) => x.results);
   const own = models.filter((m) => m.own).sort((a, b) => a.name.localeCompare(b.name));
   const rows = models.map((m) => {
-    const of = (against) => { const s = agree.find((a) => a.model === m.id && a.against === against); return s ? { ...share(s), pages: s.pages } : null; };
+    const of = (against, from = agree) => { const s = from.find((a) => a.model === m.id && a.against === against); return s ? { ...share(s), pages: s.pages } : null; };
     const w = words.find((x) => x.model === m.id), repeat = of("self");
     // The settled words come from places where Tesseract and the Library of Congress text differ and one of them is right, which
     // favours Tesseract, so it gets no word score.
     const word = w && !/tesseract/i.test(m.name) ? { ...share(w), pages: w.pages, words: Math.round(w.m) } : null;
     return { ...m, own: !!m.own, agreement: Object.fromEntries(own.filter((o) => o.id !== m.id).map((o) => [o.id, of(o.id)])), repeat, word,
+      position: Object.fromEntries(own.filter((o) => o.id !== m.id).map((o) => [o.id, { lines: of(o.id, inLines), words: of(o.id, inWords), same: of(o.id, sameWords) }])),
       ranked: !m.own && !!word && word.pages >= RANK_PAGES && m.accounts >= RANK_ACCOUNTS && repeat?.value >= RANK_REPEAT };
   });
   rows.sort((a, b) => b.ranked - a.ranked || (a.ranked ? b.word.value - a.word.value : a.own - b.own || a.name.localeCompare(b.name)));
@@ -252,7 +280,7 @@ async function admin(request, env, path) {
     for (let i = 0; i < rows.length; i += 100) await env.DB.batch(rows.slice(i, i + 100).map((t) => q.bind(t.id, t.ord, t.lang, t.year ?? null, t.page, t.image, t.width, t.height, t.word ?? null, t.word_at ?? null)));
     return json({ rows: rows.length });
   }
-  if (route === "POST readings") {   // this project's own readers: {reader: {name, provider, settings}, task, text}
+  if (route === "POST readings") {   // this project's own readers: {reader: {name, provider, settings}, task, text, boxes}
     const rows = await lines(), seen = new Map();
     let skipped = 0;
     for (const r of rows) {
@@ -264,7 +292,7 @@ async function admin(request, env, path) {
       }
       const task = await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(r.task).first();
       if (!task || typeof r.text !== "string" || r.text.length > TEXT_MAX || unfit(r.text)) { skipped++; continue; }
-      await store(env, task, { model: seen.get(key), account: "own", text: r.text, status: "ok", tokens_in: null, tokens_out: null });
+      await store(env, task, { model: seen.get(key), account: "own", text: r.text, boxes: boxesOf(r.boxes), status: "ok", tokens_in: null, tokens_out: null });
     }
     return json({ rows: rows.length, skipped });
   }

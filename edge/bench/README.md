@@ -12,9 +12,14 @@ People run their own model over pictures cut from historic American newspapers, 
 ## What the figures mean
 
 - **Agreement** is 1 minus the edits between two readings divided by the length of the longer one, summed over pictures. Spaces, line breaks, words split at a line end and the long s don't count as differences; capitals do. The range is a 95% range that treats each newspaper page as one draw. Agreement isn't accuracy, because two readers can share a mistake.
+- **Same places** compares where two readers say the text is. Boxes are paired one to one where they overlap by at least half (intersection over union). The figure is twice the pairs divided by all the boxes in both readings, so a missing box and a made-up box both lower it. It is given for lines, for words when both readers have word boxes, and for words that also have the same text. It is agreement too: no boxes drawn by people are loaded, so there is no position accuracy yet. A model that sends no boxes shows "no positions", not zero.
 - **Settled words** measure accuracy. On check lines, volunteers looked at the print and settled one word. A reading is right if that word appears within a fifth of the line of its place. Only sets that have closed are used.
 - **Repeat** is the agreement between different accounts' runs of the same model.
 - A model is ranked only with settled words from 300 pages, runs by three accounts, and a repeat of 95% or more. The one closed English set loaded so far has 63 pages, so no model can be ranked yet.
+
+## Positions
+
+`run.py --boxes` asks the model for a box round every printed line. The request differs, so it counts as another model than the same one run without boxes. The interface also takes word boxes with line numbers. Boxes that another program added to a model's text afterwards must be marked `aligned`.
 
 ## Limits
 
