@@ -15,7 +15,7 @@ ADMIN_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 export GITHUB_PORT=$((PORT + 1))
 (umask 077; printf '%s\n' "ADMIN_TOKEN=$ADMIN_TOKEN" GITHUB_CLIENT_ID=app GITHUB_CLIENT_SECRET=app-secret "GITHUB_WEB=http://127.0.0.1:$GITHUB_PORT" "GITHUB_API=http://127.0.0.1:$GITHUB_PORT" > "$STATE/vars")
 "${W[@]}" d1 execute usnm-bench --local --persist-to "$STATE/w" --file schema.sql >/dev/null
-setsid "${W[@]}" dev dev/entry.mjs --var RESULTS_SECONDS:0 --var SHOW_PAGES:3 --var TRIAL_READINGS:26 --local --persist-to "$STATE/w" --port "$PORT" --ip 127.0.0.1 --env-file "$STATE/vars" > "$STATE/log" 2>&1 &
+setsid "${W[@]}" dev dev/entry.mjs --var RESULTS_SECONDS:0 --var SHOW_PAGES:3 --var TRIAL_READINGS:26 --var TRIAL_BATCH:2 --local --persist-to "$STATE/w" --port "$PORT" --ip 127.0.0.1 --env-file "$STATE/vars" > "$STATE/log" 2>&1 &
 pid=$!
 for _ in $(seq 60); do curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null && break; sleep 1; done
 node dev/flow.mjs --base "http://127.0.0.1:$PORT" || { tail -40 "$STATE/log" >&2; exit 1; }

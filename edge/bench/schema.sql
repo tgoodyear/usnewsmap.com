@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS members (
   terms_at INTEGER NOT NULL,      -- when they confirmed their account's terms allow sharing the output
   PRIMARY KEY (model, account)
 );
+CREATE INDEX IF NOT EXISTS members_by ON members (account, model);
 CREATE TABLE IF NOT EXISTS readings (
   task TEXT NOT NULL,
   model TEXT NOT NULL,

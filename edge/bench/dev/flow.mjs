@@ -159,8 +159,13 @@ answer = "nothing like it";
 assert.equal((await run(cat, "--count", "50")).code, 0);
 assert.deepEqual((await table(annNow)).find((r) => r.id === model), before);
 const apart = (await table(cat)).find((r) => r.id === model + "~");
-assert.equal(apart.unconfirmed, true); assert.equal(apart.ranked, false); assert.equal(apart.accounts, 1); assert.equal(apart.tasks, N); assert.ok(apart.repeat.value < 0.6);
+assert.equal(apart.unconfirmed, true); assert.equal(apart.ranked, false); assert.equal(apart.accounts, 1); assert.equal(apart.tasks, N); assert.equal(apart.repeat, null, "unconfirmed runs aren't compared with other people's");
 assert.ok(!(await table(annNow)).some((r) => r.unconfirmed), "a short unconfirmed run is listed only for the person who sent it");
+const settle = async () => {   // as admin.sh does after approve and disable
+  let added = 0, steps = 0;
+  for (let after = 0; after !== null; steps++) { const { body } = await call("/admin/pairs", { after }, ADMIN); added += body.added; after = body.next; }
+  return { added, steps };
+};
 const more = [];
 for (const name of ["one", "two", "three"]) more.push(await call("/api/models", { name, provider: "y", terms: true }, cat));
 assert.deepEqual(more.map((r) => r.status), [200, 200, 403]);
@@ -168,16 +173,22 @@ assert.equal((await call("/api/models", { name: "one", provider: "y", terms: tru
 const sends = [];
 const left = async () => (await call("/api/batch?size=20&model=" + more[0].body.model, undefined, cat)).body.items.length;
 assert.equal(await left(), 2, "a batch is no longer than the allowance");
-for (const task of ["t0", "t0", "t1", "t2", "t1"]) {
+const sendX = async (task) => (await call("/api/readings", { model: more[0].body.model, task, text: "x" }, cat)).status;
+for (const task of ["t0", "t0", "t1"]) {
   if (sends.length === 2) assert.equal(await left(), 1, "sending a reading again uses up nothing");
-  sends.push((await call("/api/readings", { model: more[0].body.model, task, text: "x" }, cat)).status);
+  sends.push(await sendX(task));
 }
-assert.deepEqual(sends, [200, 200, 200, 403, 200], "26 readings until it is approved");
+assert.deepEqual(sends, [200, 200, 200]);
 assert.equal((await call("/api/me", undefined, cat)).body.trial.sent, 26);
+// what was handed out before the allowance ran out (2 pictures for each of 3 models) is still taken; copies of the last one all count as sent
+for (const task of ["t2", "t3", "t4", "t5", "t6"]) assert.equal(await sendX(task), 200);
+assert.deepEqual(await Promise.all(["t7", "t7", "t7", "t7"].map(sendX)), [200, 200, 200, 200]);
+assert.equal(await sendX("t8"), 403); assert.equal(await sendX("t1"), 200);
 assert.equal((await call("/api/batch?model=" + more[1].body.model, undefined, cat)).status, 403);
 assert.equal((await call("/admin/approve", { account: "a_none" }, ADMIN)).status, 404);
 assert.equal((await call("/admin/approve", { account: mine[0].id }, ADMIN)).status, 200);
 assert.equal((await call("/api/batch?model=" + more[1].body.model, undefined, cat)).status, 200);
+await settle();
 const joined = (await table(annNow)).find((r) => r.id === model);
 assert.equal(joined.accounts, 3); assert.ok(joined.repeat.value < before.repeat.value);
 await call("/admin/disable", { account: mine[0].id }, ADMIN);
@@ -241,5 +252,16 @@ const boxed = (task, items) => call("/api/readings", { model: many, task, text: 
 assert.ok(JSON.stringify(full).length > 65536);
 assert.equal((await boxed("t2", full)).status, 200);
 assert.equal((await boxed("t3", Array.from({ length: 200 }, (_, i) => line("y".repeat(500), i)))).status, 422);
+// long texts are compared a few at a time
+const big = (await call("/api/models", { name: "long", provider: "y", terms: true }, crowd[1])).body.model;
+for (const i of [1, 2, 3]) {
+  await call("/api/models", { name: "long", provider: "y", terms: true }, crowd[i]);
+  for (const task of ["t1", "t2"]) assert.equal((await call("/api/readings", { model: big, task, text: "abc"[i - 1].repeat(8000) }, crowd[i])).status, 200);
+}
+for (const x of (await accounts()).filter((x) => [101, 102, 103].includes(x.github))) await call("/admin/approve", { account: x.id }, ADMIN);
+const { steps } = await settle();
+assert.ok(steps > 2, `${steps} steps`);
+assert.equal((await has(crowd[1], big)).repeat.pages, 2);
+assert.equal((await settle()).added, 0);
 hub.close(); fake.close();
 console.log("flow ok");

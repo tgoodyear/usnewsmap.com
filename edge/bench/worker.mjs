@@ -16,8 +16,11 @@ export const RANK_REPEAT = 0.95;  // how closely their runs must agree
 const TEXT_MAX = 8000, BOXES_MAX = 1000;
 // Anyone can sign in with GitHub, so until an admin approves the account it can send only this much.
 const TRIAL_MODELS = 3, TRIAL_BOXES = 65536, trialReadings = (env) => Number(env.TRIAL_READINGS) || 3000;
+// Pictures at a time for such an account. One batch per model may be out when the allowance runs out, and those readings are still taken.
+const trialBatch = (env) => Number(env.TRIAL_BATCH) || 20;
 const GITHUB_DAYS = 30;   // how old a GitHub account must be
-const COMPARED = 30;      // a contributor's reading is compared with this many others at most
+const COMPARED = 10;      // a contributor's reading is compared with this many others at most
+const PAIR_WORK = 1e8;    // /admin/pairs ends a step once the lengths it compared multiply up to this; two full texts make 64 million
 const enc = new TextEncoder();
 
 export class HttpError extends Error {
@@ -181,7 +184,7 @@ async function api(request, env, url) {
       // Never more than we'd take, so nobody pays for a reading we'd refuse.
       const left = me.approved ? Infinity : trialReadings(env) - await sentBy(env, me.id);
       if (left <= 0) throw spent(env);
-      const size = Math.min(50, left, Math.max(1, Math.floor(Number(url.searchParams.get("size"))) || 10));
+      const size = Math.min(me.approved ? 50 : trialBatch(env), left, Math.max(1, Math.floor(Number(url.searchParams.get("size"))) || 10));
       const lang = url.searchParams.get("lang") || null;
       const { results } = await env.DB.prepare(`SELECT id AS task, image, width, height FROM tasks t WHERE (?3 IS NULL OR lang = ?3)
         AND NOT EXISTS (SELECT 1 FROM readings r WHERE r.task = t.id AND r.model = ?1 AND r.account = ?2) ORDER BY ord LIMIT ?4`).bind(model, me.id, lang, size).all();
@@ -300,54 +303,69 @@ async function send(request, env, me) {
   if (!task) throw new HttpError(404, "no such task");
   // The first reading stays, so sending one again changes nothing and doesn't use up the allowance.
   if (await env.DB.prepare("SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3").bind(task.id, model, me.id).first()) return json({ ok: true });
-  if (!me.approved && await sentBy(env, me.id) >= trialReadings(env)) throw spent(env);
   await store(env, task, { model, account: me.id, text, boxes, status, tokens_in: count(b.tokens_in), tokens_out: count(b.tokens_out) });
   return json({ ok: true });   // no score, so nobody tunes to one picture
 }
 
 // Saves a reading and its comparisons in one transaction, so there is never one without the other. The first reading of a task by an
 // account and model stays. If another reading of the task arrived since we looked, nothing is saved and we look again.
-// A contributor's reading is compared with ours and then with the earliest ones of its model, approved accounts first,
-// COMPARED in all. A reading that is already there only gets the comparisons it lacks.
+// A contributor's reading is compared with ours and, if the account is approved, with the earliest ones of its model from other approved
+// accounts, COMPARED in all. So what unconfirmed accounts send makes no work for anyone else. A reading that is already there only
+// gets the comparisons it lacks. Returns how much there was to compare.
 async function store(env, task, r) {
   const ok = task.word ? Number(wordAt(r.text, task.word, task.word_at)) : null;
   const near = "task = ?1 AND (?3 = 'own' OR account = 'own' OR model = ?2)";
   const put = env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of)
     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3)
     AND EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = CASE ?4 WHEN 'self' THEN ?2 ELSE ?4 END AND account = ?5) ON CONFLICT DO NOTHING`);
+  const most = trialReadings(env) + trialBatch(env) * TRIAL_MODELS;
   for (let n = 0; n < 8; n++) {
-    const { results: there } = await env.DB.prepare(`SELECT r.model, r.account, r.text, r.boxes, COUNT(*) OVER () AS n, SUM(r.at) OVER () AS stamp
-      FROM readings r LEFT JOIN accounts a ON a.id = r.account WHERE ${near}
-      ORDER BY (r.model = ?2 AND r.account = ?3) DESC, r.account = 'own' DESC, a.approved DESC, r.at LIMIT CASE WHEN ?3 = 'own' THEN -1 ELSE ${COMPARED + 1} END`).bind(task.id, r.model, r.account).all();
+    // The account is read before the readings, so a copy of this one that used the last place is seen below.
+    const [[me], [seen], there, done] = (await env.DB.batch([
+      env.DB.prepare(`SELECT approved, ${SENT(1)} AS sent FROM accounts WHERE id = ?1 AND disabled = 0`).bind(r.account),
+      env.DB.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(at), 0) AS stamp FROM readings WHERE ${near}`).bind(task.id, r.model, r.account),
+      env.DB.prepare(`SELECT r.model, r.account, r.text, r.boxes FROM readings r LEFT JOIN accounts a ON a.id = r.account WHERE ${near}
+        AND (?3 = 'own' OR r.account IN ('own', ?3) OR (a.approved = 1 AND EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND approved = 1)))
+        ORDER BY (r.model = ?2 AND r.account = ?3) DESC, r.account = 'own' DESC, r.at LIMIT CASE WHEN ?3 = 'own' THEN -1 ELSE ${COMPARED + 1} END`).bind(task.id, r.model, r.account),
+      env.DB.prepare("SELECT model, account, against, other FROM compared WHERE task = ?1 AND (model = ?2 OR against = ?2)").bind(task.id, r.model),
+    ])).map((x) => x.results);
     const had = there.find((o) => o.model === r.model && o.account === r.account);
+    if (!had && r.account !== "own") {
+      if (!me) throw new HttpError(401, "sign in first");   // stopped a moment ago
+      if (!me.approved && me.sent >= most) throw spent(env);
+    }
     const mine = had ?? { ...r, boxes: r.boxes ? JSON.stringify(r.boxes) : null };
+    // The account must be as it was when we looked, or an approval in between would leave this reading without its comparisons.
     const sql = had ? [] : [env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at, boxes)
-      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE (?3 = 'own' OR EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND disabled = 0 AND (approved = 1 OR ${SENT(3)} < ?13)))
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE (?3 = 'own' OR EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND disabled = 0 AND approved = ?14 AND (approved = 1 OR ${SENT(3)} < ?13)))
       AND (SELECT COUNT(*) FROM readings WHERE ${near}) = ?11 AND (SELECT COALESCE(SUM(at), 0) FROM readings WHERE ${near}) = ?12 ON CONFLICT DO NOTHING`)
-      .bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, Date.now(), mine.boxes, there[0]?.n ?? 0, there[0]?.stamp ?? 0, trialReadings(env))];
+      .bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, Date.now(), mine.boxes, seen.n, seen.stamp, most, me?.approved ?? 1)];
+    const key = (...x) => x.join(" "), known = new Set(done.map((c) => key(c.model, c.account, c.against, c.other)));
+    let work = 0;
     for (const o of there) {
       if (o === mine) continue;
-      const { d, m } = compare(mine.text, o.text), p = mine.boxes && o.boxes ? place(JSON.parse(mine.boxes), JSON.parse(o.boxes)) : {};
-      const add = (model, account, against, other) => sql.push(put.bind(task.id, model, account, against, other, d, m, ...["lines", "lines_of", "words", "words_same", "words_of"].map((k) => p[k] ?? null)));
-      if (o.account === "own") add(mine.model, mine.account, o.model, "own");
-      if (mine.account === "own") add(o.model, o.account, mine.model, "own");
+      const rows = [];
+      if (o.account === "own") rows.push([mine.model, mine.account, o.model, "own"]);
+      if (mine.account === "own") rows.push([o.model, o.account, mine.model, "own"]);
       else if (o.account !== "own") {   // two runs of one model make one row, whichever came first
         const [a, b] = [mine.account, o.account].sort();
-        add(mine.model, a, "self", b);
+        rows.push([mine.model, a, "self", b]);
       }
+      const lacking = rows.filter((x) => !known.has(key(...x)));
+      if (!lacking.length) continue;
+      const { d, m } = compare(mine.text, o.text), p = mine.boxes && o.boxes ? place(JSON.parse(mine.boxes), JSON.parse(o.boxes)) : {};
+      work += mine.text.length * o.text.length;
+      for (const x of lacking) sql.push(put.bind(task.id, ...x, d, m, ...["lines", "lines_of", "words", "words_same", "words_of"].map((k) => p[k] ?? null)));
     }
-    const done = sql.length ? await env.DB.batch(sql) : [];
-    if (had || done[0].meta.changes) return;
-    if (r.account === "own") continue;
-    const a = await env.DB.prepare(`SELECT approved, ${SENT(1)} AS sent FROM accounts WHERE id = ?1 AND disabled = 0`).bind(r.account).first();
-    if (!a) throw new HttpError(401, "sign in first");   // stopped a moment ago
-    if (!a.approved && a.sent >= trialReadings(env)) throw spent(env);
+    const saved = sql.length ? await env.DB.batch(sql) : [];
+    if (had || saved[0].meta.changes) return work;
   }
   throw new HttpError(503, "busy, try again");
 }
 
 // Approving or stopping an account changes which readings a run is compared with. This finds approved accounts' readings that lack
-// comparisons they are due with other approved accounts, adds them for a few, and says where to go on.
+// comparisons they are due with other approved accounts, adds them for a few, and says where to go on. It stops early when the texts
+// are long, so one request never has much to do.
 async function pairUp(env, after, some = 10) {
   const { results } = await env.DB.prepare(`SELECT r.rowid AS row, r.task, r.model, r.account, r.text, t.word, t.word_at
     FROM readings r JOIN accounts a ON a.id = r.account AND a.approved = 1 JOIN tasks t ON t.id = r.task WHERE r.rowid > ?1 AND
@@ -356,8 +374,13 @@ async function pairUp(env, after, some = 10) {
     < MIN(${COMPARED} - (SELECT COUNT(*) FROM readings w WHERE w.task = r.task AND w.account = 'own'),
       (SELECT COUNT(*) FROM readings w JOIN accounts o ON o.id = w.account AND o.approved = 1 WHERE w.task = r.task AND w.model = r.model AND w.account <> r.account))
     ORDER BY r.rowid LIMIT ?2`).bind(after, some).all();
-  for (const { row, task, word, word_at, ...r } of results) await store(env, { id: task, word, word_at }, r);
-  return { added: results.length, next: results.length < some ? null : results.at(-1).row };
+  let added = 0, work = 0;
+  for (const { row, task, word, word_at, ...r } of results) {
+    work += await store(env, { id: task, word, word_at }, r);
+    added++;
+    if (work > PAIR_WORK) return { added, next: row };
+  }
+  return { added, next: results.length < some ? null : results.at(-1).row };
 }
 
 // Working the figures out reads every row, so a copy is kept for RESULTS_SECONDS (0 or unset: none).
