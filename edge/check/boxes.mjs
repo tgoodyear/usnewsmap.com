@@ -43,7 +43,7 @@ const median = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 
 // Two agreed words can't mark the same print: when several people box a word twice, the group with most people stands, and the boxes
 // of the other count as boxes that match nothing. The order of the people changes nothing: ties are broken by the boxes themselves.
 export function consensus(drawings) {
-  const all = drawings.flatMap((d, who) => d.map((box) => ({ who, box })));
+  const all = drawings.flatMap((d, who) => d.map((b) => ({ who, box: b.slice(0, 4) }))); // the edges as drawn play no part
   const key = (b) => b.box.join();
   const pairs = [];
   for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {

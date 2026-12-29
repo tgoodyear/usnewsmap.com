@@ -1633,6 +1633,9 @@ test("a shrunk box keeps its edges as drawn, and only the shrunk ones are compar
   for (const bad of [[...W[0], 0, 0], [...W[0], 0.3, 0.2, 0.05, 0.9], [...W[0], 0, 0, 2, 1]]) assert.equal(cleanBoxes([bad]), null, JSON.stringify(bad));
   const c = consensus([[shrunk], [W[0]], [[...W[0], 0, 0, 1, 1]]]);
   assert.deepEqual(c, { words: [{ box: W[0], people: 3 }], share: 1 });
+  // Overlaps that tie: which is joined first must not depend on the edges as drawn.
+  const seen = [[[0.2, 0.15, 0.8, 0.45], [0.2, 0.15, 0.8, 0.4]], [[0.3, 0.15, 0.9, 0.4]], [[0.3, 0.15, 0.9, 0.45]]], left = [[0.04, 0.05], [0.05], [0.06]];
+  assert.deepEqual(consensus(seen.map((d, i) => d.map((b, j) => [...b, left[i][j], 0.05, 0.95, 0.9]))), consensus(seen));
 });
 
 // A picture of 100 by 40: paper 230, ink 20 in the rectangles [x0, y0, x1, y1] given in pixels.

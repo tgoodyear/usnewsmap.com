@@ -6,34 +6,34 @@ Cherokee (the _Cherokee Phoenix_, 1828–34) was the first language, Yiddish (Ne
 
 ## Pieces
 
-| Piece                          | What it is                                                                                                                  |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `worker.mjs`                   | The Worker: `/api/*` for the page, `/clips/*` from R2, `/admin/*` for loading data.                                         |
-| `public/`                      | The page (static assets). `/` lists languages; `/<code>` (e.g. `/chr`) shows words.                                         |
-| `public/fonts/`                | The Cherokee font the page serves, with its licence and source (`fonts/README.md`).                                         |
-| `boxes.mjs`, `public/boxes.js`, `public/tighten.js` | Word box tasks: how drawings are compared and settled, the drawing on the page, and shrinking a box to its ink ([below](#word-boxes)).                  |
-| D1 `usnm-check`                | `languages`, `tasks`, `answers` (`schema.sql`).                                                                             |
-| R2 `usnm-check-clips`          | Line and word images, and the example letters, at `<lang>/<set>/...`.                                                       |
-| Turnstile widget `usnm-check`  | The browser check before a session is issued.                                                                               |
-| `tools/build_tasks.py`         | Turns line images with two readings per line into tasks, clips and a configuration.                                         |
-| `tools/yiddish_lines.py`       | Makes `build_tasks.py`'s input for Yiddish: LoC's ALTO against our `yidj2` model.                                           |
-| `tools/serbian_lines.py`       | Makes `build_tasks.py`'s input for Serbian: LoC's ALTO against our held BOINC ALTO.                                         |
-| `tools/german_lines.py`        | Makes `build_tasks.py`'s input for German: LoC's ALTO against our held frak2021 ALTO (shares `serbian_lines.py`'s loop).    |
-| `tools/rz_lines.py`            | Makes `build_tasks.py`'s input for the German control set: frak2021 against the Reichsanzeiger-GT reference text.           |
-| `tools/from_tap_data.py`       | Turns a glyph-check data file (Cherokee) into tasks, clips and a configuration.                                             |
-| `tools/phoenix_lines.py`       | Picks Cherokee lines from LoC's ALTO and our production re-read for `build_tasks.py`.                                       |
-| `tools/lookalike.py`           | Finds letters of two readings the page draws almost alike, and pairs that differ only in a mark; also a command on exports. |
-| `tools/mark_report.py`         | Compares answers on words that differ only in a mark with other words, from exports.                                        |
-| `tools/cherokee_labels.py`     | Writes (or checks) the Cherokee letter names in `languages/chr*.json` from the Unicode character names.                     |
-| `tools/names_report.py`        | Compares answers given with letter names showing and without, from exports.                                                 |
-| `tools/recompute_marks.py`     | Recomputes `mark_only` and `lookalikes` on task bodies already loaded, with a report; loads them only when told to.         |
-| `tools/merged_lines.py`        | The merged-line rule (a TextLine box over 1.6 times its page's median) the three line tools share.                          |
-| `tools/merged_lines_loaded.py` | Lists loaded tasks cut from a merged line, measured from LoC's ALTO in the bulk OCR archives; read-only.                    |
-| `tools/bad_crops.py`           | Lists tasks that settled as `bad_crop`, with set, page and clip keys, from exports, for rebuilding.                         |
-| `tools/box_tasks.py`           | Cuts pictures of blocks of print into word box tasks: strips, clips and a configuration.                                    |
-| `languages/<code>.json`        | A language's name, intro, writing direction and letter notes, plus build options.                                           |
-| `confusable.sh`                | Marks tasks (`confusable_display` or `merged_line`), or reopens `confusable_display` ones, run by hand.                     |
-| `load.sh`, `set-secrets.sh`    | Loading data and setting secrets, run by hand.                                                                              |
+| Piece                                               | What it is                                                                                                                             |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker.mjs`                                        | The Worker: `/api/*` for the page, `/clips/*` from R2, `/admin/*` for loading data.                                                    |
+| `public/`                                           | The page (static assets). `/` lists languages; `/<code>` (e.g. `/chr`) shows words.                                                    |
+| `public/fonts/`                                     | The Cherokee font the page serves, with its licence and source (`fonts/README.md`).                                                    |
+| `boxes.mjs`, `public/boxes.js`, `public/tighten.js` | Word box tasks: how drawings are compared and settled, the drawing on the page, and shrinking a box to its ink ([below](#word-boxes)). |
+| D1 `usnm-check`                                     | `languages`, `tasks`, `answers` (`schema.sql`).                                                                                        |
+| R2 `usnm-check-clips`                               | Line and word images, and the example letters, at `<lang>/<set>/...`.                                                                  |
+| Turnstile widget `usnm-check`                       | The browser check before a session is issued.                                                                                          |
+| `tools/build_tasks.py`                              | Turns line images with two readings per line into tasks, clips and a configuration.                                                    |
+| `tools/yiddish_lines.py`                            | Makes `build_tasks.py`'s input for Yiddish: LoC's ALTO against our `yidj2` model.                                                      |
+| `tools/serbian_lines.py`                            | Makes `build_tasks.py`'s input for Serbian: LoC's ALTO against our held BOINC ALTO.                                                    |
+| `tools/german_lines.py`                             | Makes `build_tasks.py`'s input for German: LoC's ALTO against our held frak2021 ALTO (shares `serbian_lines.py`'s loop).               |
+| `tools/rz_lines.py`                                 | Makes `build_tasks.py`'s input for the German control set: frak2021 against the Reichsanzeiger-GT reference text.                      |
+| `tools/from_tap_data.py`                            | Turns a glyph-check data file (Cherokee) into tasks, clips and a configuration.                                                        |
+| `tools/phoenix_lines.py`                            | Picks Cherokee lines from LoC's ALTO and our production re-read for `build_tasks.py`.                                                  |
+| `tools/lookalike.py`                                | Finds letters of two readings the page draws almost alike, and pairs that differ only in a mark; also a command on exports.            |
+| `tools/mark_report.py`                              | Compares answers on words that differ only in a mark with other words, from exports.                                                   |
+| `tools/cherokee_labels.py`                          | Writes (or checks) the Cherokee letter names in `languages/chr*.json` from the Unicode character names.                                |
+| `tools/names_report.py`                             | Compares answers given with letter names showing and without, from exports.                                                            |
+| `tools/recompute_marks.py`                          | Recomputes `mark_only` and `lookalikes` on task bodies already loaded, with a report; loads them only when told to.                    |
+| `tools/merged_lines.py`                             | The merged-line rule (a TextLine box over 1.6 times its page's median) the three line tools share.                                     |
+| `tools/merged_lines_loaded.py`                      | Lists loaded tasks cut from a merged line, measured from LoC's ALTO in the bulk OCR archives; read-only.                               |
+| `tools/bad_crops.py`                                | Lists tasks that settled as `bad_crop`, with set, page and clip keys, from exports, for rebuilding.                                    |
+| `tools/box_tasks.py`                                | Cuts pictures of blocks of print into word box tasks: strips, clips and a configuration.                                               |
+| `languages/<code>.json`                             | A language's name, intro, writing direction and letter notes, plus build options.                                                      |
+| `confusable.sh`                                     | Marks tasks (`confusable_display` or `merged_line`), or reopens `confusable_display` ones, run by hand.                                |
+| `load.sh`, `set-secrets.sh`                         | Loading data and setting secrets, run by hand.                                                                                         |
 
 ## Who answers, and how answers count
 
