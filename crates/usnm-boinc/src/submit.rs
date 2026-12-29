@@ -446,7 +446,7 @@ async fn submit_unit(
     target_host: Option<u64>,
     build: Build<'_>,
 ) -> anyhow::Result<()> {
-    let _lock = Lock::take(root)?;
+    let _lock = Lock::take_for_submit(root)?;
     let project = project.canonicalize()?;
     let mut record = load(root, id)?;
     ensure!(

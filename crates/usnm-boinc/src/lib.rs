@@ -245,7 +245,17 @@ impl Lock {
             }
         }
     }
+
+    /// [`Lock::take_within`] for a submit, which has [`SUBMIT_WAIT`].
+    pub(crate) fn take_for_submit(root: &Path) -> anyhow::Result<Self> {
+        Self::take_within(root, SUBMIT_WAIT)
+    }
 }
+
+/// How long a submit waits for a state directory that another process is changing. The others
+/// hold it for one page's or one step's bundles, seconds each, and a submit that gives up leaves
+/// all its remaining units for the next round, half an hour later.
+pub(crate) const SUBMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Another process holds a state directory's lock.
 #[derive(Debug)]

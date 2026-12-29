@@ -2,6 +2,7 @@
 """Read-only, bounded inventory for the opt-in OCR batch controller."""
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -19,6 +20,9 @@ STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "faile
 DEFAULT_MAX_JOBS = 10000
 MAX_JOBS = DEFAULT_MAX_JOBS
 MAX_JOURNALS_CEILING = 300000
+# Journals read at a time, and journals to a read.
+READERS = 16
+READ_PART = 250
 # Entries the spool lookup may visit before the inventory fails closed (#1483). USNM_MAX_SPOOL_ENTRIES
 # in bridge.env overrides it, within 1..MAX_SPOOL_ENTRIES_CEILING (#1864).
 DEFAULT_MAX_SPOOL_ENTRIES = 100000
@@ -350,6 +354,37 @@ def _ids(values, message, limit=None):
         raise ValueError(message)
 
 
+def read_journals(root):
+    """(job id, stage, bundle, stamp) of every journal, sorted by job id. They are read READERS at a
+    time: a journal that isn't in memory waits for the disk, and one after another 290,000 of them
+    took more than five minutes, in which no step that needs the hand-off lock alone could start."""
+    def read(paths):
+        out = []
+        for path in paths:
+            job_id = path.parent.name
+            if not ID.fullmatch(job_id) or path.is_symlink() or path.parent.is_symlink() or \
+                    path.stat().st_size > 131072:
+                raise ValueError("invalid inventory journal")
+            record = json.loads(path.read_text())
+            if record["job"]["id"] != job_id or record["stage"] not in STAGES:
+                raise ValueError("invalid inventory record")
+            bundle = record.get("bundle")
+            if bundle is not None and (not isinstance(bundle, str) or not ID.fullmatch(bundle)):
+                raise ValueError("invalid inventory record bundle")
+            out.append((job_id, record["stage"], bundle, record.get("stamp")))
+        return out
+
+    paths = sorted((root / "jobs").glob("*/record.json"))
+    if len(paths) > MAX_JOBS:
+        raise ValueError("inventory job limit reached; archive drained journals")
+    parts = [paths[at:at + READ_PART] for at in range(0, len(paths), READ_PART)]
+    pool = concurrent.futures.ThreadPoolExecutor(READERS)
+    try:
+        return [journal for part in pool.map(read, parts) for journal in part]
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
 def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
               pending_bundles=(), existing_bundles=None, pending_by_app=None,
               existing_limit=DEFAULT_MAX_EXISTING_WORKUNITS, app_versions=None, cpus=None,
@@ -392,25 +427,13 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         raise ValueError("missing/unsafe inventory directories")
     jobs = {}
     members = {}
-    for path in sorted((root / "jobs").glob("*/record.json")):
-        if len(jobs) >= MAX_JOBS:
-            raise ValueError("inventory job limit reached; archive drained journals")
-        job_id = path.parent.name
-        if not ID.fullmatch(job_id) or path.is_symlink() or path.parent.is_symlink() or \
-                path.stat().st_size > 131072:
-            raise ValueError("invalid inventory journal")
-        record = json.loads(path.read_text())
-        if record["job"]["id"] != job_id or record["stage"] not in STAGES:
-            raise ValueError("invalid inventory record")
-        bundle = record.get("bundle")
+    for job_id, stage, bundle, stamp in read_journals(root):
         if bundle is not None:
-            if not isinstance(bundle, str) or not ID.fullmatch(bundle):
-                raise ValueError("invalid inventory record bundle")
             members.setdefault(bundle, []).append(job_id)
-        jobs[job_id] = {"stage": record["stage"], "spool": None}
+        jobs[job_id] = {"stage": stage, "spool": None}
         # When the server's checks last refused it a workunit (docs/boinc/server/job-gate.md).
-        if record["stage"] == "reserved":
-            jobs[job_id].update(refusal(root, job_id, record.get("stamp")))
+        if stage == "reserved":
+            jobs[job_id].update(refusal(root, job_id, stamp))
     # A bundle workunit counts as its pages, so the controller sees every page as it does a
     # single-page unit's.
     pending = list(pending_ids) + [j for b in pending_bundles for j in sorted(members.get(b, ()))]
