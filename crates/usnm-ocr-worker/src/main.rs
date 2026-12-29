@@ -1359,7 +1359,7 @@ async fn main() -> std::process::ExitCode {
     // These commands' stdout is one JSON value, their result: the log goes to stderr.
     let log_to_stderr = matches!(
         &cli.command,
-        Command::Fetch { .. } | Command::CheckScansDb { .. }
+        Command::Fetch { .. } | Command::CheckScansDb { .. } | Command::LocAltoLoad { .. }
     );
     let telemetry = telemetry::init(node, log_to_stderr);
     let not_started = not_started_code(&cli.command);

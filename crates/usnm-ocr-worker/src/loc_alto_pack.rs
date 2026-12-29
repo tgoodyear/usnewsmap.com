@@ -238,7 +238,7 @@ pub struct Summary {
 }
 
 /// Syncs a directory, so the names added to it or taken from it outlast a crash of the host.
-fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> anyhow::Result<()> {
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
