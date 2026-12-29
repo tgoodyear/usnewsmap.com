@@ -5,12 +5,14 @@
 //! Every column is on a line of its own at two spaces, `  <name>value</name>`. The columns that
 //! hold documents are passed over, all but the job's file names and, for a failed attempt, its
 //! log.
+use crate::failed_result::client_unescaped;
 use anyhow::{ensure, Context};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
+use usnm_ocr_worker::engine::EngineFailure;
 
 /// One attempt at a job (a BOINC result).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -100,6 +102,11 @@ pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'st
         Some(203) => return Some("user_abort"),
         _ => {}
     }
+    let log = plain(log);
+    let said = worker_said(&log);
+    if let Some(word) = said.filter(|word| *word != "reader_failure") {
+        return Some(word);
+    }
     // The first that matches counts: a cause comes before what it brings about.
     const SAID: [(&str, &[&str]); 11] = [
         (
@@ -115,7 +122,7 @@ pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'st
         ("reader_crash", &["sigsegv", "sigabrt", "sigfpe"]),
         ("gpu_lost", &["errordevicelost", "vk::queue::submit"]),
         (
-            "gpu_not_found",
+            "no_usable_gpu",
             &["amd identity refusal", "device probe timed out"],
         ),
         (
@@ -143,8 +150,53 @@ pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'st
     Some(
         SAID.iter()
             .find(|(_, signs)| signs.iter().any(|s| log.contains(s)))
-            .map_or("unknown", |(word, _)| *word),
+            .map(|(word, _)| *word)
+            .or(said)
+            .unwrap_or("unknown"),
     )
+}
+
+/// The log as the worker wrote it. `db_purge` escapes it as XML, line ends included, over the
+/// client's own escapes.
+fn plain(log: &str) -> String {
+    let log = log
+        .replace("&#10;", "\n")
+        .replace("&#13;", "\r")
+        .replace("&#9;", "\t")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    String::from_utf8_lossy(&client_unescaped(log.as_bytes())).into_owned()
+}
+
+/// What the qwen worker's one line about a failed unit starts with (`usnm-qwen-app`'s report).
+const QWEN_FAILURE: &str = "USNM_QWEN_FAILURE ";
+
+/// The reason in the line a worker writes about its own failure. `reader_failure` when the line
+/// says no more than that the reader failed; the rest of the log may then say why.
+fn worker_said(log: &str) -> Option<&'static str> {
+    if let Some(failure) = EngineFailure::last_in(log) {
+        return Some(match (failure.class.as_str(), failure.signal) {
+            ("timeout", _) => "timed_out",
+            ("memory", _) => "out_of_memory",
+            ("signal", Some(9)) => "killed",
+            ("signal", _) => "reader_crash",
+            _ => "reader_failure",
+        });
+    }
+    let json = log.rsplit_once(QWEN_FAILURE)?.1;
+    let report = serde_json::Deserializer::from_str(json)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    let is = |field: &str| report[field] == true;
+    Some(match report["outcome"].as_str()? {
+        "timeout" => "timed_out",
+        "no_gpu" => "no_usable_gpu",
+        "failed" | "unit_error" if is("model_pin_refused") => "model_refused",
+        "failed" | "unit_error" if is("out_of_memory") => "out_of_memory",
+        _ => "reader_failure",
+    })
 }
 
 /// `  <name>value</name>`: a column on one line.

@@ -392,6 +392,34 @@ fn withheld_work_stays_out_and_an_empty_list_is_refused() {
     let pointer = update(&args, at(0)).unwrap().unwrap();
     assert_eq!(pointer.exports[&100].withheld, 1);
     assert!(p.rows(&pointer).iter().all(|r| r["id"] == 10));
+
+    // `db_purge` writes the withheld attempt once more, and by then the list is another one.
+    p.export(200, &[(2, CROPS)], &tries[1..], END);
+    std::fs::write(&names, "unit_9\n").unwrap();
+    let next = update(&args, at(1)).unwrap().unwrap();
+    let e = &next.exports[&200];
+    assert_eq!((e.repeated, e.rows), (1, 0));
+    assert!(p.rows(&next).iter().all(|r| r["id"] == 10));
+
+    // A file may name what another one names; an empty one is refused wherever it stands.
+    let again = p.path("again.txt");
+    let two = ReadingsArgs {
+        withhold: vec![names.clone(), again.clone()],
+        ..p.args()
+    };
+    std::fs::write(&again, "unit_9\n").unwrap();
+    assert_eq!(update(&two, at(2)).unwrap(), None);
+    std::fs::write(&again, "").unwrap();
+    assert!(update(&two, at(2)).is_err());
+
+    // The study closes.
+    let open = ReadingsArgs {
+        from_scratch: true,
+        ..p.args()
+    };
+    let all = update(&open, at(3)).unwrap().unwrap();
+    assert!(all.withheld.is_empty());
+    assert!(p.rows(&all).iter().any(|r| r["id"] == 20));
 }
 
 #[test]
@@ -463,17 +491,72 @@ fn a_reason_is_a_fixed_word() {
     );
     // The cause counts, not what followed from it.
     assert_eq!(
-        reason(
-            "client_error",
-            Some(1),
-            "ErrorDeviceLost\nusnm_qwen_failure"
-        ),
+        reason("client_error", Some(1), "ErrorDeviceLost\n== unit error"),
         Some("gpu_lost")
     );
     assert_eq!(
         reason("client_error", Some(1), "/home/someone"),
         Some("unknown")
     );
+}
+
+#[test]
+fn the_line_a_worker_writes_about_its_failure_comes_first() {
+    let why = |log: &str| purged::reason("client_error", Some(1), log);
+    // As `db_purge` writes a log: on one line, with `<` and `&` escaped.
+    let engine = |json: &str| {
+        why(&format!(
+            "SIGSEGV&#10;usnm_engine_failure {json}&#10;&lt;/x>"
+        ))
+    };
+    assert_eq!(engine(r#"{"class":"timeout"}"#), Some("timed_out"));
+    assert_eq!(engine(r#"{"class":"memory"}"#), Some("out_of_memory"));
+    assert_eq!(engine(r#"{"class":"signal","signal":9}"#), Some("killed"));
+    assert_eq!(
+        engine(r#"{"class":"signal","signal":6}"#),
+        Some("reader_crash")
+    );
+    // The tail holds a byte the client escaped, and `db_purge` its escape.
+    assert_eq!(
+        engine(r#"{"class":"timeout","stderr_tail":"caf&amp;#195;&amp;#169; &lt;"}"#),
+        Some("timed_out")
+    );
+    // An exit says only that the reader failed, so the log may say why.
+    assert_eq!(
+        why(r#"source_truncated&#10;usnm_engine_failure {"class":"exit","exit_status":1}"#),
+        Some("bad_scan")
+    );
+    assert_eq!(
+        why(r#"usnm_engine_failure {"class":"exit","exit_status":1}"#),
+        Some("reader_failure")
+    );
+
+    let qwen = |json: &str, log: &str| why(&format!("USNM_QWEN_FAILURE {json}&#10;{log}"));
+    for (json, log, word) in [
+        (r#"{"outcome":"timeout"}"#, "ErrorDeviceLost", "timed_out"),
+        (r#"{"outcome":"no_gpu"}"#, "", "no_usable_gpu"),
+        (
+            r#"{"outcome":"unit_error","model_pin_refused":true}"#,
+            "",
+            "model_refused",
+        ),
+        (
+            r#"{"outcome":"failed","out_of_memory":true}"#,
+            "ErrorDeviceLost",
+            "out_of_memory",
+        ),
+        (
+            r#"{"outcome":"failed","out_of_memory":false}"#,
+            "ErrorDeviceLost",
+            "gpu_lost",
+        ),
+        (r#"{"outcome":"failed"}"#, "", "reader_failure"),
+        // Cut short, or not what the worker writes: the log still counts.
+        (r#"{"outcome":"no_g"#, "", "reader_failure"),
+        (r#"["no_gpu"]"#, "token_limit_reached", "token_limit"),
+    ] {
+        assert_eq!(qwen(json, log), Some(word), "{json}");
+    }
 }
 
 #[test]
@@ -515,6 +598,29 @@ fn a_job_purged_after_its_attempts_is_found_in_the_next_export() {
     let done = update(&p.args(), at(1)).unwrap().unwrap();
     let e = &done.exports[&100];
     assert_eq!((e.unit_elsewhere, e.kept["ok"], e.rows), (1, 2, 3));
+    assert_eq!(e.units_from.keys().collect::<Vec<_>>(), [&200]);
+}
+
+#[test]
+fn an_export_that_gave_only_jobs_may_not_change_either() {
+    let p = Project::new();
+    let orphan = Try {
+        id: 10,
+        unit: 1,
+        ..OK
+    };
+    p.export(100, &[], &[orphan], "");
+    p.export(200, &[(1, BUNDLE)], &[], END);
+    // Only export 100 is taken; 200 waits, and has given a job already.
+    let args = ReadingsArgs {
+        max_attempts: Some(1),
+        ..p.args()
+    };
+    let first = update(&args, at(0)).unwrap().unwrap();
+    assert_eq!((first.exports.len(), first.waiting), (1, 1));
+    p.export(200, &[(1, BUNDLE), (2, CROPS)], &[], END);
+    let error = update(&args, at(1)).unwrap_err().to_string();
+    assert!(error.contains("export 200 changed after jobs"), "{error}");
 }
 
 #[test]
@@ -564,6 +670,11 @@ fn an_export_that_has_gone_is_an_error() {
     std::fs::remove_file(p.path("archives/result_archive_100.xml")).unwrap();
     std::fs::remove_file(p.path("archives/wu_archive_100.xml")).unwrap();
     assert!(update(&p.args(), at(1)).is_err());
+    let anew = ReadingsArgs {
+        from_scratch: true,
+        ..p.args()
+    };
+    assert!(update(&anew, at(1)).is_err());
 }
 
 fn only(kind: lists::Kind, v: &serde_json::Value) -> lists::Page {
@@ -618,6 +729,20 @@ fn a_model_is_named_only_when_it_is_certain() {
 }
 
 #[test]
+fn page_mode_and_cut_crops_are_settings() {
+    let mut v = json!({"doc_id": "d", "crops": [{"box": [1, 2, 3, 4]}], "pages": [],
+        "page_mode": {"regions": [{"id": "c1", "block": "B1", "lines": ["L1"]}], "slots": 4},
+        "precut": {"input": {"source": "precut:png"}, "snippets": []}});
+    // An empty `pages` is a job on the one page the list itself describes.
+    let page = only(lists::Kind::Qwen, &v);
+    assert_eq!(page.settings, "slots=4 crops=precut:png page_mode=true");
+    assert_eq!(page.regions, Some(vec![[1, 2, 3, 4]]));
+    v["page_mode"] = json!({"regions": []});
+    v["precut"] = json!(null);
+    assert_eq!(only(lists::Kind::Qwen, &v).settings, "page_mode=true");
+}
+
+#[test]
 fn the_other_readers_lists_are_known() {
     assert_eq!(
         lists::Kind::of("0f/x_ndlocr_json"),
@@ -627,8 +752,10 @@ fn the_other_readers_lists_are_known() {
     let page = only(
         lists::Kind::Ndlocr,
         &json!({"page": "sn1/1900-01-02/ed-1/seq-1", "batch": "b_ver01",
-                "scan": {"sha256": "5ca"}, "engine": {"version": "c0", "timeout_secs": 60}}),
+                "loc_text": "garbled", "scan": {"sha256": "5ca"},
+                "engine": {"version": "c0", "timeout_secs": 60}}),
     );
+    assert_eq!(page.queued_for.as_deref(), Some("garbled"));
     assert_eq!(
         (page.doc_id.as_str(), page.reader, page.language.as_deref()),
         ("sn1_1900-01-02_ed-1_seq-1", "ndlocr-lite", Some("jpn"))

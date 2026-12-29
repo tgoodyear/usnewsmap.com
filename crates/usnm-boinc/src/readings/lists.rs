@@ -147,6 +147,8 @@ fn ndlocr(job: &Value) -> Option<Page> {
         batch: text(job, "/batch"),
         // It reads nothing else, and the list doesn't say.
         language: Some("jpn".into()),
+        // Despite its name this holds the class LoC's text was put in, not the text.
+        queued_for: text(job, "/loc_text"),
         scan_sha256: text(job, "/scan/sha256"),
         reader: "ndlocr-lite",
         reader_version: text(job, "/engine/version"),
@@ -215,8 +217,14 @@ fn qwen(list: &Value) -> Option<Vec<Page>> {
             ("max_tokens_per_1000px2", "/max_tokens_per_1000px2"),
             ("gpu_timeout_secs", "/gpu_timeout_secs"),
             ("cpu_timeout_secs", "/cpu_timeout_secs"),
+            ("slots", "/page_mode/slots"),
+            // `precut:png`: the crops were cut before they were sent, in this format.
+            ("crops", "/precut/input/source"),
         ],
     );
+    if list.get("page_mode").is_some_and(|m| !m.is_null()) {
+        set.push_str(" page_mode=true");
+    }
     let model = match (text(list, "/model"), models.as_slice()) {
         (Some(pinned), _) => Some(pinned),
         (None, [only]) => Some((*only).to_owned()),
@@ -248,8 +256,8 @@ fn qwen(list: &Value) -> Option<Vec<Page>> {
         })
     };
     match list.get("pages").and_then(Value::as_array) {
-        Some(pages) => pages.iter().map(one).collect(),
-        None => Some(vec![one(list)?]),
+        Some(pages) if !pages.is_empty() => pages.iter().map(one).collect(),
+        _ => Some(vec![one(list)?]),
     }
 }
 

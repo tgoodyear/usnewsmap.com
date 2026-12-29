@@ -54,8 +54,9 @@ pub struct ReadingsArgs {
     /// Dated tables that stay, the new one included.
     #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
     pub keep: u32,
-    /// Ignore the table in use and read every export again. Jobs whose page lists are gone by
-    /// now lose their pages, so look at the counts before relying on the new table.
+    /// Ignore the table in use and read every export again. The exports it was made from must
+    /// all still be there. Jobs whose page lists are gone by now lose their pages, so look at
+    /// the counts before relying on the new table.
     #[arg(long)]
     pub from_scratch: bool,
     /// Take no further export once this run has added this many attempts, so that the first load
@@ -82,6 +83,9 @@ pub struct Export {
     /// Attempts whose workunit is in another export: `db_purge` stopped between the two.
     #[serde(default)]
     pub unit_elsewhere: u64,
+    /// The exports those workunits came from, with the size of each one's workunit file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub units_from: BTreeMap<u64, u64>,
     /// Records cut off at the end of the file.
     pub cut_off: u64,
     /// Kept attempts whose page list is gone: one row each, with no page.
@@ -101,6 +105,10 @@ pub struct Pointer {
     /// Finished exports the table doesn't hold yet, because of `--max-attempts`.
     #[serde(default)]
     pub waiting: u64,
+    /// The attempts (`result_id`) that `--withhold` kept out. `db_purge` can write one again in
+    /// a later export, and it stays out then too, whatever the list says by that time.
+    #[serde(default)]
+    pub withheld: BTreeSet<i64>,
     /// By the number in the export's file names, the time `db_purge` opened it.
     pub exports: BTreeMap<u64, Export>,
 }
@@ -144,15 +152,16 @@ fn workunit_file(dir: &Path, stamp: u64) -> PathBuf {
     dir.join(format!("wu_archive_{stamp}.xml"))
 }
 
+fn size(path: &Path) -> anyhow::Result<u64> {
+    Ok(std::fs::metadata(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .len())
+}
+
 fn sizes(dir: &Path, stamp: u64) -> anyhow::Result<(u64, u64)> {
-    let len = |p: PathBuf| -> anyhow::Result<u64> {
-        Ok(std::fs::metadata(&p)
-            .with_context(|| format!("reading {}", p.display()))?
-            .len())
-    };
     Ok((
-        len(result_file(dir, stamp))?,
-        len(workunit_file(dir, stamp))?,
+        size(&result_file(dir, stamp))?,
+        size(&workunit_file(dir, stamp))?,
     ))
 }
 
@@ -175,15 +184,15 @@ fn withheld_names(files: &[PathBuf]) -> anyhow::Result<BTreeSet<String>> {
     for path in files {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let before = names.len();
-        names.extend(
-            text.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned),
-        );
+        let mut named = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .peekable();
         // An empty list would let a closed study into the table.
-        ensure!(names.len() > before, "{} names nothing new", path.display());
+        ensure!(named.peek().is_some(), "{} names nothing", path.display());
+        names.extend(named);
     }
     Ok(names)
 }
@@ -226,14 +235,15 @@ fn rows_of(
 
 /// The jobs of `attempts`, which export `stamp` doesn't hold, from the other finished exports.
 /// `db_purge` writes a job after its attempts, so one that is stopped in between leaves the job
-/// to the next export. Until that one is finished this fails, and a later run succeeds.
+/// to the next export. Until that one is finished this fails, and a later run succeeds. Also
+/// returns the exports the jobs came from, with the size of each one's workunit file.
 fn units_elsewhere(
     archives: &Path,
     stamp: u64,
     attempts: &[Attempt],
-) -> anyhow::Result<BTreeMap<i64, Workunit>> {
+) -> anyhow::Result<(BTreeMap<i64, Workunit>, BTreeMap<u64, u64>)> {
     let mut missing: BTreeSet<i64> = attempts.iter().map(|a| a.workunit).collect();
-    let mut found = BTreeMap::new();
+    let (mut found, mut from) = (BTreeMap::new(), BTreeMap::new());
     let others = finished_exports(archives)?;
     // The later ones first, from the nearest on.
     let (before, after): (Vec<u64>, Vec<u64>) = others
@@ -245,6 +255,7 @@ fn units_elsewhere(
             break;
         }
         let path = workunit_file(archives, other);
+        let (bytes, before) = (size(&path)?, found.len());
         purged::workunits(File::open(&path)?, |unit| {
             if missing.remove(&unit.id) {
                 found.insert(unit.id, unit);
@@ -252,6 +263,13 @@ fn units_elsewhere(
             Ok(())
         })
         .with_context(|| format!("reading {}", path.display()))?;
+        ensure!(
+            size(&path)? == bytes,
+            "export {other} changed while it was read"
+        );
+        if found.len() > before {
+            from.insert(other, bytes);
+        }
     }
     ensure!(
         missing.is_empty(),
@@ -259,7 +277,7 @@ fn units_elsewhere(
         missing.len(),
         missing.first()
     );
-    Ok(found)
+    Ok((found, from))
 }
 
 /// Reads one export into `writer`.
@@ -268,6 +286,7 @@ fn take_export(
     stamp: u64,
     withhold: &BTreeSet<String>,
     seen: &mut BTreeSet<i64>,
+    withheld: &mut BTreeSet<i64>,
     writer: &mut table::Writer,
 ) -> anyhow::Result<Export> {
     let (result_bytes, workunit_bytes) = sizes(&args.archives, stamp)?;
@@ -286,7 +305,12 @@ fn take_export(
 
     let mut rows: Vec<Row> = Vec::new();
     let mut take = |attempt: &Attempt, unit: &Workunit, export: &mut Export| {
+        if seen.contains(&attempt.id) || withheld.contains(&attempt.id) {
+            export.repeated += 1;
+            return Ok(());
+        }
         if withhold.contains(&unit.name) {
+            withheld.insert(attempt.id);
             export.withheld += 1;
             return Ok(());
         }
@@ -294,10 +318,7 @@ fn take_export(
             export.other_work += 1;
             return Ok(());
         };
-        if !seen.insert(attempt.id) {
-            export.repeated += 1;
-            return Ok(());
-        }
+        seen.insert(attempt.id);
         let new = rows_of(stamp, attempt, unit, list, &args.download, export)?;
         *export.kept.entry(attempt.outcome.to_owned()).or_default() += 1;
         export.rows += new.len() as u64;
@@ -323,7 +344,8 @@ fn take_export(
     })
     .with_context(|| format!("reading {}", path.display()))?;
     if !apart.is_empty() {
-        let units = units_elsewhere(&args.archives, stamp, &apart)?;
+        let (units, from) = units_elsewhere(&args.archives, stamp, &apart)?;
+        export.units_from = from;
         export.unit_elsewhere = apart.len() as u64;
         for attempt in &apart {
             take(attempt, &units[&attempt.workunit], &mut export)?;
@@ -364,19 +386,26 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
     );
     let withhold = withheld_names(&args.withhold)?;
     let _lock = crate::Lock::take(&args.out)?;
-    let old = if args.from_scratch {
-        None
-    } else {
-        pointer(&args.out)?
-    };
-    let mut exports = old.as_ref().map(|p| p.exports.clone()).unwrap_or_default();
-    // Every export the table came from, whether or not it still counts as finished.
-    for (stamp, e) in &exports {
+    let old = pointer(&args.out)?;
+    // Every export the table came from, whether or not it still counts as finished. A table made
+    // from scratch without one of them would silently lack what the old one has.
+    for (stamp, e) in old.iter().flat_map(|p| &p.exports) {
         ensure!(
             sizes(&args.archives, *stamp)? == (e.result_bytes, e.workunit_bytes),
             "export {stamp} changed after it was read"
         );
+        for (other, bytes) in &e.units_from {
+            ensure!(
+                size(&workunit_file(&args.archives, *other))? == *bytes,
+                "export {other} changed after jobs of export {stamp} were read from it"
+            );
+        }
     }
+    let old = old.filter(|_| !args.from_scratch);
+    let (mut exports, mut withheld) = old
+        .as_ref()
+        .map(|p| (p.exports.clone(), p.withheld.clone()))
+        .unwrap_or_default();
     let mut new = Vec::new();
     for stamp in finished_exports(&args.archives)? {
         if !exports.contains_key(&stamp) {
@@ -404,7 +433,14 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
         if args.max_attempts.is_some_and(|most| added >= most) {
             break;
         }
-        let export = take_export(args, stamp, &withhold, &mut seen, &mut writer)?;
+        let export = take_export(
+            args,
+            stamp,
+            &withhold,
+            &mut seen,
+            &mut withheld,
+            &mut writer,
+        )?;
         added += export.kept.values().sum::<u64>();
         waiting -= 1;
         exports.insert(stamp, export);
@@ -435,6 +471,7 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
         made_at: now,
         rows,
         waiting,
+        withheld,
         exports,
     };
     crate::atomic_with_permissions(
