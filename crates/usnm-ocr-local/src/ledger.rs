@@ -837,6 +837,24 @@ pub async fn list_files(curated: &dyn ObjectStore) -> anyhow::Result<Vec<Listed>
     Ok(listed)
 }
 
+/// Ledger files decoded at once in this process, whatever loads they belong to.
+static DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+/// Runs `decode` on a blocking thread under a permit from `limit`. A started decode outlives a
+/// cancelled load, so it holds its permit itself: a reload waits for it and never adds to it.
+async fn decode_within<T: Send + 'static>(
+    limit: &'static tokio::sync::Semaphore,
+    decode: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let permit = limit.acquire().await.context("waiting to decode")?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        decode()
+    })
+    .await
+    .context("decoding a ledger file")?
+}
+
 /// Reads and decodes one listed file, using `cache` as [`load_cached`] does.
 pub async fn read_file(
     curated: &dyn ObjectStore,
@@ -845,18 +863,24 @@ pub async fn read_file(
 ) -> anyhow::Result<LedgerFile> {
     let Listed { path, queued } = listed;
     let bytes = ledger_file(curated, &path, cache).await?;
-    let rows = if queued {
-        let run = path
-            .rsplit('/')
-            .next()
-            .and_then(|name| name.strip_suffix(".parquet"))
-            .unwrap_or_default()
-            .to_owned();
-        let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
-        Rows::Queued { run, rows }
-    } else {
-        Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
-    };
+    // Decoding is most of a load's work, so files read at once are decoded at once too, each on
+    // a blocking thread, not in turn on the reader's own.
+    let (path, rows) = decode_within(&DECODES, move || {
+        let rows = if queued {
+            let run = path
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".parquet"))
+                .unwrap_or_default()
+                .to_owned();
+            let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
+            Rows::Queued { run, rows }
+        } else {
+            Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
+        };
+        anyhow::Ok((path, rows))
+    })
+    .await?;
     Ok(LedgerFile { path, rows })
 }
 
@@ -1013,5 +1037,46 @@ mod tests {
         // An outcome read out of order does not move the latest import back.
         ledger.add_outcome(import(marked.queued_at - chrono::Duration::days(60)));
         assert!(ledger.imported_for(&marked));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_load_keeps_its_permits_until_its_decodes_end() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let (started, starts) = mpsc::channel();
+        let mut release = Vec::new();
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let started = started.clone();
+            let (go, wait) = mpsc::channel::<()>();
+            release.push(go);
+            held.push(tokio::spawn(decode_within(&LIMIT, move || {
+                started.send(())?;
+                Ok(wait.recv()?)
+            })));
+        }
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..8 {
+                starts.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        for load in held {
+            load.abort();
+            assert!(load.await.unwrap_err().is_cancelled());
+        }
+
+        let mut ninth = tokio::spawn(decode_within(&LIMIT, || Ok(9)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut ninth)
+                .await
+                .is_err(),
+            "a ninth decode started beside eight held ones"
+        );
+        release.pop().unwrap().send(()).unwrap();
+        let nine = tokio::time::timeout(Duration::from_secs(10), ninth).await;
+        assert_eq!(nine.unwrap().unwrap().unwrap(), 9);
     }
 }

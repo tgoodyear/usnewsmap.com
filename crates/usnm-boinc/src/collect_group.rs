@@ -292,6 +292,8 @@ pub async fn collect_group(
             None => break,
         }
     }
+    // Freeing the whole history row by row takes seconds. A caller that ends here need not wait.
+    std::thread::spawn(move || drop(ledgers));
     Ok(statuses)
 }
 

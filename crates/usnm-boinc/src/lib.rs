@@ -2,6 +2,7 @@
 //! this bridge reserves native work and publishes through ocr-out/ocr-sync.
 use anyhow::{bail, ensure, Context};
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1725,6 +1726,9 @@ pub struct CollectLedger {
 /// How many rounds of one [`CollectLedger`] may list at once.
 const OVERLAP: usize = 2;
 
+/// How many ledger files a round reads and decodes at a time.
+const LEDGER_READS: usize = 8;
+
 /// The rounds of a [`CollectLedger`]. A round takes the next number when it begins, before it
 /// lists, so a round numbered above `begun` at some moment began its listing after it.
 #[derive(Default)]
@@ -1918,10 +1922,13 @@ impl CollectLedger {
         round.listed = true;
         let new = self.tracked().unseen(listed);
         let clean = new.is_empty();
-        // Each file is merged as soon as it is read, under a short lock, so the decoded rows of
-        // the whole history are never held at once.
-        for listed in new {
-            let file = ledger::read_file(curated, listed, cache.as_deref()).await?;
+        // A few files are read and decoded at once, and each is merged in the order listed, under a
+        // short lock, so the decoded rows of the whole history are never held at once. One by one,
+        // a group's first load took most of its collect.
+        let mut files = futures::stream::iter(new)
+            .map(|listed| ledger::read_file(curated, listed, cache.as_deref()))
+            .buffered(LEDGER_READS);
+        while let Some(file) = files.try_next().await? {
             self.tracked().merge(file);
         }
         round.clean = Some(clean);
@@ -3482,9 +3489,23 @@ mod collect_ledger_tests {
                 _ = &mut cancelled => panic!("the read is stuck"),
                 () = reading.notified() => {}
             }
+            // The files are read side by side, so the stuck read can start before the first
+            // file is merged.
+            while ledgers
+                .tracked()
+                .ledger
+                .for_page("b")
+                .outstanding("b")
+                .is_none()
+            {
+                tokio::select! {
+                    _ = &mut cancelled => panic!("the read is stuck"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
         })
         .await
-        .expect("the round read");
+        .expect("the round merged its first file");
         assert_eq!(
             ledgers.tracked().ledger.for_page("b").outstanding("b"),
             Some(&b)
