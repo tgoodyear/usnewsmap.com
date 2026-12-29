@@ -78,18 +78,21 @@ Open models have no fee per page, but they need graphics cards, and the time dep
 
 We had one Claude model read the same 1,009 pieces of newspaper two times. Only 591 of the readings were identical. The overall error rate hardly moved, but the text did. Open models vary too: the same model on two different graphics cards gave identical text for 566 of 612 pieces. Both counts are in our reports, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md#refusals-and-repeatability" target="_blank" rel="noreferrer">for Claude</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#validation-across-cards" target="_blank" rel="noreferrer">for Xiaomi-OCR-0</a>.
 
-That makes results harder to check and to reproduce. For a historical record, we want to be able to say how each word got there.
+Tesseract is more repeatable, though not perfectly so. We had it read 900 pieces twice with the same copy of the program on the same computer, and all 900 results were identical. A different type of processor can occasionally change a few characters. A different build of the program can change much more: our Windows and Linux builds disagreed on 0.8% to 8% of the characters on ten of 12 pages, and on far more on the other two, which both read badly. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/apps/native-ocr.md" target="_blank" rel="noreferrer">Our notes on the Tesseract app</a> have the details.
+
+The practical difference is that we can keep the exact Tesseract program and model, run them again later and expect the same text. A company can change or retire a frontier model, and then nobody can repeat the reading. For a historical record, we want to be able to say how each word got there.
 
 ### Old typefaces and other languages are uneven
 
-Good results in one language or typeface say little about another. On 104 pages from Yiddish books, Qwen3-VL got 30% of the characters wrong and Tesseract got 9% wrong, even though Qwen was handed each line already cut out. We have no typed-out Yiddish newspapers to test against, so we do not know how either does on those.
+Good results in one language or typeface say little about another. On 104 pages from Yiddish books, Qwen3-VL got 30% of the characters wrong and Tesseract's standard Yiddish model got 9% wrong, even though Qwen was handed each line already cut out. We have no typed-out Yiddish newspapers to test against, so we do not know how any of these readers does on those.
 
 <Bars
   title="Characters read wrong in Yiddish books"
   format="percent"
   digits={0}
   data={[
-    { label: "Tesseract", value: 8.72 },
+    { label: "Tesseract, trained further by us", value: 4.03 },
+    { label: "Tesseract, standard Yiddish model", value: 8.72 },
     { label: "Qwen3-VL", value: 30.15 },
   ]}
   sources={[
@@ -99,23 +102,33 @@ Good results in one language or typeface say little about another. On 104 pages 
     },
   ]}
 >
-  104 pages.
+  104 pages. Our training used other pages from the same 60 books, so it may do less well on a book it has not seen.
 </Bars>
 
 ## How AI can improve OCR at scale
 
-- **Train small, cheap readers.** Tesseract can be trained on text that people have typed out. Doing that for German Fraktur, the old blackletter type, cut its errors from 10.2% of characters to 4.6% on 115 pages it had not seen. The trained version still runs on ordinary processors, including those of <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">our volunteers</a>.
+- **Train small, cheap readers.** Tesseract can be trained on text that people have typed out, one language or typeface at a time. The next section has our results so far.
 - **Save the expensive models for the worst pages.** Many pages already have usable text. We can estimate which ones look damaged and spend graphics card time there first.
 - **Read twice and compare.** When we kept only the words that two Claude readings agreed on, made-up text on the blurred blocks fell from 17% to 5%. It costs twice as much, which is another reason to choose pages carefully.
 - **Let people decide.** Volunteers at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> look at the scan and pick between two unlabeled readings. Their answers show whether a new reader is better on real pages.
+
+### A small reader for each language
+
+Tesseract is not one reader. It has a separate model for each language, and some for a particular typeface, so a Polish page and an Italian page are read by different models. Each one is small enough to run on an ordinary processor, including those of <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">our volunteers</a>.
+
+Most of the models we use were made by others and we run them as they are. We have trained three further:
+
+- **German Fraktur**, the old blackletter type. Training cut the errors from 10.2% of characters to 4.6% on 115 pages it had not seen. Those pages were printed in Germany, so we are still checking how it does on German newspapers from the United States. It is not used in search yet.
+- **Yiddish.** Training cut the errors in the book test above from 8.7% to 4.0%.
+- **Cherokee**, for the lettering of the Cherokee Phoenix, first printed in 1828. It made fewer errors than the standard model in our tests, but we have only 70 lines checked by hand, too few to give a firm figure. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-cherokee/report.md" target="_blank" rel="noreferrer">The Cherokee report</a> has the details.
 
 <Bars
   title="Characters read wrong in German Fraktur newspapers, before and after training"
   format="percent"
   digits={1}
   data={[
-    { label: "Tesseract before training", value: 10.21 },
-    { label: "Tesseract after training", value: 4.62 },
+    { label: "Tesseract, standard Fraktur model", value: 10.21 },
+    { label: "Tesseract, trained further by us", value: 4.62 },
   ]}
   sources={[
     {
