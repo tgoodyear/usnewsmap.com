@@ -560,7 +560,7 @@ jobs:
       # A volunteer who suspends BOINC must get the CPU back (#2796). The runner's own Podman runs a
       # container under the wrapper that volunteers get, in the three ways a computer can stop it.
       - name: The wrapper stops a container's work when BOINC is suspended or stopped
-        timeout-minutes: 25
+        timeout-minutes: 30
         run: |
           shellcheck -S warning boinc/scripts/check-wrapper-suspend.sh
           jobs=()

@@ -44,6 +44,14 @@ static bool kill_tried = false;
 //
 static bool sent_stop = false;
 
+// How often in a row the container couldn't be resumed, and was seen to be still stopped
+//
+static int failed_resumes = 0;
+
+// No container has run yet, so a signal can end the wrapper at once
+//
+static volatile bool nothing_started = false;
+
 // Set once a pause has failed and a freeze worked, so the pause isn't tried each time
 //
 static bool cannot_pause = false;
@@ -164,6 +172,10 @@ static int freeze_container() {
             int ppid;
             string name;
             int retval = read_proc(pid, state, ppid, name);
+            if (retval < 0) {
+                continue_processes(root);
+                return -1;
+            }
             if (!retval && state == 'T') continue;
             if (pid != root && (retval == 1 || state == 'Z' || state == 'X')) continue;
             all_stopped = false;
@@ -175,7 +187,10 @@ static int freeze_container() {
             }
         }
         if (all_stopped) {
-            if (tree == stopped) return 0;
+            if (tree == stopped) {
+                sent_stop = true;
+                return 0;
+            }
             stopped = tree;
         } else {
             stopped.clear();
@@ -186,6 +201,8 @@ static int freeze_container() {
     return -1;
 }
 
+// An earlier wrapper stopped the first process, and perhaps not all others
+//
 static bool container_frozen() {
     char state;
     int ppid;
@@ -204,14 +221,29 @@ static bool container_frozen() { return false; }
 static int thaw_container() { return -1; }
 #endif
 
-static int kill_container() {
+static void mark_suspended() {
     FILE *f = fopen(SUSPENDED_FILE, "w");
     if (f) fclose(f);
-    return container_op("kill");
+}
+
+// The worker removes the mark when it starts a read, which it may do until it is dead.
+// So make the mark again after the kill.
+//
+static int kill_container() {
+    mark_suspended();
+    int retval = container_op("kill");
+    mark_suspended();
+    if (!retval) sent_stop = false;
+    return retval;
 }
 
 static void work_stopped(int how) {
-    if (kill_tried && how != WORK_KILLED) remove(SUSPENDED_FILE);
+    if (how == WORK_KILLED) {
+        mark_suspended();
+        sent_stop = false;
+    } else if (kill_tried) {
+        remove(SUSPENDED_FILE);
+    }
     work_state = how;
     running = stop_pending = resuming = kill_tried = false;
 }
@@ -247,8 +279,13 @@ static int stop_work() {
     if (!check_work(state)) {
         if (!running) return 0;
         if (!is_up(state)) {
+            if (resuming && work_state == WORK_KILLED && state == CONTAINER_EXITED) {
+                work_stopped(WORK_KILLED);      // it wasn't started again
+                return 0;
+            }
             // It finished by itself, which the main loop will see, or never started.
-            stop_pending = false;
+            work_state = WORK_RUNNING;
+            stop_pending = resuming = false;
             return 0;
         }
     }
@@ -277,41 +314,24 @@ static void stop_work_and_exit() {
     exit(0);
 }
 
-// Undo stop_work(). If that has to be tried again later, return 0 and leave
-// stop_pending or resuming set.
+// Undo stop_work(). Return 0 also if that has to be tried again: then "running" is false,
+// or stop_pending is still set. Return nonzero if it fails for good, with the work stopped.
 //
 static int resume_work() {
     int retval = 0, state;
     if (stop_pending) {
         // The client resumed the task before we could stop the work.
         if (check_work(state)) return 0;
-        if (running) {
-            if (is_up(state) && sent_stop && thaw_container()) return 0;
-            if (kill_tried) remove(SUSPENDED_FILE);
-            stop_pending = kill_tried = false;
-            return 0;
-        }
+        if (running && !resuming) work_state = WORK_RUNNING;
     }
-    switch (work_state) {
-    case WORK_PAUSED:
+    running = stop_pending = false;
+    resuming = true;
+    if (work_state == WORK_PAUSED) {
         retval = container_op("unpause");
-        break;
-    case WORK_FROZEN:
-        if (thaw_container()) {
-            resuming = true;
-            if (get_container_state(state) || is_up(state)) {
-                fprintf(stderr, "can't resume the container; trying again\n");
-                return 0;
-            }
-            // It's gone, which the main loop will see.
-        }
-        break;
-    case WORK_KILLED:
+    } else if (work_state == WORK_KILLED) {
         retval = container_op("start");
-        break;
     }
     if (retval) {
-        resuming = true;
 #ifndef _WIN32
         if (pause_and_exit) stop_work_and_exit();
 #endif
@@ -319,11 +339,32 @@ static int resume_work() {
             fprintf(stderr, "can't resume the container; trying again\n");
             return 0;
         }
-        if (!is_up(state)) return retval;
+        bool stopped = state == CONTAINER_PAUSED
+            || (state == CONTAINER_EXITED && work_state == WORK_KILLED);
+        if (stopped || state == CONTAINER_ABSENT || state == CONTAINER_CREATED) {
+            resuming = false;
+            if (stopped && ++failed_resumes < 20) {
+                fprintf(stderr, "can't resume the container; trying again\n");
+                return 0;
+            }
+            failed_resumes = 0;
+            return retval;
+        }
     }
+    if (sent_stop && thaw_container()) {
+        if (get_container_state(state) || is_up(state)) {
+            fprintf(stderr, "can't resume the container; trying again\n");
+            work_state = WORK_FROZEN;
+            return 0;
+        }
+        // It's gone, which the main loop will see.
+        sent_stop = false;
+    }
+    if (kill_tried && work_state != WORK_KILLED) remove(SUSPENDED_FILE);
     work_state = WORK_RUNNING;
     running = true;
-    resuming = false;
+    resuming = kill_tried = false;
+    failed_resumes = 0;
     return 0;
 }
 
@@ -335,11 +376,35 @@ EXIT_IF_SIGNALED = '''#ifndef _WIN32
 #endif
 '''
 
-# Before the container is started or resumed. Building the image can take minutes, and the client
-# doesn't stop the wrapper for a suspend. From here on a signal has to stop the container too.
-WAIT_FOR_CLIENT = '''#ifndef _WIN32
-    init_signal_handler();
+# An earlier wrapper may have left a container that works. While Podman can't tell, do what the client
+# says as if there were one, and don't end the task.
+FIRST_LOOK = '''    int state;
+    docker_ready = true;
+    for (int i=0; (retval = get_container_state(state)); i++) {
+        if (i == 300) {
+            fprintf(stderr, "get_container_state() failed: %d\\n", retval);
+            cleanup();
+            boinc_finish(1);
+        }
+        running = true;
+#ifndef _WIN32
+        if (pause_and_exit) stop_work_and_exit();
 #endif
+        poll_client_msgs();
+        boinc_sleep(1);
+    }
+    work_state = WORK_RUNNING;
+    stop_pending = resuming = kill_tried = false;
+    running = state != CONTAINER_ABSENT;
+#ifndef _WIN32
+    if (pause_and_exit) stop_work_and_exit();
+#endif
+    running = false;
+'''
+
+# Before the container is started or resumed. Building the image can take minutes, and the client
+# doesn't stop the wrapper for a suspend. From here on a signal has to stop the container again.
+WAIT_FOR_CLIENT = '''    nothing_started = false;
     while (1) {
         // the client's first messages take a moment to arrive
         boinc_sleep(POLL_PERIOD);
@@ -383,16 +448,16 @@ REPLACEMENTS = (
      '            boinc_sleep(5);\n'
      '        }\n'),
     # Podman before 4 refuses to kill a paused container, and then rm without --force leaves it.
-    # A task that ends must not leave a container that still works.
+    # A task that ends must leave no container, whether that works or not.
+    ('// Clean up at end of job.\n',
+     '// Podman can be asked about the container\n//\nstatic bool docker_ready = false;\n\n// Clean up at end of job.\n'),
     ('    snprintf(cmd, sizeof(cmd), "container rm %s", container_name);\n'
      '    docker_conn.command(cmd, out, verbose_std());\n',
      '    snprintf(cmd, sizeof(cmd), "container rm --force %s", container_name);\n'
      '    docker_conn.command(cmd, out, verbose_std());\n'
-     '    for (int i=0; running && i<60; i++) {\n'
+     '    for (int i=0; docker_ready && i<60; i++) {\n'
      '        int state;\n'
-     '        if (!get_container_state(state)\n'
-     '            && state != CONTAINER_RUNNING && state != CONTAINER_OTHER\n'
-     '        ) break;\n'
+     '        if (!get_container_state(state) && state == CONTAINER_ABSENT) break;\n'
      '        fprintf(stderr, "can\'t remove the container; trying again\\n");\n'
      '        boinc_sleep(5);\n'
      '        docker_conn.command(cmd, out, verbose_std());\n'
@@ -415,18 +480,43 @@ REPLACEMENTS = (
      '            retval = container_op("kill");\n            if (retval) {\n'
      '                fprintf(stderr, "kill also failed - quitting\\n");\n                cleanup();\n'
      '                boinc_finish(1);\n            }\n            need_start = true;\n        }\n',
-     '        fprintf(stderr, "container is paused\\n");\n        work_state = WORK_PAUSED;\n'),
-    # A wrapper that quit while the container was frozen left it that way.
+     '        fprintf(stderr, "container is paused\\n");\n        work_state = WORK_PAUSED;\n'
+     '        sent_stop = container_frozen();\n'),
+    # A wrapper that quit while the container was frozen left it that way. One that was killed while it
+    # stopped the processes may not have got to all.
     ('        fprintf(stderr, "container is in other state; restarting\\n");\n        container_op("kill");\n',
-     '        if (container_frozen()) {\n'
+     '        if (container_frozen() && !freeze_container()) {\n'
      '            fprintf(stderr, "the container\'s processes are stopped\\n");\n'
      '            work_state = WORK_FROZEN;\n'
-     '            sent_stop = true;\n'
      '            break;\n'
      '        }\n'
+     '#ifndef _WIN32\n'
+     '        if (pause_and_exit) {\n'
+     '            running = true;\n'
+     '            stop_work_and_exit();\n'
+     '        }\n'
+     '#endif\n'
      '        fprintf(stderr, "container is in other state; restarting\\n");\n'
      '        if (kill_container()) running = true;\n'),
     ('    if (need_start) {\n', WAIT_FOR_CLIENT + '    if (need_start) {\n'),
+    ('    int state;\n    retval = get_container_state(state);\n    if (retval) {\n'
+     '        fprintf(stderr, "get_container_state() failed: %d\\n", retval);\n        boinc_finish(1);\n    }\n',
+     FIRST_LOOK),
+    # From the start, as there may be a container to stop. But there's none while the image is built.
+    ('    // don\'t write to stderr before this; it won\'t go to stderr.txt\n',
+     '    // don\'t write to stderr before this; it won\'t go to stderr.txt\n'
+     '#ifndef _WIN32\n    init_signal_handler();\n#endif\n'),
+    ('    pause_and_exit = true;\n', '    if (nothing_started) _exit(0);\n    pause_and_exit = true;\n'),
+    ('"creating container %s\\n", container_name);\n        }\n',
+     '"creating container %s\\n", container_name);\n        }\n        nothing_started = true;\n'
+     '#ifndef _WIN32\n        if (pause_and_exit) exit(0);\n#endif\n'),
+    # One failed look at the container ended the task and lost its work.
+    ('    retval = docker_conn.command(cmd, out, verbose_all());\n    if (retval) return JOB_FAIL;\n',
+     '    // Podman may only be busy. This is called every 10 s, so ask for about 5 minutes.\n'
+     '    static int failed_looks = 0;\n'
+     '    retval = docker_conn.command(cmd, out, verbose_all());\n'
+     '    if (retval) return ++failed_looks < 30 ? JOB_IN_PROGRESS : JOB_FAIL;\n'
+     '    failed_looks = 0;\n'),
     # A signal while the wrapper waited for Podman made the command look failed, and so the task.
     ('    sa.sa_flags = 0;\n', '    sa.sa_flags = SA_RESTART;\n'),
     ('            switch(poll_app()) {\n            case JOB_FAIL:\n',
@@ -435,7 +525,7 @@ REPLACEMENTS = (
      EXIT_IF_SIGNALED + '            fprintf(stderr, "start failed: %d\\n", retval);\n'),
 )
 
-INCLUDES = '#ifdef __linux__\n#include <cerrno>\n#include <csignal>\n#include <dirent.h>\n#include <unistd.h>\n#include <utility>\n#endif\n'
+INCLUDES = '#ifndef _WIN32\n#include <unistd.h>\n#endif\n#ifdef __linux__\n#include <cerrno>\n#include <csignal>\n#include <dirent.h>\n#include <utility>\n#endif\n'
 
 
 def patch_source(text: str) -> str:

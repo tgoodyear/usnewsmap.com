@@ -35,9 +35,9 @@ from check_old_podman import CONTROL, Task, container, podman  # noqa: E402
 
 BASE = "ghcr.io/tgoodyear/mirror/debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587"
 MARK = f"usnm-suspend-check-{os.getuid()}."
-# Each turn is a new process, and writes a checkpoint. It ends when the file `finish` is there.
+# Each turn is a new process, and writes a checkpoint. The file `finish` ends it, and with `long` a turn doesn't end.
 BUSY = (f': {MARK}; echo run >> runs; n=$(cat turns 2>/dev/null || echo 0); '
-        f'while [ ! -e finish ]; do sh -c ": {MARK}; i=0; while [ \\$i -lt 300000 ]; do i=\\$((i+1)); done"; '
+        f'while [ ! -e finish ]; do sh -c ": {MARK}; i=0; while [ \\$i -lt 300000 ] || [ -e long ]; do i=\\$((i+1)); done"; '
         'n=$((n+1)); echo $n > turns; done')
 JOB = 'workdir = "/work"\ncreate_args = "--network=none --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges"\n'
 QUIET_SECS = 12  # longer than the 10 s between the wrapper's looks at the container
@@ -66,6 +66,7 @@ def podman_stand_in(folder, hide_process_ids):
     hold        holds up one such command for 5 s before it runs: renames the file to `held` and waits.
     hold-after  the same, but the command has done its work by then.
     broken      all such commands fail.
+    mend        Podman works again right after the next kill that fails.
     """
     folder.mkdir(parents=True)
     stand_in = folder / "podman"
@@ -76,7 +77,10 @@ def podman_stand_in(folder, hide_process_ids):
 {hide}
 matches() {{ [ -e {folder}/$1 ] && echo "$command" | grep -q -e "$(cat {folder}/$1)"; }}
 command=$*
-if matches broken; then echo "broken for the check" >&2; exit 125; fi
+if matches broken; then
+  if [ "$1" = kill ] && [ -e {folder}/mend ]; then rm {folder}/broken {folder}/mend; fi
+  echo "broken for the check" >&2; exit 125
+fi
 if matches hold; then mv {folder}/hold {folder}/held; sleep 5; fi
 if matches hold-after; then
   {real} "$@"
@@ -174,7 +178,7 @@ class Scenario:
         self.check(self.task.wait(lambda: not processes() and not container(), 30), "the container is gone")
 
     def clean_up(self):
-        for name in ("hold", "hold-after", "broken"):
+        for name in ("hold", "hold-after", "broken", "mend"):
             (self.bin / name).unlink(missing_ok=True)
         self.task.stop()
         left = container()
@@ -259,6 +263,12 @@ def tell_podman(s, what, pattern):
     (s.bin / "new").rename(s.bin / what)
 
 
+def mend_podman(s):
+    """Not in the middle of an attempt to stop the container, or a later way than the expected one may work."""
+    (s.bin / "mend").touch()
+    s.check(s.task.wait(lambda: not (s.bin / "broken").exists(), 90), "the wrapper keeps trying")
+
+
 def signal_all(s):
     """The signal reaches the wrapper and the Podman command it waits for, as when a service stops."""
     children = Path(f"/proc/{s.task.wrapper.pid}/task/{s.task.wrapper.pid}/children").read_text().split()
@@ -336,10 +346,11 @@ def broken_podman_at_suspend(s):
         s.send(message)
         s.task.wait(lambda: False, 25)
         s.check(not s.task.exited(), f"the wrapper stays while Podman fails after the {message}")
-        (s.bin / "broken").unlink()
         if turn == 1:
+            mend_podman(s)
             s.is_stopped("suspend", 60)
         else:
+            (s.bin / "broken").unlink()
             s.works("the container works after Podman does")
     # Resumed before it could be stopped: the work goes on.
     tell_podman(s, "broken", ".")
@@ -357,6 +368,18 @@ def broken_podman_at_suspend(s):
     s.finishes()
 
 
+def broken_podman_while_running(s):
+    """The wrapper asks for the container's state every 10 s. Podman's failure must not end the task."""
+    s.task.start()
+    s.works()
+    tell_podman(s, "broken", ".")
+    s.task.wait(lambda: False, 25)
+    s.check(not s.task.exited(), "the wrapper stays while Podman fails")
+    (s.bin / "broken").unlink()
+    s.works("the container still works")
+    s.finishes()
+
+
 def broken_podman_at_quit(s):
     s.task.start()
     s.works()
@@ -364,7 +387,7 @@ def broken_podman_at_quit(s):
     s.send("quit")
     s.task.wait(lambda: False, 25)
     s.check(not s.task.exited(), "the wrapper stays until the container has stopped")
-    (s.bin / "broken").unlink()
+    mend_podman(s)
     s.exits()
     s.is_stopped("quit")
     s.start_again()
@@ -381,6 +404,124 @@ def broken_podman_at_abort(s):
     (s.bin / "broken").unlink()
     s.check(s.task.wait(s.task.exited, 60), "the wrapper exits")
     s.is_gone()
+
+
+def abort_while_suspended_and_broken(s):
+    s.task.start()
+    s.works()
+    s.send("suspend")
+    s.is_stopped("suspend")
+    tell_podman(s, "broken", ".")
+    s.send("abort")
+    s.task.wait(lambda: False, 10)
+    (s.bin / "broken").unlink()
+    s.check(s.task.wait(s.task.exited, 60), "the wrapper exits")
+    s.is_gone()
+
+
+def resume_fails(s):
+    """Podman can't resume the container for a while. No work may be lost, and a suspend still holds."""
+    s.task.start()
+    s.works()
+    s.send("suspend")
+    s.is_stopped("suspend")
+    for broken in (".", "^unpause \\|^start \\|^inspect "):
+        tell_podman(s, "broken", broken)
+        s.send("resume")
+        s.task.wait(lambda: False, 8)
+        s.check(not s.task.exited(), "the wrapper stays")
+        s.send("suspend")
+        tell_podman(s, "broken", "^unpause \\|^start ")
+        s.is_stopped("suspend after a failed resume")
+    s.send("resume")
+    s.task.wait(lambda: False, 8)
+    (s.bin / "broken").unlink()
+    s.works("the container works after Podman does")
+    if s.expect != "killed":  # there a new wrapper starts it anew, and the task fails if that does
+        s.send("quit")
+        s.exits()
+        tell_podman(s, "broken", "^unpause \\|^start ")
+        s.start_again()
+        s.task.wait(lambda: False, 8)
+        s.check(not s.task.exited(), "the new wrapper stays")
+        (s.bin / "broken").unlink()
+        s.works("the container works with the new wrapper")
+    s.finishes()
+
+
+def mark_is_removed_during_kill(s):
+    """The worker removes the mark at each read, so also while Podman is about to kill it."""
+    if s.expect != "killed":
+        return
+    s.task.start()
+    s.works()
+    tell_podman(s, "hold", "^kill ")
+    s.send("suspend")
+    s.check(s.task.wait((s.bin / "held").exists, 60), "the wrapper kills the container")
+    (s.task.dir / "usnm_wrapper_suspended").unlink()
+    s.is_stopped("suspend")  # looks for the mark
+    s.send("resume")
+    s.works("the container works again")
+    s.finishes()
+
+
+def signal_at_takeover(s):
+    """A wrapper was killed, and the next one gets a signal while it looks at what that one left."""
+    s.task.start()
+    s.works()
+    for send in (signal_all, lambda s: s.task.wrapper.send_signal(signal.SIGTERM)):
+        s.task.stop()
+        tell_podman(s, "hold", "^ps ")
+        s.start_again()
+        s.check(s.task.wait((s.bin / "held").exists, 60), "the new wrapper looks at the container")
+        send(s)
+        s.exits()
+        s.is_stopped("SIGTERM")
+        s.start_again()
+        s.works("the container works after a restart of the client")
+    s.finishes()
+
+
+def broken_podman_at_takeover(s):
+    """A wrapper was killed, and Podman fails when the next one asks it for the container."""
+    s.task.start()
+    s.works()
+    tell_podman(s, "broken", ".")
+    s.start_again()
+    s.send("quit")
+    s.task.wait(lambda: False, 15)
+    s.check(not s.task.exited(), "the wrapper stays until the container has stopped")
+    mend_podman(s)
+    s.exits()
+    s.is_stopped("quit")
+    tell_podman(s, "broken", ".")
+    s.start_again()
+    s.task.wait(lambda: False, 15)
+    s.check(not s.task.exited(), "the wrapper stays while Podman fails")
+    (s.bin / "broken").unlink()
+    s.works("the container works after Podman does")
+    s.finishes()
+
+
+def half_frozen_at_takeover(s):
+    """A wrapper was killed when it had stopped only the first of the container's processes."""
+    if s.expect != "frozen":
+        return
+    s.task.start()
+    s.works()
+    (s.task.dir / "long").touch()
+    s.task.wait(lambda: False, 2)
+    s.check(len(processes()) == 2, "a second process is at work")
+    s.task.stop()
+    first = int(podman("inspect", "--format", "{{.State.Pid}}", container().split("|")[0]))
+    os.kill(first, signal.SIGSTOP)
+    s.start_again()
+    s.send("suspend")
+    s.is_stopped("suspend")
+    (s.task.dir / "long").unlink()
+    s.send("resume")
+    s.works("the container works on resume")
+    s.finishes()
 
 
 def wrapper_dies(s):
@@ -416,8 +557,9 @@ def abort_while_suspended(s):
 
 SCENARIOS = {f.__name__.strip("_"): f for f in (
     suspend, suspend_before_start, quit_, quit_while_suspended, client_dies, signal_, signal_during_command,
-    signal_during_start, signal_during_resume, suspend_before_takeover, broken_podman_at_suspend, broken_podman_at_quit,
-    broken_podman_at_abort, wrapper_dies, abort, abort_while_suspended)}
+    signal_during_start, signal_during_resume, suspend_before_takeover, broken_podman_at_suspend,
+    broken_podman_while_running, broken_podman_at_quit, broken_podman_at_abort, abort_while_suspended_and_broken,
+    resume_fails, mark_is_removed_during_kill, signal_at_takeover, broken_podman_at_takeover, half_frozen_at_takeover, wrapper_dies, abort, abort_while_suspended)}
 
 
 def main():
