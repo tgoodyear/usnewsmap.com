@@ -32,14 +32,18 @@ pub const MIN_SHARE: f64 = 0.4;
 /// The most word pairs [`align`] compares. A dense whole page is about 10,000 words a side.
 pub const MAX_PAIRS: usize = 100_000_000;
 
-/// The most letter comparisons: the letters of the text times the letters of the boxes. A dense
-/// whole page is about 60,000 letters a side.
+/// The most letter comparisons, joined boxes included. A dense whole page is about 60,000 letters
+/// a side, and words of very different lengths are never compared.
 pub const MAX_LETTER_PAIRS: usize = 5_000_000_000;
 
 /// A longer word is never matched, which bounds the work on text without spaces.
 pub const MAX_LETTERS: usize = 100;
 
 /// A word that has a box, in its reader's reading order.
+///
+/// The box must be the word's own. A [`Word`](crate::model::Word) of a page whose granularity is
+/// not [`Granularity::Word`](crate::model::Granularity::Word) can carry the box of its line, block
+/// or page; don't make sources from such a page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source<'a> {
     pub text: &'a str,
@@ -74,21 +78,61 @@ pub struct Aligned {
 pub struct TooLarge;
 
 /// The part of a word that is compared. A combining mark counts with the letter before it, so a
-/// word of marks alone, like one of punctuation, comes out empty.
+/// word of marks alone, like one of punctuation, comes out empty. Stops one letter past
+/// [`MAX_LETTERS`]: a word that long is never matched, so the rest needn't be kept.
 fn letters(word: &str) -> Vec<char> {
-    let nfkc: String = word
-        .nfkc()
-        .map(|c| if c == 'ſ' { 's' } else { c })
-        .collect();
     let mut out = Vec::new();
-    for c in nfkc.to_lowercase().chars() {
+    for c in word.nfkc().flat_map(char::to_lowercase) {
         // Some marks, such as Hebrew points, are also alphabetic.
         let mark = is_combining_mark(c);
         if (mark && !out.is_empty()) || (!mark && c.is_alphanumeric()) {
-            out.push(c);
+            out.push(match c {
+                'ſ' => 's',
+                'ς' => 'σ',
+                c => c,
+            });
+            if out.len() > MAX_LETTERS {
+                break;
+            }
         }
     }
     out
+}
+
+/// The share of the longer word's letters that may differ, in tenths: for one word and one box,
+/// and for one word and two joined boxes.
+const PAIR: usize = 4;
+const JOIN: usize = 2;
+
+/// Whether words of `a` and `b` letters can match. The distance is at least the difference in
+/// length, so other pairs need no letter comparisons.
+fn comparable(a: usize, b: usize, tenths: usize) -> bool {
+    let longest = a.max(b);
+    a > 0 && b > 0 && longest <= MAX_LETTERS && 10 * a.abs_diff(b) <= tenths * longest
+}
+
+/// How many words have each length up to [`MAX_LETTERS`].
+fn lengths<'a>(words: impl Iterator<Item = &'a [char]>) -> [usize; MAX_LETTERS + 1] {
+    let mut count = [0; MAX_LETTERS + 1];
+    for w in words {
+        if let Some(n) = count.get_mut(w.len()) {
+            *n += 1;
+        }
+    }
+    count
+}
+
+/// The letter comparisons it takes to compare every pair that can match.
+fn comparisons(words: &[usize], boxes: &[usize], tenths: usize) -> usize {
+    let mut sum = 0usize;
+    for (a, n) in words.iter().enumerate() {
+        for (b, m) in boxes.iter().enumerate() {
+            if comparable(a, b, tenths) {
+                sum = sum.saturating_add((n * a).saturating_mul(m * b));
+            }
+        }
+    }
+    sum
 }
 
 /// The edit distance of `a` and `b`, with `row` as working space.
@@ -110,14 +154,10 @@ fn distance(a: &[char], b: &[char], row: &mut Vec<usize>) -> usize {
 /// Similarity (1 less the distance over the longer length) times the letters of `a`, when at most
 /// `tenths` tenths of the longer word differ.
 fn weight(a: &[char], b: &[char], tenths: usize, row: &mut Vec<usize>) -> Option<f32> {
+    if !comparable(a.len(), b.len(), tenths) {
+        return None;
+    }
     let longest = a.len().max(b.len());
-    if a.is_empty() || b.is_empty() || longest > MAX_LETTERS {
-        return None;
-    }
-    // The distance is at least the difference in length.
-    if 10 * a.len().abs_diff(b.len()) > tenths * longest {
-        return None;
-    }
     let d = distance(a, b, row);
     (10 * d <= tenths * longest).then_some((1.0 - d as f32 / longest as f32) * a.len() as f32)
 }
@@ -152,13 +192,6 @@ pub fn align(text: &str, boxes: &[Source<'_>]) -> Result<Aligned, TooLarge> {
     if words.len().saturating_mul(width) > MAX_PAIRS {
         return Err(TooLarge);
     }
-    // Only words short enough to match cost letter comparisons.
-    let short = |l: &[char]| if l.len() > MAX_LETTERS { 0 } else { l.len() };
-    let text_letters: usize = words.iter().map(|w| short(w)).sum();
-    let box_letters: usize = boxes.iter().map(|(_, l)| short(l)).sum();
-    if text_letters.saturating_mul(box_letters) > MAX_LETTER_PAIRS {
-        return Err(TooLarge);
-    }
     // joined[j]: the letters of boxes j and j + 1, when they share a line and could match a word.
     let joined: Vec<Cow<'_, [char]>> = boxes
         .windows(2)
@@ -170,6 +203,14 @@ pub fn align(text: &str, boxes: &[Source<'_>]) -> Result<Aligned, TooLarge> {
             }
         })
         .collect();
+    let by_length = lengths(words.iter().map(Vec::as_slice));
+    let pairs = lengths(boxes.iter().map(|(_, l)| l.as_slice()));
+    let joins = lengths(joined.iter().map(AsRef::as_ref));
+    let work =
+        comparisons(&by_length, &pairs, PAIR).saturating_add(comparisons(&by_length, &joins, JOIN));
+    if work > MAX_LETTER_PAIRS {
+        return Err(TooLarge);
+    }
 
     let mut steps = vec![Step::SkipBox; words.len() * width];
     let mut above = vec![0f32; width];
@@ -184,11 +225,11 @@ pub fn align(text: &str, boxes: &[Source<'_>]) -> Result<Aligned, TooLarge> {
                 }
             };
             offer(best[j - 1], Step::SkipBox);
-            if let Some(x) = weight(w, &boxes[j - 1].1, 4, &mut row) {
+            if let Some(x) = weight(w, &boxes[j - 1].1, PAIR, &mut row) {
                 offer(above[j - 1] + x, Step::Pair);
             }
             if j > 1 {
-                if let Some(x) = weight(w, &joined[j - 2], 2, &mut row) {
+                if let Some(x) = weight(w, &joined[j - 2], JOIN, &mut row) {
                     offer(above[j - 2] + x, Step::Join);
                 }
             }
@@ -350,5 +391,32 @@ mod tests {
         // Few enough words, but too many letters in them.
         let wide = format!("{} ", "x".repeat(MAX_LETTERS)).repeat(1_000);
         assert_eq!(align(&wide, &page(&wide)), Err(TooLarge));
+        // The pairs alone are within the limit; the joined boxes put it over.
+        let text = format!("{} ", "x".repeat(80)).repeat(1_000);
+        let half = format!("{} ", "x".repeat(50)).repeat(1_250);
+        assert_eq!(align(&text, &page(&half)), Err(TooLarge));
+    }
+
+    #[test]
+    fn only_words_that_can_match_count_as_work() {
+        let of = |n: usize, len: usize| {
+            let w = vec!['x'; len];
+            lengths(std::iter::repeat_n(w.as_slice(), n))
+        };
+        assert_eq!(comparisons(&of(3, 10), &of(2, 8), PAIR), 3 * 10 * 2 * 8);
+        // Too different in length, or too long.
+        assert_eq!(comparisons(&of(3, 10), &of(2, 5), PAIR), 0);
+        assert_eq!(comparisons(&of(3, 101), &of(2, 100), PAIR), 0);
+        // 1,000 words of 80 letters and 1,250 boxes of 50: the limit, before any joining.
+        assert_eq!(
+            comparisons(&of(1_000, 80), &of(1_250, 50), PAIR),
+            MAX_LETTER_PAIRS
+        );
+    }
+
+    #[test]
+    fn a_long_word_is_kept_only_to_the_limit() {
+        assert_eq!(letters(&"x".repeat(5_000)).len(), MAX_LETTERS + 1);
+        assert_eq!(letters("ΛΟΓΟΣ"), letters("λογος"));
     }
 }
