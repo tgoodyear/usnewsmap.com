@@ -337,7 +337,7 @@ async function api(request, env, url) {
   }
   if (p === "/api/answers" && request.method === "POST") {
     const c = await contributorOf(request, env, { limited: true });
-    const b = await body(request, 8192); // room for BOXES_MAX boxes
+    const b = await body(request, 16384); // room for BOXES_MAX boxes, as shrunk and as drawn
     if (typeof b.task !== "string" || b.task.length > 300 || !CHOICES.has(b.choice)) throw new HttpError(400, "task and choice required");
     const t = await env.DB.prepare(`SELECT id, settled, held, confusable_display, json_type(body, '$.private') AS blind, json_extract(body, '$.kind') AS kind, ${NEEDS_CURRENT_PAGE} AS current_page FROM tasks WHERE id = ?`).bind(b.task).first();
     if (!t) throw new HttpError(404, "no such task");
@@ -345,7 +345,7 @@ async function api(request, env, url) {
     if (t.kind === "cover" && COVER_REFUSED.has(b.choice)) throw new HttpError(400, "this question takes yes, no, not text or can't tell (or bad crop)");
     if (t.kind === "boxes" && BOXES_REFUSED.has(b.choice)) throw new HttpError(400, "this question takes boxes, not text or can't tell (or bad crop)");
     const boxes = t.kind === "boxes" && b.choice === "a" ? cleanBoxes(b.boxes) : null;
-    if (t.kind === "boxes" && b.choice === "a" && !boxes) throw new HttpError(400, `boxes must be 1 to ${BOXES_MAX} boxes of four fractions of the picture`);
+    if (t.kind === "boxes" && b.choice === "a" && !boxes) throw new HttpError(400, `boxes must be 1 to ${BOXES_MAX} boxes of four fractions of the picture, or eight with the edges as drawn`);
     if (t.settled && t.blind) throw new HttpError(409, "this word is already checked");
     if (t.held) throw new HttpError(409, "this word is not open for answers");
     if (t.current_page && !(Number(b.display) >= DISPLAY_REVISION)) throw new HttpError(426, "this page is out of date: reload it, then answer again");

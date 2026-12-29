@@ -10,14 +10,15 @@ export const BOXES_AGREE = 0.8;    // the least `share` (consensus) at which dra
 const frac = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
 const round = (v) => Math.round(v * 1e5) / 1e5;
 
-// A drawing: 1 to BOXES_MAX boxes [x0, y0, x1, y1] as fractions of the picture. Returned rounded, in reading order; null when refused.
+// A drawing: 1 to BOXES_MAX boxes [x0, y0, x1, y1] as fractions of the picture. A box the page shrank to its ink has four more numbers,
+// its edges as drawn; only the first four are compared. Returned rounded, in reading order; null when refused.
 export function cleanBoxes(v) {
   if (!Array.isArray(v) || v.length < 1 || v.length > BOXES_MAX) return null;
   const out = [];
   for (const b of v) {
-    if (!Array.isArray(b) || b.length !== 4 || !b.every(frac)) return null;
+    if (!Array.isArray(b) || ![4, 8].includes(b.length) || !b.every(frac)) return null;
     const r = b.map(round);
-    if (!(r[0] < r[2] && r[1] < r[3])) return null;
+    if (!(r[0] < r[2] && r[1] < r[3]) || (r.length === 8 && !(r[4] < r[6] && r[5] < r[7]))) return null;
     out.push(r);
   }
   return out.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
@@ -42,7 +43,7 @@ const median = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 
 // Two agreed words can't mark the same print: when several people box a word twice, the group with most people stands, and the boxes
 // of the other count as boxes that match nothing. The order of the people changes nothing: ties are broken by the boxes themselves.
 export function consensus(drawings) {
-  const all = drawings.flatMap((d, who) => d.map((box) => ({ who, box })));
+  const all = drawings.flatMap((d, who) => d.map((b) => ({ who, box: b.slice(0, 4) }))); // the edges as drawn play no part
   const key = (b) => b.box.join();
   const pairs = [];
   for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
