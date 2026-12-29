@@ -95,6 +95,10 @@ pub struct ExportArgs {
     /// The re-read list's sha256, as the plan pins it (the scheduler checks the list).
     #[arg(long, requires = "reread_pages")]
     reread_list_sha256: Option<String>,
+    /// Check each scan, but leave it out of its job's directory: the jobs are submitted from the
+    /// scans themselves.
+    #[arg(long)]
+    no_page_copy: bool,
 }
 
 pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
@@ -121,6 +125,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
         column_cut,
         reread_pages,
         reread_list_sha256,
+        no_page_copy,
     } = args;
     let docs: Arc<dyn DocStore> = if let Some(endpoint) = cosmos {
         usnm_state::docs::open_endpoint(&endpoint)?
@@ -150,6 +155,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
             line_words,
             column_cut,
             reread_pages: reread_pages.zip(reread_list_sha256),
+            no_page_copy,
         },
         &State::new(docs),
         store.as_ref(),

@@ -745,7 +745,8 @@ pub fn is_psu(job: &Job) -> bool {
     is_psu_batch(&job.message.batch)
 }
 
-fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch::Sidecar)> {
+/// Where a page's full-resolution cached scan is, in either set.
+fn cached_path(scans: &Path, row: &ManifestRow) -> Option<(PathBuf, ScanFormat)> {
     for set in ["keep", "buffer"] {
         for format in [ScanFormat::Jp2, ScanFormat::Jpeg] {
             let path = prefetch::page_path(
@@ -758,25 +759,90 @@ fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch:
                 ImageSize::Full,
                 format,
             );
-            if !path.exists() {
-                continue;
+            if path.exists() {
+                return Some((path, format));
             }
-            let bytes = read(&path, boinc::MAX_SCAN)?;
-            let side: prefetch::Sidecar =
-                serde_json::from_slice(&read(&prefetch::sidecar_path(&path), 64 * 1024)?)?;
-            ensure!(
-                side.doc_id == row.doc_id
-                    && side.batch == row.batch
-                    && side.batch_version == row.batch_version
-                    && side.resolution == "full"
-                    && side.format == format.name()
-                    && prefetch::matches_sidecar(&bytes, &side),
-                "cached scan does not match its manifest/sidecar"
-            );
-            return Ok((bytes, side));
         }
     }
-    bail!("selected page has no full-resolution cached scan")
+    None
+}
+
+fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch::Sidecar)> {
+    let (path, format) =
+        cached_path(scans, row).context("selected page has no full-resolution cached scan")?;
+    let bytes = read(&path, boinc::MAX_SCAN)?;
+    let side: prefetch::Sidecar =
+        serde_json::from_slice(&read(&prefetch::sidecar_path(&path), 64 * 1024)?)?;
+    ensure!(
+        side.doc_id == row.doc_id
+            && side.batch == row.batch
+            && side.batch_version == row.batch_version
+            && side.resolution == "full"
+            && side.format == format.name()
+            && prefetch::matches_sidecar(&bytes, &side),
+        "cached scan does not match its manifest/sidecar"
+    );
+    Ok((bytes, side))
+}
+/// Most scans an export reads and checks side by side.
+const SCANS_TOGETHER: usize = 8;
+/// Most bytes of scans it holds at once, unless one scan alone is larger: the cloud hand-off
+/// job has 1 GiB of memory in all, and a scan can be [`boinc::MAX_SCAN`].
+const SCAN_BYTES_TOGETHER: u64 = 256 * 1024 * 1024;
+
+/// How many of the first `sizes` go in one group: up to [`SCANS_TOGETHER`] scans and
+/// [`SCAN_BYTES_TOGETHER`] bytes, and always at least one.
+fn scans_in_group(sizes: impl Iterator<Item = u64>) -> usize {
+    let mut bytes = 0u64;
+    sizes
+        .take(SCANS_TOGETHER)
+        .take_while(|size| {
+            bytes = bytes.saturating_add(*size);
+            bytes <= SCAN_BYTES_TOGETHER
+        })
+        .count()
+        .max(1)
+}
+
+/// The next group of pages to read together, taken off the front of `rest`. A scan that isn't
+/// there counts as empty: [`cached`] reports it.
+fn next_scans<'a>(
+    scans: &Path,
+    rest: &mut &'a [(String, ManifestRow)],
+) -> Option<&'a [(String, ManifestRow)]> {
+    if rest.is_empty() {
+        return None;
+    }
+    let sizes = rest.iter().map(|(_, row)| {
+        cached_path(scans, row)
+            .and_then(|(path, _)| std::fs::metadata(path).ok())
+            .map_or(0, |found| found.len())
+    });
+    let (group, after) = rest.split_at(scans_in_group(sizes));
+    *rest = after;
+    Some(group)
+}
+
+/// What [`cached`] gives for each page's row, in order, one thread a page: the checksums take
+/// most of an export's time.
+fn cached_together(
+    scans: &Path,
+    pages: &[(String, ManifestRow)],
+) -> Vec<anyhow::Result<(Vec<u8>, prefetch::Sidecar)>> {
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = pages
+            .iter()
+            .map(|(_, row)| scope.spawn(move || cached(scans, row)))
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|_| bail!("reading a scan panicked"))
+            })
+            .collect()
+    })
 }
 /// The rows `export` builds queue-fed jobs from: one per selected page, from its claim file,
 /// with the claims by doc id. The scan is then found and checked against its sidecar (doc id,
@@ -926,6 +992,11 @@ pub struct ExportOptions {
     /// none of the selected pages is listed. A queue-fed page's reservation must carry the
     /// mark this gives it, and without it no reservation may be marked.
     pub reread_pages: Option<(PathBuf, String)>,
+    /// Leave each new job's scan out of its directory. Every scan is still read and checked
+    /// against its sidecar. For a caller that submits from the scans themselves and would
+    /// delete the copies at once. A later export of a waiting job without this flag doesn't add
+    /// the copy, as it never has where the caller deleted it.
+    pub no_page_copy: bool,
 }
 /// The page keys of `ExportOptions::reread_pages` (#2122): one canonical page key a line, none
 /// twice, each one among `selected`, and a sha256 of 64 lowercase hex digits. The file may be
@@ -1042,6 +1113,11 @@ pub async fn export(
             && opts.line_read.is_none()
             && !opts.column_cut),
         "a Penn State batch is exported as whole pages of an explicit cohort"
+    );
+    // Its jobs carry no scan.json to find the scan by again.
+    ensure!(
+        !(psu && opts.no_page_copy),
+        "a Penn State batch is exported with its page copies"
     );
     if let Some(language) = &opts.line_read {
         ensure!(
@@ -1228,7 +1304,16 @@ pub async fn export(
     let mut records = Vec::new();
     // The jobs this export journals itself: nothing has left this host for them yet.
     let mut built = BTreeSet::new();
-    for (page, row) in chosen {
+    let chosen: Vec<_> = chosen.into_iter().collect();
+    let mut rest = chosen.as_slice();
+    let groups = std::iter::from_fn(|| next_scans(&opts.scans, &mut rest));
+    let with_scans = groups.flat_map(|pages| {
+        pages
+            .iter()
+            .cloned()
+            .zip(cached_together(&opts.scans, pages))
+    });
+    for ((page, row), found) in with_scans {
         let listed = reread
             .as_ref()
             .and_then(|(pages, sha256)| pages.contains(&page).then(|| sha256.clone()));
@@ -1257,7 +1342,7 @@ pub async fn export(
             "a Penn State page is read whole, but this plan has a column-cut job of {page}: \
              export it in a plan of its own"
         );
-        let (scan, side) = cached(&opts.scans, &row)?;
+        let (scan, side) = found?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
         let title_lccn = usnm_core::page_id::ghn_wire_lccn(&row.lccn).unwrap_or(&row.lccn);
         // A Penn State page's title may not be published: its manifest row names the language.
@@ -1536,7 +1621,9 @@ pub async fn export(
                     &serde_json::to_vec_pretty(record)?,
                 )?;
             }
-            atomic(&job_dir.join("page"), &scan)?;
+            if !opts.no_page_copy {
+                atomic(&job_dir.join("page"), &scan)?;
+            }
             atomic(
                 &job_dir.join("request.json"),
                 &serde_json::to_vec_pretty(&job)?,
@@ -3601,5 +3688,22 @@ mod ledger_row_score_tests {
             let back: super::LedgerRow = serde_json::from_value(value).unwrap();
             assert_eq!(back.message_score.map(f64::to_bits), Some(score.to_bits()));
         }
+    }
+}
+
+#[cfg(test)]
+mod scan_group_tests {
+    use super::{scans_in_group, SCANS_TOGETHER, SCAN_BYTES_TOGETHER};
+
+    #[test]
+    fn a_group_of_scans_is_bounded_by_count_and_by_bytes() {
+        let of = |sizes: &[u64]| scans_in_group(sizes.iter().copied());
+        assert_eq!(of(&[1; 20]), SCANS_TOGETHER);
+        assert_eq!(of(&[1; 3]), 3);
+        let half = SCAN_BYTES_TOGETHER / 2;
+        assert_eq!(of(&[half, half, 1]), 2);
+        assert_eq!(of(&[half, half + 1, 1]), 1);
+        // One larger than the bound still goes, alone.
+        assert_eq!(of(&[SCAN_BYTES_TOGETHER + 1, 1]), 1);
     }
 }

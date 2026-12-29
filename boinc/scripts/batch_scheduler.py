@@ -1137,8 +1137,12 @@ def unit_steps(units):
 EXPORT_BATCHES = 20
 # Most base batches one execution takes with --export-together (#2387), where one export run
 # takes them all. If that run fails the job exports each batch on its own, 3.6 s a batch
-# (8 Dec 2026), so 250 batches stay inside half the job's 30-minute timeout.
-EXPORT_TOGETHER_BATCHES = 250
+# (8 Dec 2026), so 300 batches take 18 of its 30 minutes. A 500-page slice comes
+# in up to about 280 batches, and a second step for the last few took 20 s (29 Dec 2026).
+EXPORT_TOGETHER_BATCHES = 300
+# Most characters the lists of one export execution take: the whole command reaches the server
+# as one string, which Linux limits to 128 KiB.
+EXPORT_LIST_CHARS = 100_000
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
@@ -2504,16 +2508,49 @@ class Transport:
         for page in pages:
             batches.setdefault(page.get("batch") or self.config["batch"], []).append(page)
         root = len(self.config["scans_root"].rstrip("/")) + 1
-        groups = sorted(batches.items())
-        if self.batch_export and len(groups) > 1:
+        jobs_of = {}
+        if isinstance(job_ids, dict):
+            for job, page in job_ids.items():
+                jobs_of.setdefault(page, []).append(job)
+        listed = self.config.get("reread_pages", ()) if "reread_list_sha256" in self.config else ()
+
+        def chars(batch, page):
+            """What a page adds to the lists below, with a comma an item."""
+            sent = [page["page"], page["scan"][root:], batch]
+            if page["page"] in listed:
+                sent.append(page["page"])
+            if page.get("supersedes"):
+                sent.append(page["supersedes"])
+            for job in jobs_of.get(page["page"], ()):
+                sent += [job, page["page"]]
+            return sum(len(item) + 1 for item in sent)
+
+        # Each batch with its size; one too large for an execution goes in parts.
+        groups, sizes = [], []
+        for batch, group in sorted(batches.items()):
+            groups.append((batch, []))
+            sizes.append(0)
+            for page in group:
+                more = chars(batch, page)
+                if groups[-1][1] and sizes[-1] + more > EXPORT_LIST_CHARS:
+                    groups.append((batch, []))
+                    sizes.append(0)
+                groups[-1][1].append(page)
+                sizes[-1] += more
+        if self.batch_export and len(batches) > 1:
             # One execution per EXPORT_BATCHES batches: HANDOFF_BATCHES names each page's batch,
             # in HANDOFF_PAGES' order, and the job exports each batch on its own, going on past
             # one that fails (#1055). The cap keeps an execution well inside the job's timeout.
             # With export_together the job first tries one export run for them all (#2387).
             most = EXPORT_TOGETHER_BATCHES if self.export_together else EXPORT_BATCHES
-            groups = [(None, [(batch, page) for batch, group in groups[i:i + most]
-                              for page in group])
-                      for i in range(0, len(groups), most)]
+            together, count, used = [], 0, 0
+            for (batch, group), more in zip(groups, sizes):
+                if not together or count == most or used + more > EXPORT_LIST_CHARS:
+                    together.append((None, []))
+                    count, used = 0, 0
+                together[-1][1].extend((batch, page) for page in group)
+                count, used = count + 1, used + more
+            groups = together
         else:
             groups = [(batch, [(batch, page) for page in group]) for batch, group in groups]
         job_pages = job_ids if isinstance(job_ids, dict) else None

@@ -170,6 +170,7 @@ impl Fixture {
             line_words: false,
             column_cut: false,
             reread_pages: None,
+            no_page_copy: false,
         };
         Self {
             tmp,
@@ -1707,6 +1708,75 @@ async fn an_export_of_500_pages_from_one_batch_reserves_them_all() {
             usnm_boinc::load(&fx.options.root, &id).unwrap().stage,
             Stage::Reserved
         );
+    }
+}
+
+#[tokio::test]
+async fn an_export_without_page_copies_builds_the_same_jobs_and_still_checks_each_scan() {
+    // More pages than are read side by side, each with its own scan.
+    let fx = Fixture::new("eng").await;
+    fx.cohort(20, 0);
+    let options = ExportOptions {
+        no_page_copy: true,
+        ..fx.options.clone()
+    };
+    let export = |options: ExportOptions| {
+        let fx = &fx;
+        async move {
+            usnm_boinc::export(
+                &options,
+                &fx.state,
+                fx.stores.curated.as_ref(),
+                fx.stores.reference.as_ref(),
+            )
+            .await
+        }
+    };
+    let rows = prefetch::decode(bytes::Bytes::from(
+        std::fs::read(&fx.options.manifest).unwrap(),
+    ))
+    .unwrap();
+    let scan_of =
+        |row: &ManifestRow| scan_path(&fx.options.scans, row, ImageSize::Full, ScanFormat::Jpeg);
+    for row in &rows {
+        let path = scan_of(row);
+        let mut scan = std::fs::read(&path).unwrap();
+        scan.push(u8::try_from(row.seq).unwrap());
+        let mut side: Sidecar =
+            serde_json::from_slice(&std::fs::read(sidecar_path(&path)).unwrap()).unwrap();
+        side.sha256 = boinc::sha256(&scan);
+        side.bytes = scan.len() as u64;
+        side.md5 = None;
+        std::fs::write(&path, scan).unwrap();
+        std::fs::write(sidecar_path(&path), serde_json::to_vec(&side).unwrap()).unwrap();
+    }
+    // One changed scan, past the first group read together, stops the export.
+    let path = scan_of(rows.last().unwrap());
+    let scan = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"changed cached bytes").unwrap();
+    let refused = export(options.clone()).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("does not match"),
+        "{refused:#}"
+    );
+    std::fs::write(&path, scan).unwrap();
+
+    let ids = export(options.clone()).await.unwrap();
+    assert_eq!(ids.len(), 20);
+    for id in &ids {
+        let record = usnm_boinc::load(&options.root, id).unwrap();
+        assert_eq!(record.stage, Stage::Reserved);
+        assert_eq!(&record.job.identity().unwrap(), id);
+        // Each job has its own page's scan, whichever thread read it.
+        let row = rows
+            .iter()
+            .find(|row| row.key().unwrap().to_string() == record.job.message.page)
+            .unwrap();
+        let bytes = std::fs::read(scan_of(row)).unwrap();
+        assert_eq!(record.job.scan.sha256, boinc::sha256(&bytes));
+        let dir = options.root.join("jobs").join(id);
+        assert!(dir.join("request.json").exists());
+        assert!(!dir.join("page").exists());
     }
 }
 
@@ -7613,6 +7683,12 @@ async fn a_penn_state_page_is_only_a_pinned_whole_page_job() {
     fx.options.column_cut = true;
     let err = fx.try_export().await.unwrap_err();
     assert!(err.to_string().contains("whole pages"), "{err:#}");
+    // Its jobs name no kept scan to read instead of the copy.
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    fx.options.no_page_copy = true;
+    let err = fx.try_export().await.unwrap_err();
+    assert!(err.to_string().contains("page copies"), "{err:#}");
     // A LoC batch still needs its title published.
     let mut fx = Fixture::new("eng").await;
     fx.psu();

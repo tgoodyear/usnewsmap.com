@@ -2195,6 +2195,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         call = next(c for c in self.calls() if c.startswith("export ")).split()
         root = call[call.index("--root") + 1]
         self.assertFalse([d for d in (tank, cold, mount) if root.startswith(d)], root)
+        # Nor is any scan copied into a job's directory, from which it would be deleted at once.
+        self.assertIn("--no-page-copy", call)
         self.assertFalse([d for d in (tank, cold) if os.path.exists(os.path.join(d, "jobs"))])
         r = export(["dlc_differ"])
         self.assertEqual(r.returncode, 1)
@@ -2374,6 +2376,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 if body == sent + export:
                     calls = self.calls()
                     self.assertIn("./page", calls)
+                    self.assertFalse([c for c in calls if "--no-page-copy" in c])
                     self.assertIn("./sn83031981_1900-01-01_ed-1_seq-1/job", calls)
                 if body == to + owner("c" * 64) + export:
                     self.assertIn("has job " + "c" * 64, r.stderr)
