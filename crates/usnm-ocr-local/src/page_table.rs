@@ -614,14 +614,17 @@ impl PageTable {
     }
 }
 
-// A message stored since the rows were read stays: only `store_messages` learns a first reading's.
+// A message stored since the rows were read stays, if the row still asks for it: only
+// `store_messages` learns a first reading's.
 const UPSERT: &str = "INSERT INTO usnm_pages.pages AS p \
     SELECT r.* FROM jsonb_populate_recordset(NULL::usnm_pages.pages, $1) r \
     ON CONFLICT (page, work) DO UPDATE SET \
       state = excluded.state, blocked = excluded.blocked, \
-      message = CASE WHEN p.queued_at = excluded.queued_at THEN coalesce(p.message, excluded.message) \
+      message = CASE WHEN (p.queued_at, p.message_at) IS NOT DISTINCT FROM \
+          (excluded.queued_at, excluded.message_at) THEN coalesce(p.message, excluded.message) \
         ELSE excluded.message END, \
-      request = CASE WHEN p.queued_at = excluded.queued_at THEN coalesce(p.request, excluded.request) \
+      request = CASE WHEN (p.queued_at, p.message_at) IS NOT DISTINCT FROM \
+          (excluded.queued_at, excluded.message_at) THEN coalesce(p.request, excluded.request) \
         ELSE excluded.request END, \
       message_at = excluded.message_at, batch = excluded.batch, \
       batch_version = excluded.batch_version, language = excluded.language, \
@@ -1166,5 +1169,23 @@ mod tests {
             row.get::<_, String>(1),
             usnm_ocr_contract::boinc::sha256(texts[0].as_bytes())
         );
+        // One that asks for another message leaves the row to be given that one.
+        let mut other = PageRow::waiting(&queued(b, 1), Utc::now());
+        other.message_at = at(8);
+        table
+            .client
+            .execute(UPSERT, &[&serde_json::to_value([other]).unwrap()])
+            .await
+            .unwrap();
+        let row = table
+            .client
+            .query_one(
+                "SELECT message, request FROM usnm_pages.pages WHERE page = $1",
+                &[&b],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Option<String>>(0), None);
+        assert_eq!(row.get::<_, Option<String>>(1), None);
     }
 }
