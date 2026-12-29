@@ -78,19 +78,22 @@ pub struct Aligned {
 pub struct TooLarge;
 
 /// The part of a word that is compared. A combining mark counts with the letter before it, so a
-/// word of marks alone, like one of punctuation, comes out empty. Stops one letter past
+/// word of marks alone, like one of punctuation, comes out empty. Stops once past
 /// [`MAX_LETTERS`]: a word that long is never matched, so the rest needn't be kept.
 fn letters(word: &str) -> Vec<char> {
     let mut out = Vec::new();
-    for c in word.nfkc().flat_map(char::to_lowercase) {
+    // Composed again after lowercasing: `J̌` has no single character, but `ǰ` has.
+    for c in word.nfkc().flat_map(char::to_lowercase).nfc() {
         // Some marks, such as Hebrew points, are also alphabetic.
         let mark = is_combining_mark(c);
         if (mark && !out.is_empty()) || (!mark && c.is_alphanumeric()) {
-            out.push(match c {
-                'ſ' => 's',
-                'ς' => 'σ',
-                c => c,
-            });
+            match c {
+                'ſ' => out.push('s'),
+                'ς' => out.push('σ'),
+                // In capitals `ß` is printed as `SS`.
+                'ß' => out.extend(['s', 's']),
+                c => out.push(c),
+            }
             if out.len() > MAX_LETTERS {
                 break;
             }
@@ -368,6 +371,14 @@ mod tests {
             placed(&a),
             [(1, rect(0, 0)), (2, rect(1, 1)), (3, rect(3, 3))]
         );
+        // The same word in capitals and in small letters.
+        for (capitals, small) in [
+            ("DASS", "daß"),
+            ("STRAẞE", "straße"),
+            ("J\u{30c}", "\u{1f0}"),
+        ] {
+            assert_eq!(letters(capitals), letters(small), "{small}");
+        }
         // A combining mark is part of its letter.
         assert_ne!(letters("שָׁ"), letters("ש"));
     }
