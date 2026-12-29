@@ -906,16 +906,12 @@ def timed(phase):
     return wrap
 
 
-def admission_due(config, state, refill_worker, now):
-    """Whether this tick takes the admission lock for its own refill. With a refill worker the tick
-    claims and exports nothing, and the worker stands still while the tick holds the lock and reads
-    the inventory and journals again (about 10 minutes on 29 Dec 2026). So it takes the lock at most
-    every WORKER_ADMISSION_SECS, to publish the settled messages and submit what it still has
-    reserved itself. A plan with spot replays needs the lock for them every tick."""
-    if refill_worker is None or NATIVE_SPOT_KEY in config or CONTAINER_SPOT_KEY in config:
-        return True
-    last = state.get("admitted_at")
-    return not isinstance(last, int) or not 0 <= now - last < WORKER_ADMISSION_SECS
+def refill_needs_admission(config, refill_worker):
+    """Whether the tick takes the admission lock for its refill part. With a refill worker it claims,
+    exports and submits nothing, and the worker stands still while the tick holds the lock and reads
+    the inventory and journals again (about 10 minutes on 29 Dec 2026). Only spot replays still
+    need it then. Gold onboarding takes the lock for itself, earlier in the tick."""
+    return refill_worker is None or NATIVE_SPOT_KEY in config or CONTAINER_SPOT_KEY in config
 
 
 def acquire_admission(admission, transport):
@@ -1041,8 +1037,6 @@ PLAN_SCOPE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # How long a scoped tick waits for the admission lock before it skips its claims, exports,
 # submits and spot replays for this tick (--admission-wait-secs).
 DEFAULT_ADMISSION_WAIT_SECS = 900
-# How often a tick beside a refill worker takes the admission lock for its own refill.
-WORKER_ADMISSION_SECS = 3 * 3600
 MAX_ADMISSION_WAIT_SECS = 3600
 # A native plan retries a submit that only timed out on the step lock this many ticks in a row
 # before it pauses like any other failed submit.
@@ -7699,7 +7693,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # this tick reads every plan's journals, claims and workunits again, so what another plan
     # claimed, exported or submitted since this tick began is counted; without it, it claims,
     # exports, submits and replays nothing this tick.
-    admitted = True
+    admitted = needs_admission = True
     admission_extra = 0
     # The global cap's view for submits and spot replays: this tick's inventory, or the fresh one
     # taken with the admission lock, with the journals read alongside it.
@@ -7707,10 +7701,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     room_other = budgeted_other
     room_inventory = snapshot
     if admission is not None:
-        admitted = (admission_due(config, state, refill_worker, now)
-                    and acquire_admission(admission, transport))
+        needs_admission = refill_needs_admission(config, refill_worker)
+        admitted = needs_admission and acquire_admission(admission, transport)
         if admitted:
-            state["admitted_at"] = int(now)
             demand, room_in_flight, room_pending, records, fresh = fresh_room()
             # Count again under the lock (#2131): plans admitted one after another each see what
             # the ones before them exported, so none exports past the high mark on a stale count.
@@ -7753,8 +7746,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                          sort_keys=True), file=sys.stderr, flush=True)
     allocating = admitted and not deferred
     sync_lock_busy = False
-    if feed and admitted:
-        # Every tick, so the list stays current when this one claims nothing (#1754).
+    if feed and (admitted or not needs_admission):
+        # Every tick, so the list stays current when this one claims nothing (#1754). Beside a
+        # refill worker it goes by the journals and claims this tick began with: only this plan
+        # writes its list, and what settled since goes out with the next tick.
         feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))
         feed.publish_settled()
 
