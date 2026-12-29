@@ -112,7 +112,7 @@ RETRIES_ROOT = "dispatch/retries/"
 RETRY_BLOB = re.compile(r"dispatch/retries/([0-9a-f]{64})(\.intent)?\.json")
 REQUESTS = 16
 DEFAULT_PAGES = 1000
-MAX_PAGES = 5000
+MAX_PAGES = 10000
 DEFAULT_MIN_AGE_HOURS = 24
 DEFAULT_FAILED_MIN_AGE_HOURS = 168  # a week in which a failed job can still be retried
 DEFAULT_GOLD_WAIT_PAGES = 20000
@@ -160,8 +160,9 @@ DEFAULT_SLICE_GAP_SECS = 60
 MAX_SLICE_SECS = 60
 # In the directory of the batches: one bridge step at a time, held for the whole step.
 BRIDGE_RUN_LOCK = ".bridge.lock"
-# Files hashed, copied or moved at a time, each with its own fsyncs.
-FILE_WORKERS = 8
+# Files hashed, copied or moved at a time, each with its own fsyncs. They mostly wait for the disk's
+# journal, and files synced side by side share a commit: 8 moved about 4 jobs a second (29 Dec 2026).
+FILE_WORKERS = 32
 # The dispatch step's jobs copied and then deleted together (job_groups).
 GROUP_BLOBS = 6000
 GROUP_BYTES = 256 << 20
@@ -199,7 +200,7 @@ KEPT_READ_SECS = 60
 KEPT_TOTAL_SECS = 900
 # Pages compared with their kept copies at a time, each by a child of its own. One at a time was
 # most of a bridge step: every other worker waited for it, slice after slice.
-KEPT_READERS = 4
+KEPT_READERS = 12
 # The same limit in a sliced bridge step, or half a slice if that is less. A slice starts no read
 # with less time than this left, so a long limit would leave the end of every slice unused.
 SLICED_READ_SECS = 15
