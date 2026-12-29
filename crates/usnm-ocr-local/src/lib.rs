@@ -63,6 +63,7 @@ pub mod held_pages;
 pub mod ledger;
 pub mod ocr_damage;
 pub mod ocr_prefetch;
+pub mod page_mirror;
 pub mod page_table;
 pub mod pages;
 pub mod quality_db;

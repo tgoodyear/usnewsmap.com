@@ -9,7 +9,7 @@
 #
 #   scripts/onprem/ingest-env.sh --env prod --curated DIR [--handoff DIR] > ingest.env
 #   scripts/onprem/ingest-env.sh --env prod --curated DIR | ssh root@<proxmox host> /root/batch-ct-ingest.sh --env-file -
-#   scripts/onprem/ingest-env.sh --env prod --curated DIR --queue URL --ocr-out DIR --quarantine DIR [--reference DIR] [--handoff DIR]
+#   scripts/onprem/ingest-env.sh --env prod --curated DIR --queue URL --ocr-out DIR --quarantine DIR [--reference DIR] [--handoff DIR] [--page-table]
 #
 # --curated DIR (required) is the host's local copy of curated, an absolute directory as
 # the container sees it: on-prem jobs never read curated from the lake, whose egress is
@@ -32,6 +32,8 @@
 # --reference DIR is a local reference store, an absolute directory as the container
 # sees it. Without it USNM_REFERENCE_URL is the lake's reference container. It doesn't
 # depend on --queue.
+# --page-table turns on the writes to the page table (docs/boinc/server/page-table.md), which is
+# in the queue's database, so it needs --queue.
 #
 # Nothing in it is a secret: every Azure store takes Entra tokens only (the host's Arc
 # identity), the queue URL names certificate files and holds no password, and the
@@ -44,7 +46,7 @@ die() { echo "error: $*" >&2; exit 1; }
 # An optional flag with an empty value (an unset shell variable, say) is an error, not the
 # flag left out: left out, --queue means the Azure form and --handoff no settled pages.
 given() { [ -n "$2" ] || die "$1: an empty value; leave the flag out if it isn't meant"; }
-ENV_NAME="" CURATED="" HANDOFF="" QUEUE="" OCR_OUT="" QUARANTINE="" REFERENCE=""
+ENV_NAME="" CURATED="" HANDOFF="" QUEUE="" OCR_OUT="" QUARANTINE="" REFERENCE="" PAGE_TABLE=""
 while [ $# -gt 0 ]; do
   case $1 in
     --env) [ $# -ge 2 ] || usage; ENV_NAME=$2; shift 2 ;;
@@ -54,6 +56,7 @@ while [ $# -gt 0 ]; do
     --ocr-out) [ $# -ge 2 ] || usage; given "$1" "$2"; OCR_OUT=$2; shift 2 ;;
     --quarantine) [ $# -ge 2 ] || usage; given "$1" "$2"; QUARANTINE=$2; shift 2 ;;
     --reference) [ $# -ge 2 ] || usage; given "$1" "$2"; REFERENCE=$2; shift 2 ;;
+    --page-table) PAGE_TABLE=1; shift ;;
     -h|--help) usage ;;
     *) echo "error: unexpected \"$1\"" >&2; usage ;;
   esac
@@ -121,6 +124,7 @@ if [ -n "$QUEUE$OCR_OUT$QUARANTINE" ]; then
     [[ $seen == *" $k "* ]] || die "--queue: no $k= in the URL"
   done
 fi
+[ -z "$PAGE_TABLE" ] || [ -n "$QUEUE" ] || die "--page-table needs --queue: the table is in the queue's database"
 cd "$(dirname "$0")/../.."
 # shellcheck source=scripts/lib/env.sh
 . scripts/lib/env.sh
@@ -159,6 +163,7 @@ else
 fi
 if [ -n "$queue" ]; then
   line USNM_OCR_QUEUE_URL "$queue"
+  line USNM_PAGE_TABLE_WRITE "$PAGE_TABLE"
   line USNM_OCR_OUT_URL "$ocr_out"
   line USNM_OCR_QUARANTINE_URL "$quarantine"
   # The controller's held-pages lists (scheduler/held-pages/), which the seeder leaves settled

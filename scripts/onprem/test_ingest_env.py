@@ -112,6 +112,11 @@ class IngestEnv(unittest.TestCase):
         for value in got.values():
             self.assertNotIn("exchangeexample", value)
 
+    def test_the_page_table_is_written_only_when_asked_for(self):
+        self.assertNotIn("USNM_PAGE_TABLE_WRITE", self.written(*LOCAL))
+        self.assertEqual(self.written(*LOCAL, "--page-table")["USNM_PAGE_TABLE_WRITE"], "1")
+        self.assertIn("--page-table", self.refused("--page-table"))
+
     def test_reference_directory_in_either_form(self):
         self.assertEqual(self.written("--reference", "/srv/lake/reference")["USNM_REFERENCE_URL"],
                          "/srv/lake/reference")

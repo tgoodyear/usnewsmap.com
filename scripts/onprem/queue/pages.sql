@@ -1,6 +1,7 @@
 -- The page table (docs/boinc/server/page-table.md): one row per page and piece of OCR work, in the
 -- queue database. It is a shadow: `usnm-ingest page-table` fills it from the OCR ledger and
--- compares the two, and nothing takes work from it. Run after setup.sql, as the database's
+-- compares the two, the steps that change the ledger or a claim may write to it as well, and
+-- nothing takes work from it. Run after setup.sql, as the database's
 -- owner; safe to run again. To undo: DROP SCHEMA usnm_pages CASCADE.
 \set ON_ERROR_STOP on
 BEGIN;
@@ -64,5 +65,10 @@ GRANT USAGE ON SCHEMA usnm_pages TO ingest_producer, dash_reader;
 GRANT SELECT, INSERT, UPDATE ON usnm_pages.pages TO ingest_producer;
 GRANT SELECT, INSERT ON usnm_pages.ledger_applied, usnm_pages.checks TO ingest_producer;
 GRANT SELECT ON ALL TABLES IN SCHEMA usnm_pages TO dash_reader;
+-- The claim steps say who holds a page. They ask for none and settle none: the ledger does.
+GRANT USAGE ON SCHEMA usnm_pages TO boinc_claim;
+GRANT SELECT ON usnm_pages.pages TO boinc_claim;
+GRANT UPDATE (state, message, request, timeout_secs, plan, generation, job, cause, changed_at)
+  ON usnm_pages.pages TO boinc_claim;
 
 COMMIT;

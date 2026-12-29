@@ -42,13 +42,31 @@ BEGIN
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
 END $$;
+-- The claim steps change who holds a page, and nothing that the ledger decides.
 SET LOCAL ROLE boinc_claim;
+UPDATE usnm_pages.pages SET state = 'assigned', message = 'm', request = repeat('b', 64),
+  timeout_secs = 60, changed_at = now() WHERE state = 'waiting';
+UPDATE usnm_pages.pages SET state = 'waiting', plan = NULL, generation = NULL, job = NULL
+  WHERE state = 'assigned';
+UPDATE usnm_pages.pages SET state = 'failed', cause = 'permanent' WHERE state = 'waiting';
 DO $$
+DECLARE
+  refused text;
 BEGIN
-  BEGIN
-    PERFORM 1 FROM usnm_pages.pages;
-    RAISE EXCEPTION 'the claim can read the shadow table';
-  EXCEPTION WHEN insufficient_privilege THEN NULL;
-  END;
+  FOREACH refused IN ARRAY ARRAY[
+    'UPDATE usnm_pages.pages SET outcome = ''imported'', outcome_at = now()',
+    'UPDATE usnm_pages.pages SET queued_at = now()',
+    'DELETE FROM usnm_pages.pages',
+    'INSERT INTO usnm_pages.pages(page, state) VALUES (''q'', ''waiting'')',
+    'SELECT 1 FROM usnm_pages.ledger_applied',
+    'INSERT INTO usnm_pages.ledger_applied(file, rows) VALUES (''f'', 0)',
+    'SELECT 1 FROM usnm_pages.checks'
+  ] LOOP
+    BEGIN
+      EXECUTE refused;
+      RAISE EXCEPTION 'the claim may: %', refused;
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+  END LOOP;
 END $$;
 ROLLBACK;

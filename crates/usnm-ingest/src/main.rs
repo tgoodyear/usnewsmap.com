@@ -99,6 +99,10 @@ const EXIT_SIGTERM: u8 = 143;
 async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let telemetry = telemetry::init();
+    let queue = std::env::var("USNM_OCR_QUEUE_URL").ok();
+    if let Some(location) = usnm_ocr_local::page_mirror::target_from_env(queue.as_deref()) {
+        usnm_ocr_local::page_mirror::install(location);
+    }
     let result = if matches!(&cli.command, Command::JaOcrRun(_)) && !telemetry.is_on() {
         Err(anyhow::anyhow!(
             "Japanese OCR supervision requires usable APPLICATIONINSIGHTS_CONNECTION_STRING"

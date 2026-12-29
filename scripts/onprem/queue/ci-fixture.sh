@@ -6,7 +6,8 @@
 # with ../fetch/setup.sql applied and checked; the locations for its roles are left in
 # <workdir>/fetch-service.location, fetch-producer.location, dash-reader.location and
 # fetch-publisher.location. And the BOINC controller's job table, controller.sql, in usnm_queue;
-# its role's location is left in <workdir>/controller-service.location. And the page-text
+# its role's location is left in <workdir>/controller-service.location, and the claim steps'
+# role's in boinc-claim.location. And the page-text
 # database (#1907), usnm_page_text, with ../page-text/setup.sql applied and checked; its roles'
 # locations are left in <workdir>/page-text-loader.location and page-text-reader.location.
 #
@@ -48,7 +49,7 @@ openssl x509 -req -in "$C/client.csr" -CA "$C/ca.pem" -CAkey "$C/ca.key" -CAcrea
   -sha256 -extfile "$C/client.ext" -out "$WORK/client/client.crt" 2> /dev/null
 cp "$C/ca.pem" "$WORK/client/ca.pem"
 chmod 600 "$WORK/client/client.key"
-for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service page_text_loader page_text_reader; do
+for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service boinc_claim page_text_loader page_text_reader; do
   d=$WORK/$r
   mkdir -p "$d"
   openssl genrsa -out "$d/client.key" 2048 2> /dev/null
@@ -123,9 +124,10 @@ psql_admin -c 'CREATE DATABASE usnm_page_text'
 psql_admin -d usnm_page_text < "$here/../page-text/setup.sql" > /dev/null
 psql_admin -d usnm_page_text < "$here/../page-text/setup.sql" > /dev/null # safe to run again
 psql_admin -d usnm_page_text < "$here/../page-text/test_roles.sql" >&2
-for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service page_text_loader page_text_reader; do
+for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service boinc_claim page_text_loader page_text_reader; do
   db=usnm_fetch
   [ "$r" != controller_service ] || db=usnm_queue
+  [ "$r" != boinc_claim ] || db=usnm_queue
   [[ $r != page_text_* ]] || db=usnm_page_text
   printf 'postgres://localhost:%s/%s?user=%s&sslcert=%s&sslkey=%s&sslrootcert=%s\n' \
     "$PORT" "$db" "$r" "$WORK/$r/client.crt" "$WORK/$r/client.key" "$WORK/$r/ca.pem" \
