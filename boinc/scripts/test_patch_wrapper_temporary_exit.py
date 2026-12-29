@@ -99,8 +99,8 @@ class TemporaryExit(unittest.TestCase):
 
     def test_the_release_checks_look_for_what_the_patch_adds(self):
         for system in ("linux", "mac", "windows"):
-            mark = load(f"check-{system}-wrapper").PATCH_MARK.decode()
-            self.assertIn(f'"{mark}"', PATCH.patch_source(SOURCE))
+            mark = load(f"check-{system}-wrapper").PATCH_MARKS["patch-wrapper-temporary-exit.py"].decode()
+            self.assertIn(mark, PATCH.patch_source(SOURCE))
             self.assertNotIn(mark, SOURCE)
 
     @unittest.skipUnless(os.environ.get("BOINC_SOURCE_ROOT"), "needs the pinned BOINC source")
