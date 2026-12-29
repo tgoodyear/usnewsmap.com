@@ -73,7 +73,7 @@ Two more facts shaped the design. Quickwit 0.9.1's `remove_long` filter in our `
 
 - **Layout 4** (`text_layout: 4`, `TextLayout::SingleWithLongS`) is layout 3 with one more text, on the kind of page the rule was tested on: dated up to 1809, read by our own Tesseract with its English profile, detected as English. The corrected text goes last in `text_all`, after a gap, and is stored in `text_long_s`, not indexed. `text` is unchanged.
 - **It has to be asked for.** `--single-text-field` still means layout 3. Only `--long-s-search` with it builds layout 4, in a full rebuild, and a full rebuild without it goes back to layout 3. The API that knows layout 4 has to be serving before such a version is published.
-- **Hits say so.** `matched_in` has `long_s` in place of `loc` when the page's own text matches only corrected. The snippet shows the text as read.
+- **Hits say so.** `matched_in` has `long_s` in place of `loc` when the page's own text matches only corrected, and beside `loc` when a page found by a word from each of several texts needs a corrected one. The snippet shows the text as read.
 
 **Alternatives.**
 

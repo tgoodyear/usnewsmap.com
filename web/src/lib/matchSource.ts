@@ -58,16 +58,17 @@ export const LONG_S_BADGE = "Long s";
 
 /**
  * Why a page carries the long-s badge, or null when it doesn't: its own text
- * matches only with the f's our OCR read for a long s put right (#2400). The
+ * matches only with some f's taken as a misread long s (#2400). The API lists
+ * `long_s` only then, also beside `loc` when a word comes from each. The
  * snippet still shows the text as read, so the note says why it differs from
  * the search.
  */
 export function longSNote(h: Pick<HitItem, "matched_in">): string | null {
   const m = h.matched_in;
-  if (!m || !m.includes("long_s") || m.includes("loc")) return null;
+  if (!m?.includes("long_s")) return null;
   return (
-    "This page was printed with the long s (\u017f), which our OCR often reads as f. " +
-    "The search also reads such words with an s, by a dictionary rule that is sometimes wrong. " +
+    "Our OCR may have read a long s (\u017f) as f in a word that matches here. " +
+    "On early pages the search also tries such words with an s, by a dictionary rule that is sometimes wrong. " +
     "The text here is shown as our OCR read it. The page image at the Library of Congress shows what was printed."
   );
 }

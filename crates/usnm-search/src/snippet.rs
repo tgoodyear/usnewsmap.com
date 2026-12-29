@@ -8,7 +8,7 @@ use usnm_core::query::{Node, Term};
 use usnm_core::text::{fold, index_tokens, MAX_TOKEN_CHARS, REMOVE_LONG_BYTES, USNM_TEXT};
 use usnm_core::text_layout::TextLayout;
 
-use crate::memory::{as_analyzed, eval, term_matches, word_matches};
+use crate::memory::{as_analyzed, eval, eval_texts, term_matches, word_matches};
 use crate::{
     mark_html, SnippetLength, MATCHED_IN_LOC, MATCHED_IN_LONG_S, SNIPPETS_FROM_AMERICAN_STORIES,
     SNIPPETS_FROM_LOC_ORIGINAL,
@@ -343,7 +343,9 @@ pub fn page_snippets<'a>(
 /// misreads corrected (#2400), so a hit says when it rests on a correction.
 /// A page found only by taking a word from each
 /// of several texts (`a b` with `a` in one and `b` in the other) lists them
-/// all. Evaluated as the memory backend evaluates a query, so a page listed
+/// all, but [`MATCHED_IN_LONG_S`] only when the other texts together don't
+/// match without it. So a list with `long_s` always means that the page's own
+/// text needs a correction to match, also next to `loc`. Evaluated as the memory backend evaluates a query, so a page listed
 /// without `loc` is one a search of the page's own text alone doesn't find:
 /// the pages `/v1/aggregate` counts in `total.american_stories_only`, on a
 /// layout where that can be searched. Both backends use it. The texts are
@@ -381,9 +383,13 @@ pub fn matched_in<'a>(
             .map(|w| w.and_then(|w| single_keeps(w, layout)))
             .collect()
     };
+    let texts: Vec<(&'static str, Vec<Option<String>>)> = texts
+        .into_iter()
+        .map(|(source, t)| (source, read(t)))
+        .collect();
     let mut matching: Vec<&'static str> = texts
         .iter()
-        .filter(|(_, t)| eval(&query, &read(t)))
+        .filter(|(_, words)| eval(&query, words))
         .map(|(source, _)| *source)
         .collect();
     // The corrected words hold nearly all of the page's own: they say
@@ -391,11 +397,22 @@ pub fn matched_in<'a>(
     if matching.contains(&MATCHED_IN_LOC) {
         matching.retain(|source| *source != MATCHED_IN_LONG_S);
     }
-    if matching.is_empty() {
-        texts.into_iter().map(|(source, _)| source).collect()
-    } else {
-        matching
+    if !matching.is_empty() {
+        return matching;
     }
+    // A word from each of several texts: the corrected words are one of them
+    // only if the page isn't found without them.
+    let as_read: Vec<&[Option<String>]> = texts
+        .iter()
+        .filter(|(source, _)| *source != MATCHED_IN_LONG_S)
+        .map(|(_, words)| words.as_slice())
+        .collect();
+    let uncorrected = eval_texts(&query, &as_read);
+    texts
+        .iter()
+        .map(|(source, _)| *source)
+        .filter(|source| !uncorrected || *source != MATCHED_IN_LONG_S)
+        .collect()
 }
 
 /// Characters of a page's opening excerpt when it is listed without a
@@ -1108,10 +1125,24 @@ mod tests {
             m("madison", Some("Madison"), four),
             [MATCHED_IN_LONG_S, SNIPPETS_FROM_LOC_ORIGINAL]
         );
-        // One word from each: no text matches alone, so all are listed.
+        // One word from each, and one of them only corrected: all are listed.
         assert_eq!(
             m("madifon madison", None, four),
             [MATCHED_IN_LOC, MATCHED_IN_LONG_S]
+        );
+        assert_eq!(
+            m("madifon president", Some("Madison"), four),
+            [
+                MATCHED_IN_LOC,
+                MATCHED_IN_LONG_S,
+                SNIPPETS_FROM_LOC_ORIGINAL
+            ]
+        );
+        // One word from each, with no correction needed: LoC's original has
+        // the word our text has only corrected.
+        assert_eq!(
+            m("madifon madison", Some("Madison"), four),
+            [MATCHED_IN_LOC, SNIPPETS_FROM_LOC_ORIGINAL]
         );
         assert_eq!(
             m("madison", None, TextLayout::SingleWithLoc),
