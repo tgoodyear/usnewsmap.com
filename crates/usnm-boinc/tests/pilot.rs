@@ -1778,14 +1778,6 @@ async fn an_export_without_page_copies_builds_the_same_jobs_and_still_checks_eac
         assert!(dir.join("request.json").exists());
         assert!(!dir.join("page").exists());
     }
-    // The same pages exported with page copies: each waiting job gets its own scan.
-    let again = export(fx.options.clone()).await.unwrap();
-    assert_eq!(again, ids);
-    for id in &ids {
-        let record = usnm_boinc::load(&options.root, id).unwrap();
-        let page = std::fs::read(options.root.join("jobs").join(id).join("page")).unwrap();
-        assert_eq!(record.job.scan.sha256, boinc::sha256(&page));
-    }
 }
 
 #[tokio::test]

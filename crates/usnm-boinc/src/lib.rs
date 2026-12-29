@@ -954,7 +954,8 @@ pub struct ExportOptions {
     pub reread_pages: Option<(PathBuf, String)>,
     /// Leave each new job's scan out of its directory. Every scan is still read and checked
     /// against its sidecar. For a caller that submits from the scans themselves and would
-    /// delete the copies at once.
+    /// delete the copies at once. A later export of a waiting job without this flag doesn't add
+    /// the copy, as it never has where the caller deleted it.
     pub no_page_copy: bool,
 }
 /// The page keys of `ExportOptions::reread_pages` (#2122): one canonical page key a line, none
@@ -1525,14 +1526,6 @@ pub async fn export(
                     "the deadline retry of job {failed} with a {timeout_secs} s deadline builds job {}, which the plan journaled for an earlier message",
                     job.id
                 );
-            }
-            // An earlier export without page copies left the job no scan of its own.
-            if !opts.no_page_copy
-                && matches!(old.stage, Stage::Prepared | Stage::Reserved)
-                && !job_dir.join("page").try_exists()?
-                && scan_share::Reference::load(&job_dir)?.is_none_or(|r| r.refused.is_some())
-            {
-                atomic(&job_dir.join("page"), &scan)?;
             }
             old
         } else {
