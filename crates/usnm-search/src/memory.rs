@@ -434,12 +434,7 @@ impl SearchBackend for MemoryBackend {
         page: &HitsQuery,
     ) -> Result<HitsPage, SearchError> {
         let analyzed = as_analyzed(query);
-        // Quickwit scores the search only to sort by relevance (`_score`),
-        // and then finds the pages, and counts them, as it scores them.
-        let scoring = match page.sort {
-            HitSort::Relevant => Scoring::On,
-            HitSort::Oldest | HitSort::Newest => Scoring::Off,
-        };
+        let scoring = Scoring::of(page.sort);
         let mut docs: Vec<(usize, &PageDoc)> = self
             .matching(indexes, query, filters, scoring)?
             .filter(|d| page.place_id.as_ref().is_none_or(|p| &d.doc.place_id == p))
@@ -466,6 +461,7 @@ impl SearchBackend for MemoryBackend {
                     let own = OwnText {
                         text: &d.text,
                         long_s: d.text_long_s.as_deref(),
+                        scoring,
                     };
                     let (snippets, snippet_source) = match &d.printed {
                         Some(printed) => (

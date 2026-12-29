@@ -8,7 +8,7 @@ use usnm_core::query::{Node, Term};
 use usnm_core::text::{fold, index_tokens, MAX_TOKEN_CHARS, REMOVE_LONG_BYTES, USNM_TEXT};
 use usnm_core::text_layout::TextLayout;
 
-use crate::memory::{as_analyzed, eval, eval_texts, term_matches, word_matches};
+use crate::memory::{as_analyzed, eval, eval_scored, term_matches, word_matches, Scoring};
 use crate::{
     mark_html, SnippetLength, MATCHED_IN_LOC, MATCHED_IN_LONG_S, SNIPPETS_FROM_AMERICAN_STORIES,
     SNIPPETS_FROM_LOC_ORIGINAL,
@@ -28,11 +28,19 @@ pub const CONTEXT: usize = 80;
 pub struct OwnText<'a> {
     pub text: &'a str,
     pub long_s: Option<&'a str>,
+    /// How the search that found the page ran. It decides whether the page
+    /// is found without `long_s`: a NEAR search of three or more words
+    /// matches differently when the hits are sorted by relevance.
+    pub scoring: Scoring,
 }
 
 impl<'a> From<&'a str> for OwnText<'a> {
     fn from(text: &'a str) -> Self {
-        Self { text, long_s: None }
+        Self {
+            text,
+            long_s: None,
+            scoring: Scoring::Off,
+        }
     }
 }
 
@@ -70,7 +78,7 @@ impl<'a> OwnText<'a> {
             .map(|t| searched_words(t, layout))
             .collect();
             let as_read: Vec<&[Option<String>]> = as_read.iter().map(Vec::as_slice).collect();
-            !eval_texts(&as_analyzed(query), &as_read)
+            !eval_scored(&as_analyzed(query), &as_read, self.scoring)
         });
         Self { long_s, ..self }
     }
@@ -1067,6 +1075,7 @@ mod tests {
         OwnText {
             text: EARLY,
             long_s,
+            scoring: Scoring::Off,
         }
     }
 
@@ -1128,6 +1137,38 @@ mod tests {
             CONTEXT
         )
         .is_empty());
+    }
+
+    #[test]
+    fn long_s_words_decide_as_the_search_that_found_the_page_ran() {
+        // LoC's text has the three words near each other as counts and hits
+        // by date match them, but not as hits by relevance do (05 §5.6).
+        let q = parse(r#""madison spoke today"~2"#).unwrap();
+        let loc = Some("Madison x x spoke x x today");
+        let layout = TextLayout::SingleWithLongS;
+        let own = |scoring| OwnText {
+            text: "Madifon spoke today",
+            long_s: Some("Madison spoke today"),
+            scoring,
+        };
+        let hit = |scoring| {
+            let (snippets, _) = page_snippets(
+                own(scoring),
+                None,
+                loc,
+                &q,
+                true,
+                layout,
+                SnippetLength::Standard,
+            );
+            let matched = matched_in(own(scoring), None, loc, &q, layout);
+            (
+                snippets[0].contains("<mark>Madifon</mark>"),
+                matched.contains(&MATCHED_IN_LONG_S),
+            )
+        };
+        assert_eq!(hit(Scoring::On), (true, true));
+        assert_eq!(hit(Scoring::Off), (false, false));
     }
 
     #[test]
