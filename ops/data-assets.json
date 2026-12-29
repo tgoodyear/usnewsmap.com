@@ -17,6 +17,12 @@
     "sha256": "a5cbccdc1bcad45298e64a8fa832150ba4aaebff790e5116ee35065d88b429f6",
     "tag": "data-report-2026-11-cherokee-20261109-82de31f"
   },
+  "report-2026-11-fraktur-training": {
+    "asset": "report-2026-11-fraktur-training.tar.gz",
+    "members": "docs/reports/2026-11-fraktur-training/data and the source-rights notice",
+    "sha256": null,
+    "tag": null
+  },
   "report-2026-11-gpu-studies": {
     "asset": "report-2026-11-gpu-studies.tar.gz",
     "members": "docs/reports/2026-11-gpu-studies/data and the source-rights notice",
@@ -34,6 +40,12 @@
     "members": "docs/reports/2026-11-tesseract-5-5-4/data and the source-rights notice",
     "sha256": "3d5b71ab7e6a04342be47199faf25af108dbc9886828424f8dbd06db9d10a0bd",
     "tag": "data-report-2026-11-tesseract-5-5-4-20261122-e7ec5a3"
+  },
+  "report-2026-12-frontier-readers": {
+    "asset": "report-2026-12-frontier-readers.tar.gz",
+    "members": "docs/reports/2026-12-frontier-readers/data and the source-rights notice",
+    "sha256": null,
+    "tag": null
   },
   "report-data": {
     "asset": "report-data.tar.gz",
