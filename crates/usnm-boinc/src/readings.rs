@@ -54,6 +54,11 @@ pub struct ReadingsArgs {
     /// now lose their pages, so look at the counts before relying on the new table.
     #[arg(long)]
     pub from_scratch: bool,
+    /// Take no further export once this run has added this many attempts, so that the first load
+    /// is spread over several runs. Exports are taken whole, oldest first, and `waiting` in
+    /// `current.json` counts those left.
+    #[arg(long, conflicts_with = "from_scratch", value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_attempts: Option<u64>,
 }
 
 /// What one `db_purge` export held and what the table took from it.
@@ -88,6 +93,9 @@ pub struct Pointer {
     pub table: String,
     pub made_at: DateTime<Utc>,
     pub rows: u64,
+    /// Finished exports the table doesn't hold yet, because of `--max-attempts`.
+    #[serde(default)]
+    pub waiting: u64,
     /// By the number in the export's file names, the time `db_purge` opened it.
     pub exports: BTreeMap<u64, Export>,
 }
@@ -324,8 +332,15 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
             .with_context(|| format!("copying {}", p.table))?,
         None => BTreeSet::new(),
     };
+    let mut waiting = new.len() as u64;
+    let mut added = 0;
     for stamp in new {
+        if args.max_attempts.is_some_and(|most| added >= most) {
+            break;
+        }
         let export = take_export(args, stamp, &withhold, &mut seen, &mut writer)?;
+        added += export.kept.values().sum::<u64>();
+        waiting -= 1;
         exports.insert(stamp, export);
     }
     writer.close()?;
@@ -353,6 +368,7 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
         table: name,
         made_at: now,
         rows,
+        waiting,
         exports,
     };
     crate::atomic_with_permissions(
@@ -417,7 +433,7 @@ pub fn run(args: ReadingsArgs) -> anyhow::Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({ "table": p.table, "exports": p.exports.len(), "total": total })
+        serde_json::json!({ "table": p.table, "exports": p.exports.len(), "waiting": p.waiting, "total": total })
     );
     Ok(())
 }

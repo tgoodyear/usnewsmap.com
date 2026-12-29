@@ -109,6 +109,7 @@ impl Project {
             withhold: Vec::new(),
             keep: 7,
             from_scratch: false,
+            max_attempts: None,
         }
     }
 
@@ -262,6 +263,28 @@ fn only_new_exports_are_added_and_the_newest_waits_until_it_is_finished() {
     let rows = p.rows(&second);
     assert_eq!(rows[0]["doc"], "sn1_1900-01-02_ed-1_seq-1");
     assert_eq!(rows[2]["id"], 20);
+}
+
+#[test]
+fn a_limited_run_takes_whole_exports_and_the_next_goes_on() {
+    let p = Project::new();
+    let two = |id| [id, id + 1].map(|id| Try { id, unit: 1, ..OK });
+    for (stamp, id) in [(100, 10), (200, 20), (300, 30)] {
+        p.export(stamp, &[(1, BUNDLE)], &two(id), END);
+    }
+    let args = ReadingsArgs {
+        max_attempts: Some(3),
+        ..p.args()
+    };
+    let first = update(&args, at(0)).unwrap().unwrap();
+    assert_eq!(
+        first.exports.keys().copied().collect::<Vec<_>>(),
+        [100, 200]
+    );
+    assert_eq!(first.waiting, 1);
+    let second = update(&args, at(1)).unwrap().unwrap();
+    assert_eq!((second.exports.len(), second.waiting), (3, 0));
+    assert_eq!(update(&args, at(2)).unwrap(), None);
 }
 
 #[test]

@@ -23,11 +23,12 @@ A run reads only the exports the table doesn't hold yet. It passes over the newe
 
 If a source can't be read, a count differs, or an export that was already read has changed size, the run fails and `current.json` stays as it was.
 
-| Option              | Meaning                                                                                                                 |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `--withhold <file>` | Workunit names, one per line, that stay out of the table, for a study that must not be looked at yet. Can be repeated   |
-| `--keep <n>`        | Dated tables that stay, the new one included (7)                                                                        |
-| `--from-scratch`    | Reads every export again. Jobs whose page lists have gone since then lose their pages, so compare the counts afterwards |
+| Option               | Meaning                                                                                                                                                                                                                        |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--withhold <file>`  | Workunit names, one per line, that stay out of the table, for a study that must not be looked at yet. Can be repeated                                                                                                          |
+| `--keep <n>`         | Dated tables that stay, the new one included (7)                                                                                                                                                                               |
+| `--from-scratch`     | Reads every export again. Jobs whose page lists have gone since then lose their pages, so compare the counts afterwards                                                                                                        |
+| `--max-attempts <n>` | Takes no further export once the run has added this many attempts, to spread the first load over several runs. Exports are taken whole, oldest first; `waiting` in `current.json` counts those left. Not with `--from-scratch` |
 
 An export is read once, so `--withhold` must name a study's work before its export is read. To let withheld work in when the study closes, run with `--from-scratch` and without the option.
 
