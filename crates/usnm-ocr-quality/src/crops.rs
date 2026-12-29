@@ -11,7 +11,7 @@
 //! page, and `k` crops are taken round-robin over the strata, each
 //! stratum's candidates in a seeded shuffle.
 use serde::{Deserialize, Serialize};
-use usnm_alto::{Page, Rect};
+use usnm_alto::{Page, Rect, Word};
 
 pub const DEFAULT_K: usize = 12;
 pub const MIN_WORDS: usize = 4;
@@ -246,8 +246,22 @@ pub fn select_with(page: &Page, seed: u64, k: usize, rule: WidthRule) -> Vec<Cro
 /// median word height below the line's first word, then left to right
 /// (crops.py's `lines_in_box`).
 pub fn text_in_box(page: &Page, rect: [u32; 4]) -> String {
+    lines_in_box(page, rect)
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The words of [`text_in_box`] with their boxes, line by line.
+pub fn lines_in_box(page: &Page, rect: [u32; 4]) -> Vec<Vec<&Word>> {
     let [x0, y0, x1, y1] = rect.map(f64::from);
-    let mut ws: Vec<(f64, f64, f64, &str)> = page
+    let mut ws: Vec<(f64, f64, f64, &Word)> = page
         .blocks
         .iter()
         .filter(|b| b.kind.is_text())
@@ -256,18 +270,18 @@ pub fn text_in_box(page: &Page, rect: [u32; 4]) -> String {
         .filter(|w| !w.text.trim().is_empty())
         .map(|w| {
             let (cx, cy) = w.rect.centre();
-            (cx, cy, w.rect.height(), w.text.as_str())
+            (cx, cy, w.rect.height(), w)
         })
         .filter(|(cx, cy, _, _)| x0 <= *cx && *cx < x1 && y0 <= *cy && *cy < y1)
         .collect();
     if ws.is_empty() {
-        return String::new();
+        return Vec::new();
     }
     let mut heights: Vec<f64> = ws.iter().map(|w| w.2).collect();
     heights.sort_by(f64::total_cmp);
     let tol = heights[heights.len() / 2] / 2.0;
     ws.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
-    let mut lines: Vec<Vec<(f64, f64, f64, &str)>> = Vec::new();
+    let mut lines: Vec<Vec<(f64, f64, f64, &Word)>> = Vec::new();
     for w in ws {
         match lines.last_mut() {
             Some(line) if w.1 - line[0].1 <= tol => line.push(w),
@@ -278,10 +292,9 @@ pub fn text_in_box(page: &Page, rect: [u32; 4]) -> String {
         .into_iter()
         .map(|mut line| {
             line.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-            line.iter().map(|w| w.3).collect::<Vec<_>>().join(" ")
+            line.into_iter().map(|w| w.3).collect()
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 #[cfg(test)]
