@@ -293,7 +293,8 @@ pub async fn collect_group(
         }
     }
     // Freeing the whole history row by row takes seconds. A caller that ends here need not wait.
-    std::thread::spawn(move || drop(ledgers));
+    // Without a thread to spare it is freed here: `spawn` drops the closure when it fails.
+    let _ = std::thread::Builder::new().spawn(move || drop(ledgers));
     Ok(statuses)
 }
 
