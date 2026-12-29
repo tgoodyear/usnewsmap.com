@@ -1,0 +1,426 @@
+//! One table of every reading attempt, failures included (docs/boinc/server/readings-table.md).
+//!
+//! A row is one page of one attempt: what was read, with which reader, model and settings, how
+//! the attempt ended and why. The sources are the files `db_purge` writes when it removes
+//! finished work from the BOINC database, and the page lists that were sent with the jobs.
+//!
+//! [`update`] reads only the exports the table doesn't hold yet, writes a new dated table with
+//! the old rows and the new ones, reads it back and compares it with what the exports hold, and
+//! only then moves the pointer `current.json`. When anything is unreachable or a count differs,
+//! it fails and the pointer stays where it was.
+//!
+//! No text from a volunteer's computer is kept: a failure is one fixed word ([`purged::reason`]).
+use anyhow::{ensure, Context};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+pub mod lists;
+pub mod purged;
+pub mod table;
+
+use purged::{Attempt, Workunit};
+use table::Row;
+
+/// The pointer to the table in use.
+pub const CURRENT: &str = "current.json";
+/// Attempts written at a time.
+const CHUNK: usize = 2_000;
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReadingsArgs {
+    /// The project's `archives` directory, where `db_purge` writes. Only read.
+    #[arg(long)]
+    pub archives: PathBuf,
+    /// The project's download directory, for the jobs' page lists. Only read, and only by the
+    /// paths the workunits name: it is never listed.
+    #[arg(long)]
+    pub download: PathBuf,
+    /// Where the dated tables and `current.json` go.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// A file of workunit names, one per line, whose attempts stay out of the table, for a
+    /// study that must not be looked at yet. Repeatable.
+    #[arg(long = "withhold")]
+    pub withhold: Vec<PathBuf>,
+    /// Dated tables that stay, the new one included.
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+    pub keep: u32,
+    /// Ignore the table in use and read every export again. Jobs whose page lists are gone by
+    /// now lose their pages, so look at the counts before relying on the new table.
+    #[arg(long)]
+    pub from_scratch: bool,
+}
+
+/// What one `db_purge` export held and what the table took from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Export {
+    pub result_bytes: u64,
+    pub workunit_bytes: u64,
+    /// Every attempt in the export, by outcome.
+    pub attempts: BTreeMap<String, u64>,
+    /// The attempts in the table, by outcome.
+    pub kept: BTreeMap<String, u64>,
+    /// Attempts at work that reads no page (quality estimates, checks of a computer).
+    pub other_work: u64,
+    pub withheld: u64,
+    /// Attempts an earlier export already gave: `db_purge` stopped between writing and deleting.
+    pub repeated: u64,
+    /// Attempts whose workunit isn't in the export.
+    pub without_workunit: u64,
+    /// Records cut off at the end of the file.
+    pub cut_off: u64,
+    /// Kept attempts whose page list is gone: one row each, with no page.
+    pub list_gone: u64,
+    /// Kept attempts whose page list can't be understood: one row each, with no page.
+    pub list_unreadable: u64,
+    pub rows: u64,
+}
+
+/// `current.json`: the table in use and what it was made from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pointer {
+    /// The table's file name, beside the pointer.
+    pub table: String,
+    pub made_at: DateTime<Utc>,
+    pub rows: u64,
+    /// By the number in the export's file names, the time `db_purge` opened it.
+    pub exports: BTreeMap<u64, Export>,
+}
+
+fn add(into: &mut BTreeMap<String, u64>, from: &BTreeMap<String, u64>) {
+    for (k, n) in from {
+        *into.entry(k.clone()).or_default() += n;
+    }
+}
+
+/// The exports in `dir`, oldest first, without the newest while `db_purge` may still write it.
+fn finished_exports(dir: &Path) -> anyhow::Result<Vec<u64>> {
+    let mut stamps = BTreeSet::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if let Some(rest) = name.strip_prefix("result_archive_") {
+            let stamp = rest.strip_suffix(".xml").and_then(|s| s.parse().ok());
+            // A compressed export, say, must not be passed over in silence.
+            stamps.insert(stamp.with_context(|| format!("unexpected export name {name}"))?);
+        }
+    }
+    ensure!(!stamps.is_empty(), "no exports in {}", dir.display());
+    let mut stamps: Vec<u64> = stamps.into_iter().collect();
+    let newest = *stamps.last().expect("not empty");
+    // A finished export normally ends in `</archive>`. An older one without it was left behind
+    // when `db_purge` was stopped, and nothing writes to it any more.
+    if !purged::is_closed(&result_file(dir, newest))?
+        || !purged::is_closed(&workunit_file(dir, newest))?
+    {
+        stamps.pop();
+    }
+    Ok(stamps)
+}
+
+fn result_file(dir: &Path, stamp: u64) -> PathBuf {
+    dir.join(format!("result_archive_{stamp}.xml"))
+}
+
+fn workunit_file(dir: &Path, stamp: u64) -> PathBuf {
+    dir.join(format!("wu_archive_{stamp}.xml"))
+}
+
+fn sizes(dir: &Path, stamp: u64) -> anyhow::Result<(u64, u64)> {
+    let len = |p: PathBuf| -> anyhow::Result<u64> {
+        Ok(std::fs::metadata(&p)
+            .with_context(|| format!("reading {}", p.display()))?
+            .len())
+    };
+    Ok((
+        len(result_file(dir, stamp))?,
+        len(workunit_file(dir, stamp))?,
+    ))
+}
+
+/// The pointer in `out`, or none before the first run.
+pub fn pointer(out: &Path) -> anyhow::Result<Option<Pointer>> {
+    let path = out.join(CURRENT);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
+                format!("{} is not a pointer", path.display())
+            })?))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn withheld_names(files: &[PathBuf]) -> anyhow::Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for path in files {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let before = names.len();
+        names.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned),
+        );
+        // An empty list would let a closed study into the table.
+        ensure!(names.len() > before, "{} names nothing new", path.display());
+    }
+    Ok(names)
+}
+
+/// One attempt's rows: one per page, or a single one with no page when the list can't be had.
+fn rows_of(
+    stamp: u64,
+    attempt: &Attempt,
+    unit: &Workunit,
+    list: &str,
+    download: &Path,
+    export: &mut Export,
+) -> anyhow::Result<Vec<Row>> {
+    let pages = match lists::load(download, list)? {
+        lists::List::Pages(pages) => pages,
+        lists::List::Gone => {
+            export.list_gone += 1;
+            Vec::new()
+        }
+        lists::List::Unreadable => {
+            export.list_unreadable += 1;
+            Vec::new()
+        }
+    };
+    let count = (!pages.is_empty()).then_some(pages.len() as i64);
+    let row = |page: Option<lists::Page>| Row {
+        export: stamp as i64,
+        workunit: unit.name.clone(),
+        accepted: unit.canonical == Some(attempt.id),
+        pages_in_job: count,
+        attempt: attempt.clone(),
+        page,
+    };
+    Ok(if pages.is_empty() {
+        vec![row(None)]
+    } else {
+        pages.into_iter().map(|p| row(Some(p))).collect()
+    })
+}
+
+/// Reads one export into `writer`.
+fn take_export(
+    args: &ReadingsArgs,
+    stamp: u64,
+    withhold: &BTreeSet<String>,
+    seen: &mut BTreeSet<i64>,
+    writer: &mut table::Writer,
+) -> anyhow::Result<Export> {
+    let (result_bytes, workunit_bytes) = sizes(&args.archives, stamp)?;
+    let mut export = Export {
+        result_bytes,
+        workunit_bytes,
+        ..Export::default()
+    };
+    let mut units: BTreeMap<i64, Workunit> = BTreeMap::new();
+    let path = workunit_file(&args.archives, stamp);
+    export.cut_off += purged::workunits(File::open(&path)?, |unit| {
+        units.insert(unit.id, unit);
+        Ok(())
+    })
+    .with_context(|| format!("reading {}", path.display()))?;
+
+    let mut rows: Vec<Row> = Vec::new();
+    let path = result_file(&args.archives, stamp);
+    let read = purged::attempts(File::open(&path)?, |attempt| {
+        let outcome = attempt.outcome.to_owned();
+        *export.attempts.entry(outcome.clone()).or_default() += 1;
+        let Some(unit) = units.get(&attempt.workunit) else {
+            export.without_workunit += 1;
+            return Ok(());
+        };
+        if withhold.contains(&unit.name) {
+            export.withheld += 1;
+            return Ok(());
+        }
+        let Some(list) = &unit.list else {
+            export.other_work += 1;
+            return Ok(());
+        };
+        if !seen.insert(attempt.id) {
+            export.repeated += 1;
+            return Ok(());
+        }
+        let new = rows_of(stamp, &attempt, unit, list, &args.download, &mut export)?;
+        *export.kept.entry(outcome).or_default() += 1;
+        export.rows += new.len() as u64;
+        rows.extend(new);
+        if rows.len() >= CHUNK {
+            writer.write(&rows)?;
+            rows.clear();
+        }
+        Ok(())
+    })
+    .with_context(|| format!("reading {}", path.display()))?;
+    writer.write(&rows)?;
+    export.cut_off += read.cut_off;
+    ensure!(
+        read.source == export.attempts,
+        "{}: the file holds {:?}, {:?} were read",
+        path.display(),
+        read.source,
+        export.attempts
+    );
+    ensure!(
+        sizes(&args.archives, stamp)? == (result_bytes, workunit_bytes),
+        "export {stamp} changed while it was read"
+    );
+    Ok(export)
+}
+
+/// Adds the exports the table lacks. Returns the new pointer, or none when there was nothing
+/// to add and nothing was written.
+pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<Pointer>> {
+    ensure!(
+        std::fs::metadata(&args.download)
+            .with_context(|| format!("reading {}", args.download.display()))?
+            .is_dir(),
+        "{} is not a directory",
+        args.download.display()
+    );
+    let withhold = withheld_names(&args.withhold)?;
+    let _lock = crate::Lock::take(&args.out)?;
+    let old = if args.from_scratch {
+        None
+    } else {
+        pointer(&args.out)?
+    };
+    let mut exports = old.as_ref().map(|p| p.exports.clone()).unwrap_or_default();
+    let mut new = Vec::new();
+    for stamp in finished_exports(&args.archives)? {
+        match exports.get(&stamp) {
+            None => new.push(stamp),
+            Some(e) => ensure!(
+                sizes(&args.archives, stamp)? == (e.result_bytes, e.workunit_bytes),
+                "export {stamp} changed after it was read"
+            ),
+        }
+    }
+    if new.is_empty() {
+        return Ok(None);
+    }
+
+    let name = format!("readings-{}.parquet", now.format("%Y%m%dT%H%M%SZ"));
+    let path = args.out.join(&name);
+    ensure!(!path.exists(), "{} exists", path.display());
+    let temporary = tempfile::NamedTempFile::new_in(&args.out)?;
+    let mut writer = table::Writer::new(temporary.reopen()?)?;
+    let mut seen = match &old {
+        Some(p) => writer
+            .copy(&args.out.join(&p.table))
+            .with_context(|| format!("copying {}", p.table))?,
+        None => BTreeSet::new(),
+    };
+    for stamp in new {
+        let export = take_export(args, stamp, &withhold, &mut seen, &mut writer)?;
+        exports.insert(stamp, export);
+    }
+    writer.close()?;
+
+    // The table is read back and held against the exports before anything points at it.
+    let mut want = BTreeMap::new();
+    let mut rows = 0;
+    for e in exports.values() {
+        add(&mut want, &e.kept);
+        rows += e.rows;
+    }
+    let got = table::count(temporary.path())?;
+    ensure!(
+        got.attempts == want && got.rows == rows,
+        "the new table holds {} rows and {:?}, the exports gave {rows} rows and {want:?}",
+        got.rows,
+        got.attempts
+    );
+    if let Some(p) = readable() {
+        temporary.as_file().set_permissions(p)?;
+    }
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(&path).map_err(|e| e.error)?;
+    let pointer = Pointer {
+        table: name,
+        made_at: now,
+        rows,
+        exports,
+    };
+    crate::atomic_with_permissions(
+        &args.out.join(CURRENT),
+        &serde_json::to_vec_pretty(&pointer)?,
+        readable(),
+    )?;
+    prune(&args.out, args.keep as usize, &pointer.table)?;
+    Ok(Some(pointer))
+}
+
+/// The table and its pointer are for others to read.
+fn readable() -> Option<std::fs::Permissions> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(std::fs::Permissions::from_mode(0o644))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// Removes the oldest dated tables beyond `keep`, never the one in use.
+fn prune(out: &Path, keep: usize, current: &str) -> anyhow::Result<()> {
+    let mut tables: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(out)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let dated = name
+            .strip_prefix("readings-")
+            .and_then(|n| n.strip_suffix(".parquet"))
+            .is_some_and(|n| chrono::NaiveDateTime::parse_from_str(n, "%Y%m%dT%H%M%SZ").is_ok());
+        if dated && name != current {
+            tables.push(name);
+        }
+    }
+    tables.sort_unstable();
+    for name in tables.iter().rev().skip(keep.saturating_sub(1)) {
+        std::fs::remove_file(out.join(name))?;
+    }
+    Ok(())
+}
+
+pub fn run(args: ReadingsArgs) -> anyhow::Result<()> {
+    let Some(p) = update(&args, Utc::now())? else {
+        println!("no new exports");
+        return Ok(());
+    };
+    let mut total = Export::default();
+    for e in p.exports.values() {
+        add(&mut total.attempts, &e.attempts);
+        add(&mut total.kept, &e.kept);
+        total.other_work += e.other_work;
+        total.withheld += e.withheld;
+        total.repeated += e.repeated;
+        total.without_workunit += e.without_workunit;
+        total.cut_off += e.cut_off;
+        total.list_gone += e.list_gone;
+        total.list_unreadable += e.list_unreadable;
+        total.rows += e.rows;
+        total.result_bytes += e.result_bytes;
+        total.workunit_bytes += e.workunit_bytes;
+    }
+    println!(
+        "{}",
+        serde_json::json!({ "table": p.table, "exports": p.exports.len(), "total": total })
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

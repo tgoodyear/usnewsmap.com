@@ -1,0 +1,309 @@
+//! Reading the XML `db_purge` writes: `result_archive_<time>.xml` and `wu_archive_<time>.xml`.
+//!
+//! The files are read line by line and not as XML: a stopped `db_purge` leaves one without its
+//! end, and a result holds what a volunteer's computer sent, which need not be well formed.
+//! Every column is on a line of its own at two spaces, `  <name>value</name>`. The columns that
+//! hold documents are passed over, all but the job's file names and, for a failed attempt, its
+//! log.
+use anyhow::{ensure, Context};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::Path,
+};
+
+/// One attempt at a job (a BOINC result).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Attempt {
+    pub id: i64,
+    pub workunit: i64,
+    pub app: Option<i64>,
+    pub app_version: Option<i64>,
+    pub host: Option<i64>,
+    pub outcome: &'static str,
+    /// Why it failed; none for an attempt that didn't.
+    pub reason: Option<&'static str>,
+    pub exit_status: Option<i64>,
+    pub validate_state: Option<i64>,
+    pub sent: Option<i64>,
+    pub received: Option<i64>,
+    /// CPU time of the whole job, which may hold many pages.
+    pub cpu_seconds: Option<f64>,
+}
+
+/// One job (a BOINC workunit).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Workunit {
+    pub id: i64,
+    pub name: String,
+    /// The attempt BOINC accepted.
+    pub canonical: Option<i64>,
+    /// The job's page list below the download directory, when it reads pages.
+    pub list: Option<String>,
+}
+
+/// How a pass over a result export went.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pass {
+    /// Attempts by outcome, counted from the lines themselves and not from the records.
+    pub source: BTreeMap<String, u64>,
+    pub cut_off: u64,
+}
+
+/// Whether the file ends as `db_purge` ends one.
+pub fn is_closed(path: &Path) -> anyhow::Result<bool> {
+    let mut f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(64)))?;
+    let mut end = Vec::new();
+    f.read_to_end(&mut end)?;
+    Ok(end.trim_ascii_end().ends_with(b"</archive>"))
+}
+
+/// BOINC's `result.outcome`.
+fn outcome(code: Option<&str>) -> &'static str {
+    match code {
+        Some("0") => "init",
+        Some("1") => "ok",
+        Some("2") => "could_not_send",
+        Some("3") => "client_error",
+        Some("4") => "no_reply",
+        Some("5") => "not_needed",
+        Some("6") => "invalid",
+        Some("7") => "client_detached",
+        _ => "other",
+    }
+}
+
+/// Why an attempt failed, as one fixed word, from its exit status and then its log. The log is
+/// text from a volunteer's computer, so nothing of it is kept.
+pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'static str> {
+    match outcome {
+        "invalid" => return Some("invalid"),
+        "no_reply" => return Some("no_reply"),
+        "client_error" => {}
+        _ => return None,
+    }
+    match exit_status {
+        Some(-186) => return Some("download"),
+        Some(-185) => return Some("start"),
+        Some(-177) => return Some("resource_limit"),
+        Some(-226) => return Some("too_many_exits"),
+        Some(197) => return Some("timed_out"),
+        Some(200) => return Some("not_started_in_time"),
+        Some(202) => return Some("project_abort"),
+        Some(203) => return Some("user_abort"),
+        _ => {}
+    }
+    // The first that matches counts: a cause comes before what it brings about.
+    const SAID: [(&str, &[&str]); 11] = [
+        (
+            "timed_out",
+            &[
+                "tesseract took over ",
+                "exceeded elapsed time limit",
+                "deadline exceeded",
+            ],
+        ),
+        ("bad_scan", &["source_truncated", "cut short"]),
+        ("killed", &["sigkill"]),
+        ("reader_crash", &["sigsegv", "sigabrt", "sigfpe"]),
+        ("gpu_lost", &["errordevicelost", "vk::queue::submit"]),
+        (
+            "gpu_not_found",
+            &["amd identity refusal", "device probe timed out"],
+        ),
+        (
+            "model_start",
+            &[
+                "llama-server start failed",
+                "exiting due to model loading error",
+            ],
+        ),
+        ("token_limit", &["token_limit_reached"]),
+        ("chat_failed", &["chat completion failed"]),
+        (
+            "container_start",
+            &[
+                "container state improper",
+                "can only kill running containers",
+            ],
+        ),
+        (
+            "reader_failure",
+            &["usnm_qwen_failure", "== unit error", "the unit failed"],
+        ),
+    ];
+    let log = log.to_lowercase();
+    Some(
+        SAID.iter()
+            .find(|(_, signs)| signs.iter().any(|s| log.contains(s)))
+            .map_or("unknown", |(word, _)| *word),
+    )
+}
+
+/// `  <name>value</name>`: a column on one line.
+fn column(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("  <")?;
+    let (name, rest) = rest.split_once('>')?;
+    let value = rest.trim_end().strip_suffix('>')?;
+    let value = value.strip_suffix(name)?.strip_suffix("</")?;
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .then_some((name, value))
+}
+
+/// The columns that hold a document, over many lines.
+const DOCUMENTS: [&str; 4] = ["xml_doc", "xml_doc_in", "xml_doc_out", "stderr_out"];
+
+/// One record: its columns, and the documents asked for.
+#[derive(Default)]
+struct Record {
+    columns: BTreeMap<String, String>,
+    document: String,
+}
+
+impl Record {
+    fn text(&self, name: &str) -> Option<&str> {
+        self.columns.get(name).map(String::as_str)
+    }
+    fn int(&self, name: &str) -> Option<i64> {
+        self.text(name)?.parse().ok()
+    }
+}
+
+/// Reads `<tag>` … `</tag>` records and gives each to `each`, with the text of the document
+/// column `wanted`. `line` sees every line of the file first. Returns the records cut off.
+fn records(
+    from: impl Read,
+    tag: &str,
+    wanted: &str,
+    mut line_seen: impl FnMut(&str),
+    mut each: impl FnMut(Record) -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    let (begin, end) = (format!("<{tag}>"), format!("</{tag}>"));
+    let mut from = BufReader::with_capacity(1 << 20, from);
+    let (mut bytes, mut record, mut inside, mut cut_off) =
+        (Vec::new(), None::<Record>, None::<&str>, 0);
+    loop {
+        bytes.clear();
+        if from.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&bytes);
+        line_seen(&line);
+        let bare = line.trim();
+        if bare == begin {
+            cut_off += u64::from(record.is_some());
+            (record, inside) = (Some(Record::default()), None);
+            continue;
+        }
+        let Some(r) = record.as_mut() else { continue };
+        if inside.is_none() {
+            if bare == end {
+                each(record.take().expect("a record is open"))?;
+                continue;
+            }
+            inside = DOCUMENTS.into_iter().find(|d| {
+                line.strip_prefix("  <")
+                    .and_then(|l| l.strip_prefix(d))
+                    .is_some_and(|l| l.starts_with('>'))
+            });
+        }
+        match inside {
+            Some(name) => {
+                if name == wanted {
+                    r.document.push_str(&line);
+                }
+                if line.trim_end().ends_with(&format!("</{name}>")) {
+                    inside = None;
+                }
+            }
+            None => {
+                if let Some((name, value)) = column(&line) {
+                    r.columns
+                        .entry(name.to_owned())
+                        .or_insert_with(|| value.to_owned());
+                }
+            }
+        }
+    }
+    Ok(cut_off + u64::from(record.is_some()))
+}
+
+/// Every attempt in a result export.
+pub fn attempts(
+    from: impl Read,
+    mut each: impl FnMut(Attempt) -> anyhow::Result<()>,
+) -> anyhow::Result<Pass> {
+    let mut source: BTreeMap<String, u64> = BTreeMap::new();
+    let mut last: Option<&'static str> = None;
+    let cut_off = records(
+        from,
+        "result_archive",
+        "stderr_out",
+        |line| {
+            // The same count from the bare lines, as a check on the records.
+            if let Some(("outcome", code)) = column(line) {
+                last = Some(outcome(Some(code)));
+            } else if line.trim_end() == "</result_archive>" {
+                *source
+                    .entry(last.take().unwrap_or("other").to_owned())
+                    .or_default() += 1;
+            }
+        },
+        |r| {
+            let outcome = outcome(r.text("outcome"));
+            let exit_status = r.int("exit_status");
+            each(Attempt {
+                id: r.int("id").context("a result without an id")?,
+                workunit: r.int("workunitid").context("a result without its unit")?,
+                app: r.int("appid"),
+                app_version: r.int("app_version_num"),
+                host: r.int("hostid").filter(|h| *h > 0),
+                outcome,
+                reason: reason(outcome, exit_status, &r.document),
+                exit_status,
+                validate_state: r.int("validate_state"),
+                sent: r.int("sent_time").filter(|t| *t > 0),
+                received: r.int("received_time").filter(|t| *t > 0),
+                cpu_seconds: r.text("cpu_time").and_then(|t| t.parse().ok()),
+            })
+        },
+    )?;
+    Ok(Pass { source, cut_off })
+}
+
+/// Every job in a workunit export. Returns the records cut off.
+pub fn workunits(
+    from: impl Read,
+    mut each: impl FnMut(Workunit) -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    records(
+        from,
+        "workunit_archive",
+        "xml_doc",
+        |_| {},
+        |r| {
+            let mut lists: Vec<&str> = r
+                .document
+                .split("usnmocr_download/")
+                .skip(1)
+                .filter_map(|rest| rest.split(['<', '\n', ' ']).next())
+                .filter(|path| super::lists::Kind::of(path).is_some())
+                .collect();
+            lists.sort_unstable();
+            lists.dedup();
+            let id = r.int("id").context("a workunit without an id")?;
+            ensure!(lists.len() <= 1, "workunit {id} names several page lists");
+            each(Workunit {
+                id,
+                name: r
+                    .text("name")
+                    .context("a workunit without a name")?
+                    .to_owned(),
+                canonical: r.int("canonical_resultid").filter(|c| *c > 0),
+                list: lists.first().map(|&l| l.to_owned()),
+            })
+        },
+    )
+}
