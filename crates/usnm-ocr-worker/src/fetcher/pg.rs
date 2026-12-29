@@ -569,12 +569,13 @@ mod tests {
 
     #[test]
     fn an_addition_the_thread_has_started_is_waited_for() {
-        let (ledger, inbox) = ledger(Duration::from_millis(50));
+        // Long enough for the thread to start on a busy machine.
+        let (ledger, inbox) = ledger(Duration::from_secs(2));
         let thread = std::thread::spawn(move || {
             let ask = inbox.recv().unwrap();
             assert!(ask.start());
             // Slower than the caller's wait: the caller must not report a failure and add again.
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(2_500));
             ask.reply.send(Ok(ask.add + 100)).unwrap();
         });
         assert_eq!(ledger.add("2026-12-03", 7).unwrap(), 107);
