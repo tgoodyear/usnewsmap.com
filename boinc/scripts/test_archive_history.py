@@ -4416,6 +4416,57 @@ class LockWaitTests(unittest.TestCase):
                 self.assertEqual(set(tries), {gate, busy})
                 self.assertEqual([(event["phase"], event["lock"]) for event in self.lock_events()], phases)
 
+    def gate_spells(self, wait_secs, patience):
+        """Waits for a hand-off lock that stays held: how often the gate was taken, and for how long
+        the last time."""
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        held = self.hold(lock)
+        self.addCleanup(held.close)
+        with mock.patch.multiple(archive, GATE_RETRY_SECS=0.02, GATE_HOLD_SECS=0.1, GATE_OPEN_SECS=0.1,
+                                 GATE_PATIENCE_SECS=patience), \
+                self.assertRaisesRegex(archive.Refused, "handoff.lock is locked"):
+            with archive.flocked([lock], wait_secs=wait_secs, gated=True):
+                self.fail("took a held lock")
+        events = [event for event in self.lock_events() if event["lock"] == lock.name + ".gate"]
+        return [event["phase"] for event in events].count("acquired"), events[-1]
+
+    def test_the_gate_is_opened_now_and_then_during_a_long_wait(self):
+        # A shared step gets in while a long one keeps the exclusive taker waiting.
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        gate = lock.with_name(lock.name + ".gate")
+        long_step = open(lock, "a")
+        fcntl.flock(long_step, fcntl.LOCK_SH)
+        got_in = []
+
+        def shared():
+            time.sleep(0.05)  # the exclusive taker is at the gate by now
+            with open(gate, "a") as turnstile, open(lock, "a") as handle:
+                fcntl.flock(turnstile, fcntl.LOCK_EX)
+                fcntl.flock(handle, fcntl.LOCK_SH)
+                got_in.append(time.monotonic())
+            long_step.close()
+
+        thread = threading.Thread(target=shared)
+        with mock.patch.multiple(archive, GATE_RETRY_SECS=0.02, GATE_HOLD_SECS=0.2, GATE_OPEN_SECS=0.2):
+            thread.start()
+            try:
+                with archive.flocked([lock], wait_secs=5, gated=True):
+                    taken = time.monotonic()
+            finally:
+                thread.join()
+        self.assertEqual(len(got_in), 1)
+        self.assertLess(got_in[0], taken)
+
+    def test_the_gate_is_kept_once_patience_runs_out(self):
+        spells, last = self.gate_spells(wait_secs=1.5, patience=0.3)
+        self.assertGreaterEqual(spells, 2)
+        self.assertLessEqual(spells, 3)
+        self.assertGreater(last["secs"], 0.8)
+
+    def test_patience_is_half_of_a_short_wait(self):
+        _, last = self.gate_spells(wait_secs=1.2, patience=600)
+        self.assertGreater(last["secs"], 0.4)
+
     def test_a_held_gate_is_waited_for_within_the_deadline(self):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
         held = self.hold(lock.with_name(lock.name + ".gate"))
