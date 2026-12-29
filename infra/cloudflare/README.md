@@ -17,8 +17,8 @@ The Workers, and the routes, custom domains, observability and route failure mod
 with `wrangler` and the deploy scripts (`edge/*/`). `edge-drift` still checks those against
 `edge/fallback-worker/zone-expected.json`. The BOINC mail Worker and its sending domain have their own
 Terraform, in [`edge/boinc-mail`](../../edge/boinc-mail/README.md), applied by an operator. `southernblackout.usnewsmap.com` belongs to the
-great-southern-blackout repository's Terraform, and `nativeground.usnewsmap.com` to the native-ground
-repository's.
+great-southern-blackout repository's Terraform, and `nativeground.usnewsmap.com` and its preview,
+`nativeground-preview.usnewsmap.com`, to the native-ground repository's.
 
 Tunnels aren't here. The ingress of all three (`usnm-serving`, `usnm-boinc`, `usnm-ocrdash`) is in the private home-infra repository
 (`scripts/lab/apply-tunnel-ingress.sh`), applied by an operator with the home-address-only token, so this
