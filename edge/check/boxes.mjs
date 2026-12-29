@@ -39,7 +39,8 @@ const median = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 
 // one box from each person, and every pair in it overlaps by BOXES_IOU or more. A group more than half of the people drew is an
 // agreed word, whose box is the median of each edge. `share` is 1 when everyone drew the same words: the boxes that belong to agreed
 // words, over all boxes drawn plus every agreed word someone left out. A missed word counts against it like a box nobody else drew.
-// The order of the people changes nothing: ties are broken by the boxes themselves.
+// Two agreed words can't mark the same print: when several people box a word twice, the group with most people stands, and the boxes
+// of the other count as boxes that match nothing. The order of the people changes nothing: ties are broken by the boxes themselves.
 export function consensus(drawings) {
   const all = drawings.flatMap((d, who) => d.map((box) => ({ who, box })));
   const key = (b) => b.box.join();
@@ -58,9 +59,12 @@ export function consensus(drawings) {
     const joined = [...g, ...h];
     for (const x of joined) group.set(x, joined);
   }
-  const words = [...new Set(group.values())].filter((g) => g.length * 2 > drawings.length)
+  const agreed = [...new Set(group.values())].filter((g) => g.length * 2 > drawings.length)
     .map((g) => ({ box: [0, 1, 2, 3].map((k) => round(median(g.map((x) => x.box[k])))), people: g.length }))
-    .sort((p, q) => p.box[0] - q.box[0] || p.box[1] - q.box[1]);
+    .sort((p, q) => q.people - p.people || p.box[0] - q.box[0] || p.box[1] - q.box[1] || p.box[2] - q.box[2] || p.box[3] - q.box[3]);
+  const words = [];
+  for (const w of agreed) if (words.every((v) => iou(v.box, w.box) < BOXES_IOU)) words.push(w);
+  words.sort((p, q) => p.box[0] - q.box[0] || p.box[1] - q.box[1]);
   const missed = words.reduce((n, w) => n + drawings.length - w.people, 0);
   const share = all.length ? words.reduce((n, w) => n + w.people, 0) / (all.length + missed) : 0;
   return { words, share };

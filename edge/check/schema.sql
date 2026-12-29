@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE TABLE IF NOT EXISTS box_answers (
   task_id TEXT NOT NULL,
   contributor TEXT NOT NULL,      -- the same session id as answers.contributor; the answer itself is choice 'a' there
-  boxes TEXT NOT NULL,            -- JSON: [[x0, y0, x1, y1], ...], fractions of the picture, as drawn
+  boxes TEXT NOT NULL,            -- JSON: [[x0, y0, x1, y1], ...], fractions of the picture, rounded to 5 decimals, in reading order
   at INTEGER NOT NULL,            -- unix milliseconds, equal to answers.at
   PRIMARY KEY (task_id, contributor)
 );

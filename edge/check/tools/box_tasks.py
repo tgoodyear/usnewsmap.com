@@ -2,7 +2,8 @@
 """Word box tasks (README.md, "Word boxes"): half a printed line for people to draw a box round each word.
 
 Input, --regions: JSON lines {"region_id", "page_id", "image_path", "source"?, "label"?}, one picture of a block of print each,
-image_path relative to --root. Output, the layout load.sh takes: clips/<lang>/<set>/*.jpg, tasks.jsonl, language.json, report.json.
+image_path relative to --root. A region_id names one picture in the whole file: a repeated one is refused, because task and clip
+names come from it. Output, the layout load.sh takes: clips/<lang>/<set>/*.jpg, tasks.jsonl, language.json, report.json.
 
 Lines are found from ink alone. No reader's lines or boxes are used, so the strips favour none of the readers they will test.
 Everything random comes from sha256 of --seed and the ids, so the same input gives the same tasks. Needs numpy and Pillow.
@@ -72,7 +73,8 @@ def text_lines(mask):
 
 
 def strip(mask, y0, y1, right):
-    """(x0, x1) of half of a line: from its ink's end to the widest gap near the middle. None when there is no such gap."""
+    """(x0, x1, least, most) of half of a line: from its ink's end to the middle of the widest gap near the line's centre, and how far
+    the strip may reach without touching the word across that gap. None when there is no such gap."""
     h = y1 - y0
     # a column with next to no ink is blank: specks don't close a gap
     cols = mask[y0:y1].sum(axis=0) > max(1, 0.05 * h)
@@ -96,7 +98,7 @@ def strip(mask, y0, y1, right):
         return None
     wide, a, b = max(gaps)
     mid = (a + b) // 2
-    got = (mid, x1) if right else (x0, mid)
+    got = (mid, x1, a, W) if right else (x0, mid, 0, b)
     return got if wide >= GAP * h and got[1] - got[0] >= MIN_W * h else None
 
 
@@ -117,7 +119,7 @@ def strips(grey, seed, region, most):
         if not x:
             continue
         h = y1 - y0
-        focus = (max(0, int(x[0] - 0.15 * h)), max(0, int(y0 - PAD * h)), min(W, int(x[1] + 0.15 * h) + 1), min(H, int(y1 + PAD * h) + 1))
+        focus = (max(x[2], int(x[0] - 0.15 * h)), max(0, int(y0 - PAD * h)), min(x[3], int(x[1] + 0.15 * h) + 1), min(H, int(y1 + PAD * h) + 1))
         crop = (max(0, int(focus[0] - SIDE * h)), max(0, int(focus[1] - ABOVE * h)), min(W, int(focus[2] + SIDE * h)), min(H, int(focus[3] + ABOVE * h)))
         used.append((y0, y1))
         out.append((focus, crop))
@@ -141,9 +143,12 @@ def main(argv=None):
         raise SystemExit(f"--set {a.set}: letters, digits, . _ - only")
     import numpy as np
     from PIL import Image
-    by_page = {}
+    by_page, seen = {}, set()
     with open(a.regions, encoding="utf-8") as f:
         for row in map(json.loads, f):
+            if row["region_id"] in seen:
+                raise SystemExit(f"region_id {row['region_id']} is there twice")
+            seen.add(row["region_id"])
             by_page.setdefault(row["page_id"], []).append(row)
     report = {"pages_tried": 0, "pages": 0, "tasks": 0, "no_picture": [], "no_strip": []}
     clips = os.path.join(a.out_dir, "clips")

@@ -1,10 +1,13 @@
 // The drawing surface of a word box task (README.md, "Word boxes"): a picture with one strip left bright, on which the volunteer
 // draws a box round each word by mouse, finger, pen or keyboard. Boxes are fractions of the picture and stay as drawn: nothing here
 // snaps or suggests, because a suggestion would carry a machine's idea of where words are into the answer.
-const MIN_PX = 6;          // a drag smaller than this either way is a tap, not a box
+const TAP_PX = 6;          // a drag that goes no further than this, across or down, is a tap, not a box
+const MIN_PX = 2;          // the least width and height of a box: an "I" or an "l" is only a few pixels wide on a small screen
 const STRIP_PX = 48;       // the bright strip is drawn at least this tall, so a finger can draw in it
 const CORNERS = ["nw", "ne", "sw", "se"];
 const clamp = (v) => Math.min(1, Math.max(0, v));
+// The far edge of a box that starts at `from`: at least `least` away, and never outside the picture.
+export const grow = (from, to, least) => clamp(Math.max(from + least, to));
 
 // boxes is changed in place, so the caller keeps the drawing when the card is drawn again. changed() runs after every change.
 export function boxSurface({ src, focus, boxes, live, changed }) {
@@ -73,8 +76,8 @@ export function boxSurface({ src, focus, boxes, live, changed }) {
       const o = drag.old, dx = Math.min(1 - o[2], Math.max(-o[0], x - u)), dy = Math.min(1 - o[3], Math.max(-o[1], y - v));
       boxes[drag.k] = [o[0] + dx, o[1] + dy, o[2] + dx, o[3] + dy];
     } else {
-      const big = Math.abs(x - u) * r.width >= MIN_PX && Math.abs(y - v) * r.height >= MIN_PX;
-      if (!big) return;
+      const w = Math.abs(x - u) * r.width, h = Math.abs(y - v) * r.height;
+      if (w < MIN_PX || h < MIN_PX || (drag.k < 0 && Math.max(w, h) < TAP_PX)) return;
       if (drag.k < 0) { boxes.push([0, 0, 0, 0]); drag.k = boxes.length - 1; }
       boxes[drag.k] = [Math.min(u, x), Math.min(v, y), Math.max(u, x), Math.max(v, y)];
     }
@@ -110,7 +113,7 @@ export function boxSurface({ src, focus, boxes, live, changed }) {
     e.preventDefault(); e.stopPropagation(); // the page's own keys: the left arrow and Backspace mean Back there
     if (!step) return remove();
     const r = root.getBoundingClientRect(), dx = 2 * step[0] / r.width, dy = 2 * step[1] / r.height, b = boxes[sel];
-    if (e.shiftKey) boxes[sel] = [b[0], b[1], Math.max(b[0] + MIN_PX / r.width, clamp(b[2] + dx)), Math.max(b[1] + MIN_PX / r.height, clamp(b[3] + dy))];
+    if (e.shiftKey) boxes[sel] = [b[0], b[1], dx ? grow(b[0], b[2] + dx, MIN_PX / r.width) : b[2], dy ? grow(b[1], b[3] + dy, MIN_PX / r.height) : b[3]];
     else if (b[0] + dx >= 0 && b[2] + dx <= 1 && b[1] + dy >= 0 && b[3] + dy <= 1) boxes[sel] = [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy];
     draw(true); changed();
   });

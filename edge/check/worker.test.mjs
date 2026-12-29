@@ -1643,6 +1643,9 @@ test("consensus joins boxes on the same word, takes the median edge, and leaves 
   assert.deepEqual(consensus([]), { words: [], share: 0 });
   // the same word boxed twice by one person counts that person once
   assert.deepEqual(consensus([[W[0], W[0]], [W[0]], [W[0]]]).words.map((w) => w.people), [3]);
+  // and one word boxed twice by two people is still one agreed word: the extra boxes match nothing
+  const twice = consensus([[W[0], W[0]], [W[0], W[0]], [W[0]]]);
+  assert.deepEqual([twice.words.map((w) => w.people), twice.share], [[3], 3 / 5]);
 });
 
 test("a strip settles when three people's boxes agree, stays open while they don't, and closes as disputed at seven", () => {
@@ -1702,14 +1705,44 @@ test("a drawing changed to another choice no longer counts, and bad crop holds t
   assert.deepEqual({ ...db.prepare("SELECT n, settled, outcome, held, hold_reason FROM tasks").get() }, { n: 3, settled: 1, outcome: "bad_crop", held: 1, hold_reason: "bad_crop" });
 });
 
-test("a settling that read the answers before another one was written changes nothing", async () => {
-  const { BOX_SETTLE_SQL } = await import("./worker.mjs");
-  const { db, post } = await boxSetup([boxTask()]);
+const strip1 = "en-boxes/b1/p~l1";
+// Runs `between` once, just before the first batch after it is armed: another request that got in between the read and the write.
+const interleave = (DB, between) => {
+  let left = 1;
+  return { ...DB, prepare: (q) => DB.prepare(q), batch: async (list) => { if (left-- > 0) await between(); return DB.batch(list); } };
+};
+
+test("two people who give the third answer at once: the first settles the strip, the second is refused and leaves no drawing", async () => {
+  const { recordBoxes } = await import("./worker.mjs");
+  const { db, DB, post } = await boxSetup([boxTask()]);
+  await post("c1", "a", W); await post("c2", "a", W);
+  const busy = { ...env, DB: interleave(DB, () => recordBoxes({ ...env, DB }, strip1, "c3", "a", W)) };
+  await assert.rejects(recordBoxes(busy, strip1, "c4", "a", W), (e) => e.status === 409);
+  assert.deepEqual({ ...db.prepare("SELECT n, settled, outcome FROM tasks").get() }, { n: 3, settled: 1, outcome: "a" });
+  assert.deepEqual(db.prepare("SELECT contributor FROM box_answers ORDER BY 1").all().map((r) => r.contributor), ["c1", "c2", "c3"]);
+});
+
+test("an answer that another one overtook is worked out again from both", async () => {
+  const { recordBoxes } = await import("./worker.mjs");
+  const { db, DB, post } = await boxSetup([boxTask()]);
   await post("c1", "a", W);
+  // c1 changes the drawing within the same millisecond as the first one, between c2's read and c2's write
   const { at } = db.prepare("SELECT at FROM answers").get();
-  await post("c2", "a", W);
-  db.prepare(BOX_SETTLE_SQL).run("en-boxes/b1/p~l1", 1, 1, "a", 1, at);
-  assert.deepEqual({ ...db.prepare("SELECT n, settled FROM tasks").get() }, { n: 2, settled: 0 });
+  const busy = { ...env, DB: interleave(DB, () => recordBoxes({ ...env, DB }, strip1, "c1", "a", nudge(W, 0.08), at)) };
+  await recordBoxes(busy, strip1, "c2", "a", W, at);
+  assert.equal(db.prepare("SELECT at FROM answers WHERE contributor = 'c1'").get().at, at + 1, "each answer by one person has its own time");
+  await post("c3", "a", W);
+  assert.deepEqual({ ...db.prepare("SELECT n, settled FROM tasks").get() }, { n: 3, settled: 0 }, "c1's changed drawing is the one that counts");
+});
+
+test("a strip that never stops changing gives a 503, which the page sends again, and saves nothing", async () => {
+  const { recordBoxes } = await import("./worker.mjs");
+  const { db, DB } = await boxSetup([boxTask()]);
+  let k = 0;
+  const busy = { ...env, DB: { ...DB, prepare: (q) => DB.prepare(q), batch: async (list) => { await recordBoxes({ ...env, DB }, strip1, "c1", "unsure", null, ++k); return DB.batch(list); } } };
+  await assert.rejects(recordBoxes(busy, strip1, "c2", "a", W), (e) => e.status === 503);
+  assert.equal(db.prepare("SELECT COUNT(*) AS k FROM answers WHERE contributor = 'c2'").get().k, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS k FROM box_answers").get().k, 0);
 });
 
 test("a word box task without a strip, a picture or private fields is not loaded, and takes no seed answers", async () => {
@@ -1720,6 +1753,19 @@ test("a word box task without a strip, a picture or private fields is not loaded
   const r = await adminCall(DB, "/admin/answers", null, JSON.stringify({ task: "en-boxes/b1/p~l1", choice: "a", contributor: "seed:x" }));
   assert.equal(r.status, 400);
   assert.equal(db.prepare("SELECT COUNT(*) AS k FROM answers").get().k, 0);
+});
+
+test("a box's far edge keeps the least size without leaving the picture", async () => {
+  const { grow } = await import("./public/boxes.js");
+  assert.equal(grow(0.5, 0.7, 0.01), 0.7);
+  assert.equal(grow(0.5, 0.2, 0.25), 0.75, "no smaller than the least size");
+  assert.equal(grow(0.999, 1.2, 0.01), 1);
+  assert.equal(grow(0.999, 0.5, 0.01), 1);
+});
+
+test("the page and the Worker allow the same number of boxes", () => {
+  const app = readFileSync(new URL("./public/app.js", import.meta.url), "utf8");
+  assert.equal(Number(app.match(/^const BOXES_MAX = (\d+);/m)[1]), BOXES_MAX);
 });
 
 test("the word box table is the same in the Worker, the schema and the migration", async () => {

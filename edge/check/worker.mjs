@@ -615,12 +615,13 @@ WHERE id = ?1`;
 // from: a marked task, and a gutter task whose line leans, refuses an older one (a marked task even if it was reopened after the
 // request read the task; NEEDS_CURRENT_PAGE). ?6 is the font state
 // (FONT_STATES) and ?7 whether letter names were showing (NAMES_STATES); a replaced answer takes the new answer's states.
-export const ANSWER_SQL = `
+const answerSql = (also = "") => `
 INSERT INTO answers (task_id, contributor, choice, at, font, names_shown)
 SELECT ?1, ?2, ?3, ?4, ?6, ?7
 WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND ((settled = 1 AND json_type(body, '$.private') IS NOT NULL) OR held = 1
-  OR (${NEEDS_CURRENT_PAGE} AND ?5 < ${DISPLAY_REVISION})))
+  OR (${NEEDS_CURRENT_PAGE} AND ?5 < ${DISPLAY_REVISION})))${also}
 ON CONFLICT (task_id, contributor) DO UPDATE SET choice = excluded.choice, at = excluded.at, font = excluded.font, names_shown = excluded.names_shown`;
+export const ANSWER_SQL = answerSql();
 
 export async function record(env, task, contributor, choice, at = Date.now(), display = DISPLAY_REVISION, font = "unknown", names = "unknown") {
   const res = await env.DB.batch([
@@ -636,33 +637,51 @@ export async function record(env, task, contributor, choice, at = Date.now(), di
 
 // The drawings that belong to a standing answer: a drawing whose answer was changed to another choice, or set aside, is left out.
 export const DRAWINGS_SQL = `SELECT d.task_id, d.boxes FROM box_answers d JOIN answers a ON a.task_id = d.task_id AND a.contributor = d.contributor AND a.choice = 'a' AND a.at = d.at`;
-// ?5 and ?6 are what the settling read. If an answer was written since, this changes nothing: that request settles after its own write.
+// Everyone else's standing answers and drawings on strip ?1, as one text: what an outcome is worked out from. `me` is the parameter
+// that names the contributor left out. A contributor's `at` rises with each answer to a strip (recordBoxes), so two states never look alike.
+const othersSql = (me) => `(SELECT json_group_array(json_array(o.contributor, o.choice, o.at, o.boxes)) FROM (SELECT a.contributor, a.choice, a.at, d.boxes
+  FROM answers a LEFT JOIN box_answers d ON d.task_id = a.task_id AND d.contributor = a.contributor AND d.at = a.at AND a.choice = 'a'
+  WHERE a.task_id = ?1 AND a.contributor <> ${me} ORDER BY a.contributor) o)`;
+export const BOX_STATE_SQL = `SELECT ${othersSql("?2")} AS others, (SELECT at FROM answers WHERE task_id = ?1 AND contributor = ?2) AS mine,
+  (SELECT settled = 1 OR held = 1 FROM tasks WHERE id = ?1) AS closed`;
+// The answer is taken only while the strip is as it was read: ?8 is the others' state, ?9 the time of this contributor's answer.
+export const BOX_ANSWER_SQL = answerSql(` AND ${othersSql("?2")} = ?8 AND (SELECT at FROM answers WHERE task_id = ?1 AND contributor = ?2) IS ?9`);
+// Only beside the answer just written: a refused answer leaves no drawing behind, and never replaces one saved in the same millisecond.
+export const BOX_SAVE_SQL = `INSERT INTO box_answers (task_id, contributor, boxes, at)
+  SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM answers WHERE task_id = ?1 AND contributor = ?2 AND at = ?4 AND choice = 'a')
+  ON CONFLICT (task_id, contributor) DO UPDATE SET boxes = excluded.boxes, at = excluded.at WHERE box_answers.at <> excluded.at`;
+// Written only if the answers are the ones the outcome was worked out from: the others as read (?6), and this one (?5, ?7, ?8, ?9).
 export const BOX_SETTLE_SQL = `UPDATE tasks SET n = ?2, settled = ?3, outcome = ?4,
   held = CASE WHEN ?4 = '${BAD_CROP}' THEN 1 ELSE held END,
   hold_reason = CASE WHEN ?4 = '${BAD_CROP}' THEN '${BAD_CROP}' ELSE hold_reason END
-WHERE id = ?1 AND ?5 = (SELECT COUNT(*) FROM answers WHERE task_id = ?1) AND ?6 = (SELECT COALESCE(SUM(at), 0) FROM answers WHERE task_id = ?1)`;
+WHERE id = ?1 AND ${othersSql("?5")} = ?6
+  AND EXISTS (SELECT 1 FROM answers WHERE task_id = ?1 AND contributor = ?5 AND choice = ?7 AND at = ?8)
+  AND (?9 IS NULL OR EXISTS (SELECT 1 FROM box_answers WHERE task_id = ?1 AND contributor = ?5 AND at = ?8 AND boxes = ?9))`;
+const BOX_TRIES = 8;
 
-// Saves a word box answer and settles the strip. Whether drawings agree can't be said in SQL, so the answers are read back in one
-// batch (one moment) and the outcome is written only if they are still the same.
-export async function recordBoxes(env, task, contributor, choice, boxes, at = Date.now()) {
+// Saves a word box answer and settles the strip. Whether drawings agree can't be said in SQL, so the outcome is worked out here from
+// what was read, and the answer and the outcome are written in one batch (one transaction) that does nothing if another answer came
+// in between. Then it reads again. So answers are taken one at a time, and none is accepted after the one that settles the strip.
+export async function recordBoxes(env, task, contributor, choice, boxes, now = Date.now()) {
   await env.DB.prepare(BOX_TABLE_SQL).run();
-  const saved = await env.DB.batch([
-    env.DB.prepare(ANSWER_SQL).bind(task, contributor, choice, at, DISPLAY_REVISION, "none", "unknown"),
-    // Only beside the answer just written: a refused answer leaves no drawing behind.
-    ...(boxes ? [env.DB.prepare(`INSERT INTO box_answers (task_id, contributor, boxes, at)
-      SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM answers WHERE task_id = ?1 AND contributor = ?2 AND at = ?4)
-      ON CONFLICT (task_id, contributor) DO UPDATE SET boxes = excluded.boxes, at = excluded.at`).bind(task, contributor, JSON.stringify(boxes), at)] : []),
-  ]);
-  if (saved[0].meta && saved[0].meta.changes === 0) throw new HttpError(409, "this strip can't take that answer now; reload the page");
-  const [given, drawings] = await env.DB.batch([
-    env.DB.prepare("SELECT choice, at FROM answers WHERE task_id = ?").bind(task),
-    env.DB.prepare(`${DRAWINGS_SQL} WHERE d.task_id = ?`).bind(task),
-  ]);
-  const counts = { a: 0, unsure: 0, notext: 0, badcrop: 0 };
-  let sum = 0;
-  for (const r of given.results) { counts[r.choice]++; sum += r.at; }
-  const s = settleBoxes(counts, drawings.results.map((d) => JSON.parse(d.boxes)));
-  await env.DB.prepare(BOX_SETTLE_SQL).bind(task, s.n, s.settled, s.outcome, s.n, sum).run();
+  const drawn = boxes ? JSON.stringify(boxes) : null;
+  for (let i = 0; i < BOX_TRIES; i++) {
+    const { others, mine, closed } = await env.DB.prepare(BOX_STATE_SQL).bind(task, contributor).first();
+    if (closed !== 0) break;
+    const at = mine === null ? now : Math.max(now, mine + 1);
+    const counts = { a: 0, unsure: 0, notext: 0, badcrop: 0 }, drawings = boxes ? [boxes] : [];
+    counts[choice]++;
+    for (const [, c, , d] of JSON.parse(others)) { counts[c]++; if (d) drawings.push(JSON.parse(d)); }
+    const s = settleBoxes(counts, drawings);
+    const saved = await env.DB.batch([
+      env.DB.prepare(BOX_ANSWER_SQL).bind(task, contributor, choice, at, DISPLAY_REVISION, "none", "unknown", others, mine),
+      ...(drawn ? [env.DB.prepare(BOX_SAVE_SQL).bind(task, contributor, drawn, at)] : []),
+      env.DB.prepare(BOX_SETTLE_SQL).bind(task, s.n, s.settled, s.outcome, contributor, others, choice, at, drawn),
+    ]);
+    if (saved[0].meta.changes > 0) return;
+    if (i === BOX_TRIES - 1) throw new HttpError(503, "this strip is busy; try again"); // the page sends it again by itself
+  }
+  throw new HttpError(409, "this strip can't take that answer now; reload the page");
 }
 
 // ---------- words whose readings look alike (README.md, "Words whose readings look alike") ----------

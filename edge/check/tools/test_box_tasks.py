@@ -1,13 +1,19 @@
 """Tests for box_tasks.py. Run: python3 tools/test_box_tasks.py"""
+import importlib.util
 import json
 import os
+import sys
 import tempfile
 import unittest
+import unittest.mock
 
-import numpy as np
-from PIL import Image, ImageDraw
+sys.path.insert(0, os.path.dirname(__file__))
+import box_tasks as bt  # noqa: E402
 
-import box_tasks as bt
+HAVE_NUMPY = importlib.util.find_spec("numpy") and importlib.util.find_spec("PIL")
+if HAVE_NUMPY:
+    import numpy as np
+    from PIL import Image, ImageDraw
 
 
 def page(lines=8, tilt=0, headline=False, gap=40):
@@ -29,6 +35,7 @@ def page(lines=8, tilt=0, headline=False, gap=40):
     return im, boxes
 
 
+@unittest.skipUnless(HAVE_NUMPY, "needs numpy and Pillow")
 class Strips(unittest.TestCase):
     def test_two_strips_on_different_lines_each_inside_its_picture(self):
         im, lines = page()
@@ -75,12 +82,35 @@ class Strips(unittest.TestCase):
                 self.assertFalse(fo[1] <= 100 and fo[3] >= 121)
                 self.assertLess(fo[2], 880)
 
+    def test_a_strip_never_reaches_the_word_across_the_split(self):
+        # word gaps from 6 px on a 20 px line, the narrowest the split takes, where the padding is as wide as half the gap
+        for wide in (6, 7, 8, 9):
+            grey = np.full((60, 420), 235, np.uint8)
+            for k in range(9):
+                grey[20:40, 200 - 20 * k - 17:200 - 20 * k] = 20
+                grey[20:40, 200 + wide + 20 * k:200 + wide + 20 * k + 17] = 20
+            for side in (False, True):
+                with unittest.mock.patch.object(bt, "text_lines", side_effect=[[], [(20, 40)]] if side else [[(20, 40)], []]):
+                    (x0, _, x1, _), _ = bt.strips(grey, "s", "r", 1)[0]
+                cols = np.flatnonzero(grey[30, x0:x1] < 100) + x0
+                self.assertTrue((cols >= 200 + wide).all() if side else (cols < 200).all(), (wide, side, x0, x1))
+
     def test_blank_and_solid_pictures_give_nothing(self):
         self.assertEqual(bt.strips(np.full((200, 300), 235, np.uint8), "s", "r", 2), [])
         self.assertEqual(bt.strips(np.zeros((200, 300), np.uint8), "s", "r", 2), [])
 
 
+@unittest.skipUnless(HAVE_NUMPY, "needs numpy and Pillow")
 class Files(unittest.TestCase):
+    def test_a_repeated_region_id_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(f"{d}/regions.jsonl", "w") as f:
+                for p in ("p1", "p2"):
+                    f.write(json.dumps({"region_id": "r1", "page_id": p, "image_path": "x.png"}) + "\n")
+            with self.assertRaises(SystemExit) as e:
+                bt.main(["--regions", f"{d}/regions.jsonl", "--root", d, "--set", "t", "--seed", "s", "--pages", "1", "--language-config", "none", "--out-dir", f"{d}/out"])
+            self.assertIn("r1", str(e.exception))
+
     def test_the_files_load_sh_takes(self):
         with tempfile.TemporaryDirectory() as d:
             rows = []

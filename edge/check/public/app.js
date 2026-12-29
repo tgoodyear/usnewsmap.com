@@ -1,5 +1,6 @@
 // The letter-check page. "/" lists languages; "/<lang>" shows one word at a time.
 import { boxSurface } from "./boxes.js";
+const BOXES_MAX = 60; // as in boxes.mjs: the Worker refuses a drawing with more
 
 const $ = (id) => document.getElementById(id);
 const SESSION = "usnm-check-session";
@@ -343,6 +344,7 @@ const COVER_BADCROP_HELP = "Pick Bad crop if the picture is broken, or the box c
 // Word box tasks (README.md, "Word boxes"): a volunteer draws a box round each word in the bright strip of a picture. Done is `a` and
 // sends the boxes; Not text, Can't tell and Bad crop work as elsewhere; Neither doesn't apply.
 const isBoxes = (t) => !!t && t.kind === "boxes";
+const drawable = (id) => { const n = (drawings.get(id) || []).length; return n >= 1 && n <= BOXES_MAX; };
 const BOXES_BADCROP_HELP = "Pick Bad crop if the bright strip cuts through letters, holds more than one line, or the picture is broken.";
 // The boxes drawn on each task, by task id, for the page's life: Back, a note or a failed load brings them back as they were.
 const drawings = new Map();
@@ -409,11 +411,13 @@ function renderBoxes(card, t, prev) {
   const button = (text, cls, fn) => { const b = document.createElement("button"); b.type = "button"; b.className = cls; b.textContent = text; b.addEventListener("click", fn); return b; };
   const count = document.createElement("span"); count.className = "muted boxcount";
   const changed = () => {
-    count.textContent = boxes.length === 1 ? "1 box" : `${boxes.length} boxes`;
-    done.disabled = !live || !boxes.length; removeB.disabled = clearB.disabled = !live || !boxes.length; addB.disabled = !live;
+    const over = boxes.length > BOXES_MAX;
+    count.textContent = over ? `${boxes.length} boxes; the most is ${BOXES_MAX}. Tap a box and pick Remove box.` : boxes.length === 1 ? "1 box" : `${boxes.length} boxes`;
+    done.disabled = !live || !boxes.length || over; removeB.disabled = clearB.disabled = !live || !boxes.length; addB.disabled = !live || boxes.length >= BOXES_MAX;
   };
   const s = boxSurface({ src: "/clips/" + t.crop, focus: t.focus, boxes, live, changed: () => changed() });
   const addB = button("Add a box", "small", s.add), removeB = button("Remove box", "small", s.remove), clearB = button("Start over", "small", s.clear);
+  addB.id = "addbox"; count.setAttribute("role", "status");
   const bar = document.createElement("div"); bar.className = "boxbar"; bar.append(count, addB, removeB, clearB);
   const done = button("Done, every word has a box (1)", "opt boxdone", () => choose("a")); done.id = "opt1";
   if (prev === "a") done.classList.add("chosen");
@@ -1128,8 +1132,9 @@ function moveOnFromSuggestion(id) {
 // Keyboard users keep their place: when an answer control had focus, the next word's first reading gets it.
 function keepFocus(had) {
   if (!had) return;
-  const b = $("opt1") || $("retry") || $("back");
-  if (b && !b.disabled) b.focus({ preventScroll: true });
+  // Done is off until a box is drawn: Add a box is then the first control that works.
+  const b = [$("opt1"), $("addbox"), $("retry"), $("back")].find((e) => e && !e.disabled);
+  if (b) b.focus({ preventScroll: true });
 }
 
 // The suggestion box counts too: it takes focus after Neither, so a word left from it with Enter hands focus to the next one.
@@ -1296,7 +1301,7 @@ async function choose(choice) {
   if (!task || busy || fontFailed || stale) return;
   if (isGutter(task) && (choice === "neither" || choice === "notext")) return;
   if (isCover(task) && choice === "neither") return;
-  if (isBoxes(task) && (choice === "neither" || choice === "b" || (choice === "a" && !(drawings.get(task.id) || []).length))) return;
+  if (isBoxes(task) && (choice === "neither" || choice === "b" || (choice === "a" && !drawable(task.id)))) return;
   if (choice === "neither" && suggestFor === task.id) return;
   const had = controlFocused();
   const body = JSON.stringify({ task: task.id, choice, display: DISPLAY, font: fontState(task), names_shown: namesState(task), ...(isBoxes(task) && choice === "a" ? { boxes: drawings.get(task.id) } : {}) });
