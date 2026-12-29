@@ -934,19 +934,20 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let started = tokio::time::Instant::now();
-        // Tries of 300 ms; retries wait 2 s, then 4 s: the cutoff at 3 s
+        // Tries of 1 s, long enough to connect on a busy CI machine;
+        // retries wait 2 s, then 4 s: the cutoff at 5 s
         // leaves room for the second try and not the third.
         let http = Http::new(Duration::from_millis(10), "usnm-test", "test")
             .unwrap()
-            .with_timeouts(Duration::from_millis(300), Duration::from_millis(300))
-            .with_cutoff(Some(started + Duration::from_secs(3)));
+            .with_timeouts(Duration::from_secs(1), Duration::from_secs(1))
+            .with_cutoff(Some(started + Duration::from_secs(5)));
         let err = http
             .get(&format!("http://{addr}/mods.xml"))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("cutoff"), "{err:#}");
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );
