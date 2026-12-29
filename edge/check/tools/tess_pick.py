@@ -52,8 +52,8 @@ the page's disagreements, with no de-duplication, so each page's tasks can be we
 Specks. Both engines can read a speck, a blob or broken print as a word, and the pair is then a disagreement like any
 other. The build lists the sampled tasks whose picture may be one (maybe_speck: box size and share of ink, never the
 readings) in OUT_DIR/speck-review.jsonl and counts them as `speck_review`. The rule is only a pointer: on the Italian
-sets it found 36 of 63 bad pictures and also flagged 37 good short words, so it drops nothing. A person looks at each
-listed word clip and puts the ids of the unreadable ones in a file; a second run with --leave-out FILE (one id per line)
+sets it missed bad pictures and flagged many good short words, so it drops nothing. A person looks at each listed
+task's word clip and line clip together and puts the ids of the unreadable ones in a file; a second run with --leave-out FILE (one id per line)
 takes those words out before sampling, so the page's next word stands in, and counts them as `left_out_unreadable`.
 They still count in `disagree`, but not in `candidates` or `page_candidates`. A stand-in can be listed too, so look again.
 
