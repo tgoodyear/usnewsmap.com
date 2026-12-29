@@ -1106,6 +1106,15 @@ class BuildInputs(unittest.TestCase):
                 self.assertIn("edge", self.select(path))
         self.assertEqual(self.select("edge/validator-container/README.md"), {"markdown"})
 
+    def test_the_open_reading_test_runs_in_the_edge_job(self):
+        # Its unit tests and its local walk-through run in the edge job; its README is documentation.
+        for path in ["edge/bench/worker.mjs", "edge/bench/score.test.mjs", "edge/bench/public/run.py",
+                     "edge/bench/schema.sql", "edge/bench/dev/flow.mjs", "edge/bench/deploy.sh"]:
+            with self.subTest(path=path):
+                self.assertIn("edge", self.select(path))
+                self.assertNotIn("check", self.select(path))
+        self.assertEqual(self.select("edge/bench/README.md"), {"markdown"})
+
     def test_the_check_site_runs_its_own_job_and_not_the_fallback_workers(self):
         # #1620: check.usnewsmap.com's Worker, page, language configurations, scripts and tools.
         for path in ["edge/check/worker.mjs", "edge/check/public/index.html", "edge/check/languages/sr.json",

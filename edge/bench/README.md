@@ -1,0 +1,56 @@
+# Open reading test
+
+People run their own model over pictures cut from historic American newspapers, and the site compares what it read with this project's own readers. It runs at bench.usnewsmap.com. Signing in needs an invite code.
+
+## How it works
+
+1. An admin makes an invite code. It works once and gives the contributor a site token. The site stores only the token's SHA-256.
+2. The contributor downloads `run.py` and runs it with their own provider key. The key stays on their computer. The script fetches pictures, asks the model to transcribe them, sends back the text, and stops at the cost they set.
+3. A model is its name, where it ran and its settings. Any change makes another model. Every model gets the pictures in the same order, so two models that stop early have still read the same ones.
+4. The first reading of a picture by an account and model stays. A submission gets no score back.
+
+## What the figures mean
+
+- **Agreement** is 1 minus the edits between two readings divided by the length of the longer one, summed over pictures. Line breaks, runs of spaces, words split at a line end and the long s don't count as differences. A hyphen at a line end is dropped before a small letter and kept before a capital or a figure. Capitals do, and so does a missing space between two words. The range is a 95% range that treats each newspaper page as one draw, and is left out when every page gives the same share. Agreement isn't accuracy, because two readers can share a mistake.
+- **Same places** compares where two readers say the text is. Boxes are paired one to one where they overlap by at least half (intersection over union). The figure is twice the pairs divided by all the boxes in both readings, so a missing box and a made-up box both lower it. It is given for lines, for words when both readers have word boxes, and for words that also have the same text. It is agreement too: no boxes drawn by people are loaded, so there is no position accuracy yet. A model that sends no boxes shows "no positions", not zero.
+- **Settled words** measure accuracy. On check lines, volunteers looked at the print and settled one word. A reading is right if that word appears near its place in the line. How far along the text the word comes stands in for its place, so this is approximate: it may be off by up to a fifth of the line. As on the check site, only letters and digits count: capitals, punctuation, joined letters and the way a fraction is written make no difference. Only sets that have closed are used.
+- **Repeat** is the agreement between different accounts' runs of the same model.
+- When several accounts run one model over the same picture, their results are averaged first, so a picture counts once however many people ran it.
+- A figure from fewer than 100 pages is held back. The site then gives only the number of pages. Other shares are rounded to a tenth of a percent, and settled words to a whole percent.
+- One of this project's own readers gets a column only when it has read at least 100 of the pages in view.
+- A model is ranked only with settled words from 300 pages, a repeat of 95% or more, and at least three accounts whose own runs each agree with the others' at 95% or more on 100 pages. The one closed English set loaded so far has 63 pages, so no model can be ranked yet.
+
+## Positions
+
+`run.py --boxes` asks the model for a box round every printed line. The request differs, so it counts as another model than the same one run without boxes. The interface also takes word boxes with line numbers. Boxes that another program added to a model's text afterwards must be marked `aligned`.
+
+## Limits
+
+- The settled words come from places where Tesseract and the Library of Congress text differ and one of them is right. That favours Tesseract, so it gets no word score. The pages were also picked for damage, so the words are harder than usual.
+- Check lines are single lines and other pictures are blocks of text, so a contributor could tell them apart by shape.
+- Someone who sends many nearly equal runs could still work out something about single pictures from how the shares move. Rounding makes that slower; it doesn't prevent it.
+- Someone can send text a person typed or another model wrote. Three accounts per model and the repeat figure make that harder; they don't rule it out.
+- The pictures come from pages the Library of Congress has already put online, so a model may have seen them in training.
+
+## Running it
+
+`dev/test.sh` needs Node 22 or later and Python 3.9 or later. It runs the unit tests, then starts the site locally and walks through invites, `run.py`, scoring and refusals. `--keep` leaves the site running.
+
+## Operating it
+
+An operator deploys the site from merged main with `deploy.sh`, which checks that the live `/build.txt` then names the same files. No workflow deploys it. The Worker `usnm-bench` keeps its data in the D1 database `usnm-bench` and its pictures in the R2 bucket `usnm-bench-images`. The Workers deploy token can't create or change either one: `schema.sql` is run by hand with an account token, once, as `npx wrangler d1 execute usnm-bench --remote --file schema.sql`.
+
+`admin.sh` runs the admin actions, with the admin token from Key Vault (`usnm-prod-bench-admin-token`):
+
+| Command                                  | What it does                                                                                           |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `admin.sh --action set-token`            | Makes the token if there is none and sets it on the Worker. Until then every admin request is refused. |
+| `admin.sh --action invite`               | Prints an invite code for a new contributor.                                                           |
+| `admin.sh --action invite --account ID`  | Prints a code that signs an existing contributor in again with a new token.                            |
+| `admin.sh --action accounts`             | Lists the accounts and how many readings each has sent.                                                |
+| `admin.sh --action disable --account ID` | Stops an account and deletes its readings. This can't be undone.                                       |
+| `admin.sh --action load --dir DIR`       | Loads a set. `--readings-from N` resumes a load that stopped.                                          |
+
+`load.mjs` loads a set: `tasks.jsonl`, `images.jsonl` and `readings.jsonl` in one folder. Task ids and picture names are random, so they don't give away the page.
+
+The results table is kept in memory for `RESULTS_SECONDS` (in `wrangler.jsonc`), so a new reading can take a minute to show.
