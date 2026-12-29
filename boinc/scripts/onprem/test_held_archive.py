@@ -962,6 +962,16 @@ class HeldArchive(unittest.TestCase):
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(message, done.stderr)
 
+    def test_a_batch_above_5000_pages_needs_alongside_and_a_long_wait(self):
+        for args in (("--pages", "5001", "--wait-mins", "170"), ("--alongside", "--pages", "5001", "--wait-mins", "119")):
+            with self.subTest(args):
+                done = self.run_archive(*args)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("--pages above 5000 needs --alongside and --wait-mins 120", done.stderr)
+                self.assertFalse((self.root / "log").exists())
+        done = self.run_archive("--alongside", "--pages", "10000", "--wait-mins", "120")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_alongside_records_its_pause_and_not_its_bridge_step(self):
         old = Path(f"{self.root / 'lock'}.pauses.d") / ("f" * 32)
         old.parent.mkdir()
