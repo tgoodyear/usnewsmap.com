@@ -167,9 +167,11 @@ describe("Hit", () => {
         <Hit h={{ ...page, matched_in: ["long_s"], snippets: ["Mr. <mark>Madifon</mark> of"] }} synthetic={false} />
       </ul>,
     );
-    const badge = screen.getByText(/^Long s/);
+    const badge = screen.getByText("Long s");
     expect(badge.closest(".hit__meta")).not.toBeNull();
-    expect(badge.textContent).toBe(`Long s. ${badge.getAttribute("title")}`);
+    // A disclosure, not a hover title: it opens by keyboard and touch.
+    expect(badge.tagName).toBe("SUMMARY");
+    expect(badge.closest("details")?.querySelector("p")?.textContent).toMatch(/^Our OCR may have read a long s/);
     expect(screen.getByText("Madifon").tagName).toBe("MARK");
     expect(document.querySelectorAll(".badge")).toHaveLength(1);
   });

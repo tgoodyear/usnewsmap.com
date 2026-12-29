@@ -151,10 +151,11 @@ export function Hit({ h, synthetic }: { h: HitItem; synthetic: boolean }) {
         {sNote && (
           <>
             {" "}
-            <span className="badge badge--ocr" title={sNote}>
-              {LONG_S_BADGE}
-              <span className="visually-hidden">. {sNote}</span>
-            </span>
+            {/* The words shown differ from the search, so the reason opens by keyboard and touch too. */}
+            <details className="badge-note">
+              <summary className="badge badge--ocr">{LONG_S_BADGE}</summary>
+              <p>{sNote}</p>
+            </details>
           </>
         )}
       </div>

@@ -525,8 +525,8 @@ pub const SNIPPETS_FROM_AMERICAN_STORIES: &str = "american_stories";
 pub const MATCHED_IN_LOC: &str = "loc";
 
 /// The page's own text with its long-s misreads corrected, in
-/// [`Hit::matched_in`] (#2400): where the page's own text matches only with
-/// a correction, alone or together with the page's other texts.
+/// [`Hit::matched_in`] (#2400): where the page's texts as read, taken
+/// together, don't match without a correction.
 pub const MATCHED_IN_LONG_S: &str = "long_s";
 
 /// [`Hit::snippet_source`] for snippets from LoC's original text of a page

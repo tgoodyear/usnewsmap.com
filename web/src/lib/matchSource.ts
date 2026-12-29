@@ -57,9 +57,9 @@ export function locOriginalNote(h: Pick<HitItem, "matched_in" | "snippet_source"
 export const LONG_S_BADGE = "Long s";
 
 /**
- * Why a page carries the long-s badge, or null when it doesn't: its own text
- * matches only with some f's taken as a misread long s (#2400). The API lists
- * `long_s` only then, also beside `loc` when a word comes from each. The
+ * Why a page carries the long-s badge, or null when it doesn't: the page is
+ * found only with some f's taken as a misread long s (#2400). The API lists
+ * `long_s` only then, also beside `loc`. The
  * snippet still shows the text as read, so the note says why it differs from
  * the search.
  */

@@ -255,8 +255,8 @@ export interface HitItem {
    * Which of the page's texts the whole query matches (#218, #925): the
    * page's own, American Stories', the Library of Congress's original text
    * of a page our OCR replaced it on, or several (also a page found with a
-   * word from each). `long_s` stands for the page's own text when that
-   * matches only with its long-s misreads corrected (#2400). Only when the
+   * word from each). `long_s` is there when the page is found only
+   * with the long-s misreads in its own text corrected (#2400). Only when the
    * version searches American Stories' text or keeps the original text.
    */
   matched_in?: MatchedText[];
