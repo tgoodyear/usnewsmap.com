@@ -57,6 +57,7 @@ pub mod pairlog;
 pub mod psu;
 pub mod quality;
 pub mod qwen;
+pub mod readings;
 pub mod recall;
 pub mod reject;
 pub mod retry;
