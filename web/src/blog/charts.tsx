@@ -3,7 +3,7 @@
  * follow light and dark mode. Each is one series: the caption names it, every
  * bar carries its value as text, and nothing depends on color alone.
  */
-import type { CSSProperties, ReactNode } from "react";
+import { Fragment, type CSSProperties, type ReactNode } from "react";
 
 export type Datum = { label: string; value: number; note?: string };
 
@@ -14,6 +14,8 @@ type ChartProps = {
   format?: "count" | "millions" | "percent" | "dollars";
   /** Decimals on a percent value. Defaults to 2. */
   digits?: number;
+  /** Pages with the numbers behind the chart, opened in a new tab. */
+  sources?: { label: string; href: string }[];
   /** Where the numbers come from. */
   children?: ReactNode;
 };
@@ -26,8 +28,30 @@ function write(value: number, format: ChartProps["format"], digits = 2): string 
   return value.toLocaleString("en-US");
 }
 
+function Source({ sources, children }: Pick<ChartProps, "sources" | "children">) {
+  if (!children && !sources?.length) return null;
+  return (
+    <div className="blog-chart__source">
+      {children}
+      {sources && sources.length > 0 && (
+        <p>
+          Source:{" "}
+          {sources.map((s, i) => (
+            <Fragment key={s.href}>
+              {i > 0 && ", "}
+              <a href={s.href} target="_blank" rel="noreferrer">
+                {s.label}
+              </a>
+            </Fragment>
+          ))}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** Upright bars for values in time order. */
-export function Columns({ title, data, format, digits, children }: ChartProps) {
+export function Columns({ title, data, format, digits, sources, children }: ChartProps) {
   const max = Math.max(...data.map((d) => d.value));
   return (
     <figure className="blog-chart">
@@ -47,13 +71,13 @@ export function Columns({ title, data, format, digits, children }: ChartProps) {
           </li>
         ))}
       </ol>
-      {children && <div className="blog-chart__source">{children}</div>}
+      <Source sources={sources}>{children}</Source>
     </figure>
   );
 }
 
 /** Level bars for named things compared with each other. */
-export function Bars({ title, data, format, digits, children }: ChartProps) {
+export function Bars({ title, data, format, digits, sources, children }: ChartProps) {
   const max = Math.max(...data.map((d) => d.value));
   return (
     <figure className="blog-chart">
@@ -72,7 +96,7 @@ export function Bars({ title, data, format, digits, children }: ChartProps) {
           </li>
         ))}
       </ul>
-      {children && <div className="blog-chart__source">{children}</div>}
+      <Source sources={sources}>{children}</Source>
     </figure>
   );
 }
