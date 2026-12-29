@@ -73,7 +73,7 @@ if "--pre-copy" in args or "--finish" in args:
             Path(os.environ["FAKE_TIMER"]).write_text("inactive\n")  # by an operator, meanwhile
         if os.environ.get("FAKE_PRE_COPY_FAILS"):
             sys.exit(1)
-        print(json.dumps({"event": "boinc_archive_pre_copy", "copied": 5}))
+        print(json.dumps({"event": "boinc_archive_pre_copy", "copied": 5, "pages": 5 * (n > 0)}))
         sys.exit(0)
     if os.environ.get("FAKE_FINISH_FAILS"):
         sys.exit(1)
@@ -423,6 +423,52 @@ class HeldArchive(unittest.TestCase):
             self.assertEqual("--short-pause" in line, "--apply" in line, line)
         summary = self.summary(done)
         self.assertEqual((summary["batches"], summary["pages"]), (["0001", "0002"], 10))
+
+    def test_the_gold_wait_reaches_every_dispatch_call_and_is_off_by_default(self):
+        for extra, wanted in (((), "--include-held --min-age-hours 1"),
+                              (("--gold-wait-hours", "00"), "--include-held --min-age-hours 1"),
+                              (("--gold-wait-hours", "72"),
+                               "--include-held --gold-wait-hours 72 --gold-wait-pages 20000 "
+                               "--gold-wait-journals-under 0 --min-age-hours 1"),
+                              (("--gold-wait-hours", "72", "--gold-wait-pages", "50",
+                                "--gold-wait-journals-under", "270000"),
+                               "--include-held --gold-wait-hours 72 --gold-wait-pages 50 "
+                               "--gold-wait-journals-under 270000 --min-age-hours 1")):
+            with self.subTest(extra=extra):
+                (self.root / "left").write_text("5")
+                (self.root / "log").write_text("")
+                done = self.run_archive("--skip-if-idle", "--max-batches", "1", *extra)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                calls = [line for line in self.log() if line.startswith("tool dispatch") and "--finish" not in line]
+                self.assertTrue([line for line in calls if "--apply" in line])
+                self.assertTrue([line for line in calls if "--apply" not in line])
+                for line in calls:
+                    self.assertIn(wanted, line)
+        for bad in (("--gold-wait-hours", "soon"), ("--gold-wait-journals-under", "-1")):
+            self.assertNotEqual(self.run_archive(*bad).returncode, 0)
+
+    def test_a_run_with_only_pages_that_wait_for_gold_pauses_nothing(self):
+        args = ("--alongside", "--short-pause", "--max-batches", "2")
+        gold = (*args, "--gold-wait-hours", "72")
+        waiting = json.dumps({"pages": {"eligible": 0, "skipped": {"held_for_a_gold_report": 9}}})
+        (self.root / "left").write_text("0")
+        done = self.run_archive(*gold, FAKE_DRY_PAGES=waiting)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy"])
+        summary = self.summary(done)
+        self.assertEqual((summary["batches"], summary["eligible_left"], summary["held_for_a_gold_report"]), ([], 0, 9))
+        # Without the wait, and after a pre-copy that failed, the dispatch looks for itself.
+        for extra, env in ((args, {}), (gold, {"FAKE_PRE_COPY_FAILS": "1"})):
+            (self.root / "log").write_text("")
+            done = self.run_archive(*extra, **env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume"])
+        # The same after a batch.
+        (self.root / "left").write_text("1")
+        (self.root / "log").write_text("")
+        done = self.run_archive(*gold)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume", "finish", "bridge", "pre-copy"])
 
     def test_include_failed_reaches_every_dispatch_call_and_is_off_by_default(self):
         args = ("--skip-if-idle", "--max-batches", "1", "--pages", "7")

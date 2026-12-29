@@ -1769,6 +1769,51 @@ class HeldTests(DispatchFixture):
         code, summary, _ = run(self.argv("--include-held", "--min-age-hours", "60"))
         self.assertEqual((summary["pages"]["eligible_held"], summary["pages"]["skipped"]["held_too_recently"]), (1, 1))
 
+    def hold(self, number, reason):
+        name = f"dispatch/jobs/{job_id(number)}/record.json"
+        record = {**json.loads(self.container.blobs[name]["data"]), "held": reason}
+        self.container.put(name, json.dumps(record).encode(), time.time() - {8: 2, 9: 3}[number] * DAY)
+
+    def test_a_page_that_waits_for_a_gold_report_stays_longer_up_to_a_limit(self):
+        # Page 8 was held 2 days ago, page 9 3 days ago.
+        waits = f"host 42 has no gold report for {'sha256:' + 'a' * 64} with CER <= 0.05 in scope eng/eng"
+        self.hold(8, waits)
+        self.hold(9, waits)
+
+        def picked(*extra):
+            code, summary, _ = run(self.argv("--include-held", *extra))
+            self.assertEqual(code, 0)
+            return summary["pages"]["eligible_held"], summary["pages"]["skipped"].get("held_for_a_gold_report", 0)
+
+        self.assertEqual(picked(), (2, 0))
+        self.assertEqual(picked("--gold-wait-hours", "96"), (0, 2))
+        self.assertEqual(picked("--gold-wait-hours", "60"), (1, 1))
+        self.assertEqual(picked("--gold-wait-hours", "96", "--gold-wait-pages", "0"), (2, 0))
+        # From this many journals on, room for new ones comes first.
+        journals = sum(name.endswith("/record.json") for name in self.container.blobs)
+        self.assertEqual(picked("--gold-wait-hours", "96", "--gold-wait-journals-under", str(journals)), (2, 0))
+        self.assertEqual(picked("--gold-wait-hours", "96", "--gold-wait-journals-under", str(journals + 1)), (0, 2))
+        # Every other reason is for an operator: archived as before.
+        for reason in (HELD, "host 42 is held for an engine image", waits + " and more"):
+            self.hold(8, reason)
+            self.assertEqual(picked("--gold-wait-hours", "96"), (1, 1), reason)
+        # Over the limit, the oldest is archived and the newest stays.
+        self.hold(8, waits)
+        code, receipt, _ = self.apply("--include-held", "--gold-wait-hours", "96", "--gold-wait-pages", "1")
+        self.assertEqual(code, 0, receipt)
+        self.assertIn(job_id(8), self.jobs_in_container())
+        self.assertNotIn(job_id(9), self.jobs_in_container())
+        manifest = json.loads((self.archive_dir / "batches/0001/manifest.json").read_text())
+        self.assertEqual((manifest["gold_wait_hours"], manifest["gold_wait_pages"]), (96, 1))
+
+    def test_the_gold_wait_needs_include_held_and_no_negative_numbers(self):
+        for extra in (("--gold-wait-hours", "1"), ("--include-held", "--gold-wait-hours", "-1"),
+                      ("--include-held", "--gold-wait-pages", "-1"),
+                      ("--include-held", "--gold-wait-journals-under", "-1")):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                run(self.argv(*extra))
+
     def test_a_held_page_another_plan_claimed_stays(self):
         # #1713: a live plan had claimed page 8 too. Archived, its journals gone, the live plan
         # would export it under the same job id, whose workunit row still exists.
