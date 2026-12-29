@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Open reading test</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header><strong>Open reading test</strong><span id="who"></span></header>
+<main>
+<h1>How well does your model read old newspapers?</h1>
+<p>Run any model over pictures cut from historic American newspapers and compare it with ours.</p>
+<p id="error" role="alert" hidden></p>
+
+<form id="signin" hidden>
+  <h2>Sign in</h2>
+  <label>Invite code <input name="invite" autocomplete="off" required></label>
+  <label>Name to show <input name="name" maxlength="60" autocomplete="nickname" required></label>
+  <button>Sign in</button>
+</form>
+
+<div id="app" hidden>
+  <section>
+    <h2>Results</h2>
+    <label class="inline">Language <select id="lang"><option value="">All</option></select></label>
+    <p>Agreement is the share of letters two readers have in common. It isn't accuracy: two readers can share a mistake. Only words that volunteers settled from the print count as right or wrong.</p>
+    <div class="scroll"><table id="results"></table></div>
+    <p id="rule" class="small"></p>
+  </section>
+  <section>
+    <h2>Your models</h2>
+    <div class="scroll"><table id="mine"></table></div>
+    <h3>Run a model</h3>
+    <ol>
+      <li><a href="/run.py" download>Download run.py</a>. It needs Python 3.9 or later and nothing else.</li>
+      <li><button id="token" type="button">Make a new site token</button> <code id="shown" hidden></code><br><span class="small">Making one signs out this account everywhere else.</span></li>
+      <li>Put the token and your provider's key in your environment, then run it:
+<pre>export USNM_BENCH_TOKEN=...
+export MODEL_API_KEY=...
+python3 run.py --site <span id="site"></span> --provider openai \
+  --endpoint https://api.example.com/v1 --model MODEL_NAME \
+  --count 300 --price-in 1.00 --price-out 5.00 --max-cost 2</pre></li>
+    </ol>
+    <p>Your provider's key stays on your computer. You pay your provider, and the script stops at the cost you set.</p>
+  </section>
+</div>
+</main>
+</body>
+</html>

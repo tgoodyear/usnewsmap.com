@@ -1,0 +1,272 @@
+// The open reading test (README.md). People bring their own model; this Worker never sees a provider's key.
+import { compare, share, wordAt } from "./score.mjs";
+
+export const INSTRUCTION =
+  "Transcribe exactly the printed text in the image. Keep the original spelling, punctuation, line breaks and hyphenation. " +
+  "Do not correct or modernise anything, and do not add anything that is not printed. If a word is unreadable, write [?] for it. " +
+  "Output only the transcription.";
+export const RANK_PAGES = 300;    // pages with a settled answer before a model gets a place
+export const RANK_ACCOUNTS = 3;   // people who ran it
+export const RANK_REPEAT = 0.95;  // how closely their runs must agree
+const TEXT_MAX = 8000;
+const enc = new TextEncoder();
+
+export class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const json = (body, status = 200) => new Response(JSON.stringify(body), {
+  status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+});
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+const random = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
+export const sha256 = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s))));
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url), path = url.pathname;
+    try {
+      if (path.startsWith("/api/")) return await api(request, env, url);
+      if (path.startsWith("/img/")) return await image(request, env, path.slice(5));
+      if (path.startsWith("/admin/")) return await admin(request, env, path);
+      return env.ASSETS.fetch(request);
+    } catch (e) {
+      if (e instanceof HttpError) return json({ error: e.message }, e.status);
+      console.error("unhandled", e?.stack ?? String(e));
+      return json({ error: "internal error" }, 500);
+    }
+  },
+};
+
+async function readText(request, max) {
+  if (Number(request.headers.get("content-length")) > max) throw new HttpError(413, "body too large");
+  const chunks = [];
+  let size = 0;
+  if (request.body) for await (const c of request.body) {
+    if ((size += c.byteLength) > max) throw new HttpError(413, "body too large");
+    chunks.push(c);
+  }
+  return new TextDecoder().decode(await new Blob(chunks).arrayBuffer());
+}
+async function readJson(request, max = 65536) {
+  let v;
+  try { v = JSON.parse(await readText(request, max)); } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw new HttpError(400, "body must be JSON");
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new HttpError(400, "body must be a JSON object");
+  return v;
+}
+function str(v, name, max, min = 1) {
+  if (typeof v !== "string") throw new HttpError(400, `${name} must be text`);
+  const s = v.trim();
+  if (s.length < min || s.length > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(s)) throw new HttpError(400, `${name} must be ${min} to ${max} characters`);
+  return s;
+}
+const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+const bearer = (request) => {
+  const a = request.headers.get("authorization") ?? "";
+  return a.startsWith("Bearer ") && a.length < 200 ? a.slice(7) : "";
+};
+
+async function accountOf(request, env, limited = false) {
+  const token = bearer(request);
+  const row = token && await env.DB.prepare("SELECT id, name FROM accounts WHERE token_hash = ?1 AND disabled = 0").bind(await sha256(token)).first();
+  if (!row) throw new HttpError(401, "sign in first");
+  if (limited && env.SEND_LIMIT && !(await env.SEND_LIMIT.limit({ key: row.id })).success) throw new HttpError(429, "too fast, wait a few seconds");
+  return row;
+}
+
+const sorted = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+export async function modelRow({ name, provider, settings = {} }) {
+  const n = str(name, "name", 120), p = str(provider, "provider", 60);
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new HttpError(400, "settings must be a JSON object");
+  const s = JSON.stringify(sorted(settings));
+  if (s.length > 2000) throw new HttpError(400, "settings are too long");
+  if (/api[_-]?key|authorization|secret|password/i.test(s)) throw new HttpError(400, "settings must not hold a key or password");
+  return { id: "m_" + (await sha256(JSON.stringify([n.toLowerCase(), p.toLowerCase(), s]))).slice(0, 20), name: n, provider: p, settings: s };
+}
+
+// What must never be stored: an e-mail address, or the tool's own instructions in place of the page.
+export function unfit(text) {
+  if (/[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}/u.test(text)) return "the text holds an e-mail address";
+  if (/<\/?(?:system|function_calls|tool_use|antml|invoke)|system-reminder|<\|im_(?:start|end)\|>/i.test(text) || text.includes(INSTRUCTION.slice(0, 50)))
+    return "the text holds instructions given to the model";
+  return null;
+}
+
+async function api(request, env, url) {
+  const route = `${request.method} ${url.pathname.slice(5)}`;
+  if (route === "POST signin") return signin(request, env);
+  const me = await accountOf(request, env, route === "POST readings");
+  switch (route) {
+    case "GET me": {
+      const { results } = await env.DB.prepare(`SELECT m.id, m.name, m.provider, m.settings,
+        (SELECT COUNT(*) FROM readings r WHERE r.model = m.id AND r.account = ?1) AS done
+        FROM members b JOIN models m ON m.id = b.model WHERE b.account = ?1 ORDER BY b.terms_at DESC`).bind(me.id).all();
+      return json({ name: me.name, models: results, langs: await langs(env) });
+    }
+    case "POST token": {
+      const token = random(32);
+      await env.DB.prepare("UPDATE accounts SET token_hash = ?1 WHERE id = ?2").bind(await sha256(token), me.id).run();
+      return json({ token });
+    }
+    case "POST models": {
+      const b = await readJson(request);
+      if (b.terms !== true) throw new HttpError(400, "confirm that your account's terms let you share the model's output");
+      const m = await modelRow(b), now = Date.now();
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO models (id, name, provider, settings, created) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING").bind(m.id, m.name, m.provider, m.settings, now),
+        env.DB.prepare("INSERT INTO members (model, account, terms_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING").bind(m.id, me.id, now),
+      ]);
+      if ((await env.DB.prepare("SELECT own FROM models WHERE id = ?1").bind(m.id).first()).own) throw new HttpError(409, "this project already runs that model; change the name or settings");
+      return json({ model: m.id });
+    }
+    case "GET batch": {
+      const model = await memberOf(env, url.searchParams.get("model"), me.id);
+      const size = Math.min(50, Math.max(1, Number(url.searchParams.get("size")) || 10));
+      const lang = url.searchParams.get("lang") || null;
+      const { results } = await env.DB.prepare(`SELECT id AS task, image, width, height FROM tasks t WHERE (?3 IS NULL OR lang = ?3)
+        AND NOT EXISTS (SELECT 1 FROM readings r WHERE r.task = t.id AND r.model = ?1 AND r.account = ?2) ORDER BY ord LIMIT ?4`).bind(model, me.id, lang, size).all();
+      return json({ instruction: INSTRUCTION, items: results.map((r) => ({ ...r, image: "/img/" + r.image })) });
+    }
+    case "POST readings": return send(request, env, me);
+    case "GET results": return json(await results(env, url.searchParams.get("lang") || null));
+    default: throw new HttpError(404, "no such page");
+  }
+}
+
+async function signin(request, env) {
+  if (env.SIGNIN_LIMIT && !(await env.SIGNIN_LIMIT.limit({ key: request.headers.get("cf-connecting-ip") ?? "local" })).success) throw new HttpError(429, "too many tries, wait a minute");
+  const b = await readJson(request);
+  const code = await sha256(str(b.invite, "invite code", 100)), name = str(b.name, "name", 60), now = Date.now();
+  // Spending the code is one statement, so two tries at once can't both use it.
+  const inv = await env.DB.prepare("UPDATE invites SET used = ?2 WHERE code_hash = ?1 AND used IS NULL RETURNING account").bind(code, now).first();
+  if (!inv) throw new HttpError(403, "that invite code isn't valid or was already used");
+  const token = random(32), hash = await sha256(token);
+  if (inv.account) await env.DB.prepare("UPDATE accounts SET token_hash = ?1 WHERE id = ?2").bind(hash, inv.account).run();
+  else await env.DB.prepare("INSERT INTO accounts (id, name, token_hash, created) VALUES (?1, ?2, ?3, ?4)").bind("a_" + random(8), name, hash, now).run();
+  return json({ token });
+}
+
+async function memberOf(env, model, account) {
+  if (typeof model !== "string" || !await env.DB.prepare("SELECT 1 FROM members WHERE model = ?1 AND account = ?2").bind(model, account).first())
+    throw new HttpError(404, "name this model first");
+  return model;
+}
+const langs = async (env) => (await env.DB.prepare("SELECT lang, COUNT(*) AS tasks, COUNT(DISTINCT page) AS pages FROM tasks GROUP BY lang ORDER BY tasks DESC").all()).results;
+
+async function send(request, env, me) {
+  const b = await readJson(request);
+  const model = await memberOf(env, b.model, me.id);
+  if (typeof b.text !== "string" || b.text.length > TEXT_MAX) throw new HttpError(400, `text must be at most ${TEXT_MAX} characters`);
+  const status = b.status ?? "ok";
+  if (!["ok", "cut_off", "refused"].includes(status)) throw new HttpError(400, "status must be ok, cut_off or refused");
+  const text = b.text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
+  const why = unfit(text);
+  if (why) throw new HttpError(422, why);
+  const task = await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(String(b.task)).first();
+  if (!task) throw new HttpError(404, "no such task");
+  await store(env, task, { model, account: me.id, text, status, tokens_in: count(b.tokens_in), tokens_out: count(b.tokens_out) });
+  return json({ ok: true });   // no score, so nobody tunes to one picture
+}
+
+// Saves a reading with its comparisons. The first reading of a task by an account and model stays.
+async function store(env, task, r) {
+  const { results: others } = await env.DB.prepare(`SELECT r.model, r.account, r.text, m.own FROM readings r JOIN models m ON m.id = r.model
+    WHERE r.task = ?1 AND (?3 = 'own' OR m.own = 1 OR (r.model = ?2 AND r.account != ?3))`).bind(task.id, r.model, r.account).all();
+  const ok = task.word ? Number(wordAt(r.text, task.word, task.word_at)) : null;
+  const put = "INSERT INTO compared (task, model, account, against, other, d, m) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3 AND at = ?8 AND text = ?9) ON CONFLICT DO NOTHING";
+  const at = Date.now(), sql = [env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING`).bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, at)];
+  const own = r.account === "own";
+  for (const o of others) {
+    if (o.model === r.model && o.account === r.account) continue;
+    const { d, m } = compare(r.text, o.text);
+    if (o.own || o.model === r.model) sql.push(env.DB.prepare(put).bind(task.id, r.model, r.account, o.model === r.model ? "self" : o.model, o.account, d, m, at, r.text));
+    // a reader of ours that arrives later is compared with what is already there
+    if (own) sql.push(env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m) SELECT ?1, ?2, ?3, ?4, 'own', ?5, ?6
+      WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?4 AND account = 'own' AND at = ?7 AND text = ?8) ON CONFLICT DO NOTHING`).bind(task.id, o.model, o.account, r.model, d, m, at, r.text));
+  }
+  await env.DB.batch(sql);
+}
+
+export async function results(env, lang) {
+  const [models, agree, words] = (await env.DB.batch([
+    env.DB.prepare(`SELECT m.id, m.name, m.provider, m.settings, m.own, COUNT(DISTINCT r.task) AS tasks, COUNT(DISTINCT t.page) AS pages,
+      COUNT(DISTINCT r.account) AS accounts, SUM(r.status = 'refused') AS refused, SUM(r.status = 'cut_off') AS cut_off
+      FROM readings r JOIN models m ON m.id = r.model JOIN tasks t ON t.id = r.task WHERE ?1 IS NULL OR t.lang = ?1 GROUP BY m.id`).bind(lang),
+    env.DB.prepare(`SELECT model, against, COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm FROM
+      (SELECT c.model, c.against, SUM(c.d) * 1.0 / COUNT(DISTINCT c.account) AS d, SUM(c.m) * 1.0 / COUNT(DISTINCT c.account) AS m
+       FROM compared c JOIN tasks t ON t.id = c.task WHERE ?1 IS NULL OR t.lang = ?1 GROUP BY c.model, c.against, t.page) GROUP BY model, against`).bind(lang),
+    env.DB.prepare(`SELECT model, COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm FROM
+      (SELECT r.model, SUM(1 - r.word_ok) * 1.0 / COUNT(DISTINCT r.account) AS d, COUNT(*) * 1.0 / COUNT(DISTINCT r.account) AS m
+       FROM readings r JOIN tasks t ON t.id = r.task WHERE r.word_ok IS NOT NULL AND (?1 IS NULL OR t.lang = ?1) GROUP BY r.model, t.page) GROUP BY model`).bind(lang),
+  ])).map((x) => x.results);
+  const own = models.filter((m) => m.own).sort((a, b) => a.name.localeCompare(b.name));
+  const rows = models.map((m) => {
+    const of = (against) => { const s = agree.find((a) => a.model === m.id && a.against === against); return s ? { ...share(s), pages: s.pages } : null; };
+    const w = words.find((x) => x.model === m.id), repeat = of("self");
+    // The settled words come from places where Tesseract and the Library of Congress text differ and one of them is right, which
+    // favours Tesseract, so it gets no word score.
+    const word = w && !/tesseract/i.test(m.name) ? { ...share(w), pages: w.pages, words: Math.round(w.m) } : null;
+    return { ...m, own: !!m.own, agreement: Object.fromEntries(own.filter((o) => o.id !== m.id).map((o) => [o.id, of(o.id)])), repeat, word,
+      ranked: !m.own && !!word && word.pages >= RANK_PAGES && m.accounts >= RANK_ACCOUNTS && repeat?.value >= RANK_REPEAT };
+  });
+  rows.sort((a, b) => b.ranked - a.ranked || (a.ranked ? b.word.value - a.word.value : a.own - b.own || a.name.localeCompare(b.name)));
+  return { rank_pages: RANK_PAGES, rank_accounts: RANK_ACCOUNTS, readers: own.map(({ id, name }) => ({ id, name })), rows };
+}
+
+async function image(request, env, key) {
+  await accountOf(request, env);
+  if (!/^[a-f0-9]{32}\.jpg$/.test(key)) throw new HttpError(404, "no such picture");
+  const o = await env.IMAGES.get(key);
+  if (!o) throw new HttpError(404, "no such picture");
+  return new Response(o.body, { headers: { "content-type": "image/jpeg", "cache-control": "private, max-age=86400", "x-content-type-options": "nosniff" } });
+}
+
+async function admin(request, env, path) {
+  const given = await sha256(bearer(request)), want = await sha256(env.ADMIN_TOKEN ?? random(32));
+  if (given !== want) throw new HttpError(401, "admin only");
+  const route = `${request.method} ${path.slice(7)}`;
+  if (route === "POST invites") {
+    const b = await readJson(request), code = random(12);
+    if (b.account && !await env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?1").bind(b.account).first()) throw new HttpError(404, "no such account");
+    await env.DB.prepare("INSERT INTO invites (code_hash, account, created) VALUES (?1, ?2, ?3)").bind(await sha256(code), b.account ?? null, Date.now()).run();
+    return json({ invite: code });
+  }
+  if (route === "POST disable") {   // stops the account and takes its readings out of every figure
+    const id = str((await readJson(request)).account, "account", 40);
+    await env.DB.batch(["UPDATE accounts SET disabled = 1 WHERE id = ?1", "DELETE FROM compared WHERE account = ?1 OR other = ?1", "DELETE FROM readings WHERE account = ?1"].map((q) => env.DB.prepare(q).bind(id)));
+    return json({ ok: true });
+  }
+  if (route.startsWith("POST image/")) {
+    const key = route.slice(11);
+    if (!/^[a-f0-9]{32}\.jpg$/.test(key)) throw new HttpError(400, "a picture's name is 32 hex digits and .jpg");
+    await env.IMAGES.put(key, await request.arrayBuffer(), { httpMetadata: { contentType: "image/jpeg" } });
+    return json({ ok: true });
+  }
+  const lines = async () => (await readText(request, 8 << 20)).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  if (route === "POST tasks") {
+    const rows = await lines();
+    const q = env.DB.prepare("INSERT INTO tasks (id, ord, lang, year, page, image, width, height, word, word_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (id) DO NOTHING");
+    for (let i = 0; i < rows.length; i += 100) await env.DB.batch(rows.slice(i, i + 100).map((t) => q.bind(t.id, t.ord, t.lang, t.year ?? null, t.page, t.image, t.width, t.height, t.word ?? null, t.word_at ?? null)));
+    return json({ rows: rows.length });
+  }
+  if (route === "POST readings") {   // this project's own readers: {reader: {name, provider, settings}, task, text}
+    const rows = await lines(), seen = new Map();
+    let skipped = 0;
+    for (const r of rows) {
+      const key = JSON.stringify(r.reader);
+      if (!seen.has(key)) {
+        const m = await modelRow(r.reader);
+        await env.DB.prepare("INSERT INTO models (id, name, provider, settings, own, created) VALUES (?1, ?2, ?3, ?4, 1, ?5) ON CONFLICT (id) DO UPDATE SET own = 1").bind(m.id, m.name, m.provider, m.settings, Date.now()).run();
+        seen.set(key, m.id);
+      }
+      const task = await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(r.task).first();
+      if (!task || typeof r.text !== "string" || r.text.length > TEXT_MAX || unfit(r.text)) { skipped++; continue; }
+      await store(env, task, { model: seen.get(key), account: "own", text: r.text, status: "ok", tokens_in: null, tokens_out: null });
+    }
+    return json({ rows: rows.length, skipped });
+  }
+  throw new HttpError(404, "no such page");
+}

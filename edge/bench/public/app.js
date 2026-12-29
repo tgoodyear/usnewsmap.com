@@ -1,0 +1,78 @@
+const $ = (id) => document.getElementById(id);
+const KEY = "usnm-bench-token";
+let token = localStorage.getItem(KEY);
+const NAMES = new Intl.DisplayNames(["en"], { type: "language" });
+const langName = (l) => { try { return NAMES.of(l); } catch { return l; } };
+const num = (n) => Number(n).toLocaleString("en-US");
+const pct = (v) => (v * 100).toFixed(1) + "%";
+
+async function call(path, init = {}) {
+  const r = await fetch("/api/" + path, { ...init, headers: token ? { authorization: "Bearer " + token } : {} });
+  const b = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(b.error ?? "something went wrong"), { status: r.status });
+  return b;
+}
+const post = (path, body = {}) => call(path, { method: "POST", body: JSON.stringify(body) });
+const fail = (e) => { $("error").textContent = e ? e.message : ""; $("error").hidden = !e; };
+
+// Everything from the server is put in as text, never as HTML.
+function cell(tag, text, small) {
+  const c = document.createElement(tag);
+  c.append(text);
+  if (small) { const s = document.createElement("small"); s.append(small); c.append(s); }
+  return c;
+}
+function table(el, heads, rows) {
+  const tr = (cells) => { const r = document.createElement("tr"); r.append(...cells); return r; };
+  const h = document.createElement("thead"), b = document.createElement("tbody");
+  h.append(tr(heads.map((x) => cell("th", x))));
+  b.append(...rows.map(tr));
+  el.replaceChildren(h, b);
+}
+const settingsOf = (s) => Object.entries(JSON.parse(s)).map(([k, v]) => `${k} ${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ");
+const figure = (f, unit) => (f ? cell("td", pct(f.value), `${f.low == null ? "" : `${pct(f.low)} to ${pct(f.high)}, `}${unit(f)}`) : cell("td", "–"));
+const pages = (f) => `${num(f.pages)} ${f.pages === 1 ? "page" : "pages"}`;
+
+async function results() {
+  const r = await call("results?lang=" + encodeURIComponent($("lang").value));
+  if (!r.rows.length) table($("results"), ["No readings yet"], []);
+  else table($("results"), ["Place", "Model", "Read", ...r.readers.map((o) => "Agrees with " + o.name), "Settled words right", "Repeat runs agree"], r.rows.map((m, i) => [
+    cell("td", m.ranked ? String(i + 1) : "–"),
+    cell("td", m.name, [m.own ? "ours" : m.provider, settingsOf(m.settings)].filter(Boolean).join(", ")),
+    cell("td", num(m.tasks), `${num(m.pages)} pages${m.own ? "" : `, ${m.accounts} ${m.accounts === 1 ? "person" : "people"}`}${m.refused ? `, ${num(m.refused)} refused` : ""}${m.cut_off ? `, ${num(m.cut_off)} cut off` : ""}`),
+    ...r.readers.map((o) => (o.id === m.id ? cell("td", "–") : figure(m.agreement[o.id], pages))),
+    figure(m.word, (f) => `${num(f.words)} words, ${pages(f)}`),
+    figure(m.repeat, pages),
+  ]));
+  $("rule").textContent = `A model gets a place after ${r.rank_pages} pages with settled words, run by at least ${r.rank_accounts} people whose readings agree. Ranges are 95% confidence.`;
+}
+
+async function show() {
+  $("signin").hidden = !!token; $("app").hidden = !token;
+  if (!token) return;
+  try {
+    const me = await call("me");
+    $("who").textContent = me.name; $("site").textContent = location.origin;
+    const at = $("lang").value;
+    $("lang").replaceChildren(new Option("All", ""), ...me.langs.map((l) => new Option(`${langName(l.lang)} (${num(l.tasks)})`, l.lang)));
+    $("lang").value = at;
+    table($("mine"), me.models.length ? ["Model", "Pictures read"] : ["None yet"], me.models.map((m) => [cell("td", m.name, `${m.provider}, ${settingsOf(m.settings)}`), cell("td", num(m.done))]));
+    await results();
+  } catch (e) {
+    if (e.status === 401) { token = null; localStorage.removeItem(KEY); return show(); }
+    fail(e);
+  }
+}
+$("signin").addEventListener("submit", async (ev) => {
+  ev.preventDefault(); fail();
+  try {
+    token = (await post("signin", Object.fromEntries(new FormData(ev.target)))).token;
+    localStorage.setItem(KEY, token); await show();
+  } catch (e) { fail(e); }
+});
+$("token").addEventListener("click", async () => {
+  fail();
+  try { token = (await post("token")).token; localStorage.setItem(KEY, token); $("shown").textContent = token; $("shown").hidden = false; } catch (e) { fail(e); }
+});
+$("lang").addEventListener("change", () => { fail(); results().catch(fail); });
+show();

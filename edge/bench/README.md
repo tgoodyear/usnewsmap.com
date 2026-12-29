@@ -1,0 +1,30 @@
+# Open reading test
+
+People run their own model over pictures cut from historic American newspapers, and the site compares what it read with this project's own readers. This is a first version that runs on one computer. Nothing deploys it, and `wrangler.jsonc` holds placeholder ids.
+
+## How it works
+
+1. An admin makes an invite code. It works once and gives the contributor a site token. The site stores only the token's SHA-256.
+2. The contributor downloads `run.py` and runs it with their own provider key. The key stays on their computer. The script fetches pictures, asks the model to transcribe them, sends back the text, and stops at the cost they set.
+3. A model is its name, where it ran and its settings. Any change makes another model. Every model gets the pictures in the same order, so two models that stop early have still read the same ones.
+4. The first reading of a picture by an account and model stays. A submission gets no score back.
+
+## What the figures mean
+
+- **Agreement** is 1 minus the edits between two readings divided by the length of the longer one, summed over pictures. Spaces, line breaks, words split at a line end and the long s don't count as differences; capitals do. The range is a 95% range that treats each newspaper page as one draw. Agreement isn't accuracy, because two readers can share a mistake.
+- **Settled words** measure accuracy. On check lines, volunteers looked at the print and settled one word. A reading is right if that word appears within a fifth of the line of its place. Only sets that have closed are used.
+- **Repeat** is the agreement between different accounts' runs of the same model.
+- A model is ranked only with settled words from 300 pages, runs by three accounts, and a repeat of 95% or more. The one closed English set loaded so far has 63 pages, so no model can be ranked yet.
+
+## Limits
+
+- The settled words come from places where Tesseract and the Library of Congress text differ and one of them is right. That favours Tesseract, so it gets no word score. The pages were also picked for damage, so the words are harder than usual.
+- Check lines are single lines and other pictures are blocks of text, so a contributor could tell them apart by shape.
+- Someone can send text a person typed or another model wrote. Three accounts per model and the repeat figure make that harder; they don't rule it out.
+- The pictures come from pages the Library of Congress has already put online, so a model may have seen them in training.
+
+## Running it
+
+`dev/test.sh` needs Node 22 or later and Python 3.9 or later. It runs the unit tests, then starts the site locally and walks through invites, `run.py`, scoring and refusals. `--keep` leaves the site running.
+
+`load.mjs` loads a set: `tasks.jsonl`, `images.jsonl` and `readings.jsonl` in one folder. Task ids and picture names are random, so they don't give away the page.
