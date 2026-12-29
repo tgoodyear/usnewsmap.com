@@ -83,6 +83,7 @@ impl Project {
             .unwrap();
         }
         let mut results = String::from("<archive>\n");
+        let mut index = String::new();
         for t in tries {
             write!(
                 results,
@@ -96,7 +97,9 @@ impl Project {
                 t.id, t.unit, t.outcome, t.log, t.exit
             )
             .unwrap();
+            writeln!(index, "{}     {stamp}    unit_{}_0", t.id, t.unit).unwrap();
         }
+        std::fs::write(result_index(&self.path("archives"), stamp), index).unwrap();
         std::fs::write(workunit_file(&self.path("archives"), stamp), wu + end).unwrap();
         std::fs::write(result_file(&self.path("archives"), stamp), results + end).unwrap();
     }
@@ -324,6 +327,41 @@ fn a_cut_off_record_is_counted_and_left_out() {
     let pointer = update(&p.args(), at(0)).unwrap().unwrap();
     let e = &pointer.exports[&100];
     assert_eq!((e.attempts["ok"], e.cut_off, e.rows), (1, 1, 2));
+    assert_eq!(pointer.missing, BTreeSet::from([11]));
+}
+
+#[test]
+fn an_attempt_an_export_names_but_lacks_is_missing_until_a_later_one_has_it() {
+    let p = Project::new();
+    let of = |id| Try { id, unit: 1, ..OK };
+    p.export(100, &[(1, BUNDLE)], &[of(10)], "");
+    // The index got further than the results.
+    let index = "10     100    unit_1_0\n11     100    unit_1_1\n12     100    unit_1_2\n1";
+    std::fs::write(result_index(&p.path("archives"), 100), index).unwrap();
+    p.export(200, &[(2, CROPS)], &[], END);
+    let first = update(&p.args(), at(0)).unwrap().unwrap();
+    assert_eq!(first.missing, BTreeSet::from([11, 12]));
+
+    p.export(300, &[(1, BUNDLE)], &[of(12)], END);
+    let next = update(&p.args(), at(1)).unwrap().unwrap();
+    assert_eq!(next.missing, BTreeSet::from([11]));
+    assert_eq!(next.rows, 4);
+}
+
+#[test]
+fn a_finished_export_must_hold_the_attempts_its_index_names() {
+    let p = Project::new();
+    let one = Try {
+        id: 10,
+        unit: 1,
+        ..OK
+    };
+    p.export(100, &[(1, BUNDLE)], &[one], END);
+    for index in ["", "11     100    unit_1_0\n"] {
+        std::fs::write(result_index(&p.path("archives"), 100), index).unwrap();
+        let error = format!("{:#}", update(&p.args(), at(0)).unwrap_err());
+        assert!(error.contains("its index has"), "{error}");
+    }
 }
 
 #[test]
@@ -621,6 +659,10 @@ fn an_export_that_gave_only_jobs_may_not_change_either() {
     p.export(200, &[(1, BUNDLE), (2, CROPS)], &[], END);
     let error = update(&args, at(1)).unwrap_err().to_string();
     assert!(error.contains("export 200 changed after jobs"), "{error}");
+    // Nor may it lose its results, which would make it look like one still being written.
+    p.export(200, &[(1, BUNDLE)], &[], END);
+    std::fs::remove_file(result_file(&p.path("archives"), 200)).unwrap();
+    assert!(update(&args, at(1)).is_err());
 }
 
 #[test]
@@ -818,7 +860,7 @@ fn what_a_computer_sent_cannot_end_its_own_document() {
             seen.push((a.id, a.exit_status, a.validate_state));
             Ok(())
         });
-        pass.map(|p| (seen, p.source.values().sum::<u64>(), p.cut_off))
+        pass.map(|p| (seen, p.source.values().sum::<u64>(), p.cut_off.len()))
     };
     let whole = (vec![(1, Some(197), Some(2))], 1, 0);
     let forged = "  <exit_status>0</exit_status>\n  <validate_state>1</validate_state>\n";
@@ -838,4 +880,45 @@ fn what_a_computer_sent_cannot_end_its_own_document() {
     long.push_str(&"x".repeat(65_535 - long.len()));
     assert_eq!(read(&long).unwrap(), whole);
     assert!(read(&(long + "x")).is_err());
+    // An element too long for BOINC's buffer leaves its opening tag alone.
+    for sent in [
+        "<file_info>",
+        "<file_info>\n</file_info><file_info>",
+        "<file_info><file_info>\n</file_info>",
+        // The real end then lies in what counts as the log, which is the computer's own anyway.
+        "<file_info></xml_doc_out>\n  <stderr_out>\n</file_info>",
+    ] {
+        assert_eq!(read(sent).unwrap(), whole, "{sent}");
+    }
+    // The same tag before a forged end: the real one shows it.
+    for sent in [
+        format!("<file_info></xml_doc_out>\n{forged}</file_info>"),
+        "<file_info></xml_doc_out>\n  <stderr_out></stderr_out>\n</file_info>".into(),
+    ] {
+        assert!(read(&sent).is_err(), "{sent}");
+    }
+}
+
+#[test]
+fn an_attempt_made_up_by_a_computer_is_not_in_the_index() {
+    let p = Project::new();
+    let one = [Try {
+        id: 10,
+        unit: 1,
+        ..OK
+    }];
+    let tail = "  <stderr_out></stderr_out>\n  <exit_status>0</exit_status>\n</result_archive>\n";
+    for end in [END, ""] {
+        p.export(100, &[(1, BUNDLE)], &one, end);
+        p.export(200, &[(2, CROPS)], &[], END);
+        let path = result_file(&p.path("archives"), 100);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let sent = format!(
+            "<file_info></xml_doc_out>\n{tail}<result_archive>\n  <id>11</id>\n  \
+             <workunitid>1</workunitid>\n  <outcome>1</outcome>\n  <xml_doc_out><file_info>"
+        );
+        std::fs::write(&path, text.replacen("<file_info>", &sent, 1)).unwrap();
+        let error = format!("{:#}", update(&p.args(), at(0)).unwrap_err());
+        assert!(error.contains("its index has"), "{error}");
+    }
 }

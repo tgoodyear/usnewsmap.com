@@ -15,6 +15,8 @@ Work that `boinc/scripts/archive_history.py db` removed from the database never 
 
 `db_purge` writes a job after its attempts. When it is stopped in between, the job is in a later export, and the run looks for it there. If no finished export holds it yet, the run fails and a later one succeeds.
 
+When it is stopped while it writes an attempt, the export holds only part of it, or only its line in the index beside the results (`result_index_<time>.xml`). BOINC's database may have dropped the attempt already. `missing` in `current.json` lists the attempts that are named this way and that no export has given whole. The table lacks them, so check that list before relying on a count. A finished export must hold exactly the attempts its index names, or the run fails.
+
 Work that reads no page (quality estimates, checks of a computer) is counted and left out.
 
 ## Running it

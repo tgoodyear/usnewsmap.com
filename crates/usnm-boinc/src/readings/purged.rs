@@ -49,7 +49,27 @@ pub struct Workunit {
 pub struct Pass {
     /// Attempts by outcome, counted from the lines themselves and not from the records.
     pub source: BTreeMap<String, u64>,
-    pub cut_off: u64,
+    /// The records without an end, by the attempt's id where the record got that far.
+    pub cut_off: Vec<Option<i64>>,
+    /// Documents taken to end in a way that a computer could also have sent. The attempts read
+    /// must then be the ones in the export's index, which holds nothing from a computer.
+    pub uncertain_ends: u64,
+}
+
+/// The attempts in a result index, `<id> <time> <name>` a line. A last line without its end is
+/// passed over.
+pub fn index(path: &Path) -> anyhow::Result<Vec<i64>> {
+    let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    String::from_utf8_lossy(&text)
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| {
+            line.split_whitespace()
+                .next()
+                .and_then(|id| id.parse().ok())
+                .with_context(|| format!("{}: a line without an id", path.display()))
+        })
+        .collect()
 }
 
 /// Whether the file ends as `db_purge` ends one.
@@ -215,11 +235,27 @@ const DOCUMENTS: [&str; 4] = ["xml_doc", "xml_doc_in", "xml_doc_out", "stderr_ou
 /// The most `xml_doc_out` can hold: BOINC cuts it off there (`BLOB_SIZE` less its end mark).
 const DOC_OUT_MAX: usize = 65_535;
 
-/// Whether `xml_doc_out` really ends where a closing tag stands, after `before`. `db_purge` writes
-/// it as the computer sent it, unescaped: whole `<file_info>` elements, each copied up to its
-/// first `</file_info>`. A closing tag anywhere else is the computer's own text.
-fn doc_out_ends(before: &[u8]) -> bool {
-    before.is_empty() || before.ends_with(b"</file_info>") || before.len() == DOC_OUT_MAX
+/// Whether `xml_doc_out` ends where a closing tag stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    No,
+    Yes,
+    /// After a bare `<file_info>`. BOINC leaves that of an element too long for its buffer, but
+    /// it can also be the start of an element whose text begins with a closing tag.
+    Uncertain,
+}
+
+/// Judges a closing tag after `before`. `db_purge` writes `xml_doc_out` as the computer sent it,
+/// unescaped: `<file_info>` elements, each copied up to its first `</file_info>`. A closing tag
+/// anywhere else is the computer's own text.
+fn doc_out_end(before: &[u8]) -> End {
+    if before.is_empty() || before.ends_with(b"</file_info>") || before.len() == DOC_OUT_MAX {
+        End::Yes
+    } else if before.ends_with(b"<file_info>") {
+        End::Uncertain
+    } else {
+        End::No
+    }
 }
 
 /// One record: its columns, and the documents asked for.
@@ -227,6 +263,16 @@ fn doc_out_ends(before: &[u8]) -> bool {
 struct Record {
     columns: BTreeMap<String, String>,
     document: String,
+    /// Its `xml_doc_out` was taken to end at an uncertain place.
+    uncertain: bool,
+}
+
+/// How a pass over an export's records went.
+#[derive(Default)]
+struct Records {
+    /// The records without an end, by id where they got that far.
+    cut_off: Vec<Option<i64>>,
+    uncertain_ends: u64,
 }
 
 impl Record {
@@ -240,18 +286,18 @@ impl Record {
 
 /// Reads `<tag>` … `</tag>` records and gives each to `each`, with the text of the document
 /// column `wanted`. `line_seen` first sees every line that isn't inside a document: what a
-/// computer sent may hold lines that look like a record's own. Returns the records cut off.
+/// computer sent may hold lines that look like a record's own.
 fn records(
     from: impl Read,
     tag: &str,
     wanted: &str,
     mut line_seen: impl FnMut(&str),
     mut each: impl FnMut(Record) -> anyhow::Result<()>,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<Records> {
     let (begin, end) = (format!("<{tag}>"), format!("</{tag}>"));
     let mut from = BufReader::with_capacity(1 << 20, from);
-    let (mut bytes, mut record, mut inside, mut cut_off) =
-        (Vec::new(), None::<Record>, None::<&str>, 0);
+    let (mut bytes, mut record, mut inside) = (Vec::new(), None::<Record>, None::<&str>);
+    let mut done = Records::default();
     // `xml_doc_out` so far, in the bytes of the export.
     let mut doc_out = Vec::new();
     loop {
@@ -264,7 +310,7 @@ fn records(
         if inside.is_none() {
             line_seen(&line);
             if bare == begin {
-                cut_off += u64::from(record.is_some());
+                done.cut_off.extend(record.take().map(|r| r.int("id")));
                 record = Some(Record::default());
                 continue;
             }
@@ -290,9 +336,14 @@ fn records(
                 let ends = if name == "xml_doc_out" {
                     doc_out.extend_from_slice(&bytes);
                     let sent = doc_out.strip_prefix(b"  <xml_doc_out>").unwrap_or(&doc_out);
-                    let ends = sent
+                    let end = sent
                         .strip_suffix(b"</xml_doc_out>\n")
-                        .is_some_and(doc_out_ends);
+                        .map_or(End::No, doc_out_end);
+                    if end == End::Uncertain {
+                        r.uncertain = true;
+                        done.uncertain_ends += 1;
+                    }
+                    let ends = end != End::No;
                     ensure!(
                         ends || sent.len() <= DOC_OUT_MAX,
                         "an xml_doc_out longer than BOINC stores"
@@ -306,7 +357,14 @@ fn records(
                 }
             }
             None => {
-                if let Some((name, value)) = column(&line) {
+                let column = column(&line);
+                // Had the document gone on, its real end would stand among the columns, and the
+                // columns after it would come a second time.
+                ensure!(
+                    !r.uncertain || column.is_some_and(|(name, _)| !r.columns.contains_key(name)),
+                    "it isn't clear where an xml_doc_out ends"
+                );
+                if let Some((name, value)) = column {
                     r.columns
                         .entry(name.to_owned())
                         .or_insert_with(|| value.to_owned());
@@ -314,7 +372,8 @@ fn records(
             }
         }
     }
-    Ok(cut_off + u64::from(record.is_some()))
+    done.cut_off.extend(record.map(|r| r.int("id")));
+    Ok(done)
 }
 
 /// Every attempt in a result export.
@@ -324,7 +383,7 @@ pub fn attempts(
 ) -> anyhow::Result<Pass> {
     let mut source: BTreeMap<String, u64> = BTreeMap::new();
     let mut last: Option<&'static str> = None;
-    let cut_off = records(
+    let read = records(
         from,
         "result_archive",
         "stderr_out",
@@ -357,7 +416,11 @@ pub fn attempts(
             })
         },
     )?;
-    Ok(Pass { source, cut_off })
+    Ok(Pass {
+        source,
+        cut_off: read.cut_off,
+        uncertain_ends: read.uncertain_ends,
+    })
 }
 
 /// Every job in a workunit export. Returns the records cut off.
@@ -365,7 +428,7 @@ pub fn workunits(
     from: impl Read,
     mut each: impl FnMut(Workunit) -> anyhow::Result<()>,
 ) -> anyhow::Result<u64> {
-    records(
+    let read = records(
         from,
         "workunit_archive",
         "xml_doc",
@@ -393,5 +456,6 @@ pub fn workunits(
                 list: lists.first().map(|&l| l.to_owned()),
             })
         },
-    )
+    )?;
+    Ok(read.cut_off.len() as u64)
 }

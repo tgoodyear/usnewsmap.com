@@ -67,6 +67,9 @@ pub struct ReadingsArgs {
     pub max_attempts: Option<u64>,
 }
 
+/// The sizes of an export's result file and workunit file.
+type Sizes = (u64, u64);
+
 /// What one `db_purge` export held and what the table took from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Export {
@@ -84,9 +87,10 @@ pub struct Export {
     /// Attempts whose workunit is in another export: `db_purge` stopped between the two.
     #[serde(default)]
     pub unit_elsewhere: u64,
-    /// The exports those workunits came from, with the size of each one's workunit file.
+    /// The exports those workunits came from, with the sizes of each one's result file and
+    /// workunit file. Such an export was finished then, so it may lose neither.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub units_from: BTreeMap<u64, u64>,
+    pub units_from: BTreeMap<u64, Sizes>,
     /// Records cut off at the end of the file.
     pub cut_off: u64,
     /// Kept attempts whose page list is gone: one row each, with no page.
@@ -110,6 +114,10 @@ pub struct Pointer {
     /// a later export, and it stays out then too, whatever the list says by that time.
     #[serde(default)]
     pub withheld: BTreeSet<i64>,
+    /// Attempts an export names but doesn't hold whole, because `db_purge` was stopped while it
+    /// wrote them, and that no other export has given. The table lacks them.
+    #[serde(default)]
+    pub missing: BTreeSet<i64>,
     /// By the number in the export's file names, the time `db_purge` opened it.
     pub exports: BTreeMap<u64, Export>,
 }
@@ -165,6 +173,10 @@ fn result_file(dir: &Path, stamp: u64) -> PathBuf {
     dir.join(format!("result_archive_{stamp}.xml"))
 }
 
+fn result_index(dir: &Path, stamp: u64) -> PathBuf {
+    dir.join(format!("result_index_{stamp}.xml"))
+}
+
 fn workunit_file(dir: &Path, stamp: u64) -> PathBuf {
     dir.join(format!("wu_archive_{stamp}.xml"))
 }
@@ -175,7 +187,7 @@ fn size(path: &Path) -> anyhow::Result<u64> {
         .len())
 }
 
-fn sizes(dir: &Path, stamp: u64) -> anyhow::Result<(u64, u64)> {
+fn sizes(dir: &Path, stamp: u64) -> anyhow::Result<Sizes> {
     Ok((
         size(&result_file(dir, stamp))?,
         size(&workunit_file(dir, stamp))?,
@@ -253,12 +265,12 @@ fn rows_of(
 /// The jobs of `attempts`, which export `stamp` doesn't hold, from the other finished exports.
 /// `db_purge` writes a job after its attempts, so one that is stopped in between leaves the job
 /// to the next export. Until that one is finished this fails, and a later run succeeds. Also
-/// returns the exports the jobs came from, with the size of each one's workunit file.
+/// returns the exports the jobs came from, with the sizes of each one's two files.
 fn units_elsewhere(
     archives: &Path,
     stamp: u64,
     attempts: &[Attempt],
-) -> anyhow::Result<(BTreeMap<i64, Workunit>, BTreeMap<u64, u64>)> {
+) -> anyhow::Result<(BTreeMap<i64, Workunit>, BTreeMap<u64, Sizes>)> {
     let mut missing: BTreeSet<i64> = attempts.iter().map(|a| a.workunit).collect();
     let (mut found, mut from) = (BTreeMap::new(), BTreeMap::new());
     let others = finished_exports(archives)?;
@@ -272,7 +284,7 @@ fn units_elsewhere(
             break;
         }
         let path = workunit_file(archives, other);
-        let (bytes, before) = (size(&path)?, found.len());
+        let (bytes, before) = (sizes(archives, other)?, found.len());
         purged::workunits(File::open(&path)?, |unit| {
             if missing.remove(&unit.id) {
                 found.insert(unit.id, unit);
@@ -281,7 +293,7 @@ fn units_elsewhere(
         })
         .with_context(|| format!("reading {}", path.display()))?;
         ensure!(
-            size(&path)? == bytes,
+            sizes(archives, other)? == bytes,
             "export {other} changed while it was read"
         );
         if found.len() > before {
@@ -297,13 +309,15 @@ fn units_elsewhere(
     Ok((found, from))
 }
 
-/// Reads one export into `writer`.
+/// Reads one export into `writer`. `missing` gains the attempts it names and doesn't hold, and
+/// loses the ones it does hold.
 fn take_export(
     args: &ReadingsArgs,
     stamp: u64,
     withhold: &BTreeSet<String>,
     seen: &mut BTreeSet<i64>,
     withheld: &mut BTreeSet<i64>,
+    missing: &mut BTreeSet<i64>,
     writer: &mut table::Writer,
 ) -> anyhow::Result<Export> {
     let (result_bytes, workunit_bytes) = sizes(&args.archives, stamp)?;
@@ -347,10 +361,12 @@ fn take_export(
         anyhow::Ok(())
     };
     let mut apart: Vec<Attempt> = Vec::new();
+    let mut ids: Vec<i64> = Vec::new();
     let path = result_file(&args.archives, stamp);
     let read = purged::attempts(File::open(&path)?, |attempt| {
         let outcome = attempt.outcome.to_owned();
         *export.attempts.entry(outcome).or_default() += 1;
+        ids.push(attempt.id);
         match units.get(&attempt.workunit) {
             Some(unit) => take(&attempt, unit, &mut export),
             None => {
@@ -369,14 +385,36 @@ fn take_export(
         }
     }
     writer.write(&rows)?;
-    export.cut_off += read.cut_off;
+    export.cut_off += read.cut_off.len() as u64;
     // Only a stopped `db_purge` cuts a record off. In a finished file it would mean that a
     // document was taken to go on past its end, over the records after it.
+    let closed = purged::is_closed(&path)?;
     ensure!(
-        read.cut_off == 0 || !purged::is_closed(&path)?,
+        read.cut_off.is_empty() || !closed,
         "{}: a record has no end",
         path.display()
     );
+    // The index is written beside the results and holds nothing a computer sent. A stopped
+    // `db_purge` may have got further in one of the two files than in the other.
+    let mut named = purged::index(&result_index(&args.archives, stamp))?;
+    named.sort_unstable();
+    ids.sort_unstable();
+    ensure!(
+        named == ids || !closed && read.uncertain_ends == 0,
+        "{}: {} attempts were read and its index has {}, or others",
+        path.display(),
+        ids.len(),
+        named.len()
+    );
+    missing.extend(
+        named
+            .into_iter()
+            .chain(read.cut_off.into_iter().flatten())
+            .filter(|id| !seen.contains(id) && !withheld.contains(id)),
+    );
+    for id in &ids {
+        missing.remove(id);
+    }
     ensure!(
         read.source == export.attempts,
         "{}: the file holds {:?}, {:?} were read",
@@ -413,15 +451,15 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
         );
         for (other, bytes) in &e.units_from {
             ensure!(
-                size(&workunit_file(&args.archives, *other))? == *bytes,
+                sizes(&args.archives, *other)? == *bytes,
                 "export {other} changed after jobs of export {stamp} were read from it"
             );
         }
     }
     let old = old.filter(|_| !args.from_scratch);
-    let (mut exports, mut withheld) = old
+    let (mut exports, mut withheld, mut missing) = old
         .as_ref()
-        .map(|p| (p.exports.clone(), p.withheld.clone()))
+        .map(|p| (p.exports.clone(), p.withheld.clone(), p.missing.clone()))
         .unwrap_or_default();
     let mut new = Vec::new();
     for stamp in finished_exports(&args.archives)? {
@@ -456,6 +494,7 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
             &withhold,
             &mut seen,
             &mut withheld,
+            &mut missing,
             &mut writer,
         )?;
         added += export.kept.values().sum::<u64>();
@@ -489,6 +528,7 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
         rows,
         waiting,
         withheld,
+        missing,
         exports,
     };
     crate::atomic_with_permissions(
