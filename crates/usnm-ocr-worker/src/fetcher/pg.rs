@@ -569,16 +569,22 @@ mod tests {
 
     #[test]
     fn an_addition_the_thread_has_started_is_waited_for() {
-        // Long enough for the thread to start on a busy machine.
-        let (ledger, inbox) = ledger(Duration::from_secs(2));
+        let (ledger, inbox) = ledger(Duration::from_millis(50));
         let thread = std::thread::spawn(move || {
-            let ask = inbox.recv().unwrap();
-            assert!(ask.start());
+            // On a busy machine the thread may reach a question only after it was withdrawn.
+            // It passes over that one, and the caller asks again.
+            let ask = inbox.iter().find(Ask::start).unwrap();
             // Slower than the caller's wait: the caller must not report a failure and add again.
-            std::thread::sleep(Duration::from_millis(2_500));
+            std::thread::sleep(Duration::from_millis(400));
             ask.reply.send(Ok(ask.add + 100)).unwrap();
         });
-        assert_eq!(ledger.add("2026-12-03", 7).unwrap(), 107);
+        let count = loop {
+            match ledger.add("2026-12-03", 7) {
+                Err(e) if e.to_string().contains("withdrawn") => {}
+                answer => break answer.unwrap(),
+            }
+        };
+        assert_eq!(count, 107);
         thread.join().unwrap();
     }
 
