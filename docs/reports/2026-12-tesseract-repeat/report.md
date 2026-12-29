@@ -33,12 +33,13 @@ With no difference in 900 regions, the 95% upper limit on the share that would d
 
 ## Data
 
-`data/regions.csv` has one row for each region: its number, language and model, the size of its picture in pixels, and for each run (`_1` and `_2`) the number of characters and words, and the SHA-256 of the text, of the words with their boxes and line numbers, and of the confidences. The languages are MARC codes. The rows are in a shuffled order.
+The data isn't kept in the repository. It is one file, `regions.csv`, in the release [`data-report-2026-12-tesseract-repeat-20261229-56aa037`](https://github.com/tgoodyear/usnewsmap.com/releases/tag/data-report-2026-12-tesseract-repeat-20261229-56aa037). It has one row for each region: its number, language and model, the size of its picture in pixels, and for each run (`_1` and `_2`) the number of characters and words, and the SHA-256 of the text, of the words with their boxes and line numbers, and of the confidences. The languages are MARC codes. The rows are in a shuffled order.
 
 The file has no text, picture or page name. The regions belong to a test set that other readers will be measured on, so we don't say which pages they come from.
 
-To count the matches again:
+To fetch the file into `data/` and count the matches again:
 
 ```sh
+scripts/ops/data-assets.sh --fetch --set report-2026-12-tesseract-repeat
 python3 docs/reports/2026-12-tesseract-repeat/scripts/check_repeat.py
 ```
