@@ -115,6 +115,10 @@ DEFAULT_PAGES = 1000
 MAX_PAGES = 5000
 DEFAULT_MIN_AGE_HOURS = 24
 DEFAULT_FAILED_MIN_AGE_HOURS = 168  # a week in which a failed job can still be retried
+DEFAULT_GOLD_WAIT_PAGES = 20000
+# Why usnm-boinc kept a result whose host had no gold report yet (Trust::refuse_job in
+# crates/usnm-boinc/src/trust/gate.rs). Such a page needs no operator once its host has one.
+WAITS_FOR_GOLD = re.compile(r"host \d+ has no gold report for \S+ with CER <= \S+ in scope [^/\s]+/\S+")
 MAX_RECORD_BYTES = 131072
 STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "failed"}
 # The bridge's copy of a job stays `submitted` once its result is spooled out; `published` is
@@ -918,6 +922,7 @@ def failed_for_good(state, page, chain, requested, retries):
 
 def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_held=False,
            include_failed=False, failed_min_age_hours=DEFAULT_FAILED_MIN_AGE_HOURS,
+           gold_wait_hours=0, gold_wait_pages=DEFAULT_GOLD_WAIT_PAGES,
            others=frozenset(), passed=frozenset(), retries=(frozenset(), {})):
     """The oldest fully published pages, up to `pages`, as (chosen, summary). A page qualifies
     when every journal it has forms one retry chain that ends `published`, the last write of
@@ -927,7 +932,10 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     scope kept from publication (#835): a page of this plan, claimed with a message, whose
     kept result is in the container. With include_failed, a chain of this plan may also end in
     a job that failed for good and was dead-lettered, at least failed_min_age_hours ago
-    (#2725, failed_for_good, with `retries` from list_retries). A page that a checked plan has claimed or selected
+    (#2725, failed_for_good, with `retries` from list_retries). With gold_wait_hours, a held
+    page whose host only lacked a gold report stays for that long, where it can still be
+    published without a restore: at most the gold_wait_pages newest of them, those younger than
+    min_age_hours included, so a host that never gets a report can't fill the hand-off. A page that a checked plan has claimed or selected
     (`others`, from --check-state-dir) stays, whichever plan's journals it has: once they are
     gone, that plan would export it again under the same deterministic job id, whose workunit
     row still exists, and every tick would refuse with an SQL/journal mismatch (#1713). A page
@@ -944,7 +952,7 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     by_page = {}
     for record in records:
         by_page.setdefault((record["plan"], record["job"]["message"]["page"]), []).append(record)
-    skipped, candidates = {}, []
+    skipped, candidates, waiting, too_recent = {}, [], [], 0
 
     def skip(reason):
         skipped[reason] = skipped.get(reason, 0) + 1
@@ -980,10 +988,12 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
         if failed and (reason := failed_for_good(state, page, chain, requested, retries)):
             skip(reason)
             continue
+        for_gold = held and WAITS_FOR_GOLD.fullmatch(str(current["held"])) is not None
         blob = blobs[f"dispatch/jobs/{current['job']['id']}/record.json"]
         published_at = modified_at(blob)
         if published_at is None or now - published_at < (failed_min_age_hours if failed else min_age_hours) * 3600:
             skip("held_too_recently" if held else "failed_too_recently" if failed else "published_too_recently")
+            too_recent += for_gold  # Stays anyway, and takes its place in gold_wait_pages.
             continue
         if page in passed:
             # In an ownership conflict this plan's tick passes over (#1685): left for reconcile.
@@ -1007,13 +1017,22 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
         elif page in claims or page in selected or page in configured:
             skip("allocated_to_current_plan")
             continue
-        candidates.append({"plan": plan, "page": page, "published_at": int(published_at),
-                           "stamp": str(current.get("stamp", "")),
-                           "jobs": [record["job"]["id"] for record in chain],
-                           **({"held": True,
-                               "column_cut": current["job"].get("engine", {}).get("column_cut") is True}
-                              if held else {"failed": True} if failed else {})})
-    candidates.sort(key=lambda page: (page["published_at"], page["stamp"], page["plan"], page["page"]))
+        waits = for_gold and now - published_at < gold_wait_hours * 3600
+        (waiting if waits else candidates).append({
+            "plan": plan, "page": page, "published_at": int(published_at),
+            "stamp": str(current.get("stamp", "")), "jobs": [record["job"]["id"] for record in chain],
+            **({"held": True, "column_cut": current["job"].get("engine", {}).get("column_cut") is True}
+               if held else {"failed": True} if failed else {})})
+
+    def age(page):
+        return page["published_at"], page["stamp"], page["plan"], page["page"]
+
+    waiting.sort(key=age, reverse=True)
+    room = max(0, gold_wait_pages - too_recent)
+    candidates.extend(waiting[room:])
+    if waiting[:room]:
+        skipped["held_for_a_gold_report"] = len(waiting[:room])
+    candidates.sort(key=age)
     chosen = candidates[:pages]
     summary = {"eligible": len(candidates), "skipped": dict(sorted(skipped.items())),
                "eligible_this_plan": sum(1 for page in candidates if page["plan"] == config["plan"]),
@@ -1138,6 +1157,10 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
     retries = {"retries": list_retries(container)} if include_failed else {}  # before the journals
     blobs = list_job_blobs(container)
     records = read_records(container, blobs, moving)
+    journals = sum(1 for name in blobs if RECORD_BLOB.fullmatch(name))
+    # Room for new journals comes before a page that only waits for a gold report.
+    crowded = 0 < args.gold_wait_journals_under <= journals
+    gold_wait_hours = 0 if crowded else args.gold_wait_hours
     stages = {}
     for record in records:
         stages[record["stage"]] = stages.get(record["stage"], 0) + 1
@@ -1159,6 +1182,7 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
                            min_age_hours=args.min_age_hours, include_held=include_held,
                            include_failed=include_failed,
                            failed_min_age_hours=args.failed_min_age_hours if include_failed else 0,
+                           gold_wait_hours=gold_wait_hours, gold_wait_pages=args.gold_wait_pages,
                            others=other_plans_pages(scheduler, args), passed=frozenset(conflicts_before),
                            **retries)
     jobs = sorted(job for page in chosen for job in page["jobs"])
@@ -1186,12 +1210,13 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
             check["error"] = str(error)
     passed_over = disputed(conflicts_before)
     this_plan_pages = entries["published"] + entries.get("held", 0) + entries.get("failed", 0)
-    journals = sum(1 for name in blobs if RECORD_BLOB.fullmatch(name))
     manifest = {
         "schema_version": SCHEMA_VERSION, "kind": "usnm-boinc-archive-batch",
         "created_at": int(now), "account": config["account"], "plan": config["plan"],
         "config_sha256": scheduler.digest(config), "min_age_hours": args.min_age_hours,
         **({"failed_min_age_hours": args.failed_min_age_hours} if include_failed else {}),
+        **({"gold_wait_hours": gold_wait_hours, "gold_wait_pages": args.gold_wait_pages}
+           if gold_wait_hours else {}),
         "include_held": include_held, "include_failed": include_failed,
         "pages": chosen, "jobs": jobs, "blobs": batch_blobs, "state": entries,
         "before": {"journals": journals, "blobs": len(blobs),
@@ -1488,7 +1513,7 @@ def pre_copy(args, scheduler, config, container, archive):
         for attempt in range(1, PRE_COPY_PLANS + 1):
             try:
                 state = scheduler.with_refill_worker(read_json(args.state_dir / "state.json"))
-                manifest, _ = plan_batch(scheduler, config, state, container, time.time(), args, moving=True)
+                manifest, summary = plan_batch(scheduler, config, state, container, time.time(), args, moving=True)
                 break
             except (RuntimeError, ValueError, KeyError) as error:
                 if attempt == PRE_COPY_PLANS:
@@ -1554,7 +1579,8 @@ def pre_copy(args, scheduler, config, container, archive):
             in_parallel(write_index, sorted({JOB_BLOB.fullmatch(name)[1] for name in new}), FILE_WORKERS)
     emit({**result, "pages": len(manifest["pages"]), "jobs": len(manifest["jobs"]), "blobs": len(blobs),
           "bytes": size, "copied": copied, "reused": len(there), "not_staged": len(blobs) - len(staged),
-          "stale_removed": removed, "seconds": round(time.monotonic() - started, 1)})
+          "stale_removed": removed, "outstanding_pages": summary["outstanding_pages"],
+          "seconds": round(time.monotonic() - started, 1)})
     return 0
 
 
@@ -4088,6 +4114,15 @@ def main(argv=None):
     one.add_argument("--include-held", action="store_true",
                      help="also archive pages a held trust scope kept from publication (#835); "
                           "restore-held puts them back")
+    one.add_argument("--gold-wait-hours", type=int, default=0,
+                     help="with --include-held: leave a page whose host only lacked a gold report for "
+                          "this long, so it can be published without a restore (default: 0, off)")
+    one.add_argument("--gold-wait-pages", type=int, default=DEFAULT_GOLD_WAIT_PAGES,
+                     help="with --gold-wait-hours: leave at most this many such pages, the newest "
+                          f"(default: {DEFAULT_GOLD_WAIT_PAGES})")
+    one.add_argument("--gold-wait-journals-under", type=int, default=0,
+                     help="with --gold-wait-hours: leave such pages only while the hand-off has fewer "
+                          "journals than this (default: 0, whatever their number)")
     one.add_argument("--include-failed", action="store_true",
                      help="also archive this plan's pages whose job failed for good and was dead-lettered "
                           "(#2725). A retry of such a job is no longer possible afterwards")
@@ -4230,6 +4265,11 @@ def main(argv=None):
         parser.error("--min-age-hours is 0 or more")
     if args.step == "dispatch" and args.failed_min_age_hours < 0:
         parser.error("--failed-min-age-hours is 0 or more")
+    if args.step == "dispatch" and min(args.gold_wait_hours, args.gold_wait_pages,
+                                           args.gold_wait_journals_under) < 0:
+        parser.error("--gold-wait-hours, --gold-wait-pages and --gold-wait-journals-under are 0 or more")
+    if args.step == "dispatch" and args.gold_wait_hours and not args.include_held:
+        parser.error("--gold-wait-hours goes with --include-held")
     try:
         return {"dispatch": dispatch, "bridge": bridge, "bridge-locks": bridge_locks, "db": db,
                 "restore-held": restore_held, "reconcile": reconcile}[args.step](args)
