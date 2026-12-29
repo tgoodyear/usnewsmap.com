@@ -14,6 +14,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context};
+use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -168,14 +169,19 @@ pub fn tail(text: &str) -> &str {
     text[from..].trim()
 }
 
+/// The host refused the step because the lock record was no longer this worker's.
+fn fenced_off(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
+}
+
 /// Nothing of the step ran: it did not get a lock, or the record was no longer this worker's.
 fn nothing_ran(stderr: &str) -> bool {
     stderr.contains("error: another bridge step still holds the lock after ")
         || stderr.contains("error: another bridge step is running on this host")
         || stderr.contains(NO_GIVE_UP)
-        || stderr
-            .lines()
-            .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
+        || fenced_off(stderr)
 }
 
 /// What an older `onprem-step.sh` says of the variable, before it runs anything.
@@ -327,9 +333,12 @@ pub struct Host<'a, R> {
     pub runner: &'a R,
     settings: &'a Settings,
     main: Record,
-    /// The refill worker's second one, for its claim step.
-    claim: Option<Record>,
+    /// The refill worker's for its claim step, or the collect worker's for its other lanes.
+    others: Vec<Record>,
 }
+
+/// The collect worker's lock scopes: a lane's steps have the one of its number.
+const LANES: [&str; 4] = ["collect", "collect-2", "collect-3", "collect-4"];
 
 type Vars<'v> = &'v [(&'v str, String)];
 
@@ -339,22 +348,28 @@ impl<'a, R: Runner> Host<'a, R> {
             runner,
             settings,
             main: Record::new("refill"),
-            claim: Some(Record::new("claim")),
+            others: vec![Record::new("claim")],
         }
     }
 
-    /// The collect worker's.
-    pub fn collecting(runner: &'a R, settings: &'a Settings) -> Self {
+    /// The collect worker's, with a lock record for each of its lanes.
+    pub fn collecting(runner: &'a R, settings: &'a Settings, lanes: usize) -> Self {
         Self {
             runner,
             settings,
-            main: Record::new("collect"),
-            claim: None,
+            main: Record::new(LANES[0]),
+            others: LANES[1..lanes].iter().map(|s| Record::new(s)).collect(),
         }
     }
 
     fn records(&self) -> impl Iterator<Item = &Record> {
-        std::iter::once(&self.main).chain(&self.claim)
+        std::iter::once(&self.main).chain(&self.others)
+    }
+
+    fn record(&self, suffix: &str) -> anyhow::Result<&Record> {
+        self.records()
+            .find(|record| record.suffix == suffix)
+            .with_context(|| format!("no lock record {suffix}"))
     }
 
     fn scope(&self, record: &Record) -> String {
@@ -469,6 +484,10 @@ impl<'a, R: Runner> Host<'a, R> {
             record.open.set(record.open.get() - u32::from(fenced));
         }
         if done.code != Some(0) {
+            // Not only this step: no other one may start under the worker's locks.
+            if fenced && fenced_off(&done.stderr) {
+                record.lost.set(true);
+            }
             tracing::warn!(
                 step = format!("{target}/{step}"),
                 code = done.code,
@@ -488,13 +507,10 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Takes every lock record, or none.
     pub async fn acquire(&self) -> anyhow::Result<()> {
-        let (main, claim) = tokio::join!(self.take(&self.main), async {
-            match &self.claim {
-                Some(claim) => self.take(claim).await,
-                None => Ok(()),
-            }
-        });
-        let taken = main.and(claim);
+        let taken: anyhow::Result<()> = join_all(self.records().map(|r| self.take(r)))
+            .await
+            .into_iter()
+            .collect();
         if taken.is_err() {
             self.release().await;
         }
@@ -534,11 +550,7 @@ impl<'a, R: Runner> Host<'a, R> {
     /// Renews the lock records there are. A renewal that only failed is tried again at the next
     /// beat, until the record is too old to start a step.
     pub async fn renew(&self) {
-        tokio::join!(self.renewed(&self.main), async {
-            if let Some(claim) = &self.claim {
-                self.renewed(claim).await;
-            }
-        });
+        join_all(self.records().map(|r| self.renewed(r))).await;
     }
 
     async fn renewed(&self, record: &Record) {
@@ -574,11 +586,7 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Gives the records back. One that is not given back ends by itself.
     pub async fn release(&self) {
-        tokio::join!(self.give(&self.main), async {
-            if let Some(claim) = &self.claim {
-                self.give(claim).await;
-            }
-        });
+        join_all(self.records().map(|r| self.give(r))).await;
     }
 
     async fn give(&self, record: &Record) {
@@ -663,7 +671,7 @@ impl<'a, R: Runner> Host<'a, R> {
         if let Some(languages) = &self.settings.languages {
             vars.push(("CLAIM_LANGUAGES", languages.join(",")));
         }
-        let record = self.claim.as_ref().context("not a refill worker")?;
+        let record = self.record("claim")?;
         self.step_of(record, "handoff", "claim", &vars)
             .await
             .map(drop)
@@ -739,15 +747,22 @@ impl<'a, R: Runner> Host<'a, R> {
     /// Copies these jobs' results (job, spool) from the BOINC host to the hand-off store. Also
     /// whether they may be collected: only when the trust list went up after them (#2738). The
     /// step succeeds only then. One that failed says so, with this call's nonce, when only jobs did.
-    pub async fn spool_out(&self, jobs: &[(String, String)]) -> (anyhow::Result<()>, bool) {
-        let nonce = match nonce() {
-            Ok(nonce) => nonce,
+    pub async fn spool_out(
+        &self,
+        lane: usize,
+        jobs: &[(String, String)],
+    ) -> (anyhow::Result<()>, bool) {
+        let (record, nonce) = match self.record(LANES[lane]).and_then(|r| Ok((r, nonce()?))) {
+            Ok(both) => both,
             Err(error) => return (Err(error), false),
         };
         let current = format!("trust list current {nonce}");
         let spools: Vec<_> = jobs.iter().map(|(id, at)| format!("{id}={at}")).collect();
         let vars = [("HANDOFF_SPOOLS", spools.join(",")), ("BATCH_NONCE", nonce)];
-        let done = self.step("bridge", "spool-out", &vars).await.map(drop);
+        let done = self
+            .step_of(record, "bridge", "spool-out", &vars)
+            .await
+            .map(drop);
         let fresh = match &done {
             Ok(()) => true,
             Err(error) => error
@@ -758,7 +773,8 @@ impl<'a, R: Runner> Host<'a, R> {
     }
 
     /// Imports and publishes these jobs' results, and writes their journals last.
-    pub async fn collect(&self, jobs: &[(String, String)]) -> anyhow::Result<()> {
+    pub async fn collect(&self, lane: usize, jobs: &[(String, String)]) -> anyhow::Result<()> {
+        let record = self.record(LANES[lane])?;
         let ids: Vec<_> = jobs.iter().map(|(id, _)| id.as_str()).collect();
         let mut vars = vec![("JOB_IDS", ids.join(","))];
         if self.settings.collect_parallel > 1 {
@@ -770,7 +786,9 @@ impl<'a, R: Runner> Host<'a, R> {
         if let Some(together) = self.settings.collect_group_jobs {
             vars.push(("COLLECT_GROUP_JOBS", together.to_string()));
         }
-        self.step("handoff", "collect", &vars).await.map(drop)
+        self.step_of(record, "handoff", "collect", &vars)
+            .await
+            .map(drop)
     }
 }
 
@@ -875,7 +893,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
             assert_eq!(ours.as_secs(), limit, "{step}");
             assert_eq!(sorted(argv), sorted(expected), "{step}");
         }
-        let (claim, _) = host.argv(host.claim.as_ref().unwrap(), "handoff", "claim", &[]);
+        let (claim, _) = host.argv(host.record("claim").unwrap(), "handoff", "claim", &[]);
         assert_eq!(words(&claim, "PLAN_SCOPE"), ["plan-1-claim"]);
         assert_eq!(words(&claim, "LOCK_PLAN"), ["plan-1-claim"]);
     }
@@ -946,7 +964,11 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
         for lost in [false, true] {
             let host = Host::new(&runner, &s);
             assert!(host.check().is_ok());
-            host.claim.as_ref().unwrap().lost.set(lost);
+            host.record("claim").unwrap().lost.set(lost);
+            assert_eq!(host.check().is_err(), lost);
+            let host = Host::collecting(&runner, &s, 3);
+            assert!(host.check().is_ok());
+            host.record("collect-3").unwrap().lost.set(lost);
             assert_eq!(host.check().is_err(), lost);
         }
     }

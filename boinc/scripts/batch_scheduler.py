@@ -6697,7 +6697,7 @@ def container_spot_summary(config, state, step=None):
 
 # What the controller's workers add to a plan's name for their own locks on the BOINC host (SUFFIXES
 # in crates/usnm-controller/src/config.rs). The host takes names of up to 63 characters.
-WORKER_SCOPES = ("-refill", "-claim", "-collect")
+WORKER_SCOPES = ("-refill", "-claim", "-collect", "-collect-2", "-collect-3", "-collect-4")
 
 
 # What the collect worker does not follow (TICK_ONLY in crates/usnm-controller/src/settings.rs, and
