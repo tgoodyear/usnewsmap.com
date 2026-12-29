@@ -1513,7 +1513,7 @@ def pre_copy(args, scheduler, config, container, archive):
         for attempt in range(1, PRE_COPY_PLANS + 1):
             try:
                 state = scheduler.with_refill_worker(read_json(args.state_dir / "state.json"))
-                manifest, _ = plan_batch(scheduler, config, state, container, time.time(), args, moving=True)
+                manifest, summary = plan_batch(scheduler, config, state, container, time.time(), args, moving=True)
                 break
             except (RuntimeError, ValueError, KeyError) as error:
                 if attempt == PRE_COPY_PLANS:
@@ -1579,7 +1579,8 @@ def pre_copy(args, scheduler, config, container, archive):
             in_parallel(write_index, sorted({JOB_BLOB.fullmatch(name)[1] for name in new}), FILE_WORKERS)
     emit({**result, "pages": len(manifest["pages"]), "jobs": len(manifest["jobs"]), "blobs": len(blobs),
           "bytes": size, "copied": copied, "reused": len(there), "not_staged": len(blobs) - len(staged),
-          "stale_removed": removed, "seconds": round(time.monotonic() - started, 1)})
+          "stale_removed": removed, "outstanding_pages": summary["outstanding_pages"],
+          "seconds": round(time.monotonic() - started, 1)})
     return 0
 
 

@@ -994,8 +994,19 @@ open_batch() {
 # is left of the run's time after a batch's expected share and PRE_COPY_RESERVE: the 60 s that
 # dispatch_tool gives a stopped tool before it is killed, and some for starting and ending it.
 PRE_COPY_RESERVE=75
-# --gold-wait-hours: whether the last pre-copy found no page to take. A pause would find none either.
+# --gold-wait-hours: whether the last pre-copy found no page to take, with the journals and the state
+# in agreement. A pause would find none either. Without that agreement the dispatch runs and reports it.
 NOTHING_TO_TAKE=false
+nothing_to_take() {
+  python3 -c '
+import json, sys
+lines = [l for l in open(sys.argv[1]) if l.startswith("{")]
+d = json.loads(lines[-1]) if lines else {}
+check = d.get("outstanding_pages") if isinstance(d.get("outstanding_pages"), dict) else {}
+sys.exit(type(d.get("pages")) is not int or d["pages"] != 0
+         or check.get("unchanged") is not True or check.get("error", "") is not None)
+' "$1"
+}
 pre_copy() {
   NOTHING_TO_TAKE=false
   $SHORT_PAUSE || return 0
@@ -1013,7 +1024,7 @@ pre_copy() {
   dispatch_tool "$allowed" "$to" "${HELD_ARGS[@]}" --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
     ${CHECKS[@]+"${CHECKS[@]}"} --pre-copy || status=$?
   cat "$to"
-  if $GOLD_WAIT && [ "$status" -eq 0 ] && [ "$(field "$to" pages)" = 0 ]; then NOTHING_TO_TAKE=true; fi
+  if $GOLD_WAIT && [ "$status" -eq 0 ] && nothing_to_take "$to"; then NOTHING_TO_TAKE=true; fi
   rm -f "$to"
   [ "$status" -eq 0 ] ||
     echo "warning: the pre-copy failed (status $status, $((SECONDS - started)) s); the batch copies what is missing itself" >&2

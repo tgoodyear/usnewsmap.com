@@ -73,7 +73,9 @@ if "--pre-copy" in args or "--finish" in args:
             Path(os.environ["FAKE_TIMER"]).write_text("inactive\n")  # by an operator, meanwhile
         if os.environ.get("FAKE_PRE_COPY_FAILS"):
             sys.exit(1)
-        print(json.dumps({"event": "boinc_archive_pre_copy", "copied": 5, "pages": 5 * (n > 0)}))
+        print(json.dumps({"event": "boinc_archive_pre_copy", "copied": 5, "pages": 5 * (n > 0),
+                          **json.loads(os.environ.get("FAKE_PRE_COPY_CHECK")
+                                       or '{"outstanding_pages": {"unchanged": true, "error": null}}')}))
         sys.exit(0)
     if os.environ.get("FAKE_FINISH_FAILS"):
         sys.exit(1)
@@ -457,8 +459,14 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual(self.short_order(), ["pre-copy"])
         summary = self.summary(done)
         self.assertEqual((summary["batches"], summary["eligible_left"], summary["held_for_a_gold_report"]), ([], 0, 9))
-        # Without the wait, and after a pre-copy that failed, the dispatch looks for itself.
-        for extra, env in ((args, {}), (gold, {"FAKE_PRE_COPY_FAILS": "1"})):
+        # Without the wait, after a pre-copy that failed, and when its plan did not find the journals
+        # and the state in agreement (or doesn't say), the dispatch looks for itself.
+        checks = ({"outstanding_pages": {"unchanged": False, "error": "claim is not in the ledger"}},
+                  {"outstanding_pages": {"unchanged": False, "error": None}},
+                  {"outstanding_pages": {"unchanged": True, "error": "claim is not in the ledger"}},
+                  {"outstanding_pages": {"unchanged": True}}, {"outstanding_pages": None})
+        for extra, env in ((args, {}), (gold, {"FAKE_PRE_COPY_FAILS": "1"}),
+                           *((gold, {"FAKE_PRE_COPY_CHECK": json.dumps(check)}) for check in checks)):
             (self.root / "log").write_text("")
             done = self.run_archive(*extra, **env)
             self.assertEqual(done.returncode, 0, done.stderr)

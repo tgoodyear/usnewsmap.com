@@ -1014,6 +1014,9 @@ class ShortPauseTests(DispatchFixture):
             code, summary, errors = self.pre_copy()
         self.assertEqual(code, 0, errors)
         self.assertEqual((summary["copied"], summary["reused"], read), (0, self.total, []))
+        # held-archive.sh reads this before it skips a batch.
+        outstanding = summary["outstanding_pages"]
+        self.assertEqual((outstanding["unchanged"], outstanding["error"]), (True, None))
 
     def test_a_pre_copy_keeps_good_copies_and_removes_stale_ones_inside_the_staging_only(self):
         self.pre_copy()
