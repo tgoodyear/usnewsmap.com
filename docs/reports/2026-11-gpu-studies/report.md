@@ -490,7 +490,7 @@ Full pages hold far more than 12 crops, so that rate doesn't carry over to them.
 
 200 full English newspaper pages, cut into 9,729 crops beforehand, took 481 s on a rented RTX 3090: about 1,500 pages an hour, or $0.13 per 1,000 pages at $0.20 an hour. At that rate one card would need about 15,900 hours, 1.8 years, for the 23.8 million pages in the index, and the rent would be about $3,200. That is reading time only. It leaves out finding and cutting the crops, start-up, and copying scans. This run measured speed and completeness, not accuracy.
 
-The plan was fixed before any page was read. It weighted the pages by decade to match the index, split them into two halves of 100, and used the vLLM setup above: FP16, up to 48 crops at once, and at most 2,048 tokens a crop.
+The plan was fixed before any page was read, and is now in the [protocol](protocol.md#amendment-29-december-2026-study-9-full-pages-at-speed). It weighted the pages by decade to match the index, split them into two halves of 100, and used the vLLM setup above: FP16, up to 48 crops at once, and at most 2,048 tokens a crop.
 
 | | Half A | Half B | Both |
 | --- | ---: | ---: | ---: |
@@ -510,6 +510,7 @@ The plan was fixed before any page was read. It weighted the pages by decade to 
 - A crop counts as ending in a repeat when the same 1 to 50 characters come at least four times in a row in its last 200. Rows of dots in a printed table count too: 26 of the 44 repeat letters or digits.
 - Reading one crop at a time, the same card took 69.5 s for three of the pages, about 155 pages an hour. Sending many at once was 9.6 times as fast.
 - Start-up took 27 s to fetch the weights and 183 s to start the server. The rental cost $0.06 in all, and an earlier start that failed cost another $0.06. Neither is in [Spend](#spend).
+- `data/s9/full-pages/` has one row for each crop (`crops.csv`), the counts and times of each run (`runs.json`) and the two rentals (`rentals.csv`). It names no pages, because 193 of the 200 are also in a benchmark whose test pages aren't public, and it holds no text.
 
 ## Validation across cards
 

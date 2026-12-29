@@ -1,0 +1,3 @@
+rental,card,dollars_an_hour,seconds_rented,dollars_charged,result
+1,RTX 3090,0.2022,1353,0.0581,failed before any reading
+2,RTX 3090,0.2007,1567,0.0615,complete
