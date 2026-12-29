@@ -181,6 +181,14 @@ fn scope(plan: &str, suffix: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// The most lanes that a plan's name leaves room for.
+pub fn most_lanes(plan: &str) -> usize {
+    match scope(plan, "-collect-4") {
+        true => 4,
+        false => 1,
+    }
+}
+
 impl Refill {
     fn check(&self, plan: &str) -> anyhow::Result<()> {
         ensure!(
@@ -225,13 +233,8 @@ impl Refill {
 impl Collect {
     fn check(&self, plan: &str) -> anyhow::Result<()> {
         ensure!((1..=4).contains(&self.lanes), "lanes is 1 to 4");
-        let longest = if self.lanes > 1 {
-            "-collect-4"
-        } else {
-            "-collect"
-        };
         ensure!(
-            scope(plan, longest),
+            scope(plan, "-collect") && self.lanes <= most_lanes(plan),
             "the plan's name can't name a lock on the BOINC host"
         );
         ensure!(

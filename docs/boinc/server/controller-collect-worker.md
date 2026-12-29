@@ -23,6 +23,9 @@ The worker looks for finished pages every 30 seconds (`--poll-secs`), and goes o
 With `lanes` above 1, a hold works on that many groups at once. Each lane takes the next group that no other lane has, and runs that group's two steps one after the other. A page is in one group only, and both steps work page by page, so lanes do not touch the same files.
 
 - The second lane's lock record is `<plan>-collect-2`, up to `<plan>-collect-4`. The lanes' steps share the hand-off lock on the BOINC host, as they do with the tick's.
+- The first hold after a start takes all four lanes' records, whatever `lanes` says. A worker that was cut off may have had more lanes, and taking a record over waits for the step its last holder left.
+- If the BOINC host refuses one lane's step because its lock record is gone, no lane starts another step in that hold.
+- More than one lane needs `--step-lock-wait-secs` above 0 in the plan's flags. Without a wait, steps that start together refuse each other.
 - A pause, a stop or a waiting archive ends every lane after its running step.
 - Uploads of the trust list wait for each other on the BOINC host, so an older list never replaces a newer one.
 - The next hold begins after the groups that ended without a gap.

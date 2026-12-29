@@ -14,9 +14,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{ensure, Context};
 
-use crate::config::{Collect, Plan};
+use crate::config::{most_lanes, Collect, Plan};
 use crate::host::{Host, Runner, RENEW};
 use crate::live::{read_handover, tick_lock, Kept, BETWEEN, LOOK, TICK_LOCK_WAIT};
 use crate::rules::{Claims, Entry, Journal, State, View, STEP_IDS};
@@ -74,6 +74,8 @@ pub struct Worker<'a, R> {
     after: RefCell<String>,
     /// How long the last hold read for.
     reading: Cell<Duration>,
+    /// Whether no step of an earlier worker is left in any lane.
+    drained: Cell<bool>,
 }
 
 impl<'a, R: Runner> Worker<'a, R> {
@@ -90,6 +92,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             stopping,
             after: RefCell::default(),
             reading: Cell::default(),
+            drained: Cell::default(),
         }
     }
 
@@ -196,6 +199,11 @@ impl<'a, R: Runner> Worker<'a, R> {
             &read(&self.collect.controller_config)?,
             &read(&self.collect.flags)?,
         )?;
+        // Without a wait, lanes that ask for the hand-off lock's gate at once refuse each other.
+        ensure!(
+            self.collect.lanes == 1 || settings.step_lock_wait_secs.is_some_and(|secs| secs > 0),
+            "more than one lane needs --step-lock-wait-secs above 0"
+        );
         let told = async {
             while !self.stopping.get() {
                 tokio::time::sleep(LOOK).await;
@@ -213,8 +221,15 @@ impl<'a, R: Runner> Worker<'a, R> {
         self.runner
             .keep(Some([ticks.try_clone()?, ticks.try_clone()?]));
         let _kept = Kept(self.runner);
-        let host = Host::collecting(self.runner, &settings, self.collect.lanes);
+        // A worker that was cut off may have had more lanes. Taking a record over waits for the
+        // step that its last holder left, so the first hold takes every lane's.
+        let lanes = match self.drained.get() {
+            true => self.collect.lanes,
+            false => most_lanes(&self.plan.plan),
+        };
+        let host = Host::collecting(self.runner, &settings, lanes);
         host.acquire().await?;
+        self.drained.set(true);
         let work = async {
             let done = self.locked(&host, &settings).await;
             host.release().await;
@@ -476,6 +491,12 @@ mod tests {
         most: Cell<usize>,
         /// How long each of these steps takes.
         takes: Duration,
+        /// A step with this job goes on until the file is there.
+        until: RefCell<Option<(usize, PathBuf)>>,
+        /// The lane whose record another holder took.
+        taken_over: Option<&'static str>,
+        /// The lock records of each hold.
+        acquired: RefCell<Vec<String>>,
         nonce: RefCell<String>,
         /// Done at the first collect.
         at_collect: RefCell<Option<Box<dyn Fn()>>>,
@@ -506,10 +527,15 @@ mod tests {
                     .map(|j| usize::from_str_radix(&j[..64], 16).unwrap())
                     .collect()
             };
+            if step == "spool-out" && self.taken_over == Some(scope.as_str()) {
+                let why = "error: the controller lock is not this controller's; spool-out not run";
+                return Err(why.into());
+            }
             let mut jobs = Vec::new();
             let said = match step.as_str() {
                 "lock-acquire" => {
                     assert!(self.locked.borrow_mut().insert(scope.clone()));
+                    self.acquired.borrow_mut().push(scope.clone());
                     Ok(json!({"generation": 1}))
                 }
                 "lock-release" => {
@@ -610,6 +636,13 @@ mod tests {
                 self.at_once.set(self.at_once.get() + 1);
                 self.most.set(self.most.get().max(self.at_once.get()));
                 tokio::time::sleep(self.takes).await;
+                let until = self.until.borrow().clone();
+                if let Some((job, file)) = until {
+                    let has = argv.iter().any(|a| a.contains(&id(job)));
+                    while has && !file.exists() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
                 self.at_once.set(self.at_once.get() - 1);
             }
             Ok(match self.answer(argv) {
@@ -680,6 +713,8 @@ mod tests {
         fn lanes(&mut self, lanes: usize, hold_groups: usize) {
             let collect = self.plan.collect.as_mut().unwrap();
             (collect.lanes, collect.hold_groups) = (lanes, hold_groups);
+            let flags = format!("{COLLECT_FLAGS} --step-lock-wait-secs 1200");
+            std::fs::write(self.dir.join("tick.flags"), flags).unwrap();
         }
 
         fn worker(&self) -> Worker<'_, Fake> {
@@ -764,6 +799,68 @@ mod tests {
         assert!(bench.fake.collected().is_empty());
         std::fs::remove_file(paused).unwrap();
         assert_eq!(worker.hold().await.unwrap(), done(3, 0, 300, 0));
+    }
+
+    #[tokio::test]
+    async fn a_group_that_was_cut_off_comes_first_and_a_later_published_one_not_again() {
+        let mut bench = Bench::new(1..=300);
+        bench.lanes(2, 3);
+        let paused = bench.dir.join("paused");
+        // The first group's results arrive only after the second group was published.
+        *bench.fake.until.borrow_mut() = Some((1, paused.clone()));
+        let pause = paused.clone();
+        let then = move || std::fs::write(&pause, "").unwrap();
+        *bench.fake.at_collect.borrow_mut() = Some(Box::new(then));
+        let worker = bench.worker();
+        assert_eq!(worker.hold().await.unwrap(), done(1, 0, 100, 200));
+        assert_eq!(bench.fake.collected(), [(101..=200).collect::<Vec<_>>()]);
+        std::fs::remove_file(&paused).unwrap();
+        bench.fake.until.take();
+        bench.fake.ran.take();
+        assert_eq!(worker.hold().await.unwrap(), done(2, 0, 200, 0));
+        let ran = bench.fake.ran.borrow();
+        let brought = ran.iter().filter(|(step, _)| step == "spool-out");
+        let first: Vec<usize> = brought.map(|(_, jobs)| jobs[0]).collect();
+        assert_eq!(first, [1, 201]);
+    }
+
+    #[tokio::test]
+    async fn a_lane_whose_record_is_gone_stops_the_others() {
+        let mut bench = Bench::new(1..=300);
+        bench.lanes(2, 3);
+        bench.fake.taken_over = Some("plan-1-collect-2");
+        bench.fake.takes = Duration::from_millis(20);
+        let error = bench.worker().hold().await.unwrap_err();
+        assert!(error.to_string().contains("was lost"), "{error:#}");
+        // The other lane's group may go on, and no other group begins.
+        let ran = bench.fake.ran.borrow();
+        assert!(ran
+            .iter()
+            .all(|(_, jobs)| jobs.first().is_none_or(|n| *n == 1)));
+    }
+
+    #[tokio::test]
+    async fn the_first_hold_takes_every_lanes_record_and_later_ones_their_own() {
+        let bench = Bench::new(1..=200);
+        let worker = bench.worker();
+        let all = ["", "-2", "-3", "-4"].map(|n| format!("plan-1-collect{n}"));
+        worker.hold().await.unwrap();
+        assert_eq!(bench.fake.acquired.take(), all);
+        worker.hold().await.unwrap();
+        assert_eq!(bench.fake.acquired.take(), all[..1]);
+    }
+
+    #[tokio::test]
+    async fn several_lanes_need_a_wait_for_the_step_lock() {
+        let mut bench = Bench::new(1..=100);
+        bench.lanes(2, 2);
+        for flags in ["", "--step-lock-wait-secs 0"] {
+            let flags = format!("{COLLECT_FLAGS} {flags}");
+            std::fs::write(bench.dir.join("tick.flags"), flags).unwrap();
+            let error = bench.worker().hold().await.unwrap_err();
+            assert!(error.to_string().contains("--step-lock-wait-secs"));
+        }
+        assert!(bench.fake.acquired.borrow().is_empty());
     }
 
     #[tokio::test]

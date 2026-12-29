@@ -169,14 +169,19 @@ pub fn tail(text: &str) -> &str {
     text[from..].trim()
 }
 
+/// The host refused the step because the lock record was no longer this worker's.
+fn fenced_off(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
+}
+
 /// Nothing of the step ran: it did not get a lock, or the record was no longer this worker's.
 fn nothing_ran(stderr: &str) -> bool {
     stderr.contains("error: another bridge step still holds the lock after ")
         || stderr.contains("error: another bridge step is running on this host")
         || stderr.contains(NO_GIVE_UP)
-        || stderr
-            .lines()
-            .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
+        || fenced_off(stderr)
 }
 
 /// What an older `onprem-step.sh` says of the variable, before it runs anything.
@@ -479,6 +484,10 @@ impl<'a, R: Runner> Host<'a, R> {
             record.open.set(record.open.get() - u32::from(fenced));
         }
         if done.code != Some(0) {
+            // Not only this step: no other one may start under the worker's locks.
+            if fenced && fenced_off(&done.stderr) {
+                record.lost.set(true);
+            }
             tracing::warn!(
                 step = format!("{target}/{step}"),
                 code = done.code,
