@@ -16,7 +16,8 @@ The Tesseract 5.5.4 report's comparison output, which covers pages from the
 sources below, is released as report-2026-11-tesseract-5-5-4. The scores of
 the Fraktur training report and of the frontier-readers report, numbers and
 ids without text, are released as report-2026-11-fraktur-training and
-report-2026-12-frontier-readers. The October
+report-2026-12-frontier-readers. The Tesseract repeat report's counts and
+hashes are released as report-2026-12-tesseract-repeat. The October
 release and the Study 8 supplement are unchanged.
 
 There is no single licence for the archive. The source terms below apply to
@@ -142,6 +143,9 @@ contents, not all possible future files under those directories.
 * docs/reports/2026-12-frontier-readers/data/: edit counts, word counts and
   ids for crops and pages of Overproof, Reichsanzeiger, NZZ, NewsEye and
   American Stories; no text, reading or picture. Released as its own set.
+* docs/reports/2026-12-tesseract-repeat/data/: character counts, word counts
+  and SHA-256 hashes of two Tesseract readings of 900 regions of Chronicling
+  America pages; no text, picture or page name. Released as its own set.
 * docs/reports/2026-11-gpu-studies/data/: ja/ contains reader outputs on LOC
   Japanese newspaper crops. s1/ uses Reichsanzeiger, NZZ and LOC pilot pages;
   s2/ uses Reichsanzeiger, Overproof, NZZ and NewsEye Finnish validation;
