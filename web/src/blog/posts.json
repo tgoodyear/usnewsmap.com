@@ -1,6 +1,12 @@
 {
   "posts": [
     {
+      "date": "2026-12-28",
+      "description": "Where AI helps in reading 23.8 million old newspaper pages, where it falls short, and how it can still improve the text you search.",
+      "slug": "2026-12-28-why-not-just-use-ai",
+      "title": "Why we don't just use AI to reread it all"
+    },
+    {
       "date": "2026-12-13",
       "description": "First update in a series: the collection and how search works, then layout detection, OCR, additional datasets, and volunteer computing and transcription.",
       "slug": "2026-12-13-update",

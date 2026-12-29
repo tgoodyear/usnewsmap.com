@@ -1,0 +1,46 @@
+Many people ask why we don't just use AI to reread every historic newspaper. We do use it, and for some jobs it is the best tool we have. Pointing it at the whole collection is a different matter. This post covers where AI is useful, where it falls short, and how we plan to use it to improve OCR (optical character recognition, the software that turns scans into searchable text) at the scale of 23.8 million pages.
+
+By AI we mean two kinds of model that read text from a picture. Frontier models, such as Claude, are run by a company that charges for each use. Open models, such as Qwen3-VL and Xiaomi-OCR-0, can be downloaded and run on our own graphics cards. Most of the text in our search comes from the Library of Congress's OCR, and most of our own rereading uses Tesseract, a free OCR program that runs on ordinary processors.
+
+## Where AI is useful
+
+AI models can often read worn print that ordinary OCR turns into nonsense, especially when they are given one article at a time. They use the words around a broken letter to work out what it must be.
+
+That same habit causes the first problem below.
+
+## Where it falls short
+
+### It can make up text
+
+When Tesseract cannot read a word, it usually leaves something that looks wrong, like "presldent". An AI model is more likely to write a real word that was never printed. A reader has no reason to doubt it, and a search will find it.
+
+We tested this by blurring 300 blocks of newspaper text until they could hardly be read. Tesseract wrote three or more real words that were not there on 11% of them. Three Claude models did so on 17%, 29% and 47%. Two of those models also read much more of the blurred print correctly, so part of this is the price of trying harder. Blurring is an artificial test, too: it shows what a model does when it cannot read, not how often that happens on real pages.
+
+### It costs too much
+
+At the prices of 23 December 2026, the cheapest Claude setup we would consider comes to about $134,000 for the whole collection. The most capable model we priced comes to about $2.8 million. That pays for one reading, with nothing left over for mistakes or a better model next year.
+
+Open models have no fee per page, but they need graphics cards. In our early tests, Xiaomi-OCR-0 took about 30 minutes of graphics card time for a full page, reading one piece at a time. At that rate, one card would need more than 1,300 years. Reading several pieces at once is faster, and we have not yet measured by how much on full pages.
+
+### It does not give the same answer twice
+
+We had one Claude model read the same 1,009 pieces of newspaper two times. Only 591 of the readings were identical. The overall error rate hardly moved, but the text did. Open models vary too: the same model on two different graphics cards gave identical text for 566 of 612 pieces.
+
+That makes results harder to check and to reproduce. For a historical record, we want to be able to say how each word got there.
+
+### Old typefaces and other languages are uneven
+
+Good results in one language or typeface say little about another. On 104 pages from Yiddish books, Qwen3-VL got 30% of the characters wrong and Tesseract got 9% wrong, even though Qwen was handed each line already cut out. We have no typed-out Yiddish newspapers to test against, so we do not know how either does on those.
+
+## How AI can improve OCR at scale
+
+- **Train small, cheap readers.** Tesseract can be trained on text that people have typed out. Doing that for German Fraktur, the old blackletter type, cut its errors from 10.2% of characters to 4.6% on 115 pages it had not seen. The trained version still runs on ordinary processors, including those of <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">our volunteers</a>.
+- **Save the expensive models for the worst pages.** Many pages already have usable text. We can estimate which ones look damaged and spend graphics card time there first.
+- **Read twice and compare.** When we kept only the words that two Claude readings agreed on, made-up text on the blurred blocks fell from 17% to 5%. It costs twice as much, which is another reason to choose pages carefully.
+- **Let people decide.** Volunteers at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> look at the scan and pick between two unlabeled readings. Their answers show whether a new reader is better on real pages.
+
+## What we don't know yet
+
+We do not yet have a large enough test to say how our own readings, the Library's text and AI models compare across American newspapers. Volunteer tests on English and German pages are open until 19 January 2027, and we will not look at the results before then.
+
+The figures above come from our <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md" target="_blank" rel="noreferrer">Claude tests</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md" target="_blank" rel="noreferrer">graphics card studies</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/issues/2127#issuecomment-7130309126" target="_blank" rel="noreferrer">German training test</a>. A Claude-based coding assistant ran the tests, with the rules written down before the scores were read.
