@@ -1844,9 +1844,8 @@ async fn a_ledger_kept_between_jobs_sees_rows_written_since() {
     ledger::write_queued(fx.curated.as_ref(), &[next], at, "another-writer")
         .await
         .unwrap();
-    let error = run_tracked(&exact_request(&fx), &stores, &mut tracked)
-        .await
-        .unwrap_err();
+    // A dry run reserves nothing, so it is the check before the reservation that sees the row.
+    let error = run_tracked(&dry, &stores, &mut tracked).await.unwrap_err();
     assert!(
         format!("{error:#}").contains("latest ledger row"),
         "{error:#}"

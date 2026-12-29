@@ -16,7 +16,7 @@ use clap::Args;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use usnm_ocr_contract::boinc;
-use usnm_ocr_local::ledger::{Ledger, Tracked};
+use usnm_ocr_local::ledger::Tracked;
 use usnm_state::state::State;
 use usnm_store::ObjectStore;
 
@@ -568,7 +568,7 @@ pub async fn run_tracked(
     // reservation would otherwise move it past, leaving the intent short of the ledger's row.
     let mut settled_at = None;
     if resumed.is_none() {
-        settled_at = Some(preflight(&parent, stores, &tracked.ledger).await?);
+        settled_at = Some(preflight(&parent, stores, tracked).await?);
     }
     // The controller reads a retry's lineage from the live journals: the parent is there, failed.
     // Checked before anything is reserved, written after the child is.
@@ -803,7 +803,7 @@ fn fingerprint(request: &Request<'_>, timeout: Option<u32>) -> String {
 async fn preflight(
     parent: &Record,
     stores: &Stores<'_>,
-    ledger: &Ledger,
+    tracked: &mut Tracked,
 ) -> anyhow::Result<DateTime<Utc>> {
     let key = parent.job.message.key()?;
     let doc_id = key.doc_id();
@@ -831,6 +831,9 @@ async fn preflight(
         snapshot.titles.contains_key(&key.lccn) && !snapshot.is_japanese(&key.lccn),
         "the page's title is unavailable or uses the Japanese OCR pipeline"
     );
+    // The claim and the snapshot take time to read; a row written meanwhile counts too.
+    tracked.refresh(stores.curated).await?;
+    let ledger = &tracked.ledger;
     ensure!(
         !ledger.imported_for(&previous),
         "{doc_id} was imported: it has a result"
