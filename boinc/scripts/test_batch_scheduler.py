@@ -7802,7 +7802,7 @@ class BatchedStepsTests(unittest.TestCase):
             t.export(pages[:1], [])
         self.assertEqual(step.call_args.kwargs["HANDOFF_BATCH"], "dlc_bbb")
 
-    def test_export_together_sends_one_run_for_up_to_250_batches(self):
+    def test_export_together_sends_one_run_for_up_to_300_batches(self):
         # #2387: one export run for an execution's batches, so far more batches go in each.
         def page(i):
             return {"page": f"sn1/1890-05-03/ed-1/seq-{i}", "batch": f"dlc_b{i:03d}",
@@ -7818,6 +7818,27 @@ class BatchedStepsTests(unittest.TestCase):
         first, last = (c.kwargs for c in step.call_args_list)
         self.assertEqual((first["EXPORT_TOGETHER"], first["HANDOFF_CLAIMS"]), ("1", "1"))
         self.assertEqual((last["EXPORT_TOGETHER"], last["HANDOFF_BATCHES"]), ("1", many[-1]["batch"]))
+        # Long names and a re-export's job ids split a group before the command gets too long.
+        long = [dict(page(i), batch=f"dlc_b{i:03d}" + "x" * 200) for i in range(290)]
+        with patch.object(t, "step") as step:
+            t.export(long, {f"{i:064x}": p["page"] for i, p in enumerate(long)})
+        self.assertGreater(step.call_count, 1)
+        lists = ("HANDOFF_PAGES", "HANDOFF_SCANS", "HANDOFF_BATCHES", "HANDOFF_JOBS", "HANDOFF_JOB_PAGES")
+        for call in step.call_args_list:
+            self.assertLessEqual(sum(len(call.kwargs[name]) for name in lists), batch.EXPORT_LIST_CHARS)
+        self.assertEqual([p for c in step.call_args_list for p in c.kwargs["HANDOFF_PAGES"].split(",")],
+                         [p["page"] for p in long])
+        # One batch too large for an execution goes in parts.
+        one = [dict(p, batch=long[0]["batch"]) for p in long]
+        with patch.object(t, "step") as step:
+            t.export(one, {f"{i:064x}": p["page"] for i, p in enumerate(one)})
+        self.assertGreater(step.call_count, 1)
+        for call in step.call_args_list:
+            self.assertEqual(call.kwargs["HANDOFF_BATCH"], long[0]["batch"])
+            self.assertLessEqual(sum(len(call.kwargs[name]) for name in ("HANDOFF_PAGES", "HANDOFF_SCANS", "HANDOFF_JOBS")),
+                                 batch.EXPORT_LIST_CHARS)
+        self.assertEqual([p for c in step.call_args_list for p in c.kwargs["HANDOFF_PAGES"].split(",")],
+                         [p["page"] for p in one])
         # A tick whose pages share one batch still goes as HANDOFF_BATCH, with nothing to take together.
         with patch.object(t, "step") as step:
             t.export(many[:1], [])
@@ -11808,6 +11829,42 @@ class RefillWorkerTests(unittest.TestCase):
             self.tick()
         self.assertFalse(self.state.get("claims"))
 
+    def test_a_claim_handed_over_while_it_is_read_is_seen(self):
+        self.tick()
+        page = self.worker_job(1)
+        path = self.directory / "state.json"
+        path.write_text(json.dumps(self.state))
+        sha, own = message(1)["message_sha256"], self.directory / "own"
+        real, reads = batch.with_refill_worker, []
+
+        def hand_over(state):
+            # The plan's tick saves the claim, and the worker drops it, between the two reads.
+            reads.append(state)
+            if len(reads) == 1:
+                saved = path.with_name("state.new")
+                saved.write_text(json.dumps({**self.state, "claims": {page: {"message": sha}},
+                                             "refill_worker_file": None}))
+                saved.replace(path)
+                return {**state, "claims": {}}
+            return real(state)
+
+        with mock.patch.object(batch, "with_refill_worker", hand_over):
+            self.assertEqual(batch.sibling_claim_messages(own, [self.directory]), {page: {sha}})
+        self.assertEqual(len(reads), 2)
+
+    def test_a_state_replaced_at_every_read_is_refused(self):
+        path = self.directory / "state.json"
+        path.write_text("{}")
+
+        def replace(state):
+            saved = path.with_name("state.new")
+            saved.write_text("{}")
+            saved.replace(path)
+            return state
+
+        with mock.patch.object(batch, "with_refill_worker", replace), self.assertRaises(RuntimeError):
+            batch.sibling_claim_messages(self.directory / "own", [self.directory])
+
     def test_other_plans_and_the_archive_see_the_claims_at_once(self):
         self.tick()
         page = self.worker_job(1)
@@ -11838,6 +11895,70 @@ class RefillWorkerTests(unittest.TestCase):
         self.assertNotIn("lease_lost", claim)
         self.assertTrue(claim["scan"])
         self.assertTrue(self.state["claims"][page]["lease_lost"])
+
+    def test_the_tick_leaves_the_admission_lock_to_the_worker(self):
+        class Lock(self.Admitted):
+            taken = 0
+
+            def acquire(self):
+                self.taken += 1
+                return True
+
+        lock, published, reads = Lock(), [], []
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: reads.append(1) or inventory()
+        self.fake.publish_held = published.append
+
+        def tick(**options):
+            published.clear()
+            reads.clear()
+            return batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=lock, **options)
+
+        self.write()
+        event = tick(refill_worker=self.file)
+        self.assertFalse(event["admission"]["held"])
+        self.assertEqual((lock.taken, len(published), len(reads)), (0, 1, 1))
+        # Without the worker it refills for itself, under the lock and on a second read.
+        self.fake.waiting = []
+        event = tick()
+        self.assertTrue(event["admission"]["held"])
+        self.assertEqual((lock.taken, len(reads)), (1, 2))
+        self.assertTrue(published)
+
+    def test_the_tick_counts_the_journals_the_collect_read(self):
+        self.worker_job(1)
+        self.fake.jobs[f"{1:064x}"].update(stage="submitted", spool="/project/usnmocr/results/batch1")
+        self.write()
+        records, reads = self.fake.records, []
+
+        def read():
+            reads.append(1)
+            if len(reads) == 2:
+                self.worker_job(2)  # the worker exports a page during the collect
+            return records()
+
+        self.fake.records = read
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=self.Admitted(),
+                           refill_worker=self.file, journal_high=2, journal_low=1)
+        self.assertFalse(event["admission"]["held"])
+        self.assertEqual((event["journals"], self.state["journal_count"]), (2, 2))
+        self.assertTrue(self.state["journal_soft_cap"])
+
+    def test_the_tick_reads_the_other_plans_claims_after_the_journals(self):
+        self.write()
+        records, order = self.fake.records, []
+        self.fake.records = lambda: order.append("journals") or records()
+        batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=self.Admitted(),
+                   refill_worker=self.file, refresh_sibling_claims=lambda: order.append("claims") or {})
+        self.assertEqual(order[-1], "claims")
+        self.assertIn("journals", order)
+
+    def test_when_the_refill_part_needs_the_admission_lock(self):
+        needs = batch.refill_needs_admission
+        self.assertFalse(needs({}, self.file))
+        self.assertTrue(needs({}, None))
+        self.assertTrue(needs({batch.NATIVE_SPOT_KEY: {}}, self.file))
+        self.assertTrue(needs({batch.CONTAINER_SPOT_KEY: {}}, self.file))
 
     def test_where_it_is_refused(self):
         with self.assertRaisesRegex(ValueError, "refill.worker"):

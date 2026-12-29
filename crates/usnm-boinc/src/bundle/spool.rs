@@ -158,13 +158,19 @@ pub fn next_step(alone: bool) -> &'static str {
     }
 }
 
+/// How long [`requeue`] waits for a state directory that another process is changing. A job that
+/// still can't be requeued is returned with a later batch. Short, because a batch of 100 jobs, each
+/// waiting twice (once beside others, once alone), has to end well within its step's time limit.
+const REQUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Puts bundled page `id` back to `reserved`, out of its bundle. A page that failed by itself
 /// (`Failure::Page`) is marked `unbundled`, so it is only ever submitted alone. A page whose
 /// whole bundle failed (`Failure::Bundle`) is not a suspect: it is marked `left_bundle` and may
 /// join one more bundle; if it had left one that way before, it is marked `unbundled` too, so
-/// one bad page can't keep breaking bundles.
+/// one bad page can't keep breaking bundles. Jobs are returned side by side, and new ones are
+/// submitted meanwhile, so it waits up to [`REQUEUE_WAIT`] for the state directory's lock.
 pub fn requeue(root: &Path, id: &str, why: &str, failure: Failure) -> anyhow::Result<Requeued> {
-    let _lock = Lock::take(root)?;
+    let _lock = Lock::take_within(root, REQUEUE_WAIT)?;
     let mut record = load(root, id)?;
     let bundle = record.bundle.clone().context("job is not in a bundle")?;
     ensure!(
@@ -493,6 +499,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again.alone, vec![ids[1].clone()]);
+    }
+
+    #[tokio::test]
+    async fn a_requeue_waits_for_the_process_that_holds_the_state_directory() {
+        let (s, ids) = Server::new(&[1, 2]);
+        submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
+        let owner = Lock::take(&s.root).unwrap();
+        let (root, id) = (s.root.clone(), ids[0].clone());
+        let waiting =
+            std::thread::spawn(move || requeue(&root, &id, "failed", Failure::Page).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        assert!(load(&s.root, &ids[0]).unwrap().bundle.is_some());
+        drop(owner);
+        waiting.join().unwrap();
+        let record = load(&s.root, &ids[0]).unwrap();
+        assert_eq!(record.stage, Stage::Reserved);
+        assert!(record.unbundled.is_some());
     }
 
     #[tokio::test]

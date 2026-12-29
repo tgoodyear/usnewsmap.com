@@ -38,6 +38,8 @@
 #                   [--yield-backlog N --yield-journals-under N]
 #                   [--gold-wait-hours N [--gold-wait-pages N] [--gold-wait-journals-under N]]
 #
+# --pages is 1 to 10000; above 5000 it needs --alongside and --wait-mins 120 or more.
+#
 # --alongside (default off) pauses the controller only while a batch is dispatched. The bridge step
 # was about two thirds of a batch's time (0.6 of 0.9 s a page, 29 Nov 2026), all of it with the
 # main plan's timer stopped, so the archive's pages per hour and the refill's came out of the same
@@ -243,6 +245,8 @@ TOOL=$HERE/archive_history.py
 CONFIG=/etc/usnm/boinc-priority-controller.json
 STATE_DIR=/var/lib/usnm-priority-controller
 ARCHIVE=/srv/usnm-archive
+# The largest batch the serial bridge step takes, and the least --wait-mins for a larger one.
+SERIAL_PAGES=5000 BIG_BATCH_WAIT_MINS=120
 PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
 SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false SHORT_PAUSE=false COPY_BESIDE=false
@@ -371,6 +375,10 @@ import handoff_ssh
 sys.exit(not handoff_ssh.detect(sys.argv[2])[0])
 ' "$HERE" "$CONFIG" || die "--alongside needs the on-prem hand-off: --ssh-reads and --local-lock in the flags file beside $CONFIG"
 [ "$MAX_BATCHES" -ge 1 ] && [ "$WAIT_MINS" -ge 1 ] || die "--max-batches and --wait-mins are at least 1"
+# Without --alongside the bridge step moves one page at a time (about 0.6 s each), with the controller
+# paused: more than 5,000 pages would run past the step's 60 minutes.
+[ "$PAGES" -le "$SERIAL_PAGES" ] || { $ALONGSIDE && [ "$WAIT_MINS" -ge "$BIG_BATCH_WAIT_MINS" ]; } ||
+  die "--pages above $SERIAL_PAGES needs --alongside and --wait-mins $BIG_BATCH_WAIT_MINS or more"
 [ -f "$TOOL" ] || die "no $TOOL"
 [ -d "$ARCHIVE/batches" ] || die "no $ARCHIVE/batches: the archive's own dataset isn't mounted"
 
@@ -602,6 +610,18 @@ if [ "$BRIDGE_LOCK_WAIT_MINS" -ne 0 ] && [ "$(systemctl is-active "$UNIT.timer" 
 fi
 exec 9> "$LOCK"
 take_lock 9
+# A batch keeps the size it was planned with: a run that finishes one above 5,000 pages needs the same
+# options as the run that began it, whatever its own --pages says. Under the archive lock, so none is added now.
+if ! $ALONGSIDE || [ "$WAIT_MINS" -lt "$BIG_BATCH_WAIT_MINS" ]; then
+  for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do
+    [ -f "$dir/manifest.json" ] && [ ! -f "$dir/receipts/bridge.json" ] || continue
+    unfinished_pages=$(python3 -c 'import json, sys
+print(len(json.load(open(sys.argv[1])).get("pages") or []))' "$dir/manifest.json") ||
+      die "cannot read the manifest of batch $(basename "$dir")"
+    [ "$unfinished_pages" -le "$SERIAL_PAGES" ] ||
+      die "batch $(basename "$dir") has $unfinished_pages pages and is not finished: it needs --alongside and --wait-mins $BIG_BATCH_WAIT_MINS or more"
+  done
+fi
 unmark_queued
 trap - TERM INT
 rm -f "$GAP_FILE"

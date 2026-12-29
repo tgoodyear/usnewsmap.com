@@ -906,6 +906,14 @@ def timed(phase):
     return wrap
 
 
+def refill_needs_admission(config, refill_worker):
+    """Whether the tick takes the admission lock for its refill part. With a refill worker it claims,
+    exports and submits nothing, and the worker stands still while the tick holds the lock and reads
+    the inventory and journals again (about 10 minutes on 29 Dec 2026). Only spot replays still
+    need it then. Gold onboarding takes the lock for itself, earlier in the tick."""
+    return refill_worker is None or NATIVE_SPOT_KEY in config or CONTAINER_SPOT_KEY in config
+
+
 def acquire_admission(admission, transport):
     """Take the admission lock as the tick's `admission_wait` phase, so the time a plan spends
     behind another plan's refill shows in the tick's timings and as a phase line when it ends."""
@@ -1137,8 +1145,12 @@ def unit_steps(units):
 EXPORT_BATCHES = 20
 # Most base batches one execution takes with --export-together (#2387), where one export run
 # takes them all. If that run fails the job exports each batch on its own, 3.6 s a batch
-# (8 Dec 2026), so 250 batches stay inside half the job's 30-minute timeout.
-EXPORT_TOGETHER_BATCHES = 250
+# (8 Dec 2026), so 300 batches take 18 of its 30 minutes. A 500-page slice comes
+# in up to about 280 batches, and a second step for the last few took 20 s (29 Dec 2026).
+EXPORT_TOGETHER_BATCHES = 300
+# Most characters the lists of one export execution take: the whole command reaches the server
+# as one string, which Linux limits to 128 KiB.
+EXPORT_LIST_CHARS = 100_000
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
@@ -2504,16 +2516,49 @@ class Transport:
         for page in pages:
             batches.setdefault(page.get("batch") or self.config["batch"], []).append(page)
         root = len(self.config["scans_root"].rstrip("/")) + 1
-        groups = sorted(batches.items())
-        if self.batch_export and len(groups) > 1:
+        jobs_of = {}
+        if isinstance(job_ids, dict):
+            for job, page in job_ids.items():
+                jobs_of.setdefault(page, []).append(job)
+        listed = self.config.get("reread_pages", ()) if "reread_list_sha256" in self.config else ()
+
+        def chars(batch, page):
+            """What a page adds to the lists below, with a comma an item."""
+            sent = [page["page"], page["scan"][root:], batch]
+            if page["page"] in listed:
+                sent.append(page["page"])
+            if page.get("supersedes"):
+                sent.append(page["supersedes"])
+            for job in jobs_of.get(page["page"], ()):
+                sent += [job, page["page"]]
+            return sum(len(item) + 1 for item in sent)
+
+        # Each batch with its size; one too large for an execution goes in parts.
+        groups, sizes = [], []
+        for batch, group in sorted(batches.items()):
+            groups.append((batch, []))
+            sizes.append(0)
+            for page in group:
+                more = chars(batch, page)
+                if groups[-1][1] and sizes[-1] + more > EXPORT_LIST_CHARS:
+                    groups.append((batch, []))
+                    sizes.append(0)
+                groups[-1][1].append(page)
+                sizes[-1] += more
+        if self.batch_export and len(batches) > 1:
             # One execution per EXPORT_BATCHES batches: HANDOFF_BATCHES names each page's batch,
             # in HANDOFF_PAGES' order, and the job exports each batch on its own, going on past
             # one that fails (#1055). The cap keeps an execution well inside the job's timeout.
             # With export_together the job first tries one export run for them all (#2387).
             most = EXPORT_TOGETHER_BATCHES if self.export_together else EXPORT_BATCHES
-            groups = [(None, [(batch, page) for batch, group in groups[i:i + most]
-                              for page in group])
-                      for i in range(0, len(groups), most)]
+            together, count, used = [], 0, 0
+            for (batch, group), more in zip(groups, sizes):
+                if not together or count == most or used + more > EXPORT_LIST_CHARS:
+                    together.append((None, []))
+                    count, used = 0, 0
+                together[-1][1].extend((batch, page) for page in group)
+                count, used = count + 1, used + more
+            groups = together
         else:
             groups = [(batch, [(batch, page) for page in group]) for batch, group in groups]
         job_pages = job_ids if isinstance(job_ids, dict) else None
@@ -3510,6 +3555,10 @@ def refill_worker_scan(claim, entry):
         claim["source_truncated"] = entry["source_truncated"]
     if entry.get("release"):
         claim["release"] = True
+
+
+# settled_state: a plan saves its state a few times a tick, seconds or minutes apart.
+STATE_READS = 10
 
 
 def with_refill_worker(state):
@@ -4781,6 +4830,25 @@ def gold_onboarding(config, state, transport, persist, now, *, held, room, recou
     return runs, reserved
 
 
+def settled_state(directory):
+    """A plan's state.json with its refill worker's claims, read while the plan may tick (#2791). A
+    tick that saves the claims lets the worker drop them from its file, so a state read before the
+    save and a file read after it would both lack them: both are read again when state.json was
+    replaced meanwhile."""
+    path = directory / "state.json"
+
+    def version():
+        found = path.stat()
+        return found.st_ino, found.st_mtime_ns, found.st_size
+
+    for _ in range(STATE_READS):
+        before = version()
+        state = with_refill_worker(json.loads(path.read_text()))
+        if version() == before:
+            return state
+    raise RuntimeError(f"{path} was replaced during each of {STATE_READS} reads of its claims")
+
+
 def sibling_archived_held(own_dir, dirs):
     """The archived_held entries of other plans' state directories (--check-state-dir): page ->
     every entry ({"job", "message", ...}) any of them holds for it, so no plan's archive is
@@ -4810,7 +4878,7 @@ def sibling_claim_messages(own_dir, dirs):
     for directory in dirs:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        claims = with_refill_worker(json.loads((directory / "state.json").read_text())).get("claims", {})
+        claims = settled_state(directory).get("claims", {})
         require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
                 f"{directory}/state.json has no valid claims")
         for page, claim in claims.items():
@@ -4831,7 +4899,7 @@ def sibling_live_claims(own_dir, dirs):
     for directory in dirs:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        state = with_refill_worker(json.loads((directory / "state.json").read_text()))
+        state = settled_state(directory)
         claims = state.get("claims", {})
         require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
                 f"{directory}/state.json has no valid claims")
@@ -4881,7 +4949,7 @@ def sibling_claim_times(own_dir, dirs, now):
     for directory in dirs:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        state = with_refill_worker(json.loads((directory / "state.json").read_text()))
+        state = settled_state(directory)
         claims = state.get("claims", {})
         require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
                 f"{directory}/state.json has no valid claims")
@@ -7648,7 +7716,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # this tick reads every plan's journals, claims and workunits again, so what another plan
     # claimed, exported or submitted since this tick began is counted; without it, it claims,
     # exports, submits and replays nothing this tick.
-    admitted = True
+    admitted = needs_admission = True
     admission_extra = 0
     # The global cap's view for submits and spot replays: this tick's inventory, or the fresh one
     # taken with the admission lock, with the journals read alongside it.
@@ -7656,15 +7724,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     room_other = budgeted_other
     room_inventory = snapshot
     if admission is not None:
-        admitted = acquire_admission(admission, transport)
+        needs_admission = refill_needs_admission(config, refill_worker)
+        admitted = needs_admission and acquire_admission(admission, transport)
         if admitted:
             demand, room_in_flight, room_pending, records, fresh = fresh_room()
-            # Count again under the lock (#2131): plans admitted one after another each see what
-            # the ones before them exported, so none exports past the high mark on a stale count.
-            journal_count = len(records)
-            journal_capped = journal_soft_cap(journal_count, journal_capped)
-            state["journal_soft_cap"] = journal_capped
-            state["journal_count"] = journal_count
             room_inventory = fresh
             room_workunits = room_in_flight
             # The other apps' share as the fresh inventory has it, with the total it goes with.
@@ -7672,11 +7735,20 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             owned = own(records)
             admission_extra = max(0, demand - global_pending)
             replay_reserve = queued_replays(fresh)
-            if refresh_sibling_claims is not None:
-                sibling_claims = refresh_sibling_claims()
             global_free = max(0, global_room(cohort_info, global_pending + admission_extra, room_other)
                               - replay_reserve)
             free = min(cohort_free, global_free)
+        if admitted or not needs_admission:
+            # After the journals, so a settled message of another plan's comes with its claim.
+            if refresh_sibling_claims is not None:
+                sibling_claims = refresh_sibling_claims()
+            # Count again under the lock (#2131): plans admitted one after another each see what
+            # the ones before them exported, so none exports past the high mark on a stale count.
+            # Beside a refill worker, the newest read is the one the collect step may have made.
+            journal_count = len(records)
+            journal_capped = journal_soft_cap(journal_count, journal_capped)
+            state["journal_soft_cap"] = journal_capped
+            state["journal_count"] = journal_count
     # Another plan's submit in flight (above): checked again on the admission lock's fresh
     # inventory and journals when there are, whatever the first read showed, since another
     # plan may have begun submitting since. This plan's own or an unnamed job submitting there is
@@ -7700,8 +7772,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                          sort_keys=True), file=sys.stderr, flush=True)
     allocating = admitted and not deferred
     sync_lock_busy = False
-    if feed and admitted:
-        # Every tick, so the list stays current when this one claims nothing (#1754).
+    if feed and (admitted or not needs_admission):
+        # Every tick, so the list stays current when this one claims nothing (#1754). Beside a
+        # refill worker it goes by the journals and claims this tick began with: only this plan
+        # writes its list, and what settled since goes out with the next tick.
         feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))
         feed.publish_settled()
 
