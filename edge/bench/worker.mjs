@@ -83,11 +83,17 @@ async function accountOf(request, env, limited = false) {
 
 const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
 // A provider's key must not end up in the settings, which everyone can see: neither under a telling name nor as a value that looks like one.
-const KEY_NAME = /apikey|(?:access|auth|api|bearer|session|refresh|security)token|authorization|secret|passw(?:or)?d|credential|(?:private|access)key|^(?:token|key|auth|bearer|cookie)$/;
+const KEY_NAME = /apikey|(?:access|auth|api|bearer|session|refresh|security)token|authorization|secret|passw(?:or)?d|passphrase|credential|signature|cookie|(?<!^promptcache)key(?:id)?$|^(?:token|auth|bearer|pwd|pat|sas)$/;
 const KEY_VALUE = /\b(?:sk|pk|rk)[-_][\w-]{16,}|\bgh[a-z]_\w{20,}|\bgithub_pat_\w{20,}|\bhf_\w{20,}|\bAKIA[A-Z0-9]{12,}|\bAIza[\w-]{30,}|\b(?:bearer|basic)\s+[\w.~+/=-]{8,}|\beyJ[\w-]{10,}\.[\w-]{10,}/i;
+// Many providers' keys are plain hex or a UUID. So are the digests that pin a model, which belong in the settings under a name that says so.
+const OPAQUE = /^\s*(?:[0-9a-f]{32,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s*$/i;
+const DIGEST_NAME = /revision|commit|sha|hash|digest|checksum|version|fingerprint/;
 function holdsKey(v) {
   if (typeof v === "string") return KEY_VALUE.test(v);
-  return !!v && typeof v === "object" && Object.entries(v).some(([k, x]) => (!Array.isArray(v) && (KEY_NAME.test(k.toLowerCase().replace(/[^a-z0-9]/g, "")) || KEY_VALUE.test(k))) || holdsKey(x));
+  return !!v && typeof v === "object" && Object.entries(v).some(([k, x]) => {
+    const name = Array.isArray(v) ? "" : k.toLowerCase().replace(/[^a-z0-9]/g, "");
+    return KEY_NAME.test(name) || KEY_VALUE.test(k) || (typeof x === "string" && OPAQUE.test(x) && !DIGEST_NAME.test(name)) || holdsKey(x);
+  });
 }
 export async function modelRow({ name, provider, settings = {} }) {
   const n = str(name, "name", 120), p = str(provider, "provider", 60);

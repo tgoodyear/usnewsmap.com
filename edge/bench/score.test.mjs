@@ -89,10 +89,11 @@ test("a model is its name, place and settings, whatever order the settings come 
 });
 test("a key is refused in a model's settings, other settings with token in the name are not", async () => {
   const put = (settings, name = "M") => modelRow({ name, provider: "p", settings });
-  for (const s of [{ api_key: "x" }, { token: "x" }, { "Access-Token": "x" }, { a: [{ bearer: "x" }] }, { headers: { Authorization: "x" } }, { client_secret: "x" }, { note: "sk-" + "a1".repeat(12) }, { h: "Bearer abcdefgh1234" }])
+  for (const s of [{ api_key: "x" }, { token: "x" }, { "Access-Token": "x" }, { a: [{ bearer: "x" }] }, { headers: { Authorization: "x" } }, { client_secret: "x" }, { note: "sk-" + "a1".repeat(12) }, { h: "Bearer abcdefgh1234" },
+    { subscription_key: "x" }, { client_key: "x" }, { "Ocp-Apim-Subscription-Key": "x" }, { extra: "0f".repeat(16) }, { list: ["0F".repeat(32)] }, { id: "0f1e2d3c-0f1e-0f1e-0f1e-0f1e2d3c4b5a" }])
     await assert.rejects(put(s), /must not hold a key/, JSON.stringify(s));
   await assert.rejects(put({}, "gh" + "p_" + "a1".repeat(18)), /must not hold a key/);
-  await put({ max_tokens: 1, max_completion_tokens: 2, stop_token_ids: [3], prompt_cache_key: "a", keywords: ["b"] });
+  await put({ max_tokens: 1, max_completion_tokens: 2, stop_token_ids: [3], prompt_cache_key: "a", keywords: ["b"], revision: "0f".repeat(20), weights_sha256: "0f".repeat(32) });
 });
 test("a share of too few pages is held back, and a place needs three people who each agree with the others", () => {
   assert.deepEqual(held({ value: 0.9, low: 0.8, high: 1, pages: 99, words: 5 }, 100), { pages: 99 });
