@@ -11908,6 +11908,15 @@ class RefillWorkerTests(unittest.TestCase):
         self.assertEqual((event["journals"], self.state["journal_count"]), (2, 2))
         self.assertTrue(self.state["journal_soft_cap"])
 
+    def test_the_tick_reads_the_other_plans_claims_after_the_journals(self):
+        self.write()
+        records, order = self.fake.records, []
+        self.fake.records = lambda: order.append("journals") or records()
+        batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=self.Admitted(),
+                   refill_worker=self.file, refresh_sibling_claims=lambda: order.append("claims") or {})
+        self.assertEqual(order[-1], "claims")
+        self.assertIn("journals", order)
+
     def test_when_the_refill_part_needs_the_admission_lock(self):
         needs = batch.refill_needs_admission
         self.assertFalse(needs({}, self.file))

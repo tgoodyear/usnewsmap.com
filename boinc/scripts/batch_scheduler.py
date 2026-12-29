@@ -7712,12 +7712,13 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             owned = own(records)
             admission_extra = max(0, demand - global_pending)
             replay_reserve = queued_replays(fresh)
-            if refresh_sibling_claims is not None:
-                sibling_claims = refresh_sibling_claims()
             global_free = max(0, global_room(cohort_info, global_pending + admission_extra, room_other)
                               - replay_reserve)
             free = min(cohort_free, global_free)
         if admitted or not needs_admission:
+            # After the journals, so a settled message of another plan's comes with its claim.
+            if refresh_sibling_claims is not None:
+                sibling_claims = refresh_sibling_claims()
             # Count again under the lock (#2131): plans admitted one after another each see what
             # the ones before them exported, so none exports past the high mark on a stale count.
             # Beside a refill worker, the newest read is the one the collect step may have made.
