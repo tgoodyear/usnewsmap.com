@@ -972,6 +972,25 @@ class HeldArchive(unittest.TestCase):
         done = self.run_archive("--alongside", "--pages", "10000", "--wait-mins", "120")
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_an_unfinished_batch_above_5000_pages_needs_the_same_options(self):
+        batch = self.root / "archive/batches/0001"
+        (batch / "receipts").mkdir(parents=True)
+        for dispatched in (False, True):
+            if dispatched:
+                (batch / "receipts/dispatch.json").write_text("{}")
+            for pages, args, refused in ((5001, (), True), (5001, ("--alongside", "--wait-mins", "119"), True),
+                                         (5001, ("--alongside", "--wait-mins", "120"), False), (5000, (), False)):
+                with self.subTest(dispatched=dispatched, pages=pages, args=args):
+                    (batch / "manifest.json").write_text(
+                        json.dumps({"pages": [{"page": str(number)} for number in range(pages)]}))
+                    (self.root / "log").write_text("")
+                    done = self.run_archive("--max-batches", "1", *args)
+                    refusal = "batch 0001 has 5001 pages and is not finished: it needs --alongside and --wait-mins 120"
+                    self.assertEqual(refusal in done.stderr, refused, done.stderr)
+                    if refused:
+                        self.assertNotEqual(done.returncode, 0)
+                        self.assertEqual(self.order(), [])
+
     def test_alongside_records_its_pause_and_not_its_bridge_step(self):
         old = Path(f"{self.root / 'lock'}.pauses.d") / ("f" * 32)
         old.parent.mkdir()

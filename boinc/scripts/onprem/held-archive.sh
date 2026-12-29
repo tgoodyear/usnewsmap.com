@@ -610,6 +610,18 @@ if [ "$BRIDGE_LOCK_WAIT_MINS" -ne 0 ] && [ "$(systemctl is-active "$UNIT.timer" 
 fi
 exec 9> "$LOCK"
 take_lock 9
+# A batch keeps the size it was planned with: a run that finishes one above 5,000 pages needs the same
+# options as the run that began it, whatever its own --pages says. Under the archive lock, so none is added now.
+if ! $ALONGSIDE || [ "$WAIT_MINS" -lt "$BIG_BATCH_WAIT_MINS" ]; then
+  for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do
+    [ -f "$dir/manifest.json" ] && [ ! -f "$dir/receipts/bridge.json" ] || continue
+    unfinished_pages=$(python3 -c 'import json, sys
+print(len(json.load(open(sys.argv[1])).get("pages") or []))' "$dir/manifest.json") ||
+      die "cannot read the manifest of batch $(basename "$dir")"
+    [ "$unfinished_pages" -le "$SERIAL_PAGES" ] ||
+      die "batch $(basename "$dir") has $unfinished_pages pages and is not finished: it needs --alongside and --wait-mins $BIG_BATCH_WAIT_MINS or more"
+  done
+fi
 unmark_queued
 trap - TERM INT
 rm -f "$GAP_FILE"
