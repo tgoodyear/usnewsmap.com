@@ -768,12 +768,12 @@ From Study 5 on, jobs that fit in 12 GB ran on RTX 3060s at $0.058 to $0.078 an 
 
 # Data
 
-The study data isn't kept in the repository. The 178 files that were in `data/` (13.8 MB of scores, readings by crop and page, run logs, ledgers and the frozen sample lists) are in the release [`data-report-2026-11-gpu-studies-20261106-0183479`](https://github.com/tgoodyear/usnewsmap.com/releases/tag/data-report-2026-11-gpu-studies-20261106-0183479), with the source-rights notice. Paths in this report such as `data/s3/compare.jsonl` are paths inside it.
+The study data isn't kept in the repository. The 181 files that were in `data/` (14.2 MB of scores, readings by crop and page, run logs, ledgers and the frozen sample lists) are in the release [`data-report-2026-11-gpu-studies-20261229-a3e9362`](https://github.com/tgoodyear/usnewsmap.com/releases/tag/data-report-2026-11-gpu-studies-20261229-a3e9362), with the source-rights notice. Paths in this report such as `data/s3/compare.jsonl` are paths inside it.
 
 | Asset | SHA-256 |
 | --- | --- |
-| `report-2026-11-gpu-studies.tar.gz` | `7c347ebce155158515a9a4256e25fc6e00351a455f648bc81e4713ce6e132884` |
-| `report-2026-11-gpu-studies.members.txt` | `db557e385ca550bdf8ae645291c2ce18e4774906564608684d86e90ad33ee84b` |
+| `report-2026-11-gpu-studies.tar.gz` | `33e747591019eb11eadf2b800a006b9568858e7798f4149fd52c969fa5ffffaf` |
+| `report-2026-11-gpu-studies.members.txt` | `8574858f8a336c46d9347d4e65ed72b3e591ceaa9ffd044d9d0fd8f71ac363d5` |
 
 To restore `data/`, run this from the repository root. It checks the tarball against the digest in `ops/data-assets.json` before extracting.
 

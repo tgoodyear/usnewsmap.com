@@ -7,8 +7,8 @@ this directory, which covers the October archive and five page and line
 lists of the Cherokee report (below). A report with its own set
 in ops/data-assets.json (report-YYYY-MM-topic) is released separately, with
 its member list and SHA256SUMS as release assets. The GPU studies' data is in
-data-report-2026-11-gpu-studies-20261106-0183479. The copy of this notice in
-that release has the earlier wording; its source terms are the same. The
+data-report-2026-11-gpu-studies-20261229-a3e9362. The copy of this notice in
+that release has an earlier wording; its source terms are the same. The
 Cherokee report's data is released as report-2026-11-cherokee. The OCR
 quality-estimation report's source lists (book and Wikisource titles, URLs
 and hashes, no text) are released as report-2026-11-ocr-quality-estimation.
@@ -180,7 +180,7 @@ contents, not all possible future files under those directories.
 
 The archive does not include every upstream image or reference needed to rerun
 the studies. The GPU studies' frozen ID lists are in
-data-report-2026-11-gpu-studies-20261106-0183479; consult the reports and
+data-report-2026-11-gpu-studies-20261229-a3e9362; consult the reports and
 benchmark source manifests to obtain the inputs separately under their own
 terms. Retained outputs and logs also have the reproducibility limitations
 recorded in the GPU study report.
