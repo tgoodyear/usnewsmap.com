@@ -12,7 +12,7 @@ const call = async (path, body, token, raw) => {
 };
 const settle = async () => {   // as admin.sh does after approve and disable, and load.mjs after our readings
   let added = 0, steps = 0;
-  for (let after = 0; after !== null; steps++) { const { body } = await call("/admin/pairs", { after }, ADMIN); added += body.added; after = body.next; }
+  for (let after = 0; after !== null; steps++) { const { status, body } = await call("/admin/pairs", { after }, ADMIN); assert.equal(status, 200); added += body.added; after = body.next; }
   return { added, steps };
 };
 const jl = (rows) => rows.map((r) => JSON.stringify(r)).join("\n");
@@ -143,6 +143,8 @@ const signedIn = async (code) => {
   return (await r.json()).token;
 };
 assert.equal((await call("/api/signin")).body.github, true);
+const lured = await fetch(BASE + "/api/github", { redirect: "manual", headers: { "sec-fetch-site": "cross-site" } });
+assert.equal(lured.headers.get("location"), "/", "another site's link doesn't start a sign-in"); assert.equal(lured.headers.get("set-cookie"), null);
 assert.equal((await github("cat", { state: "0".repeat(64) })).why, "failed");
 assert.equal((await github("cat", { cookie: "" })).why, "failed");
 assert.equal((await github("nobody")).why, "failed");
@@ -264,10 +266,21 @@ for (const x of (await accounts()).filter((x) => [101, 102, 103].includes(x.gith
 const late = { name: "Late", provider: "ours", settings: {} };
 assert.equal((await call("/admin/readings", jl([{ reader: late, task: "t1", text: "d".repeat(8000) }]), ADMIN, true)).body.skipped, 0);
 const places = [];
-for (let after = 0; after !== null; ) { after = (await call("/admin/pairs", { after }, ADMIN)).body.next; places.push(after); }
+for (let after = 0; after !== null; ) { const { status, body } = await call("/admin/pairs", { after }, ADMIN); assert.equal(status, 200); places.push(after = body.next); }
 assert.ok(places.length > 3, `${places}`);
 const long = await has(crowd[1], big), lateId = (await call("/api/results", undefined, crowd[1])).body.readers.find((r) => r.name === "Late").id;
 assert.equal(long.repeat.pages, 2); assert.equal(long.agreement[lateId].pages, 1); assert.equal((await has(crowd[34], many)).agreement[lateId].pages, 1);
+assert.equal((await settle()).added, 0);
+// with ten readers of ours on a picture, people's runs of one model are still compared with each other
+const tens = Array.from({ length: 10 }, (_, i) => ({ reader: { name: "Ten " + i, provider: "ours", settings: {} }, task: "t9", text: "the white house here" }));
+assert.equal((await call("/admin/readings", jl(tens), ADMIN, true)).body.skipped, 0);
+await settle();
+const ten = (await call("/api/models", { name: "after ten", provider: "y", terms: true }, crowd[32])).body.model;
+for (const i of [32, 33, 34]) {
+  await call("/api/models", { name: "after ten", provider: "y", terms: true }, crowd[i]);
+  assert.equal((await call("/api/readings", { model: ten, task: "t9", text: "the white house here" }, crowd[i])).status, 200);
+}
+assert.equal((await has(crowd[32], ten)).repeat.pages, 1);
 assert.equal((await settle()).added, 0);
 hub.close(); fake.close();
 console.log("flow ok");

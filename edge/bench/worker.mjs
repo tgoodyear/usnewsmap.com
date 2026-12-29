@@ -19,7 +19,8 @@ const TRIAL_MODELS = 3, TRIAL_BOXES = 65536, trialReadings = (env) => Number(env
 // Pictures at a time for such an account. One batch per model may be out when the allowance runs out, and those readings are still taken.
 const trialBatch = (env) => Number(env.TRIAL_BATCH) || 20;
 const GITHUB_DAYS = 30;   // how old a GitHub account must be
-const COMPARED = 10;      // a contributor's reading is compared with this many others at most
+const COMPARED = 10;      // a contributor's reading is compared with about this many others
+const RUNS = 4;           // however many readers of ours there are, it is compared with this many other people's runs
 const PAIR_WORK = 1e8;    // comparisons are saved each time the lengths compared multiply up to this; two full texts make 64 million
 const BOX_WORK = 10;      // what pairing two boxes counts for, against two letters
 const PAIR_LOOK = 2000;   // readings one /admin/pairs request looks through
@@ -151,7 +152,7 @@ async function api(request, env, url) {
   const route = `${request.method} ${url.pathname.slice(5)}`;
   if (route === "POST signin") return signin(request, env);
   if (route === "GET signin") return json({ github: githubOn(env) });
-  if (route === "GET github") return githubStart(env, url);
+  if (route === "GET github") return githubStart(request, env, url);
   if (route === "GET github/callback") return githubBack(request, env, url);
   if (route === "POST github/token") return githubToken(request);
   const me = await accountOf(request, env, route === "POST readings");
@@ -218,8 +219,10 @@ function away(to, ...cookies) {
 }
 const challenge = async (s) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s))))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 
-async function githubStart(env, url) {
+async function githubStart(request, env, url) {
   if (!githubOn(env)) throw new HttpError(404, "no such page");
+  // Signing in replaces the account's token, so another site's link only leads to our front page.
+  if (request.headers.get("sec-fetch-site") === "cross-site") return away("/");
   const state = random(32), verifier = random(32);
   const to = new URL("/login/oauth/authorize", env.GITHUB_WEB ?? "https://github.com");
   to.search = new URLSearchParams({ client_id: env.GITHUB_CLIENT_ID, redirect_uri: url.origin + "/api/github/callback", state, code_challenge: await challenge(verifier), code_challenge_method: "S256" });
@@ -327,7 +330,7 @@ async function save(env, task, r) {
 }
 
 // What a reading is compared with: every one of our readers and, if its account is approved, the earliest runs of the same model by
-// other approved accounts, COMPARED in all. So what unconfirmed accounts send makes no work for anyone else.
+// other approved accounts, COMPARED in all but never fewer than RUNS of those. So what unconfirmed accounts send makes no work for anyone else.
 const APPROVED = "(SELECT id FROM accounts WHERE approved = 1)";
 const DUE_OURS = (r) => `(SELECT COUNT(*) FROM readings w WHERE w.task = ${r}.task AND w.account = 'own' AND NOT (${r}.account = 'own' AND w.model = ${r}.model))`;
 
@@ -340,7 +343,7 @@ async function pair(env, { task, model, account }, most) {
     env.DB.prepare(`SELECT o.model AS against, o.account, o.text, o.boxes FROM readings o WHERE o.task = ?1 AND o.account = 'own' AND NOT (?3 = 'own' AND o.model = ?2)
       AND NOT EXISTS (SELECT 1 FROM compared c WHERE c.task = ?1 AND c.model = ?2 AND c.account = ?3 AND c.against = o.model AND c.other = 'own')`).bind(task, model, account),
     env.DB.prepare(`SELECT 'self' AS against, o.account, o.text, o.boxes FROM (SELECT * FROM readings r WHERE r.task = ?1 AND r.model = ?2 AND r.account <> ?3
-        AND ?3 IN ${APPROVED} AND r.account IN ${APPROVED} ORDER BY r.at, r.rowid LIMIT MAX(0, ${COMPARED} - (SELECT COUNT(*) FROM readings WHERE task = ?1 AND account = 'own'))) o
+        AND ?3 IN ${APPROVED} AND r.account IN ${APPROVED} ORDER BY r.at, r.rowid LIMIT MAX(${RUNS}, ${COMPARED} - (SELECT COUNT(*) FROM readings WHERE task = ?1 AND account = 'own'))) o
       WHERE NOT EXISTS (SELECT 1 FROM compared c WHERE c.task = ?1 AND c.model = ?2 AND c.against = 'self' AND c.account = MIN(?3, o.account) AND c.other = MAX(?3, o.account))`).bind(task, model, account),
   ])).map((x) => x.results);
   const others = mine ? [...ours, ...runs] : [], boxes = mine?.boxes && JSON.parse(mine.boxes), sql = [];
@@ -371,7 +374,7 @@ async function pairUp(env, after, some = 50) {
       OR (r.account IN ${APPROVED} AND
         (SELECT COUNT(*) FROM compared c WHERE c.task = r.task AND c.model = r.model AND c.against = 'self' AND r.account IN (c.account, c.other)
           AND CASE c.account WHEN r.account THEN c.other ELSE c.account END IN ${APPROVED})
-        < MIN(${COMPARED} - ${DUE_OURS("r")}, (SELECT COUNT(*) FROM readings w WHERE w.task = r.task AND w.model = r.model AND w.account <> r.account AND w.account IN ${APPROVED})))
+        < MIN(MAX(${RUNS}, ${COMPARED} - ${DUE_OURS("r")}), (SELECT COUNT(*) FROM readings w WHERE w.task = r.task AND w.model = r.model AND w.account <> r.account AND w.account IN ${APPROVED})))
       ORDER BY r.row LIMIT ?2`).bind(after, some),
     env.DB.prepare(`SELECT COUNT(*) AS n, MAX(row) AS last FROM ${look}`).bind(after),
   ])).map((x) => x.results);
