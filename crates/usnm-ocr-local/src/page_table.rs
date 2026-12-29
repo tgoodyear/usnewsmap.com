@@ -178,6 +178,10 @@ fn settle(r: &mut PageRow, outcome: String, cause: Option<String>, at: DateTime<
 /// Applies one ledger row to its page's rows, `rows`. They stay in the order of their requests'
 /// times only by those times, not by place. Applying a row again changes nothing. A row that
 /// comes after later ones, from a file written or read late, still goes to its own place.
+///
+/// A row holds one outcome, the latest of its request. So if a late request takes that outcome,
+/// the one it had replaced is not brought back, and the earlier row is `superseded` without an
+/// outcome. The page's latest request, the only one that decides anything, is always right.
 pub fn apply(rows: &mut Vec<PageRow>, event: &Event, now: DateTime<Utc>) -> Applied {
     match event {
         Event::Queued(q) => {
@@ -924,6 +928,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_late_request_after_several_outcomes_leaves_the_latest_request_right() {
+        let mut second = queued(PAGE, 3);
+        second.column_cut_reread = Some("a".repeat(64));
+        let mut late = queued(PAGE, 5);
+        late.column_cut_reread = Some("b".repeat(64));
+        let mut rows = replay_once(&[
+            Event::Queued(queued(PAGE, 1)),
+            Event::Outcome(outcome(PAGE, 2, IMPORTED, None)),
+            Event::Queued(second),
+            Event::Outcome(outcome(PAGE, 4, DEAD_LETTERED, Some("permanent"))),
+            Event::Outcome(outcome(PAGE, 6, IMPORTED, None)),
+            Event::Queued(late),
+        ]);
+        rows.sort_by_key(|r| r.queued_at);
+        let got: Vec<_> = rows.iter().map(|r| (r.state, r.outcome_at)).collect();
+        // The second request's own outcome, at 4, was replaced before the third was known.
+        assert_eq!(
+            got,
+            [
+                (State::Done, Some(at(2))),
+                (State::Superseded, None),
+                (State::Done, Some(at(6)))
+            ]
+        );
     }
 
     #[test]

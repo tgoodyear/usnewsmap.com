@@ -16,7 +16,8 @@ pub(crate) struct PageTableArgs {
     /// The command fails if a page differs.
     #[arg(long)]
     check: bool,
-    /// Keep the ledger's files here between runs, so that `--check` reads only the new ones.
+    /// Keep copies of the ledger's files here between runs, so that `--check`, which reads every
+    /// file each time, fetches only the new ones.
     #[arg(long, env = "USNM_LEDGER_CACHE")]
     ledger_cache: Option<std::path::PathBuf>,
 }
