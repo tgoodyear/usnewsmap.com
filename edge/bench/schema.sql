@@ -4,8 +4,12 @@ CREATE TABLE IF NOT EXISTS accounts (
   name TEXT NOT NULL,
   token_hash TEXT UNIQUE,         -- sha256 of the token; the token itself is never stored
   created INTEGER NOT NULL,
-  disabled INTEGER NOT NULL DEFAULT 0
+  disabled INTEGER NOT NULL DEFAULT 0,
+  github INTEGER,                 -- GitHub's number for the person, if they signed in that way; their name is then their GitHub username
+  approved INTEGER NOT NULL DEFAULT 1, -- 0: signed in with GitHub and not confirmed by an admin, so nothing it sends counts for a place
+  sent INTEGER NOT NULL DEFAULT 0 -- readings sent, counted only until it is approved
 );
+CREATE UNIQUE INDEX IF NOT EXISTS accounts_github ON accounts (github);
 CREATE TABLE IF NOT EXISTS invites (
   code_hash TEXT PRIMARY KEY,
   account TEXT,                   -- set: signs this existing account in again
