@@ -13,9 +13,9 @@ With this patch, when a pause fails for any reason, the wrapper:
 
 The same is done when the client asks the wrapper to quit, stops answering, or sends it a signal.
 A signal that comes while the wrapper waits for a Podman command no longer fails the task.
-The wrapper no longer exits when none of this works: it reports that and keeps trying. A container
-isn't started while the task is suspended, and a task that ends (an abort, say) always removes its
-container, also one that is still running or paused.
+When none of this works, the wrapper reports that and keeps trying, and doesn't exit or end the task.
+A container isn't started or resumed while the task is suspended, and a task that ends (an abort,
+say) removes its container, also one that is still running or paused.
 
 Applied to the Linux build (boinc/images/base/Containerfile) and the Mac build (build-mac-wrapper.sh),
 after the other patches. check_wrapper_suspend.py runs the built wrapper with a real Podman, in CI too.
@@ -28,26 +28,55 @@ FUNCTIONS = r'''// How the container's work was stopped. "running" is false unle
 enum { WORK_RUNNING, WORK_PAUSED, WORK_FROZEN, WORK_KILLED };
 static int work_state = WORK_RUNNING;
 
-// Set once a pause has failed and something else worked, so it isn't tried each time
+// The last try to stop the work failed, so it may still be going on
+//
+static bool stop_pending = false;
+
+// The last try to resume the work failed, and may have done so in part
+//
+static bool resuming = false;
+
+// A kill was tried since the work was last known to be going on
+//
+static bool kill_tried = false;
+
+// Some processes may have a SIGSTOP from us
+//
+static bool sent_stop = false;
+
+// Set once a pause has failed and a freeze worked, so the pause isn't tried each time
 //
 static bool cannot_pause = false;
 
-#ifdef __linux__
-// Read a process's state letter, parent and name. False if it's gone.
+// Tells the worker that a kill was for a suspend or an exit, so it doesn't count
+// as one for memory (WRAPPER_SUSPENDED_FILE in crates/usnm-boinc/src/memgate.rs)
 //
-static bool read_proc(int pid, char &state, int &ppid, string &name) {
+#define SUSPENDED_FILE "usnm_wrapper_suspended"
+
+#ifndef _WIN32
+extern bool pause_and_exit;
+#endif
+
+#ifdef __linux__
+// Read a process's state letter, parent and name.
+// Return 0, or 1 if the process is gone, or -1 if it can't be read.
+//
+static int read_proc(int pid, char &state, int &ppid, string &name) {
     char path[64], buf[1024];
     snprintf(path, sizeof(path), "/proc/%d/stat", pid);
     FILE *f = fopen(path, "r");
-    if (!f) return false;
+    if (!f) return (errno == ENOENT || errno == ESRCH) ? 1 : -1;
+    errno = 0;
     size_t n = fread(buf, 1, sizeof(buf)-1, f);
+    int err = errno;
     fclose(f);
+    if (!n) return (err == ESRCH) ? 1 : -1;
     buf[n] = 0;
     // the name is in parentheses, and can contain spaces and parentheses
     char *p = strchr(buf, '('), *q = strrchr(buf, ')');
-    if (!p || !q || q < p) return false;
+    if (!p || !q || q < p) return -1;
     name = string(p+1, q-p-1);
-    return sscanf(q+1, " %c %d", &state, &ppid) == 2;
+    return sscanf(q+1, " %c %d", &state, &ppid) == 2 ? 0 : -1;
 }
 
 // The process ID, on this computer, of the container's first process; 0 if unknown.
@@ -67,27 +96,36 @@ static int container_pid() {
     for (const string& line: out) {
         if (sscanf(line.c_str(), "%d %d", &pid, &conmon) != 2) continue;
         if (pid <= 1 || conmon <= 1) return 0;
-        if (!read_proc(pid, state, ppid, name) || ppid != conmon) return 0;
-        if (!read_proc(conmon, state, x, name) || name != "conmon") return 0;
+        if (read_proc(pid, state, ppid, name) || ppid != conmon) return 0;
+        if (read_proc(conmon, state, x, name) || name != "conmon") return 0;
         return pid;
     }
     return 0;
 }
 
-// The given process and all its descendants, parents first
+// List the given process and all its descendants, parents first.
+// Return nonzero if the list may not be complete.
 //
-static vector<int> process_tree(int root) {
+static int process_tree(int root, vector<int> &tree) {
     vector<std::pair<int, int> > procs;
-    vector<int> tree(1, root);
+    tree.assign(1, root);
     DIR *d = opendir("/proc");
-    if (!d) return tree;
-    while (struct dirent *e = readdir(d)) {
+    if (!d) return -1;
+    int retval = 0;
+    while (1) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) {
+            if (errno) retval = -1;
+            break;
+        }
         int pid = atoi(e->d_name), ppid;
         char state;
         string name;
-        if (pid > 0 && read_proc(pid, state, ppid, name)) {
-            procs.push_back(std::make_pair(pid, ppid));
-        }
+        if (pid <= 0) continue;
+        int r = read_proc(pid, state, ppid, name);
+        if (r < 0) retval = -1;
+        if (!r) procs.push_back(std::make_pair(pid, ppid));
     }
     closedir(d);
     for (size_t i=0; i<tree.size(); i++) {
@@ -95,13 +133,19 @@ static vector<int> process_tree(int root) {
             if (p.second == tree[i]) tree.push_back(p.first);
         }
     }
-    return tree;
+    return retval;
 }
 
-static void continue_processes(int root) {
-    for (int pid: process_tree(root)) {
-        kill(pid, SIGCONT);
+// Let the processes that freeze_container() stopped carry on. Return 0 only if all can.
+//
+static int continue_processes(int root) {
+    vector<int> tree;
+    int retval = process_tree(root, tree);
+    for (int pid: tree) {
+        if (kill(pid, SIGCONT) && errno != ESRCH) retval = -1;
     }
+    if (!retval) sent_stop = false;
+    return retval;
 }
 
 // Stop all the container's processes. Return 0 only if they have all stopped.
@@ -109,110 +153,177 @@ static void continue_processes(int root) {
 static int freeze_container() {
     int root = container_pid();
     if (!root) return -1;
+    // A process can start another while we read the list, and end before we get to it.
+    // So all must have stopped in two complete lists in a row that are the same.
+    vector<int> tree, stopped;
     for (int i=0; i<50; i++) {
         bool all_stopped = true;
-        for (int pid: process_tree(root)) {
+        if (process_tree(root, tree)) break;
+        for (int pid: tree) {
             char state;
             int ppid;
             string name;
-            if (!read_proc(pid, state, ppid, name)) continue;
-            if (state == 'T' || state == 'Z' || state == 'X') continue;
+            int retval = read_proc(pid, state, ppid, name);
+            if (!retval && state == 'T') continue;
+            if (pid != root && (retval == 1 || state == 'Z' || state == 'X')) continue;
             all_stopped = false;
+            sent_stop = true;
             if (kill(pid, SIGSTOP) && errno != ESRCH) {
                 fprintf(stderr, "can't stop process %d: %s\n", pid, strerror(errno));
                 continue_processes(root);
                 return -1;
             }
         }
-        if (all_stopped) return 0;
-        usleep(100000);
+        if (all_stopped) {
+            if (tree == stopped) return 0;
+            stopped = tree;
+        } else {
+            stopped.clear();
+            usleep(100000);
+        }
     }
     continue_processes(root);
     return -1;
 }
 
-// Let a container that freeze_container() stopped carry on.
-// Return nonzero if there is no such container.
-//
-static int thaw_container() {
+static bool container_frozen() {
     char state;
     int ppid;
     string name;
     int root = container_pid();
-    if (!root || !read_proc(root, state, ppid, name) || state != 'T') return -1;
-    continue_processes(root);
-    return 0;
+    return root && !read_proc(root, state, ppid, name) && state == 'T';
+}
+
+static int thaw_container() {
+    int root = container_pid();
+    return root ? continue_processes(root) : -1;
 }
 #else
 static int freeze_container() { return -1; }
+static bool container_frozen() { return false; }
 static int thaw_container() { return -1; }
 #endif
 
-// Tell the worker that a kill was ours, so it isn't blamed on the page it was reading
-// (WRAPPER_STOPPED_FILE in crates/usnm-boinc/src/memgate.rs)
-//
 static int kill_container() {
-    FILE *f = fopen("usnm_wrapper_stopped", "w");
+    FILE *f = fopen(SUSPENDED_FILE, "w");
     if (f) fclose(f);
     return container_op("kill");
 }
 
-// Stop the container's work: pause it, or else freeze its processes, or else kill it.
+static void work_stopped(int how) {
+    if (kill_tried && how != WORK_KILLED) remove(SUSPENDED_FILE);
+    work_state = how;
+    running = stop_pending = resuming = kill_tried = false;
+}
+
+static bool is_up(int state) {
+    return state == CONTAINER_RUNNING || state == CONTAINER_OTHER;
+}
+
+// Look at the container after a command that failed, as that may have worked all the same
 //
-static int stop_work() {
-    if (!running) return 0;
-    if (!cannot_pause && !container_op("pause")) {
-        work_state = WORK_PAUSED;
-        running = false;
-        return 0;
+static int check_work(int &state) {
+    int retval = get_container_state(state);
+    if (retval) return retval;
+    if (state == CONTAINER_PAUSED) {
+        work_stopped(WORK_PAUSED);
+    } else if (state == CONTAINER_EXITED && kill_tried) {
+        work_stopped(WORK_KILLED);
     }
-    if (!freeze_container()) {
-        if (!cannot_pause) fprintf(stderr, "stopped the container's processes instead\n");
-        work_state = WORK_FROZEN;
-    } else {
-        int state;
-        if (!get_container_state(state) && state == CONTAINER_EXITED) {
-            // It finished by itself. The main loop will see that.
-            return 0;
-        }
-        int retval = kill_container();
-        if (retval) return retval;
-        fprintf(stderr, "killed the container; it will start again from its checkpoint\n");
-        work_state = WORK_KILLED;
-    }
-    cannot_pause = true;
-    running = false;
     return 0;
 }
 
-// The wrapper is about to exit, so nothing will try again later
+// Stop the container's work: pause it, or else freeze its processes, or else kill it.
+// Return nonzero if the work may still be going on.
+//
+static int stop_work() {
+    int state;
+    if (!running && !resuming) return 0;
+    running = stop_pending = true;
+    if (!cannot_pause && !container_op("pause")) {
+        work_stopped(WORK_PAUSED);
+        return 0;
+    }
+    if (!check_work(state)) {
+        if (!running) return 0;
+        if (!is_up(state)) {
+            // It finished by itself, which the main loop will see, or never started.
+            stop_pending = false;
+            return 0;
+        }
+    }
+    if (!freeze_container()) {
+        if (!cannot_pause) fprintf(stderr, "stopped the container's processes instead\n");
+        cannot_pause = true;
+        work_stopped(WORK_FROZEN);
+        return 0;
+    }
+    kill_tried = true;
+    int retval = kill_container();
+    if (retval) return retval;
+    fprintf(stderr, "killed the container; it will start again from its checkpoint\n");
+    work_stopped(WORK_KILLED);
+    return 0;
+}
+
+// The wrapper is about to exit, and then nothing can stop the container.
+// So stay until it has stopped, or until the client kills the wrapper.
 //
 static void stop_work_and_exit() {
-    for (int i=0; i<3 && stop_work(); i++) {
-        boinc_sleep(1);
+    for (int i=0; stop_work(); i++) {
+        fprintf(stderr, "can't stop the container; not exiting yet\n");
+        boinc_sleep(i<20 ? 1 : i<100 ? 5 : 60);
     }
     exit(0);
 }
 
-// Undo stop_work()
+// Undo stop_work(). If that has to be tried again later, return 0 and leave
+// stop_pending or resuming set.
 //
 static int resume_work() {
-    int retval = 0;
+    int retval = 0, state;
+    if (stop_pending) {
+        // The client resumed the task before we could stop the work.
+        if (check_work(state)) return 0;
+        if (running) {
+            if (is_up(state) && sent_stop && thaw_container()) return 0;
+            if (kill_tried) remove(SUSPENDED_FILE);
+            stop_pending = kill_tried = false;
+            return 0;
+        }
+    }
     switch (work_state) {
     case WORK_PAUSED:
         retval = container_op("unpause");
         break;
     case WORK_FROZEN:
-        // if this fails the container is gone, which the main loop will see
-        thaw_container();
+        if (thaw_container()) {
+            resuming = true;
+            if (get_container_state(state) || is_up(state)) {
+                fprintf(stderr, "can't resume the container; trying again\n");
+                return 0;
+            }
+            // It's gone, which the main loop will see.
+        }
         break;
     case WORK_KILLED:
         retval = container_op("start");
         break;
     }
-    if (retval) return retval;
+    if (retval) {
+        resuming = true;
+#ifndef _WIN32
+        if (pause_and_exit) stop_work_and_exit();
+#endif
+        if (check_work(state)) {
+            fprintf(stderr, "can't resume the container; trying again\n");
+            return 0;
+        }
+        if (!is_up(state)) return retval;
+    }
     work_state = WORK_RUNNING;
     running = true;
+    resuming = false;
     return 0;
 }
 
@@ -224,6 +335,39 @@ EXIT_IF_SIGNALED = '''#ifndef _WIN32
 #endif
 '''
 
+# Before the container is started or resumed. Building the image can take minutes, and the client
+# doesn't stop the wrapper for a suspend. From here on a signal has to stop the container too.
+WAIT_FOR_CLIENT = '''#ifndef _WIN32
+    init_signal_handler();
+#endif
+    while (1) {
+        // the client's first messages take a moment to arrive
+        boinc_sleep(POLL_PERIOD);
+#ifndef _WIN32
+        if (pause_and_exit) stop_work_and_exit();
+#endif
+        retval = poll_client_msgs();
+        if (retval) {
+            if (work_state == WORK_PAUSED) {
+                fprintf(stderr, "unpause failed; killing\\n");
+                retval = kill_container();
+                if (retval) {
+                    fprintf(stderr, "kill also failed - quitting\\n");
+                    cleanup();
+                    boinc_finish(1);
+                }
+            }
+            work_state = WORK_RUNNING;
+            resuming = false;
+            need_start = true;
+            continue;
+        }
+        BOINC_STATUS status;
+        boinc_get_status(&status);
+        if (running && !stop_pending && !status.suspended) break;
+    }
+'''
+
 REPLACEMENTS = (
     ('// check for commands from the client\n//\nint poll_client_msgs() {\n',
      FUNCTIONS + '// check for commands from the client\n//\nint poll_client_msgs() {\n'),
@@ -231,40 +375,58 @@ REPLACEMENTS = (
      'no heartbeat from client - pausing and exiting\\n");\n        stop_work_and_exit();\n'),
     ('got quit request from client - pausing container\\n");\n        container_op("pause");\n        exit(0);\n',
      'got quit request from client - pausing container\\n");\n        stop_work_and_exit();\n'),
-    ('            retval = container_op("pause");\n            if (retval) return retval;\n'
-     '            running = false;\n',
-     '            // If we exited here, nothing would stop the container. Try again soon.\n'
-     '            if (stop_work()) {\n'
-     '                fprintf(stderr, "can\'t stop the container; trying again\\n");\n'
-     '                boinc_sleep(5);\n'
-     '            }\n'),
+    ('        if (running) {\n            retval = container_op("pause");\n            if (retval) return retval;\n'
+     '            running = false;\n        }\n',
+     '        // If we exited here, nothing would stop the container. Try again soon.\n'
+     '        if (stop_work()) {\n'
+     '            fprintf(stderr, "can\'t stop the container; trying again\\n");\n'
+     '            boinc_sleep(5);\n'
+     '        }\n'),
     # Podman before 4 refuses to kill a paused container, and then rm without --force leaves it.
-    ('"container rm %s", container_name);\n', '"container rm --force %s", container_name);\n'),
-    ('            retval = container_op("unpause");\n            if (retval) return retval;\n'
+    # A task that ends must not leave a container that still works.
+    ('    snprintf(cmd, sizeof(cmd), "container rm %s", container_name);\n'
+     '    docker_conn.command(cmd, out, verbose_std());\n',
+     '    snprintf(cmd, sizeof(cmd), "container rm --force %s", container_name);\n'
+     '    docker_conn.command(cmd, out, verbose_std());\n'
+     '    for (int i=0; running && i<60; i++) {\n'
+     '        int state;\n'
+     '        if (!get_container_state(state)\n'
+     '            && state != CONTAINER_RUNNING && state != CONTAINER_OTHER\n'
+     '        ) break;\n'
+     '        fprintf(stderr, "can\'t remove the container; trying again\\n");\n'
+     '        boinc_sleep(5);\n'
+     '        docker_conn.command(cmd, out, verbose_std());\n'
+     '    }\n'),
+    ('        if (!running) {\n            retval = container_op("unpause");\n            if (retval) return retval;\n'
      '            running = true;\n',
-     '            retval = resume_work();\n            if (retval) return retval;\n'),
+     '        if (!running || stop_pending) {\n            retval = resume_work();\n'
+     '            if (retval) return retval;\n'),
     ('            if (running) {\n                container_op("pause");\n            }\n            exit(0);\n',
      '            stop_work_and_exit();\n'),
-    # A container killed for a suspend has exited, but the job hasn't finished.
+    ('            // don\'t fail job; wrapper restart might fix things\n            exit(0);\n',
+     '            // don\'t fail job; wrapper restart might fix things\n            stop_work_and_exit();\n'),
+    # A container killed for a suspend has exited, but the job hasn't finished. And while the wrapper
+    # can't stop or resume the work, a failed look at the container must not end the task.
     ('        if (i%STATUS_PERIOD == 0) {\n',
-     '        if (i%STATUS_PERIOD == 0 && work_state != WORK_KILLED) {\n'),
+     '        if (i%STATUS_PERIOD == 0 && work_state != WORK_KILLED && !stop_pending && !resuming) {\n'),
+    ('        // already running; do nothing\n', '        running = true;\n'),
+    ('        fprintf(stderr, "container is paused; unpausing\\n");\n        retval = container_op("unpause");\n'
+     '        if (retval) {\n            fprintf(stderr, "unpause failed; killing\\n");\n'
+     '            retval = container_op("kill");\n            if (retval) {\n'
+     '                fprintf(stderr, "kill also failed - quitting\\n");\n                cleanup();\n'
+     '                boinc_finish(1);\n            }\n            need_start = true;\n        }\n',
+     '        fprintf(stderr, "container is paused\\n");\n        work_state = WORK_PAUSED;\n'),
     # A wrapper that quit while the container was frozen left it that way.
     ('        fprintf(stderr, "container is in other state; restarting\\n");\n        container_op("kill");\n',
-     '        if (!thaw_container()) {\n'
-     '            fprintf(stderr, "container was stopped; carrying on\\n");\n'
+     '        if (container_frozen()) {\n'
+     '            fprintf(stderr, "the container\'s processes are stopped\\n");\n'
+     '            work_state = WORK_FROZEN;\n'
+     '            sent_stop = true;\n'
      '            break;\n'
      '        }\n'
-     '        fprintf(stderr, "container is in other state; restarting\\n");\n        kill_container();\n'),
-    # Building the image can take minutes, and the client doesn't stop the wrapper for a suspend.
-    ('    if (need_start) {\n',
-     '    if (need_start) {\n'
-     '        while (poll_client_msgs(), !running) {\n'
-     '            boinc_sleep(POLL_PERIOD);\n'
-     '        }\n'
-     '        // A signal from here on has to stop the container too.\n'
-     '#ifndef _WIN32\n'
-     '        init_signal_handler();\n'
-     '#endif\n'),
+     '        fprintf(stderr, "container is in other state; restarting\\n");\n'
+     '        if (kill_container()) running = true;\n'),
+    ('    if (need_start) {\n', WAIT_FOR_CLIENT + '    if (need_start) {\n'),
     # A signal while the wrapper waited for Podman made the command look failed, and so the task.
     ('    sa.sa_flags = 0;\n', '    sa.sa_flags = SA_RESTART;\n'),
     ('            switch(poll_app()) {\n            case JOB_FAIL:\n',
@@ -283,7 +445,7 @@ def patch_source(text: str) -> str:
         if (count := text.count(old)) != 1:
             raise ValueError(f"expected exactly 1 occurrence in docker_wrapper.cpp, found {count}: {old.strip()}")
         text = text.replace(old, new, 1)
-    if left := [op for op in ("pause", "unpause") if text.count(f'container_op("{op}")') != 1 + (op == "unpause")]:
+    if left := [op for op in ("pause", "unpause") if text.count(f'container_op("{op}")') != 1]:
         raise ValueError(f"docker_wrapper.cpp has an unexpected number of these container operations: {left}")
     first = text.index("#include")
     return text[:first] + INCLUDES + text[first:]

@@ -28,10 +28,11 @@ import time
 CHANNEL = 1024
 CONTROL, HEARTBEAT = 0, 4  # process_control_request and heartbeat in BOINC's SHARED_MEM
 PODMAN = 2
+PODMAN_COMMAND = "podman"
 
 
 def podman(*args):
-    return subprocess.run(["podman", *args], capture_output=True, text=True).stdout.strip()
+    return subprocess.run([PODMAN_COMMAND, *args], capture_output=True, text=True).stdout.strip()
 
 
 class Task:

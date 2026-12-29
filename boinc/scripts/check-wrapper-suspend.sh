@@ -2,13 +2,24 @@
 # Run check_wrapper_suspend.py on the docker_wrapper in a server image (#2796), as a user of its own
 # whom this script creates. For a disposable machine with systemd and Podman, such as a CI runner.
 #
-#   check-wrapper-suspend.sh frozen|killed|paused IMAGE
+#   check-wrapper-suspend.sh --expect frozen|killed|paused --image IMAGE
 #
 # frozen, killed: as the packaged Linux BOINC service runs it, with no systemd user session.
 # paused: as a user with a lingering one, as boinc/scripts/setup_volunteer.py sets up.
 set -euo pipefail
-[ $# = 2 ] || { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
-expect=$1 image=$2 user=usnm-suspend-$1
+usage() { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+expect='' image=''
+while [ $# -gt 0 ]; do
+  [ $# -ge 2 ] || usage
+  case $1 in
+    --expect) expect=$2 ;;
+    --image) image=$2 ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[ -n "$expect" ] && [ -n "$image" ] || usage
+user=usnm-suspend-$expect
 here=$(cd "$(dirname "$0")" && pwd)
 
 # useradd gives an ordinary user the subordinate ids rootless Podman needs.

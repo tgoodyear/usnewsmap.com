@@ -22,8 +22,8 @@ def load(name):
 
 
 PATCH = load("patch-wrapper-suspend")
-# The parts of the pinned docker_wrapper.cpp the patch replaces, and the unpause it keeps.
-SOURCE = "#include <cstdio>\n" + "".join(old for old, _ in PATCH.REPLACEMENTS) + 'retval = container_op("unpause");\n'
+# The parts of the pinned docker_wrapper.cpp the patch replaces.
+SOURCE = "#include <cstdio>\n" + "".join(old for old, _ in PATCH.REPLACEMENTS)
 
 
 class Suspend(unittest.TestCase):
@@ -49,7 +49,7 @@ class Suspend(unittest.TestCase):
         # The base image is rebuilt when the patch changes.
         self.assertIn(f"HEAD:boinc/scripts/{NAME}", (HERE / "build-boinc-images.sh").read_text())
         ci = (workflows / "ci.yml").read_text()
-        self.assertTrue('for way in frozen killed paused; do\n            boinc/scripts/check-wrapper-suspend.sh "$way" ' in ci)
+        self.assertIn('for way in frozen killed paused; do\n            boinc/scripts/check-wrapper-suspend.sh --expect "$way" ', ci)
 
     def test_the_release_checks_look_for_what_the_patch_adds(self):
         for system in ("linux", "mac", "windows"):

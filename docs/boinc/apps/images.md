@@ -51,14 +51,14 @@ A volunteer who suspends or quits BOINC must get the computer back at once. `doc
 With `boinc/scripts/patch-wrapper-suspend.py`, the wrapper tries these in turn:
 
 1. **Pause** the container.
-2. **Freeze** it, on Linux: send each of its processes `SIGSTOP`, and check that they have all stopped. No work is lost, and `SIGCONT` lets them carry on.
-3. **Kill** it. The worker starts again from its checkpoint when BOINC resumes the task.
+2. **Freeze** it, on Linux: send each of its processes `SIGSTOP`, and check in two complete process lists in a row that all have stopped. No work is lost, and `SIGCONT` lets them carry on.
+3. **Kill** it. The worker starts again from its checkpoint when BOINC resumes the task. The wrapper leaves the file `usnm_wrapper_suspended` in the slot, so the worker doesn't count this as a kill for memory.
 
-It does the same when the client asks it to quit or stops answering, and when it gets a signal. If none of the three works during a suspend, it writes `can't stop the container; trying again` to the task's output and tries again every few seconds. It doesn't start a container while the task is suspended, and it always removes the container of a task that has ended. A signal that arrives while the wrapper waits for a Podman command no longer fails the task.
+It does the same when the client asks it to quit or stops answering, and when it gets a signal. If none of the three works, it says so in the task's output (`can't stop the container`) and keeps trying. Until one works it doesn't exit, and a failed look at the container doesn't end the task. It doesn't start or resume a container while the task is suspended. When a task ends, it removes the container, and tries for five minutes if Podman fails. A signal that arrives while the wrapper waits for a Podman command no longer fails the task.
 
 Two gaps are left. A wrapper that is itself killed can't stop anything: its container runs until the client starts the task again. A suspend also doesn't interrupt an image build. The container that comes out of the build waits for the resume.
 
-`boinc/scripts/check_wrapper_suspend.py` tests a built wrapper with a real Podman. It looks at the container's processes after a suspend, a quit, a lost client, a signal and an abort, and fails if any of them uses the CPU. The `contrib-images` job in `ci.yml` runs it on the server image's wrapper, once for each of the three ways. For the third, a stand-in for `podman` hides the container's process IDs, as when Podman is a client of another machine.
+`boinc/scripts/check_wrapper_suspend.py` tests a built wrapper with a real Podman. It looks at the container's processes after a suspend, a quit, a lost client, a signal and an abort, also while Podman fails for a time, and fails if any of them uses the CPU. The `contrib-images` job in `ci.yml` runs it on the server image's wrapper, once for each of the three ways. For the third, a stand-in for `podman` hides the container's process IDs, as when Podman is a client of another machine.
 
 ## Build
 
