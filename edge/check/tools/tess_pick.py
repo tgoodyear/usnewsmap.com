@@ -713,9 +713,6 @@ def main(argv=None) -> None:
     os.makedirs(args.out_dir, exist_ok=True)
     args.side_key = load_side_key(args)
     stats, per_page, seen = Counter(), [], set()
-    tasks = None
-    if not args.no_clips and not args.list_ours_crops:
-        tasks = open(os.path.join(args.out_dir, "tasks.jsonl"), "w", encoding="utf-8")
     pages, all_rows = en_pick.read_jsonl(args.pages), {}
     for page in pages:
         stats["pages"] += 1
@@ -774,7 +771,9 @@ def main(argv=None) -> None:
         for r in picked_by_page.get(p["page"], []):
             if "truth" in r:
                 stats["sampled_truth_" + r["truth"]] += 1
-    review = []
+    review, tasks = [], None  # opened only now: a refused --leave-out must not empty an earlier build's tasks
+    if not args.no_clips and not args.list_ours_crops:
+        tasks = open(os.path.join(args.out_dir, "tasks.jsonl"), "w", encoding="utf-8")
     for page in pages:
         picked = picked_by_page.get(page["page"], [])
         if tasks and picked:

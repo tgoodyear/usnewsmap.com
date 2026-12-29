@@ -273,7 +273,9 @@ class SpeckReview(unittest.TestCase):
 
             open(ids, "a").write("it/t/no-such-word~1\n")
             with self.assertRaises(SystemExit):
-                self.build(d, "third", "--leave-out", ids)
+                self.build(d, "second", "--leave-out", ids)
+            kept = [json.loads(l) for l in open(os.path.join(d, "second", "tasks.jsonl"))]
+            self.assertEqual(kept, again)  # a refused build leaves the earlier one as it was
 
 
 @unittest.skipUnless(HAVE_PIL, "needs Pillow")
