@@ -94,7 +94,7 @@ Good results in one language or typeface say little about another. On 104 pages 
 <Bars
   title="Characters read wrong in Yiddish books"
   format="percent"
-  digits={0}
+  digits={1}
   data={[
     { label: "Tesseract, trained further by us", value: 4.03 },
     { label: "Tesseract, standard Yiddish model", value: 8.72 },
@@ -118,11 +118,11 @@ Good results in one language or typeface say little about another. On 104 pages 
 
 ## How AI can improve OCR at scale
 
-One of our research goals is to improve the OCR models that anyone can download and run on their own computer. Libraries, researchers and volunteers could then turn old newspapers into searchable text without paying a company for every page. Four ideas guide the work, and three of them decide where AI models fit in:
+One of our research goals is to improve the OCR models that anyone can download and run on their own computer. Libraries, researchers and volunteers could then turn old newspapers into searchable text without paying a company for every page. Four ideas guide the work:
 
 - **Train small, cheap readers.** Tesseract can be trained on text that people have typed out, one language or typeface at a time. The next section has our results so far.
 - **Save the expensive models for the worst pages.** Many pages already have usable text. We can estimate which ones look damaged and spend graphics card time there first.
-- **Read twice and compare.** When we kept only the words that two Claude readings agreed on, made-up text on the blurred blocks fell from 17% to 5%. On print that could be read, it made no real difference, and it costs about two and a half times as much.
+- **Read twice and compare.** When we kept only the words that two Claude readings agreed on, made-up text on the blurred blocks fell from 17% to 5%. On print that could be read, it left about as many hard-to-spot wrong words as a single reading did. It costs about two and a half times as much.
 - **Let people decide.** Volunteers at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> look at the scan and pick between two unlabeled readings. Their answers show whether a new reader is better on real pages.
 
 ### A small reader for each language
@@ -133,7 +133,7 @@ Most of the models we use were made by others, and we run them as they are. We h
 
 - **German Fraktur**, the old blackletter type. Training cut the errors from 10.2% of characters to 4.6% on 115 pages it had not seen. Those pages were printed in Germany, so we are still checking how it does on German newspapers from the United States. It is not used in search yet.
 - **Yiddish.** Training cut the errors in the book test above from 8.7% to 4.0%. We haven't been able to test it on newspapers, and it is not used in search.
-- **Cherokee**, for the lettering of the Cherokee Phoenix, first printed in 1828. It made fewer errors than the standard model in our tests, but we have only 70 lines checked by hand, too few to give a firm figure. Our search already uses its readings of 190 pages. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-cherokee/report.md" target="_blank" rel="noreferrer">The Cherokee report</a> has the details.
+- **Cherokee**, for the lettering of the Cherokee Phoenix, first printed in 1828. It made fewer errors than the standard model in our tests, but we have only 70 lines checked by hand, too few to give a firm figure. Our search now uses its readings of 190 pages, which were added after the report was written. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-cherokee/report.md" target="_blank" rel="noreferrer">The Cherokee report</a> has the details.
 
 <Bars
   title="Characters read wrong in German Fraktur newspapers, before and after training"
@@ -203,7 +203,7 @@ It isn't free, and it isn't a like-for-like swap. Volunteers pay for the electri
 
 ### How to join
 
-Create an account at <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">boinc.usnewsmap.com</a>, install BOINC and add the project in its BOINC Manager program. There are steps for <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/windows.md" target="_blank" rel="noreferrer">Windows</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/macos.md" target="_blank" rel="noreferrer">macOS</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/linux.md" target="_blank" rel="noreferrer">Linux</a>. You don't need a graphics card. Nearly all page-reading tasks need Podman or Docker, and the <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/README.md" target="_blank" rel="noreferrer">volunteer guide</a> explains the setup. Without it, you will mostly get tasks that estimate page quality. That week, all the volunteers' computers that read pages ran Linux or macOS, and none ran Windows. BOINC lets you choose how much of your computer it may use, and when. We sometimes run short of tasks, so a new computer may have to wait for work.
+Create an account at <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">boinc.usnewsmap.com</a>, install BOINC and add the project in its BOINC Manager program. There are steps for <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/windows.md" target="_blank" rel="noreferrer">Windows</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/macos.md" target="_blank" rel="noreferrer">macOS</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/linux.md" target="_blank" rel="noreferrer">Linux</a>. You don't need a graphics card. Nearly all page-reading tasks need Podman or Docker, and the <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/README.md" target="_blank" rel="noreferrer">volunteer guide</a> explains the setup. Without it, you will mostly get tasks that estimate page quality. In the week counted above, all the volunteers' computers that read pages ran Linux or macOS, and none ran Windows. BOINC lets you choose how much of your computer it may use, and when. We sometimes run short of tasks, so a new computer may have to wait for work.
 
 If you would rather read than lend a computer, the word checks at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> need no account or software.
 
@@ -215,6 +215,6 @@ Most of the test figures above come from our <a href="https://github.com/tgoodye
 
 ## So why don't we just use AI?
 
-We do use it for some jobs, and we plan to save it for the pages that are hardest to read. Reading the whole collection with the frontier models costs too much. Open models cost far less, but we haven't shown that they read American newspapers well enough. And an AI model can write a believable word that was never printed, so its text needs checking.
+We do use it for some jobs, and plan to save it for the pages that are hardest to read. Reading the whole collection with the frontier models costs too much. An open model can cost far less, but we haven't shown that any of them reads American newspapers well enough. AI models can also write a believable word that was never printed, so their text needs checking.
 
 Small OCR models, run by us and our volunteers, will do most of the reading. We'll keep training them, and when one does better and its license allows, we want to release it so anyone can download and use it.
