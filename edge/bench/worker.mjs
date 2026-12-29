@@ -150,7 +150,7 @@ async function api(request, env, url) {
       return json({ instruction: INSTRUCTION, box_instruction: BOX_INSTRUCTION, items: results.map((r) => ({ ...r, image: "/img/" + r.image })) });
     }
     case "POST readings": return send(request, env, me);
-    case "GET results": return json(await results(env, url.searchParams.get("lang") || null));
+    case "GET results": return json(await recent(env, url.searchParams.get("lang") || null));
     default: throw new HttpError(404, "no such page");
   }
 }
@@ -210,6 +210,16 @@ async function store(env, task, r) {
       WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?4 AND account = 'own' AND at = ?7 AND text = ?8) ON CONFLICT DO NOTHING`).bind(task.id, o.model, o.account, r.model, d, m, at, r.text, ...spots));
   }
   await env.DB.batch(sql);
+}
+
+// Working the figures out reads every row, so a copy is kept for RESULTS_SECONDS (0 or unset: none).
+const kept = new Map();
+async function recent(env, lang) {
+  const keep = 1000 * (Number(env.RESULTS_SECONDS) || 0), had = kept.get(lang);
+  if (had && Date.now() - had.at < keep) return had.value;
+  const value = await results(env, lang);
+  if (keep) { if (kept.size > 60) kept.clear(); kept.set(lang, { at: Date.now(), value }); }
+  return value;
 }
 
 export async function results(env, lang) {
