@@ -225,15 +225,38 @@ impl Lock {
             .write(true)
             .open(root.join(".lock"))?;
         f.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
-                anyhow::anyhow!("another BOINC bridge process owns this state directory")
-            }
+            std::fs::TryLockError::WouldBlock => anyhow::Error::new(LockHeld),
             std::fs::TryLockError::Error(error) => anyhow::Error::from(error)
                 .context("another BOINC bridge process owns this state directory"),
         })?;
         Ok(Self { _file: f })
     }
+
+    /// [`Lock::take`] for a short change that may meet another process at work: asks again until
+    /// `wait` is over, then fails as `take` does. Blocks the thread while it waits.
+    pub fn take_within(root: &Path, wait: std::time::Duration) -> anyhow::Result<Self> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match Self::take(root) {
+                Err(error) if error.is::<LockHeld>() && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                taken => return taken,
+            }
+        }
+    }
 }
+
+/// Another process holds a state directory's lock.
+#[derive(Debug)]
+struct LockHeld;
+impl std::fmt::Display for LockHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another BOINC bridge process owns this state directory")
+    }
+}
+impl std::error::Error for LockHeld {}
+
 impl Drop for Lock {
     fn drop(&mut self) {
         // A concurrent fork can retain this open file description until exec.
@@ -326,6 +349,23 @@ mod lock_tests {
         assert!(Lock::take(dir.path()).is_err());
         drop(next);
         assert!(Lock::take(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn a_patient_taker_gets_the_lock_once_it_is_free_and_gives_up_when_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Lock::take(dir.path()).unwrap();
+        let error = Lock::take_within(dir.path(), std::time::Duration::from_millis(150))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("owns this state directory"));
+        let root = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            Lock::take_within(&root, std::time::Duration::from_secs(30)).is_ok()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(owner);
+        assert!(waiter.join().unwrap());
     }
 }
 
