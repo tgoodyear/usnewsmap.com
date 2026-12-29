@@ -235,6 +235,7 @@ jobs:
           location=$(scripts/onprem/queue/ci-fixture.sh --workdir "$RUNNER_TEMP/queue")
           echo "USNM_TEST_PGMQ=$location" >> "$GITHUB_ENV"
           echo "USNM_TEST_DOCUMENTS=$location" >> "$GITHUB_ENV"
+          echo "USNM_TEST_PAGES=$location" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_DB=$(cat "$RUNNER_TEMP/queue/fetch-service.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_PRODUCER=$(cat "$RUNNER_TEMP/queue/fetch-producer.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_PUBLISHER=$(cat "$RUNNER_TEMP/queue/fetch-publisher.location")" >> "$GITHUB_ENV"
@@ -257,6 +258,10 @@ jobs:
         env:
           USNM_TEST_CONTROLLER_REQUIRED: '1'
         run: cargo test -p usnm-controller --locked pg_controller
+      - name: The page table with live PostgreSQL
+        env:
+          USNM_TEST_PAGES_REQUIRED: '1'
+        run: cargo test -p usnm-ocr-local --locked pg_pages
       # The OCR-quality results database (#962) on the same image: schema, roles, the
       # loader's upserts and the ranking queries.
       - name: usnm_quality schema and roles

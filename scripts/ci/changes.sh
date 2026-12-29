@@ -263,9 +263,10 @@ rust="$rust|^boinc/images/server/bridge-job\.sh$|^boinc/scripts/batch_scheduler\
 # The queue job: usnm-store and usnm-state (by closure, below) against PostgreSQL + pgmq, with
 # the queue's schema and fixture (#967) and the OCR-quality results database's schema and
 # loader (#962), usnm-ocr-worker's fetch queue against its schema (#1413) and usnm-controller's
-# job table against its own. No crate reads these scripts, so they are not the rust job's.
+# job table against its own, and usnm-ocr-local's page table. No crate reads these scripts, so
+# they are not the rust job's.
 # shellcheck disable=SC2034 # read by name through ${!part}
-queue='^(rust-toolchain\.toml$|scripts/onprem/(queue|quality|fetch)/)'
+queue='^(rust-toolchain\.toml$|scripts/onprem/(queue|quality|fetch)/|crates/usnm-ocr-local/)'
 # The profile lock and the NDLOCR-Lite pins it hashes: `routes check`'s
 # tests read them (#1481).
 rust="$rust|^ocr/engines/(profiles|ndlocr-lite/models)\.lock$"
