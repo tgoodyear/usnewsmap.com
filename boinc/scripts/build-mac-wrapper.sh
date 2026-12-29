@@ -28,7 +28,7 @@ printf 'MACOSX_DEPLOYMENT_TARGET = %s\n' "$deployment" > "$work/mac_build/BOINC.
 xcodebuild -project "$work/mac_build/boinc.xcodeproj" -target libboinc -target api_libboinc \
   -configuration Deployment 'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
 for patch in patch-mac-wrapper.py patch-wrapper-temporary-exit.py patch-wrapper-cpu-limit.py \
-  patch-wrapper-build-retry.py; do
+  patch-wrapper-build-retry.py patch-wrapper-suspend.py; do
   python3 "$root/boinc/scripts/$patch" --source "$work/samples/docker_wrapper/docker_wrapper.cpp"
 done
 MACOSX_DEPLOYMENT_TARGET="$deployment" make -C "$work/samples/docker_wrapper" -f Makefile_mac -j 2

@@ -36,7 +36,7 @@ class CheckMacWrapper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             wrapper = root / "wrapper"
-            wrapper.write_bytes(b"\xcf\xfa\xed\xfe" + struct.pack("<I", module.CPU["arm64-apple-darwin"]) + module.PATCH_MARK)
+            wrapper.write_bytes(b"\xcf\xfa\xed\xfe" + struct.pack("<I", module.CPU["arm64-apple-darwin"]) + b"".join(module.PATCH_MARKS.values()))
             digest = hashlib.sha256(wrapper.read_bytes()).hexdigest()
             pin = root / "BOINC_COMMIT"
             repo = Path(__file__).resolve().parents[2]
@@ -44,10 +44,12 @@ class CheckMacWrapper(unittest.TestCase):
                                 (repo / "boinc/images/base/Containerfile").read_text().splitlines()
                                 if l.startswith("ARG BOINC_COMMIT=")))
             module.check(wrapper, "arm64-apple-darwin", digest, pin)
+            self.assertEqual(set(module.PATCH_MARKS), {"patch-wrapper-temporary-exit.py", "patch-wrapper-suspend.py"})
             stock = root / "stock"
-            stock.write_bytes(wrapper.read_bytes().replace(module.PATCH_MARK, b""))
-            with self.assertRaisesRegex(ValueError, "without boinc/scripts/patch-wrapper-temporary-exit.py"):
-                module.check(stock, "arm64-apple-darwin", hashlib.sha256(stock.read_bytes()).hexdigest(), pin)
+            for patch, mark in module.PATCH_MARKS.items():
+                stock.write_bytes(wrapper.read_bytes().replace(mark, b""))
+                with self.subTest(patch), self.assertRaisesRegex(ValueError, f"without boinc/scripts/{patch}"):
+                    module.check(stock, "arm64-apple-darwin", hashlib.sha256(stock.read_bytes()).hexdigest(), pin)
             with self.assertRaisesRegex(ValueError, "architecture"):
                 module.check(wrapper, "x86_64-apple-darwin", digest, pin)
             with self.assertRaisesRegex(ValueError, "SHA-256"):
@@ -71,11 +73,12 @@ class CheckMacWrapper(unittest.TestCase):
     def test_a_patched_slice_does_not_vouch_for_the_other_architecture(self):
         with tempfile.TemporaryDirectory() as d:
             wrapper = Path(d) / "wrapper"
-            size = len(module.PATCH_MARK)
+            marks = b"".join(module.PATCH_MARKS.values())
+            size = len(marks)
             data = b"\xca\xfe\xba\xbe" + struct.pack(">I", 2)
             data += struct.pack(">IIIII", module.CPU["arm64-apple-darwin"], 0, 48, size, 0)
             data += struct.pack(">IIIII", module.CPU["x86_64-apple-darwin"], 0, 48 + size, size, 0)
-            wrapper.write_bytes(data + module.PATCH_MARK + b"x" * size)
+            wrapper.write_bytes(data + marks + b"x" * size)
             with self.assertRaisesRegex(ValueError, "without boinc/scripts/patch-wrapper-temporary-exit.py"):
                 module.check(wrapper, "x86_64-apple-darwin", hashlib.sha256(wrapper.read_bytes()).hexdigest(), Path(d))
 

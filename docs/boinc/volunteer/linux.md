@@ -99,6 +99,13 @@ a command.
 
 - **Pause:** Manager's **Activity** menu, or the project's **Suspend** button
   (`boinccmd --project https://boinc.usnewsmap.com/ suspend`).
+  With the packaged BOINC service, a container task keeps using the CPU after
+  that. This affects `usnm_ocr` 1.13 or older, and every current version of
+  `usnm_assess`, `usnm_gold` and `usnm_surya`
+  ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)). To get the
+  computer back at once, stop the service: `sudo systemctl stop boinc-client`.
+  This can take 90 seconds. The tasks carry on from their checkpoints after
+  `sudo systemctl start boinc-client`.
 - **Stop taking work:** select the project and click **No new tasks**
   (`... nomorework`); running tasks finish and report.
 - **Leave:** select the project and click **Remove** (`... detach`). Delete

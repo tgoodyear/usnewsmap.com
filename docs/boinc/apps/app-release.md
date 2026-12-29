@@ -1228,6 +1228,8 @@ maintainer publishes and signs from the merged commit.
    quoting bug in `samples/docker_wrapper/docker_wrapper.cpp` (`get_container_state`),
    `boinc/scripts/patch-wrapper-temporary-exit.py` so a task short of memory can be
    retried later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)),
+   `boinc/scripts/patch-wrapper-suspend.py` so a suspend stops the work where a container
+   can't be paused ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)),
    `boinc/scripts/patch-wrapper-cpu-limit.py` so the wrapper reports why Podman failed
    ([#2748](https://github.com/tgoodyear/usnewsmap.com/issues/2748)), and
    `boinc/scripts/patch-wrapper-build-retry.py` so it can build with an older Podman
@@ -1273,9 +1275,10 @@ The repository has no build for the `aarch64-unknown-linux-gnu` and `windows_x86
 wrappers. Build them from the BOINC commit pinned by the server Containerfile, after
 patching the source with `python3 boinc/scripts/patch-wrapper-temporary-exit.py --source
 samples/docker_wrapper/docker_wrapper.cpp` and then the same command with
-`patch-wrapper-cpu-limit.py` and `patch-wrapper-build-retry.py`. The release script refuses a wrapper without the first
-patch on every platform, because a stock one can lose a task that asks to be retried
-later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)).
+`patch-wrapper-cpu-limit.py`, `patch-wrapper-build-retry.py` and `patch-wrapper-suspend.py`. The release script
+refuses a wrapper without the first or the last patch on every platform. A stock one can lose a task that asks to be
+retried later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)), and lets a container run on after a
+suspend where it can't be paused ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)).
 
 ### Mac test findings
 
