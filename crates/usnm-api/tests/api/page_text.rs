@@ -1,15 +1,19 @@
 //! `GET /v1/pages/{doc_id}/alto` and `/words` (06 §6.3.14, #1907) against
 //! the synthetic curated store in `fixtures/curated`.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::json;
 use tower::ServiceExt;
-use usnm_api::{app, AppState};
+use usnm_api::{app, loc_alto::LocAlto, AppState};
 use usnm_state::ocr_local::{doc_hash, read_hash, Engine, Entry, OcrLocalPages};
+use usnm_store::pack::{KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
+use usnm_store::page_text::{PageTable, Place};
 use usnm_store::LocalStore;
 
 use crate::common::{
@@ -670,12 +674,77 @@ pub(crate) const NO_WORDS_DOC: &str = "sn99000001_1896-05-04_ed-1_seq-3";
 pub(crate) const BROKEN_DOC: &str = "sn99000001_1896-05-04_ed-1_seq-4";
 pub(crate) const PACK: &str = "batch_fixture_ver01.pack";
 
-/// A pack and its index as `usnm-ocr-worker loc-alto-pack` lays them out,
-/// holding LoC's ALTO for the fixture page, a page we never read, a page
-/// with no words and a page whose file isn't ALTO. The directory lives as long as the returned guard.
-fn loc_packs() -> (Arc<usnm_store::pack::PackIndex>, tempfile::TempDir) {
-    use usnm_store::pack::{KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
-    packs_of(&[
+/// The table of the pages in the packs, in memory.
+#[derive(Debug, Default)]
+pub(crate) struct Table {
+    rows: Mutex<Vec<Place>>,
+    /// Whether the database is away.
+    down: AtomicBool,
+}
+
+impl Table {
+    pub(crate) fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::Relaxed);
+    }
+}
+
+#[async_trait::async_trait]
+impl PageTable for Table {
+    async fn places(&self, hashes: &[u64], _within: Duration) -> anyhow::Result<Vec<Place>> {
+        anyhow::ensure!(!self.down.load(Ordering::Relaxed), "the database is away");
+        let mut found = self.rows.lock().unwrap().clone();
+        found.retain(|p| hashes.contains(&p.hash));
+        found.sort_by(|a, b| b.pack.cmp(&a.pack));
+        Ok(found)
+    }
+}
+
+/// Packs as `usnm-ocr-worker loc-alto-pack` lays them out, and the table of
+/// the pages in them. The directory lives as long as this.
+pub(crate) struct Packs {
+    pub(crate) loc: Arc<LocAlto>,
+    pub(crate) table: Arc<Table>,
+    dir: tempfile::TempDir,
+}
+
+impl Packs {
+    /// One pack, `PACK`, of `pages` (id, kind and file).
+    pub(crate) fn of(pages: &[(&str, u8, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let packs = dir.path().join("packs");
+        std::fs::create_dir_all(&packs).unwrap();
+        let table = Arc::new(Table::default());
+        let loc = Arc::new(LocAlto::new(packs, table.clone()));
+        let packs = Self { loc, table, dir };
+        packs.add(PACK, pages);
+        packs
+    }
+
+    /// Write the pack `name` and load it into the table.
+    fn add(&self, name: &str, pages: &[(&str, u8, &str)]) {
+        use usnm_store::pack::{self, PackWriter};
+        let packs = self.dir.path().join("packs");
+        let mut w = PackWriter::new(std::fs::File::create(packs.join(name)).unwrap()).unwrap();
+        for &(id, kind, body) in pages {
+            assert!(w.add(id, kind, body.as_bytes(), 3).unwrap());
+        }
+        w.finish(b"{}").unwrap();
+        let (entries, _) = pack::merge(&packs, &[name.to_owned()]).unwrap();
+        let rows = entries.iter().map(|e| Place {
+            hash: e.hash,
+            pack: name.to_owned(),
+            offset: e.offset,
+            length: e.length,
+            kind: e.kind,
+        });
+        self.table.rows.lock().unwrap().extend(rows);
+    }
+}
+
+/// LoC's ALTO for the fixture page, a page we never read, a page with no
+/// words and a page whose file isn't ALTO.
+fn loc_packs() -> Packs {
+    Packs::of(&[
         (LAYOUT_DOC, KIND_LOC_ALTO, LOC_ALTO),
         (LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO),
         (NO_WORDS_DOC, KIND_LOC_ALTO_NO_WORDS, LOC_ALTO_NO_WORDS),
@@ -683,31 +752,10 @@ fn loc_packs() -> (Arc<usnm_store::pack::PackIndex>, tempfile::TempDir) {
     ])
 }
 
-/// A pack and its index of `pages` (id, kind and file), as [`loc_packs`].
-pub(crate) fn packs_of(
-    pages: &[(&str, u8, &str)],
-) -> (Arc<usnm_store::pack::PackIndex>, tempfile::TempDir) {
-    use usnm_store::pack::{self, PackWriter};
-    let dir = tempfile::tempdir().unwrap();
-    let (packs, index) = (dir.path().join("packs"), dir.path().join("index"));
-    std::fs::create_dir_all(&packs).unwrap();
-    std::fs::create_dir_all(&index).unwrap();
-    let mut w = PackWriter::new(std::fs::File::create(packs.join(PACK)).unwrap()).unwrap();
-    for &(id, kind, body) in pages {
-        assert!(w.add(id, kind, body.as_bytes(), 3).unwrap());
-    }
-    w.finish(b"{}").unwrap();
-    let names = vec![PACK.to_owned()];
-    let (entries, _) = pack::merge(&packs, &names).unwrap();
-    let idx = index.join("fixture.idx");
-    pack::write_index(std::fs::File::create(&idx).unwrap(), &names, &entries).unwrap();
-    (Arc::new(usnm_api::loc_alto::open(&idx).unwrap()), dir)
-}
-
 /// The fixture state with the packs, whose release holds our text for the
 /// fixture page when `engine` is given and LoC's for every page otherwise.
-pub(crate) async fn state_with_packs(engine: Option<&str>) -> (Arc<AppState>, tempfile::TempDir) {
-    let (index, dir) = loc_packs();
+pub(crate) async fn state_with_packs(engine: Option<&str>) -> (Arc<AppState>, Packs) {
+    let packs = loc_packs();
     let mut rd = refdata().await;
     if let Some(engine) = engine {
         rd.batches = vec!["batch_fixture_ver01".into()];
@@ -726,8 +774,8 @@ pub(crate) async fn state_with_packs(engine: Option<&str>) -> (Arc<AppState>, te
     }
     let state = AppState::new(config(), Arc::new(fixture_backend()), rd)
         .with_alto_store(Arc::new(LocalStore::new(curated_dir())))
-        .with_loc_alto(index);
-    (Arc::new(state), dir)
+        .with_loc_alto(packs.loc.clone());
+    (Arc::new(state), packs)
 }
 
 #[tokio::test]
@@ -769,33 +817,6 @@ async fn locs_alto_is_served_from_the_packs_byte_for_byte_and_labelled() {
     assert!(!headers.contains_key("x-usnm-engine"));
 }
 
-/// A pack of one page of LoC's ALTO, in the builder's layout under `out`.
-fn one_page_pack(out: &std::path::Path, name: &str, doc: &str) {
-    use usnm_store::pack::{PackWriter, KIND_LOC_ALTO};
-    std::fs::create_dir_all(out.join("packs")).unwrap();
-    let file = std::fs::File::create(out.join("packs").join(name)).unwrap();
-    let mut w = PackWriter::new(file).unwrap();
-    assert!(w.add(doc, KIND_LOC_ALTO, LOC_ALTO.as_bytes(), 3).unwrap());
-    w.finish(b"{}").unwrap();
-}
-
-/// The label `label` over the packs `names`, with the manifest the
-/// builder writes last.
-fn write_label(out: &std::path::Path, label: &str, names: &[&str]) {
-    use usnm_store::pack;
-    std::fs::create_dir_all(out.join("index")).unwrap();
-    let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
-    let (entries, _) = pack::merge(&out.join("packs"), &names).unwrap();
-    let idx = out.join("index").join(format!("{label}.idx"));
-    pack::write_index(std::fs::File::create(&idx).unwrap(), &names, &entries).unwrap();
-    let manifest = json!({
-        "label": label,
-        "complete": true,
-        "index_bytes": std::fs::metadata(&idx).unwrap().len(),
-    });
-    std::fs::write(idx.with_extension("json"), manifest.to_string()).unwrap();
-}
-
 /// Publish `version` in `data`: the fixture's reference snapshot under a
 /// new name, over the same indexes.
 fn publish(data: &std::path::Path, version: &str) {
@@ -808,23 +829,13 @@ fn publish(data: &std::path::Path, version: &str) {
     std::fs::write(path, current.to_string()).unwrap();
 }
 
-/// #1907: the index of LoC's ALTO is the release's own label, never the
-/// newest one on disk.
+/// One table serves every release: LoC's text of a page stays when a version
+/// goes live, and a page loaded later shows up without one.
 #[tokio::test]
-async fn each_version_is_served_with_the_label_named_after_it() {
+async fn locs_text_is_the_same_across_versions_and_grows_without_one() {
     use usnm_api::{reload_if_changed, Loader};
-    const SECOND: &str = "batch_fixture_ver02.pack";
-    let data = temp_data_dir("loc-labels");
-    let out = tempfile::tempdir().unwrap();
-    one_page_pack(out.path(), PACK, LOC_ONLY_DOC);
-    one_page_pack(out.path(), SECOND, LAYOUT_DOC);
-    write_label(out.path(), "fixture-v1", &[PACK]);
-    write_label(out.path(), "fixture-v2", &[PACK, SECOND]);
-    // A label of another name, newer than both, is never looked at.
-    write_label(out.path(), "2026-12", &[PACK, SECOND]);
-
-    let mut cfg = config();
-    cfg.loc_alto_dir = Some(out.path().to_owned());
+    let data = temp_data_dir("loc-versions");
+    let packs = Packs::of(&[(LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO)]);
     let loader = Loader {
         reference: Arc::new(LocalStore::new(&data)),
         engine: usnm_api::Engine::Memory {
@@ -833,125 +844,90 @@ async fn each_version_is_served_with_the_label_named_after_it() {
         congress_search: true,
     };
     let snapshot = loader.snapshot().await.unwrap();
-    usnm_api::loc_alto::pin(
-        cfg.loc_alto_dir.as_deref(),
-        snapshot.refdata.version(),
-        &snapshot.loc_alto,
+    let s = Arc::new(
+        AppState::with_loader(config(), snapshot, Some(loader)).with_loc_alto(packs.loc.clone()),
     );
-    let s = Arc::new(AppState::with_loader(cfg, snapshot, Some(loader)));
     let first = uri(LOC_ONLY_DOC, "alto?source=loc");
     let second = uri(LAYOUT_DOC, "alto?source=loc");
 
-    // v1's label covers the first pack only.
     let (status, headers, _) = bytes(&s, &first, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(header_of(&headers, "x-usnm-release"), "fixture-v1");
     let (status, _, _) = bytes(&s, &second, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    packs.add(
+        "batch_fixture_ver02.pack",
+        &[(LAYOUT_DOC, KIND_LOC_ALTO, LOC_ALTO)],
+    );
+    let (status, _, _) = bytes(&s, &second, None).await;
+    assert_eq!(status, StatusCode::OK);
 
-    // v2 goes live with its own label, which covers both.
     publish(&data, "fixture-v2");
     assert!(reload_if_changed(&s).await.unwrap());
-    let (status, headers, body) = bytes(&s, &second, None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, LOC_ALTO.as_bytes());
-    assert_eq!(header_of(&headers, "x-usnm-release"), "fixture-v2");
-    assert!(header_str(&headers, header::ETAG).ends_with(".fixture-v2\""));
-
-    // v3 has no label: it is served without LoC's ALTO, and not with v2's.
-    publish(&data, "fixture-v3");
-    assert!(reload_if_changed(&s).await.unwrap());
-    let (status, _, body) = get(&s, &first).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(
-        body["detail"].as_str().unwrap().contains("fixture-v3"),
-        "{body}"
-    );
-
-    // Its label, written after it went live, is found at the next refresh.
-    write_label(out.path(), "fixture-v3", &[PACK]);
-    assert!(!reload_if_changed(&s).await.unwrap());
-    let (status, headers, _) = bytes(&s, &first, None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(header_of(&headers, "x-usnm-release"), "fixture-v3");
-    let (status, _, _) = bytes(&s, &second, None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    for page in [&first, &second] {
+        let (status, headers, body) = bytes(&s, page, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, LOC_ALTO.as_bytes());
+        assert_eq!(header_of(&headers, "x-usnm-release"), "fixture-v2");
+        assert!(header_str(&headers, header::ETAG).ends_with(".fixture-v2\""));
+    }
     let _ = std::fs::remove_dir_all(&data);
 }
 
-/// A same-version reload (a Congress set that comes back, #229) keeps what
-/// was decided for the version: its index, or the refusal of its label.
+/// While the table can't be asked, only what needs LoC's text fails, and as
+/// a 503: "not found" would say the packs lack the page.
 #[tokio::test]
-async fn a_same_version_reload_keeps_the_versions_index_and_its_refusal() {
-    use usnm_api::{reload_if_changed, Loader};
-    let first = uri(LOC_ONLY_DOC, "alto?source=loc");
-    for refused in [false, true] {
-        let data = temp_data_dir(&format!("loc-labels-congress-{refused}"));
-        let pointer = data.join("current.json");
-        let mut current: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&pointer).unwrap()).unwrap();
-        current["congress"] = json!({
-            "indexes": ["congress-late"],
-            "series": [{"series": "globe", "pages": 78, "from": "1850-01-07", "to": "1850-09-30"}],
-        });
-        std::fs::write(&pointer, current.to_string()).unwrap();
-        let out = tempfile::tempdir().unwrap();
-        one_page_pack(out.path(), PACK, LOC_ONLY_DOC);
-        write_label(out.path(), VERSION, &[PACK]);
-        let manifest = out.path().join("index").join(format!("{VERSION}.json"));
-        let good = std::fs::read_to_string(&manifest).unwrap();
-        if refused {
-            // The manifest of another label under this name.
-            std::fs::write(&manifest, good.replace(VERSION, "fixture-v0")).unwrap();
-        }
-
-        let mut cfg = config();
-        cfg.loc_alto_dir = Some(out.path().to_owned());
-        let loader = || Loader {
-            reference: Arc::new(LocalStore::new(&data)),
-            engine: usnm_api::Engine::Memory {
-                indexes_dir: data.join("indexes"),
-            },
-            congress_search: true,
-        };
-        let snapshot = loader().snapshot().await.unwrap();
-        assert!(snapshot.congress_dropped);
-        usnm_api::loc_alto::pin(
-            cfg.loc_alto_dir.as_deref(),
-            snapshot.refdata.version(),
-            &snapshot.loc_alto,
+async fn without_the_table_locs_text_is_503_and_ours_is_served() {
+    let (s, packs) = state_with_packs(Some("tesseract/5.5.0 eng")).await;
+    packs.table.set_down(true);
+    for (doc, route) in [
+        (LAYOUT_DOC, "alto?source=loc"),
+        (LAYOUT_DOC, "words?source=loc"),
+        (LOC_ONLY_DOC, "words"),
+        (LOC_ONLY_DOC, "alto?source=current"),
+        (LOC_ONLY_DOC, "layout?fallback=loc"),
+    ] {
+        let (status, _, body) = get(&s, &uri(doc, route)).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{doc} {route} {body}"
         );
-        let s = Arc::new(AppState::with_loader(cfg, snapshot, Some(loader())));
-        let want = if refused {
-            StatusCode::UNPROCESSABLE_ENTITY
-        } else {
-            StatusCode::OK
-        };
-        let (status, _, _) = bytes(&s, &first, None).await;
-        assert_eq!(status, want);
-        let before = s.snapshot.load().loc_alto.get();
-
-        // The label is put right on disk and the Congress index arrives:
-        // the refresh swaps in a new snapshot of the same version.
-        std::fs::write(&manifest, &good).unwrap();
-        std::fs::copy(
-            data.join("indexes").join("congress-fixture.jsonl"),
-            data.join("indexes").join("congress-late.jsonl"),
-        )
-        .unwrap();
-        assert!(reload_if_changed(&s).await.unwrap());
-        assert!(!s.snapshot.load().congress_dropped);
-        // And a refresh after the swap changes nothing either.
-        assert!(!reload_if_changed(&s).await.unwrap());
-        let (status, _, _) = bytes(&s, &first, None).await;
-        assert_eq!(status, want, "refused: {refused}");
-        match (before, s.snapshot.load().loc_alto.get()) {
-            (Some(a), Some(b)) => assert!(Arc::ptr_eq(&a, &b)),
-            (None, None) => assert!(refused),
-            _ => panic!("the version's index changed under it"),
-        }
-        let _ = std::fs::remove_dir_all(&data);
     }
+    for route in ["alto", "words", "alto?source=ours", "layout?fallback=loc"] {
+        let (status, _, _) = bytes(&s, &uri(LAYOUT_DOC, route), None).await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+    }
+    // Nothing of the failure is kept.
+    packs.table.set_down(false);
+    for route in ["words", "layout?fallback=loc"] {
+        let (status, _, _) = bytes(&s, &uri(LOC_ONLY_DOC, route), None).await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+    }
+}
+
+/// Of two packs that hold a page, the one whose name sorts later is served.
+/// Another page's frame under the same hash is passed over.
+#[tokio::test]
+async fn the_later_pack_that_holds_the_page_is_served() {
+    let (s, packs) = state_with_packs(None).await;
+    let newer = LOC_ALTO.replace("Liberty", "Freedom");
+    packs.add(
+        "batch_fixture_ver02.pack",
+        &[(LOC_ONLY_DOC, KIND_LOC_ALTO, newer.as_str())],
+    );
+    let alto = uri(LOC_ONLY_DOC, "alto?source=loc");
+    let (status, _, body) = bytes(&s, &alto, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, newer.as_bytes());
+    let other = "sn99000001_1896-05-04_ed-1_seq-7";
+    packs.add("batch_fixture_ver03.pack", &[(other, KIND_LOC_ALTO, "x")]);
+    let mut rows = packs.table.rows.lock().unwrap().clone();
+    rows.last_mut().unwrap().hash = doc_hash(LOC_ONLY_DOC);
+    *packs.table.rows.lock().unwrap() = rows;
+    let (status, _, body) = bytes(&s, &alto, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, newer.as_bytes());
 }
 
 #[tokio::test]
@@ -1052,7 +1028,7 @@ async fn pages_the_packs_lack_are_404() {
 async fn current_is_not_locs_for_a_page_whose_release_text_is_our_latin_script_reading() {
     // The release's other list of our text names the page: its document
     // holds our reading, so LoC's file isn't the release's text for it.
-    let (index, _dir) = loc_packs();
+    let packs = loc_packs();
     let mut rd = refdata().await;
     rd.ja_latin.insert(
         LOC_ONLY_DOC.to_owned(),
@@ -1066,7 +1042,7 @@ async fn current_is_not_locs_for_a_page_whose_release_text_is_our_latin_script_r
     let s = Arc::new(
         AppState::new(config(), Arc::new(fixture_backend()), rd)
             .with_alto_store(Arc::new(LocalStore::new(curated_dir())))
-            .with_loc_alto(index),
+            .with_loc_alto(packs.loc.clone()),
     );
     for route in ["words", "alto", "alto?source=current"] {
         let (status, _, body) = get(&s, &uri(LOC_ONLY_DOC, route)).await;
@@ -1084,32 +1060,17 @@ async fn current_is_not_locs_for_a_page_whose_release_text_is_our_latin_script_r
 
 #[tokio::test]
 async fn a_page_whose_hash_finds_another_pages_entry_is_404_whatever_is_cached() {
-    use usnm_store::pack::{self, key_hash, PackWriter, KIND_LOC_ALTO};
-    // An index in which a second page's hash leads to the first page's
+    // A table in which a second page's hash leads to the first page's
     // bytes, as two ids with one hash would.
     const OTHER: &str = "sn99000001_1896-05-04_ed-1_seq-7";
-    let dir = tempfile::tempdir().unwrap();
-    let (packs, index) = (dir.path().join("packs"), dir.path().join("index"));
-    std::fs::create_dir_all(&packs).unwrap();
-    std::fs::create_dir_all(&index).unwrap();
-    let mut w = PackWriter::new(std::fs::File::create(packs.join(PACK)).unwrap()).unwrap();
-    assert!(w
-        .add(LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO.as_bytes(), 3)
-        .unwrap());
-    w.finish(b"{}").unwrap();
-    let names = vec![PACK.to_owned()];
-    let (mut entries, _) = pack::merge(&packs, &names).unwrap();
-    entries.push(pack::Entry {
-        hash: key_hash(OTHER),
-        ..entries[0]
-    });
-    entries.sort_by_key(|e| e.hash);
-    let idx = index.join("fixture.idx");
-    pack::write_index(std::fs::File::create(&idx).unwrap(), &names, &entries).unwrap();
+    let packs = Packs::of(&[(LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO)]);
+    let mut row = packs.table.rows.lock().unwrap()[0].clone();
+    row.hash = doc_hash(OTHER);
+    packs.table.rows.lock().unwrap().push(row);
     let s = Arc::new(
         AppState::new(config(), Arc::new(fixture_backend()), refdata().await)
             .with_alto_store(Arc::new(LocalStore::new(curated_dir())))
-            .with_loc_alto(Arc::new(usnm_api::loc_alto::open(&idx).unwrap())),
+            .with_loc_alto(packs.loc.clone()),
     );
     // The first page's layout and words are built and cached.
     let (status, headers, _) = bytes(&s, &uri(LOC_ONLY_DOC, "layout?fallback=loc"), None).await;

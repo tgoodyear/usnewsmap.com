@@ -241,6 +241,7 @@ jobs:
           echo "USNM_TEST_FETCH_PUBLISHER=$(cat "$RUNNER_TEMP/queue/fetch-publisher.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_CONTROLLER=$(cat "$RUNNER_TEMP/queue/controller-service.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_PAGE_TEXT_DB=$(cat "$RUNNER_TEMP/queue/page-text-loader.location")" >> "$GITHUB_ENV"
+          echo "USNM_TEST_PAGE_TEXT_READER=$(cat "$RUNNER_TEMP/queue/page-text-reader.location")" >> "$GITHUB_ENV"
       - name: usnm-store's live queue test
         env:
           USNM_TEST_PGMQ_REQUIRED: '1'
@@ -258,7 +259,9 @@ jobs:
       - name: The page-text table (#1907) with live PostgreSQL
         env:
           USNM_TEST_PAGE_TEXT_DB_REQUIRED: '1'
-        run: cargo test -p usnm-ocr-worker --locked pg_page_text
+        run: |
+          cargo test -p usnm-ocr-worker --locked pg_page_text
+          cargo test -p usnm-store --locked pg_page_text
       - name: The BOINC controller's job table with live PostgreSQL
         env:
           USNM_TEST_CONTROLLER_REQUIRED: '1'

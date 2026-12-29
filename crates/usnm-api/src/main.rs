@@ -143,17 +143,23 @@ async fn serve(
         .as_deref()
         .map(usnm_store::open)
         .transpose()?;
-    // The version's own label of LoC's ALTO (#1907), before it serves. A
-    // reload does the same for each later version.
-    usnm_api::loc_alto::pin(
-        config.loc_alto_dir.as_deref(),
-        snapshot.refdata.version(),
-        &snapshot.loc_alto,
-    );
+    let loc_alto = match (&config.loc_alto_dir, &config.page_text_db) {
+        (Some(dir), Some(db)) => Some(Arc::new(usnm_api::loc_alto::LocAlto::new(
+            dir.join("packs"),
+            Arc::new(usnm_store::page_text::PgPageTable::new(db)),
+        ))),
+        (None, None) => None,
+        _ => {
+            tracing::warn!(
+                "LoC's ALTO isn't served: it needs both USNM_LOC_ALTO_DIR and USNM_PAGE_TEXT_DB"
+            );
+            None
+        }
+    };
     if std::env::var_os("USNM_LOC_ALTO_INDEX").is_some() {
         tracing::warn!(
             "USNM_LOC_ALTO_INDEX is no longer read: set USNM_LOC_ALTO_DIR to the packs' \
-             directory, and each index version is served with the label named after it"
+             directory and USNM_PAGE_TEXT_DB to the database of the pages in them"
         );
     }
     let bind = config.bind.clone();
@@ -167,6 +173,14 @@ async fn serve(
     if let Some(store) = alto {
         tracing::info!(store = ?store, "page layouts enabled");
         state = state.with_alto_store(store);
+    }
+    if let Some(loc) = loc_alto {
+        // In the background: the API serves everything else without it.
+        tokio::spawn({
+            let loc = loc.clone();
+            async move { loc.probe().await }
+        });
+        state = state.with_loc_alto(loc);
     }
     if let Some(log) = &search_log {
         state = state.with_search_log(log.clone());
