@@ -346,7 +346,8 @@ pub fn workunits(
         |r| {
             let mut lists: Vec<&str> = r
                 .document
-                .split("usnmocr_download/")
+                // `<project>_download/` in the project's `config.xml`.
+                .split("_download/")
                 .skip(1)
                 .filter_map(|rest| rest.split(['<', '\n', ' ']).next())
                 .filter(|path| super::lists::Kind::of(path).is_some())

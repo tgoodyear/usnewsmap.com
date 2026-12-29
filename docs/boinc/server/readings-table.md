@@ -25,7 +25,7 @@ usnm-boinc readings --archives <project>/archives --download <project>/download 
 
 A run reads only the exports the table doesn't hold yet. It passes over the newest one while `db_purge` may still be writing it. It writes a new table, `readings-<UTC time>.parquet`, with the old rows and the new ones. Then it reads that table back and compares its attempts, by outcome, with the exports. Only when they agree does it point `current.json` at the new table. Read `current.json` first to find the table in use.
 
-If a source can't be read, a count differs, or an export that was already read has changed size or is gone, the run fails and `current.json` stays as it was.
+If a source can't be read, a count differs, an older export has only one of its two files, or an export that was already read has changed size or is gone, the run fails and `current.json` stays as it was.
 
 | Option               | Meaning                                                                                                                                                                                                                        |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

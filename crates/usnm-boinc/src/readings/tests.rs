@@ -74,7 +74,7 @@ impl Project {
                 wu,
                 "<workunit_archive>\n  <id>{id}</id>\n  <name>unit_{id}</name>\n  \
                  <xml_doc><file_info>\n    <name>x</name>\n    \
-                 <url>https://boinc.example/usnmocr_download/{input}</url>\n    \
+                 <url>https://boinc.example/other-name_download/{input}</url>\n    \
                  <url>https://boinc.example/usnmocr_download/3aa/other_pack</url>\n\
                  </file_info>\n</xml_doc>\n  <canonical_resultid>{}</canonical_resultid>\n\
                  </workunit_archive>\n",
@@ -658,6 +658,24 @@ fn a_finished_export_with_an_endless_record_is_an_error() {
     );
     let error = format!("{:#}", update(&p.args(), at(0)).unwrap_err());
     assert!(error.contains("a record has no end"), "{error}");
+}
+
+#[test]
+fn an_export_that_lost_one_file_is_an_error_unless_it_is_the_newest() {
+    for lost in ["result_archive", "wu_archive"] {
+        let p = Project::new();
+        for stamp in [100, 200] {
+            p.export(stamp, &[(1, BUNDLE)], &[], END);
+        }
+        // The newest one waits.
+        std::fs::remove_file(p.path(&format!("archives/{lost}_200.xml"))).unwrap();
+        assert_eq!(finished_exports(&p.path("archives")).unwrap(), [100]);
+
+        p.export(200, &[(1, BUNDLE)], &[], END);
+        std::fs::remove_file(p.path(&format!("archives/{lost}_100.xml"))).unwrap();
+        let error = update(&p.args(), at(0)).unwrap_err().to_string();
+        assert!(error.contains("export 100 has lost"), "{error}");
+    }
 }
 
 #[test]

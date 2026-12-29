@@ -125,7 +125,11 @@ fn finished_exports(dir: &Path) -> anyhow::Result<Vec<u64>> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let name = entry?.file_name();
         let name = name.to_string_lossy();
-        if let Some(rest) = name.strip_prefix("result_archive_") {
+        // Both kinds count, so a pair that lost one of its files is noticed.
+        let rest = ["result_archive_", "wu_archive_"]
+            .iter()
+            .find_map(|kind| name.strip_prefix(kind));
+        if let Some(rest) = rest {
             let stamp = rest.strip_suffix(".xml").and_then(|s| s.parse().ok());
             // A compressed export, say, must not be passed over in silence.
             stamps.insert(stamp.with_context(|| format!("unexpected export name {name}"))?);
@@ -135,11 +139,17 @@ fn finished_exports(dir: &Path) -> anyhow::Result<Vec<u64>> {
     let mut stamps: Vec<u64> = stamps.into_iter().collect();
     let newest = *stamps.last().expect("not empty");
     // A finished export normally ends in `</archive>`. An older one without it was left behind
-    // when `db_purge` was stopped, and nothing writes to it any more.
-    if !purged::is_closed(&result_file(dir, newest))?
+    // when `db_purge` was stopped, and nothing writes to it any more. The newest may also have
+    // only one of its two files yet.
+    let has_both = |stamp| result_file(dir, stamp).exists() && workunit_file(dir, stamp).exists();
+    if !has_both(newest)
+        || !purged::is_closed(&result_file(dir, newest))?
         || !purged::is_closed(&workunit_file(dir, newest))?
     {
         stamps.pop();
+    }
+    for &stamp in &stamps {
+        ensure!(has_both(stamp), "export {stamp} has lost one of its files");
     }
     Ok(stamps)
 }
