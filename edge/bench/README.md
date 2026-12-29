@@ -22,9 +22,9 @@ People run their own model over pictures cut from historic American newspapers, 
 
 ## Accounts
 
-Anyone whose GitHub account is at least 30 days old can sign in with it. The site asks GitHub for no permissions, keeps the username and account number, and drops GitHub's token after one use. It never sees an email address.
+Anyone whose GitHub account is at least 30 days old can sign in with it. The site asks GitHub for no permissions and uses GitHub's token once, to read the public profile. It keeps only the username and account number.
 
-Such an account starts unconfirmed. Its readings are added up on their own and marked "unconfirmed". They get no place and don't change the figures of confirmed accounts that ran the same model. Other people see an unconfirmed run once it covers 100 pages. Until an admin approves the account, it can run 3 models and send `TRIAL_READINGS` readings (in `wrangler.jsonc`). Approving it counts everything it has already sent. An account made with an invite code is confirmed from the start.
+Such an account starts unconfirmed. Its readings are added up on their own and marked "unconfirmed". They get no place and don't change the figures of confirmed accounts that ran the same model. An unconfirmed run is listed for everyone once it covers 100 pages. Before that, only its sender sees it, and nobody does if two unconfirmed accounts ran the same model. Until an admin approves the account, it can run 3 models and send `TRIAL_READINGS` readings (in `wrangler.jsonc`). Approving it counts everything it has already sent; `admin.sh` then adds any comparisons with other confirmed accounts that are missing. An account made with an invite code is confirmed from the start.
 
 ## Positions
 

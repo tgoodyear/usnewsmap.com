@@ -63,11 +63,20 @@ post() {   # path, body; the token goes to curl on a file descriptor, not its co
     --data "$2" "$SITE/admin/$1"
   echo
 }
+# Approving or stopping an account changes which readings are compared. Safe to repeat: run the same action again if this stops.
+pairs() {
+  local after=0 out
+  while [ "$after" != null ]; do
+    out=$(post pairs "{\"after\":$after}")
+    [[ $out =~ \"next\":(null|[0-9]+) ]] || die "unexpected answer: $out"
+    after=${BASH_REMATCH[1]}
+  done
+}
 case "$ACTION" in
   invite) if [ -n "$ACCOUNT" ]; then post invites "{\"account\":\"$ACCOUNT\"}"; else post invites "{}"; fi ;;
   accounts) post accounts "{}" ;;
-  approve) [ -n "$ACCOUNT" ] || die "--account is needed"; post approve "{\"account\":\"$ACCOUNT\"}" ;;
-  disable) [ -n "$ACCOUNT" ] || die "--account is needed"; post disable "{\"account\":\"$ACCOUNT\"}" ;;
+  approve) [ -n "$ACCOUNT" ] || die "--account is needed"; post approve "{\"account\":\"$ACCOUNT\"}"; pairs ;;
+  disable) [ -n "$ACCOUNT" ] || die "--account is needed"; post disable "{\"account\":\"$ACCOUNT\"}"; pairs ;;
   load) node "$(dirname "$0")/load.mjs" --base "$SITE" "${LOAD[@]}" ;;
   *) die "--action is set-token, set-github, invite, accounts, approve, disable or load" ;;
 esac

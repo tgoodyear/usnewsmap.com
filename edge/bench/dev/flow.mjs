@@ -164,9 +164,16 @@ assert.ok(!(await table(annNow)).some((r) => r.unconfirmed), "a short unconfirme
 const more = [];
 for (const name of ["one", "two", "three"]) more.push(await call("/api/models", { name, provider: "y", terms: true }, cat));
 assert.deepEqual(more.map((r) => r.status), [200, 200, 403]);
+assert.equal((await call("/api/models", { name: "one", provider: "y", terms: true }, cat)).status, 200, "a model it already runs is no new one");
 const sends = [];
-for (const task of ["t0", "t1", "t2"]) sends.push((await call("/api/readings", { model: more[0].body.model, task, text: "x" }, cat)).status);
-assert.deepEqual(sends, [200, 200, 403], "26 readings until it is approved");
+const left = async () => (await call("/api/batch?size=20&model=" + more[0].body.model, undefined, cat)).body.items.length;
+assert.equal(await left(), 2, "a batch is no longer than the allowance");
+for (const task of ["t0", "t0", "t1", "t2", "t1"]) {
+  if (sends.length === 2) assert.equal(await left(), 1, "sending a reading again uses up nothing");
+  sends.push((await call("/api/readings", { model: more[0].body.model, task, text: "x" }, cat)).status);
+}
+assert.deepEqual(sends, [200, 200, 200, 403, 200], "26 readings until it is approved");
+assert.equal((await call("/api/me", undefined, cat)).body.trial.sent, 26);
 assert.equal((await call("/api/batch?model=" + more[1].body.model, undefined, cat)).status, 403);
 assert.equal((await call("/admin/approve", { account: "a_none" }, ADMIN)).status, 404);
 assert.equal((await call("/admin/approve", { account: mine[0].id }, ADMIN)).status, 200);
@@ -202,5 +209,37 @@ for (const x of ["own", "nobody"]) assert.equal((await call("/admin/disable", { 
 assert.equal((await call("/api/results", undefined, ben)).body.rows.find((r) => r.name === "Tesseract").tasks, N);
 assert.equal((await call("/admin/disable", { account: id }, ADMIN)).status, 200);
 assert.equal((await call("/api/readings", { model, task: "t1", text: "x" }, ben)).status, 401);
+
+// More unconfirmed accounts than a reading is compared with run one model. Three of the last are approved and still get compared.
+const crowd = [], shared = { name: "crowded", provider: "y", terms: true };
+for (let i = 0; i < 35; i++) {
+  people["c" + i] = { id: 100 + i, login: "c" + i, created_at: "2015-01-01T00:00:00Z" };
+  crowd.push(await signedIn("c" + i));
+}
+const many = (await call("/api/models", shared, crowd[0])).body.model;
+const has = async (token, id) => (await table(token)).find((r) => r.id === id);
+await call("/api/readings", { model: many, task: "t1", text: "the white house here" }, crowd[0]);
+assert.equal((await has(crowd[0], many + "~")).tasks, 1); assert.ok(!("only" in (await has(crowd[0], many + "~"))));
+await call("/api/models", shared, crowd[1]);
+assert.equal(await has(crowd[1], many + "~"), undefined, "naming someone else's model doesn't show what they sent");
+for (const token of crowd.slice(1)) {
+  await call("/api/models", shared, token);
+  assert.equal((await call("/api/readings", { model: many, task: "t1", text: "the white house here" }, token)).status, 200);
+}
+assert.equal(await has(crowd[0], many + "~"), undefined, "nor does running it too");
+for (const x of (await accounts()).filter((x) => x.github >= 132)) assert.equal((await call("/admin/approve", { account: x.id }, ADMIN)).status, 200);
+assert.equal((await has(crowd[34], many)).accounts, 3); assert.equal((await has(crowd[34], many)).repeat, null);
+assert.deepEqual((await call("/admin/pairs", {}, ADMIN)).body, { added: 3, next: null });
+assert.equal((await has(crowd[34], many)).repeat.pages, 1);
+assert.deepEqual((await call("/admin/pairs", {}, ADMIN)).body, { added: 0, next: null });
+// the limit on models holds for requests at the same time
+const burst = await Promise.all([1, 2, 3, 4, 5, 6].map((i) => call("/api/models", { name: "b" + i, provider: "y", terms: true }, crowd[0])));
+assert.deepEqual(burst.map((r) => r.status).sort(), [200, 200, 403, 403, 403, 403]);
+// a full page of boxes passes from an unconfirmed account; boxes stuffed with text don't
+const line = (text, i) => [text, 0.123456789012345, i / 1001, 0.923456789012345, (i + 1) / 1001], full = Array.from({ length: 1000 }, (_, i) => line("ab\"cdef", i));
+const boxed = (task, items) => call("/api/readings", { model: many, task, text: items.map((x) => x[0]).join("\n").slice(0, 8000), boxes: { unit: "line", source: "native", items } }, crowd[0]);
+assert.ok(JSON.stringify(full).length > 65536);
+assert.equal((await boxed("t2", full)).status, 200);
+assert.equal((await boxed("t3", Array.from({ length: 200 }, (_, i) => line("y".repeat(500), i)))).status, 422);
 hub.close(); fake.close();
 console.log("flow ok");

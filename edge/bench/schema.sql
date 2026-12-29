@@ -6,8 +6,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   created INTEGER NOT NULL,
   disabled INTEGER NOT NULL DEFAULT 0,
   github INTEGER,                 -- GitHub's number for the person, if they signed in that way; their name is then their GitHub username
-  approved INTEGER NOT NULL DEFAULT 1, -- 0: signed in with GitHub and not confirmed by an admin, so nothing it sends counts for a place
-  sent INTEGER NOT NULL DEFAULT 0 -- readings sent, counted only until it is approved
+  approved INTEGER NOT NULL DEFAULT 1 -- 0: signed in with GitHub and not confirmed by an admin, so nothing it sends counts for a place
 );
 CREATE UNIQUE INDEX IF NOT EXISTS accounts_github ON accounts (github);
 CREATE TABLE IF NOT EXISTS invites (

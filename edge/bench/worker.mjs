@@ -15,8 +15,9 @@ export const RANK_ACCOUNTS = 3;   // people who ran it
 export const RANK_REPEAT = 0.95;  // how closely their runs must agree
 const TEXT_MAX = 8000, BOXES_MAX = 1000;
 // Anyone can sign in with GitHub, so until an admin approves the account it can send only this much.
-const TRIAL_MODELS = 3, TRIAL_BODY = 65536, trialReadings = (env) => Number(env.TRIAL_READINGS) || 3000;
+const TRIAL_MODELS = 3, TRIAL_BOXES = 65536, trialReadings = (env) => Number(env.TRIAL_READINGS) || 3000;
 const GITHUB_DAYS = 30;   // how old a GitHub account must be
+const COMPARED = 30;      // a contributor's reading is compared with this many others at most
 const enc = new TextEncoder();
 
 export class HttpError extends Error {
@@ -78,7 +79,7 @@ const bearer = (request) => {
 
 async function accountOf(request, env, limited = false) {
   const token = bearer(request);
-  const row = token && await env.DB.prepare("SELECT id, name, approved, sent FROM accounts WHERE token_hash = ?1 AND disabled = 0").bind(await sha256(token)).first();
+  const row = token && await env.DB.prepare("SELECT id, name, approved FROM accounts WHERE token_hash = ?1 AND disabled = 0").bind(await sha256(token)).first();
   if (!row) throw new HttpError(401, "sign in first");
   if (limited && env.SEND_LIMIT && !(await env.SEND_LIMIT.limit({ key: row.id })).success) throw new HttpError(429, "too fast, wait a few seconds");
   return row;
@@ -154,7 +155,7 @@ async function api(request, env, url) {
       const { results } = await env.DB.prepare(`SELECT m.id, m.name, m.provider, m.settings,
         (SELECT COUNT(*) FROM readings r WHERE r.model = m.id AND r.account = ?1) AS done
         FROM members b JOIN models m ON m.id = b.model WHERE b.account = ?1 ORDER BY b.terms_at DESC`).bind(me.id).all();
-      return json({ name: me.name, approved: !!me.approved, trial: { models: TRIAL_MODELS, readings: trialReadings(env), sent: me.sent }, models: results, langs: await langs(env) });
+      return json({ name: me.name, approved: !!me.approved, trial: { models: TRIAL_MODELS, readings: trialReadings(env), sent: await sentBy(env, me.id) }, models: results, langs: await langs(env) });
     }
     case "POST token": {
       const token = random(32);
@@ -165,21 +166,22 @@ async function api(request, env, url) {
       const b = await readJson(request);
       if (b.terms !== true) throw new HttpError(400, "confirm that your account's terms let you share the model's output");
       const m = await modelRow(b), now = Date.now();
-      if (!me.approved) {
-        const mine = (await env.DB.prepare("SELECT model FROM members WHERE account = ?1").bind(me.id).all()).results.map((x) => x.model);
-        if (!mine.includes(m.id) && mine.length >= TRIAL_MODELS) throw new HttpError(403, `an account that isn't confirmed yet can run ${TRIAL_MODELS} models`);
-      }
+      // The limit is part of the statements, so requests at the same time can't pass it together.
+      const room = `EXISTS (SELECT 1 FROM accounts WHERE id = ?2 AND approved = 1) OR (SELECT COUNT(*) FROM members WHERE account = ?2) < ${TRIAL_MODELS}`;
       await env.DB.batch([
-        env.DB.prepare("INSERT INTO models (id, name, provider, settings, created) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING").bind(m.id, m.name, m.provider, m.settings, now),
-        env.DB.prepare("INSERT INTO members (model, account, terms_at) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM models WHERE id = ?1 AND own = 0) ON CONFLICT DO NOTHING").bind(m.id, me.id, now),
+        env.DB.prepare(`INSERT INTO models (id, name, provider, settings, created) SELECT ?1, ?3, ?4, ?5, ?6 WHERE ${room} ON CONFLICT DO NOTHING`).bind(m.id, me.id, m.name, m.provider, m.settings, now),
+        env.DB.prepare(`INSERT INTO members (model, account, terms_at) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM models WHERE id = ?1 AND own = 0) AND (${room}) ON CONFLICT DO NOTHING`).bind(m.id, me.id, now),
       ]);
-      if ((await env.DB.prepare("SELECT own FROM models WHERE id = ?1").bind(m.id).first()).own) throw new HttpError(409, "this project already runs that model; change the name or settings");
+      if ((await env.DB.prepare("SELECT own FROM models WHERE id = ?1").bind(m.id).first())?.own) throw new HttpError(409, "this project already runs that model; change the name or settings");
+      if (!await env.DB.prepare("SELECT 1 FROM members WHERE model = ?1 AND account = ?2").bind(m.id, me.id).first()) throw new HttpError(403, `an account that isn't confirmed yet can run ${TRIAL_MODELS} models`);
       return json({ model: m.id });
     }
     case "GET batch": {
       const model = await memberOf(env, url.searchParams.get("model"), me.id);
-      if (!me.approved && me.sent >= trialReadings(env)) throw spent(env);   // before anyone pays for a reading we'd refuse
-      const size = Math.min(50, Math.max(1, Number(url.searchParams.get("size")) || 10));
+      // Never more than we'd take, so nobody pays for a reading we'd refuse.
+      const left = me.approved ? Infinity : trialReadings(env) - await sentBy(env, me.id);
+      if (left <= 0) throw spent(env);
+      const size = Math.min(50, left, Math.max(1, Math.floor(Number(url.searchParams.get("size"))) || 10));
       const lang = url.searchParams.get("lang") || null;
       const { results } = await env.DB.prepare(`SELECT id AS task, image, width, height FROM tasks t WHERE (?3 IS NULL OR lang = ?3)
         AND NOT EXISTS (SELECT 1 FROM readings r WHERE r.task = t.id AND r.model = ?1 AND r.account = ?2) ORDER BY ord LIMIT ?4`).bind(model, me.id, lang, size).all();
@@ -187,15 +189,16 @@ async function api(request, env, url) {
     }
     case "POST readings": return send(request, env, me);
     case "GET results": {
-      // An unconfirmed run is listed for others once it has enough pages to show a share.
+      // An unconfirmed run is listed once it has enough pages to show a share. Before that, only the one person whose readings are all of it sees it.
       const r = await recent(env, url.searchParams.get("lang") || null);
-      const mine = new Set((await env.DB.prepare("SELECT model FROM members WHERE account = ?1").bind(me.id).all()).results.map((x) => x.model + "~"));
-      return json({ ...r, rows: r.rows.filter((m) => !m.unconfirmed || m.pages >= SHOW_PAGES || (!me.approved && mine.has(m.id))) });
+      return json({ ...r, rows: r.rows.filter((m) => !m.unconfirmed || m.pages >= SHOW_PAGES || (m.accounts === 1 && m.only === me.id)).map(({ only, ...m }) => m) });
     }
     default: throw new HttpError(404, "no such page");
   }
 }
 
+const SENT = (n) => `(SELECT COUNT(*) FROM readings WHERE account = ?${n} AND model IN (SELECT model FROM members WHERE account = ?${n}))`;
+const sentBy = async (env, id) => (await env.DB.prepare(`SELECT ${SENT(1)} AS n`).bind(id).first()).n;
 const spent = (env) => new HttpError(403, `an account that isn't confirmed yet can send ${trialReadings(env)} readings`);
 const slow = async (request, env) => env.SIGNIN_LIMIT && !(await env.SIGNIN_LIMIT.limit({ key: request.headers.get("cf-connecting-ip") ?? "local" })).success;
 
@@ -283,25 +286,29 @@ async function memberOf(env, model, account) {
 const langs = async (env) => (await env.DB.prepare("SELECT lang, COUNT(*) AS tasks, COUNT(DISTINCT page) AS pages FROM tasks GROUP BY lang ORDER BY tasks DESC").all()).results;
 
 async function send(request, env, me) {
-  const b = await readJson(request, me.approved ? 262144 : TRIAL_BODY);
+  const b = await readJson(request, 262144);
   const model = await memberOf(env, b.model, me.id);
   if (typeof b.text !== "string" || b.text.length > TEXT_MAX) throw new HttpError(400, `text must be at most ${TEXT_MAX} characters`);
   const status = b.status ?? "ok";
   if (!["ok", "cut_off", "refused"].includes(status)) throw new HttpError(400, "status must be ok, cut_off or refused");
   const text = b.text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
   const boxes = boxesOf(b.boxes);
+  if (!me.approved && boxes && JSON.stringify(boxes).length > TRIAL_BOXES) throw new HttpError(422, "boxes: too much text in them for an account that isn't confirmed yet");
   const why = unfit(text) ?? unfit(boxText(boxes));
   if (why) throw new HttpError(422, why);
   const task = await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(String(b.task)).first();
   if (!task) throw new HttpError(404, "no such task");
-  if (!me.approved && !await env.DB.prepare("UPDATE accounts SET sent = sent + 1 WHERE id = ?1 AND (approved = 1 OR sent < ?2) RETURNING sent").bind(me.id, trialReadings(env)).first()) throw spent(env);
+  // The first reading stays, so sending one again changes nothing and doesn't use up the allowance.
+  if (await env.DB.prepare("SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3").bind(task.id, model, me.id).first()) return json({ ok: true });
+  if (!me.approved && await sentBy(env, me.id) >= trialReadings(env)) throw spent(env);
   await store(env, task, { model, account: me.id, text, boxes, status, tokens_in: count(b.tokens_in), tokens_out: count(b.tokens_out) });
   return json({ ok: true });   // no score, so nobody tunes to one picture
 }
 
 // Saves a reading and its comparisons in one transaction, so there is never one without the other. The first reading of a task by an
 // account and model stays. If another reading of the task arrived since we looked, nothing is saved and we look again.
-// A contributor's reading is compared with ours and then with the earliest ones of its model, approved accounts first, 30 in all.
+// A contributor's reading is compared with ours and then with the earliest ones of its model, approved accounts first,
+// COMPARED in all. A reading that is already there only gets the comparisons it lacks.
 async function store(env, task, r) {
   const ok = task.word ? Number(wordAt(r.text, task.word, task.word_at)) : null;
   const near = "task = ?1 AND (?3 = 'own' OR account = 'own' OR model = ?2)";
@@ -311,13 +318,13 @@ async function store(env, task, r) {
   for (let n = 0; n < 8; n++) {
     const { results: there } = await env.DB.prepare(`SELECT r.model, r.account, r.text, r.boxes, COUNT(*) OVER () AS n, SUM(r.at) OVER () AS stamp
       FROM readings r LEFT JOIN accounts a ON a.id = r.account WHERE ${near}
-      ORDER BY (r.model = ?2 AND r.account = ?3) DESC, r.account = 'own' DESC, a.approved DESC, r.at LIMIT CASE WHEN ?3 = 'own' THEN -1 ELSE 31 END`).bind(task.id, r.model, r.account).all();
+      ORDER BY (r.model = ?2 AND r.account = ?3) DESC, r.account = 'own' DESC, a.approved DESC, r.at LIMIT CASE WHEN ?3 = 'own' THEN -1 ELSE ${COMPARED + 1} END`).bind(task.id, r.model, r.account).all();
     const had = there.find((o) => o.model === r.model && o.account === r.account);
     const mine = had ?? { ...r, boxes: r.boxes ? JSON.stringify(r.boxes) : null };
     const sql = had ? [] : [env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at, boxes)
-      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE (?3 = 'own' OR EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND disabled = 0))
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE (?3 = 'own' OR EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND disabled = 0 AND (approved = 1 OR ${SENT(3)} < ?13)))
       AND (SELECT COUNT(*) FROM readings WHERE ${near}) = ?11 AND (SELECT COALESCE(SUM(at), 0) FROM readings WHERE ${near}) = ?12 ON CONFLICT DO NOTHING`)
-      .bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, Date.now(), mine.boxes, there[0]?.n ?? 0, there[0]?.stamp ?? 0)];
+      .bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, Date.now(), mine.boxes, there[0]?.n ?? 0, there[0]?.stamp ?? 0, trialReadings(env))];
     for (const o of there) {
       if (o === mine) continue;
       const { d, m } = compare(mine.text, o.text), p = mine.boxes && o.boxes ? place(JSON.parse(mine.boxes), JSON.parse(o.boxes)) : {};
@@ -331,9 +338,26 @@ async function store(env, task, r) {
     }
     const done = sql.length ? await env.DB.batch(sql) : [];
     if (had || done[0].meta.changes) return;
-    if (r.account !== "own" && !await env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?1 AND disabled = 0").bind(r.account).first()) throw new HttpError(401, "sign in first");   // stopped a moment ago
+    if (r.account === "own") continue;
+    const a = await env.DB.prepare(`SELECT approved, ${SENT(1)} AS sent FROM accounts WHERE id = ?1 AND disabled = 0`).bind(r.account).first();
+    if (!a) throw new HttpError(401, "sign in first");   // stopped a moment ago
+    if (!a.approved && a.sent >= trialReadings(env)) throw spent(env);
   }
   throw new HttpError(503, "busy, try again");
+}
+
+// Approving or stopping an account changes which readings a run is compared with. This finds approved accounts' readings that lack
+// comparisons they are due with other approved accounts, adds them for a few, and says where to go on.
+async function pairUp(env, after, some = 10) {
+  const { results } = await env.DB.prepare(`SELECT r.rowid AS row, r.task, r.model, r.account, r.text, t.word, t.word_at
+    FROM readings r JOIN accounts a ON a.id = r.account AND a.approved = 1 JOIN tasks t ON t.id = r.task WHERE r.rowid > ?1 AND
+    (SELECT COUNT(*) FROM compared c JOIN accounts o ON o.id = CASE c.account WHEN r.account THEN c.other ELSE c.account END AND o.approved = 1
+      WHERE c.task = r.task AND c.model = r.model AND c.against = 'self' AND r.account IN (c.account, c.other))
+    < MIN(${COMPARED} - (SELECT COUNT(*) FROM readings w WHERE w.task = r.task AND w.account = 'own'),
+      (SELECT COUNT(*) FROM readings w JOIN accounts o ON o.id = w.account AND o.approved = 1 WHERE w.task = r.task AND w.model = r.model AND w.account <> r.account))
+    ORDER BY r.rowid LIMIT ?2`).bind(after, some).all();
+  for (const { row, task, word, word_at, ...r } of results) await store(env, { id: task, word, word_at }, r);
+  return { added: results.length, next: results.length < some ? null : results.at(-1).row };
 }
 
 // Working the figures out reads every row, so a copy is kept for RESULTS_SECONDS (0 or unset: none).
@@ -374,7 +398,7 @@ export async function results(env, lang) {
   const run = (who) => `SELECT ${PAIR} AS model, c.${who} AS who, c.task, t.page, c.d, c.m FROM ${PAIRS} WHERE c.against = 'self' AND c.m > 0 AND (?1 IS NULL OR t.lang = ?1)`;
   const [models, agree, words, inLines, inWords, sameWords, runs] = (await env.DB.batch([
     env.DB.prepare(`SELECT ${MODEL} AS id, m.name, m.provider, m.settings, m.own, COUNT(DISTINCT r.task) AS tasks, COUNT(DISTINCT t.page) AS pages,
-      COUNT(DISTINCT r.account) AS accounts, SUM(r.status = 'refused') AS refused, SUM(r.status = 'cut_off') AS cut_off,
+      COUNT(DISTINCT r.account) AS accounts, MIN(r.account) AS only, SUM(r.status = 'refused') AS refused, SUM(r.status = 'cut_off') AS cut_off,
       SUM(r.boxes IS NOT NULL) AS placed, SUM(COALESCE(json_extract(r.boxes, '$.source') = 'aligned', 0)) AS aligned
       FROM readings r JOIN models m ON m.id = r.model JOIN tasks t ON t.id = r.task LEFT JOIN accounts a ON a.id = r.account WHERE ?1 IS NULL OR t.lang = ?1 GROUP BY 1`).bind(lang),
     pairs("c.d", "c.m"),
@@ -438,6 +462,11 @@ async function admin(request, env, path) {
     if (!await env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?1").bind(id).first()) throw new HttpError(404, "no such account");   // 'own' marks this project's readings
     await env.DB.batch(["UPDATE accounts SET disabled = 1 WHERE id = ?1", "DELETE FROM compared WHERE account = ?1 OR other = ?1", "DELETE FROM readings WHERE account = ?1"].map((q) => env.DB.prepare(q).bind(id)));
     return json({ ok: true });
+  }
+  if (route === "POST pairs") {   // after approve and disable, until next is null
+    const after = count((await readJson(request)).after ?? 0);
+    if (after === null) throw new HttpError(400, "after must be a whole number");
+    return json(await pairUp(env, after));
   }
   if (route.startsWith("POST image/")) {
     const key = route.slice(11);
