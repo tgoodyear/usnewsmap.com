@@ -804,6 +804,8 @@ case "${HANDOFF_STEP:-}" in
     stamp="$work/stamp"
     touch "$stamp"
     sleep 1
+    # Its scans stay out of the jobs' directories: they would be deleted again just below.
+    if [ "$scans_dir" = "$local_scans" ] && ! $psu; then batch_args+=(--no-page-copy); fi
     rc=0
     usnm-boinc export --manifest "$work/manifests/$HANDOFF_MANIFEST" --pages "$work/pages.txt" \
       "${batch_args[@]}" --scans "$work/scans" --root "$root" --plan "$HANDOFF_PLAN" \

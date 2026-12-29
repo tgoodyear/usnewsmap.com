@@ -1137,8 +1137,9 @@ def unit_steps(units):
 EXPORT_BATCHES = 20
 # Most base batches one execution takes with --export-together (#2387), where one export run
 # takes them all. If that run fails the job exports each batch on its own, 3.6 s a batch
-# (8 Dec 2026), so 250 batches stay inside half the job's 30-minute timeout.
-EXPORT_TOGETHER_BATCHES = 250
+# (8 Dec 2026), so 300 batches take 18 of its 30 minutes. A 500-page slice comes
+# in up to about 280 batches, and a second step for the last few took 20 s (29 Dec 2026).
+EXPORT_TOGETHER_BATCHES = 300
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100

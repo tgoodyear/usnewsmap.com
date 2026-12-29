@@ -738,6 +738,31 @@ fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch:
     }
     bail!("selected page has no full-resolution cached scan")
 }
+/// How many scans an export reads and checks side by side. Each is at most
+/// [`boinc::MAX_SCAN`] and all are in memory together.
+const SCANS_TOGETHER: usize = 8;
+
+/// What [`cached`] gives for each page's row, in order, one thread a page: the checksums take
+/// most of an export's time.
+fn cached_together(
+    scans: &Path,
+    pages: &[(String, ManifestRow)],
+) -> Vec<anyhow::Result<(Vec<u8>, prefetch::Sidecar)>> {
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = pages
+            .iter()
+            .map(|(_, row)| scope.spawn(move || cached(scans, row)))
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|_| bail!("reading a scan panicked"))
+            })
+            .collect()
+    })
+}
 /// The rows `export` builds queue-fed jobs from: one per selected page, from its claim file,
 /// with the claims by doc id. The scan is then found and checked against its sidecar (doc id,
 /// batch, batch version, checksum) as a manifest page's is.
@@ -886,6 +911,10 @@ pub struct ExportOptions {
     /// none of the selected pages is listed. A queue-fed page's reservation must carry the
     /// mark this gives it, and without it no reservation may be marked.
     pub reread_pages: Option<(PathBuf, String)>,
+    /// Leave each new job's scan out of its directory. Every scan is still read and checked
+    /// against its sidecar. For a caller that submits from the scans themselves and would
+    /// delete the copies at once.
+    pub no_page_copy: bool,
 }
 /// The page keys of `ExportOptions::reread_pages` (#2122): one canonical page key a line, none
 /// twice, each one among `selected`, and a sha256 of 64 lowercase hex digits. The file may be
@@ -1188,7 +1217,14 @@ pub async fn export(
     let mut records = Vec::new();
     // The jobs this export journals itself: nothing has left this host for them yet.
     let mut built = BTreeSet::new();
-    for (page, row) in chosen {
+    let chosen: Vec<_> = chosen.into_iter().collect();
+    let with_scans = chosen.chunks(SCANS_TOGETHER).flat_map(|pages| {
+        pages
+            .iter()
+            .cloned()
+            .zip(cached_together(&opts.scans, pages))
+    });
+    for ((page, row), found) in with_scans {
         let listed = reread
             .as_ref()
             .and_then(|(pages, sha256)| pages.contains(&page).then(|| sha256.clone()));
@@ -1217,7 +1253,7 @@ pub async fn export(
             "a Penn State page is read whole, but this plan has a column-cut job of {page}: \
              export it in a plan of its own"
         );
-        let (scan, side) = cached(&opts.scans, &row)?;
+        let (scan, side) = found?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
         let title_lccn = usnm_core::page_id::ghn_wire_lccn(&row.lccn).unwrap_or(&row.lccn);
         // A Penn State page's title may not be published: its manifest row names the language.
@@ -1496,7 +1532,9 @@ pub async fn export(
                     &serde_json::to_vec_pretty(record)?,
                 )?;
             }
-            atomic(&job_dir.join("page"), &scan)?;
+            if !opts.no_page_copy {
+                atomic(&job_dir.join("page"), &scan)?;
+            }
             atomic(
                 &job_dir.join("request.json"),
                 &serde_json::to_vec_pretty(&job)?,

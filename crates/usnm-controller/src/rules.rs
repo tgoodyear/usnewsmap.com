@@ -20,7 +20,7 @@ const UNIT_STEP_IDS: usize = 256;
 /// Pages in one claim or export step.
 pub const WIDE_STEP_IDS: usize = 500;
 /// Base batches in one export: together, or each on its own.
-const EXPORT_TOGETHER_BATCHES: usize = 250;
+const EXPORT_TOGETHER_BATCHES: usize = 300;
 const EXPORT_BATCHES: usize = 20;
 
 /// Of each platform and plan class: the versions published, and those the feeder loads.
