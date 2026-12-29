@@ -20,7 +20,9 @@ describe the Azure server, whose app, jobs, MySQL, storage and workbook `"server
 One container holds Apache and the daemons because the feeder and the scheduler share a System V shared-memory segment (design.md, section 2.1).
 
 The `db_purge` daemon runs continuously with `--min_age_days 30`, archiving and
-removing eligible workunit and result database records after 30 days. Do not add
+removing eligible workunit and result database records after 30 days. With
+`--max_wu_per_file 1000` it closes its archive files after every 1000 workunits and
+opens new ones at the next eligible workunit. Do not add
 a bare `--max`: it requires a numeric argument, and a limit makes the daemon exit
 once it has purged that many workunits. With no eligible work, it sleeps rather
 than exits. `maintenance_delay` is 1200 seconds, so a client told the project is down (no feeder

@@ -8,7 +8,7 @@ It isn't installed anywhere yet.
 
 ## Where it comes from
 
-- **The exports of `db_purge`.** When BOINC removes finished work from its database, it writes the rows to `archives/result_archive_<time>.xml` and `wu_archive_<time>.xml`. It does so 30 days after the work finished. It writes one export until its daemon stops, and a run reads only finished exports, so the table is 30 days behind plus the time until the daemon next restarts. `db_purge` has an option, `--max_wu_per_file`, that would start a new export after a set number of jobs. The project doesn't use it.
+- **The exports of `db_purge`.** When BOINC removes finished work from its database, it writes the rows to `archives/result_archive_<time>.xml` and `wu_archive_<time>.xml`. It does so 30 days after the work finished. It finishes an export after 1000 jobs (`--max_wu_per_file`) or when its daemon stops, and a run reads only finished exports, so the table is 30 days behind plus the time to fill one export. The number of exports doesn't matter to a run: it takes every finished one it hasn't read, oldest first.
 - **The page lists** sent with the jobs, under the project's download directory. They hold the pages, the regions, the model and the settings. The file deleter keeps these files.
 
 Work that `boinc/scripts/archive_history.py db` removed from the database never reaches `db_purge`. It is in that tool's own archive and not in this table, so a count from the table can be too low for a time when the tool ran.
