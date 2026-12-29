@@ -837,6 +837,9 @@ pub async fn list_files(curated: &dyn ObjectStore) -> anyhow::Result<Vec<Listed>
     Ok(listed)
 }
 
+/// Ledger files decoded at once in this process, whatever loads they belong to.
+static DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
 /// Reads and decodes one listed file, using `cache` as [`load_cached`] does.
 pub async fn read_file(
     curated: &dyn ObjectStore,
@@ -846,8 +849,11 @@ pub async fn read_file(
     let Listed { path, queued } = listed;
     let bytes = ledger_file(curated, &path, cache).await?;
     // Decoding is most of a load's work, so files read at once are decoded at once too, each on
-    // a blocking thread, not in turn on the reader's own.
+    // a blocking thread, not in turn on the reader's own. A started decode outlives a cancelled
+    // load, so it holds its permit itself: a reload waits for it and never adds to it.
+    let permit = DECODES.acquire().await.context("waiting to decode")?;
     let (path, rows) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let rows = if queued {
             let run = path
                 .rsplit('/')
