@@ -81,13 +81,20 @@ async function accountOf(request, env, limited = false) {
   return row;
 }
 
-const sorted = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+// A provider's key must not end up in the settings, which everyone can see: neither under a telling name nor as a value that looks like one.
+const KEY_NAME = /apikey|(?:access|auth|api|bearer|session|refresh|security)token|authorization|secret|passw(?:or)?d|credential|(?:private|access)key|^(?:token|key|auth|bearer|cookie)$/;
+const KEY_VALUE = /\b(?:sk|pk|rk)[-_][\w-]{16,}|\bgh[a-z]_\w{20,}|\bgithub_pat_\w{20,}|\bhf_\w{20,}|\bAKIA[A-Z0-9]{12,}|\bAIza[\w-]{30,}|\b(?:bearer|basic)\s+[\w.~+/=-]{8,}|\beyJ[\w-]{10,}\.[\w-]{10,}/i;
+function holdsKey(v) {
+  if (typeof v === "string") return KEY_VALUE.test(v);
+  return !!v && typeof v === "object" && Object.entries(v).some(([k, x]) => (!Array.isArray(v) && (KEY_NAME.test(k.toLowerCase().replace(/[^a-z0-9]/g, "")) || KEY_VALUE.test(k))) || holdsKey(x));
+}
 export async function modelRow({ name, provider, settings = {} }) {
   const n = str(name, "name", 120), p = str(provider, "provider", 60);
   if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new HttpError(400, "settings must be a JSON object");
   const s = JSON.stringify(sorted(settings));
   if (s.length > 2000) throw new HttpError(400, "settings are too long");
-  if (/api[_-]?key|authorization|secret|password/i.test(s)) throw new HttpError(400, "settings must not hold a key or password");
+  if (holdsKey(settings) || holdsKey([n, p]) || /api[_-]?key|authorization|secret|password/i.test(s)) throw new HttpError(400, "the name and settings must not hold a key or password");
   return { id: "m_" + (await sha256(JSON.stringify([n.toLowerCase(), p.toLowerCase(), s]))).slice(0, 20), name: n, provider: p, settings: s };
 }
 
@@ -106,9 +113,11 @@ export function boxesOf(v) {
   return { unit: v.unit, source: v.source, items };
 }
 
+const boxText = (boxes) => (boxes?.items ?? []).map((x) => x[0]).join("\n");
+
 // What must never be stored: an e-mail address, or the tool's own instructions in place of the page.
 export function unfit(text) {
-  if (/[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}/u.test(text)) return "the text holds an e-mail address";
+  if (/[\p{L}\p{N}._%+-]{1,64}@[\p{L}\p{N}-]{1,63}(?:\.[\p{L}\p{N}-]{1,63}){0,8}\.\p{L}{2}/u.test(text)) return "the text holds an e-mail address";
   if (/<\/?(?:system|function_calls|tool_use|antml|invoke)|system-reminder|<\|im_(?:start|end)\|>/i.test(text) || text.includes(INSTRUCTION.slice(0, 50)))
     return "the text holds instructions given to the model";
   return null;
@@ -136,7 +145,7 @@ async function api(request, env, url) {
       const m = await modelRow(b), now = Date.now();
       await env.DB.batch([
         env.DB.prepare("INSERT INTO models (id, name, provider, settings, created) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING").bind(m.id, m.name, m.provider, m.settings, now),
-        env.DB.prepare("INSERT INTO members (model, account, terms_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING").bind(m.id, me.id, now),
+        env.DB.prepare("INSERT INTO members (model, account, terms_at) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM models WHERE id = ?1 AND own = 0) ON CONFLICT DO NOTHING").bind(m.id, me.id, now),
       ]);
       if ((await env.DB.prepare("SELECT own FROM models WHERE id = ?1").bind(m.id).first()).own) throw new HttpError(409, "this project already runs that model; change the name or settings");
       return json({ model: m.id });
@@ -169,7 +178,7 @@ async function signin(request, env) {
 }
 
 async function memberOf(env, model, account) {
-  if (typeof model !== "string" || !await env.DB.prepare("SELECT 1 FROM members WHERE model = ?1 AND account = ?2").bind(model, account).first())
+  if (typeof model !== "string" || !await env.DB.prepare("SELECT 1 FROM members b JOIN models m ON m.id = b.model WHERE b.model = ?1 AND b.account = ?2 AND m.own = 0").bind(model, account).first())
     throw new HttpError(404, "name this model first");
   return model;
 }
@@ -183,7 +192,7 @@ async function send(request, env, me) {
   if (!["ok", "cut_off", "refused"].includes(status)) throw new HttpError(400, "status must be ok, cut_off or refused");
   const text = b.text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
   const boxes = boxesOf(b.boxes);
-  const why = unfit(text) ?? unfit((boxes?.items ?? []).map((x) => x[0]).join("\n"));
+  const why = unfit(text) ?? unfit(boxText(boxes));
   if (why) throw new HttpError(422, why);
   const task = await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(String(b.task)).first();
   if (!task) throw new HttpError(404, "no such task");
@@ -191,25 +200,33 @@ async function send(request, env, me) {
   return json({ ok: true });   // no score, so nobody tunes to one picture
 }
 
-// Saves a reading with its comparisons. The first reading of a task by an account and model stays.
+// Saves a reading, then its comparisons. The first reading of a task by an account and model stays. The comparisons are made from
+// what is stored and each has one place, so readings that arrive together, or a request sent again, still end with every one of them.
 async function store(env, task, r) {
-  const { results: others } = await env.DB.prepare(`SELECT r.model, r.account, r.text, r.boxes, m.own FROM readings r JOIN models m ON m.id = r.model
-    WHERE r.task = ?1 AND (?3 = 'own' OR m.own = 1 OR (r.model = ?2 AND r.account != ?3))`).bind(task.id, r.model, r.account).all();
   const ok = task.word ? Number(wordAt(r.text, task.word, task.word_at)) : null;
-  const put = "INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?10, ?11, ?12, ?13, ?14 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3 AND at = ?8 AND text = ?9) ON CONFLICT DO NOTHING";
-  const at = Date.now(), sql = [env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at, boxes)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING`).bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, at, r.boxes ? JSON.stringify(r.boxes) : null)];
-  const own = r.account === "own";
-  for (const o of others) {
-    if (o.model === r.model && o.account === r.account) continue;
-    const { d, m } = compare(r.text, o.text), p = r.boxes && o.boxes ? place(r.boxes, JSON.parse(o.boxes)) : {};
-    const spots = ["lines", "lines_of", "words", "words_same", "words_of"].map((k) => p[k] ?? null);
-    if (o.own || o.model === r.model) sql.push(env.DB.prepare(put).bind(task.id, r.model, r.account, o.model === r.model ? "self" : o.model, o.account, d, m, at, r.text, ...spots));
-    // a reader of ours that arrives later is compared with what is already there
-    if (own) sql.push(env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of) SELECT ?1, ?2, ?3, ?4, 'own', ?5, ?6, ?9, ?10, ?11, ?12, ?13
-      WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?4 AND account = 'own' AND at = ?7 AND text = ?8) ON CONFLICT DO NOTHING`).bind(task.id, o.model, o.account, r.model, d, m, at, r.text, ...spots));
+  await env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at, boxes)
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE ?3 = 'own' OR EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND disabled = 0)
+    ON CONFLICT DO NOTHING`).bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, Date.now(), r.boxes ? JSON.stringify(r.boxes) : null).run();
+  const { results: there } = await env.DB.prepare(`SELECT model, account, text, boxes FROM readings
+    WHERE task = ?1 AND (?3 = 'own' OR account = 'own' OR model = ?2)`).bind(task.id, r.model, r.account).all();
+  const mine = there.find((o) => o.model === r.model && o.account === r.account);
+  if (!mine) throw new HttpError(401, "sign in first");   // stopped a moment ago
+  const put = env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of)
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3)
+    AND EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = CASE ?4 WHEN 'self' THEN ?2 ELSE ?4 END AND account = ?5) ON CONFLICT DO NOTHING`);
+  const sql = [];
+  for (const o of there) {
+    if (o === mine) continue;
+    const { d, m } = compare(mine.text, o.text), p = mine.boxes && o.boxes ? place(JSON.parse(mine.boxes), JSON.parse(o.boxes)) : {};
+    const add = (model, account, against, other) => sql.push(put.bind(task.id, model, account, against, other, d, m, ...["lines", "lines_of", "words", "words_same", "words_of"].map((k) => p[k] ?? null)));
+    if (o.account === "own") add(mine.model, mine.account, o.model, "own");
+    if (mine.account === "own") add(o.model, o.account, mine.model, "own");
+    else if (o.account !== "own") {   // two runs of one model make one row, whichever came first
+      const [a, b] = [mine.account, o.account].sort();
+      add(mine.model, a, "self", b);
+    }
   }
-  await env.DB.batch(sql);
+  if (sql.length) await env.DB.batch(sql);
 }
 
 // Working the figures out reads every row, so a copy is kept for RESULTS_SECONDS (0 or unset: none).
@@ -222,38 +239,52 @@ async function recent(env, lang) {
   return value;
 }
 
+// A share of too few pages leaves the server only as its page count.
+export const held = (f, least) => (f && f.pages < least ? { pages: f.pages } : f);
+
 export async function results(env, lang) {
-  // Position figures per pair of models: boxes without a partner over all boxes, page by page.
-  const spot = (hit, of) => env.DB.prepare(`SELECT model, against, COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm FROM
-    (SELECT c.model, c.against, SUM(c.${of} - c.${hit}) * 1.0 / COUNT(DISTINCT c.account) AS d, SUM(c.${of}) * 1.0 / COUNT(DISTINCT c.account) AS m
-     FROM compared c JOIN tasks t ON t.id = c.task WHERE c.${of} > 0 AND (?1 IS NULL OR t.lang = ?1) GROUP BY c.model, c.against, t.page) GROUP BY model, against`).bind(lang);
-  const [models, agree, words, inLines, inWords, sameWords] = (await env.DB.batch([
+  const least = Number(env.SHOW_PAGES) || SHOW_PAGES;
+  // Runs of one picture are averaged first, so a picture counts once however many people ran it. Pictures are then added up by page.
+  const sums = "COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm";
+  const pairs = (d, m, where = "1") => env.DB.prepare(`SELECT model, against, ${sums} FROM
+    (SELECT model, against, page, SUM(d) AS d, SUM(m) AS m FROM
+      (SELECT c.model, c.against, t.page, AVG(${d}) AS d, AVG(${m}) AS m FROM compared c JOIN tasks t ON t.id = c.task
+       WHERE ${where} AND (?1 IS NULL OR t.lang = ?1) GROUP BY c.model, c.against, c.task)
+     GROUP BY model, against, page) GROUP BY model, against`).bind(lang);
+  const spot = (hit, of) => pairs(`c.${of} - c.${hit}`, `c.${of}`, `c.${of} > 0`);   // boxes without a partner over all boxes
+  const run = (who) => `SELECT c.model, c.${who} AS who, t.page, c.d, c.m FROM compared c JOIN tasks t ON t.id = c.task WHERE c.against = 'self' AND (?1 IS NULL OR t.lang = ?1)`;
+  const [models, agree, words, inLines, inWords, sameWords, runs] = (await env.DB.batch([
     env.DB.prepare(`SELECT m.id, m.name, m.provider, m.settings, m.own, COUNT(DISTINCT r.task) AS tasks, COUNT(DISTINCT t.page) AS pages,
       COUNT(DISTINCT r.account) AS accounts, SUM(r.status = 'refused') AS refused, SUM(r.status = 'cut_off') AS cut_off,
       SUM(r.boxes IS NOT NULL) AS placed, SUM(COALESCE(json_extract(r.boxes, '$.source') = 'aligned', 0)) AS aligned
       FROM readings r JOIN models m ON m.id = r.model JOIN tasks t ON t.id = r.task WHERE ?1 IS NULL OR t.lang = ?1 GROUP BY m.id`).bind(lang),
-    env.DB.prepare(`SELECT model, against, COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm FROM
-      (SELECT c.model, c.against, SUM(c.d) * 1.0 / COUNT(DISTINCT c.account) AS d, SUM(c.m) * 1.0 / COUNT(DISTINCT c.account) AS m
-       FROM compared c JOIN tasks t ON t.id = c.task WHERE ?1 IS NULL OR t.lang = ?1 GROUP BY c.model, c.against, t.page) GROUP BY model, against`).bind(lang),
-    env.DB.prepare(`SELECT model, COUNT(*) AS pages, SUM(d) AS d, SUM(m) AS m, SUM(d*d) AS dd, SUM(d*m) AS dm, SUM(m*m) AS mm FROM
-      (SELECT r.model, SUM(1 - r.word_ok) * 1.0 / COUNT(DISTINCT r.account) AS d, COUNT(*) * 1.0 / COUNT(DISTINCT r.account) AS m
-       FROM readings r JOIN tasks t ON t.id = r.task WHERE r.word_ok IS NOT NULL AND (?1 IS NULL OR t.lang = ?1) GROUP BY r.model, t.page) GROUP BY model`).bind(lang),
+    pairs("c.d", "c.m"),
+    env.DB.prepare(`SELECT model, ${sums} FROM (SELECT model, page, SUM(d) AS d, COUNT(*) AS m FROM
+      (SELECT r.model, t.page, AVG(1 - r.word_ok) AS d FROM readings r JOIN tasks t ON t.id = r.task
+       WHERE r.word_ok IS NOT NULL AND (?1 IS NULL OR t.lang = ?1) GROUP BY r.model, r.task)
+      GROUP BY model, page) GROUP BY model`).bind(lang),
     spot("lines", "lines_of"), spot("words", "words_of"), spot("words_same", "words_of"),
+    env.DB.prepare(`SELECT model, who, COUNT(DISTINCT page) AS pages, SUM(d) AS d, SUM(m) AS m FROM (${run("account")} UNION ALL ${run("other")}) GROUP BY model, who`).bind(lang),
   ])).map((x) => x.results);
   const own = models.filter((m) => m.own).sort((a, b) => a.name.localeCompare(b.name));
   const rows = models.map((m) => {
-    const of = (against, from = agree) => { const s = from.find((a) => a.model === m.id && a.against === against); return s ? { ...share(s), pages: s.pages } : null; };
-    const w = words.find((x) => x.model === m.id), repeat = of("self");
+    const raw = (against, from = agree) => { const s = from.find((a) => a.model === m.id && a.against === against), f = s && share(s); return f ? { ...f, pages: s.pages } : null; };
+    const of = (...x) => held(raw(...x), least);
+    const w = words.find((x) => x.model === m.id), repeat = raw("self");
     // The settled words come from places where Tesseract and the Library of Congress text differ and one of them is right, which
     // favours Tesseract, so it gets no word score.
-    const word = w && !/tesseract/i.test(m.name) ? { ...share(w), pages: w.pages, words: Math.round(w.m) } : null;
-    return { ...m, own: !!m.own, agreement: Object.fromEntries(own.filter((o) => o.id !== m.id).map((o) => [o.id, of(o.id)])), repeat, word,
+    const word = w && !/tesseract/i.test(m.name) ? { ...share(w), pages: w.pages, words: w.m } : null;
+    return { ...m, own: !!m.own, agreement: Object.fromEntries(own.filter((o) => o.id !== m.id).map((o) => [o.id, of(o.id)])), repeat: held(repeat, least), word: held(word, least),
       position: Object.fromEntries(own.filter((o) => o.id !== m.id).map((o) => [o.id, { lines: of(o.id, inLines), words: of(o.id, inWords), same: of(o.id, sameWords) }])),
-      ranked: !m.own && !!word && word.pages >= RANK_PAGES && m.accounts >= RANK_ACCOUNTS && repeat?.value >= RANK_REPEAT };
+      ranked: !m.own && ranks(word, repeat, runs.filter((x) => x.model === m.id)) };
   });
   rows.sort((a, b) => b.ranked - a.ranked || (a.ranked ? b.word.value - a.word.value : a.own - b.own || a.name.localeCompare(b.name)));
-  return { show_pages: SHOW_PAGES, rank_pages: RANK_PAGES, rank_accounts: RANK_ACCOUNTS, readers: own.map(({ id, name, placed }) => ({ id, name, placed: placed > 0 })), rows };
+  return { show_pages: least, rank_pages: RANK_PAGES, rank_accounts: RANK_ACCOUNTS, readers: own.map(({ id, name, placed }) => ({ id, name, placed: placed > 0 })), rows };
 }
+
+// A place needs enough settled words, and enough people whose own runs each agree with the others' on enough pages.
+export const ranks = (word, repeat, runs) => word?.pages >= RANK_PAGES && repeat?.value >= RANK_REPEAT
+  && runs.filter((x) => x.pages >= SHOW_PAGES && 1 - x.d / x.m >= RANK_REPEAT).length >= RANK_ACCOUNTS;
 
 async function image(request, env, key) {
   await accountOf(request, env);
@@ -264,8 +295,8 @@ async function image(request, env, key) {
 }
 
 async function admin(request, env, path) {
-  const given = await sha256(bearer(request)), want = await sha256(env.ADMIN_TOKEN ?? random(32));
-  if (given !== want) throw new HttpError(401, "admin only");
+  const given = bearer(request);
+  if (!given || !env.ADMIN_TOKEN || await sha256(given) !== await sha256(env.ADMIN_TOKEN)) throw new HttpError(401, "admin only");
   const route = `${request.method} ${path.slice(7)}`;
   if (route === "POST invites") {
     const b = await readJson(request), code = random(12);
@@ -301,12 +332,14 @@ async function admin(request, env, path) {
       const key = JSON.stringify(r.reader);
       if (!seen.has(key)) {
         const m = await modelRow(r.reader);
-        await env.DB.prepare("INSERT INTO models (id, name, provider, settings, own, created) VALUES (?1, ?2, ?3, ?4, 1, ?5) ON CONFLICT (id) DO UPDATE SET own = 1").bind(m.id, m.name, m.provider, m.settings, Date.now()).run();
+        await env.DB.prepare("INSERT INTO models (id, name, provider, settings, own, created) VALUES (?1, ?2, ?3, ?4, 1, ?5) ON CONFLICT (id) DO NOTHING").bind(m.id, m.name, m.provider, m.settings, Date.now()).run();
+        if (!(await env.DB.prepare("SELECT own FROM models WHERE id = ?1").bind(m.id).first()).own) throw new HttpError(409, `a contributor already runs ${m.name} with these settings`);
         seen.set(key, m.id);
       }
       const task = await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(r.task).first();
-      if (!task || typeof r.text !== "string" || r.text.length > TEXT_MAX || unfit(r.text)) { skipped++; continue; }
-      await store(env, task, { model: seen.get(key), account: "own", text: r.text, boxes: boxesOf(r.boxes), status: "ok", tokens_in: null, tokens_out: null });
+      const boxes = boxesOf(r.boxes);
+      if (!task || typeof r.text !== "string" || r.text.length > TEXT_MAX || unfit(r.text) || unfit(boxText(boxes))) { skipped++; continue; }
+      await store(env, task, { model: seen.get(key), account: "own", text: r.text, boxes, status: "ok", tokens_in: null, tokens_out: null });
     }
     return json({ rows: rows.length, skipped });
   }

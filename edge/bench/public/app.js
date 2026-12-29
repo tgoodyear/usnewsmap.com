@@ -32,7 +32,7 @@ function table(el, heads, rows) {
 }
 const settingsOf = (s) => Object.entries(JSON.parse(s)).map(([k, v]) => `${k} ${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ");
 let least = 0;   // pages a share needs before it is shown
-const figure = (f, unit) => (f && f.pages < least ? cell("td", "–", `${pages(f)} of the ${least} needed`) : f ? cell("td", pct(f.value), `${f.low == null ? "" : `${pct(f.low)} to ${pct(f.high)}, `}${unit(f)}`) : cell("td", "–"));
+const figure = (f, unit) => (f && f.value === undefined ? cell("td", "–", `${pages(f)} of the ${least} needed`) : f ? cell("td", pct(f.value), `${f.low == null ? "" : `${pct(f.low)} to ${pct(f.high)}, `}${unit(f)}`) : cell("td", "–"));
 const pages = (f) => `${num(f.pages)} ${f.pages === 1 ? "page" : "pages"}`;
 
 async function results() {
@@ -49,12 +49,12 @@ async function results() {
     ...placed.map((o) => {
       const p = m.position[o.id];
       if (!p?.lines) return cell("td", "–", m.placed ? "" : "no positions");
-      return figure(p.lines, (f) => `lines, ${pages(f)}${p.words ? `; words ${pct(p.words.value)}, with the same text ${pct(p.same.value)}` : ""}${m.aligned ? "; boxes added afterwards" : ""}`);
+      return figure(p.lines, (f) => `lines, ${pages(f)}${!p.words ? "" : p.words.value === undefined ? `; words: ${pages(p.words)} of the ${least} needed` : `; words ${pct(p.words.value)}, with the same text ${pct(p.same.value)}, ${pages(p.words)}`}${m.aligned ? "; boxes added afterwards" : ""}`);
     }),
     figure(m.word, (f) => `${num(f.words)} words, ${pages(f)}`),
     figure(m.repeat, pages),
   ]));
-  $("rule").textContent = `Shares are shown from ${r.show_pages} pages. A model gets a place after ${r.rank_pages} pages with settled words, run by at least ${r.rank_accounts} people whose readings agree. Ranges are 95% confidence.`;
+  $("rule").textContent = `Shares are shown from ${r.show_pages} pages. A model gets a place after ${r.rank_pages} pages with settled words, and at least ${r.rank_accounts} people whose runs each agree with the others' on ${r.show_pages} pages. Ranges are 95% confidence.`;
 }
 
 async function show() {

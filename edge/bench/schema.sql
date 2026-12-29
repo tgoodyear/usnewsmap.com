@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS readings (
   PRIMARY KEY (task, model, account)
 );
 CREATE INDEX IF NOT EXISTS readings_by ON readings (model, account);
--- One reading compared with another: `against` is one of our readers' model id, or 'self' for another account's run of the same model.
+-- One reading compared with another: `against` is one of our readers' model id, or 'self' for another account's run of the same
+-- model. A pair of runs has one row, with the two accounts in order (account < other).
 CREATE TABLE IF NOT EXISTS compared (
   task TEXT NOT NULL,
   model TEXT NOT NULL,

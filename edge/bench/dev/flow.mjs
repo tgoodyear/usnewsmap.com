@@ -29,13 +29,13 @@ const join = async (name) => {
 };
 const ann = await join("Ann"), ben = await join("Ben");
 
-let calls = 0, answer = "the white horse here";
+let calls = 0, usage = { prompt_tokens: 1000, completion_tokens: 100 }, answer = "the white horse here";
 const fake = createServer((q, s) => {
   let b = ""; q.on("data", (c) => (b += c)).on("end", () => {
     calls++;
     assert.equal(q.headers.authorization, "Bearer provider-key");
     if (calls === 2) { s.writeHead(429, { "retry-after": "0" }); return s.end("{}"); }
-    s.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: calls === 3 ? "mail me@example.com" : answer } }], usage: { prompt_tokens: 1000, completion_tokens: 100 } }));
+    s.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: calls === 3 ? "mail me@example.com" : answer } }], usage }));
   });
 }).listen(0);
 await new Promise((r) => fake.on("listening", r));
@@ -46,12 +46,17 @@ const run = (token, ...more) => new Promise((done) => {
 });
 const a = await run(ann, "--count", "12", "--price-in", "1", "--price-out", "5", "--max-cost", "1");
 assert.equal(a.code, 0, a.out);
-const stop = await run(ann, "--count", "12", "--price-in", "1000", "--price-out", "1000", "--max-cost", "2.5");
-assert.match(stop.out, /stopped at \$2\.2/);
-const rest = await run(ann, "--count", "50");
+const stop = await run(ann, "--count", "12", "--price-in", "1000", "--price-out", "10", "--max-cost", "2.5");
+assert.match(stop.out, /stopped at \$2\.0020/, stop.out);   // a third picture is $1 more and could answer with 4,096 tokens, $0.04
+usage = {};
+assert.match((await run(ann, "--count", "12", "--price-in", "1", "--price-out", "1", "--max-cost", "5")).out, /stopped after 1: .* doesn't say how many tokens/);
+usage = { prompt_tokens: 1000, completion_tokens: 100 };
+// Ann and Ben run at the same time: every pair of their readings is still compared, once
+const [rest, both] = await Promise.all([run(ann, "--count", "50"), run(ben, "--count", "50")]);
 assert.match(rest.out, /nothing left to read/, rest.out);
-assert.equal((await run(ben, "--count", "50")).code, 0);
+assert.equal(both.code, 0, both.out);
 
+const ours = (await call("/api/results", undefined, ann)).body.readers[0].id;
 const meA = (await call("/api/me", undefined, ann)).body, model = meA.models[0].id;
 assert.equal(meA.models[0].done, N);
 assert.equal((await call("/api/readings", { model, task: "t1", text: "changed" }, ann)).status, 200);
@@ -60,6 +65,10 @@ assert.equal((await call("/api/readings", { model, task: "t1", text: "x".repeat(
 assert.equal((await call("/api/readings", { model, task: "t1", text: "a@b.com" }, ann)).status, 422);
 assert.equal((await call("/api/models", { ...tess, terms: true }, ann)).status, 409);
 assert.equal((await call("/api/models", { name: "x", provider: "y" }, ann)).status, 400);
+assert.equal((await call("/api/readings", { model: ours, task: "t1", text: "x" }, ann)).status, 404, "nobody can send readings for one of our readers");
+assert.equal((await call("/admin/readings", jl([{ reader: { name: "stand-in", provider: "test", settings: { max_tokens: 4096 } }, task: "t1", text: "x" }]), ADMIN, true)).status, 409, "a contributor's model doesn't become ours");
+assert.equal((await call("/admin/readings", jl([{ reader: tess, task: "t1", text: "x", boxes: { unit: "line", source: "native", items: [["a@b.com", 0, 0, 1, 1]] } }]), ADMIN, true)).body.skipped, 1);
+assert.equal((await call("/admin/accounts", {}, "")).status, 401);
 // one of our readers that arrives late is compared with everything already there
 assert.ok((await call("/admin/accounts", {}, ADMIN)).body.accounts.every((a) => a.id && !("token_hash" in a)));
 await call("/admin/readings", jl(tasks.map((t) => ({ reader: qwen, task: t.id, text: "the white horse here" }))), ADMIN, true);
@@ -70,15 +79,17 @@ const res = (await call("/api/results", undefined, ann)).body, me = res.rows.fin
 const by = Object.fromEntries(res.readers.map((r) => [r.name, r.id]));
 const near = (x, y) => assert.ok(Math.abs(x - y) < 1e-9, `${x} ${y}`);
 // Ann has one refused reading (all 20 letters differ); every other reading is one letter from Tesseract and equal to Qwen.
+// The two runs of a picture are averaged, so that picture counts as 10.5 letters from Tesseract and 10 from Qwen.
 assert.equal(me.refused, 1); assert.equal(me.accounts, 2); assert.equal(me.tasks, N);
-near(me.agreement[by.Tesseract].value, 1 - (1 * 47 + 20) / (20 * 48));
-near(me.agreement[by.Qwen].value, 1 - 20 / (20 * 48));
-near(me.repeat.value, 1 - 40 / (20 * 48));
+near(me.agreement[by.Tesseract].value, 1 - (23 + 10.5) / (20 * 24));
+near(me.agreement[by.Qwen].value, 1 - 10 / (20 * 24));
+near(me.repeat.value, 1 - 20 / (20 * 24));
 assert.equal(me.agreement[by.Tesseract].pages, 12);
 assert.equal(me.word.value, 0); assert.equal(me.word.words, 6); assert.equal(me.word.pages, 3); assert.equal(me.ranked, false);
 assert.equal(res.rows.find((r) => r.name === "Tesseract").word, null);
 near(res.rows.find((r) => r.name === "Qwen").agreement[by.Tesseract].value, 0.95);
-assert.equal((await call("/api/results?lang=ger", undefined, ann)).body.rows.find((r) => r.id === model).tasks, 8);
+const ger = (await call("/api/results?lang=ger", undefined, ann)).body.rows.find((r) => r.id === model);
+assert.equal(ger.tasks, 8); assert.deepEqual(ger.word, { pages: 2 }, "a share of too few pages isn't sent");
 assert.equal((await call("/api/token", {}, ann)).status, 200);
 assert.equal((await call("/api/me", undefined, ann)).status, 401, "the old token stops working");
 assert.equal(me.placed, 0); assert.equal(me.position[by.Tesseract].lines, null);
@@ -87,5 +98,12 @@ assert.equal((await run(ben, "--count", "50", "--boxes")).code, 0);
 const boxes = (await call("/api/results", undefined, ben)).body.rows.find((r) => r.placed === N && !r.own);
 near(boxes.position[by.Tesseract].lines.value, 2 / 3); near(boxes.agreement[by.Tesseract].value, 20 / 28);
 assert.equal(boxes.position[by.Tesseract].words, null); assert.equal(boxes.position[by.Qwen].lines, null);
+answer = "x".repeat(7998) + "😀y";   // 8,001 units: cut without splitting the last sign
+assert.equal((await run(ben, "--count", "1", "--extra", '{"seed":1}')).code, 0);
+assert.equal((await call("/api/results", undefined, ben)).body.rows.find((r) => r.settings.includes("seed")).cut_off, 1);
+// a stopped account can't send, and its readings leave every figure
+const { accounts } = (await call("/admin/accounts", {}, ADMIN)).body, id = accounts.find((a) => a.name === "Ben").id;
+assert.equal((await call("/admin/disable", { account: id }, ADMIN)).status, 200);
+assert.equal((await call("/api/readings", { model, task: "t1", text: "x" }, ben)).status, 401);
 fake.close();
 console.log("flow ok");

@@ -28,12 +28,15 @@ vault() { az keyvault secret show --vault-name "$VAULT" -n "$1" --query value -o
 
 if [ "$ACTION" = set-token ]; then
   # Only a secret that isn't there gets a new value; any other failure to read it stops here.
-  if ! token=$(vault "$SECRET" 2>&1); then
-    grep -q SecretNotFound <<<"$token" || die "reading $SECRET failed: $token"
+  err=$(mktemp)
+  trap 'rm -f "$err"' EXIT
+  if ! token=$(vault "$SECRET" 2>"$err"); then
+    grep -q SecretNotFound "$err" || die "reading $SECRET failed: $(cat "$err")"
     token=$(openssl rand -hex 32)
     (umask 077; f=$(mktemp); trap 'rm -f "$f"' EXIT; printf %s "$token" > "$f"
       az keyvault secret set --vault-name "$VAULT" -n "$SECRET" --file "$f" --encoding utf-8 -o none)
   fi
+  [ -n "$token" ] || die "$SECRET is empty"
   CLOUDFLARE_ACCOUNT_ID=$(vault usnm-prod-cloudflare-account-id) CLOUDFLARE_API_TOKEN=$(vault usnm-prod-workers-ci-token)
   export CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN
   cd "$(dirname "$0")"

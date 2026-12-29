@@ -11,12 +11,14 @@ People run their own model over pictures cut from historic American newspapers, 
 
 ## What the figures mean
 
-- **Agreement** is 1 minus the edits between two readings divided by the length of the longer one, summed over pictures. Spaces, line breaks, words split at a line end and the long s don't count as differences; capitals do. The range is a 95% range that treats each newspaper page as one draw. Agreement isn't accuracy, because two readers can share a mistake.
+- **Agreement** is 1 minus the edits between two readings divided by the length of the longer one, summed over pictures. Line breaks, runs of spaces, words split at a line end and the long s don't count as differences. Capitals do, and so does a missing space between two words. The range is a 95% range that treats each newspaper page as one draw. Agreement isn't accuracy, because two readers can share a mistake.
 - **Same places** compares where two readers say the text is. Boxes are paired one to one where they overlap by at least half (intersection over union). The figure is twice the pairs divided by all the boxes in both readings, so a missing box and a made-up box both lower it. It is given for lines, for words when both readers have word boxes, and for words that also have the same text. It is agreement too: no boxes drawn by people are loaded, so there is no position accuracy yet. A model that sends no boxes shows "no positions", not zero.
-- **Settled words** measure accuracy. On check lines, volunteers looked at the print and settled one word. A reading is right if that word appears within a fifth of the line of its place. Only sets that have closed are used.
+- **Settled words** measure accuracy. On check lines, volunteers looked at the print and settled one word. A reading is right if that word appears within a fifth of the line of its place. As on the check site, only letters and digits count: capitals, punctuation, joined letters and the way a fraction is written make no difference. Only sets that have closed are used.
 - **Repeat** is the agreement between different accounts' runs of the same model.
+- When several accounts run one model over the same picture, their results are averaged first, so a picture counts once however many people ran it.
+- A figure from fewer than 100 pages is held back. The site then gives only the number of pages.
 - One of this project's own readers gets a column only when it has read at least 100 of the pages in view.
-- A model is ranked only with settled words from 300 pages, runs by three accounts, and a repeat of 95% or more. The one closed English set loaded so far has 63 pages, so no model can be ranked yet.
+- A model is ranked only with settled words from 300 pages, a repeat of 95% or more, and at least three accounts whose own runs each agree with the others' at 95% or more on 100 pages. The one closed English set loaded so far has 63 pages, so no model can be ranked yet.
 
 ## Positions
 

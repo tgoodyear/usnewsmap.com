@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { compare, distance, normalise, pairs, place, share, wordAt } from "./score.mjs";
-import { boxesOf, modelRow, unfit } from "./worker.mjs";
+import { boxesOf, held, modelRow, ranks, unfit } from "./worker.mjs";
 
 test("line breaks, split words and the long s don't count as differences", () => {
   assert.equal(normalise("The news-\npaper  of\r\nBoſton "), "The newspaper of Boston");
@@ -33,6 +33,9 @@ test("the settled word counts only near its place in the line", () => {
   assert.equal(wordAt(line, "in", 0.5), false);
   assert.equal(wordAt("the “year,” of", "year", 0.5), true);
   assert.equal(wordAt("", "year", 0.5), false);
+  for (const [read, word] of [["YEAR", "year"], ["103 1/2", "x"], ["1031/2", "103½"], ["don’t", "Dont"], ["ﬁne", "fine"], ["to-day", "today"]])
+    assert.equal(wordAt(read, word, 0.5), word !== "x", `${read} ${word}`);
+  assert.equal(wordAt("yean", "year", 0.5), false);
 });
 test("boxes pair one to one, and missing or made-up boxes count", () => {
   const w = (t, x0, x1, n = 0) => [t, x0, n / 10, x1, n / 10 + 0.05, n];
@@ -61,11 +64,32 @@ test("the range comes from pages", () => {
 test("personal data and prompts are refused, newspaper text is not", () => {
   assert.ok(unfit("write to someone@example.com today"));
   assert.ok(unfit("<system-reminder>x"));
+  assert.ok(unfit("a.b+c@mail.example.co.uk"));
+  const at = Date.now();
+  for (const c of ["a", "a@", "a.", "@a."]) unfit(c.repeat(8000 / c.length));
+  assert.ok(Date.now() - at < 1000, "a long run of letters is checked quickly");
   assert.equal(unfit("Wheat @ 95c. per bu. <A. B. Smith & Co.>"), null);
 });
 test("a model is its name, place and settings, whatever order the settings come in", async () => {
   const a = await modelRow({ name: "M", provider: "p", settings: { a: 1, b: { d: 1, c: 2 } } });
   assert.equal(a.id, (await modelRow({ name: "m", provider: "P", settings: { b: { c: 2, d: 1 }, a: 1 } })).id);
   assert.notEqual(a.id, (await modelRow({ name: "M", provider: "p", settings: { a: 2 } })).id);
-  await assert.rejects(modelRow({ name: "M", provider: "p", settings: { api_key: "x" } }));
+  const list = (o) => modelRow({ name: "M", provider: "p", settings: { tools: [o, 1] } });
+  assert.equal((await list({ a: 1, b: 2 })).id, (await list({ b: 2, a: 1 })).id);
+});
+test("a key is refused in a model's settings, other settings with token in the name are not", async () => {
+  const put = (settings, name = "M") => modelRow({ name, provider: "p", settings });
+  for (const s of [{ api_key: "x" }, { token: "x" }, { "Access-Token": "x" }, { a: [{ bearer: "x" }] }, { headers: { Authorization: "x" } }, { client_secret: "x" }, { note: "sk-" + "a1".repeat(12) }, { h: "Bearer abcdefgh1234" }])
+    await assert.rejects(put(s), /must not hold a key/, JSON.stringify(s));
+  await assert.rejects(put({}, "gh" + "p_" + "a1".repeat(18)), /must not hold a key/);
+  await put({ max_tokens: 1, max_completion_tokens: 2, stop_token_ids: [3], prompt_cache_key: "a", keywords: ["b"] });
+});
+test("a share of too few pages is held back, and a place needs three people who each agree with the others", () => {
+  assert.deepEqual(held({ value: 0.9, low: 0.8, high: 1, pages: 99, words: 5 }, 100), { pages: 99 });
+  assert.equal(held({ value: 0.9, pages: 100 }, 100).value, 0.9);
+  assert.equal(held(null, 100), null);
+  const word = { pages: 300, value: 0.9 }, repeat = { value: 0.97 }, one = { pages: 100, d: 5, m: 100 };
+  assert.equal(ranks(word, repeat, [one, one, one]), true);
+  for (const bad of [[word, repeat, [one, one, { ...one, pages: 99 }]], [word, repeat, [one, one, { ...one, d: 6 }]], [word, { value: 0.94 }, [one, one, one]], [{ ...word, pages: 299 }, repeat, [one, one, one]], [null, repeat, [one, one, one]], [word, null, []]])
+    assert.ok(!ranks(...bad));
 });

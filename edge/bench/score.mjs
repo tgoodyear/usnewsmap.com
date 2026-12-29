@@ -80,7 +80,9 @@ export function place(a, b) {
   return out;
 }
 
-const bare = (w) => normalise(w).replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+// The check site's rule for a word: only letters and digits count, capitals are the same as small letters, ½ is the same as 1/2,
+// and joined letters are the same as separate ones.
+const bare = (w) => normalise(w).replace(/[¼-¾⅐-⅟↉ﬀ-ﬆ]/gu, (c) => c.normalize("NFKC")).toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "");
 
 // Does the reading of a line have the settled word near where it is printed? at: the word's middle, 0 to 1 across the line.
 // Looking only near it keeps a common word elsewhere in the line from counting.
