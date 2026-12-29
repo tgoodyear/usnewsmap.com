@@ -478,8 +478,8 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   for pair in "${batch_spools[@]}"; do
     [[ $'\n'$finished$'\n' != *$'\n'"${pair%%=*}"$'\n'* ]] || continue
     # A page that failed in its bundle is requeued under the state directory's lock, which
-    # put-spool doesn't wait for: two at once fail one of them. So a job that failed beside
-    # others is tried once more on its own.
+    # put-spool waits for only a short time. So a job that failed beside others is tried once
+    # more on its own.
     if [ "$SPOOL_PARALLEL" -gt 1 ] && spool_one "$pair"; then continue; fi
     log "spool-out failed for ${pair%%=*}"
     failed=$((failed + 1))

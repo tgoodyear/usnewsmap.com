@@ -158,13 +158,18 @@ pub fn next_step(alone: bool) -> &'static str {
     }
 }
 
+/// How long [`requeue`] waits for a state directory that another process is changing. A job that
+/// still can't be requeued is returned with a later batch.
+const REQUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Puts bundled page `id` back to `reserved`, out of its bundle. A page that failed by itself
 /// (`Failure::Page`) is marked `unbundled`, so it is only ever submitted alone. A page whose
 /// whole bundle failed (`Failure::Bundle`) is not a suspect: it is marked `left_bundle` and may
 /// join one more bundle; if it had left one that way before, it is marked `unbundled` too, so
-/// one bad page can't keep breaking bundles.
+/// one bad page can't keep breaking bundles. Jobs are returned side by side, and new ones are
+/// submitted meanwhile, so it waits up to [`REQUEUE_WAIT`] for the state directory's lock.
 pub fn requeue(root: &Path, id: &str, why: &str, failure: Failure) -> anyhow::Result<Requeued> {
-    let _lock = Lock::take(root)?;
+    let _lock = Lock::take_within(root, REQUEUE_WAIT)?;
     let mut record = load(root, id)?;
     let bundle = record.bundle.clone().context("job is not in a bundle")?;
     ensure!(
