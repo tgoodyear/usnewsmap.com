@@ -1,4 +1,4 @@
-import { Bars } from "../charts";
+import { Bars, Columns, Figures } from "../charts";
 
 Many people ask why we don't just use AI to reread every historic newspaper. We do use it, and for some jobs it is the best tool we have. Pointing it at the whole collection is a different matter. This post covers where AI is useful, where it falls short, and how we plan to use it to improve OCR (optical character recognition, the software that turns scans into searchable text) at the scale of 23.8 million pages.
 
@@ -14,7 +14,7 @@ That same habit causes the first problem below.
 
 ### It can make up text
 
-When Tesseract cannot read a word, it usually leaves something that looks wrong, like "presldent". When an AI model cannot read a word, it is more likely to write a real one that was never printed. A reader has no reason to doubt it, and a search will find it.
+When Tesseract cannot read a word, it usually leaves something that looks wrong, like "presidcnt" for "president". When an AI model cannot read a word, it is more likely to write a real one that was never printed. A reader has no reason to doubt it, and a search will find it.
 
 We tested this by blurring 300 blocks of newspaper text until they could hardly be read. Tesseract wrote three or more real words that were not there on 11% of them. Three Claude models did so on 17%, 29% and 47%. Two of those models also read much more of the blurred print correctly, so part of this is the price of trying harder. Blurring is an artificial test, too: it shows what a model does when it cannot read, not how often that happens on real pages.
 
@@ -155,6 +155,50 @@ Most of the models we use were made by others, and we run them as they are. We h
   115 pages from 18 newspapers. The lines were already cut out, so mistakes in finding them are not counted. On the 21
   pages whose reference text was finished, the figures were 15.0% and 9.0%.
 </Bars>
+
+## Sharing the work with volunteers
+
+A small reader that needs no graphics card can run almost anywhere, so we don't have to do all the reading ourselves. We hand it out through <a href="https://boinc.berkeley.edu/" target="_blank" rel="noreferrer">BOINC</a>, the free software behind many volunteer science projects. A computer that joins downloads a batch of scans, usually ten pages, reads them with Tesseract and sends back the text. A few tasks run open AI models instead, mostly on volunteers' graphics cards, to help us measure how well they read.
+
+From 23 December to the evening of 29 December 2026:
+
+<Figures
+  items={[
+    { label: "Pages read", value: "433,000" },
+    { label: "Read on volunteers' computers", value: "83%" },
+    { label: "Volunteers' computers", value: "144" },
+    { label: "Volunteers' accounts", value: "43" },
+  ]}
+/>
+
+The week before, 10 volunteers' computers sent back work.
+
+<Columns
+  title="Pages read through BOINC each day, December 2026"
+  data={[
+    { label: "23", value: 39551 },
+    { label: "24", value: 11504 },
+    { label: "25", value: 32792 },
+    { label: "26", value: 47276 },
+    { label: "27", value: 49029 },
+    { label: "28", value: 115411 },
+    { label: "29", value: 137925 },
+  ]}
+>
+  Days are in UTC, and 29 December runs only to 19:34. The counts are pages in finished Tesseract tasks, on volunteers'
+  computers and our own. A page sent out twice counts twice. The numbers of computers and accounts cover every kind of
+  task. Source: the project database, 29 December.
+</Columns>
+
+This is where paying a provider by the page stops working for us. A provider could handle this many pages, but the bill grows with every one, and rereading them with a better model means paying again. Those 433,000 pages would have cost about $2,400 with the cheapest Claude setup above. When another volunteer joins, we read more pages and pay no extra fee. At that week's pace, going through 23.8 million pages once would take about a year.
+
+It isn't free, and it isn't a like-for-like swap. Volunteers pay for the electricity, we still run the server and store the scans, and Tesseract makes more mistakes than the Claude models did in our tests. A page that has been read again is not always better, either: new text has to pass our checks before a search uses it. But when we train a better small reader, the same computers can run it.
+
+### How to join
+
+Create an account at <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">boinc.usnewsmap.com</a>, install BOINC and add the project in its BOINC Manager program. There are steps for <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/windows.md" target="_blank" rel="noreferrer">Windows</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/macos.md" target="_blank" rel="noreferrer">macOS</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/linux.md" target="_blank" rel="noreferrer">Linux</a>. You don't need a graphics card. BOINC lets you choose how much of your computer it may use, and when. We sometimes run short of tasks, so a new computer may have to wait for work.
+
+If you would rather read than lend a computer, the word checks at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> need no account or software.
 
 ## What we don't know yet
 
