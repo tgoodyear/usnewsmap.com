@@ -157,7 +157,7 @@ GATE_PATIENCE_SECS = 600
 # the step holds the gate while it waits for the hand-off lock. With a short one it is back at the
 # gate before the next shared step has come, so an export and a collect run one after the other.
 DEFAULT_SLICE_GAP_SECS = 60
-MAX_SLICE_SECS = 60
+MAX_SLICE_SECS = 90
 # In the directory of the batches: one bridge step at a time, held for the whole step.
 BRIDGE_RUN_LOCK = ".bridge.lock"
 # Files hashed, copied or moved at a time, each with its own fsyncs. They mostly wait for the disk's

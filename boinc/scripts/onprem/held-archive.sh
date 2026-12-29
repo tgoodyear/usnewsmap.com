@@ -45,7 +45,7 @@
 # main plan's timer stopped, so the archive's pages per hour and the refill's came out of the same
 # hour. With the flag, once a batch has its dispatch receipt the run lets the tick lock and the
 # archive lock go (with the gap file, as --gap-mins does), starts the controller, and bridges the
-# batch while it ticks. The BOINC host's step then takes its locks for up to about a minute at a time
+# batch while it ticks. The BOINC host's step then takes its locks for up to about 90 seconds at a time
 # (ARCHIVE_SLICE_SECS), so ticks' own host steps run between two slices. A batch left unbridged by
 # an earlier run is bridged first, before anything is paused. The next batch pauses the controller
 # again only once the tick started after the last pause has ended, so at least one tick runs between
@@ -256,7 +256,7 @@ GOLD_WAIT_HOURS=0 GOLD_WAIT_PAGES=20000 GOLD_WAIT_JOURNALS=0
 # How old the state file's counts may be, in seconds, to hold a batch back.
 YIELD_STATE_SECS=10800
 # --alongside: how long the BOINC host's bridge step holds its locks at a time.
-SLICE_SECS=60
+SLICE_SECS=90
 # The most a wait outside the pause for the BOINC host's bridge step locks may take, in minutes
 # (--bridge-lock-wait-mins): the archive tool's own default for the bridge step.
 HOST_LOCK_WAIT_MAX_MINS=30
