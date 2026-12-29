@@ -159,8 +159,9 @@ pub fn next_step(alone: bool) -> &'static str {
 }
 
 /// How long [`requeue`] waits for a state directory that another process is changing. A job that
-/// still can't be requeued is returned with a later batch.
-const REQUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// still can't be requeued is returned with a later batch. Short, because a batch of 100 jobs, each
+/// waiting twice (once beside others, once alone), has to end well within its step's time limit.
+const REQUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Puts bundled page `id` back to `reserved`, out of its bundle. A page that failed by itself
 /// (`Failure::Page`) is marked `unbundled`, so it is only ever submitted alone. A page whose
