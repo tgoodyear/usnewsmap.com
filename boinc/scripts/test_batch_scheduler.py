@@ -11829,6 +11829,42 @@ class RefillWorkerTests(unittest.TestCase):
             self.tick()
         self.assertFalse(self.state.get("claims"))
 
+    def test_a_claim_handed_over_while_it_is_read_is_seen(self):
+        self.tick()
+        page = self.worker_job(1)
+        path = self.directory / "state.json"
+        path.write_text(json.dumps(self.state))
+        sha, own = message(1)["message_sha256"], self.directory / "own"
+        real, reads = batch.with_refill_worker, []
+
+        def hand_over(state):
+            # The plan's tick saves the claim, and the worker drops it, between the two reads.
+            reads.append(state)
+            if len(reads) == 1:
+                saved = path.with_name("state.new")
+                saved.write_text(json.dumps({**self.state, "claims": {page: {"message": sha}},
+                                             "refill_worker_file": None}))
+                saved.replace(path)
+                return {**state, "claims": {}}
+            return real(state)
+
+        with mock.patch.object(batch, "with_refill_worker", hand_over):
+            self.assertEqual(batch.sibling_claim_messages(own, [self.directory]), {page: {sha}})
+        self.assertEqual(len(reads), 2)
+
+    def test_a_state_replaced_at_every_read_is_refused(self):
+        path = self.directory / "state.json"
+        path.write_text("{}")
+
+        def replace(state):
+            saved = path.with_name("state.new")
+            saved.write_text("{}")
+            saved.replace(path)
+            return state
+
+        with mock.patch.object(batch, "with_refill_worker", replace), self.assertRaises(RuntimeError):
+            batch.sibling_claim_messages(self.directory / "own", [self.directory])
+
     def test_other_plans_and_the_archive_see_the_claims_at_once(self):
         self.tick()
         page = self.worker_job(1)

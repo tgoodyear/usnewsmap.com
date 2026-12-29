@@ -3557,6 +3557,10 @@ def refill_worker_scan(claim, entry):
         claim["release"] = True
 
 
+# settled_state: a plan saves its state a few times a tick, seconds or minutes apart.
+STATE_READS = 10
+
+
 def with_refill_worker(state):
     """`state` with the claims its refill worker made since the last tick, for whoever reads a plan's
     claims from its state.json: the archive and the other plans' ticks. The plan's own next tick
@@ -4826,6 +4830,25 @@ def gold_onboarding(config, state, transport, persist, now, *, held, room, recou
     return runs, reserved
 
 
+def settled_state(directory):
+    """A plan's state.json with its refill worker's claims, read while the plan may tick (#2791). A
+    tick that saves the claims lets the worker drop them from its file, so a state read before the
+    save and a file read after it would both lack them: both are read again when state.json was
+    replaced meanwhile."""
+    path = directory / "state.json"
+
+    def version():
+        found = path.stat()
+        return found.st_ino, found.st_mtime_ns, found.st_size
+
+    for _ in range(STATE_READS):
+        before = version()
+        state = with_refill_worker(json.loads(path.read_text()))
+        if version() == before:
+            return state
+    raise RuntimeError(f"{path} was replaced during each of {STATE_READS} reads of its claims")
+
+
 def sibling_archived_held(own_dir, dirs):
     """The archived_held entries of other plans' state directories (--check-state-dir): page ->
     every entry ({"job", "message", ...}) any of them holds for it, so no plan's archive is
@@ -4855,7 +4878,7 @@ def sibling_claim_messages(own_dir, dirs):
     for directory in dirs:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        claims = with_refill_worker(json.loads((directory / "state.json").read_text())).get("claims", {})
+        claims = settled_state(directory).get("claims", {})
         require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
                 f"{directory}/state.json has no valid claims")
         for page, claim in claims.items():
@@ -4876,7 +4899,7 @@ def sibling_live_claims(own_dir, dirs):
     for directory in dirs:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        state = with_refill_worker(json.loads((directory / "state.json").read_text()))
+        state = settled_state(directory)
         claims = state.get("claims", {})
         require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
                 f"{directory}/state.json has no valid claims")
@@ -4926,7 +4949,7 @@ def sibling_claim_times(own_dir, dirs, now):
     for directory in dirs:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        state = with_refill_worker(json.loads((directory / "state.json").read_text()))
+        state = settled_state(directory)
         claims = state.get("claims", {})
         require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
                 f"{directory}/state.json has no valid claims")
