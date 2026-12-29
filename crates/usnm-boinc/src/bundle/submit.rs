@@ -368,7 +368,7 @@ pub(crate) async fn submit_units_with(
     units: &[Vec<String>],
     app_version: Option<u32>,
     parallel: usize,
-    bundles_lock: fn(&Path) -> anyhow::Result<Lock>,
+    bundles_lock: impl AsyncFn(&Path) -> anyhow::Result<Lock>,
 ) -> anyhow::Result<Units> {
     ensure!(
         (1..=MAX_SUBMIT_PARALLEL).contains(&parallel),
@@ -380,7 +380,7 @@ pub(crate) async fn submit_units_with(
         ensure!(seen.insert(id), "job {id} is listed twice");
     }
     let mut plans = {
-        let _lock = Lock::take_for_submit(root)?;
+        let _lock = Lock::take_for_submit(root).await?;
         let mut plans = Vec::with_capacity(units.len());
         for (at, ids) in units.iter().enumerate() {
             plans.push(plan(root, ids, app_version).map_err(|error| named(error, at, units))?);
@@ -423,7 +423,7 @@ pub(crate) async fn submit_units_with(
     let Some(first) = plans.iter().position(|p| !p.bundles.is_empty()) else {
         return Ok(out);
     };
-    let _lock = match bundles_lock(root) {
+    let _lock = match bundles_lock(root).await {
         Ok(lock) => lock,
         Err(error) => {
             let error = error.context("no bundle was started; the bundles are still reserved");
@@ -1133,6 +1133,21 @@ pub(crate) mod tests {
         assert_eq!(done.units[1].bundles.len(), 1);
     }
 
+    /// Two submits of one task: the one that waits gives the thread back, so the holder ends.
+    #[tokio::test]
+    async fn submits_of_one_task_wait_for_each_other() {
+        let (s, ids) = Server::new(&[1, 2, 3, 4]);
+        let (first, second) = (vec![ids[0..2].to_vec()], vec![ids[2..4].to_vec()]);
+        let (a, b) = tokio::join!(
+            submit_units(&s.root, &s.project, &first, Some(106), 1),
+            submit_units(&s.root, &s.project, &second, Some(106), 1),
+        );
+        for done in [a.unwrap(), b.unwrap()] {
+            assert!(done.error.is_none());
+            assert_eq!(done.units[0].bundles.len(), 1);
+        }
+    }
+
     /// A step's units in one call (#2387): each is its own workunit, listed in the order given.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_steps_units_are_created_together_and_listed_in_order() {
@@ -1255,7 +1270,7 @@ pub(crate) mod tests {
     /// still reports them, and a call with no bundle never asks for it.
     #[tokio::test]
     async fn a_refused_lock_for_the_bundles_keeps_the_single_pages_reported() {
-        fn refused(_: &Path) -> anyhow::Result<Lock> {
+        async fn refused(_: &Path) -> anyhow::Result<Lock> {
             anyhow::bail!("another BOINC bridge process owns this state directory")
         }
         let (s, ids) = Server::new(&[1, 2, 3, 4]);
@@ -1287,7 +1302,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_page_given_up_after_the_plan_makes_no_bundle() {
-        fn given_up_first(root: &Path) -> anyhow::Result<Lock> {
+        async fn given_up_first(root: &Path) -> anyhow::Result<Lock> {
             let job = std::fs::read_dir(root.join("jobs"))?.next().unwrap()?;
             let job = job.file_name().into_string().unwrap();
             let refused = crate::gate::Refused {

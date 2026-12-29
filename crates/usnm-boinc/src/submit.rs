@@ -446,7 +446,7 @@ async fn submit_unit(
     target_host: Option<u64>,
     build: Build<'_>,
 ) -> anyhow::Result<()> {
-    let _lock = Lock::take_for_submit(root)?;
+    let _lock = Lock::take_for_submit(root).await?;
     let project = project.canonicalize()?;
     let mut record = load(root, id)?;
     ensure!(
@@ -1100,7 +1100,14 @@ mod native_tests {
             ..crate::gate::Settings::OFF
         };
         assert!(crate::gate::refuse(&s.root, &record, Some(999), false, on).unwrap());
+        // It waits for a state directory another process is changing.
+        let owner = Lock::take(&s.root).unwrap();
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(owner);
+        });
         crate::gate::give_up(&s.root, &s.project, &ids[0]).unwrap();
+        other.join().unwrap();
         // Also without the marker: the refusal is written down first.
         let marker = format!("results/0/usnm_{}_no_output_files", ids[0]);
         std::fs::remove_file(s.project.join(marker)).unwrap();

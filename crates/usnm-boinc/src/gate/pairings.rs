@@ -1038,7 +1038,7 @@ mod tests {
         let (s, ids) = Server::new(&[1, 2]);
         set(&s.root, pairing(UNRECORDED, "bundle"), State::Open).unwrap();
         let _on = Settings::for_test(on());
-        let stopped_first = |root: &Path| {
+        let stopped_first = async |root: &Path| {
             set(root, pairing(UNRECORDED, "bundle"), State::Stopped)?;
             Lock::take(root)
         };

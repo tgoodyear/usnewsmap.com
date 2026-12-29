@@ -246,9 +246,18 @@ impl Lock {
         }
     }
 
-    /// [`Lock::take_within`] for a submit, which has [`SUBMIT_WAIT`].
-    pub(crate) fn take_for_submit(root: &Path) -> anyhow::Result<Self> {
-        Self::take_within(root, SUBMIT_WAIT)
+    /// [`Lock::take_within`] for the steps of a submit, which have [`SUBMIT_WAIT`]. Gives the
+    /// thread back while it waits, so a holder in the same task can finish and let go.
+    pub(crate) async fn take_for_submit(root: &Path) -> anyhow::Result<Self> {
+        let deadline = tokio::time::Instant::now() + SUBMIT_WAIT;
+        loop {
+            match Self::take(root) {
+                Err(error) if error.is::<LockHeld>() && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                taken => return taken,
+            }
+        }
     }
 }
 

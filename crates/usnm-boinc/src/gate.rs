@@ -377,7 +377,7 @@ fn kept(root: &Path, id: &str) -> anyhow::Result<Option<Refused>> {
 /// refusal is marked first, so no submit can take the job once its marker is out; a run that
 /// stopped between the two is finished by the next.
 pub fn give_up(root: &Path, project: &Path, id: &str) -> anyhow::Result<()> {
-    let _lock = crate::Lock::take(root)?;
+    let _lock = crate::Lock::take_within(root, crate::SUBMIT_WAIT)?;
     let record = load(root, id)?;
     let Some(mut refused) = kept(root, id)? else {
         return Ok(());
