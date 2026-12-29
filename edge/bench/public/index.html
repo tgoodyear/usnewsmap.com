@@ -16,14 +16,22 @@
 <p>Run any model over pictures cut from historic American newspapers and compare it with ours.</p>
 <p id="error" role="alert" hidden></p>
 
-<form id="signin" hidden>
-  <h2>Sign in</h2>
+<section id="signin" hidden>
+<h2>Sign in</h2>
+<div id="github" hidden>
+  <p><a class="button" href="/api/github">Sign in with GitHub</a></p>
+  <p class="small">From GitHub we keep only your username and account number. Your results are marked unconfirmed and get no place until we approve your account.</p>
+  <h3>Or use an invite code</h3>
+</div>
+<form id="invite">
   <label>Invite code <input name="invite" autocomplete="off" required></label>
   <label>Name to show <input name="name" maxlength="60" autocomplete="nickname" required></label>
   <button>Sign in</button>
 </form>
+</section>
 
 <div id="app" hidden>
+  <p id="trial" hidden></p>
   <section>
     <h2>Results</h2>
     <label class="inline">Language <select id="lang"><option value="">All</option></select></label>
@@ -37,7 +45,7 @@
     <h3>Run a model</h3>
     <ol>
       <li><a href="/run.py" download>Download run.py</a>. It needs Python 3.9 or later and nothing else.</li>
-      <li><button id="token" type="button">Make a new site token</button> <code id="shown" hidden></code><br><span class="small">Making one signs out this account everywhere else.</span></li>
+      <li><button id="token" type="button">Make a new site token</button> <code id="shown" hidden></code><br><span class="small">Making one, or signing in again, stops the old one.</span></li>
       <li>Put the token and your provider's key in your environment, then run it:
 <pre>export USNM_BENCH_TOKEN=...
 export MODEL_API_KEY=...
