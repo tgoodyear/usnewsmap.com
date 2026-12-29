@@ -8,7 +8,7 @@ use usnm_core::query::{Node, Term};
 use usnm_core::text::{fold, index_tokens, MAX_TOKEN_CHARS, REMOVE_LONG_BYTES, USNM_TEXT};
 use usnm_core::text_layout::TextLayout;
 
-use crate::memory::{as_analyzed, eval, eval_scored, term_matches, word_matches, Scoring};
+use crate::memory::{as_analyzed, eval_scored, term_matches, word_matches, Scoring};
 use crate::{
     mark_html, SnippetLength, MATCHED_IN_LOC, MATCHED_IN_LONG_S, SNIPPETS_FROM_AMERICAN_STORIES,
     SNIPPETS_FROM_LOC_ORIGINAL,
@@ -28,8 +28,8 @@ pub const CONTEXT: usize = 80;
 pub struct OwnText<'a> {
     pub text: &'a str,
     pub long_s: Option<&'a str>,
-    /// How the search that found the page ran. It decides whether the page
-    /// is found without `long_s`: a NEAR search of three or more words
+    /// How the search that found the page ran. It decides which texts match
+    /// and whether the page is found without `long_s`: a NEAR search of three or more words
     /// matches differently when the hits are sorted by relevance.
     pub scoring: Scoring,
 }
@@ -391,8 +391,8 @@ pub fn page_snippets<'a>(
 /// without the corrections: its texts as read, together, don't match. It can
 /// stand next to `loc`, as in `(lords -war) OR president` where the page's
 /// own text has `lords`, another text has `war`, and `president` is there
-/// only corrected. Evaluated as the memory backend evaluates a query, so a
-/// page listed without `loc` is one a search of the page's own text alone
+/// only corrected. Evaluated as the memory backend evaluates the search that
+/// found the page ([`OwnText::scoring`]), so a page listed without `loc` is one a search of the page's own text alone
 /// doesn't find: the pages `/v1/aggregate` counts in
 /// `total.american_stories_only`, on a layout where that can be searched.
 /// Both backends use it. The texts are read as the searched field of
@@ -426,7 +426,13 @@ pub fn matched_in<'a>(
     let query = as_analyzed(query);
     let texts: Vec<(&'static str, bool)> = texts
         .into_iter()
-        .map(|(source, t)| (source, eval(&query, &searched_words(t, layout))))
+        .map(|(source, t)| {
+            let words = searched_words(t, layout);
+            (
+                source,
+                eval_scored(&query, &[words.as_slice()], own.scoring),
+            )
+        })
         .collect();
     // None alone: a word from each of several texts.
     let none = !texts.iter().any(|(_, matches)| *matches);
@@ -1162,13 +1168,10 @@ mod tests {
                 SnippetLength::Standard,
             );
             let matched = matched_in(own(scoring), None, loc, &q, layout);
-            (
-                snippets[0].contains("<mark>Madifon</mark>"),
-                matched.contains(&MATCHED_IN_LONG_S),
-            )
+            (snippets[0].contains("<mark>Madifon</mark>"), matched)
         };
-        assert_eq!(hit(Scoring::On), (true, true));
-        assert_eq!(hit(Scoring::Off), (false, false));
+        assert_eq!(hit(Scoring::On), (true, vec![MATCHED_IN_LONG_S]));
+        assert_eq!(hit(Scoring::Off), (false, vec![SNIPPETS_FROM_LOC_ORIGINAL]));
     }
 
     #[test]
