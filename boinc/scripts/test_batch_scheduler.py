@@ -7828,6 +7828,17 @@ class BatchedStepsTests(unittest.TestCase):
             self.assertLessEqual(sum(len(call.kwargs[name]) for name in lists), batch.EXPORT_LIST_CHARS)
         self.assertEqual([p for c in step.call_args_list for p in c.kwargs["HANDOFF_PAGES"].split(",")],
                          [p["page"] for p in long])
+        # One batch too large for an execution goes in parts.
+        one = [dict(p, batch=long[0]["batch"]) for p in long]
+        with patch.object(t, "step") as step:
+            t.export(one, {f"{i:064x}": p["page"] for i, p in enumerate(one)})
+        self.assertGreater(step.call_count, 1)
+        for call in step.call_args_list:
+            self.assertEqual(call.kwargs["HANDOFF_BATCH"], long[0]["batch"])
+            self.assertLessEqual(sum(len(call.kwargs[name]) for name in ("HANDOFF_PAGES", "HANDOFF_SCANS", "HANDOFF_JOBS")),
+                                 batch.EXPORT_LIST_CHARS)
+        self.assertEqual([p for c in step.call_args_list for p in c.kwargs["HANDOFF_PAGES"].split(",")],
+                         [p["page"] for p in one])
         # A tick whose pages share one batch still goes as HANDOFF_BATCH, with nothing to take together.
         with patch.object(t, "step") as step:
             t.export(many[:1], [])

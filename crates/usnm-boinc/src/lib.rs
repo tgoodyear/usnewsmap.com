@@ -1526,6 +1526,14 @@ pub async fn export(
                     job.id
                 );
             }
+            // An earlier export without page copies left the job no scan of its own.
+            if !opts.no_page_copy
+                && matches!(old.stage, Stage::Prepared | Stage::Reserved)
+                && !job_dir.join("page").try_exists()?
+                && scan_share::Reference::load(&job_dir)?.is_none_or(|r| r.refused.is_some())
+            {
+                atomic(&job_dir.join("page"), &scan)?;
+            }
             old
         } else {
             // A listed page read with the cut is a re-read; a page this plan journaled already

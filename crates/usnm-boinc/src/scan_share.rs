@@ -58,7 +58,7 @@ pub struct Reference {
 }
 
 impl Reference {
-    fn load(dir: &Path) -> anyhow::Result<Option<Self>> {
+    pub(crate) fn load(dir: &Path) -> anyhow::Result<Option<Self>> {
         let path = dir.join(REFERENCE);
         if !path.try_exists()? {
             return Ok(None);

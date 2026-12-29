@@ -21,7 +21,7 @@ const UNIT_STEP_IDS: usize = 256;
 pub const WIDE_STEP_IDS: usize = 500;
 /// Base batches in one export: together, or each on its own.
 const EXPORT_TOGETHER_BATCHES: usize = 300;
-/// Most characters the lists of one export of several batches take, as in `batch_scheduler.py`:
+/// Most characters the lists of one export take, as in `batch_scheduler.py`:
 /// the whole command reaches the server as one string, which Linux limits to 128 KiB.
 const EXPORT_LIST_CHARS: usize = 100_000;
 const EXPORT_BATCHES: usize = 20;
@@ -1369,24 +1369,33 @@ pub fn exports(
     for (id, journal) in journals {
         known.entry(journal.page()).or_default().push(id);
     }
-    // What each batch adds to the lists, with a comma an item.
-    let chars = |batch: &[&Ready]| -> usize {
-        batch
-            .iter()
-            .map(|p| {
-                let jobs = known.get(p.page.as_str()).into_iter().flatten();
-                p.page.len()
-                    + p.scan.len()
-                    + p.batch.len()
-                    + 3
-                    + jobs.map(|id| id.len() + p.page.len() + 2).sum::<usize>()
-            })
-            .sum()
+    // What a page adds to the lists, with a comma an item.
+    let chars = |p: &Ready| -> usize {
+        let jobs = known.get(p.page.as_str()).into_iter().flatten();
+        p.page.len()
+            + p.scan.len()
+            + p.batch.len()
+            + 3
+            + jobs.map(|id| id.len() + p.page.len() + 2).sum::<usize>()
     };
+    // Each batch with its size; one too large for an export goes in parts.
+    let mut parts: Vec<(usize, Vec<&Ready>)> = Vec::new();
+    for batch in batches {
+        parts.push((0, Vec::new()));
+        for page in batch {
+            let more = chars(page);
+            let (used, part) = parts.last().expect("just pushed");
+            if !part.is_empty() && used + more > EXPORT_LIST_CHARS {
+                parts.push((0, Vec::new()));
+            }
+            let (used, part) = parts.last_mut().expect("just pushed");
+            *used += more;
+            part.push(page);
+        }
+    }
     let mut groups: Vec<Vec<Vec<&Ready>>> = Vec::new();
     let mut used = 0;
-    for batch in batches {
-        let more = chars(&batch);
+    for (more, batch) in parts {
         match groups.last_mut() {
             Some(group) if group.len() < most && used + more <= EXPORT_LIST_CHARS => {
                 used += more;
@@ -2416,6 +2425,21 @@ mod tests {
             named += of("HANDOFF_PAGES").split(',').count();
         }
         assert_eq!(named, 290);
+        // One batch too large for an export goes in parts.
+        let one: Vec<Ready> = pages
+            .iter()
+            .map(|p| Ready {
+                batch: pages[0].batch.clone(),
+                ..p.clone()
+            })
+            .collect();
+        let steps = exports(&settings, &journals, &one);
+        assert_eq!(steps.len(), 2);
+        assert!(steps
+            .iter()
+            .all(|s| s.iter().any(|(n, _)| *n == "HANDOFF_BATCH")));
+        let named = steps.iter().map(|s| s[0].1.split(',').count());
+        assert_eq!(named.sum::<usize>(), 290);
     }
 
     #[test]
