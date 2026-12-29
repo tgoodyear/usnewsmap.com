@@ -147,6 +147,53 @@ The frame's body is the archive's `ocr.xml`, byte for byte. Nothing is parsed ou
 
 That is one read of the index and one of a pack per page. `PackIndex` in `usnm_store::pack` does it, with a cap on the decompressed size.
 
+## The table
+
+A PostgreSQL table can hold the same facts as the index, so that a page is found with one query and pages can be joined with other tables. It is in its own database, `usnm_page_text`, apart from the BOINC queue's: a load of 24 million rows would compete with the queue's writes, and a fault in one shouldn't stop the other. The packs stay files. The API doesn't read the table yet. It still opens the label's index, as above.
+
+`scripts/onprem/page-text/setup.sql` makes the tables, and `test_roles.sql` beside it checks what each role may do. CI runs both against a real server. Roles log in with a client certificate and have no password (ADR-0025).
+
+| Table            | One row per   | Holds                                                                                                         |
+| ---------------- | ------------- | ------------------------------------------------------------------------------------------------------------- |
+| `loc_alto.packs` | Pack          | Its file name, size and number of pages                                                                       |
+| `loc_alto.pages` | Page and pack | The [entry](#entry)'s fields. `doc_hash` is the hash as a signed number, since PostgreSQL has no unsigned one |
+
+| Role               | May                                                                      |
+| ------------------ | ------------------------------------------------------------------------ |
+| `page_text_loader` | Read, and add rows. It can't change or delete one. For the command below |
+| `page_text_reader` | Read. For the API                                                        |
+
+`loc_alto.doc_hash(doc_id)` gives a doc id's key. This finds a page:
+
+```sql
+SELECT k.name, p.frame_offset, p.frame_bytes, p.kind
+FROM loc_alto.pages p JOIN loc_alto.packs k ON k.id = p.pack_id
+WHERE p.doc_hash = loc_alto.doc_hash('sn84026366_1853-12-23_ed-1_seq-3')
+ORDER BY k.name DESC;
+```
+
+The first row is the one to use: of two packs that hold a page, the one whose name sorts last wins, as in the index. Unlike the index, the table keeps every copy, and both pages when two share a hash. The frame starts with the doc id, so a reader checks it and goes on to the next row if it is another page's.
+
+### Loading it
+
+```sh
+usnm-ocr-worker loc-alto-load --out DIR --db LOCATION [--limit N]
+```
+
+| Flag      | Environment         | Meaning                                                                                           |
+| --------- | ------------------- | ------------------------------------------------------------------------------------------------- |
+| `--out`   | `USNM_LOC_PACK_OUT` | `loc-alto-pack`'s `--out`. Read only                                                              |
+| `--db`    | `USNM_PAGE_TEXT_DB` | `postgres://` for `page_text_loader`, with `sslcert`, `sslkey` and `sslrootcert`, and no password |
+| `--limit` | none                | Add at most this many packs this run                                                              |
+
+- **Only new packs are added.** A pack and its pages go in as one transaction, so a pack that is in the table has all its pages. An interrupted run loses the pack it was adding, and the next run goes on from there. New archives add their own rows and touch no others. The loader doesn't see the archives, so a pack that `loc-alto-pack` reports as `changed` is loaded like any other.
+- **There is no list per release.** A pack never changes, so a page's row stays right for every release. A release needs no step here.
+- **It reads each pack's entries, not its pages:** about 573 MB for all 3,011 packs, against the 3 TB they hold.
+- **It prints one JSON line of counts:** `packs`, `loaded`, `already`, `failed`, `missing` and `pages`. It exits non-zero if a pack can't be read or its size isn't the one in the table (`failed`), or if the table has a pack the directory lacks (`missing`). The other packs are still added. An error from the database stops the run.
+- **One load at a time.** A second one stops at the start.
+
+The table and its key should take about 2 GB for the 24 million pages. That is an estimate from the size of a row, not a measurement.
+
 ## Size and speed
 
 These are from a trial on four archives on a busy shared host, not from a full run. The first full run's manifest replaces them.
@@ -197,4 +244,4 @@ usnm-ocr-worker loc-alto-get --index <out>/index/<label>.idx --doc-id sn84026366
 
 ## Tests
 
-`cargo test -p usnm-store pack` covers the format: round trips, the later pack winning, a frame with another id, truncated and out-of-order files. `cargo test -p usnm-ocr-worker loc_alto_pack` builds small archives and checks the packs, the index, the manifest's counts, the rerun, the label rules, a changed archive, an empty page, an interrupted manifest, and an archive directory with an entry that can't be read or a name that isn't UTF-8. `cargo test -p usnm-ocr-worker --test loc_alto_get` runs the binary and compares its standard output with the page.
+`cargo test -p usnm-store pack` covers the format: round trips, the later pack winning, a frame with another id, truncated and out-of-order files. `cargo test -p usnm-ocr-worker loc_alto_pack` builds small archives and checks the packs, the index, the manifest's counts, the rerun, the label rules, a changed archive, an empty page, an interrupted manifest, and an archive directory with an entry that can't be read or a name that isn't UTF-8. `cargo test -p usnm-ocr-worker --test loc_alto_get` runs the binary and compares its standard output with the page. `cargo test -p usnm-ocr-worker pg_page_text` loads packs into a live database when `USNM_TEST_PAGE_TEXT_DB` names one, as it does in CI.
