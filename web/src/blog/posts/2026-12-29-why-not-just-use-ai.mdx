@@ -18,7 +18,7 @@ When Tesseract cannot read a word, it usually leaves something that looks wrong,
 
 We tested this by blurring 300 blocks of newspaper text until they could hardly be read. Tesseract wrote three or more real words that were not there on 11% of them. Three Claude models did so on 17%, 29% and 47%. Two of those models also read much more of the blurred print correctly, so part of this is the price of trying harder. Blurring is an artificial test, too: it shows what a model does when it cannot read, not how often that happens on real pages.
 
-On print that could be read, the result went the other way. Across 82 test pages, the same three models wrote 12 to 17 wrong words per 1,000 that were real words, and so hard to spot. Tesseract wrote 36.
+On print that could be read, the result went the other way. Across 82 test pages from European newspapers, the same three models wrote 12 to 17 wrong words per 1,000 that were real words, and so hard to spot. Tesseract wrote 36.
 
 <Bars
   title="Blurred blocks that came back with three or more real words that were not printed"
@@ -48,7 +48,7 @@ On print that could be read, the result went the other way. Across 82 test pages
 
 ### It costs too much
 
-At the prices of 23 December 2026, one reading of the whole collection by the cheapest Claude model we tested comes to about $134,000. Having it read every page twice and keeping only the words both readings agree on comes to about $328,000. That was the only Claude setup that passed all our tests for made-up text. The most expensive model we ran on whole pages comes to about $2.8 million. If a better model came out next year, we would have to pay again.
+At the prices of 23 December 2026, one reading of the whole collection by the cheapest Claude model we tested comes to about $134,000. Having it read every page twice, the second time at a higher setting, and keeping only the words both readings agree on comes to about $328,000. That was the only Claude setup that passed all our tests for made-up text. The most expensive model we tested on all 82 pages, Claude Opus 5.6, comes to about $2.8 million. If a better model came out next year, we would have to pay again.
 
 <Bars
   title="Estimated price for 23.8 million pages"
@@ -118,11 +118,11 @@ Good results in one language or typeface say little about another. On 104 pages 
 
 ## How AI can improve OCR at scale
 
-One of our research goals is to improve the OCR models that anyone can download and run on their own computer. Libraries, researchers and volunteers could then read old newspapers without paying a company for every page. Four ideas guide how we use AI along the way:
+One of our research goals is to improve the OCR models that anyone can download and run on their own computer. Libraries, researchers and volunteers could then turn old newspapers into searchable text without paying a company for every page. Four ideas guide the work, and three of them decide where AI models fit in:
 
 - **Train small, cheap readers.** Tesseract can be trained on text that people have typed out, one language or typeface at a time. The next section has our results so far.
 - **Save the expensive models for the worst pages.** Many pages already have usable text. We can estimate which ones look damaged and spend graphics card time there first.
-- **Read twice and compare.** When we kept only the words that two Claude readings agreed on, made-up text on the blurred blocks fell from 17% to 5%. It costs about two and a half times as much, which is another reason to choose pages carefully.
+- **Read twice and compare.** When we kept only the words that two Claude readings agreed on, made-up text on the blurred blocks fell from 17% to 5%. On print that could be read, it made no real difference, and it costs about two and a half times as much.
 - **Let people decide.** Volunteers at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> look at the scan and pick between two unlabeled readings. Their answers show whether a new reader is better on real pages.
 
 ### A small reader for each language
@@ -132,12 +132,8 @@ Tesseract has a separate model for each language, and some for a particular type
 Most of the models we use were made by others, and we run them as they are. We have trained three of them further:
 
 - **German Fraktur**, the old blackletter type. Training cut the errors from 10.2% of characters to 4.6% on 115 pages it had not seen. Those pages were printed in Germany, so we are still checking how it does on German newspapers from the United States. It is not used in search yet.
-- **Yiddish.** Training cut the errors in the book test above from 8.7% to 4.0%.
-- **Cherokee**, for the lettering of the Cherokee Phoenix, first printed in 1828. It made fewer errors than the standard model in our tests, but we have only 70 lines checked by hand, too few to give a firm figure. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-cherokee/report.md" target="_blank" rel="noreferrer">The Cherokee report</a> has the details.
-
-The <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-yidj2-20261105" target="_blank" rel="noreferrer">Yiddish</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-chr-phoenix-20261109" target="_blank" rel="noreferrer">Cherokee</a> models are free to download. The Yiddish one is for non-commercial use, because of the license on the text it was trained on. We haven't released the German one yet.
-
-We can't use Claude's readings to train these models, even though our aim is to give them away. <a href="https://www.anthropic.com/legal/aup" target="_blank" rel="noreferrer">Anthropic's usage policy</a> forbids using its models' output to train an AI model without its permission, and we don't have that permission. We use Claude's readings only to test and compare, and our training text comes from other sources.
+- **Yiddish.** Training cut the errors in the book test above from 8.7% to 4.0%. We haven't been able to test it on newspapers, and it is not used in search.
+- **Cherokee**, for the lettering of the Cherokee Phoenix, first printed in 1828. It made fewer errors than the standard model in our tests, but we have only 70 lines checked by hand, too few to give a firm figure. Our search already uses its readings of 190 pages. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-cherokee/report.md" target="_blank" rel="noreferrer">The Cherokee report</a> has the details.
 
 <Bars
   title="Characters read wrong in German Fraktur newspapers, before and after training"
@@ -162,9 +158,13 @@ We can't use Claude's readings to train these models, even though our aim is to 
   pages whose reference text was finished, the figures were 15.0% and 9.0%.
 </Bars>
 
+The <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-yidj2-20261105" target="_blank" rel="noreferrer">Yiddish</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-chr-phoenix-20261109" target="_blank" rel="noreferrer">Cherokee</a> models are free to download. The Yiddish one is for non-commercial use, because of the license on the text it was trained on. We haven't released the German one yet.
+
+We can't use Claude's readings to train these models. <a href="https://www.anthropic.com/legal/aup" target="_blank" rel="noreferrer">Anthropic's usage policy</a> forbids using its models' output to train an AI model without its permission, and we don't have that permission. We use Claude's readings only to test and compare, and our training text comes from other sources.
+
 ## Sharing the work with volunteers
 
-A small reader that needs no graphics card can run on ordinary computers, so we don't have to do all the reading ourselves. We hand it out through <a href="https://boinc.berkeley.edu/" target="_blank" rel="noreferrer">BOINC</a>, the free software behind many volunteer science projects. Computers with Podman or Docker installed, mostly running Linux, download a batch of scans (often ten pages), read them with Tesseract and send back the text. Others do shorter jobs that estimate how good a page's scan and text are. A few tasks run open AI models, mostly on volunteers' graphics cards, to help us measure how well they read.
+A small reader that needs no graphics card can run on ordinary computers, so we don't have to do all the reading ourselves. We hand it out through <a href="https://boinc.berkeley.edu/" target="_blank" rel="noreferrer">BOINC</a>, the free software behind many volunteer science projects. Computers with Podman or Docker installed, nearly all running Linux, download a batch of scans (often ten pages), read them with Tesseract and send back the text. Others do shorter jobs that estimate how good a page's scan and text are. A few tasks run open AI models, mostly on volunteers' graphics cards, to help us measure how well they read.
 
 From 23 December to the evening of 29 December 2026:
 
@@ -177,7 +177,7 @@ From 23 December to the evening of 29 December 2026:
   ]}
 />
 
-Of the 144 computers, 42 read pages. The rest did other tasks, such as estimating page quality. The week before, only 10 volunteers' computers returned accepted work of any kind.
+Of the 144 computers, 52 read at least one page. The rest did other tasks, such as estimating page quality. The week before, only 10 volunteers' computers returned accepted work of any kind.
 
 <Columns
   title="Pages read through BOINC each day, December 2026"
@@ -192,8 +192,9 @@ Of the 144 computers, 42 read pages. The rest did other tasks, such as estimatin
   ]}
 >
   Days are in UTC, and 29 December runs only to 19:34. The counts are pages in finished Tesseract tasks, on volunteers'
-  computers and our own. A page sent out twice counts twice. The numbers of computers and accounts cover every kind of
-  task. Source: the project database, 29 December.
+  computers and our own. A page sent out twice counts twice. About 1,000 pages read by a version that needs no Podman or
+  Docker are left out. The numbers of computers and accounts cover every kind of task. Source: the project database, 29
+  December.
 </Columns>
 
 Paying a provider by the page doesn't scale the same way. A provider could handle this many pages, but the bill grows with every one, and rereading them with a better model means paying again. Those 433,000 pages would have cost about $2,400 with the cheapest Claude setup above, or about $6,000 with the one that passed our tests for made-up text. When another volunteer joins, we can read more pages, as long as we have tasks ready, and pay no extra fee per page. At that week's pace, going through 23.8 million pages once would take about a year.
@@ -202,7 +203,7 @@ It isn't free, and it isn't a like-for-like swap. Volunteers pay for the electri
 
 ### How to join
 
-Create an account at <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">boinc.usnewsmap.com</a>, install BOINC and add the project in its BOINC Manager program. There are steps for <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/windows.md" target="_blank" rel="noreferrer">Windows</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/macos.md" target="_blank" rel="noreferrer">macOS</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/linux.md" target="_blank" rel="noreferrer">Linux</a>. You don't need a graphics card. To read pages, your computer also needs Podman or Docker, and the <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/README.md" target="_blank" rel="noreferrer">volunteer guide</a> explains the setup. Without it, you will mostly get tasks that estimate page quality. BOINC lets you choose how much of your computer it may use, and when. We sometimes run short of tasks, so a new computer may have to wait for work.
+Create an account at <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">boinc.usnewsmap.com</a>, install BOINC and add the project in its BOINC Manager program. There are steps for <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/windows.md" target="_blank" rel="noreferrer">Windows</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/macos.md" target="_blank" rel="noreferrer">macOS</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/linux.md" target="_blank" rel="noreferrer">Linux</a>. You don't need a graphics card. Nearly all page-reading tasks need Podman or Docker, and the <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/README.md" target="_blank" rel="noreferrer">volunteer guide</a> explains the setup. Without it, you will mostly get tasks that estimate page quality. That week, all the volunteers' computers that read pages ran Linux or macOS, and none ran Windows. BOINC lets you choose how much of your computer it may use, and when. We sometimes run short of tasks, so a new computer may have to wait for work.
 
 If you would rather read than lend a computer, the word checks at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> need no account or software.
 
@@ -214,6 +215,6 @@ Most of the test figures above come from our <a href="https://github.com/tgoodye
 
 ## So why don't we just use AI?
 
-We do use it for some jobs, and we plan to save it for the pages that are hardest to read. Reading the whole collection with the frontier models costs too much, and any AI model can write a believable word that was never printed.
+We do use it for some jobs, and we plan to save it for the pages that are hardest to read. Reading the whole collection with the frontier models costs too much. Open models cost far less, but we haven't shown that they read American newspapers well enough. And an AI model can write a believable word that was never printed, so its text needs checking.
 
 Small OCR models, run by us and our volunteers, will do most of the reading. We'll keep training them, and when one does better and its license allows, we want to release it so anyone can download and use it.
