@@ -27,7 +27,10 @@
 //! - [`slivers::drop_slivers`]: words whose box is far too narrow for their
 //!   letters (a column rule or a speck read as `|` or `Ꭵ`) left out, before
 //!   the worker writes the ALTO and derives the text.
+//! - [`align::align`]: the boxes of a reader that has them, given to the
+//!   words of a reading that has none.
 
+pub mod align;
 pub mod boxes;
 pub mod columns;
 pub mod markup;
