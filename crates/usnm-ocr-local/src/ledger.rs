@@ -811,6 +811,32 @@ pub struct Listed {
     queued: bool,
 }
 
+impl Listed {
+    #[cfg(test)]
+    pub(crate) fn new(path: &str) -> Self {
+        Self {
+            path: path.into(),
+            queued: !path.contains("outcomes/"),
+        }
+    }
+
+    pub(crate) fn is_queued(&self) -> bool {
+        self.queued
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// By day, and in a day the queued files first, so that a request comes before its outcome.
+    /// A file's name does not give its place: some start with a time and some with a hash.
+    pub(crate) fn order(&self) -> (&str, bool, &str) {
+        let (dir, name) = self.path.rsplit_once('/').unwrap_or_default();
+        let day = dir.rsplit('/').next().unwrap_or_default();
+        (day, !self.queued, name)
+    }
+}
+
 /// One ledger file, read and decoded, for [`Tracked::merge`].
 #[derive(Debug)]
 pub struct LedgerFile {
@@ -818,10 +844,29 @@ pub struct LedgerFile {
     rows: Rows,
 }
 
+impl LedgerFile {
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+}
+
 #[derive(Debug)]
-enum Rows {
+pub(crate) enum Rows {
     Queued { run: String, rows: Vec<Queued> },
     Outcomes(Vec<Outcome>),
+}
+
+impl Rows {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Rows::Queued { rows, .. } => rows.len(),
+            Rows::Outcomes(rows) => rows.len(),
+        }
+    }
 }
 
 /// Lists the ledger's files: the queued ones, then the outcomes.

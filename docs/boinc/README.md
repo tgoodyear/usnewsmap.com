@@ -66,6 +66,7 @@ baselines and adapted models with `usnm_qwen`.
 - [Bundle input cleanup](server/bundle-input-cleanup.md): what reads the joined scan copies of OCR bundles in `download/`, and how an operator finds and deletes the ones nothing needs.
 - [Feeder-only refresh](server/feeder-refresh.md): when and how to restart only the feeder so its `--allapps` slot allocation matches the app registry, with the readbacks, retry limit and rollback (#1462).
 - [Checks before a job is sent](server/job-gate.md): the exporter build on each job, the refusal of untested kinds of job, and the recall command.
+- [The page table](server/page-table.md): one database row per page of OCR work, filled from the ledger and compared with it. Nothing reads it yet.
 - [The bridge steps](server/bridge-steps.md): starting a bridge step, registering the apps, two October 2026 campaign records, and running the server and maintainer on different hosts.
 - [The scan-cache hand-off](server/scan-cache-handoff.md): getting one page from the scan cache to the BOINC server, with the infrastructure, the runbook, the scan fetcher's identity and the quality wave's page JPEG cache.
 - [Allocation, recovery and acceptance](server/allocation-and-recovery.md): how a cohort is allocated, how to recover failed work, and the live acceptance exercise.

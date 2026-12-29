@@ -103,6 +103,9 @@ psql_admin -d usnm_queue < "$here/test_controller.sql" >&2
 psql_admin -d usnm_queue < "$here/refill.sql" > /dev/null
 psql_admin -d usnm_queue < "$here/refill.sql" > /dev/null # safe to run again
 psql_admin -d usnm_queue < "$here/test_refill.sql" >&2
+psql_admin -d usnm_queue < "$here/pages.sql" > /dev/null
+psql_admin -d usnm_queue < "$here/pages.sql" > /dev/null # safe to run again
+psql_admin -d usnm_queue < "$here/test_pages.sql" >&2
 psql_admin -c "CREATE DATABASE usnm_documents_ascii TEMPLATE template0 ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'"
 if docker exec -i "$NAME" psql -X -q -U postgres -d usnm_documents_ascii < "$here/documents.sql" >&2; then
   die "documents.sql accepted SQL_ASCII without an external ON_ERROR_STOP flag"
