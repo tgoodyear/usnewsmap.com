@@ -2828,12 +2828,12 @@ class BatchGuard:
         """Before the locks are taken: looks at what check() will look at, so that check() finds it in
         memory and is short. With a few hundred thousand journals and a cold cache it takes minutes,
         in which nothing else on the host could take the locks. Nothing is concluded from it but what
-        look() keeps, whose marks check() compares again; what is wrong is for check() to refuse."""
-        self.look(LOOK_WORKERS)
-        with contextlib.suppress(Refused, OSError):
-            self.as_planned(plan)
-        with contextlib.suppress(Refused, OSError):
-            self.unplanned_outputs(plan, "")
+        look() keeps, whose marks check() compares again. So nothing that goes wrong here ends the
+        step, whatever it is: check() meets it again and says what to do."""
+        for step in (lambda: self.look(LOOK_WORKERS), lambda: self.as_planned(plan),
+                     lambda: self.unplanned_outputs(plan, "")):
+            with contextlib.suppress(Exception):
+                step()
 
     def check(self, plan, said="since the batch was planned; stop and reconcile"):
         """Refuses, with the bridge's locks held, unless all of this is so. The hand-off lock is
@@ -3140,13 +3140,13 @@ class Turn:
         return self.left() > 0 or not (self.reads or self.finished)
 
 
-def in_slices(hold, check, function, items, slice_secs, gap_secs, look_ahead=lambda: None):
+def in_slices(hold, check, function, items, slice_secs, gap_secs, look_ahead=lambda: None, reserve_secs=0):
     """function(item, turn) on every item, FILE_WORKERS at a time, holding `hold()` (the bridge's
     locks) for about slice_secs at a stretch, with gap_secs before each one, the first too (the
     caller has just let the locks go), in which a waiting step takes them. look_ahead() runs in the
     gap, and can make it longer. Each stretch starts with check(), whose time counts, but the items
     get at least half of slice_secs after it, so that a slow check doesn't leave one item to a
-    stretch. No item starts after the stretch's time is up, except the first of a stretch, and none
+    stretch, and reserve_secs more, the time an item wants left before it starts a read. No item starts after the stretch's time is up, except the first of a stretch, and none
     is split between two: one under way is finished. A function that returns False has left its item
     untouched for the next stretch, and ends this one. The first failure ends it all, after the
     items under way have ended, with the locks let go."""
@@ -3178,7 +3178,7 @@ def in_slices(hold, check, function, items, slice_secs, gap_secs, look_ahead=lam
         with hold():
             turn = Turn(slice_secs)
             check()
-            turn.deadline = max(turn.deadline, time.monotonic() + slice_secs / 2)
+            turn.deadline = max(turn.deadline, time.monotonic() + slice_secs / 2 + reserve_secs)
             in_parallel(work, [turn] * FILE_WORKERS, FILE_WORKERS, on_stop=lambda: setattr(turn, "ended", True))
 
 
@@ -3779,7 +3779,7 @@ def bridge(args):
                 if sliced:
                     if resumed:
                         # Most of the reading, before the locks.
-                        guard.look(LOOK_WORKERS)
+                        look_ahead()
                         if "marks" not in plan:
                             read_in_place(plan, guard, read)
                         with hold():
@@ -3787,7 +3787,7 @@ def bridge(args):
                     # Every job and output, whether or not it seems to be in place now: that is asked
                     # under the locks.
                     in_slices(hold, check, archive_job, plan["jobs"], args.slice_secs, args.slice_gap_secs,
-                              look_ahead)
+                              look_ahead, read_secs if roots else 0)
                     in_slices(hold, check, archive_spool, plan["spool"], args.slice_secs, args.slice_gap_secs,
                               look_ahead)
                 else:

@@ -3431,8 +3431,8 @@ class SlicedBridgeTests(BridgeTests):
             # A slice for each job and each output.
             with mock.patch.object(archive, "LOCK_RETRY_SECS", 0.01), \
                     mock.patch.object(archive, "FILE_WORKERS", 1), \
-                    mock.patch.object(archive, "in_slices", lambda hold, check, function, items, secs, gap, ahead:
-                                      real(hold, check, function, items, 0, 0.2, ahead)):
+                    mock.patch.object(archive, "in_slices", lambda hold, check, function, items, secs, gap, ahead, reserve=0:
+                                      real(hold, check, function, items, 0, 0.2, ahead, reserve)):
                 self.finish()
         finally:
             done.set()
@@ -3992,6 +3992,32 @@ class SlicedBridgeTests(BridgeTests):
                 mock.patch.object(archive.time, "sleep"), mock.patch.object(archive, "FILE_WORKERS", 1):
             archive.in_slices(contextlib.nullcontext, check, item, [1, 2, 3, 4], 20, 5)
         self.assertEqual((done, checks), ([1, 2, 3, 4], [0, 2]))
+
+    def test_a_long_check_leaves_time_for_reads_of_the_kept_store(self):
+        clock, reads, checks = [0.0], [], []
+
+        def check():
+            clock[0] += 100
+            checks.append(len(reads))
+
+        def item(name, turn):
+            if not turn.may_read(10):
+                return False
+            clock[0] += 3
+            reads.append(name)
+
+        with mock.patch.object(archive.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(archive.time, "sleep"), mock.patch.object(archive, "FILE_WORKERS", 1):
+            archive.in_slices(contextlib.nullcontext, check, item, list(range(8)), 20, 5, reserve_secs=10)
+        # Reads start in the first half of the 20 seconds, at 0, 3, 6 and 9.
+        self.assertEqual((reads, checks), (list(range(8)), [0, 4]))
+
+    def test_the_look_ahead_without_a_journal_root_leaves_it_to_the_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            guard = archive.BatchGuard({"jobs": {}}, Path(directory) / "gone", Path(directory) / "results")
+            plan = {"jobs": {}, "spool": [], "drained_bundles": [], "marks": {"jobs": {}, "spool": {}}}
+            guard.look_ahead(plan)
+            self.assertEqual(guard.seen, {})
 
     def test_the_look_ahead_runs_without_the_locks_and_in_the_gap(self):
         clock, held, seen, slept = [0.0], [False], [], []
