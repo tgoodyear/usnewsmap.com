@@ -92,6 +92,40 @@ impl ObjectStore for ReservedMeanwhile {
     }
 }
 
+/// A store that notes each path it reads.
+#[derive(Debug)]
+struct Reads {
+    store: Arc<dyn ObjectStore>,
+    paths: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Reads {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.paths.lock().unwrap().push(path.to_owned());
+        self.store.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.store.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.store.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.store.list(prefix).await
+    }
+}
+
 /// A page that failed for good under an old journal (no terminal fields), dead-lettered in the
 /// native ledger, with the hand-off, lake and state a controller sees.
 struct Fx {
@@ -1824,6 +1858,56 @@ async fn a_list_reports_each_job_and_a_refusal_stops_none_of_the_others() {
     // The list is for this reason only.
     let other = fx.request(None);
     assert!(run_list(&jobs, &other, &stores, |_| ()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_list_reads_each_ledger_file_once() {
+    let fx = exact_parent(Some(b"0x10\n")).await;
+    let curated = Reads {
+        store: fx.curated.clone(),
+        paths: std::sync::Mutex::default(),
+    };
+    let stores = Stores {
+        curated: &curated,
+        ..fx.stores(true)
+    };
+    let dry = Request {
+        dry_run: true,
+        ..exact_request(&fx)
+    };
+    // Every check passes both times, so both get as far as the ledger.
+    let jobs = [fx.id().to_owned(), fx.id().to_owned()];
+    assert_eq!(run_list(&jobs, &dry, &stores, |_| ()).await.unwrap(), 0);
+    let mut read = curated.paths.into_inner().unwrap();
+    read.retain(|path| path.ends_with(".parquet"));
+    let files = read.iter().collect::<std::collections::BTreeSet<_>>();
+    assert!(!files.is_empty());
+    assert_eq!(files.len(), read.len(), "{read:?}");
+}
+
+#[tokio::test]
+async fn a_dry_run_sees_a_row_written_after_the_ledger_was_read() {
+    let fx = exact_parent(Some(b"0x10\n")).await;
+    let previous = fx.parent.queued().unwrap();
+    let at = Utc::now() + chrono::Duration::seconds(1);
+    let handoff = ReservedMeanwhile {
+        handoff: fx.handoff.clone(),
+        curated: fx.curated.clone(),
+        row: usnm_ocr_local::boinc::next_attempt(&previous, at, "boinc-000000000000").unwrap(),
+    };
+    let stores = Stores {
+        handoff: &handoff,
+        ..fx.stores(true)
+    };
+    let dry = Request {
+        dry_run: true,
+        ..exact_request(&fx)
+    };
+    let error = run(&dry, &stores).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("latest ledger row"),
+        "{error:#}"
+    );
 }
 
 #[tokio::test]
