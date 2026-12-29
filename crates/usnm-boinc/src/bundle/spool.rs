@@ -502,6 +502,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_requeue_waits_for_the_process_that_holds_the_state_directory() {
+        let (s, ids) = Server::new(&[1, 2]);
+        submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
+        let owner = Lock::take(&s.root).unwrap();
+        let (root, id) = (s.root.clone(), ids[0].clone());
+        let waiting =
+            std::thread::spawn(move || requeue(&root, &id, "failed", Failure::Page).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        assert!(load(&s.root, &ids[0]).unwrap().bundle.is_some());
+        drop(owner);
+        waiting.join().unwrap();
+        let record = load(&s.root, &ids[0]).unwrap();
+        assert_eq!(record.stage, Stage::Reserved);
+        assert!(record.unbundled.is_some());
+    }
+
+    #[tokio::test]
     async fn a_failed_or_tampered_bundle_requeues_its_pages() {
         let (s, ids) = Server::new(&[1, 2]);
         let bundle_id = submit(&s.root, &s.project, &ids, Some(106))
