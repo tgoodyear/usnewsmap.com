@@ -799,6 +799,21 @@ enum Command {
         #[arg(long)]
         allow_partial: bool,
     },
+    /// Records in the page-text database where each page is in the packs `loc-alto-pack` wrote
+    /// (#1907). Adds the packs the database lacks, each whole or not at all, and changes nothing
+    /// that is there.
+    LocAltoLoad {
+        /// `loc-alto-pack`'s `--out`: the packs are in `<out>/packs`. Read only.
+        #[arg(long, env = "USNM_LOC_PACK_OUT")]
+        out: PathBuf,
+        /// The database: `postgres://` for the role `page_text_loader`, with a client
+        /// certificate and no password.
+        #[arg(long, env = "USNM_PAGE_TEXT_DB")]
+        db: String,
+        /// Adds at most this many packs this run.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// One page's ALTO from the packs `loc-alto-pack` wrote, to stdout: a check that the
     /// index and a pack read back. Exits non-zero if the index doesn't hold the page.
     LocAltoGet {
@@ -1344,7 +1359,7 @@ async fn main() -> std::process::ExitCode {
     // These commands' stdout is one JSON value, their result: the log goes to stderr.
     let log_to_stderr = matches!(
         &cli.command,
-        Command::Fetch { .. } | Command::CheckScansDb { .. }
+        Command::Fetch { .. } | Command::CheckScansDb { .. } | Command::LocAltoLoad { .. }
     );
     let telemetry = telemetry::init(node, log_to_stderr);
     let not_started = not_started_code(&cli.command);
@@ -2141,6 +2156,14 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string(&s)?);
             anyhow::ensure!(s.failed == 0, "{} archives failed", s.failed);
             anyhow::ensure!(!s.stopped_low_disk, "stopped: too little disk free");
+            Ok(())
+        }
+        Command::LocAltoLoad { out, db, limit } => {
+            let opts = usnm_ocr_worker::loc_alto_load::Options { out, db, limit };
+            let s = usnm_ocr_worker::loc_alto_load::run(&opts).await?;
+            println!("{}", serde_json::to_string(&s)?);
+            anyhow::ensure!(s.failed == 0, "{} packs failed", s.failed);
+            anyhow::ensure!(s.missing == 0, "{} loaded packs aren't there", s.missing);
             Ok(())
         }
         // `main` answers this one before the log is set up.

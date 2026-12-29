@@ -949,6 +949,7 @@ class BuildInputs(unittest.TestCase):
                      "scripts/onprem/quality/load.py", "crates/usnm-store/src/lib.rs",
                      "crates/usnm-state/src/lib.rs", "rust-toolchain.toml",
                      "scripts/onprem/fetch/setup.sql", "crates/usnm-ocr-worker/src/fetcher/pg.rs",
+                     "scripts/onprem/page-text/setup.sql",
                      "scripts/onprem/queue/controller.sql", "scripts/onprem/queue/refill.sql",
                      "crates/usnm-controller/src/db.rs", "crates/usnm-ocr-local/src/page_table.rs"]:
             with self.subTest(path=path):
