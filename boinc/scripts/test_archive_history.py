@@ -4437,9 +4437,16 @@ class LockWaitTests(unittest.TestCase):
         long_step = open(lock, "a")
         fcntl.flock(long_step, fcntl.LOCK_SH)
         got_in = []
+        at_gate = threading.Event()
+        real = archive.lock_event
+
+        def lock_event(phase, path, *rest):
+            real(phase, path, *rest)
+            if (phase, path.name) == ("acquired", gate.name):
+                at_gate.set()
 
         def shared():
-            time.sleep(0.05)  # the exclusive taker is at the gate by now
+            at_gate.wait(5)
             with open(gate, "a") as turnstile, open(lock, "a") as handle:
                 fcntl.flock(turnstile, fcntl.LOCK_EX)
                 fcntl.flock(handle, fcntl.LOCK_SH)
@@ -4447,7 +4454,8 @@ class LockWaitTests(unittest.TestCase):
             long_step.close()
 
         thread = threading.Thread(target=shared)
-        with mock.patch.multiple(archive, GATE_RETRY_SECS=0.02, GATE_HOLD_SECS=0.2, GATE_OPEN_SECS=0.2):
+        with mock.patch.multiple(archive, GATE_RETRY_SECS=0.02, GATE_HOLD_SECS=0.2, GATE_OPEN_SECS=0.2,
+                                 lock_event=lock_event):
             thread.start()
             try:
                 with archive.flocked([lock], wait_secs=5, gated=True):
@@ -4466,6 +4474,25 @@ class LockWaitTests(unittest.TestCase):
     def test_patience_is_half_of_a_short_wait(self):
         _, last = self.gate_spells(wait_secs=1.2, patience=600)
         self.assertGreater(last["secs"], 0.4)
+
+    def test_the_gate_is_queued_for_once_patience_runs_out(self):
+        # Retries far apart would miss the moment it is let go; the queue doesn't.
+        lock = self.locks[0].parent / "usnm-boinc-handoff.lock"
+        held = self.hold(lock.with_name(lock.name + ".gate"))
+        real, queued = archive.queued_lock, []
+
+        def queued_lock(path, wait_secs):
+            queued.append(path.name)
+            threading.Timer(0.1, held.close).start()
+            return real(path, wait_secs)
+
+        with mock.patch.multiple(archive, GATE_PATIENCE_SECS=0, queued_lock=queued_lock):
+            with archive.flocked([lock], wait_secs=5, gated=True):
+                pass
+        self.assertEqual(queued, [lock.name + ".gate"])
+        self.assertEqual([(event["phase"], event["lock"]) for event in self.lock_events()],
+                         [("acquired", lock.name + ".gate"), ("acquired", lock.name),
+                          ("released", lock.name + ".gate"), ("released", lock.name)])
 
     def test_a_held_gate_is_waited_for_within_the_deadline(self):
         lock = self.locks[0].parent / "usnm-boinc-handoff.lock"

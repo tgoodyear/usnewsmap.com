@@ -401,7 +401,8 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
     With `gated`, the hand-off lock is taken before the others, as onprem-step.sh takes it: its gate
     first, kept while this waits for the hand-off lock itself, so that no new shared step gets in
     ahead. A step that already holds the lock can last for minutes, so at first the gate is kept for
-    GATE_HOLD_SECS, then left open for GATE_OPEN_SECS, in turn; after GATE_PATIENCE_SECS it is kept.
+    GATE_HOLD_SECS, then left open for GATE_OPEN_SECS, in turn; after GATE_PATIENCE_SECS it is queued
+    for if it isn't free, and kept.
     Until it has both, a try touches no other lock. The gate is let go when another lock is
     the one held, and once every lock is taken. That other lock is then queued for with nothing else
     held: steps that take it one after another, each queued before the last lets go, leave no moment
@@ -497,8 +498,16 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
                     ready = (busy, handle, now)
                     lock_event("acquired", busy, now - first_busy.pop(busy), step, plan)
                 continue
-            pause = GATE_RETRY_SECS if at_gate else LOCK_RETRY_SECS
             now = time.monotonic()
+            if gated and gate is None and busy.name == HANDOFF_LOCK + ".gate" and now >= patient_until:
+                # Queued for too: a try now and then could go on missing it while shared steps queue.
+                handle = queued_lock(busy, deadline - now)
+                if handle is not None:
+                    now = time.monotonic()
+                    gate = (busy, handle, now)
+                    lock_event("acquired", busy, now - first_busy.pop(busy), step, plan)
+                continue
+            pause = GATE_RETRY_SECS if at_gate else LOCK_RETRY_SECS
             if gate and now < patient_until and now - gate[2] >= GATE_HOLD_SECS:
                 open_gate()
                 pause = min(GATE_OPEN_SECS, patient_until - now)
