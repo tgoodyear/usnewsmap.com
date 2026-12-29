@@ -5,8 +5,8 @@ Donate your computer's spare time to historical-newspaper OCR at
 join the project in BOINC Manager, and set limits. Nothing else to install for
 the native apps: no Docker, Podman or CUDA toolkit.
 
-**Availability:** this is a limited pilot. Work goes out in small batches, so a
-joined computer can sit idle for a while. That is normal. Linux GPU work has
+**Availability:** anyone can join. Work sometimes runs short, so a joined computer can
+sit idle for a while. That is normal. Linux GPU work has
 not yet been verified end to end on a volunteer host; ask the project before
 setting up a whole cluster for it.
 
