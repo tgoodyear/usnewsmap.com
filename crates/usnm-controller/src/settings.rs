@@ -39,7 +39,7 @@ const MAX_JOURNALS_CEILING: i64 = 500_000;
 const FEEDER_SLOTS: i64 = 4096;
 const MAX_GLOBAL_PENDING: i64 = 300_000;
 const DEFAULT_MAX_GLOBAL_PENDING: i64 = 1000;
-const MAX_TICK_PAGES: i64 = 6000;
+const MAX_TICK_PAGES: i64 = 10_000;
 /// The longest a host step waits for the step lock.
 const MAX_STEP_LOCK_WAIT_SECS: u64 = 1200;
 /// New hosts that one gold run takes units for, unless its scope says otherwise.
@@ -946,11 +946,13 @@ pub(crate) mod tests {
     #[test]
     fn a_plan_the_worker_does_not_follow_is_refused() {
         let past_ceiling = format!("--max-journals {}", MAX_JOURNALS_CEILING + 1);
+        let past_turn = format!("--refill-cap {}", MAX_TICK_PAGES + 1);
         for more in [
             "--new-limit 3",
             "--refill-cap",
             "--refill-cap 0",
             "--refill-cap 1",
+            &past_turn,
             "--global-hard-cap 5000",
             "--other-app-budget 5000",
             "--journal-high-mark 10 --journal-low-mark 10",
