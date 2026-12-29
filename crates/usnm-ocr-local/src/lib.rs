@@ -75,6 +75,9 @@ pub mod requests;
 pub mod rule;
 pub mod scan_gate;
 pub mod seed;
+#[cfg(test)]
+#[path = "../tests/silent/mod.rs"]
+mod silent;
 pub mod supersession;
 pub mod sync;
 

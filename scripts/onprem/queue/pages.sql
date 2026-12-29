@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS usnm_pages.pages (
   CHECK ((message IS NULL) = (request IS NULL)),
   CHECK ((outcome IS NULL) = (outcome_at IS NULL))
 );
+-- When BOINC claimed the page, by the latest claim or release a step wrote here. The message of
+-- a released page can be claimed again, so its sha256 does not name the claim.
+ALTER TABLE usnm_pages.pages ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
+
 -- A page has one open request, whatever its work.
 CREATE UNIQUE INDEX IF NOT EXISTS pages_one_open ON usnm_pages.pages (page)
   WHERE state IN ('waiting', 'assigned', 'submitted');
@@ -68,7 +72,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA usnm_pages TO dash_reader;
 -- The claim steps say who holds a page. They ask for none and settle none: the ledger does.
 GRANT USAGE ON SCHEMA usnm_pages TO boinc_claim;
 GRANT SELECT ON usnm_pages.pages TO boinc_claim;
-GRANT UPDATE (state, message, request, timeout_secs, plan, generation, job, cause, changed_at)
+GRANT UPDATE (state, message, request, timeout_secs, plan, generation, job, cause, claimed_at, changed_at)
   ON usnm_pages.pages TO boinc_claim;
 
 COMMIT;

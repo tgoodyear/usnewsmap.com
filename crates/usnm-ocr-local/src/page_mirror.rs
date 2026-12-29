@@ -188,14 +188,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_table_that_cant_be_reached_is_left_alone_for_a_while() {
-        let mirror = Mirror::new("postgres://127.0.0.1:1/none".into(), CLAIM_WAIT);
+    async fn a_table_that_does_not_answer_is_left_alone_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = crate::silent::Silent::start(dir.path());
+        let mirror = Mirror::new(table.location.clone(), Duration::from_secs(1));
         let changes = asked();
         mirror.write(Write::Claims(&changes)).await;
         let until = mirror.rest_until.lock().unwrap().expect("rests");
         assert!(until > Instant::now() + REST / 2);
         mirror.write(Write::Claims(&changes)).await;
         assert_eq!(*mirror.rest_until.lock().unwrap(), Some(until));
+        assert_eq!(table.connections(), 1);
     }
 
     /// Another write that hangs must not hold this step past its limit.

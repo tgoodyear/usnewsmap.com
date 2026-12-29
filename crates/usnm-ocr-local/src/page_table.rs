@@ -350,6 +350,9 @@ pub struct Loaded {
     /// has to apply is one that no step applied.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub samples: Vec<String>,
+    /// All of them, for the log.
+    #[serde(skip)]
+    names: Vec<String>,
 }
 
 /// The messages in the work queues, held against the table's open rows.
@@ -437,9 +440,9 @@ pub struct Report {
 /// What a claim step did to a page's request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimChange {
-    /// `waiting` to `assigned`.
+    /// To `assigned`, unless the row knows this claim or a later one.
     Claimed,
-    /// `assigned` to `waiting`.
+    /// To `waiting`, unless the row knows a later claim.
     Released,
     /// An open row to `failed`. Its outcome comes from the ledger.
     DeadLettered,
@@ -456,6 +459,8 @@ pub struct Asked {
     at: Option<DateTime<Utc>>,
     message: Option<String>,
     timeout_secs: Option<i32>,
+    /// Which claim of the message: it can be released and claimed again.
+    claimed_at: Option<DateTime<Utc>>,
 }
 
 impl Asked {
@@ -468,6 +473,16 @@ impl Asked {
             at: Some(at),
             message: Some(text.to_owned()),
             timeout_secs: None,
+            claimed_at: None,
+        })
+    }
+
+    /// From a claim: its message's text and its `claimed_at`.
+    pub fn claimed(text: &str, claimed_at: &str) -> Option<Self> {
+        let at = DateTime::parse_from_rfc3339(claimed_at).ok()?;
+        Some(Asked {
+            claimed_at: Some(at.with_timezone(&Utc)),
+            ..Self::of(text)?
         })
     }
 
@@ -478,6 +493,7 @@ impl Asked {
             at: None,
             message: None,
             timeout_secs: i32::try_from(timeout_secs).ok(),
+            claimed_at: None,
         }
     }
 }
@@ -622,11 +638,10 @@ impl PageTable {
         let mut done = Loaded {
             files: new.len(),
             rows: events.len(),
-            samples: files
+            names: files
                 .iter()
                 .map(|f| f.path())
                 .filter(|p| new.contains(*p))
-                .take(SAMPLES)
                 .map(str::to_owned)
                 .collect(),
             ..Loaded::default()
@@ -734,7 +749,9 @@ impl PageTable {
 
     /// Records what a claim step did, in one transaction. A row changes only if it is still in a
     /// state the change starts from and still asks for that request, so a change that is
-    /// repeated, or comes after the row moved on, does nothing. Returns how many rows changed.
+    /// repeated, or comes after the row moved on, does nothing. Each row keeps the time of the
+    /// latest claim it was told of, so changes that arrive out of order end as the latest one.
+    /// Returns how many rows changed.
     pub async fn claim_changes(
         &mut self,
         changes: &[(ClaimChange, Vec<Asked>)],
@@ -746,16 +763,23 @@ impl PageTable {
             let (set, state) = match change {
                 ClaimChange::Claimed => (
                     "state = 'assigned', message = coalesce(p.message, m.message), \
-                     request = coalesce(p.request, m.request)",
-                    "p.state = 'waiting'",
+                     request = coalesce(p.request, m.request), claimed_at = m.claimed_at",
+                    "p.state IN ('waiting', 'assigned') \
+                     AND (p.claimed_at IS NULL OR p.claimed_at < m.claimed_at)",
                 ),
                 ClaimChange::Released => (
-                    "state = 'waiting', plan = NULL, generation = NULL, job = NULL",
-                    "p.state = 'assigned'",
+                    "state = 'waiting', plan = NULL, generation = NULL, job = NULL, \
+                     claimed_at = m.claimed_at",
+                    // Also a row that was never told of the claim: the claim's own write may
+                    // still come.
+                    "p.state IN ('waiting', 'assigned') \
+                     AND (p.claimed_at IS NULL OR p.claimed_at < m.claimed_at \
+                       OR (p.claimed_at = m.claimed_at AND p.state = 'assigned'))",
                 ),
                 ClaimChange::DeadLettered => (
                     "state = 'failed', cause = 'permanent'",
-                    "p.state IN ('waiting', 'assigned', 'submitted')",
+                    "p.state IN ('waiting', 'assigned', 'submitted') \
+                     AND (p.claimed_at IS NULL OR p.claimed_at <= m.claimed_at)",
                 ),
                 ClaimChange::DeadlineRetry => (
                     "timeout_secs = m.timeout_secs",
@@ -766,7 +790,7 @@ impl PageTable {
             let sql = format!(
                 "UPDATE usnm_pages.pages p SET changed_at = now(), {set} \
                  FROM jsonb_to_recordset($1) AS m(page text, request text, at timestamptz, \
-                   message text, timeout_secs integer) \
+                   message text, timeout_secs integer, claimed_at timestamptz) \
                  WHERE p.page = m.page AND {state} \
                    AND (p.request = m.request OR (p.request IS NULL AND p.message_at = m.at))"
             );
@@ -938,7 +962,6 @@ pub async fn run(
     let mut report = Report::default();
     let mut tracked = Tracked::default();
     let mut group: Vec<LedgerFile> = Vec::new();
-    let mut rows = 0;
     let mut files = futures::stream::iter(
         listed
             .into_iter()
@@ -948,13 +971,9 @@ pub async fn run(
     .buffered(FILE_READS);
     while let Some(file) = files.try_next().await? {
         if !applied.contains(file.path()) {
-            if !group.is_empty()
-                && (rows + file.rows().len() > GROUP_ROWS || group.len() >= GROUP_FILES)
-            {
+            if full(&group, &file) {
                 flush(table, &mut group, &mut report.loaded, &mut tracked, check).await?;
-                rows = 0;
             }
-            rows += file.rows().len();
             group.push(file);
         } else {
             tracked.merge(file);
@@ -1000,9 +1019,13 @@ async fn look_again(
         new.sort_by(|a, b| a.order().cmp(&b.order()));
         let mut files = Vec::new();
         for listed in new {
-            files.push(ledger::read_file(curated, listed, cache).await?);
+            let file = ledger::read_file(curated, listed, cache).await?;
+            // Those the table has are left out by `apply_files`, and merged here all the same.
+            if full(&files, &file) {
+                flush(table, &mut files, loaded, tracked, true).await?;
+            }
+            files.push(file);
         }
-        // Those the table has are left out by `apply_files`, and merged here all the same.
         flush(table, &mut files, loaded, tracked, true).await?;
         let mut left = Vec::new();
         for pages in differing.chunks(20_000) {
@@ -1021,6 +1044,12 @@ async fn look_again(
     Ok(())
 }
 
+/// Whether a group must be applied before `next` joins it.
+fn full(group: &[LedgerFile], next: &LedgerFile) -> bool {
+    let rows: usize = group.iter().map(|f| f.rows().len()).sum();
+    !group.is_empty() && (rows + next.rows().len() > GROUP_ROWS || group.len() >= GROUP_FILES)
+}
+
 async fn flush(
     table: &mut PageTable,
     group: &mut Vec<LedgerFile>,
@@ -1037,7 +1066,10 @@ async fn flush(
     total.changed += n.changed;
     total.older += n.older;
     total.no_request += n.no_request;
-    for path in n.samples {
+    for path in n.names {
+        // Every one: the report names only a few, and with the steps writing to both, each is a
+        // write that no step made.
+        tracing::info!(file = path, "applied a ledger file");
         if total.samples.len() < SAMPLES {
             total.samples.push(path);
         }
@@ -1586,10 +1618,11 @@ mod tests {
         assert_eq!((again.files, again.changed), (0, 0));
 
         // The claim steps, over their own role. Each change repeated does nothing.
-        let asked = |page: &str| {
+        let claim = |page: &str, secs: i64| {
             let message = queued(page, 10).message_with_score(Some(0.5)).unwrap();
-            Asked::of(&message.encode()).unwrap()
+            Asked::claimed(&message.encode(), &at(secs).to_rfc3339()).unwrap()
         };
+        let asked = |page: &str| claim(page, 20);
         assert_eq!(table.store_sent(&[asked(e)]).await.unwrap(), 1);
         assert_eq!(table.store_sent(&[asked(e)]).await.unwrap(), 0);
         let deadline = Asked::deadline(e, &asked(e).request, 900);
@@ -1597,9 +1630,19 @@ mod tests {
             // `d` is done: a claim, release or dead letter that comes late leaves it alone.
             (Claimed, vec![asked(d), asked(e), asked(f)], 2),
             (Released, vec![asked(d), asked(e)], 1),
-            (Claimed, vec![asked(e)], 1),
+            // The released claim's own write, late, does not take the page back.
+            (Claimed, vec![asked(e)], 0),
+            // Claimed again, and once more before the release in between arrives.
+            (Claimed, vec![claim(e, 21)], 1),
+            (Claimed, vec![claim(e, 22)], 1),
+            (Released, vec![claim(e, 21)], 0),
+            (DeadLettered, vec![claim(e, 21)], 0),
+            // Its release arrives before its claim.
+            (Released, vec![claim(e, 23)], 1),
+            (Claimed, vec![claim(e, 23)], 0),
+            (Claimed, vec![claim(e, 24)], 1),
             (DeadlineRetry, vec![deadline], 1),
-            (DeadLettered, vec![asked(d), asked(e)], 1),
+            (DeadLettered, vec![asked(d), claim(e, 24)], 1),
         ] {
             let change = [(change, asked)];
             assert_eq!(claims.claim_changes(&change).await.unwrap(), changed);
@@ -1607,7 +1650,8 @@ mod tests {
         }
         // Another request of the page is not this one.
         let other = queued(f, 9).message_with_score(None).unwrap().encode();
-        let other = [(Released, vec![Asked::of(&other).unwrap()])];
+        let other = Asked::claimed(&other, &at(30).to_rfc3339()).unwrap();
+        let other = [(Released, vec![other])];
         assert_eq!(claims.claim_changes(&other).await.unwrap(), 0);
         let rows = table.rows_of(&[e.into(), f.into()]).await.unwrap();
         assert_eq!(
@@ -1635,7 +1679,7 @@ mod tests {
         mirror
             .ledger_file(&new_file(store, "000012Z-e").await)
             .await;
-        let late = [(Released, vec![asked(e), asked(f)])];
+        let late = [(Released, vec![claim(e, 30), claim(f, 30)])];
         assert_eq!(claims.claim_changes(&late).await.unwrap(), 0);
         let (loaded, check) = clean(store, table).await;
         assert_eq!((loaded.files, check.explained.len()), (0, 0));

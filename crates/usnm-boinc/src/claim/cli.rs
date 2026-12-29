@@ -2,6 +2,7 @@
 //! this module's functions. `main.rs` only names the group.
 use anyhow::Context;
 use clap::Subcommand;
+use futures::StreamExt;
 use std::{path::PathBuf, sync::Arc};
 use usnm_ocr_local::page_mirror;
 use usnm_ocr_local::page_table::{Asked, ClaimChange};
@@ -264,12 +265,14 @@ pub enum ClaimCommands {
 
 /// The longest a step waits to read again, for the page table, the claims it ended.
 const CLAIM_FILES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How many of them it reads at once.
+const CLAIM_FILE_READS: usize = 16;
 
 /// What a claim command changed, for the page table.
 #[derive(Default)]
 struct Touched {
-    /// The texts of the messages it claimed.
-    claimed: Vec<String>,
+    /// The text and `claimed_at` of the messages it claimed.
+    claimed: Vec<(String, String)>,
     /// The pages whose claims it tried to end; the claim file says how each one ended.
     ended: Vec<String>,
     deadline: Option<Asked>,
@@ -285,32 +288,53 @@ fn ended_as(ended: Option<&str>) -> Option<ClaimChange> {
     }
 }
 
-/// The table changes for what a command did, from the claim files it left.
+/// How the claim file of a page says its claim ended.
+async fn ended(
+    handoff: &dyn usnm_store::ObjectStore,
+    doc_id: &str,
+) -> Option<(ClaimChange, Asked)> {
+    match super::load(handoff, doc_id).await {
+        Ok(claim) => {
+            let claim = claim?;
+            let change = ended_as(claim.ended.as_deref())?;
+            Some((change, Asked::claimed(&claim.text, &claim.claimed_at)?))
+        }
+        Err(e) => {
+            eprintln!("page table: the claim for {doc_id} can't be read: {e:#}");
+            None
+        }
+    }
+}
+
+/// The table changes for what a command did, from the claim files it left. Files not read
+/// within `wait` are left out.
 async fn table_changes(
     handoff: Option<&dyn usnm_store::ObjectStore>,
     touched: Touched,
+    wait: std::time::Duration,
 ) -> Vec<(ClaimChange, Vec<Asked>)> {
-    let claimed = touched.claimed.iter().filter_map(|t| Asked::of(t));
+    let claimed = touched
+        .claimed
+        .iter()
+        .filter_map(|(text, at)| Asked::claimed(text, at));
     let mut changes = vec![(ClaimChange::Claimed, claimed.collect::<Vec<_>>())];
     let (mut released, mut dead) = (Vec::new(), Vec::new());
     if let Some(handoff) = handoff {
-        for doc_id in &touched.ended {
-            let claim = match super::load(handoff, doc_id).await {
-                Ok(Some(claim)) => claim,
-                Ok(None) => continue,
-                Err(e) => {
-                    eprintln!("page table: the claim for {doc_id} can't be read: {e:#}");
-                    continue;
-                }
-            };
-            let Some(asked) = Asked::of(&claim.text) else {
-                continue;
-            };
-            match ended_as(claim.ended.as_deref()) {
-                Some(ClaimChange::Released) => released.push(asked),
-                Some(ClaimChange::DeadLettered) => dead.push(asked),
-                _ => {}
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut unread = touched.ended.len();
+        let mut reads = futures::stream::iter(&touched.ended)
+            .map(|doc_id| ended(handoff, doc_id))
+            .buffer_unordered(CLAIM_FILE_READS);
+        while let Ok(Some(read)) = tokio::time::timeout_at(deadline, reads.next()).await {
+            unread -= 1;
+            match read {
+                Some((ClaimChange::Released, asked)) => released.push(asked),
+                Some((_, asked)) => dead.push(asked),
+                None => {}
             }
+        }
+        if unread > 0 {
+            eprintln!("page table: {unread} claim files took too long and are left out");
         }
     }
     changes.push((ClaimChange::Released, released));
@@ -346,11 +370,8 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
     let result = run_command(command, &mut touched).await;
     if let Some(table) = table {
         let handoff = handoff_url.and_then(|url| usnm_store::open(&url).ok());
-        let reading = table_changes(handoff.as_deref(), touched);
-        match tokio::time::timeout(CLAIM_FILES_WAIT, reading).await {
-            Ok(changes) => page_mirror::claims(table, &changes).await,
-            Err(_) => eprintln!("page table: the claim files took too long; nothing written"),
-        }
+        let changes = table_changes(handoff.as_deref(), touched, CLAIM_FILES_WAIT).await;
+        page_mirror::claims(table, &changes).await;
     }
     result
 }
@@ -451,9 +472,12 @@ async fn run_command(command: ClaimCommands, touched: &mut Touched) -> anyhow::R
             }
             .await;
             let unlocked = lock.release(&state).await;
-            touched
-                .claimed
-                .extend(report.claims.iter().map(|c| c.text.clone()));
+            touched.claimed.extend(
+                report
+                    .claims
+                    .iter()
+                    .map(|c| (c.text.clone(), c.claimed_at.clone())),
+            );
             let mut claims = Vec::new();
             for claim in &report.claims {
                 let m = claim.message()?;
@@ -916,7 +940,7 @@ async fn failed_record(
 mod tests {
     use super::{
         parse_renew_claim, parse_reread, parse_retire_claim, run, table_changes, Asked,
-        ClaimChange, ClaimCommands, Touched, PULL_LOCK_WAIT,
+        ClaimChange, ClaimCommands, Touched, CLAIM_FILES_WAIT, PULL_LOCK_WAIT,
     };
     use std::sync::Arc;
     use usnm_state::{docs::FileDocs, state::State};
@@ -1019,22 +1043,30 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let asked = |n| Asked::of(&text(n)).unwrap();
+        let claimed_at = "2026-12-29T00:00:00Z";
+        let asked = |n| Asked::claimed(&text(n), claimed_at).unwrap();
         let touched = Touched {
-            claimed: vec![text(9), "not a message".into()],
+            claimed: [text(9), "not a message".into()]
+                .map(|text| (text, claimed_at.into()))
+                .into(),
             // The last one has no claim file.
             ended: (1..=7).map(doc).collect(),
             deadline: None,
         };
+        let mut changes = table_changes(Some(handoff.as_ref()), touched, CLAIM_FILES_WAIT).await;
+        // The files are read at once, so they come in any order.
+        changes[2].1.sort_by_key(|a| *a != asked(2));
         assert_eq!(
-            table_changes(Some(handoff.as_ref()), touched).await,
+            changes,
             [
                 (ClaimChange::Claimed, vec![asked(9)]),
                 (ClaimChange::Released, vec![asked(1)]),
                 (ClaimChange::DeadLettered, vec![asked(2), asked(3)]),
             ]
         );
-        assert!(table_changes(None, Touched::default()).await.is_empty());
+        assert!(table_changes(None, Touched::default(), CLAIM_FILES_WAIT)
+            .await
+            .is_empty());
     }
 
     #[test]

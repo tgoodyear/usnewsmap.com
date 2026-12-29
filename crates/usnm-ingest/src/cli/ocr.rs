@@ -278,7 +278,7 @@ pub(crate) struct OcrPrefetchManifestArgs {
 pub(crate) struct OcrSyncArgs {
     /// The exchange account's queue endpoint (`OCR_QUEUE_ENDPOINT`).
     #[arg(long, env = "USNM_OCR_QUEUE_URL")]
-    queue_url: Option<String>,
+    pub(crate) queue_url: Option<String>,
     /// The exchange account's `ocr-out` container: a Blob container URL or a directory.
     #[arg(long, env = "USNM_OCR_OUT_URL")]
     out_url: Option<String>,
@@ -338,7 +338,7 @@ pub(crate) struct OcrSyncArgs {
 #[derive(Args)]
 pub(crate) struct OcrSeedArgs {
     #[arg(long, env = "USNM_OCR_QUEUE_URL")]
-    queue_url: String,
+    pub(crate) queue_url: String,
     /// The exchange account's `ocr-out`, for `--seed-source fetched` and the
     /// scan gate: only pages on its newest fetched list are sent, the rest
     /// wait under `ocr-local/awaiting/`. Unset: every page waits.
@@ -395,7 +395,7 @@ pub(crate) struct OcrReadingsImportArgs {
 #[derive(Args)]
 pub(crate) struct OcrEnqueueArgs {
     #[arg(long, env = "USNM_OCR_QUEUE_URL")]
-    queue_url: String,
+    pub(crate) queue_url: String,
     /// Page doc_ids, comma separated (`sn83045462_1890-05-03_ed-1_seq-7`).
     #[arg(long, value_delimiter = ',', required = true)]
     pages: Vec<String>,
@@ -496,7 +496,7 @@ pub(crate) async fn ocr_withdraw_command(
 #[derive(Args)]
 pub(crate) struct OcrRequeueArgs {
     #[arg(long, env = "USNM_OCR_QUEUE_URL")]
-    queue_url: String,
+    pub(crate) queue_url: String,
     /// `dequeue_count`, `invalid`, `permanent` or `unroutable`.
     #[arg(long)]
     cause: String,

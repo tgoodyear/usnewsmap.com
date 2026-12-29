@@ -45,7 +45,7 @@ END $$;
 -- The claim steps change who holds a page, and nothing that the ledger decides.
 SET LOCAL ROLE boinc_claim;
 UPDATE usnm_pages.pages SET state = 'assigned', message = 'm', request = repeat('b', 64),
-  timeout_secs = 60, changed_at = now() WHERE state = 'waiting';
+  timeout_secs = 60, claimed_at = now(), changed_at = now() WHERE state = 'waiting';
 UPDATE usnm_pages.pages SET state = 'waiting', plan = NULL, generation = NULL, job = NULL
   WHERE state = 'assigned';
 UPDATE usnm_pages.pages SET state = 'failed', cause = 'permanent' WHERE state = 'waiting';

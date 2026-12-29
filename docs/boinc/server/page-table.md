@@ -41,12 +41,12 @@ With `USNM_PAGE_TABLE_WRITE=1`, each step changes today's records first and the 
 | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | `ocr-seed`, `ocr-enqueue`, `ocr-requeue`, `ocr-withdraw`, `ocr-sync` | The rows of each ledger file it creates, with the file's name in `ledger_applied`, in one transaction |
 | `ocr-seed`, `ocr-enqueue`, `ocr-requeue`                             | The messages it is about to send                                                                      |
-| `claim pull`                                                         | `waiting` to `assigned`                                                                               |
-| `claim release`                                                      | `assigned` to `waiting`                                                                               |
+| `claim pull`                                                         | To `assigned`, with the time of the claim                                                             |
+| `claim release`                                                      | To `waiting`                                                                                          |
 | `claim dead-letter`                                                  | An open row to `failed`, with cause `permanent`. The outcome comes from the ledger                    |
 | `claim deadline-retry`                                               | `timeout_secs`. The claim is still held, so the state stays                                           |
 
-A claim step changes a row only if it is still in the state the change starts from and still asks for the same message. So a repeated or late write does nothing.
+A claim step changes a row only if it is still open and still asks for the same message. A released message can be claimed again, so the row also keeps the time of the latest claim it was told of, and a write about an older claim does nothing. A repeated write does nothing either.
 
 A failed write never fails its step. A ledger file may hold a step for 10 seconds, and a claim step for 5, plus up to 5 to read back the claims it ended. After a failure an ingest command leaves the table alone for five minutes, so a table that is down costs it that wait once every five minutes. Each failure is logged as a warning that starts with `page table:`.
 
@@ -56,7 +56,7 @@ The BOINC steps that write a few ledger rows themselves (cohort reservations, co
 
 To turn it on, in this order:
 
-1. Run the current [`pages.sql`](../../../scripts/onprem/queue/pages.sql) again as the database's owner. It lets the role `boinc_claim` change who holds a page.
+1. Run the current [`pages.sql`](../../../scripts/onprem/queue/pages.sql) again as the database's owner. It adds the column `claimed_at` and lets the role `boinc_claim` change who holds a page.
 2. Install the `usnm-ingest` build, and run `usnm-ingest page-table --check` with it.
 3. Install the hand-off image and `onprem-step.sh`. An `onprem-step.sh` older than the setting refuses a `handoff.env` that has it.
 4. Add `USNM_PAGE_TABLE_WRITE=1` to the ingest settings: `ingest-env.sh --page-table`, or the line by hand. Only where the steps write the production ledger: rows of any other ledger make the daily run fail.
@@ -86,7 +86,7 @@ To turn it off, remove both lines. The table is then a shadow filled by the dail
 | `changed_during_check`   | The page no longer differed when it was compared again                                           |
 | `dead_letter_on_its_way` | The claim step dead-lettered the page in the last 24 hours, and `ocr-sync` has not read that yet |
 
-**The comparison can't see a write that a step missed**, because the run applies the ledger's missing files before it compares. Read `loaded` for that: `files` is how many files no step had applied, and `samples` names the first five. With the setting on, expect only the files of the BOINC steps named above. The claims are not compared with anything.
+**The comparison can't see a write that a step missed**, because the run applies the ledger's missing files before it compares. Read `loaded` for that: `files` is how many files no step had applied, and `samples` names the first five. The run's log names every one (`applied a ledger file`). With the setting on, expect only the files of the BOINC steps named above. The claims are not compared with anything.
 
 Before anything reads the table to make a decision, it must go seven days with no unexplained difference and no unexpected file. This lists the last days' checks:
 
