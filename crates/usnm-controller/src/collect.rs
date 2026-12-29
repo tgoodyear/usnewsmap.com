@@ -272,6 +272,8 @@ impl<'a, R: Runner> Worker<'a, R> {
             }),
             false => None,
         };
+        // Read or not, the list is part of the look that the next one waits for.
+        self.reading.set(from.elapsed());
         let mut jobs = view.to_collect(&journals, trust.as_ref())?;
         if jobs.is_empty() {
             return Ok(Hold::Nothing("nothing_finished"));
@@ -413,6 +415,8 @@ mod tests {
         /// The hand-off store's trust list, or why it can't be read.
         trust: Option<Result<Value, String>>,
         trust_reads: Cell<usize>,
+        /// How long a read of the list takes.
+        trust_takes: Duration,
         /// Jobs whose results do not arrive.
         lost: BTreeSet<usize>,
         /// The trust list does not go up after these jobs' results. What the step says instead.
@@ -464,6 +468,7 @@ mod tests {
                 }
                 "read-object" if vars["OBJECT"] == crate::trusted::OBJECT => {
                     self.trust_reads.set(self.trust_reads.get() + 1);
+                    std::thread::sleep(self.trust_takes);
                     self.trust.clone().unwrap_or(Ok(Value::Null))
                 }
                 "read-object" => {
@@ -682,6 +687,23 @@ mod tests {
         let reads = bench.fake.trust_reads.get();
         assert_eq!(bench.worker().hold().await.unwrap(), nothing);
         assert_eq!(bench.fake.trust_reads.get(), reads);
+    }
+
+    #[tokio::test]
+    async fn a_slow_trust_list_delays_the_next_look_read_or_not() {
+        let mut bench = Bench::new([1]);
+        let waits = "host 41 has no gold report for i with CER <= 0.05 in scope eng/eng";
+        bench.fake.kept = [(1, waits.to_owned())].into();
+        bench.fake.trust_takes = Duration::from_millis(300);
+        for answer in [Err("no route".to_owned()), Ok(Value::Null)] {
+            bench.fake.trust = Some(answer);
+            let worker = bench.worker();
+            let looked = worker.hold().await.unwrap();
+            assert_eq!(looked, Hold::Nothing("nothing_finished"));
+            let rest = worker.wait(Some(looked), Duration::ZERO);
+            assert!(rest >= bench.fake.trust_takes * REST);
+        }
+        assert_eq!(bench.fake.trust_reads.get(), 2);
     }
 
     #[tokio::test]
