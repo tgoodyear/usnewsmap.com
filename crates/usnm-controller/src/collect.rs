@@ -19,7 +19,7 @@ use anyhow::Context;
 use crate::config::{Collect, Plan};
 use crate::host::{Host, Runner, RENEW};
 use crate::live::{read_handover, tick_lock, Kept, BETWEEN, LOOK, TICK_LOCK_WAIT};
-use crate::rules::{Claims, Entry, State, View, STEP_IDS};
+use crate::rules::{Claims, Entry, Journal, State, View, STEP_IDS};
 use crate::settings::Settings;
 
 /// A hold begins no further group after this, unless it has done none: a slow reading does not
@@ -260,7 +260,19 @@ impl<'a, R: Runner> Worker<'a, R> {
             inventory: &inventory,
             state: &own,
         };
-        let mut jobs = view.to_collect(&journals)?;
+        // Without the list, the results that need it wait for the next hold, and the others do not.
+        let trust = match journals.values().any(Journal::waits_for_gold) {
+            true => host.trust_list().await.unwrap_or_else(|error| {
+                tracing::warn!(
+                    plan = self.plan.plan,
+                    error = format!("{error:#}"),
+                    "no trust list: results kept for a gold report are left"
+                );
+                None
+            }),
+            false => None,
+        };
+        let mut jobs = view.to_collect(&journals, trust.as_ref())?;
         if jobs.is_empty() {
             return Ok(Hold::Nothing("nothing_finished"));
         }
@@ -396,6 +408,11 @@ mod tests {
         journals: RefCell<BTreeMap<usize, (&'static str, &'static str)>>,
         /// Jobs whose collection fails.
         bad: BTreeSet<usize>,
+        /// Why jobs are kept unpublished.
+        kept: BTreeMap<usize, String>,
+        /// The hand-off store's trust list, or why it can't be read.
+        trust: Option<Result<Value, String>>,
+        trust_reads: Cell<usize>,
         /// Jobs whose results do not arrive.
         lost: BTreeSet<usize>,
         /// The trust list does not go up after these jobs' results. What the step says instead.
@@ -445,6 +462,10 @@ mod tests {
                     *self.nonce.borrow_mut() = vars["BATCH_NONCE"].into();
                     Ok(json!(""))
                 }
+                "read-object" if vars["OBJECT"] == crate::trusted::OBJECT => {
+                    self.trust_reads.set(self.trust_reads.get() + 1);
+                    self.trust.clone().unwrap_or(Ok(Value::Null))
+                }
                 "read-object" => {
                     let all: Vec<String> = self.journals.borrow().keys().map(|n| id(*n)).collect();
                     let stage = |id: &String| {
@@ -465,7 +486,8 @@ mod tests {
                         (
                             format!("dispatch/jobs/{}/record.json", id(*n)),
                             json!({"sha256": "x",
-                                "record": {"plan": plan, "stage": stage, "job": job}}),
+                                "record": {"plan": plan, "stage": stage, "job": job,
+                                    "held": self.kept.get(n)}}),
                         )
                     };
                     let all: serde_json::Map<String, Value> =
@@ -625,6 +647,41 @@ mod tests {
         assert_eq!(worker.hold().await.unwrap(), nothing);
         let all: Vec<usize> = bench.fake.collected().concat();
         assert_eq!(all, (1..=249).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_result_kept_for_a_gold_report_is_collected_once_its_host_has_one() {
+        let mut bench = Bench::new(1..=5);
+        let image = config()["image"].as_str().unwrap().to_owned();
+        let waits = |host: u64| {
+            format!("host {host} has no gold report for {image} with CER <= 0.05 in scope eng/eng")
+        };
+        let hold = "scope eng/eng is held from publication: no calibration".to_owned();
+        bench.fake.kept = [(1, waits(41)), (2, waits(42)), (3, hold)].into();
+        let trust = |hosts: &[u64]| {
+            json!({"v": 1, "max_cer": 0.05, "manifest_sha256": "m", "hosts": {&image: hosts},
+                "scope": {"language": "eng", "profile": "eng", "psm": 3, "dpi": 300}})
+        };
+        // Without a list the other results are collected all the same.
+        bench.fake.trust = Some(Err("no route".into()));
+        assert_eq!(bench.worker().hold().await.unwrap(), done(1, 0, 2, 0));
+        assert_eq!(bench.fake.collected(), [[4, 5]]);
+        let nothing = Hold::Nothing("nothing_finished");
+        for none in [None, Some(Ok(trust(&[7])))] {
+            bench.fake.trust = none;
+            assert_eq!(bench.worker().hold().await.unwrap(), nothing);
+        }
+        bench.fake.trust = Some(Ok(trust(&[7, 42])));
+        assert_eq!(bench.worker().hold().await.unwrap(), done(1, 0, 1, 0));
+        assert_eq!(bench.fake.collected()[1..], [[2]]);
+        // Published, it is not tried again.
+        assert_eq!(bench.worker().hold().await.unwrap(), nothing);
+        // Nothing else waits for a gold report, so the list is not read.
+        let published = (1, ("plan-1", "published"));
+        bench.fake.journals.borrow_mut().extend([published]);
+        let reads = bench.fake.trust_reads.get();
+        assert_eq!(bench.worker().hold().await.unwrap(), nothing);
+        assert_eq!(bench.fake.trust_reads.get(), reads);
     }
 
     #[tokio::test]

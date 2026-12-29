@@ -20,6 +20,7 @@ use serde_json::Value;
 use crate::rules::{self, hex64, stop, Inventory, Journals};
 use crate::settings::Settings;
 use crate::store::Refusal;
+use crate::trusted::{self, TrustList};
 
 /// The lock record's length, and how long before its end no step may start any more.
 const LOCK_TTL: Duration = Duration::from_secs(300);
@@ -605,6 +606,19 @@ impl<'a, R: Runner> Host<'a, R> {
     async fn object(&self, name: &str) -> anyhow::Result<String> {
         self.step("handoff", "read-object", &[("OBJECT", name.into())])
             .await
+    }
+
+    /// The trust list that the collect step uses. None when nothing was handed off yet.
+    pub async fn trust_list(&self) -> anyhow::Result<Option<TrustList>> {
+        let vars = [
+            ("OBJECT", trusted::OBJECT.into()),
+            ("OBJECT_OPTIONAL", "1".into()),
+        ];
+        let text = self.step("handoff", "read-object", &vars).await?;
+        match text.trim() {
+            "null" => Ok(None),
+            list => TrustList::parse(list).map(Some),
+        }
     }
 
     pub async fn inventory(&self) -> anyhow::Result<Inventory> {

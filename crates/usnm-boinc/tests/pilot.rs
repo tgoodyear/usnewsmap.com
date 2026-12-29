@@ -2382,7 +2382,20 @@ async fn untrusted_host_is_held_back_until_it_passes_gold() {
         usnm_boinc::trust::Collected::Held(reason) => reason,
         other => panic!("{other:?}"),
     };
-    assert!(reason.contains("host 42 has no gold report"));
+    // The collect worker reads this text (`waits` in crates/usnm-controller/src/trusted.rs).
+    let image = &usnm_boinc::load(&fx.options.root, &id)
+        .unwrap()
+        .job
+        .engine
+        .image;
+    let rest = reason.strip_prefix(&format!(
+        "host 42 has no gold report for {image} with CER <= "
+    ));
+    let (cer, scope) = rest.unwrap().split_once(" in scope ").unwrap();
+    assert!(
+        cer.parse::<f64>().is_ok() && scope.split('/').count() == 2,
+        "{reason}"
+    );
     let q = quarantine_dir(&fx.options.root, &id);
     assert!(q.join("reason.json").exists() && q.join("result.json").exists());
     let kept = usnm_boinc::load(&fx.options.root, &id).unwrap();
