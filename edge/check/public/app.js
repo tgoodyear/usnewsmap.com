@@ -1138,7 +1138,8 @@ function keepFocus(had) {
 }
 
 // The suggestion box counts too: it takes focus after Neither, so a word left from it with Enter hands focus to the next one.
-function controlFocused() { const a = document.activeElement; return !!a && (a.tagName === "BUTTON" || a.id === "suggest-text"); }
+// So does a drawn box, moved with the arrow keys and then sent with 1.
+function controlFocused() { const a = document.activeElement; return !!a && (a.tagName === "BUTTON" || a.id === "suggest-text" || a.classList.contains("wbox")); }
 
 function showProgress() {
   const n = pending.length;
