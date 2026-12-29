@@ -32,6 +32,10 @@ pub const MIN_SHARE: f64 = 0.4;
 /// The most word pairs [`align`] compares. A dense whole page is about 10,000 words a side.
 pub const MAX_PAIRS: usize = 100_000_000;
 
+/// The most letter comparisons: the letters of the text times the letters of the boxes. A dense
+/// whole page is about 60,000 letters a side.
+pub const MAX_LETTER_PAIRS: usize = 5_000_000_000;
+
 /// A longer word is never matched, which bounds the work on text without spaces.
 pub const MAX_LETTERS: usize = 100;
 
@@ -66,18 +70,25 @@ pub struct Aligned {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("too many words to align")]
+#[error("too much text to align")]
 pub struct TooLarge;
 
+/// The part of a word that is compared. A combining mark counts with the letter before it, so a
+/// word of marks alone, like one of punctuation, comes out empty.
 fn letters(word: &str) -> Vec<char> {
     let nfkc: String = word
         .nfkc()
         .map(|c| if c == 'ſ' { 's' } else { c })
         .collect();
-    nfkc.to_lowercase()
-        .chars()
-        .filter(|&c| c.is_alphanumeric() || is_combining_mark(c))
-        .collect()
+    let mut out = Vec::new();
+    for c in nfkc.to_lowercase().chars() {
+        // Some marks, such as Hebrew points, are also alphabetic.
+        let mark = is_combining_mark(c);
+        if (mark && !out.is_empty()) || (!mark && c.is_alphanumeric()) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The edit distance of `a` and `b`, with `row` as working space.
@@ -141,11 +152,18 @@ pub fn align(text: &str, boxes: &[Source<'_>]) -> Result<Aligned, TooLarge> {
     if words.len().saturating_mul(width) > MAX_PAIRS {
         return Err(TooLarge);
     }
-    // joined[j]: the letters of boxes j and j + 1, when they share a line.
+    // Only words short enough to match cost letter comparisons.
+    let short = |l: &[char]| if l.len() > MAX_LETTERS { 0 } else { l.len() };
+    let text_letters: usize = words.iter().map(|w| short(w)).sum();
+    let box_letters: usize = boxes.iter().map(|(_, l)| short(l)).sum();
+    if text_letters.saturating_mul(box_letters) > MAX_LETTER_PAIRS {
+        return Err(TooLarge);
+    }
+    // joined[j]: the letters of boxes j and j + 1, when they share a line and could match a word.
     let joined: Vec<Cow<'_, [char]>> = boxes
         .windows(2)
         .map(|p| {
-            if p[0].0.line == p[1].0.line {
+            if p[0].0.line == p[1].0.line && p[0].1.len() + p[1].1.len() <= MAX_LETTERS {
                 Cow::Owned([p[0].1.as_slice(), p[1].1.as_slice()].concat())
             } else {
                 Cow::Borrowed(&[][..])
@@ -314,6 +332,13 @@ mod tests {
     }
 
     #[test]
+    fn marks_without_a_letter_are_not_a_word() {
+        let a = align("one \u{301} \u{301} \u{5b8} \u{301} two", &page("one two")).unwrap();
+        assert_eq!((a.total, a.share), (2, 1.0));
+        assert_eq!(placed(&a), [(0, rect(0, 0)), (5, rect(1, 1))]);
+    }
+
+    #[test]
     fn empty_and_oversized_input() {
         assert_eq!(align("", &page(FOX)).unwrap(), Aligned::default());
         let a = align("one two", &[]).unwrap();
@@ -322,5 +347,8 @@ mod tests {
         assert!(align(&long, &page(&long)).unwrap().words.is_empty());
         let many = "a ".repeat(10_001);
         assert_eq!(align(&many, &page(&many)), Err(TooLarge));
+        // Few enough words, but too many letters in them.
+        let wide = format!("{} ", "x".repeat(MAX_LETTERS)).repeat(1_000);
+        assert_eq!(align(&wide, &page(&wide)), Err(TooLarge));
     }
 }
