@@ -72,7 +72,9 @@ At the prices of 23 December 2026, the cheapest Claude setup we would consider c
   Sonnet and Opus the whole page.
 </Bars>
 
-Open models have no fee per page, but they need graphics cards, and the time depends on how they are run. In our early tests, Xiaomi-OCR-0 took about 30 minutes to read a full page one piece at a time, which is how our volunteers' computers run it. A rented card reading many pieces at once got through 676 pieces in 23 seconds. If a page were 12 pieces, that would be about 8,800 pages an hour. Full pages can hold much more text than that, and we have not timed the faster setup on them, so we do not know yet how long the whole collection would take.
+Open models have no fee per page, but they need graphics cards, and the time depends on how they are run. In our early tests, Xiaomi-OCR-0 took about 30 minutes to read a full page one piece at a time, which is how our volunteers' computers run it. Sending many pieces at once is much faster. We rented one graphics card (an RTX 3090) for $0.20 an hour, and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#full-pages-many-crops-at-once-29-december-2026" target="_blank" rel="noreferrer">it read 200 full English pages in about eight minutes</a>, or 1,500 pages an hour. At that rate, one card would take almost two years to read the whole collection, and renting it would cost about $3,200.
+
+So price does not rule out an open model the way it does the frontier models. But that figure covers only the reading. The pages had already been cut into about 49 pieces each, and finding those pieces on 23.8 million pages is a job of its own. The test also measured speed, not accuracy. Xiaomi-OCR-0 made fewer mistakes than Tesseract in most of our accuracy tests and more in one, on German pages. We have not checked it on enough American newspaper pages to trust it with the whole collection.
 
 ### It does not give the same answer twice
 
