@@ -7,6 +7,7 @@
 //! ([`crate::pack::key_hash`]), so only the frame itself, which starts with
 //! the id, tells whether a row is that page's.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,9 +46,23 @@ const RECONNECT_AFTER: Duration = Duration::from_secs(5);
 /// The longest one connection may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+struct Connected {
+    client: Client,
+    /// Set by a lookup it didn't answer in time: the next one connects anew,
+    /// and those still using it go on. A flag, so that a lookup already out
+    /// of time never waits for the session, which another holds to connect.
+    stalled: AtomicBool,
+}
+
+impl Connected {
+    fn usable(&self) -> bool {
+        !self.client.is_closed() && !self.stalled.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 struct Session {
-    client: Option<Arc<Client>>,
+    connected: Option<Arc<Connected>>,
     /// Set while connecting, and left when that fails or is given up.
     retry_at: Option<Instant>,
 }
@@ -77,12 +92,12 @@ impl PgPageTable {
         }
     }
 
-    async fn client(&self) -> anyhow::Result<Arc<Client>> {
+    async fn connected(&self) -> anyhow::Result<Arc<Connected>> {
         let mut session = self.session.lock().await;
-        if let Some(client) = session.client.as_ref().filter(|c| !c.is_closed()) {
-            return Ok(client.clone());
+        if let Some(connected) = session.connected.as_ref().filter(|c| c.usable()) {
+            return Ok(connected.clone());
         }
-        session.client = None;
+        session.connected = None;
         let now = Instant::now();
         if session.retry_at.is_some_and(|at| now < at) {
             anyhow::bail!("the page-text database didn't answer a moment ago");
@@ -107,25 +122,15 @@ impl PgPageTable {
                 tracing::warn!(%error, "page-text database connection closed");
             }
         });
-        let client = Arc::new(client);
+        let connected = Arc::new(Connected {
+            client,
+            stalled: AtomicBool::new(false),
+        });
         *session = Session {
-            client: Some(client.clone()),
+            connected: Some(connected.clone()),
             retry_at: None,
         };
-        Ok(client)
-    }
-
-    /// Leave `client` to the lookups still using it: the next one connects
-    /// anew.
-    async fn discard(&self, client: &Arc<Client>) {
-        let mut session = self.session.lock().await;
-        if session
-            .client
-            .as_ref()
-            .is_some_and(|c| Arc::ptr_eq(c, client))
-        {
-            session.client = None;
-        }
+        Ok(connected)
     }
 }
 
@@ -134,12 +139,12 @@ impl PageTable for PgPageTable {
     async fn places(&self, hashes: &[u64], within: Duration) -> anyhow::Result<Vec<Place>> {
         let deadline = Instant::now() + within;
         let late = || format!("the page-text database didn't answer in {within:?}");
-        let client = timeout_at(deadline, self.client())
+        let connected = timeout_at(deadline, self.connected())
             .await
             .with_context(late)??;
         let keys: Vec<i64> = hashes.iter().map(|h| h.cast_signed()).collect();
         let params: [(&(dyn ToSql + Sync), Type); 1] = [(&keys, Type::INT8_ARRAY)];
-        let rows = client.query_typed(
+        let rows = connected.client.query_typed(
             "SELECT p.doc_hash, k.name, p.frame_offset, p.frame_bytes, p.kind \
              FROM loc_alto.pages p JOIN loc_alto.packs k ON k.id = p.pack_id \
              WHERE p.doc_hash = ANY($1) ORDER BY k.name DESC",
@@ -148,7 +153,7 @@ impl PageTable for PgPageTable {
         let rows = match timeout_at(deadline, rows).await {
             Ok(rows) => rows.context("looking pages up in the page-text database")?,
             Err(e) => {
-                self.discard(&client).await;
+                connected.stalled.store(true, Ordering::Relaxed);
                 return Err(e).with_context(late);
             }
         };
@@ -264,22 +269,40 @@ mod tests {
         assert_eq!(table.places(&[], WITHIN).await.unwrap(), []);
 
         // A connection the server closed is replaced at the next lookup.
-        let old = table.client().await.unwrap();
-        assert!(Arc::ptr_eq(&old, &table.client().await.unwrap()));
+        let old = table.connected().await.unwrap();
+        assert!(Arc::ptr_eq(&old, &table.connected().await.unwrap()));
         let gone = old
+            .client
             .batch_execute("SELECT pg_terminate_backend(pg_backend_pid())")
             .await;
         assert!(gone.is_err());
-        while !old.is_closed() {
+        while !old.client.is_closed() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(table.places(&[page], WITHIN).await.unwrap().len(), 2);
 
-        // Out of time: an error, and the next lookup has a new connection.
-        let before = table.client().await.unwrap();
-        assert!(table.places(&[page], Duration::ZERO).await.is_err());
-        table.discard(&before).await;
-        assert!(!Arc::ptr_eq(&before, &table.client().await.unwrap()));
+        // A connection that stalls: the lookup is an error at its limit,
+        // also while another holds the session as it does to connect, and
+        // the next lookup has a new connection.
+        let stalled = table.connected().await.unwrap();
+        let limit = Duration::from_millis(500);
+        let late = async {
+            let sleep = stalled.client.batch_execute("SELECT pg_sleep(4)");
+            let lookup = async {
+                tokio::time::sleep(limit / 5).await;
+                table.places(&[page], limit).await
+            };
+            let connecting = async {
+                tokio::time::sleep(limit / 2).await;
+                table.session.lock().await
+            };
+            tokio::select! {
+                _ = sleep => panic!("the lookup outlasted the stall"),
+                (late, _held) = async { tokio::join!(lookup, connecting) } => late,
+            }
+        };
+        assert!(late.await.is_err());
+        assert!(!Arc::ptr_eq(&stalled, &table.connected().await.unwrap()));
         assert_eq!(table.places(&[page], WITHIN).await.unwrap().len(), 2);
     }
 }
