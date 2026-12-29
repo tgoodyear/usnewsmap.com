@@ -1140,6 +1140,9 @@ EXPORT_BATCHES = 20
 # (8 Dec 2026), so 300 batches take 18 of its 30 minutes. A 500-page slice comes
 # in up to about 280 batches, and a second step for the last few took 20 s (29 Dec 2026).
 EXPORT_TOGETHER_BATCHES = 300
+# Most characters the lists of one execution of several batches take: the whole command reaches
+# the server as one string, which Linux limits to 128 KiB.
+EXPORT_LIST_CHARS = 100_000
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
@@ -2512,9 +2515,23 @@ class Transport:
             # one that fails (#1055). The cap keeps an execution well inside the job's timeout.
             # With export_together the job first tries one export run for them all (#2387).
             most = EXPORT_TOGETHER_BATCHES if self.export_together else EXPORT_BATCHES
-            groups = [(None, [(batch, page) for batch, group in groups[i:i + most]
-                              for page in group])
-                      for i in range(0, len(groups), most)]
+            jobs_of = {}
+            if isinstance(job_ids, dict):
+                for job, page in job_ids.items():
+                    jobs_of.setdefault(page, []).append(job)
+            together, count, used = [], 0, 0
+            for batch, group in groups:
+                # What the batch adds to the lists below, with a comma an item.
+                more = sum(len(page["page"]) * 2 + len(page["scan"][root:]) + len(batch) + 4
+                           + len(page.get("supersedes") or "") + 1
+                           + sum(len(job) + len(page["page"]) + 2 for job in jobs_of.get(page["page"], ()))
+                           for page in group)
+                if not together or count == most or used + more > EXPORT_LIST_CHARS:
+                    together.append((None, []))
+                    count, used = 0, 0
+                together[-1][1].extend((batch, page) for page in group)
+                count, used = count + 1, used + more
+            groups = together
         else:
             groups = [(batch, [(batch, page) for page in group]) for batch, group in groups]
         job_pages = job_ids if isinstance(job_ids, dict) else None

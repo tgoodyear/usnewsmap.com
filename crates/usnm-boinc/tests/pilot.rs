@@ -7683,6 +7683,12 @@ async fn a_penn_state_page_is_only_a_pinned_whole_page_job() {
     fx.options.column_cut = true;
     let err = fx.try_export().await.unwrap_err();
     assert!(err.to_string().contains("whole pages"), "{err:#}");
+    // Its jobs name no kept scan to read instead of the copy.
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    fx.options.no_page_copy = true;
+    let err = fx.try_export().await.unwrap_err();
+    assert!(err.to_string().contains("page copies"), "{err:#}");
     // A LoC batch still needs its title published.
     let mut fx = Fixture::new("eng").await;
     fx.psu();

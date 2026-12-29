@@ -21,6 +21,9 @@ const UNIT_STEP_IDS: usize = 256;
 pub const WIDE_STEP_IDS: usize = 500;
 /// Base batches in one export: together, or each on its own.
 const EXPORT_TOGETHER_BATCHES: usize = 300;
+/// Most characters the lists of one export of several batches take, as in `batch_scheduler.py`:
+/// the whole command reaches the server as one string, which Linux limits to 128 KiB.
+const EXPORT_LIST_CHARS: usize = 100_000;
 const EXPORT_BATCHES: usize = 20;
 
 /// Of each platform and plan class: the versions published, and those the feeder loads.
@@ -1366,8 +1369,37 @@ pub fn exports(
     for (id, journal) in journals {
         known.entry(journal.page()).or_default().push(id);
     }
-    batches
-        .chunks(most)
+    // What each batch adds to the lists, with a comma an item.
+    let chars = |batch: &[&Ready]| -> usize {
+        batch
+            .iter()
+            .map(|p| {
+                let jobs = known.get(p.page.as_str()).into_iter().flatten();
+                p.page.len()
+                    + p.scan.len()
+                    + p.batch.len()
+                    + 3
+                    + jobs.map(|id| id.len() + p.page.len() + 2).sum::<usize>()
+            })
+            .sum()
+    };
+    let mut groups: Vec<Vec<Vec<&Ready>>> = Vec::new();
+    let mut used = 0;
+    for batch in batches {
+        let more = chars(&batch);
+        match groups.last_mut() {
+            Some(group) if group.len() < most && used + more <= EXPORT_LIST_CHARS => {
+                used += more;
+                group.push(batch);
+            }
+            _ => {
+                used = more;
+                groups.push(vec![batch]);
+            }
+        }
+    }
+    groups
+        .iter()
         .map(|group| {
             let pages: Vec<&Ready> = group.iter().flatten().copied().collect();
             let join = |of: &dyn Fn(&Ready) -> String| {
@@ -2352,6 +2384,38 @@ mod tests {
         let s = settings(&config(), "").unwrap();
         let many: Vec<Ready> = (0..45).map(|n| ready(n, &format!("dlc_b{n}"))).collect();
         assert_eq!(exports(&s, &journals, &many).len(), 3);
+    }
+
+    #[test]
+    fn an_exports_lists_stay_under_the_command_limit() {
+        let settings = settings(&config(), "--export-together").unwrap();
+        let pages: Vec<Ready> = (0..290)
+            .map(|n| Ready {
+                page: page(n),
+                batch: format!("dlc_{n:03}{}", "x".repeat(200)),
+                scan: format!("keep/{}", "y".repeat(200)),
+                counted: true,
+            })
+            .collect();
+        let journals: Journals = (0..290)
+            .map(|n| journal(n, "plan-1", "prepared", json!({})))
+            .collect();
+        let steps = exports(&settings, &journals, &pages);
+        assert_eq!(steps.len(), 2);
+        let mut named = 0;
+        for step in &steps {
+            let lists = [
+                "HANDOFF_PAGES",
+                "HANDOFF_SCANS",
+                "HANDOFF_BATCHES",
+                "HANDOFF_JOBS",
+                "HANDOFF_JOB_PAGES",
+            ];
+            let of = |name: &str| step.iter().find(|(n, _)| *n == name).unwrap().1.as_str();
+            assert!(lists.iter().map(|n| of(n).len()).sum::<usize>() <= EXPORT_LIST_CHARS);
+            named += of("HANDOFF_PAGES").split(',').count();
+        }
+        assert_eq!(named, 290);
     }
 
     #[test]

@@ -7802,7 +7802,7 @@ class BatchedStepsTests(unittest.TestCase):
             t.export(pages[:1], [])
         self.assertEqual(step.call_args.kwargs["HANDOFF_BATCH"], "dlc_bbb")
 
-    def test_export_together_sends_one_run_for_up_to_250_batches(self):
+    def test_export_together_sends_one_run_for_up_to_300_batches(self):
         # #2387: one export run for an execution's batches, so far more batches go in each.
         def page(i):
             return {"page": f"sn1/1890-05-03/ed-1/seq-{i}", "batch": f"dlc_b{i:03d}",
@@ -7818,6 +7818,16 @@ class BatchedStepsTests(unittest.TestCase):
         first, last = (c.kwargs for c in step.call_args_list)
         self.assertEqual((first["EXPORT_TOGETHER"], first["HANDOFF_CLAIMS"]), ("1", "1"))
         self.assertEqual((last["EXPORT_TOGETHER"], last["HANDOFF_BATCHES"]), ("1", many[-1]["batch"]))
+        # Long names and a re-export's job ids split a group before the command gets too long.
+        long = [dict(page(i), batch=f"dlc_b{i:03d}" + "x" * 200) for i in range(290)]
+        with patch.object(t, "step") as step:
+            t.export(long, {f"{i:064x}": p["page"] for i, p in enumerate(long)})
+        self.assertGreater(step.call_count, 1)
+        lists = ("HANDOFF_PAGES", "HANDOFF_SCANS", "HANDOFF_BATCHES", "HANDOFF_JOBS", "HANDOFF_JOB_PAGES")
+        for call in step.call_args_list:
+            self.assertLessEqual(sum(len(call.kwargs[name]) for name in lists), batch.EXPORT_LIST_CHARS)
+        self.assertEqual([p for c in step.call_args_list for p in c.kwargs["HANDOFF_PAGES"].split(",")],
+                         [p["page"] for p in long])
         # A tick whose pages share one batch still goes as HANDOFF_BATCH, with nothing to take together.
         with patch.object(t, "step") as step:
             t.export(many[:1], [])
