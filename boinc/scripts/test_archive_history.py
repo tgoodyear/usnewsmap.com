@@ -1793,6 +1793,10 @@ class HeldTests(DispatchFixture):
         journals = sum(name.endswith("/record.json") for name in self.container.blobs)
         self.assertEqual(picked("--gold-wait-hours", "96", "--gold-wait-journals-under", str(journals)), (2, 0))
         self.assertEqual(picked("--gold-wait-hours", "96", "--gold-wait-journals-under", str(journals + 1)), (0, 2))
+        # A page younger than --min-age-hours stays anyway, and counts towards the limit.
+        for limit, expected in (("1", (1, 0)), ("2", (0, 1))):
+            self.assertEqual(picked("--gold-wait-hours", "96", "--min-age-hours", "60",
+                                    "--gold-wait-pages", limit), expected, limit)
         # Every other reason is for an operator: archived as before.
         for reason in (HELD, "host 42 is held for an engine image", waits + " and more"):
             self.hold(8, reason)

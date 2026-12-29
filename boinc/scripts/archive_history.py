@@ -934,8 +934,8 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     a job that failed for good and was dead-lettered, at least failed_min_age_hours ago
     (#2725, failed_for_good, with `retries` from list_retries). With gold_wait_hours, a held
     page whose host only lacked a gold report stays for that long, where it can still be
-    published without a restore: at most the gold_wait_pages newest of them, so a host that
-    never gets a report can't fill the hand-off. A page that a checked plan has claimed or selected
+    published without a restore: at most the gold_wait_pages newest of them, those younger than
+    min_age_hours included, so a host that never gets a report can't fill the hand-off. A page that a checked plan has claimed or selected
     (`others`, from --check-state-dir) stays, whichever plan's journals it has: once they are
     gone, that plan would export it again under the same deterministic job id, whose workunit
     row still exists, and every tick would refuse with an SQL/journal mismatch (#1713). A page
@@ -952,7 +952,7 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     by_page = {}
     for record in records:
         by_page.setdefault((record["plan"], record["job"]["message"]["page"]), []).append(record)
-    skipped, candidates, waiting = {}, [], []
+    skipped, candidates, waiting, too_recent = {}, [], [], 0
 
     def skip(reason):
         skipped[reason] = skipped.get(reason, 0) + 1
@@ -988,10 +988,12 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
         if failed and (reason := failed_for_good(state, page, chain, requested, retries)):
             skip(reason)
             continue
+        for_gold = held and WAITS_FOR_GOLD.fullmatch(str(current["held"])) is not None
         blob = blobs[f"dispatch/jobs/{current['job']['id']}/record.json"]
         published_at = modified_at(blob)
         if published_at is None or now - published_at < (failed_min_age_hours if failed else min_age_hours) * 3600:
             skip("held_too_recently" if held else "failed_too_recently" if failed else "published_too_recently")
+            too_recent += for_gold  # Stays anyway, and takes its place in gold_wait_pages.
             continue
         if page in passed:
             # In an ownership conflict this plan's tick passes over (#1685): left for reconcile.
@@ -1015,8 +1017,7 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
         elif page in claims or page in selected or page in configured:
             skip("allocated_to_current_plan")
             continue
-        waits = (held and now - published_at < gold_wait_hours * 3600
-                 and WAITS_FOR_GOLD.fullmatch(str(current["held"])) is not None)
+        waits = for_gold and now - published_at < gold_wait_hours * 3600
         (waiting if waits else candidates).append({
             "plan": plan, "page": page, "published_at": int(published_at),
             "stamp": str(current.get("stamp", "")), "jobs": [record["job"]["id"] for record in chain],
@@ -1027,9 +1028,10 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
         return page["published_at"], page["stamp"], page["plan"], page["page"]
 
     waiting.sort(key=age, reverse=True)
-    candidates.extend(waiting[gold_wait_pages:])
-    if waiting[:gold_wait_pages]:
-        skipped["held_for_a_gold_report"] = len(waiting[:gold_wait_pages])
+    room = max(0, gold_wait_pages - too_recent)
+    candidates.extend(waiting[room:])
+    if waiting[:room]:
+        skipped["held_for_a_gold_report"] = len(waiting[:room])
     candidates.sort(key=age)
     chosen = candidates[:pages]
     summary = {"eligible": len(candidates), "skipped": dict(sorted(skipped.items())),
