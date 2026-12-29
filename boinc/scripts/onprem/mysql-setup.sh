@@ -6,6 +6,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 B=/srv/usnm-boinc; TLS=$B/mysql-tls; DATA=$B/mysql-data; SEC=/etc/usnm-boinc/secrets; NAME=usnm-boinc-mysql
 IMG=docker.io/library/mysql:8.4
+POOL_GIB=6 # InnoDB buffer pool
 mkdir -p "$TLS" "$DATA" "$SEC" /etc/usnm-boinc/mysql.conf.d; chmod 700 "$SEC"
 
 # Key Vault through the Arc identity.
@@ -44,7 +45,7 @@ ssl_ca   = /tls/ca.pem
 ssl_cert = /tls/server-cert.pem
 ssl_key  = /tls/server-key.pem
 tls_version = TLSv1.2,TLSv1.3
-innodb_buffer_pool_size = 1G
+innodb_buffer_pool_size = ${POOL_GIB}G
 max_connections = 200
 skip_name_resolve = ON
 bind_address = 127.0.0.1
@@ -84,6 +85,8 @@ cnf=$(mktemp /dev/shm/my.XXXXXX); trap 'rm -f "$cnf"' EXIT
 printf '[client]\nuser=root\npassword=%s\nhost=127.0.0.1\nssl-mode=VERIFY_IDENTITY\nssl-ca=%s\n' "$(cat $SEC/db-root)" "$TLS/ca.pem" > "$cnf"
 podman run -i --rm --network host --add-host $NAME:127.0.0.1 -v "$cnf:/run/my.cnf:ro" -v "$TLS/ca.pem:$TLS/ca.pem:ro" "docker.io/library/mysql@$DIGEST" \
   mysql --defaults-extra-file=/run/my.cnf --host=$NAME <<SQL
+-- A server that was already running has not read the file above, and is not restarted for it.
+SET GLOBAL innodb_buffer_pool_size = $POOL_GIB * 1024 * 1024 * 1024;
 CREATE DATABASE IF NOT EXISTS usnmocr;
 CREATE USER IF NOT EXISTS 'usnmboincadmin'@'%' IDENTIFIED BY '$(cat $SEC/db-admin)';
 ALTER USER 'usnmboincadmin'@'%' IDENTIFIED BY '$(cat $SEC/db-admin)';
