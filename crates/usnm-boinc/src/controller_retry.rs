@@ -549,6 +549,8 @@ pub async fn run_tracked(
     if let Some(saved) = saved {
         let at = DateTime::parse_from_rfc3339(&saved.queued_at)?.with_timezone(&Utc);
         let attempt = parent.queued()?.attempt;
+        // Another run may have reserved its child since the read above. Its intent is then live.
+        tracked.refresh(stores.curated).await?;
         let reserved = tracked
             .ledger
             .queued
@@ -1152,6 +1154,8 @@ async fn run_list(
         };
         match run_tracked(&request, stores, &mut tracked).await {
             Ok(Outcome::Checked) => say(format!("checked {id}")),
+            // Its child was made by an earlier run.
+            Ok(Outcome::Prepared { .. }) if base.dry_run => say(format!("checked {id}")),
             Ok(Outcome::Prepared { child, exported }) => {
                 if !exported {
                     eprintln!("{id}: the child was already in the hand-off; left as it is");
