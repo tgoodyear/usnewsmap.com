@@ -219,6 +219,20 @@ Added on the maintainer's approval, before any reader saw these pages. Study 3's
 
 Local card first, with BOINC work on it paused; a rental only if a reader doesn't fit, within the remaining budget.
 
+## Amendment, 29 December 2026: Study 9, full pages at speed
+
+The plan and its change for a rented card were written and frozen on 29 December 2026, before any of these pages was read. They were copied into this file after the run, on the same day. The SHA-256 of the frozen plan is `816e5b5101c51a160dc022335068eca14b4cd7dee402644a72efe224ac591a82`, and of the change `9d9bef3d2919b10b3c2d59e7e2029dc78503dcc8ecbd5b3f1fc76e3c880a0165`.
+
+**Question.** How many full English newspaper pages an hour does Xiaomi-OCR-0 read when vLLM reads many crops at once? This measures speed and completeness, not accuracy.
+
+**Pages.** 200 English pages from a set of 3,660 that another reader had already divided into blocks. Decades are weighted by the English pages in the live index, up to what the set holds, and within a decade the order is a fixed hash. Pages in frozen tests, on the checking site or in an open study are left out. The crops are all of a page's blocks, including those the other reader found blank, with an 8-pixel margin, in grey, as JPEG at quality 92 and at most 4.2 megapixels. The pages form two halves of 100, by the same hash, and each half is read on its own.
+
+**Setup.** Study 9's: vLLM 0.29.0, the same weights revision, FP16, saturate 0.3.0 with up to 48 crops at once, the region prompt, temperature 0 and at most 2,048 output tokens. There is no kill and resume check and no whole-page mode. Three pages of half A are read again one crop at a time, to give the gain.
+
+**Reported.** Pages an hour for each half and for both, from the first request to the last answer; if the halves differ by more than 10%, the lower one is quoted. Also crops and output tokens a second, crops and characters a page, and start-up time on its own. Completeness: crops with no answer, crops cut off at the token limit, crops empty where the other reader found text, and crops whose last 200 characters hold a unit of 1 to 50 characters at least four times in a row. Pages with unanswered crops are counted, not dropped.
+
+**The change.** The plan was written for the local RTX 2060 SUPER. That card had to wait for memory on its host, so the same job runs first on one rented RTX 3090, on the maintainer's approval, for at most $1 and two hours. The weights are fetched on that host and checked by SHA-256. Its result is reported as an RTX 3090 figure, never as the local card's, along with everything the rental cost. A run on the local card may still follow, and is reported whatever either shows.
+
 ## Budget
 
 Total at most $40, from about $49.89. Study caps: Fraktur $8, LoRA $14, comparison $10, pages per dollar $8. A study that would pass its cap stops and keeps partial results.
