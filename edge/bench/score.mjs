@@ -1,12 +1,14 @@
 // How two readings of the same picture are compared. No reading here is treated as the truth except the settled word of a
 // check line (wordAt).
 
-// Things that differ between readers without anyone being wrong: line breaks, a word split at a line end, the long s.
+// Things that differ between readers without anyone being wrong: line breaks, a word split at a line end, the long s. A hyphen before
+// a small letter is taken for a split word and goes; before a capital or a figure it stays (Mason-Dixon).
 export function normalise(text) {
   return String(text)
     .normalize("NFC")
     .replaceAll("\r", "")
     .replace(/(\p{L})[-­¬⸗]\s*\n\s*(?=\p{Ll})/gu, "$1")
+    .replace(/([\p{L}\p{N}]-)\s*\n\s*(?=[\p{L}\p{N}])/gu, "$1")
     .replaceAll("ſ", "s")
     .replace(/\s+/gu, " ")
     .trim();
@@ -42,13 +44,23 @@ export function compare(a, b) {
   return { d: distance(x, y), m: Math.max(Array.from(x).length, Array.from(y).length) };
 }
 
-// Pairs two lists of boxes one to one, best overlap first. A box is [text, x0, y0, x1, y1, line], corners as fractions of the picture.
+// A box is [text, x0, y0, x1, y1, line], corners as fractions of the picture.
+const area = (r) => (r[3] - r[1]) * (r[4] - r[2]);
+function overlap(p, q) {
+  const w = Math.min(p[3], q[3]) - Math.max(p[1], q[1]), h = Math.min(p[4], q[4]) - Math.max(p[2], q[2]);
+  return w <= 0 || h <= 0 ? 0 : (w * h) / (area(p) + area(q) - w * h);
+}
+// How many ways two boxes of one list could be taken for each other. A normal page has almost none.
+export function piled(items, least = 0.5) {
+  let n = 0;
+  for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) if (overlap(items[i], items[j]) >= least) n++;
+  return n;
+}
+// Pairs two lists of boxes one to one, best overlap first.
 export function pairs(a, b, least = 0.5) {
-  const area = (r) => (r[3] - r[1]) * (r[4] - r[2]), all = [];
+  const all = [];
   a.forEach((p, i) => b.forEach((q, j) => {
-    const w = Math.min(p[3], q[3]) - Math.max(p[1], q[1]), h = Math.min(p[4], q[4]) - Math.max(p[2], q[2]);
-    if (w <= 0 || h <= 0) return;
-    const over = (w * h) / (area(p) + area(q) - w * h);
+    const over = overlap(p, q);
     if (over >= least) all.push([over, i, j]);
   }));
   all.sort((x, y) => y[0] - x[0] || x[1] - y[1] || x[2] - y[2]);
@@ -84,24 +96,28 @@ export function place(a, b) {
 // and joined letters are the same as separate ones.
 const bare = (w) => normalise(w).replace(/[¼-¾⅐-⅟↉ﬀ-ﬆ]/gu, (c) => c.normalize("NFKC")).toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "");
 
-// Does the reading of a line have the settled word near where it is printed? at: the word's middle, 0 to 1 across the line.
-// Looking only near it keeps a common word elsewhere in the line from counting.
+// Does the reading of a line have the settled word near where it is printed? at: the word's middle, 0 to 1 across the picture.
+// A reading has no places, so how far along the text a word comes stands in for it. That is approximate, hence the wide reach. It
+// keeps most of the same common word elsewhere in the line from counting.
+const FRACTION = /^[^\p{L}\p{N}]*(?:\d+[\/⁄]\d+|[¼-¾⅐-⅞])[^\p{L}\p{N}]*$/u;
 export function wordAt(text, word, at, reach = 0.2) {
   const want = bare(word), line = normalise(text);
   if (!want || !line) return false;
-  for (const m of line.matchAll(/\S+/gu)) {
-    if (bare(m[0]) === want && Math.abs((m.index + m[0].length / 2) / line.length - at) <= reach) return true;
-  }
-  return false;
+  const near = (from, to) => bare(line.slice(from, to)) === want && Math.abs((from + to) / 2 / line.length - at) <= reach;
+  const words = [...line.matchAll(/\S+/gu)].map((m) => [m.index, m.index + m[0].length, m[0]]);
+  return words.some(([from, to, w], i) => near(from, to)
+    || (i + 1 < words.length && /\d$/.test(w) && FRACTION.test(words[i + 1][2]) && near(from, words[i + 1][1])));   // 103 1/2 is one word
 }
 
 // Share of letters that agree with a 95% range. Pages are the sample, because regions of one page share its print and damage.
-// s: sums over pages of d, m, d*d, d*m, m*m, and the page count.
+// s: sums over pages of d, m, d*d, d*m, m*m, and the page count. Pages that all give the same share say nothing about the spread, so
+// there is no range then.
 export function share({ pages, d, m, dd, dm, mm }) {
   if (!pages || !m) return null;
   const r = d / m;
   if (pages < 2) return { value: 1 - r, low: null, high: null };
   const v = Math.max(0, dd - 2 * r * dm + r * r * mm) * pages / (pages - 1) / (m * m);
+  if (v < 1e-12) return { value: 1 - r, low: null, high: null };
   const e = 1.96 * Math.sqrt(v);
   return { value: 1 - r, low: Math.max(0, 1 - r - e), high: Math.min(1, 1 - r + e) };
 }

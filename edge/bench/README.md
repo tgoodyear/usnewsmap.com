@@ -11,12 +11,12 @@ People run their own model over pictures cut from historic American newspapers, 
 
 ## What the figures mean
 
-- **Agreement** is 1 minus the edits between two readings divided by the length of the longer one, summed over pictures. Line breaks, runs of spaces, words split at a line end and the long s don't count as differences. Capitals do, and so does a missing space between two words. The range is a 95% range that treats each newspaper page as one draw. Agreement isn't accuracy, because two readers can share a mistake.
+- **Agreement** is 1 minus the edits between two readings divided by the length of the longer one, summed over pictures. Line breaks, runs of spaces, words split at a line end and the long s don't count as differences. A hyphen at a line end is dropped before a small letter and kept before a capital or a figure. Capitals do, and so does a missing space between two words. The range is a 95% range that treats each newspaper page as one draw, and is left out when every page gives the same share. Agreement isn't accuracy, because two readers can share a mistake.
 - **Same places** compares where two readers say the text is. Boxes are paired one to one where they overlap by at least half (intersection over union). The figure is twice the pairs divided by all the boxes in both readings, so a missing box and a made-up box both lower it. It is given for lines, for words when both readers have word boxes, and for words that also have the same text. It is agreement too: no boxes drawn by people are loaded, so there is no position accuracy yet. A model that sends no boxes shows "no positions", not zero.
-- **Settled words** measure accuracy. On check lines, volunteers looked at the print and settled one word. A reading is right if that word appears within a fifth of the line of its place. As on the check site, only letters and digits count: capitals, punctuation, joined letters and the way a fraction is written make no difference. Only sets that have closed are used.
+- **Settled words** measure accuracy. On check lines, volunteers looked at the print and settled one word. A reading is right if that word appears near its place in the line. How far along the text the word comes stands in for its place, so this is approximate: it may be off by up to a fifth of the line. As on the check site, only letters and digits count: capitals, punctuation, joined letters and the way a fraction is written make no difference. Only sets that have closed are used.
 - **Repeat** is the agreement between different accounts' runs of the same model.
 - When several accounts run one model over the same picture, their results are averaged first, so a picture counts once however many people ran it.
-- A figure from fewer than 100 pages is held back. The site then gives only the number of pages.
+- A figure from fewer than 100 pages is held back. The site then gives only the number of pages. Other shares are rounded to a tenth of a percent, and settled words to a whole percent.
 - One of this project's own readers gets a column only when it has read at least 100 of the pages in view.
 - A model is ranked only with settled words from 300 pages, a repeat of 95% or more, and at least three accounts whose own runs each agree with the others' at 95% or more on 100 pages. The one closed English set loaded so far has 63 pages, so no model can be ranked yet.
 
@@ -28,6 +28,7 @@ People run their own model over pictures cut from historic American newspapers, 
 
 - The settled words come from places where Tesseract and the Library of Congress text differ and one of them is right. That favours Tesseract, so it gets no word score. The pages were also picked for damage, so the words are harder than usual.
 - Check lines are single lines and other pictures are blocks of text, so a contributor could tell them apart by shape.
+- Someone who sends many nearly equal runs could still work out something about single pictures from how the shares move. Rounding makes that slower; it doesn't prevent it.
 - Someone can send text a person typed or another model wrote. Three accounts per model and the repeat figure make that harder; they don't rule it out.
 - The pictures come from pages the Library of Congress has already put online, so a model may have seen them in training.
 

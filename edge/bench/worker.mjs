@@ -1,5 +1,5 @@
 // The open reading test (README.md). People bring their own model; this Worker never sees a provider's key.
-import { compare, place, share, wordAt } from "./score.mjs";
+import { compare, piled, place, share, wordAt } from "./score.mjs";
 
 export const INSTRUCTION =
   "Transcribe exactly the printed text in the image. Keep the original spelling, punctuation, line breaks and hyphenation. " +
@@ -110,15 +110,21 @@ export function boxesOf(v) {
     const [x0, y0, x1, y1] = b.slice(1, 5).map((n) => Math.round(Math.min(1, Math.max(0, n)) * 1e5) / 1e5);
     return x1 > x0 && y1 > y0 ? [b[0].replace(/[\u0000-\u001f]/g, " "), x0, y0, x1, y1, v.unit === "word" ? b[5] : i] : bad("right must be past left and bottom past top");
   });
+  // Boxes piled on each other pair up in too many ways to work through.
+  if (piled(items) > 5 * items.length) throw new HttpError(422, "boxes: too many lie on top of each other");
   return { unit: v.unit, source: v.source, items };
 }
 
 const boxText = (boxes) => (boxes?.items ?? []).map((x) => x[0]).join("\n");
 
 // What must never be stored: an e-mail address, or the tool's own instructions in place of the page.
+const plain = (s) => s.toLowerCase().replace(/\s+/g, " ");
+const OURS = [INSTRUCTION, BOX_INSTRUCTION].flatMap((s) => plain(s).split(/(?<=\.) /)).filter((s) => s.length >= 40);
+// Market reports quote prices as 18@20c.doz. or 1.10@1.15.per bu.: figures on both sides, and cents, shillings or pence after them.
+const PRICE = /^[\d.,¼-¾⅐-⅞-]+@\d+(?:[¼-¾⅐-⅞]?(?:c|cts?|s|d)\.|\.\d+[¼-¾⅐-⅞]?(?:c|cts?|s|d)?\.)/iu;
 export function unfit(text) {
-  if (/[\p{L}\p{N}._%+-]{1,64}@[\p{L}\p{N}-]{1,63}(?:\.[\p{L}\p{N}-]{1,63}){0,8}\.\p{L}{2}/u.test(text)) return "the text holds an e-mail address";
-  if (/<\/?(?:system|function_calls|tool_use|antml|invoke)|system-reminder|<\|im_(?:start|end)\|>/i.test(text) || text.includes(INSTRUCTION.slice(0, 50)))
+  if ([...text.matchAll(/[\p{L}\p{N}._%+-]{1,64}@[\p{L}\p{N}-]{1,63}(?:\.[\p{L}\p{N}-]{1,63}){0,8}\.\p{L}{2}/gu)].some((m) => !PRICE.test(m[0]))) return "the text holds an e-mail address";
+  if (/<\/?(?:system|function_calls|tool_use|antml|invoke)|system-reminder|<\|im_(?:start|end)\|>/i.test(text) || OURS.some((s) => plain(text).includes(s)))
     return "the text holds instructions given to the model";
   return null;
 }
@@ -168,12 +174,14 @@ async function signin(request, env) {
   if (env.SIGNIN_LIMIT && !(await env.SIGNIN_LIMIT.limit({ key: request.headers.get("cf-connecting-ip") ?? "local" })).success) throw new HttpError(429, "too many tries, wait a minute");
   const b = await readJson(request);
   const code = await sha256(str(b.invite, "invite code", 100)), name = str(b.name, "name", 60), now = Date.now();
-  // Spending the code is one statement, so two tries at once can't both use it.
-  const inv = await env.DB.prepare("UPDATE invites SET used = ?2 WHERE code_hash = ?1 AND used IS NULL RETURNING account").bind(code, now).first();
-  if (!inv) throw new HttpError(403, "that invite code isn't valid or was already used");
   const token = random(32), hash = await sha256(token);
-  if (inv.account) await env.DB.prepare("UPDATE accounts SET token_hash = ?1 WHERE id = ?2").bind(hash, inv.account).run();
-  else await env.DB.prepare("INSERT INTO accounts (id, name, token_hash, created) VALUES (?1, ?2, ?3, ?4)").bind("a_" + random(8), name, hash, now).run();
+  // One transaction: two tries at once can't both use the code, and a failure leaves it unspent.
+  const [, , spent] = await env.DB.batch([
+    env.DB.prepare("INSERT INTO accounts (id, name, token_hash, created) SELECT ?2, ?3, ?4, ?5 FROM invites WHERE code_hash = ?1 AND used IS NULL AND account IS NULL").bind(code, "a_" + random(8), name, hash, now),
+    env.DB.prepare("UPDATE accounts SET token_hash = ?2 WHERE id = (SELECT account FROM invites WHERE code_hash = ?1 AND used IS NULL)").bind(code, hash),
+    env.DB.prepare("UPDATE invites SET used = ?2 WHERE code_hash = ?1 AND used IS NULL RETURNING code_hash").bind(code, now),
+  ]);
+  if (!spent.results.length) throw new HttpError(403, "that invite code isn't valid or was already used");
   return json({ token });
 }
 
@@ -200,38 +208,44 @@ async function send(request, env, me) {
   return json({ ok: true });   // no score, so nobody tunes to one picture
 }
 
-// Saves a reading, then its comparisons. The first reading of a task by an account and model stays. The comparisons are made from
-// what is stored and each has one place, so readings that arrive together, or a request sent again, still end with every one of them.
+// Saves a reading and its comparisons in one transaction, so there is never one without the other. The first reading of a task by an
+// account and model stays. If another reading of the task arrived since we looked, nothing is saved and we look again.
 async function store(env, task, r) {
   const ok = task.word ? Number(wordAt(r.text, task.word, task.word_at)) : null;
-  await env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at, boxes)
-    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE ?3 = 'own' OR EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND disabled = 0)
-    ON CONFLICT DO NOTHING`).bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, Date.now(), r.boxes ? JSON.stringify(r.boxes) : null).run();
-  const { results: there } = await env.DB.prepare(`SELECT model, account, text, boxes FROM readings
-    WHERE task = ?1 AND (?3 = 'own' OR account = 'own' OR model = ?2)`).bind(task.id, r.model, r.account).all();
-  const mine = there.find((o) => o.model === r.model && o.account === r.account);
-  if (!mine) throw new HttpError(401, "sign in first");   // stopped a moment ago
+  const near = "task = ?1 AND (?3 = 'own' OR account = 'own' OR model = ?2)";
   const put = env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of)
     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3)
     AND EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = CASE ?4 WHEN 'self' THEN ?2 ELSE ?4 END AND account = ?5) ON CONFLICT DO NOTHING`);
-  const sql = [];
-  for (const o of there) {
-    if (o === mine) continue;
-    const { d, m } = compare(mine.text, o.text), p = mine.boxes && o.boxes ? place(JSON.parse(mine.boxes), JSON.parse(o.boxes)) : {};
-    const add = (model, account, against, other) => sql.push(put.bind(task.id, model, account, against, other, d, m, ...["lines", "lines_of", "words", "words_same", "words_of"].map((k) => p[k] ?? null)));
-    if (o.account === "own") add(mine.model, mine.account, o.model, "own");
-    if (mine.account === "own") add(o.model, o.account, mine.model, "own");
-    else if (o.account !== "own") {   // two runs of one model make one row, whichever came first
-      const [a, b] = [mine.account, o.account].sort();
-      add(mine.model, a, "self", b);
+  for (let n = 0; n < 8; n++) {
+    const { results: there } = await env.DB.prepare(`SELECT model, account, text, boxes, at FROM readings WHERE ${near}`).bind(task.id, r.model, r.account).all();
+    const had = there.find((o) => o.model === r.model && o.account === r.account);
+    const mine = had ?? { ...r, boxes: r.boxes ? JSON.stringify(r.boxes) : null };
+    const sql = had ? [] : [env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at, boxes)
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE (?3 = 'own' OR EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND disabled = 0))
+      AND (SELECT COUNT(*) FROM readings WHERE ${near}) = ?11 AND (SELECT COALESCE(SUM(at), 0) FROM readings WHERE ${near}) = ?12 ON CONFLICT DO NOTHING`)
+      .bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, Date.now(), mine.boxes, there.length, there.reduce((a, o) => a + o.at, 0))];
+    for (const o of there) {
+      if (o === mine) continue;
+      const { d, m } = compare(mine.text, o.text), p = mine.boxes && o.boxes ? place(JSON.parse(mine.boxes), JSON.parse(o.boxes)) : {};
+      const add = (model, account, against, other) => sql.push(put.bind(task.id, model, account, against, other, d, m, ...["lines", "lines_of", "words", "words_same", "words_of"].map((k) => p[k] ?? null)));
+      if (o.account === "own") add(mine.model, mine.account, o.model, "own");
+      if (mine.account === "own") add(o.model, o.account, mine.model, "own");
+      else if (o.account !== "own") {   // two runs of one model make one row, whichever came first
+        const [a, b] = [mine.account, o.account].sort();
+        add(mine.model, a, "self", b);
+      }
     }
+    const done = sql.length ? await env.DB.batch(sql) : [];
+    if (had || done[0].meta.changes) return;
+    if (r.account !== "own" && !await env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?1 AND disabled = 0").bind(r.account).first()) throw new HttpError(401, "sign in first");   // stopped a moment ago
   }
-  if (sql.length) await env.DB.batch(sql);
+  throw new HttpError(503, "busy, try again");
 }
 
 // Working the figures out reads every row, so a copy is kept for RESULTS_SECONDS (0 or unset: none).
 const kept = new Map();
 async function recent(env, lang) {
+  if (lang !== null && !kept.has(lang) && !await env.DB.prepare("SELECT 1 FROM tasks WHERE lang = ?1").bind(lang).first()) throw new HttpError(400, "there are no pictures in that language");
   const keep = 1000 * (Number(env.RESULTS_SECONDS) || 0), had = kept.get(lang);
   if (had && Date.now() - had.at < keep) return had.value;
   const value = await results(env, lang);
@@ -239,8 +253,12 @@ async function recent(env, lang) {
   return value;
 }
 
-// A share of too few pages leaves the server only as its page count.
-export const held = (f, least) => (f && f.pages < least ? { pages: f.pages } : f);
+// A share of too few pages leaves the server only as its page count. The others are rounded, so two runs that differ in one picture say
+// little about that picture.
+export const held = (f, least, digits = 3) => {
+  if (!f || f.pages >= least) return f && { ...f, ...Object.fromEntries(["value", "low", "high"].filter((k) => f[k] != null).map((k) => [k, Number(f[k].toFixed(digits))])) };
+  return { pages: f.pages };
+};
 
 export async function results(env, lang) {
   const least = Number(env.SHOW_PAGES) || SHOW_PAGES;
@@ -274,7 +292,7 @@ export async function results(env, lang) {
     // The settled words come from places where Tesseract and the Library of Congress text differ and one of them is right, which
     // favours Tesseract, so it gets no word score.
     const word = w && !/tesseract/i.test(m.name) ? { ...share(w), pages: w.pages, words: w.m } : null;
-    return { ...m, own: !!m.own, agreement: Object.fromEntries(own.filter((o) => o.id !== m.id).map((o) => [o.id, of(o.id)])), repeat: held(repeat, least), word: held(word, least),
+    return { ...m, own: !!m.own, agreement: Object.fromEntries(own.filter((o) => o.id !== m.id).map((o) => [o.id, of(o.id)])), repeat: held(repeat, least), word: held(word, least, 2),
       position: Object.fromEntries(own.filter((o) => o.id !== m.id).map((o) => [o.id, { lines: of(o.id, inLines), words: of(o.id, inWords), same: of(o.id, sameWords) }])),
       ranked: !m.own && ranks(word, repeat, runs.filter((x) => x.model === m.id)) };
   });

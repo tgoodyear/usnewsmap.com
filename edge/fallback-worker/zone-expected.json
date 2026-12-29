@@ -3,6 +3,7 @@
     "phoenix.usnewsmap.com"
   ],
   "custom_domains": {
+    "bench.usnewsmap.com": "usnm-bench",
     "check.usnewsmap.com": "usnm-check",
     "healthcheck.usnewsmap.com": "usnm-fallback",
     "nativeground-preview.usnewsmap.com": "native-ground-preview",

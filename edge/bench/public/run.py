@@ -14,6 +14,25 @@ class Refused(Exception):
     pass
 
 
+class Blocked(Exception):
+    """The provider's content filter turned one picture down."""
+
+
+BLOCKED = re.compile(r"content[_ ](?:filter|policy|management policy)|responsibleaipolicy", re.I)
+
+
+class SameSite(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only within one site: Python would send the key or token along to any other."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if (old.scheme, old.netloc) != (new.scheme, new.netloc):
+            raise SystemExit(f"{old.scheme}://{old.netloc} sends requests on to {new.scheme}://{new.netloc}; stopped so your key doesn't go there")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+OPEN = urllib.request.build_opener(SameSite).open
+
+
 def units(text):
     return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
@@ -36,10 +55,13 @@ def call(url, body=None, headers=None, timeout=300, tries=5):
     for n in range(tries):
         req = urllib.request.Request(url, data=data, headers={"content-type": "application/json", "user-agent": "open-reading-test/1", **(headers or {})})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with OPEN(req, timeout=timeout) as r:
                 return r.read()
         except urllib.error.HTTPError as e:
-            text = e.read().decode(errors="replace")[:300]
+            text = e.read().decode(errors="replace")[:4000]
+            if e.code in (400, 403, 422) and BLOCKED.search(text):
+                raise Blocked(text[:300])
+            text = text[:300]
             if e.code not in (408, 409, 429, 500, 502, 503, 504, 529) or n == tries - 1:
                 raise SystemExit(f"{url.split('?')[0]} answered {e.code}: {text}") if e.code != 422 else Refused(text)
             wait = e.headers.get("retry-after", "")
@@ -97,6 +119,16 @@ def boxed(answer):
     return "\n".join(lines), items, False
 
 
+def settings_json(text):
+    v = json.loads(text)
+    if not isinstance(v, dict):
+        raise ValueError
+    taken = {"model", "messages", "stream"} & set(v)
+    if taken:
+        raise argparse.ArgumentTypeError(f"can't set {', '.join(sorted(taken))}")
+    return v
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--site", required=True)
@@ -109,7 +141,7 @@ def main():
     p.add_argument("--boxes", action="store_true", help="also ask for a box round each line; counts as a different model from a run without it")
     p.add_argument("--max-tokens", type=int, default=4096)
     p.add_argument("--max-tokens-name", default="max_tokens", help="some models want max_completion_tokens")
-    p.add_argument("--extra", type=json.loads, default={}, help='more request settings as JSON, for example \'{"temperature": 0}\'')
+    p.add_argument("--extra", type=settings_json, default={}, help='more request settings as JSON, for example \'{"temperature": 0}\'')
     p.add_argument("--price-in", type=float, help="dollars per million input tokens")
     p.add_argument("--price-out", type=float, help="dollars per million output tokens")
     p.add_argument("--max-cost", type=float, help="stop once another picture could pass this many dollars; needs both prices. "
@@ -145,6 +177,9 @@ def main():
                 text, status, tin, tout = read(a, key, batch["box_instruction" if a.boxes else "instruction"], picture)
             except Refused as e:
                 raise SystemExit(f"{a.endpoint} answered 422: {e}")
+            except Blocked as e:
+                print(f"\nthe provider's filter turned this picture down: {e}", file=sys.stderr)
+                text, status, tin, tout = "", "refused", 0, 0
             blind = priced and (tin is None or tout is None)
             if priced and not blind:
                 spent, dearest = spent + (tin * a.price_in + tout * a.price_out) / 1e6, max(dearest, tin * a.price_in / 1e6)
@@ -155,11 +190,14 @@ def main():
                 text, items, cut = boxed(text)
                 extra = {"boxes": {"unit": "line", "source": "native", "items": items}}
             body = {"model": model, "task": item["task"], "text": text, "status": "cut_off" if cut and status == "ok" else status, "tokens_in": tin, "tokens_out": tout, **extra}
-            try:
-                call(site + "/api/readings", body, auth)
-            except Refused as e:
-                print(f"\nnot accepted: {e}", file=sys.stderr)
-                call(site + "/api/readings", {**body, "text": "", "status": "refused", **({"boxes": {**extra["boxes"], "items": []}} if a.boxes else {})}, auth)
+            # What the site won't take goes in without its boxes, and failing that as an empty reading, so the picture still counts.
+            bare = {**body, "boxes": {**extra["boxes"], "items": []}} if a.boxes else body
+            for attempt in ([body, bare] if a.boxes else [body]) + [{**bare, "text": "", "status": "refused"}]:
+                try:
+                    call(site + "/api/readings", attempt, auth)
+                    break
+                except Refused as e:
+                    print(f"\nnot accepted: {e}", file=sys.stderr)
             done += 1
             if blind and a.max_cost is not None:
                 raise SystemExit(f"\nstopped after {done}: {a.endpoint} doesn't say how many tokens it used, so --max-cost can't be kept")

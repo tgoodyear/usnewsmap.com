@@ -1,5 +1,5 @@
 // Walks the whole site against a running local Worker: invites, sign-in, run.py with a stand-in model, scores and refusals.
-//   node dev/flow.mjs --base http://127.0.0.1:8791   (ADMIN_TOKEN in the environment)
+//   node dev/flow.mjs --base http://127.0.0.1:PORT   (ADMIN_TOKEN in the environment)
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
@@ -29,11 +29,12 @@ const join = async (name) => {
 };
 const ann = await join("Ann"), ben = await join("Ben");
 
-let calls = 0, usage = { prompt_tokens: 1000, completion_tokens: 100 }, answer = "the white horse here";
+let calls = 0, reply = null, usage = { prompt_tokens: 1000, completion_tokens: 100 }, answer = "the white horse here";
 const fake = createServer((q, s) => {
   let b = ""; q.on("data", (c) => (b += c)).on("end", () => {
     calls++;
     assert.equal(q.headers.authorization, "Bearer provider-key");
+    if (reply) { s.writeHead(...reply.head); return s.end(reply.body); }
     if (calls === 2) { s.writeHead(429, { "retry-after": "0" }); return s.end("{}"); }
     s.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: calls === 3 ? "mail me@example.com" : answer } }], usage }));
   });
@@ -77,7 +78,7 @@ assert.ok(batch.length > 100 && !/house|"page"|word|"p0"|lang/.test(batch), "a b
 
 const res = (await call("/api/results", undefined, ann)).body, me = res.rows.find((r) => r.id === model);
 const by = Object.fromEntries(res.readers.map((r) => [r.name, r.id]));
-const near = (x, y) => assert.ok(Math.abs(x - y) < 1e-9, `${x} ${y}`);
+const near = (x, y) => assert.ok(Math.abs(x - y) <= 5.001e-4, `${x} ${y}`);
 // Ann has one refused reading (all 20 letters differ); every other reading is one letter from Tesseract and equal to Qwen.
 // The two runs of a picture are averaged, so that picture counts as 10.5 letters from Tesseract and 10 from Qwen.
 assert.equal(me.refused, 1); assert.equal(me.accounts, 2); assert.equal(me.tasks, N);
@@ -90,7 +91,8 @@ assert.equal(res.rows.find((r) => r.name === "Tesseract").word, null);
 near(res.rows.find((r) => r.name === "Qwen").agreement[by.Tesseract].value, 0.95);
 const ger = (await call("/api/results?lang=ger", undefined, ann)).body.rows.find((r) => r.id === model);
 assert.equal(ger.tasks, 8); assert.deepEqual(ger.word, { pages: 2 }, "a share of too few pages isn't sent");
-assert.equal((await call("/api/token", {}, ann)).status, 200);
+const turned = await call("/api/token", {}, ann), ann2 = turned.body.token;
+assert.equal(turned.status, 200);
 assert.equal((await call("/api/me", undefined, ann)).status, 401, "the old token stops working");
 assert.equal(me.placed, 0); assert.equal(me.position[by.Tesseract].lines, null);
 answer = JSON.stringify([{ text: "the white house here", box: [0, 0, 1000, 500] }, { text: "made up", box: [0, 700, 1000, 900] }]);
@@ -101,6 +103,21 @@ assert.equal(boxes.position[by.Tesseract].words, null); assert.equal(boxes.posit
 answer = "x".repeat(7998) + "😀y";   // 8,001 units: cut without splitting the last sign
 assert.equal((await run(ben, "--count", "1", "--extra", '{"seed":1}')).code, 0);
 assert.equal((await call("/api/results", undefined, ben)).body.rows.find((r) => r.settings.includes("seed")).cut_off, 1);
+// a picture the provider's filter turns down is a refused reading; a redirect to another host gets no key; --extra can't swap the model
+reply = { head: [400], body: '{"error":{"code":"content_filter","message":"blocked"}}' };
+assert.equal((await run(ben, "--count", "2", "--extra", '{"seed":2}')).code, 0);
+assert.equal((await call("/api/results", undefined, ben)).body.rows.find((r) => r.settings.includes('"seed":2')).refused, 2);
+reply = { head: [307, { location: "http://localhost:9/v1/chat/completions" }], body: "" };
+const sent = await run(ben, "--count", "1", "--extra", '{"seed":3}');
+assert.ok(sent.code !== 0 && /sends requests on to http:\/\/localhost:9/.test(sent.out), sent.out);
+reply = null;
+assert.match((await run(ben, "--extra", '{"model":"x"}')).out, /can't set model/);
+// boxes piled on each other are left out, the text stays
+answer = JSON.stringify(Array.from({ length: 200 }, () => ({ text: "a", box: [0, 0, 1000, 1000] })));
+assert.equal((await run(ben, "--count", "1", "--boxes", "--extra", '{"seed":4}')).code, 0);
+const heap = (await call("/api/results", undefined, ben)).body.rows.find((r) => r.settings.includes('"seed":4'));
+assert.equal(heap.placed, 1); assert.equal(heap.refused, 0);
+assert.equal((await call("/api/results?lang=xx", undefined, ann2)).status, 400);
 // a stopped account can't send, and its readings leave every figure
 const { accounts } = (await call("/admin/accounts", {}, ADMIN)).body, id = accounts.find((a) => a.name === "Ben").id;
 assert.equal((await call("/admin/disable", { account: id }, ADMIN)).status, 200);

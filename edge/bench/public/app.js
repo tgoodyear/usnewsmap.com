@@ -35,8 +35,11 @@ let least = 0;   // pages a share needs before it is shown
 const figure = (f, unit) => (f && f.value === undefined ? cell("td", "–", `${pages(f)} of the ${least} needed`) : f ? cell("td", pct(f.value), `${f.low == null ? "" : `${pct(f.low)} to ${pct(f.high)}, `}${unit(f)}`) : cell("td", "–"));
 const pages = (f) => `${num(f.pages)} ${f.pages === 1 ? "page" : "pages"}`;
 
+let asked = 0;
 async function results() {
+  const mine = ++asked;
   const r = await call("results?lang=" + encodeURIComponent($("lang").value));
+  if (mine !== asked) return;   // another language was picked meanwhile
   const readers = r.readers.filter((o) => r.rows.find((m) => m.id === o.id).pages >= r.show_pages); // the others could never show a share
   const placed = readers.filter((o) => o.placed);
   least = r.show_pages;
@@ -81,8 +84,8 @@ $("signin").addEventListener("submit", async (ev) => {
   } catch (e) { fail(e); }
 });
 $("token").addEventListener("click", async () => {
-  fail();
-  try { token = (await post("token")).token; localStorage.setItem(KEY, token); $("shown").textContent = token; $("shown").hidden = false; } catch (e) { fail(e); }
+  fail(); $("token").disabled = true;   // a second click would go out with the old token
+  try { token = (await post("token")).token; localStorage.setItem(KEY, token); $("shown").textContent = token; $("shown").hidden = false; } catch (e) { fail(e); } finally { $("token").disabled = false; }
 });
 $("lang").addEventListener("change", () => { fail(); results().catch(fail); });
 show();
