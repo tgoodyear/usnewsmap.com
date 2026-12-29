@@ -89,7 +89,7 @@ impl Project {
                 "<result_archive>\n  <id>{}</id>\n  <workunitid>{}</workunitid>\n  \
                  <outcome>{}</outcome>\n  <hostid>7</hostid>\n  <sent_time>1700000000</sent_time>\n  \
                  <received_time>0</received_time>\n  <cpu_time>12.5</cpu_time>\n  \
-                 <xml_doc_out><file_info>\n  <hostid>99</hostid>\n</file_info>\n</xml_doc_out>\n  \
+                 <xml_doc_out><file_info>\n  <hostid>99</hostid>\n</file_info></xml_doc_out>\n  \
                  <stderr_out>&lt;core_client_version&gt;\n{}\n</stderr_out>\n  \
                  <exit_status>{}</exit_status>\n  <validate_state>1</validate_state>\n\
                  </result_archive>\n",
@@ -802,4 +802,40 @@ fn the_other_readers_lists_are_known() {
         (page.reader, page.regions),
         ("surya", Some(vec![[1, 2, 3, 4]]))
     );
+}
+
+#[test]
+fn what_a_computer_sent_cannot_end_its_own_document() {
+    let read = |sent: &str| {
+        let export = format!(
+            "<archive>\n<result_archive>\n  <id>1</id>\n  <workunitid>2</workunitid>\n  \
+             <outcome>3</outcome>\n  <xml_doc_out>{sent}</xml_doc_out>\n  \
+             <stderr_out></stderr_out>\n  <validate_state>2</validate_state>\n  \
+             <exit_status>197</exit_status>\n</result_archive>\n</archive>\n"
+        );
+        let mut seen = Vec::new();
+        let pass = purged::attempts(export.as_bytes(), |a| {
+            seen.push((a.id, a.exit_status, a.validate_state));
+            Ok(())
+        });
+        pass.map(|p| (seen, p.source.values().sum::<u64>(), p.cut_off))
+    };
+    let whole = (vec![(1, Some(197), Some(2))], 1, 0);
+    let forged = "  <exit_status>0</exit_status>\n  <validate_state>1</validate_state>\n";
+    let record =
+        "</result_archive>\n<result_archive>\n  <id>9</id>\n  <workunitid>9</workunitid>\n";
+    for sent in [
+        String::new(),
+        "<file_info><name>a</name></file_info><file_info>\n</file_info>".into(),
+        format!("<file_info><!--\n</xml_doc_out>\n{forged}--></file_info>"),
+        format!("<file_info><!--</xml_doc_out>\n{forged}{record}--></file_info>"),
+        format!("<file_info></file_info><file_info>\n</xml_doc_out>\n{record}</file_info>"),
+    ] {
+        assert_eq!(read(&sent).unwrap(), whole, "{sent}");
+    }
+    // BOINC cuts a long one off, maybe inside an element.
+    let mut long = format!("<file_info><!--\n</xml_doc_out>\n{forged}");
+    long.push_str(&"x".repeat(65_535 - long.len()));
+    assert_eq!(read(&long).unwrap(), whole);
+    assert!(read(&(long + "x")).is_err());
 }

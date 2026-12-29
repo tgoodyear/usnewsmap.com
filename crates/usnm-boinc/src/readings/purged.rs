@@ -212,6 +212,16 @@ fn column(line: &str) -> Option<(&str, &str)> {
 /// The columns that hold a document, over many lines.
 const DOCUMENTS: [&str; 4] = ["xml_doc", "xml_doc_in", "xml_doc_out", "stderr_out"];
 
+/// The most `xml_doc_out` can hold: BOINC cuts it off there (`BLOB_SIZE` less its end mark).
+const DOC_OUT_MAX: usize = 65_535;
+
+/// Whether `xml_doc_out` really ends where a closing tag stands, after `before`. `db_purge` writes
+/// it as the computer sent it, unescaped: whole `<file_info>` elements, each copied up to its
+/// first `</file_info>`. A closing tag anywhere else is the computer's own text.
+fn doc_out_ends(before: &[u8]) -> bool {
+    before.is_empty() || before.ends_with(b"</file_info>") || before.len() == DOC_OUT_MAX
+}
+
 /// One record: its columns, and the documents asked for.
 #[derive(Default)]
 struct Record {
@@ -242,6 +252,8 @@ fn records(
     let mut from = BufReader::with_capacity(1 << 20, from);
     let (mut bytes, mut record, mut inside, mut cut_off) =
         (Vec::new(), None::<Record>, None::<&str>, 0);
+    // `xml_doc_out` so far, in the bytes of the export.
+    let mut doc_out = Vec::new();
     loop {
         bytes.clear();
         if from.read_until(b'\n', &mut bytes)? == 0 {
@@ -268,13 +280,28 @@ fn records(
                     .and_then(|l| l.strip_prefix(d))
                     .is_some_and(|l| l.starts_with('>'))
             });
+            doc_out.clear();
         }
         match inside {
             Some(name) => {
                 if name == wanted {
                     r.document.push_str(&line);
                 }
-                if line.trim_end().ends_with(&format!("</{name}>")) {
+                let ends = if name == "xml_doc_out" {
+                    doc_out.extend_from_slice(&bytes);
+                    let sent = doc_out.strip_prefix(b"  <xml_doc_out>").unwrap_or(&doc_out);
+                    let ends = sent
+                        .strip_suffix(b"</xml_doc_out>\n")
+                        .is_some_and(doc_out_ends);
+                    ensure!(
+                        ends || sent.len() <= DOC_OUT_MAX,
+                        "an xml_doc_out longer than BOINC stores"
+                    );
+                    ends
+                } else {
+                    line.trim_end().ends_with(&format!("</{name}>"))
+                };
+                if ends {
                     inside = None;
                 }
             }
