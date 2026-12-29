@@ -21,19 +21,19 @@ use usnm_core::query::highlight_terms;
 use usnm_core::time::date_from_day;
 use usnm_search::{BrowseKey, Hit, HitSort, HitsPage, HitsQuery};
 
-use super::{cached_body, uses_fuzzy, with_timeout, Job};
+use super::{cached_body_if, uses_fuzzy, with_timeout, Job};
 use crate::error::ApiError;
 use crate::layout_index::LayoutIndex;
 use crate::refdata::{RefData, CONGRESS_PLACE, CONGRESS_PLACE_NAME};
 use crate::searchlog::{self, Admission};
-use crate::{loc_alto, version, AppState, Snapshot};
+use crate::{loc_alto, version, AppState};
 
 pub const MAX_LIMIT: usize = 50;
 
 /// Appended to the cache key of a page of hits computed with the packs of
 /// LoC's ALTO, whose items can link LoC's layouts (#1907). A replica without
-/// the packs, or one that found the release's label only later, keeps its
-/// responses under the plain key, so neither is served for the other.
+/// the packs keeps its responses under the plain key, so neither is served
+/// for the other.
 const LOC_LAYOUTS_KEY: &str = "|loc_layouts";
 /// The parameters it takes besides the search's ([`usnm_core::params::COMMON_KEYS`]).
 pub(crate) const EXTRA_KEYS: &[&str] = &["place", "cursor", "limit", "sort", VIA_KEY];
@@ -382,7 +382,7 @@ pub async fn hits(
     // changed, and before any cache, so a cached Congress response is never
     // served once the version can't search Congress pages (#229).
     rd.check_source(&req)?;
-    let loc = LocLayouts::of(&snap);
+    let loc = LocLayouts::of(&state);
     let key = loc.key(rd.search_key("hits", &canonical, &req.query));
     let st = state.clone();
     let snap2 = snap.clone();
@@ -428,25 +428,29 @@ pub async fn hits(
             None => None,
         });
         let next_cursor = offset_cursor(offset, &result, st.config.max_offset);
-        let loc = loc
+        // Without the lookup the links can be missing: not kept, so that the
+        // next request asks again.
+        let held = loc
             .held(
                 &st.layout_ids,
                 &result.hits,
                 st.config.compute_cap.saturating_sub(t.elapsed()),
             )
             .await;
-        Ok::<_, ApiError>(respond(
+        let keep = held.is_some();
+        let out = respond(
             rd,
             &st.layout_ids,
-            &loc,
+            &held.unwrap_or_default(),
             place,
             title.as_deref(),
             result,
             next_cursor,
             &highlight,
-        ))
+        );
+        Ok::<_, ApiError>((out, keep))
     };
-    let (response, body) = cached_body(
+    let (response, body) = cached_body_if(
         &state,
         Job::search("hits", false, state.config.compute_cap),
         key,
@@ -576,13 +580,12 @@ fn offset_cursor(offset: usize, result: &HitsPage, max_offset: usize) -> Option<
     })
 }
 
-/// The packs of LoC's ALTO one request answers with, if the snapshot has
-/// them: taken once, so the cache key and the links always agree.
-struct LocLayouts(Option<Arc<usnm_store::pack::PackIndex>>);
+/// The packs of LoC's ALTO, if this replica has them.
+struct LocLayouts(Option<Arc<loc_alto::LocAlto>>);
 
 impl LocLayouts {
-    fn of(snap: &Snapshot) -> Self {
-        Self(snap.loc_alto.get())
+    fn of(state: &AppState) -> Self {
+        Self(state.loc_alto.clone())
     }
 
     /// `key`, marked when the packs are there.
@@ -595,10 +598,15 @@ impl LocLayouts {
 
     /// The hits whose only layout is LoC's: pages of LoC's that `ours`
     /// doesn't list and the packs hold with words. `left` is what remains of
-    /// the computation's time.
-    async fn held(&self, ours: &LayoutIndex, hits: &[Hit], left: Duration) -> HashSet<String> {
-        let Some(index) = &self.0 else {
-            return HashSet::new();
+    /// the computation's time. `None` when the packs' table didn't answer.
+    async fn held(
+        &self,
+        ours: &LayoutIndex,
+        hits: &[Hit],
+        left: Duration,
+    ) -> Option<HashSet<String>> {
+        let Some(packs) = &self.0 else {
+            return Some(HashSet::new());
         };
         let ask = hits
             .iter()
@@ -610,7 +618,7 @@ impl LocLayouts {
             })
             .map(|h| h.doc_id.clone())
             .collect();
-        loc_alto::held(index, ask, left).await
+        loc_alto::held(packs, ask, left).await
     }
 }
 
@@ -718,7 +726,7 @@ async fn browse(
     known_title(rd, &title)?;
     // No query, so no American Stories mark: the list is the same whether
     // or not searches cover that text.
-    let loc = LocLayouts::of(&snap);
+    let loc = LocLayouts::of(&state);
     let key = loc.key(format!("{serving}|hits|{canonical}"));
     let st = state.clone();
     let snap2 = snap.clone();
@@ -751,7 +759,9 @@ async fn browse(
             .last()
             .filter(|_| (result.hits.len() as u64) < result.total)
             .map(|last| BrowseCursor::encode(BrowseKey::of(last), sort));
-        let loc = loc
+        // Without the lookup the links can be missing: not kept, so that the
+        // next request asks again.
+        let held = loc
             .held(
                 &st.layout_ids,
                 &result.hits,
@@ -759,18 +769,20 @@ async fn browse(
             )
             .await;
         // No words to highlight: the viewer links have no `q`.
-        Ok::<_, ApiError>(respond(
+        let keep = held.is_some();
+        let out = respond(
             rd,
             &st.layout_ids,
-            &loc,
+            &held.unwrap_or_default(),
             None,
             Some(&title),
             result,
             next_cursor,
             "",
-        ))
+        );
+        Ok::<_, ApiError>((out, keep))
     };
-    let (response, body) = cached_body(
+    let (response, body) = cached_body_if(
         &state,
         Job::search("hits", false, state.config.compute_cap),
         key,

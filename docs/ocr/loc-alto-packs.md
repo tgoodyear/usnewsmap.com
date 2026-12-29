@@ -42,19 +42,7 @@ The command prints one JSON line of counts. It exits non-zero if an archive fail
 
 A label names one view of the packs, so an index for a later set of archives sits beside the earlier one and the reader chooses which to open.
 
-### One label per release
-
-The API serves each index version with the label named after that version (`USNM_LOC_ALTO_DIR` is `<out>`; 06 §6.3.14). It opens `index/<index_version>.idx` when the version loads and uses no other label for it, so what a release serves of LoC's ALTO is fixed by a file that names the release and doesn't change when a newer index is written beside it. A version with no label is served without LoC's ALTO.
-
-Publishing a release therefore has one step here, before the release goes live or soon after:
-
-```sh
-usnm-ocr-worker loc-alto-pack --archives DIR --out DIR --label <index_version>
-```
-
-Archives that have a pack are skipped, so with no new archives this only merges the index again and writes it under the new name. The API finds a label written after its version went live at its next refresh. It refuses a label whose manifest names another label, one written with `--allow-partial`, and an index whose size isn't the manifest's `index_bytes`, so a label is written by the builder and not by copying another label's files. The release build runs where the packs can't be read, which is why it doesn't write the label itself.
-
-A label of any other name, such as a date, is still useful for `loc-alto-get` and for a trial; the API doesn't open it.
+The API doesn't open a label. It finds a page through [the table](#the-table), which is one for every release, so publishing a release has no step here. Labels are for `loc-alto-get`, for trials and for the manifest's counts.
 
 ### Pages that aren't packed
 
@@ -149,7 +137,7 @@ That is one read of the index and one of a pack per page. `PackIndex` in `usnm_s
 
 ## The table
 
-A PostgreSQL table can hold the same facts as the index, so that a page is found with one query and pages can be joined with other tables. It is in its own database, `usnm_page_text`, apart from the BOINC queue's: a load of 24 million rows would compete with the queue's writes, and a fault in one shouldn't stop the other. The packs stay files. The API doesn't read the table yet. It still opens the label's index, as above.
+A PostgreSQL table can hold the same facts as the index, so that a page is found with one query and pages can be joined with other tables. It is in its own database, `usnm_page_text`, apart from the BOINC queue's: a load of 24 million rows would compete with the queue's writes, and a fault in one shouldn't stop the other. The packs stay files. The API reads the table and no index (`USNM_PAGE_TEXT_DB` beside `USNM_LOC_ALTO_DIR`; 06 §6.3.14).
 
 `scripts/onprem/page-text/setup.sql`, run as a PostgreSQL superuser, makes the tables and roles, and `test_roles.sql` beside it checks what each role may do. CI runs both against a real server. Roles log in with a client certificate and have no password (ADR-0025).
 
@@ -190,6 +178,7 @@ usnm-ocr-worker loc-alto-load --out DIR --db LOCATION [--limit N]
 - **There is no list per release.** A release needs no step here. A pack never changes, so a row stays right. But when LoC delivers a page again and the new pack is loaded, the new copy is the one found for every release, older ones included. Its text can differ from the LoC text an older release was built with, until the next release is built. That is the price of one table. A label fixes the copy when it is written, though it doesn't record which delivery the release's text came from.
 - **It reads each pack's entries, not its pages:** about 573 MB for all 3,011 packs, against the 3 TB they hold. A rerun reads them again, to check that each loaded pack can still be read.
 - **It prints one JSON line of counts to stdout, and its log to stderr:** `packs`, `loaded`, `already`, `failed`, `missing` and `pages`. It exits non-zero if a pack can't be read, its size or number of pages isn't the one in the table, or the table refuses its name or an entry (`failed`), or if the table has a pack the directory lacks (`missing`). The other packs are still added. Any other error from the database stops the run.
+- **Packs first, then rows.** Where the API reads another copy of the packs, load the table after that copy has them: a row whose pack is missing there is an error for that page.
 - **One load at a time.** A second one stops at the start.
 
 The table and its key should take about 2 GB for the 24 million pages. That is an estimate from the size of a row, not a measurement.

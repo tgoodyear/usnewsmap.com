@@ -39,7 +39,7 @@ use usnm_store::ObjectStore;
 
 use super::page_text::SOURCE_HEADER;
 use crate::error::ApiError;
-use crate::loc_alto::LocPage;
+use crate::loc_alto::{LocAlto, LocPage};
 use crate::AppState;
 
 /// The query key the route takes.
@@ -394,15 +394,11 @@ pub async fn layout(
     };
     let id = page_id(&raw)?;
     let Some(found) = stored_of(&state, &id, None).await? else {
-        // One snapshot for the fallback: the index of LoC's ALTO is the one
-        // its version is served with, and the `ETag` names that version.
-        let snap = state.snapshot.load_full();
-        return match (fallback, snap.loc_alto.get()) {
-            (true, Some(index)) => loc_layout(&state, &snap, &index, id, &request_headers).await,
+        return match (fallback, &state.loc_alto) {
+            (true, Some(packs)) => loc_layout(&state, packs, id, &request_headers).await,
             (true, None) => Err(ApiError::NotFound(format!(
                 "no layout for page `{id}`: we hold no stored ALTO of ours for it, and this \
-                 replica holds no copy of LoC's ALTO for the release `{}`",
-                snap.refdata.version()
+                 replica holds no copy of LoC's ALTO"
             ))),
             (false, _) => Err(ApiError::NotFound(format!("no layout for page `{id}`"))),
         };
@@ -583,8 +579,7 @@ fn json(body: &Arc<Vec<u8>>) -> Response {
 /// file that can't be read as words are each a 404 that says which.
 async fn loc_layout(
     state: &Arc<AppState>,
-    snap: &crate::Snapshot,
-    index: &Arc<usnm_store::pack::PackIndex>,
+    packs: &LocAlto,
     id: PageId,
     request_headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -597,16 +592,17 @@ async fn loc_layout(
     if id.source() != Source::Loc {
         return Err(none(&id));
     }
-    let Some(page) = LocPage::find(index, id.local()).await? else {
+    let Some(page) = LocPage::find(packs, id.local()).await? else {
         return Err(none(&id));
     };
+    let snap = state.snapshot.load_full();
     let version = snap.refdata.version();
     let etag = format!("\"loc.{}.{version}\"", page.place());
     // The page as well as the place: an entry found by its hash can be
     // another page's, which only the read tells.
     let key = format!("layout|{version}|loc|{id}|{}", page.place());
     let doc = id.to_string();
-    let pack = page.pack();
+    let pack = Some(page.pack().to_owned());
     let render: Render = {
         let doc = doc.clone();
         Box::new(move |xml: &[u8]| build_loc(xml, doc, pack))
@@ -641,7 +637,7 @@ pub(super) enum Fetch {
         path: String,
     },
     /// LoC's, in the packs (#1907).
-    Loc(crate::loc_alto::LocPage),
+    Loc(LocPage),
 }
 
 impl From<Stored> for Fetch {

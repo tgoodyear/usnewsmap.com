@@ -428,6 +428,59 @@ pub fn write_index<W: Write>(mut out: W, packs: &[String], entries: &[Entry]) ->
     Ok(())
 }
 
+/// The document in the frame of `length` bytes at `offset` of `pack`,
+/// decompressed, if it is `id`'s: one read. `None` if the frame holds another
+/// id (two ids, one hash). A document over `max_bytes` is
+/// [`PackError::TooLarge`].
+pub fn read_frame(
+    pack: &Path,
+    id: &str,
+    offset: u64,
+    length: u32,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, PackError> {
+    // The most a frame of a document of `max_bytes` can be: zstd's
+    // bound for it, which grows with the size, and the id before it.
+    if length as usize > frame_bound(max_bytes) {
+        return Err(PackError::TooLarge(max_bytes));
+    }
+    let pack = File::open(pack)?;
+    let mut frame = vec![0u8; length as usize];
+    read_exact_at(&pack, &mut frame, offset)?;
+    if frame.len() < 2 {
+        return Err(corrupt("a frame is too short"));
+    }
+    let n = usize::from(u16::from_le_bytes([frame[0], frame[1]]));
+    let Some(stored) = frame.get(2..2 + n) else {
+        return Err(corrupt("a frame's id length is out of range"));
+    };
+    if stored != id.as_bytes() {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    zstd::stream::read::Decoder::new(&frame[2 + n..])?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| corrupt(format!("a frame doesn't decompress: {e}")))?;
+    if body.len() > max_bytes {
+        return Err(PackError::TooLarge(max_bytes));
+    }
+    Ok(Some(body))
+}
+
+/// Whether the frame of `length` bytes at `offset` of `pack` is `id`'s: a
+/// read of the id it starts with, and not of the document.
+pub fn frame_is(pack: &Path, id: &str, offset: u64, length: u32) -> Result<bool, PackError> {
+    let mut head = vec![0u8; 2 + id.len()];
+    // Too short to hold the id, and maybe the pack's last.
+    if (length as usize) < head.len() {
+        return Ok(false);
+    }
+    read_exact_at(&File::open(pack)?, &mut head, offset)?;
+    let n = usize::from(u16::from_le_bytes([head[0], head[1]]));
+    Ok(n == id.len() && head[2..] == *id.as_bytes())
+}
+
 /// The directory of the packs that the index at `index` lists: `<out>/packs` for
 /// `<out>/index/<label>.idx`. `None` if the path isn't of that form, so that a
 /// reader given another path doesn't look for packs beside an unrelated
@@ -561,33 +614,13 @@ impl PackIndex {
             .packs
             .get(usize::from(entry.pack))
             .ok_or_else(|| corrupt("an entry's pack isn't in the index's list"))?;
-        // The most a frame of a document of `max_bytes` can be: zstd's
-        // bound for it, which grows with the size, and the id before it.
-        if entry.length as usize > frame_bound(max_bytes) {
-            return Err(PackError::TooLarge(max_bytes));
-        }
-        let pack = File::open(self.dir.join(name))?;
-        let mut frame = vec![0u8; entry.length as usize];
-        read_exact_at(&pack, &mut frame, entry.offset)?;
-        if frame.len() < 2 {
-            return Err(corrupt("a frame is too short"));
-        }
-        let n = usize::from(u16::from_le_bytes([frame[0], frame[1]]));
-        let Some(stored) = frame.get(2..2 + n) else {
-            return Err(corrupt("a frame's id length is out of range"));
-        };
-        if stored != id.as_bytes() {
-            return Ok(None);
-        }
-        let mut body = Vec::new();
-        zstd::stream::read::Decoder::new(&frame[2 + n..])?
-            .take(max_bytes as u64 + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| corrupt(format!("a frame doesn't decompress: {e}")))?;
-        if body.len() > max_bytes {
-            return Err(PackError::TooLarge(max_bytes));
-        }
-        Ok(Some(body))
+        read_frame(
+            &self.dir.join(name),
+            id,
+            entry.offset,
+            entry.length,
+            max_bytes,
+        )
     }
 
     /// [`PackIndex::find`] then [`PackIndex::read`]: the document's kind and
@@ -659,6 +692,24 @@ mod tests {
             idx.get("big", 1000),
             Err(PackError::TooLarge(1000))
         ));
+    }
+
+    #[test]
+    fn a_frame_is_checked_by_the_id_it_starts_with() {
+        let dir = tempfile::tempdir().unwrap();
+        pack(dir.path(), "a.pack", &[("one", 1, b"1"), ("two", 1, b"2")]);
+        let path = dir.path().join("a.pack");
+        let entries = read_tail(&path).unwrap().entries;
+        let find = |id| *entries.iter().find(|e| e.hash == key_hash(id)).unwrap();
+        let (one, two) = (find("one"), find("two"));
+        let is = |id, e: Entry| frame_is(&path, id, e.offset, e.length).unwrap();
+        assert!(is("one", one) && is("two", two));
+        assert!(!is("two", one) && !is("on", one) && !is("ones", one));
+        // An id longer than the frame, at the end of the pack too.
+        assert!(!is(&"x".repeat(5000), two));
+        let read = |id, e: Entry| read_frame(&path, id, e.offset, e.length, 100).unwrap();
+        assert_eq!(read("one", one), Some(b"1".to_vec()));
+        assert_eq!(read("two", one), None);
     }
 
     #[test]

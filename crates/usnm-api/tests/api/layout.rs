@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -15,8 +15,8 @@ use crate::common::{
     config, curated_dir, fixture_backend, get, header_str, layout_state, refdata, LAYOUT_DOC,
 };
 use crate::page_text::{
-    packs_of, state_with_packs, BROKEN_DOC, LOC_ALTO, LOC_ALTO_NO_WORDS, LOC_ONLY_DOC,
-    NO_WORDS_DOC, PACK,
+    state_with_packs, Packs, BROKEN_DOC, LOC_ALTO, LOC_ALTO_NO_WORDS, LOC_ONLY_DOC, NO_WORDS_DOC,
+    PACK,
 };
 
 const STAMP: &str = "20261101T120000Z";
@@ -311,7 +311,6 @@ async fn a_new_version_gets_its_own_cache_entry_and_etag() {
         refdata: rd,
         backend: Arc::new(fixture_backend()),
         congress_dropped: false,
-        loc_alto: Default::default(),
     }));
     // The old ETag no longer matches, and the body has the engine.
     let (status, headers, bytes) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(old)).await;
@@ -612,7 +611,7 @@ async fn a_hit_whose_only_layout_is_locs_links_the_fallback() {
     // The first page has our ALTO and LoC's, the second only LoC's, the third
     // only a file of LoC's without words, and the others nothing.
     let (both, only) = (ids[0].0.clone(), ids[1].0.clone());
-    let (index, _dir) = packs_of(&[
+    let packs = Packs::of(&[
         (&both, KIND_LOC_ALTO, LOC_ALTO),
         (&only, KIND_LOC_ALTO, LOC_ALTO),
         (&ids[2].0, KIND_LOC_ALTO_NO_WORDS, LOC_ALTO_NO_WORDS),
@@ -622,19 +621,31 @@ async fn a_hit_whose_only_layout_is_locs_links_the_fallback() {
         &[(format!("{both}.node1.{STAMP}.xml"), fixture_xml())],
     )
     .await;
+    let s = Arc::new(
+        Arc::try_unwrap(s)
+            .ok()
+            .expect("nothing else holds the state")
+            .with_loc_alto(packs.loc.clone()),
+    );
     s.layout_ids
         .refresh(s.alto.as_deref().unwrap())
         .await
         .unwrap();
-    // The release's label is found only after the search was answered: that
-    // response is cached with the link to our own layout alone.
+    // While the table is away the search is answered with the link to our own
+    // layout alone, and that response is kept by nobody.
     let ours = Some(format!("/v1/pages/{both}/layout"));
+    packs.table.set_down(true);
     let links = layout_links(&s).await;
     assert_eq!(links[0].1, ours);
     assert!(links[1..].iter().all(|(_, l)| l.is_none()), "{links:?}");
-    s.snapshot.load().loc_alto.set(index);
+    let no_store = |h: &HeaderMap| header_str(h, header::CACHE_CONTROL) == "no-store";
+    let (_, headers, _) = get(&s, HITS).await;
+    assert!(no_store(&headers), "{headers:?}");
+    packs.table.set_down(false);
 
-    // The next one has LoC's as well, from a cache key of its own.
+    // So the next one has LoC's as well.
+    let (_, headers, _) = get(&s, HITS).await;
+    assert!(!no_store(&headers), "{headers:?}");
     let links = layout_links(&s).await;
     assert_eq!(links[0].1, ours);
     let fallback = format!("/v1/pages/{only}/layout?fallback=loc");

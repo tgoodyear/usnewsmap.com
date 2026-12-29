@@ -32,7 +32,7 @@ use usnm_state::ocr_local::read_hash;
 
 use super::layout::{self, Fetch, Render, Stored, MAX_WORDS};
 use crate::error::ApiError;
-use crate::loc_alto::LocPage;
+use crate::loc_alto::{LocAlto, LocPage};
 use crate::telemetry::ServedVersion;
 use crate::AppState;
 
@@ -120,15 +120,12 @@ fn no_loc(id: &PageId) -> ApiError {
     ApiError::NotFound(format!("the packs hold no ALTO of LoC's for page `{id}`"))
 }
 
-/// LoC's ALTO for `id` in `index`, if it is a LoC page the packs hold.
-async fn loc_page(
-    index: &Arc<usnm_store::pack::PackIndex>,
-    id: &PageId,
-) -> Result<Option<LocPage>, ApiError> {
+/// LoC's ALTO for `id`, if it is a LoC page the packs hold.
+async fn loc_page(packs: &LocAlto, id: &PageId) -> Result<Option<LocPage>, ApiError> {
     if id.source() != Source::Loc {
         return Ok(None);
     }
-    LocPage::find(index, id.local()).await
+    LocPage::find(packs, id.local()).await
 }
 
 /// Checks the parameters and finds the text to serve.
@@ -145,15 +142,13 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
             )))
         }
     };
-    // One snapshot for the whole request, and the index of LoC's ALTO that
-    // its version is served with.
+    // One snapshot for the whole request.
     let snap = state.snapshot.load_full();
     let release = snap.refdata.version().to_owned();
-    let loc_alto = snap.loc_alto.get();
-    if want == Want::Loc && loc_alto.is_none() {
-        return Err(ApiError::Unsupported(format!(
-            "`source=loc` (this replica holds no copy of LoC's ALTO for the release `{release}`)"
-        )));
+    if want == Want::Loc && state.loc_alto.is_none() {
+        return Err(ApiError::Unsupported(
+            "`source=loc` (this replica holds no copy of LoC's ALTO)".into(),
+        ));
     }
     if let Some(asked) = params.get("release") {
         if asked != release {
@@ -181,10 +176,10 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
     // The stored file the release's text came from. None for a release that
     // doesn't say, whose text is taken to be the newest file's.
     let read = entry.and_then(|e| e.read);
-    let text = match (want, &engine, &loc_alto) {
+    let text = match (want, &engine, &state.loc_alto) {
         (Want::Ours, ..) => Text::Ours(ours().await?),
-        (Want::Loc, _, Some(index)) => {
-            Text::Loc(loc_page(index, &id).await?.ok_or_else(|| no_loc(&id))?)
+        (Want::Loc, _, Some(packs)) => {
+            Text::Loc(loc_page(packs, &id).await?.ok_or_else(|| no_loc(&id))?)
         }
         // Refused above.
         (Want::Loc, _, None) => return Err(no_loc(&id)),
@@ -214,7 +209,7 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
             )));
         }
         // The release's text is LoC's: the fallback, where the packs are.
-        (Want::Current, None, Some(index)) => match loc_page(index, &id).await? {
+        (Want::Current, None, Some(packs)) => match loc_page(packs, &id).await? {
             Some(page) => Text::Loc(page),
             None => {
                 return Err(ApiError::NotFound(format!(
@@ -664,7 +659,7 @@ async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, 
                 batch: None,
                 stamp: None,
                 node: None,
-                pack: page.pack(),
+                pack: Some(page.pack().to_owned()),
             },
             Fetch::Loc(page),
         ),
