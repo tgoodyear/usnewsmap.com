@@ -19,7 +19,9 @@
   },
   "report-2026-11-fraktur-training": {
     "asset": "report-2026-11-fraktur-training.tar.gz",
-    "members": "docs/reports/2026-11-fraktur-training/data and the source-rights notice"
+    "members": "docs/reports/2026-11-fraktur-training/data and the source-rights notice",
+    "sha256": null,
+    "tag": null
   },
   "report-2026-11-gpu-studies": {
     "asset": "report-2026-11-gpu-studies.tar.gz",
@@ -41,7 +43,9 @@
   },
   "report-2026-12-frontier-readers": {
     "asset": "report-2026-12-frontier-readers.tar.gz",
-    "members": "docs/reports/2026-12-frontier-readers/data and the source-rights notice"
+    "members": "docs/reports/2026-12-frontier-readers/data and the source-rights notice",
+    "sha256": null,
+    "tag": null
   },
   "report-data": {
     "asset": "report-data.tar.gz",
