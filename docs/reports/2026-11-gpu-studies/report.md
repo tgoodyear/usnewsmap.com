@@ -435,7 +435,7 @@ The book result doesn't establish which reader is best on newspapers. A human-tr
 
 # Study 9: Xiaomi-OCR-0 (3 November 2026)
 
-**Bottom line.** Xiaomi-OCR-0, a 0.8B reader, is the best we have tested: 4.0% CER on the 612 crops against Tesseract's 9.0%, level with guarded Qwen 8B, with fewer inventions, at about $0.02 per 1,000 pages of reading time on a rented 3090. It needs a current llama.cpp on BOINC (b8799's Vulkan build drops one-line crops), crops rather than whole pages, and word boxes from another reader, which the aligner below supplies. Study 11 didn't confirm it on held-out pages.
+**Bottom line.** Xiaomi-OCR-0, a 0.8B reader, is the best we have tested: 4.0% CER on the 612 crops against Tesseract's 9.0%, level with guarded Qwen 8B, with fewer inventions, at about $0.13 per 1,000 full pages of reading time on a rented 3090. It needs a current llama.cpp on BOINC (b8799's Vulkan build drops one-line crops), crops rather than whole pages, and word boxes from another reader, which the aligner below supplies. Study 11 didn't confirm it on held-out pages.
 
 ## Crop accuracy
 
@@ -483,6 +483,33 @@ In the runtime BOINC ships (llama.cpp b8799, Q8_0 GGUF, the app's flags, one cro
 ## Cost
 
 On a $0.20-an-hour rented 3090 with vLLM, 676 crops took 23 s: about 8,800 pages an hour at Study 4's 12 crops a page, or $0.02 per 1,000 pages of reading time. Whole pages run at about 1,075 an hour ($0.19 per 1,000). Study 4's Qwen 8B figure, $3.40 per 1,000 pages, includes boot and idle time, so the bases differ, but the gap is about 150 times on crops. Six rentals cost $0.26 in all.
+
+Full pages hold far more than 12 crops, so that rate doesn't carry over to them. The next section times them.
+
+## Full pages, many crops at once (29 December 2026)
+
+200 full English newspaper pages, cut into 9,729 crops beforehand, took 481 s on a rented RTX 3090: about 1,500 pages an hour, or $0.13 per 1,000 pages at $0.20 an hour. At that rate one card would need about 15,900 hours, 1.8 years, for the 23.8 million pages in the index, and the rent would be about $3,200. That is reading time only. It leaves out finding and cutting the crops, start-up, and copying scans. This run measured speed and completeness, not accuracy.
+
+The plan was fixed before any page was read. It weighted the pages by decade to match the index, split them into two halves of 100, and used the vLLM setup above: FP16, up to 48 crops at once, and at most 2,048 tokens a crop.
+
+| | Half A | Half B | Both |
+| --- | ---: | ---: | ---: |
+| Pages | 100 | 100 | 200 |
+| Crops | 4,937 | 4,792 | 9,729 |
+| Seconds | 246.9 | 234.4 | 481.3 |
+| Pages an hour | 1,458 | 1,536 | 1,496 |
+| Crops a second | 20.0 | 20.4 | 20.2 |
+| Output tokens a second | 2,520 | 2,297 | 2,411 |
+| Characters read a page | 23,491 | 20,948 | 22,219 |
+| Crops with no answer | 3 | 2 | 5 |
+| Crops cut off at 2,048 tokens | 13 | 9 | 22 |
+| Crops whose text ends in a repeat | 25 | 19 | 44 |
+| Crops empty where another reader found text | 1 | 0 | 1 |
+
+- The server refused the five crops with no answer. Each is a sliver 11 to 19 pixels wide and more than 340 times as tall, most likely a column rule. The other reader found text in one of them.
+- A crop counts as ending in a repeat when the same 1 to 50 characters come at least four times in a row in its last 200. Rows of dots in a printed table count too: 26 of the 44 repeat letters or digits.
+- Reading one crop at a time, the same card took 69.5 s for three of the pages, about 155 pages an hour. Sending many at once was 9.6 times as fast.
+- Start-up took 27 s to fetch the weights and 183 s to start the server. The rental cost $0.06 in all, and an earlier start that failed cost another $0.06. Neither is in [Spend](#spend).
 
 ## Validation across cards
 
