@@ -292,6 +292,8 @@ pub async fn collect_group(
             None => break,
         }
     }
+    // The process ends after its one group. Freeing the whole history row by row took seconds.
+    std::mem::forget(ledgers);
     Ok(statuses)
 }
 

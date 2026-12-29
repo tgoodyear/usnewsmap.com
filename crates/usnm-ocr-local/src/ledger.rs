@@ -845,18 +845,25 @@ pub async fn read_file(
 ) -> anyhow::Result<LedgerFile> {
     let Listed { path, queued } = listed;
     let bytes = ledger_file(curated, &path, cache).await?;
-    let rows = if queued {
-        let run = path
-            .rsplit('/')
-            .next()
-            .and_then(|name| name.strip_suffix(".parquet"))
-            .unwrap_or_default()
-            .to_owned();
-        let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
-        Rows::Queued { run, rows }
-    } else {
-        Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
-    };
+    // Decoding is most of a load's work, so files read at once are decoded at once too, each on
+    // a blocking thread, not in turn on the reader's own.
+    let (path, rows) = tokio::task::spawn_blocking(move || {
+        let rows = if queued {
+            let run = path
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".parquet"))
+                .unwrap_or_default()
+                .to_owned();
+            let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
+            Rows::Queued { run, rows }
+        } else {
+            Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
+        };
+        anyhow::Ok((path, rows))
+    })
+    .await
+    .context("decoding a ledger file")??;
     Ok(LedgerFile { path, rows })
 }
 
