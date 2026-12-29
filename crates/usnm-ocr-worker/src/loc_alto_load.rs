@@ -3,10 +3,10 @@
 //!
 //! The tables are `scripts/onprem/page-text/setup.sql`'s. A pack is added with all its pages in
 //! one transaction and is never changed or removed, so an interrupted run loses at most the pack
-//! it was adding, and a rerun adds only the packs that aren't there. Only each pack's own list
-//! of pages is read, not the pages.
+//! it was adding, and a rerun adds only the packs that aren't there. Every run reads each pack's
+//! own list of pages, and never the pages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,6 +16,8 @@ use tokio_postgres::binary_copy::BinaryCopyInWriter;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
 use usnm_store::pack::{self, Entry};
+
+use crate::loc_alto_pack::sync_dir;
 
 /// One loader at a time: the key of the session's advisory lock.
 const LOCK: i64 = 1907;
@@ -42,7 +44,8 @@ pub struct Summary {
     pub loaded: usize,
     /// Packs the database already had.
     pub already: usize,
-    /// Packs that can't be read, or whose size isn't the one the database has.
+    /// Packs that can't be read, whose size or number of pages isn't the one the database has,
+    /// or whose name or pages it refuses.
     pub failed: usize,
     /// Packs the database has and the directory doesn't.
     pub missing: usize,
@@ -50,9 +53,9 @@ pub struct Summary {
     pub pages: u64,
 }
 
-/// The finished packs in `dir`, by name.
-fn pack_files(dir: &Path) -> anyhow::Result<BTreeMap<String, u64>> {
-    let mut packs = BTreeMap::new();
+/// The names of the finished packs in `dir`.
+fn pack_files(dir: &Path) -> anyhow::Result<BTreeSet<String>> {
+    let mut packs = BTreeSet::new();
     for entry in std::fs::read_dir(dir).with_context(|| dir.display().to_string())? {
         let entry = entry.with_context(|| format!("reading an entry of {}", dir.display()))?;
         let name = entry
@@ -60,10 +63,22 @@ fn pack_files(dir: &Path) -> anyhow::Result<BTreeMap<String, u64>> {
             .into_string()
             .map_err(|n| anyhow::anyhow!("{}: the name {n:?} isn't UTF-8", dir.display()))?;
         if name.ends_with(".pack") && !name.starts_with('.') {
-            packs.insert(name, entry.metadata()?.len());
+            packs.insert(name);
         }
     }
+    // The builder gives a pack its name before it syncs the directory: no row is committed for a
+    // name that a crash of the host could still take back.
+    sync_dir(dir)?;
     Ok(packs)
+}
+
+/// Whether the database refused the values themselves (SQLSTATE classes 22 and 23): a fault of
+/// the one pack, and not of the database.
+fn refused(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(|e| e.code())
+        .is_some_and(|c| c.code().starts_with("22") || c.code().starts_with("23"))
 }
 
 /// Adds one pack and its pages, all or nothing.
@@ -110,8 +125,8 @@ async fn add(client: &mut Client, name: &str, bytes: u64, entries: &[Entry]) -> 
     Ok(())
 }
 
-/// Adds every pack the database lacks. A pack that can't be read doesn't stop the others; an
-/// error of the database does.
+/// Adds every pack the database lacks. A pack that can't be read or that the database refuses
+/// doesn't stop the others; any other error of the database does.
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
     let dir = opts.out.join("packs");
     let files = {
@@ -132,29 +147,21 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
         .await?
         .get(0);
     ensure!(locked, "another loc-alto-load is running");
-    let have: BTreeMap<String, i64> = client
-        .query("SELECT name, bytes FROM loc_alto.packs", &[])
+    let have: BTreeMap<String, (i64, i32)> = client
+        .query("SELECT name, bytes, pages FROM loc_alto.packs", &[])
         .await?
         .into_iter()
-        .map(|r| (r.get(0), r.get(1)))
+        .map(|r| (r.get(0), (r.get(1), r.get(2))))
         .collect();
 
     let mut s = Summary {
         packs: files.len(),
-        missing: have.keys().filter(|n| !files.contains_key(*n)).count(),
+        missing: have.keys().filter(|n| !files.contains(*n)).count(),
         ..Summary::default()
     };
-    for (name, &bytes) in &files {
-        if let Some(&known) = have.get(name) {
-            if u64::try_from(known).ok() == Some(bytes) {
-                s.already += 1;
-            } else {
-                tracing::error!(pack = %name, bytes, known, "the pack's size isn't the one loaded");
-                s.failed += 1;
-            }
-            continue;
-        }
-        if opts.limit.is_some_and(|n| s.loaded >= n) {
+    for name in &files {
+        let known = have.get(name);
+        if known.is_none() && opts.limit.is_some_and(|n| s.loaded >= n) {
             continue;
         }
         let path = dir.join(name);
@@ -166,14 +173,34 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
                 continue;
             }
         };
-        tokio::time::timeout(
+        if let Some(&(bytes, pages)) = known {
+            if (u64::try_from(bytes), usize::try_from(pages)) == (Ok(tail.bytes), Ok(tail.entries.len()))
+            {
+                s.already += 1;
+            } else {
+                tracing::error!(
+                    pack = %name, bytes = tail.bytes, pages = tail.entries.len(),
+                    loaded_bytes = bytes, loaded_pages = pages, "the pack isn't the one loaded"
+                );
+                s.failed += 1;
+            }
+            continue;
+        }
+        let added = tokio::time::timeout(
             PACK_LIMIT,
             add(&mut client, name, tail.bytes, &tail.entries),
         )
         .await
         .map_err(|_| anyhow::anyhow!("no answer from the database in {PACK_LIMIT:?}"))
-        .flatten()
-        .with_context(|| format!("adding {name}"))?;
+        .flatten();
+        match added {
+            Err(error) if refused(&error) => {
+                tracing::error!(pack = %name, error = format!("{error:#}"), "the database refused the pack");
+                s.failed += 1;
+                continue;
+            }
+            added => added.with_context(|| format!("adding {name}"))?,
+        }
         s.loaded += 1;
         s.pages += tail.entries.len() as u64;
     }
@@ -203,8 +230,7 @@ mod tests {
         std::fs::write(dir.path().join(".d_ver01.pack"), b"x").unwrap();
         std::fs::write(dir.path().join("notes.txt"), b"x").unwrap();
         let got = pack_files(dir.path()).unwrap();
-        assert_eq!(got.keys().collect::<Vec<_>>(), ["b_ver01.pack"]);
-        assert!(got["b_ver01.pack"] > 0);
+        assert_eq!(got, BTreeSet::from(["b_ver01.pack".to_owned()]));
     }
 
     /// The live test (`USNM_TEST_PAGE_TEXT_DB`, a location for `page_text_loader`). Skips
@@ -308,13 +334,31 @@ mod tests {
             .await
             .unwrap();
 
+        // A name the table doesn't take, sorted before the others, stops none of them.
+        write_pack(&packs, &format!("{run}+_ver01.pack"), &[(&page, KIND_LOC_ALTO)]);
+        write_pack(&packs, &format!("{run}_e_ver01.pack"), &[(&page, KIND_LOC_ALTO)]);
+        let named = run_ok(&opts(None)).await;
+        assert_eq!((named.loaded, named.already, named.failed), (1, 2, 2));
+
+        // A loaded pack that is reached through a link is the same pack, and one that keeps its
+        // size but can't be read is no longer counted as there.
+        let elsewhere = out.path().join("moved");
+        std::fs::rename(packs.join(&first), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, packs.join(&first)).unwrap();
+        assert_eq!(run_ok(&opts(None)).await.already, 3);
+        let whole = std::fs::read(&elsewhere).unwrap();
+        std::fs::write(&elsewhere, vec![0; whole.len()]).unwrap();
+        let spoilt = run_ok(&opts(None)).await;
+        assert_eq!((spoilt.already, spoilt.failed), (2, 3));
+        std::fs::write(&elsewhere, whole).unwrap();
+
         // A pack that went, and one whose size changed.
         std::fs::remove_file(packs.join(&first)).unwrap();
         let mut longer = std::fs::read(packs.join(&second)).unwrap();
         longer.push(0);
         std::fs::write(packs.join(&second), longer).unwrap();
         let four = run_ok(&opts(None)).await;
-        assert_eq!((four.already, four.failed), (0, 2));
+        assert_eq!((four.already, four.failed), (1, 3));
         assert!(four.missing >= 1);
     }
 

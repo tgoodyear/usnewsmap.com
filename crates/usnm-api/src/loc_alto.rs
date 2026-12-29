@@ -10,8 +10,8 @@
 //! LoC's ALTO is the fallback for pages we hold no text of our own for. It
 //! is served as LoC's and labelled so; nothing here compares it with ours.
 //!
-//! One table serves every release, since a pack's bytes never change and
-//! LoC's text doesn't depend on ours. While the table can't be asked, a
+//! One table serves every release, so a page LoC delivers again changes for
+//! all of them once its new pack is loaded. While the table can't be asked, a
 //! request that needs LoC's text is a 503 and hits go out without links to
 //! LoC's layouts; nothing else waits for it.
 

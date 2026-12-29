@@ -1,6 +1,6 @@
 -- Where each page's stored text is (#1907): the database usnm_page_text, separate from the
--- BOINC queue's (docs/ocr/loc-alto-packs.md, "The table"). Run as the database's owner; safe to
--- run again:
+-- BOINC queue's (docs/ocr/loc-alto-packs.md, "The table"). Run as a
+-- PostgreSQL superuser, which setting up the roles needs; safe to run again:
 --
 --   psql -d usnm_page_text -f setup.sql
 --

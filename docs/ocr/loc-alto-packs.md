@@ -139,7 +139,7 @@ That is one read of the index and one of a pack per page. `PackIndex` in `usnm_s
 
 A PostgreSQL table can hold the same facts as the index, so that a page is found with one query and pages can be joined with other tables. It is in its own database, `usnm_page_text`, apart from the BOINC queue's: a load of 24 million rows would compete with the queue's writes, and a fault in one shouldn't stop the other. The packs stay files. The API reads the table and no index (`USNM_PAGE_TEXT_DB` beside `USNM_LOC_ALTO_DIR`; 06 §6.3.14).
 
-`scripts/onprem/page-text/setup.sql` makes the tables, and `test_roles.sql` beside it checks what each role may do. CI runs both against a real server. Roles log in with a client certificate and have no password (ADR-0025).
+`scripts/onprem/page-text/setup.sql`, run as a PostgreSQL superuser, makes the tables and roles, and `test_roles.sql` beside it checks what each role may do. CI runs both against a real server. Roles log in with a client certificate and have no password (ADR-0025).
 
 | Table            | One row per   | Holds                                                                                                         |
 | ---------------- | ------------- | ------------------------------------------------------------------------------------------------------------- |
@@ -175,9 +175,9 @@ usnm-ocr-worker loc-alto-load --out DIR --db LOCATION [--limit N]
 | `--limit` | none                | Add at most this many packs this run                                                              |
 
 - **Only new packs are added.** A pack and its pages go in as one transaction, so a pack that is in the table has all its pages. An interrupted run loses the pack it was adding, and the next run goes on from there. New archives add their own rows and touch no others. The loader doesn't see the archives, so a pack that `loc-alto-pack` reports as `changed` is loaded like any other.
-- **There is no list per release.** A pack never changes, so a page's row stays right for every release. A release needs no step here.
-- **It reads each pack's entries, not its pages:** about 573 MB for all 3,011 packs, against the 3 TB they hold.
-- **It prints one JSON line of counts:** `packs`, `loaded`, `already`, `failed`, `missing` and `pages`. It exits non-zero if a pack can't be read or its size isn't the one in the table (`failed`), or if the table has a pack the directory lacks (`missing`). The other packs are still added. An error from the database stops the run.
+- **There is no list per release.** A release needs no step here. A pack never changes, so a row stays right. But when LoC delivers a page again and the new pack is loaded, the new copy is the one found for every release, older ones included. Its text can differ from the LoC text an older release was built with, until the next release is built. That is the price of one table. A label fixes the copy when it is written, though it doesn't record which delivery the release's text came from.
+- **It reads each pack's entries, not its pages:** about 573 MB for all 3,011 packs, against the 3 TB they hold. A rerun reads them again, to check that each loaded pack can still be read.
+- **It prints one JSON line of counts to stdout, and its log to stderr:** `packs`, `loaded`, `already`, `failed`, `missing` and `pages`. It exits non-zero if a pack can't be read, its size or number of pages isn't the one in the table, or the table refuses its name or an entry (`failed`), or if the table has a pack the directory lacks (`missing`). The other packs are still added. Any other error from the database stops the run.
 - **Packs first, then rows.** Where the API reads another copy of the packs, load the table after that copy has them: a row whose pack is missing there is an error for that page.
 - **One load at a time.** A second one stops at the start.
 
