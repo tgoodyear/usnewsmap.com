@@ -145,6 +145,13 @@ LOCK_RETRY_SECS = 5
 # (<lock>.gate) first. A taker at the gate looks again after this many seconds.
 HANDOFF_LOCK = "usnm-boinc-handoff.lock"
 GATE_RETRY_SECS = 0.5
+# While the gate is held no shared step can start. A holder of the hand-off lock can run for
+# minutes, so a waiting taker keeps the gate for this long, then leaves it open for a time. Long
+# steps that start in every open spell would starve it, so after GATE_PATIENCE_SECS, or half its
+# wait if that is shorter, it keeps the gate until it has the lock.
+GATE_HOLD_SECS = 60
+GATE_OPEN_SECS = 60
+GATE_PATIENCE_SECS = 600
 # How long a sliced bridge step (--slice-secs) lets the locks go before each slice, and the
 # longest slice: the host's other steps wait a few minutes at most for them. The gap is long because
 # the step holds the gate while it waits for the hand-off lock. With a short one it is back at the
@@ -393,7 +400,10 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
 
     With `gated`, the hand-off lock is taken before the others, as onprem-step.sh takes it: its gate
     first, kept while this waits for the hand-off lock itself, so that no new shared step gets in
-    ahead. Until it has both, a try touches no other lock. The gate is let go when another lock is
+    ahead. A step that already holds the lock can last for minutes, so at first the gate is kept for
+    GATE_HOLD_SECS, then left open for GATE_OPEN_SECS, in turn; after GATE_PATIENCE_SECS it is queued
+    for if it isn't free, and kept.
+    Until it has both, a try touches no other lock. The gate is let go when another lock is
     the one held, and once every lock is taken. That other lock is then queued for with nothing else
     held: steps that take it one after another, each queued before the last lets go, leave no moment
     in which a try now and then would find it free. The next try starts with it in hand. No order can
@@ -408,6 +418,7 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
         paths = sorted(paths, key=lambda path: path.name != HANDOFF_LOCK)
     started = time.monotonic()
     deadline = started + wait_secs
+    patient_until = started + min(GATE_PATIENCE_SECS, wait_secs / 2)
     waited_before = False
     first_busy = {}
     gate = None  # (path, handle, when it was taken) while held
@@ -487,7 +498,20 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
                     ready = (busy, handle, now)
                     lock_event("acquired", busy, now - first_busy.pop(busy), step, plan)
                 continue
-            time.sleep(min(GATE_RETRY_SECS if at_gate else LOCK_RETRY_SECS, max(0.0, deadline - time.monotonic())))
+            now = time.monotonic()
+            if gated and gate is None and busy.name == HANDOFF_LOCK + ".gate" and now >= patient_until:
+                # Queued for too: a try now and then could go on missing it while shared steps queue.
+                handle = queued_lock(busy, deadline - now)
+                if handle is not None:
+                    now = time.monotonic()
+                    gate = (busy, handle, now)
+                    lock_event("acquired", busy, now - first_busy.pop(busy), step, plan)
+                continue
+            pause = GATE_RETRY_SECS if at_gate else LOCK_RETRY_SECS
+            if gate and now < patient_until and now - gate[2] >= GATE_HOLD_SECS:
+                open_gate()
+                pause = min(GATE_OPEN_SECS, patient_until - now)
+            time.sleep(min(pause, max(0.0, deadline - time.monotonic())))
     finally:
         open_gate()
 
