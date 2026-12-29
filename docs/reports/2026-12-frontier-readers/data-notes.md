@@ -1,6 +1,6 @@
 # Data notes: Claude models as newspaper readers
 
-The data set `report-2026-12-frontier-readers` holds the scores behind parts 1 and 3 of the [report](report.md). It has numbers and ids only: no reading, no transcription and no picture. The [source-rights notice](../report-data-rights.txt) names the sources.
+The data isn't kept in the repository. It is in the release [`data-report-2026-12-frontier-readers-20261229-1d9bc10`](https://github.com/tgoodyear/usnewsmap.com/releases/tag/data-report-2026-12-frontier-readers-20261229-1d9bc10), which holds the scores behind parts 1 and 3 of the [report](report.md). It has numbers and ids only: no reading, no transcription and no picture. The [source-rights notice](../report-data-rights.txt) names the sources.
 
 To fetch it into `data/` and work out the main figures again:
 

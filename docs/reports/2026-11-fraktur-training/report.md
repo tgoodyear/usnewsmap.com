@@ -33,7 +33,7 @@ The [result comment](https://github.com/tgoodyear/usnewsmap.com/issues/2127#issu
 
 ## Data
 
-The data set `report-2026-11-fraktur-training` holds the scores in one file, `lines.csv`, with a row for each of the 26,314 lines: `title`, `page`, `line`, `chars` (characters in the reference) and the edits of each model (`edits_stock`, `edits_trained` and `edits_trained_synthetic`). It has no text. The pages are from Chronicling Germany (Schultze et al. 2025, CC BY-NC 4.0); the [source-rights notice](../report-data-rights.txt) has the terms.
+The data isn't kept in the repository. The release [`data-report-2026-11-fraktur-training-20261229-1d9bc10`](https://github.com/tgoodyear/usnewsmap.com/releases/tag/data-report-2026-11-fraktur-training-20261229-1d9bc10) holds the scores in one file, `lines.csv`, with a row for each of the 26,314 lines: `title`, `page`, `line`, `chars` (characters in the reference) and the edits of each model (`edits_stock`, `edits_trained` and `edits_trained_synthetic`). It has no text. The pages are from Chronicling Germany (Schultze et al. 2025, CC BY-NC 4.0); the [source-rights notice](../report-data-rights.txt) has the terms.
 
 ```sh
 scripts/ops/data-assets.sh --fetch --set report-2026-11-fraktur-training
