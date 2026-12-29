@@ -3501,7 +3501,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         with open(os.path.join(templates, "batch-inventory.py"), "w") as f:
             f.write("import json, sys\nargs = sys.argv[1:]\n"
                     "json.dump({'nonce': args[args.index('--nonce') + 1]}, open(args[args.index('--out') + 1], 'w'))\n")
-        # #2518: the step that gives a timed out single page one attempt runs before the inventory.
+        # #2518: the step that gives a timed out single page three tries runs before the inventory.
         with open(os.path.join(templates, "single-page-timeouts.py"), "w") as f:
             f.write("import os, sys\nopen(os.environ['STUB_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
                     "sys.exit(int(os.environ.get('SET_ASIDE_EXIT', '0')))\n")
@@ -3521,7 +3521,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         # The native trusted hosts (#1780) are listed first, from the BOINC host's trust list.
         trusted = "host-trust native-trusted --trust /share/gold/trust.json"
         settle = ("settle --mysql-defaults-file /dev/null --database usnmocr --handoff " + handoff +
-                  " --deadline-secs 120 --journal /share/maintenance/single-page-timeouts.jsonl")
+                  " --deadline-secs 120 --tries 3 --journal /share/maintenance/single-page-timeouts.jsonl")
         r = run(BATCH_SCOPE="native-feed-9")
         self.assertEqual(r.returncode, 0, r.stderr)
         scoped = os.path.join(handoff, "scheduler-plans", "native-feed-9")
@@ -3560,6 +3560,19 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 with open(self.log) as f:
                     self.assertEqual(f.read().splitlines(), [trusted, put])
                 self.assertIn("must be 1, preview or 0", r.stderr)
+        # The number of tries is 1 to 3, and any other value skips the step too.
+        r = run(USNM_SINGLE_PAGE_TIMEOUT_TRIES="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(self.log) as f:
+            self.assertEqual(f.read().splitlines(),
+                             [trusted, settle.replace("--tries 3", "--tries 1") + " --apply", put])
+        for value in ("", "0", "4", "three"):
+            with self.subTest(tries=value):
+                r = run(USNM_SINGLE_PAGE_TIMEOUT_TRIES=value)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), [trusted, put])
+                self.assertIn("must be 1, 2 or 3", r.stderr)
         for bad in ("Native-9", "../x", "a/b", "-x"):
             with self.subTest(scope=bad):
                 r = run(BATCH_SCOPE=bad)

@@ -144,7 +144,7 @@ line that has the class. The server keeps it in the note it writes for the page.
   page can't keep breaking bundles. The hand-off `collect` sees only the marker, changes
   nothing and succeeds. The dispatch record stays `reserved`, so the next tick submits the
   page again. If its single-page unit fails too, the page ends as a terminal failure, as it
-  would have before. A single-page unit that runs past the Tesseract limit gets one attempt and is
+  would have before. A single-page unit that runs past the Tesseract limit gets three tries and is
   then set aside
   ([A single page that runs past the Tesseract limit](../server/batch-scheduler.md#a-single-page-that-runs-past-the-tesseract-limit-2518)).
 - **Reconciliation.** An uncertain bundle submission leaves every member `submitting`, and

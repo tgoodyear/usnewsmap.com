@@ -2,12 +2,14 @@
 """Set aside single-page OCR workunits whose page ran past the Tesseract time limit (#2518).
 
 A page that makes Tesseract run past its limit in a bundle goes back to the queue as a
-workunit of its own. Alone it runs past the limit again, and an ordinary workunit is sent
-again until three results have failed, each holding a core for the whole limit. This step
-gives such a page one attempt.
+workunit of its own. Alone it can run past the limit again, and each such try holds a core
+for the whole limit. The computer is often too slow or too busy: in December 2026 most of
+the pages that were sent again after a timeout were then read on another computer. This step
+gives such a page three tries (`--tries`). An ordinary workunit would allow a fourth, because
+BOINC fails a unit when its errors exceed `max_error_results`, which is 3.
 
-`settle` reads the single-page `usnm_ocr` workunits that are still open, have a result that
-ended as a client error whose output holds the Tesseract time limit message, and have no
+`settle` reads the single-page `usnm_ocr` workunits that are still open, have as many
+results as `--tries` that ended as a client error at the Tesseract time limit, and have no
 result in progress. Without `--apply` it prints what it would do and writes nothing. With
 `--apply` it writes each workunit to the journal as planned, then, in one transaction per
 workunit that locks the unit and its results and checks them again, sets `max_error_results`
@@ -22,7 +24,7 @@ deletes a row or a file, and never touches a scan.
 Each run also checks the units set aside before, and ends a result the transitioner added
 after the fact. A run has a time limit of its own (`--deadline-secs`).
 
-A workunit that failed for any other reason is not matched and keeps its three attempts. A
+A workunit that failed for any other reason is not matched and keeps its ordinary retries. A
 bundle workunit is never matched: its name has another form.
 """
 import argparse
@@ -55,6 +57,10 @@ MAX_LIMIT = 5000
 PAGE = 500
 MAX_PAGES = 40
 CHUNK = 100
+# The tries a page gets at the limit. A unit has failed by itself at its fourth error, so
+# more than three would never be reached.
+DEFAULT_TRIES = 3
+MAX_TRIES = 3
 # One run's time in seconds, so the inventory that follows always has its own.
 DEFAULT_DEADLINE = 120
 MAX_DEADLINE = 600
@@ -64,9 +70,16 @@ SWEEP_UNITS = 1000
 # A unit with a result in progress, or one that came back as a success and waits for the
 # validator, is not matched: that attempt finishes. The time limit must be the unit's newest
 # client error, which is the one `spool-out` records for the page (#1869). If a later attempt
-# failed another way, the unit keeps its ordinary retries.
+# failed another way, the unit keeps its ordinary retries. The fifth column holds the end of
+# each client error's output, newest first, so `find` can count the timeouts among them. It is
+# far longer than the 1,024 bytes `GROUP_CONCAT` returns by default.
 CANDIDATES = """
-SELECT w.name, r.id, r.hostid, r.exit_status, HEX(RIGHT(r.stderr_out, {tail})),
+SET SESSION group_concat_max_len = 1048576;
+SELECT w.name, r.id, r.hostid, r.exit_status,
+       (SELECT GROUP_CONCAT(COALESCE(HEX(RIGHT(t.stderr_out, {tail})), '')
+                            ORDER BY t.id DESC SEPARATOR ',')
+          FROM result t
+         WHERE t.workunitid = w.id AND t.server_state = {over} AND t.outcome = {client_error}),
        (SELECT COUNT(*) FROM result e
          WHERE e.workunitid = w.id AND e.server_state = {over} AND e.outcome = {client_error})
   FROM workunit w
@@ -84,6 +97,9 @@ SELECT w.name, r.id, r.hostid, r.exit_status, HEX(RIGHT(r.stderr_out, {tail})),
    AND r.id = (SELECT MAX(l.id) FROM result l
                 WHERE l.workunitid = w.id AND l.server_state = {over}
                   AND l.outcome = {client_error})
+   AND (SELECT COUNT(*) FROM result c
+         WHERE c.workunitid = w.id AND c.server_state = {over}
+           AND c.outcome = {client_error}) >= {tries}
    AND NOT EXISTS (SELECT 1 FROM result p
                     WHERE p.workunitid = w.id
                       AND (p.server_state = {in_progress}
@@ -221,8 +237,11 @@ def page_of(handoff, job):
         return None
 
 
-def find(sql, limit, deadline=None):
-    """Up to `limit` workunits to set aside, in the order their first timeout was read.
+def find(sql, limit, deadline=None, tries=DEFAULT_TRIES):
+    """Up to `limit` workunits to set aside, in the order of their newest timeouts.
+
+    A unit is accepted when its newest client error is a timeout and at least `tries` of its
+    client errors are.
 
     The limit counts accepted workunits. Rows that are rejected here are passed over by
     reading on from the last result id, for at most MAX_PAGES queries and until the run's
@@ -235,23 +254,25 @@ def find(sql, limit, deadline=None):
             break
         rows = sql(CANDIDATES.format(
             tail=TAIL_BYTES, over=OVER, client_error=CLIENT_ERROR, in_progress=IN_PROGRESS,
-            success=SUCCESS, app=APP, text=TIMEOUT_TEXT, after=after, page=PAGE))
+            success=SUCCESS, app=APP, text=TIMEOUT_TEXT, after=after, page=PAGE,
+            tries=tries))
         for row in rows:
             if len(row) != 6 or not row[1].isdigit():
                 continue
-            name, result, host, exit_status, tail_hex, errors = row
+            name, result, host, exit_status, tails_hex, errors = row
             after = max(after, int(result))
             match = NAME.fullmatch(name)
             if not match or name in found:
                 continue
             try:
-                tail = binascii.unhexlify(tail_hex).decode("utf-8", "replace")
+                timeouts = [timed_out(binascii.unhexlify(tail).decode("utf-8", "replace"))
+                            for tail in tails_hex.split(",")]
                 entry = {"workunit": name, "job": match.group(1), "result": int(result),
                          "host": int(host), "exit_status": int(exit_status),
-                         "error_results": int(errors)}
+                         "error_results": int(errors), "timeouts": sum(timeouts)}
             except (binascii.Error, ValueError):
                 continue
-            if timed_out(tail):
+            if timeouts[0] and sum(timeouts) >= tries:
                 found[name] = entry
                 if len(found) >= limit:
                     return list(found.values())
@@ -304,10 +325,10 @@ def sweep(sql, names):
                          over=OVER, didnt_need=DIDNT_NEED, unsent=UNSENT))
 
 
-def settle(sql, journal, handoff, limit, apply, now, deadline=None):
+def settle(sql, journal, handoff, limit, apply, now, deadline=None, tries=DEFAULT_TRIES):
     """Sets the found workunits aside. Returns (found, set aside)."""
     if not apply:
-        return find(sql, limit, deadline), []
+        return find(sql, limit, deadline, tries), []
     os.makedirs(os.path.dirname(journal) or ".", exist_ok=True)
     # The journal's lock keeps two runs apart. It is taken without waiting: a run that finds
     # it held leaves the work to the run that holds it (`Busy`). Each unit is written to the journal as planned
@@ -320,7 +341,7 @@ def settle(sql, journal, handoff, limit, apply, now, deadline=None):
             raise Busy() from None
         done, earlier = reconcile(sql, journal, out, now)
         sweep(sql, earlier + [line["workunit"] for line in done])
-        found = find(sql, limit, deadline)
+        found = find(sql, limit, deadline, tries)
         for start in range(0, len(found), CHUNK):
             if deadline and deadline.over():
                 break
@@ -377,6 +398,8 @@ def main(argv=None, sql=None, out=sys.stdout):
     settle_args.add_argument("--handoff", default="",
                              help="the server's hand-off directory, to name each page")
     settle_args.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
+    settle_args.add_argument("--tries", type=int, default=DEFAULT_TRIES,
+                             help="the timeouts after which a page is set aside")
     settle_args.add_argument("--deadline-secs", type=int, default=DEFAULT_DEADLINE,
                              help="the time the run may take")
     settle_args.add_argument("--apply", action="store_true",
@@ -390,6 +413,8 @@ def main(argv=None, sql=None, out=sys.stdout):
         return 0
     if not 1 <= args.limit <= MAX_LIMIT:
         parser.error(f"--limit must be 1 to {MAX_LIMIT}")
+    if not 1 <= args.tries <= MAX_TRIES:
+        parser.error(f"--tries must be 1 to {MAX_TRIES}")
     if not re.fullmatch(r"[A-Za-z0-9_]+", args.database):
         parser.error("invalid database name")
     if not 1 <= args.deadline_secs <= MAX_DEADLINE:
@@ -400,7 +425,7 @@ def main(argv=None, sql=None, out=sys.stdout):
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         found, done = settle(sql, args.journal, args.handoff, args.limit, args.apply, now,
-                             deadline)
+                             deadline, args.tries)
     except Busy:
         print(json.dumps({"reason": REASON, "applied": False,
                           "skipped": "another run holds the journal"}), file=out)
