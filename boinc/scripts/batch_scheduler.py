@@ -7705,12 +7705,6 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         admitted = needs_admission and acquire_admission(admission, transport)
         if admitted:
             demand, room_in_flight, room_pending, records, fresh = fresh_room()
-            # Count again under the lock (#2131): plans admitted one after another each see what
-            # the ones before them exported, so none exports past the high mark on a stale count.
-            journal_count = len(records)
-            journal_capped = journal_soft_cap(journal_count, journal_capped)
-            state["journal_soft_cap"] = journal_capped
-            state["journal_count"] = journal_count
             room_inventory = fresh
             room_workunits = room_in_flight
             # The other apps' share as the fresh inventory has it, with the total it goes with.
@@ -7723,6 +7717,14 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             global_free = max(0, global_room(cohort_info, global_pending + admission_extra, room_other)
                               - replay_reserve)
             free = min(cohort_free, global_free)
+        if admitted or not needs_admission:
+            # Count again under the lock (#2131): plans admitted one after another each see what
+            # the ones before them exported, so none exports past the high mark on a stale count.
+            # Beside a refill worker, the newest read is the one the collect step may have made.
+            journal_count = len(records)
+            journal_capped = journal_soft_cap(journal_count, journal_capped)
+            state["journal_soft_cap"] = journal_capped
+            state["journal_count"] = journal_count
     # Another plan's submit in flight (above): checked again on the admission lock's fresh
     # inventory and journals when there are, whatever the first read showed, since another
     # plan may have begun submitting since. This plan's own or an unnamed job submitting there is

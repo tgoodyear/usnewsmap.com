@@ -11889,6 +11889,25 @@ class RefillWorkerTests(unittest.TestCase):
         self.assertEqual((lock.taken, len(reads)), (1, 2))
         self.assertTrue(published)
 
+    def test_the_tick_counts_the_journals_the_collect_read(self):
+        self.worker_job(1)
+        self.fake.jobs[f"{1:064x}"].update(stage="submitted", spool="/project/usnmocr/results/batch1")
+        self.write()
+        records, reads = self.fake.records, []
+
+        def read():
+            reads.append(1)
+            if len(reads) == 2:
+                self.worker_job(2)  # the worker exports a page during the collect
+            return records()
+
+        self.fake.records = read
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=self.Admitted(),
+                           refill_worker=self.file, journal_high=2, journal_low=1)
+        self.assertFalse(event["admission"]["held"])
+        self.assertEqual((event["journals"], self.state["journal_count"]), (2, 2))
+        self.assertTrue(self.state["journal_soft_cap"])
+
     def test_when_the_refill_part_needs_the_admission_lock(self):
         needs = batch.refill_needs_admission
         self.assertFalse(needs({}, self.file))
