@@ -366,6 +366,20 @@ class OursReadings(unittest.TestCase):
         self.assertEqual(rep["ours_reader"], "qwen")
         self.assertEqual(rep["ours_rows_unmatched"], 0)
 
+    def test_leave_out_with_readings_from_a_list_with_or_without_the_word(self):
+        crops = os.path.join(self.d, "crops.jsonl")
+        ids = os.path.join(self.d, "unreadable.txt")
+        open(ids, "w").write("it/qwen-loc-v1/sn1_1900-01-01_ed-1_seq-1~7\n")
+        for listed_with in ((), ("--leave-out", ids)):
+            self.build("list", "--list-ours-crops", crops, *listed_with)
+            rows = [json.loads(l) for l in open(crops)]
+            self.assertEqual(any(r["id"].endswith("~7") for r in rows), not listed_with)
+            tasks, rep, _ = self.build("out", "--ours-readings", self.readings(rows), "--leave-out", ids)
+            self.assertFalse(any(t["id"].endswith("~7") for t in tasks))
+            self.assertEqual((rep["left_out_unreadable"], rep["ours_rows_unmatched"]), (1, 0))
+            self.assertEqual(rep["candidates"], sum(rep.get(k, 0) for k in tp.OURS_COUNTS))
+            self.assertEqual(rep["candidates"], rep["disagree"] - 1)
+
     def test_bidi_controls_are_cleaned_before_the_checks(self):
         # word 3 (LoC "sat") read as "sat" plus a left-to-right mark agrees with LoC once cleaned, as the task
         # text would be; word 4 read as the mark alone is empty, not a task with a blank choice

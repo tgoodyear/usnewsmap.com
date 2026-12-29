@@ -725,18 +725,17 @@ def main(argv=None) -> None:
         else:
             tess = parse_tsv(open(os.path.join(root, page["tsv"]), encoding="utf-8").read())
         rows, c = page_candidates(page, loc, tess, args, stats)
+        if leave_out:  # before the reader's readings, so a word left out counts the same in both runs of --ours-readings
+            out = [r for r in rows if r["id"] in leave_out]
+            left_out.update(r["id"] for r in out)
+            seen.update(clip_keys(r, args, size)[2] for r in out)
+            rows = [r for r in rows if r["id"] not in leave_out]
+            for counts in (c, stats):
+                counts["left_out_unreadable"] += len(out)
+                counts["candidates"] -= len(out)
         if ours is not None:
             rows = use_ours(rows, ours, reader, args, size, c, seen)
             stats.update({k: c[k] for k in OURS_COUNTS})
-        if leave_out:
-            out = {r["id"] for r in rows} & leave_out
-            left_out |= out
-            rows = [r for r in rows if r["id"] not in out]
-            c["left_out_unreadable"] = len(out)
-            stats["left_out_unreadable"] += len(out)
-            count = "ours_candidates" if ours is not None else "candidates"
-            c[count] -= len(out)
-            stats[count] -= len(out)
         all_rows[page["page"]] = rows
         per_page.append({"page": page["page"], "page_id": page.get("page_id"), "date": page["date"],
                          "damage_rate": page.get("damage_rate"), **dict(sorted(c.items()))})
