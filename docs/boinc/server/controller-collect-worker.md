@@ -8,7 +8,7 @@ A plan's tick does everything in turn: refill, collect, archive, reports. While 
 
 The worker looks for finished pages every 30 seconds (`--poll-secs`), and goes on after five seconds while more are waiting. Each look reads the inventory and every plan's journals. When a look leaves nothing to go on with, the worker therefore rests for at least ten times what the reading took, up to 15 minutes. Several plans are collected side by side and do not wait for each other. The worker works in _holds_:
 
-1. It takes the tick lock (shared) and its own lock record on the BOINC host, `<plan>-collect`.
+1. It takes the tick lock (shared) and its own lock record on the BOINC host, `<plan>-collect`, and one more for each further [lane](#lanes).
 2. It reads the inventory, the journals and the tick's state, and lists the plan's pages that have a result and no published journal. Pages kept back by a held scope, passed over by the plan or already archived are left out, as in the tick. A page kept because its host had no gold report is [taken again](#results-kept-for-a-gold-report) once the host has one. So is a page whose journal does not match the allocation in the tick's state, or whose jobs are not one chain of retries, until the tick or an operator has dealt with it. A reservation of another plan that the tick passed over counts again as soon as that plan holds the message again.
 3. For one group of up to 100 pages after another, it brings the results to the hand-off store and publishes them, with the tick's own two steps (`spool-out` and `collect`). It publishes a group only when `spool-out` sent the trust list after the group's results. If not, the next hold tries the group again.
 4. After `hold_groups` groups, or after 20 minutes with at least one group done, it begins no other group and gives the locks back.
@@ -17,6 +17,17 @@ The worker looks for finished pages every 30 seconds (`--poll-secs`), and goes o
 - **The archive.** A dispatch archive takes the tick lock alone, so it never runs beside the worker. Before a hold, between groups and between a group's two steps, the worker looks at the lock that the archive holds while it waits or works. It begins nothing while that lock is taken, so several plans' holds cannot keep the archive waiting. It looks for the pause file in the same places.
 - **No state, no database.** The journals say what is published. A hold that was cut off leaves the rest of its pages as they were, and the next hold finds them. The worker reads the tick's state file and never writes it.
 - **Whose turn it is.** The tick notes in its state that it leaves the results to the worker. Without that note the worker does nothing, so the two do not both collect.
+
+## Lanes
+
+With `lanes` above 1, a hold works on that many groups at once. Each lane takes the next group that no other lane has, and runs that group's two steps one after the other. A page is in one group only, and both steps work page by page, so lanes do not touch the same files.
+
+- The second lane's lock record is `<plan>-collect-2`, up to `<plan>-collect-4`. The lanes' steps share the hand-off lock on the BOINC host, as they do with the tick's.
+- A pause, a stop or a waiting archive ends every lane after its running step.
+- Uploads of the trust list wait for each other on the BOINC host, so an older list never replaces a newer one.
+- The next hold begins after the groups that ended without a gap.
+
+Every lane is a container of its own on the BOINC host, which publishes up to `--collect-parallel` pages at once. Raise `lanes` one at a time and look at that computer's load and memory.
 
 ## Results kept for a gold report
 
@@ -48,19 +59,20 @@ In `/etc/usnm/boinc-controller.json`, for the plan:
 }
 ```
 
-| Setting             | Default | Meaning                                                      |
-| ------------------- | ------- | ------------------------------------------------------------ |
-| `live`              | `false` | Collect the plan. Otherwise the worker leaves it alone.      |
-| `controller_config` |         | The configuration that the plan's tick reads.                |
-| `flags`             |         | The plan's flags file.                                       |
-| `state_dir`         |         | The tick's state directory.                                  |
-| `hold_groups`       | 10      | Groups of pages before the locks are given back, at most 50. |
+| Setting             | Default | Meaning                                                       |
+| ------------------- | ------- | ------------------------------------------------------------- |
+| `live`              | `false` | Collect the plan. Otherwise the worker leaves it alone.       |
+| `controller_config` |         | The configuration that the plan's tick reads.                 |
+| `flags`             |         | The plan's flags file.                                        |
+| `state_dir`         |         | The tick's state directory.                                   |
+| `hold_groups`       | 10      | Groups of pages before the locks are given back, at most 200. |
+| `lanes`             | 1       | Groups worked on at once, at most 4.                          |
 
 `repo`, `tick_lock`, `side_by_side`, `paused` and `archive_lock` have the paths of the installed units as defaults. The tick refuses shortened flag names together with `--collect-worker`, because the worker knows only the full ones. The size of a group and the pages published at once come from the plan's own flags, `--collect-group-jobs` and `--collect-parallel`.
 
 The worker is for container plans fed from the queue. It refuses a plan with `spot_check`, because the spot check draws from the pages the tick collected, and one with `native_hosts`, a cohort or a re-read list. The tick refuses `--collect-worker` for the same plans. The worker also refuses a flag that it does not know.
 
-The plan's name can have at most 55 characters, because the worker adds `-collect` to it for its lock. A raised journal cap must be in the plan's flags as `--max-journals`: the worker does not see the tick's `USNM_MAX_JOURNALS`, and the tick refuses `--collect-worker` with only that.
+The plan's name can have at most 55 characters, because the worker adds `-collect` to it for its lock, and at most 53 with more than one lane. A raised journal cap must be in the plan's flags as `--max-journals`: the worker does not see the tick's `USNM_MAX_JOURNALS`, and the tick refuses `--collect-worker` with only that.
 
 The worker reads its configuration once, when it starts. After every change to it, run `systemctl restart usnm-controller-collect.service`, which waits for the running step.
 
@@ -114,4 +126,4 @@ Compare a day before with a day after:
 - the unsent work, and how long a refill takes while the worker collects,
 - the `secs`, `tried`, `failed` and `left` of the worker's `collected` lines.
 
-The worker takes the collecting out of the tick. It does not make a group faster.
+The worker takes the collecting out of the tick. It does not make a group faster, but `lanes` lets several run at once.
