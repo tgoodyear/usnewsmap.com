@@ -314,7 +314,9 @@ async function send(request, env, me) {
 // gets the comparisons it lacks. Returns how much there was to compare.
 async function store(env, task, r) {
   const ok = task.word ? Number(wordAt(r.text, task.word, task.word_at)) : null;
-  const near = "task = ?1 AND (?3 = 'own' OR account = 'own' OR model = ?2)";
+  // The readings this one may be compared with, and itself. Saving checks the same list, so an approval in between counts as a change.
+  const approved = (who) => `EXISTS (SELECT 1 FROM accounts WHERE id = ${who} AND approved = 1)`;
+  const near = `task = ?1 AND (?3 = 'own' OR account = 'own' OR (model = ?2 AND (account = ?3 OR (${approved("account")} AND ${approved("?3")}))))`;
   const put = env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of)
     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3)
     AND EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = CASE ?4 WHEN 'self' THEN ?2 ELSE ?4 END AND account = ?5) ON CONFLICT DO NOTHING`);
@@ -322,12 +324,11 @@ async function store(env, task, r) {
   for (let n = 0; n < 8; n++) {
     // The account is read before the readings, so a copy of this one that used the last place is seen below.
     const [[me], [seen], there, done] = (await env.DB.batch([
-      env.DB.prepare(`SELECT approved, ${SENT(1)} AS sent FROM accounts WHERE id = ?1 AND disabled = 0`).bind(r.account),
+      env.DB.prepare(`SELECT approved, CASE approved WHEN 0 THEN ${SENT(1)} END AS sent FROM accounts WHERE id = ?1 AND disabled = 0`).bind(r.account),
       env.DB.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(at), 0) AS stamp FROM readings WHERE ${near}`).bind(task.id, r.model, r.account),
-      env.DB.prepare(`SELECT r.model, r.account, r.text, r.boxes FROM readings r LEFT JOIN accounts a ON a.id = r.account WHERE ${near}
-        AND (?3 = 'own' OR r.account IN ('own', ?3) OR (a.approved = 1 AND EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND approved = 1)))
-        ORDER BY (r.model = ?2 AND r.account = ?3) DESC, r.account = 'own' DESC, r.at LIMIT CASE WHEN ?3 = 'own' THEN -1 ELSE ${COMPARED + 1} END`).bind(task.id, r.model, r.account),
-      env.DB.prepare("SELECT model, account, against, other FROM compared WHERE task = ?1 AND (model = ?2 OR against = ?2)").bind(task.id, r.model),
+      env.DB.prepare(`SELECT model, account, text, boxes FROM readings WHERE ${near}
+        ORDER BY (model = ?2 AND account = ?3) DESC, account = 'own' DESC, at LIMIT CASE WHEN ?3 = 'own' THEN -1 ELSE ${COMPARED + 1} END`).bind(task.id, r.model, r.account),
+      env.DB.prepare("SELECT model, account, against, other FROM compared WHERE task = ?1 AND (model = ?2 OR against = ?2) AND (?3 = 'own' OR ?3 IN (account, other))").bind(task.id, r.model, r.account),
     ])).map((x) => x.results);
     const had = there.find((o) => o.model === r.model && o.account === r.account);
     if (!had && r.account !== "own") {
