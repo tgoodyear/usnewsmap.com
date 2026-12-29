@@ -273,6 +273,9 @@ async function admin(request, env, path) {
     await env.DB.prepare("INSERT INTO invites (code_hash, account, created) VALUES (?1, ?2, ?3)").bind(await sha256(code), b.account ?? null, Date.now()).run();
     return json({ invite: code });
   }
+  if (route === "POST accounts") {
+    return json({ accounts: (await env.DB.prepare("SELECT a.id, a.name, a.created, a.disabled, (SELECT COUNT(*) FROM readings r WHERE r.account = a.id) AS readings FROM accounts a ORDER BY a.created").all()).results });
+  }
   if (route === "POST disable") {   // stops the account and takes its readings out of every figure
     const id = str((await readJson(request)).account, "account", 40);
     await env.DB.batch(["UPDATE accounts SET disabled = 1 WHERE id = ?1", "DELETE FROM compared WHERE account = ?1 OR other = ?1", "DELETE FROM readings WHERE account = ?1"].map((q) => env.DB.prepare(q).bind(id)));

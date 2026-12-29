@@ -1,6 +1,6 @@
 # Open reading test
 
-People run their own model over pictures cut from historic American newspapers, and the site compares what it read with this project's own readers. This is a first version that runs on one computer. Nothing deploys it, and `wrangler.jsonc` holds placeholder ids.
+People run their own model over pictures cut from historic American newspapers, and the site compares what it read with this project's own readers. It runs at bench.usnewsmap.com. Signing in needs an invite code.
 
 ## How it works
 
@@ -15,6 +15,7 @@ People run their own model over pictures cut from historic American newspapers, 
 - **Same places** compares where two readers say the text is. Boxes are paired one to one where they overlap by at least half (intersection over union). The figure is twice the pairs divided by all the boxes in both readings, so a missing box and a made-up box both lower it. It is given for lines, for words when both readers have word boxes, and for words that also have the same text. It is agreement too: no boxes drawn by people are loaded, so there is no position accuracy yet. A model that sends no boxes shows "no positions", not zero.
 - **Settled words** measure accuracy. On check lines, volunteers looked at the print and settled one word. A reading is right if that word appears within a fifth of the line of its place. Only sets that have closed are used.
 - **Repeat** is the agreement between different accounts' runs of the same model.
+- One of this project's own readers gets a column only when it has read at least 100 of the pages in view.
 - A model is ranked only with settled words from 300 pages, runs by three accounts, and a repeat of 95% or more. The one closed English set loaded so far has 63 pages, so no model can be ranked yet.
 
 ## Positions
@@ -32,4 +33,21 @@ People run their own model over pictures cut from historic American newspapers, 
 
 `dev/test.sh` needs Node 22 or later and Python 3.9 or later. It runs the unit tests, then starts the site locally and walks through invites, `run.py`, scoring and refusals. `--keep` leaves the site running.
 
+## Operating it
+
+An operator deploys the site from merged main with `deploy.sh`, which checks that the live `/build.txt` then names the same files. No workflow deploys it. The Worker `usnm-bench` keeps its data in the D1 database `usnm-bench` and its pictures in the R2 bucket `usnm-bench-images`. The Workers deploy token can't create or change either one: `schema.sql` is run by hand with an account token, once, as `npx wrangler d1 execute usnm-bench --remote --file schema.sql`.
+
+`admin.sh` runs the admin actions, with the admin token from Key Vault (`usnm-prod-bench-admin-token`):
+
+| Command                                  | What it does                                                                                           |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `admin.sh --action set-token`            | Makes the token if there is none and sets it on the Worker. Until then every admin request is refused. |
+| `admin.sh --action invite`               | Prints an invite code for a new contributor.                                                           |
+| `admin.sh --action invite --account ID`  | Prints a code that signs an existing contributor in again with a new token.                            |
+| `admin.sh --action accounts`             | Lists the accounts and how many readings each has sent.                                                |
+| `admin.sh --action disable --account ID` | Stops an account and deletes its readings. This can't be undone.                                       |
+| `admin.sh --action load --dir DIR`       | Loads a set. `--readings-from N` resumes a load that stopped.                                          |
+
 `load.mjs` loads a set: `tasks.jsonl`, `images.jsonl` and `readings.jsonl` in one folder. Task ids and picture names are random, so they don't give away the page.
+
+The results table is kept in memory for `RESULTS_SECONDS` (in `wrangler.jsonc`), so a new reading can take a minute to show.

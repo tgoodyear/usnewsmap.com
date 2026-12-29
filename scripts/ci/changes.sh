@@ -19,7 +19,7 @@
 # edge: the Cloudflare fallback Worker (edge/fallback-worker/: JavaScript, its Wrangler config
 # and deploy script), whose job runs its node:test tests and shellchecks the script (ADR-0027, #1098),
 # the BOINC dashboard feed Worker (edge/boinc-feed/: JavaScript, fixtures and Wrangler config)
-# and the validator Container's Worker (edge/validator-container/),
+# the validator Container's Worker (edge/validator-container/) and the open reading test (edge/bench/),
 # whose node:test tests run in the same job.
 # check: check.usnewsmap.com (edge/check/: its Worker, page, language configurations, scripts and
 # task-building tools; #1620), whose job tests, lints and dry-run builds them.
@@ -332,10 +332,10 @@ page_language='^(crates/usnm-core/src/page_language/|crates/usnm-core/src/lang\.
 contrib='^(boinc/|web/public/\.well-known/|fixtures/ocr-gold/(selections/|bundle-v[12]\.lock\.json$)|scripts/ocr-survey/transcription\.py$|infra/workbooks/boinc\.json$|crates/usnm-boinc/|scripts/ci/(check-boinc-server-image|registry-retry)\.sh$)'
 # shellcheck disable=SC2034 # read by name through ${!part}
 ocr_gold='^(scripts/ocr-survey/|fixtures/ocr-gold/|crates/usnm-ocr-survey/tests/golden/)'
-# The fallback Worker and the BOINC dashboard feed and mail Workers: their source, tests, fixtures, Wrangler
+# The fallback Worker, the BOINC dashboard feed and mail Workers and the open reading test: their source, tests, fixtures, Wrangler
 # configs and deploy script (their READMEs count as documentation, above).
 # shellcheck disable=SC2034 # read by name through ${!part}
-edge='^edge/(fallback-worker|boinc-feed|boinc-mail|validator-container)/'
+edge='^edge/(fallback-worker|boinc-feed|boinc-mail|validator-container|bench)/'
 # check.usnewsmap.com: everything under edge/check/ but its Markdown.
 # shellcheck disable=SC2034 # read by name through ${!part}
 check='^edge/check/'

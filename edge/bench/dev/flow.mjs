@@ -61,6 +61,7 @@ assert.equal((await call("/api/readings", { model, task: "t1", text: "a@b.com" }
 assert.equal((await call("/api/models", { ...tess, terms: true }, ann)).status, 409);
 assert.equal((await call("/api/models", { name: "x", provider: "y" }, ann)).status, 400);
 // one of our readers that arrives late is compared with everything already there
+assert.ok((await call("/admin/accounts", {}, ADMIN)).body.accounts.every((a) => a.id && !("token_hash" in a)));
 await call("/admin/readings", jl(tasks.map((t) => ({ reader: qwen, task: t.id, text: "the white horse here" }))), ADMIN, true);
 const batch = JSON.stringify((await call("/api/batch?size=5&model=" + (await call("/api/models", { name: "other", provider: "y", settings: {}, terms: true }, ann)).body.model, undefined, ann)).body.items);
 assert.ok(batch.length > 100 && !/house|"page"|word|"p0"|lang/.test(batch), "a batch says nothing about the page or the answer");
