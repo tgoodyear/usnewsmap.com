@@ -16,6 +16,10 @@ pub enum Kind {
     Request,
     /// A vision-language model, on regions of one page or several.
     Qwen,
+    /// NDLOCR-Lite, one Japanese page.
+    Ndlocr,
+    /// Surya, one page or one region of it.
+    Surya,
 }
 
 impl Kind {
@@ -24,6 +28,8 @@ impl Kind {
             ("_ocr_bundle_json", Self::Bundle),
             ("_request_json", Self::Request),
             ("_qwen_json", Self::Qwen),
+            ("_ndlocr_json", Self::Ndlocr),
+            ("_surya_json", Self::Surya),
         ]
         .into_iter()
         .find_map(|(end, kind)| path.ends_with(end).then_some(kind))
@@ -34,6 +40,8 @@ impl Kind {
             Self::Bundle => "ocr_bundle",
             Self::Request => "request",
             Self::Qwen => "qwen",
+            Self::Ndlocr => "ndlocr",
+            Self::Surya => "surya",
         }
     }
 }
@@ -43,16 +51,21 @@ impl Kind {
 pub struct Page {
     pub kind: &'static str,
     pub doc_id: String,
+    /// The batch the scan came in, when the list names it. Penn State's (`psu_...`) pages have
+    /// ids like LoC's, so only this tells the two apart.
+    pub batch: Option<String>,
     pub language: Option<String>,
     /// The campaign's name for a set of pages.
     pub group: Option<String>,
     /// Why the page was queued.
     pub queued_for: Option<String>,
     pub scan_sha256: Option<String>,
-    /// The program that read: `tesseract` or `llama.cpp`.
+    /// The program that read: `tesseract`, `llama.cpp`, `ndlocr-lite` or `surya`.
     pub reader: &'static str,
-    /// Tesseract's version, or the digest of the llama.cpp build.
+    /// The program's version, or the digest of the llama.cpp build.
     pub reader_version: Option<String>,
+    /// None when the list left the choice between several to the computer; `settings` then
+    /// names them.
     pub model: Option<String>,
     pub settings: String,
     pub image_digest: Option<String>,
@@ -87,12 +100,20 @@ fn settings(v: &Value, names: &[(&str, &str)]) -> String {
     held.join(" ")
 }
 
+fn doc_id(page: String) -> String {
+    page.parse::<PageKey>().map_or(page, |k| k.doc_id())
+}
+
 fn tesseract(job: &Value, kind: Kind) -> Option<Page> {
-    let page = text(job, "/message/page")?;
+    // A job on cut lines names the language they were read as, which may differ from the page's.
+    let lines = job.get("lines").filter(|l| !l.is_null());
     Some(Page {
         kind: kind.name(),
-        doc_id: page.parse::<PageKey>().map_or(page, |k| k.doc_id()),
-        language: text(job, "/message/language"),
+        doc_id: doc_id(text(job, "/message/page")?),
+        batch: text(job, "/message/batch"),
+        language: lines
+            .and_then(|l| text(l, "/language"))
+            .or_else(|| text(job, "/message/language")),
         group: None,
         queued_for: text(job, "/message/reason"),
         scan_sha256: text(job, "/scan/sha256"),
@@ -105,13 +126,70 @@ fn tesseract(job: &Value, kind: Kind) -> Option<Page> {
                 ("psm", "/engine/psm"),
                 ("dpi", "/engine/dpi"),
                 ("timeout_secs", "/engine/timeout_secs"),
+                ("column_cut", "/engine/column_cut"),
+                ("lines_psm", "/lines/psm"),
             ],
         ),
         image_digest: text(job, "/engine/image"),
         weights_digest: text(job, "/engine/models"),
         prompt_version: None,
-        regions: None,
+        regions: match lines {
+            Some(l) => Some(regions(l.get("lines")?)?),
+            None => None,
+        },
     })
+}
+
+fn ndlocr(job: &Value) -> Option<Page> {
+    Some(Page {
+        kind: Kind::Ndlocr.name(),
+        doc_id: doc_id(text(job, "/page")?),
+        batch: text(job, "/batch"),
+        // It reads nothing else, and the list doesn't say.
+        language: Some("jpn".into()),
+        scan_sha256: text(job, "/scan/sha256"),
+        reader: "ndlocr-lite",
+        reader_version: text(job, "/engine/version"),
+        model: text(job, "/engine/profile"),
+        settings: settings(job, &[("timeout_secs", "/engine/timeout_secs")]),
+        image_digest: text(job, "/engine/image"),
+        weights_digest: text(job, "/engine/models"),
+        ..Page::default()
+    })
+}
+
+fn surya(job: &Value) -> Option<Page> {
+    Some(Page {
+        kind: Kind::Surya.name(),
+        doc_id: text(job, "/doc_id")?,
+        language: text(job, "/language"),
+        group: text(job, "/group"),
+        scan_sha256: text(job, "/input/sha256"),
+        reader: "surya",
+        reader_version: text(job, "/engine/surya"),
+        settings: settings(
+            job,
+            &[
+                ("gpu_modes", "/gpu_modes"),
+                ("cpu_modes", "/cpu_modes"),
+                ("gpu_timeout_secs", "/gpu_timeout_secs"),
+                ("cpu_timeout_secs", "/cpu_timeout_secs"),
+                ("llama", "/engine/llama"),
+            ],
+        ),
+        image_digest: text(job, "/engine/image"),
+        weights_digest: text(job, "/engine/weights"),
+        regions: match job.get("crop").filter(|c| !c.is_null()) {
+            Some(crop) => Some(vec![region(crop)?]),
+            None => None,
+        },
+        ..Page::default()
+    })
+}
+
+/// The `box` of every item.
+fn regions(items: &Value) -> Option<Vec<[i32; 4]>> {
+    items.as_array()?.iter().map(region).collect()
 }
 
 fn region(crop: &Value) -> Option<[i32; 4]> {
@@ -124,39 +202,49 @@ fn region(crop: &Value) -> Option<[i32; 4]> {
 }
 
 fn qwen(list: &Value) -> Option<Vec<Page>> {
-    let model = text(list, "/model").or_else(|| {
-        let models = list.pointer("/engine/models")?.as_array()?;
-        let names: Vec<&str> = models
-            .iter()
-            .filter_map(|m| m.get("name")?.as_str())
-            .collect();
-        (!names.is_empty()).then(|| names.join("|"))
-    });
+    let models: Vec<&str> = list
+        .pointer("/engine/models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("name")?.as_str())
+        .collect();
+    let mut set = settings(
+        list,
+        &[
+            ("max_tokens_per_1000px2", "/max_tokens_per_1000px2"),
+            ("gpu_timeout_secs", "/gpu_timeout_secs"),
+            ("cpu_timeout_secs", "/cpu_timeout_secs"),
+        ],
+    );
+    let model = match (text(list, "/model"), models.as_slice()) {
+        (Some(pinned), _) => Some(pinned),
+        (None, [only]) => Some((*only).to_owned()),
+        (None, []) => None,
+        // The computer took one of these by its memory. Which one, the list doesn't say.
+        (None, several) => {
+            set.push_str(" models=");
+            set.push_str(&several.join("|"));
+            None
+        }
+    };
     let one = |page: &Value| -> Option<Page> {
         Some(Page {
             kind: Kind::Qwen.name(),
             doc_id: text(page, "/doc_id")?,
             language: text(page, "/language"),
             group: text(page, "/group"),
+            batch: None,
             queued_for: None,
             scan_sha256: text(page, "/input/sha256"),
             reader: "llama.cpp",
             reader_version: text(list, "/engine/llama"),
             model: model.clone(),
-            settings: settings(
-                list,
-                &[("max_tokens_per_1000px2", "/max_tokens_per_1000px2")],
-            ),
+            settings: set.trim_start().to_owned(),
             image_digest: text(list, "/engine/image"),
             weights_digest: text(list, "/engine/weights"),
             prompt_version: list.pointer("/prompt_version").and_then(Value::as_i64),
-            regions: Some(
-                page.get("crops")?
-                    .as_array()?
-                    .iter()
-                    .map(region)
-                    .collect::<Option<_>>()?,
-            ),
+            regions: Some(regions(page.get("crops")?)?),
         })
     };
     match list.get("pages").and_then(Value::as_array) {
@@ -177,6 +265,8 @@ pub fn parse(kind: Kind, bytes: &[u8]) -> Option<Vec<Page>> {
             .collect::<Option<Vec<_>>>()?,
         Kind::Request => vec![tesseract(&v, kind)?],
         Kind::Qwen => qwen(&v)?,
+        Kind::Ndlocr => vec![ndlocr(&v)?],
+        Kind::Surya => vec![surya(&v)?],
     };
     (!pages.is_empty()).then_some(pages)
 }

@@ -438,7 +438,25 @@ fn unknown_export_names_and_an_empty_directory_are_errors() {
 fn a_reason_is_a_fixed_word() {
     use purged::reason;
     assert_eq!(reason("ok", Some(1), "SIGKILL"), None);
-    assert_eq!(reason("client_error", Some(197), ""), Some("timed_out"));
+    for (status, word) in [
+        (197, "timed_out"),
+        (purged::CPU_LIMIT, "timed_out"),
+        (-177, "resource_limit"),
+        (196, "resource_limit"),
+        (198, "resource_limit"),
+    ] {
+        assert_eq!(reason("client_error", Some(status), ""), Some(word));
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(target_os = "windows", target_arch = "x86_64")
+    ))]
+    assert_eq!(purged::CPU_LIMIT, i64::from(crate::native::CPU_LIMIT_EXIT));
+    assert_eq!(
+        reason("validate_error", Some(0), ""),
+        Some("validate_error")
+    );
     assert_eq!(
         reason("client_error", Some(1), "got SIGKILL"),
         Some("killed")
@@ -469,4 +487,159 @@ fn a_page_list_path_cannot_leave_the_download_directory() {
     ] {
         assert!(lists::load(&p.path("download"), bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn a_job_purged_after_its_attempts_is_found_in_the_next_export() {
+    let p = Project::new();
+    let tries = [
+        Try {
+            id: 10,
+            unit: 1,
+            ..OK
+        },
+        Try {
+            id: 20,
+            unit: 2,
+            ..OK
+        },
+    ];
+    // db_purge stopped after unit 1's attempts and before unit 1.
+    p.export(100, &[(2, CROPS)], &tries, "");
+    p.export(200, &[(1, BUNDLE)], &[], "");
+    let error = format!("{:#}", update(&p.args(), at(0)).unwrap_err());
+    assert!(error.contains("no finished export holds"), "{error}");
+    assert_eq!(pointer(&p.path("out")).unwrap(), None);
+
+    p.export(200, &[(1, BUNDLE)], &[], END);
+    let done = update(&p.args(), at(1)).unwrap().unwrap();
+    let e = &done.exports[&100];
+    assert_eq!((e.unit_elsewhere, e.kept["ok"], e.rows), (1, 2, 3));
+}
+
+#[test]
+fn lines_inside_a_document_are_not_a_record() {
+    let p = Project::new();
+    let log = "<result_archive>\n  <id>999</id>\n  <outcome>1</outcome>\n</result_archive>";
+    p.export(
+        100,
+        &[(1, BUNDLE)],
+        &[Try {
+            id: 10,
+            unit: 1,
+            outcome: 3,
+            exit: 196,
+            log,
+        }],
+        END,
+    );
+    let pointer = update(&p.args(), at(0)).unwrap().unwrap();
+    let e = &pointer.exports[&100];
+    assert_eq!(e.attempts, BTreeMap::from([("client_error".into(), 1)]));
+    assert_eq!(e.cut_off, 0);
+    let rows = p.rows(&pointer);
+    assert_eq!((rows.len(), &rows[0]["id"]), (2, &json!(10)));
+}
+
+#[test]
+fn a_finished_export_with_an_endless_record_is_an_error() {
+    let p = Project::new();
+    p.export(
+        100,
+        &[(1, BUNDLE)],
+        &[],
+        "<result_archive>\n  <id>1</id>\n  <stderr_out>x\n</archive>\n",
+    );
+    let error = format!("{:#}", update(&p.args(), at(0)).unwrap_err());
+    assert!(error.contains("a record has no end"), "{error}");
+}
+
+#[test]
+fn an_export_that_has_gone_is_an_error() {
+    let p = Project::new();
+    for stamp in [100, 200] {
+        p.export(stamp, &[(1, BUNDLE)], &[], END);
+    }
+    update(&p.args(), at(0)).unwrap().unwrap();
+    std::fs::remove_file(p.path("archives/result_archive_100.xml")).unwrap();
+    std::fs::remove_file(p.path("archives/wu_archive_100.xml")).unwrap();
+    assert!(update(&p.args(), at(1)).is_err());
+}
+
+fn only(kind: lists::Kind, v: &serde_json::Value) -> lists::Page {
+    let mut pages = lists::parse(kind, v.to_string().as_bytes()).unwrap();
+    assert_eq!(pages.len(), 1);
+    pages.remove(0)
+}
+
+#[test]
+fn a_tesseract_job_on_lines_gives_their_language_and_boxes() {
+    let page = only(
+        lists::Kind::Request,
+        &json!({
+            "message": {"page": "sn1/1900-01-02/ed-1/seq-1", "language": "eng",
+                        "batch": "psu_x_ver01"},
+            "engine": {"psm": 3, "timeout_secs": 60, "column_cut": true},
+            "lines": {"language": "chr", "psm": 13,
+                      "lines": [{"id": "a", "box": [1, 2, 3, 4]}, {"id": "b", "box": [5, 6, 7, 8]}]},
+        }),
+    );
+    assert_eq!(page.language.as_deref(), Some("chr"));
+    assert_eq!(page.batch.as_deref(), Some("psu_x_ver01"));
+    assert_eq!(page.regions, Some(vec![[1, 2, 3, 4], [5, 6, 7, 8]]));
+    assert_eq!(
+        page.settings,
+        "psm=3 timeout_secs=60 column_cut=true lines_psm=13"
+    );
+}
+
+#[test]
+fn a_model_is_named_only_when_it_is_certain() {
+    let list = |models: serde_json::Value, pinned: Option<&str>| {
+        let mut v = json!({"doc_id": "d", "crops": [], "gpu_timeout_secs": 9,
+            "cpu_timeout_secs": 99, "engine": {"models": models}});
+        if let Some(m) = pinned {
+            v["model"] = json!(m);
+        }
+        let page = only(lists::Kind::Qwen, &v);
+        (page.model, page.settings)
+    };
+    let two = json!([{"name": "a"}, {"name": "b"}]);
+    let times = "gpu_timeout_secs=9 cpu_timeout_secs=99";
+    assert_eq!(
+        list(two.clone(), None),
+        (None, format!("{times} models=a|b"))
+    );
+    assert_eq!(list(two, Some("b")), (Some("b".into()), times.into()));
+    assert_eq!(
+        list(json!([{"name": "a"}]), None),
+        (Some("a".into()), times.into())
+    );
+}
+
+#[test]
+fn the_other_readers_lists_are_known() {
+    assert_eq!(
+        lists::Kind::of("0f/x_ndlocr_json"),
+        Some(lists::Kind::Ndlocr)
+    );
+    assert_eq!(lists::Kind::of("0f/x_surya_json"), Some(lists::Kind::Surya));
+    let page = only(
+        lists::Kind::Ndlocr,
+        &json!({"page": "sn1/1900-01-02/ed-1/seq-1", "batch": "b_ver01",
+                "scan": {"sha256": "5ca"}, "engine": {"version": "c0", "timeout_secs": 60}}),
+    );
+    assert_eq!(
+        (page.doc_id.as_str(), page.reader, page.language.as_deref()),
+        ("sn1_1900-01-02_ed-1_seq-1", "ndlocr-lite", Some("jpn"))
+    );
+    let page = only(
+        lists::Kind::Surya,
+        &json!({"doc_id": "d", "language": "srp", "engine": {"surya": "0.17"},
+                "gpu_modes": ["tiled"], "crop": {"id": "c01", "box": [1, 2, 3, 4]}}),
+    );
+    assert_eq!(
+        (page.reader, page.regions),
+        ("surya", Some(vec![[1, 2, 3, 4]]))
+    );
 }

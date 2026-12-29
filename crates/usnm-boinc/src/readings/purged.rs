@@ -69,17 +69,21 @@ fn outcome(code: Option<&str>) -> &'static str {
         Some("3") => "client_error",
         Some("4") => "no_reply",
         Some("5") => "not_needed",
-        Some("6") => "invalid",
+        Some("6") => "validate_error",
         Some("7") => "client_detached",
         _ => "other",
     }
 }
 
+/// The status of a page too slow for its time limit.
+/// `native::CPU_LIMIT_EXIT`, which isn't there on every platform this builds for.
+pub(super) const CPU_LIMIT: i64 = 117;
+
 /// Why an attempt failed, as one fixed word, from its exit status and then its log. The log is
 /// text from a volunteer's computer, so nothing of it is kept.
 pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'static str> {
     match outcome {
-        "invalid" => return Some("invalid"),
+        "validate_error" => return Some("validate_error"),
         "no_reply" => return Some("no_reply"),
         "client_error" => {}
         _ => return None,
@@ -87,9 +91,10 @@ pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'st
     match exit_status {
         Some(-186) => return Some("download"),
         Some(-185) => return Some("start"),
-        Some(-177) => return Some("resource_limit"),
+        // BOINC's codes for any limit, the disk limit and the memory limit.
+        Some(-177 | 196 | 198) => return Some("resource_limit"),
         Some(-226) => return Some("too_many_exits"),
-        Some(197) => return Some("timed_out"),
+        Some(197 | CPU_LIMIT) => return Some("timed_out"),
         Some(200) => return Some("not_started_in_time"),
         Some(202) => return Some("project_abort"),
         Some(203) => return Some("user_abort"),
@@ -172,7 +177,8 @@ impl Record {
 }
 
 /// Reads `<tag>` … `</tag>` records and gives each to `each`, with the text of the document
-/// column `wanted`. `line` sees every line of the file first. Returns the records cut off.
+/// column `wanted`. `line_seen` first sees every line that isn't inside a document: what a
+/// computer sent may hold lines that look like a record's own. Returns the records cut off.
 fn records(
     from: impl Read,
     tag: &str,
@@ -190,12 +196,14 @@ fn records(
             break;
         }
         let line = String::from_utf8_lossy(&bytes);
-        line_seen(&line);
         let bare = line.trim();
-        if bare == begin {
-            cut_off += u64::from(record.is_some());
-            (record, inside) = (Some(Record::default()), None);
-            continue;
+        if inside.is_none() {
+            line_seen(&line);
+            if bare == begin {
+                cut_off += u64::from(record.is_some());
+                record = Some(Record::default());
+                continue;
+            }
         }
         let Some(r) = record.as_mut() else { continue };
         if inside.is_none() {

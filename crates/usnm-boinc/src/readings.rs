@@ -9,6 +9,9 @@
 //! only then moves the pointer `current.json`. When anything is unreachable or a count differs,
 //! it fails and the pointer stays where it was.
 //!
+//! Work that `boinc/scripts/archive_history.py db` took out of the database never reaches
+//! `db_purge`, so it isn't in the table.
+//!
 //! No text from a volunteer's computer is kept: a failure is one fixed word ([`purged::reason`]).
 use anyhow::{ensure, Context};
 use chrono::{DateTime, Utc};
@@ -33,7 +36,8 @@ const CHUNK: usize = 2_000;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ReadingsArgs {
-    /// The project's `archives` directory, where `db_purge` writes. Only read.
+    /// The project's `archives` directory, where `db_purge` writes. Only read. Work that
+    /// `archive_history.py db` removed instead isn't there, and the table lacks it.
     #[arg(long)]
     pub archives: PathBuf,
     /// The project's download directory, for the jobs' page lists. Only read, and only by the
@@ -75,8 +79,9 @@ pub struct Export {
     pub withheld: u64,
     /// Attempts an earlier export already gave: `db_purge` stopped between writing and deleting.
     pub repeated: u64,
-    /// Attempts whose workunit isn't in the export.
-    pub without_workunit: u64,
+    /// Attempts whose workunit is in another export: `db_purge` stopped between the two.
+    #[serde(default)]
+    pub unit_elsewhere: u64,
     /// Records cut off at the end of the file.
     pub cut_off: u64,
     /// Kept attempts whose page list is gone: one row each, with no page.
@@ -219,6 +224,44 @@ fn rows_of(
     })
 }
 
+/// The jobs of `attempts`, which export `stamp` doesn't hold, from the other finished exports.
+/// `db_purge` writes a job after its attempts, so one that is stopped in between leaves the job
+/// to the next export. Until that one is finished this fails, and a later run succeeds.
+fn units_elsewhere(
+    archives: &Path,
+    stamp: u64,
+    attempts: &[Attempt],
+) -> anyhow::Result<BTreeMap<i64, Workunit>> {
+    let mut missing: BTreeSet<i64> = attempts.iter().map(|a| a.workunit).collect();
+    let mut found = BTreeMap::new();
+    let others = finished_exports(archives)?;
+    // The later ones first, from the nearest on.
+    let (before, after): (Vec<u64>, Vec<u64>) = others
+        .into_iter()
+        .filter(|s| *s != stamp)
+        .partition(|s| *s < stamp);
+    for other in after.into_iter().chain(before.into_iter().rev()) {
+        if missing.is_empty() {
+            break;
+        }
+        let path = workunit_file(archives, other);
+        purged::workunits(File::open(&path)?, |unit| {
+            if missing.remove(&unit.id) {
+                found.insert(unit.id, unit);
+            }
+            Ok(())
+        })
+        .with_context(|| format!("reading {}", path.display()))?;
+    }
+    ensure!(
+        missing.is_empty(),
+        "export {stamp} has attempts at {} jobs that no finished export holds, such as {:?}",
+        missing.len(),
+        missing.first()
+    );
+    Ok(found)
+}
+
 /// Reads one export into `writer`.
 fn take_export(
     args: &ReadingsArgs,
@@ -242,14 +285,7 @@ fn take_export(
     .with_context(|| format!("reading {}", path.display()))?;
 
     let mut rows: Vec<Row> = Vec::new();
-    let path = result_file(&args.archives, stamp);
-    let read = purged::attempts(File::open(&path)?, |attempt| {
-        let outcome = attempt.outcome.to_owned();
-        *export.attempts.entry(outcome.clone()).or_default() += 1;
-        let Some(unit) = units.get(&attempt.workunit) else {
-            export.without_workunit += 1;
-            return Ok(());
-        };
+    let mut take = |attempt: &Attempt, unit: &Workunit, export: &mut Export| {
         if withhold.contains(&unit.name) {
             export.withheld += 1;
             return Ok(());
@@ -262,19 +298,46 @@ fn take_export(
             export.repeated += 1;
             return Ok(());
         }
-        let new = rows_of(stamp, &attempt, unit, list, &args.download, &mut export)?;
-        *export.kept.entry(outcome).or_default() += 1;
+        let new = rows_of(stamp, attempt, unit, list, &args.download, export)?;
+        *export.kept.entry(attempt.outcome.to_owned()).or_default() += 1;
         export.rows += new.len() as u64;
         rows.extend(new);
         if rows.len() >= CHUNK {
             writer.write(&rows)?;
             rows.clear();
         }
-        Ok(())
+        anyhow::Ok(())
+    };
+    let mut apart: Vec<Attempt> = Vec::new();
+    let path = result_file(&args.archives, stamp);
+    let read = purged::attempts(File::open(&path)?, |attempt| {
+        let outcome = attempt.outcome.to_owned();
+        *export.attempts.entry(outcome).or_default() += 1;
+        match units.get(&attempt.workunit) {
+            Some(unit) => take(&attempt, unit, &mut export),
+            None => {
+                apart.push(attempt);
+                Ok(())
+            }
+        }
     })
     .with_context(|| format!("reading {}", path.display()))?;
+    if !apart.is_empty() {
+        let units = units_elsewhere(&args.archives, stamp, &apart)?;
+        export.unit_elsewhere = apart.len() as u64;
+        for attempt in &apart {
+            take(attempt, &units[&attempt.workunit], &mut export)?;
+        }
+    }
     writer.write(&rows)?;
     export.cut_off += read.cut_off;
+    // Only a stopped `db_purge` cuts a record off. In a finished file it would mean that a
+    // document was taken to go on past its end, over the records after it.
+    ensure!(
+        read.cut_off == 0 || !purged::is_closed(&path)?,
+        "{}: a record has no end",
+        path.display()
+    );
     ensure!(
         read.source == export.attempts,
         "{}: the file holds {:?}, {:?} were read",
@@ -307,14 +370,17 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
         pointer(&args.out)?
     };
     let mut exports = old.as_ref().map(|p| p.exports.clone()).unwrap_or_default();
+    // Every export the table came from, whether or not it still counts as finished.
+    for (stamp, e) in &exports {
+        ensure!(
+            sizes(&args.archives, *stamp)? == (e.result_bytes, e.workunit_bytes),
+            "export {stamp} changed after it was read"
+        );
+    }
     let mut new = Vec::new();
     for stamp in finished_exports(&args.archives)? {
-        match exports.get(&stamp) {
-            None => new.push(stamp),
-            Some(e) => ensure!(
-                sizes(&args.archives, stamp)? == (e.result_bytes, e.workunit_bytes),
-                "export {stamp} changed after it was read"
-            ),
+        if !exports.contains_key(&stamp) {
+            new.push(stamp);
         }
     }
     if new.is_empty() {
@@ -423,7 +489,7 @@ pub fn run(args: ReadingsArgs) -> anyhow::Result<()> {
         total.other_work += e.other_work;
         total.withheld += e.withheld;
         total.repeated += e.repeated;
-        total.without_workunit += e.without_workunit;
+        total.unit_elsewhere += e.unit_elsewhere;
         total.cut_off += e.cut_off;
         total.list_gone += e.list_gone;
         total.list_unreadable += e.list_unreadable;

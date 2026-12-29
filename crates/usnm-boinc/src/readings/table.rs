@@ -93,6 +93,7 @@ fn batch(rows: &[Row]) -> anyhow::Result<RecordBatch> {
         ("pages_in_job", ints(&|r| r.pages_in_job)),
         ("kind", page(|p| Some(p.kind.to_owned()))),
         ("doc_id", page(|p| Some(p.doc_id.clone()))),
+        ("batch", page(|p| p.batch.clone())),
         ("language", page(|p| p.language.clone())),
         ("group", page(|p| p.group.clone())),
         ("queued_for", page(|p| p.queued_for.clone())),
