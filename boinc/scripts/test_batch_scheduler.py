@@ -11860,6 +11860,44 @@ class RefillWorkerTests(unittest.TestCase):
         self.assertTrue(claim["scan"])
         self.assertTrue(self.state["claims"][page]["lease_lost"])
 
+    def test_the_tick_leaves_the_admission_lock_to_the_worker(self):
+        class Lock(self.Admitted):
+            taken = 0
+
+            def acquire(self):
+                self.taken += 1
+                return True
+
+        lock = Lock()
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "created_at": self.fake.now}
+
+        def tick(seconds):
+            self.fake.now = NOW + seconds
+            return batch.tick(self.config, self.state, self.fake, lambda: None, self.fake.now,
+                              admission=lock, refill_worker=self.file)
+
+        self.write()
+        self.assertTrue(tick(0)["admission"]["held"])
+        self.assertEqual(lock.taken, 1)
+        self.assertEqual(self.state["admitted_at"], int(NOW))
+        self.assertFalse(tick(batch.WORKER_ADMISSION_SECS - 1)["admission"]["held"])
+        self.assertEqual(lock.taken, 1)
+        self.assertTrue(tick(batch.WORKER_ADMISSION_SECS)["admission"]["held"])
+        self.assertEqual(lock.taken, 2)
+
+    def test_when_the_admission_lock_is_due(self):
+        due = batch.admission_due
+        recent = {"admitted_at": NOW - 60}
+        self.assertFalse(due({}, recent, self.file, NOW))
+        # The tick that refills for itself, and one with spot replays, need it every time.
+        self.assertTrue(due({}, recent, None, NOW))
+        self.assertTrue(due({batch.NATIVE_SPOT_KEY: {}}, recent, self.file, NOW))
+        self.assertTrue(due({batch.CONTAINER_SPOT_KEY: {}}, recent, self.file, NOW))
+        # No time on record, a damaged one, or one from a clock that ran ahead.
+        for last in (None, "x", NOW + 60):
+            self.assertTrue(due({}, {"admitted_at": last}, self.file, NOW))
+
     def test_where_it_is_refused(self):
         with self.assertRaisesRegex(ValueError, "refill.worker"):
             batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_worker=self.file)
