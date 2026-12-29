@@ -30,6 +30,7 @@ pub mod scheduler;
 pub mod settings;
 pub mod status;
 pub mod store;
+pub mod trusted;
 
 #[cfg(test)]
 mod ledger_pgtests;

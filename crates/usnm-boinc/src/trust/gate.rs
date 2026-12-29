@@ -185,6 +185,7 @@ impl Trust {
         {
             None
         } else {
+            // The collect worker reads this text (`waits` in crates/usnm-controller/src/trusted.rs).
             Some(format!(
                 "host {host} has no gold report for {} with CER <= {} in scope {}/{}",
                 job.engine.image, policy.max_cer, policy.scope.language, policy.scope.profile
@@ -394,7 +395,8 @@ pub(crate) async fn collect_with(
             // A host the policy doesn't trust (yet) is policy, not a fault: when the result is
             // complete and the job's own, it is kept and the record marked held, like a held
             // scope's, so later ticks don't collect it again and the feed goes on. It is
-            // collected by hand once the host passes gold (a collect doesn't look at `held`).
+            // collected again once the host passes gold (a collect doesn't look at `held`): by
+            // the collect worker of `usnm-controller`, or else by hand.
             // Without a (nonzero) host id, or with an incomplete result, nothing is settled: it fails.
             if host_id.is_some_and(|host| host != 0) && trust.refused_for_host(&record.job) {
                 let _lock = Lock::take(root)?;

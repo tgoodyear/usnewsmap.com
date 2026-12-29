@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::settings::Settings;
 use crate::status::AppCounts;
 use crate::store::{Lasting, Refusal};
+use crate::trusted::{waits_for_gold, TrustList};
 
 /// Job ids or pages in one submit, push or read step.
 pub const STEP_IDS: usize = 100;
@@ -329,9 +330,24 @@ impl Journal {
             && image.strip_prefix("sha256:").is_some_and(hex64)
     }
 
-    /// Kept unpublished by a held scope.
+    /// Kept unpublished: its scope is held, or its host is held or had no gold report.
     fn kept(&self) -> bool {
         !self.over() && truthy(&self.held)
+    }
+
+    /// Kept only until its host has a gold report.
+    pub fn waits_for_gold(&self) -> bool {
+        self.kept() && self.held.as_str().is_some_and(waits_for_gold)
+    }
+
+    /// Kept for a gold report that its host has now.
+    fn trusted_now(&self, trust: &TrustList) -> bool {
+        let image = self.job.engine.image.as_deref();
+        self.waits_for_gold()
+            && self
+                .held
+                .as_str()
+                .is_some_and(|why| trust.trusts_now(why, image))
     }
 
     fn over(&self) -> bool {
@@ -816,8 +832,12 @@ impl View<'_> {
     }
 
     fn settled(&self, journal: &Journal) -> bool {
+        journal.kept() || self.finished(journal)
+    }
+
+    /// Settled for good: published, failed or archived.
+    fn finished(&self, journal: &Journal) -> bool {
         journal.over()
-            || journal.kept()
             // The tick notes every plan's archived runs.
             || self.state.archived_runs.contains_key(&journal.job.id)
             || self.state.elsewhere.contains(&journal.job.id)
@@ -1013,7 +1033,14 @@ impl View<'_> {
     /// As the tick, this leaves a page alone that has another plan's journal too, and a job that
     /// is still being submitted. Where the tick would stop, because a journal is not of the
     /// page's allocation or its jobs are not one chain of retries, it leaves the page as well.
-    pub fn to_collect(&self, journals: &Journals) -> anyhow::Result<Vec<(String, String)>> {
+    ///
+    /// Unlike the tick, it takes a page again that was kept because its host had no gold report,
+    /// when `trust` lists the host now.
+    pub fn to_collect(
+        &self,
+        journals: &Journals,
+        trust: Option<&TrustList>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
         let others: BTreeSet<&str> = journals
             .values()
             .filter(|j| !self.own(j) && !self.superseded(j))
@@ -1028,7 +1055,9 @@ impl View<'_> {
         let mut found = Vec::new();
         for journal in pages.values().filter_map(|history| self.current(history)) {
             let id = &journal.job.id;
-            if self.settled(journal)
+            let kept = journal.kept() && !trust.is_some_and(|t| journal.trusted_now(t));
+            if kept
+                || self.finished(journal)
                 || !self.inventory.spooled(id)
                 || self.inventory.stage(id) == Some("submitting")
                 || self.settled_before(journal)
@@ -1717,7 +1746,7 @@ mod tests {
             );
             let found = view.lasting(&journals).found;
             assert_eq!(found.iter().any(|r| r.job == id(2)), own);
-            let spools = view.to_collect(&journals).unwrap();
+            let spools = view.to_collect(&journals, None).unwrap();
             assert_eq!(spools.iter().any(|(job, _)| *job == id(2)), own);
             let jobs = view.unsent(&journals, &claims, 0.0, None).unwrap();
             assert!(jobs.iter().all(|j| j.job.id != id(2)));
@@ -1865,7 +1894,7 @@ mod tests {
                 inventory,
                 state: &state,
             };
-            view.to_collect(&journals)
+            view.to_collect(&journals, None)
         };
         let expected = [1, 9].map(|n| (id(n), spool.to_owned()));
         assert_eq!(found(&i).unwrap(), expected);
@@ -1897,7 +1926,7 @@ mod tests {
                 inventory: &inventory(json!({"jobs": jobs})),
                 state: &State::parse(&state.to_string()).unwrap(),
             };
-            let found = view.to_collect(journals).unwrap();
+            let found = view.to_collect(journals, None).unwrap();
             found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
         };
         let of_page_1 = |n: u32, plan: &str, stage: &str, more: Value| {
@@ -1997,7 +2026,7 @@ mod tests {
                 state: &State::parse(&state.to_string()).unwrap(),
             };
             let all = journals.iter().map(|j| (j.job.id.clone(), (*j).clone()));
-            let found = view.to_collect(&all.collect()).unwrap();
+            let found = view.to_collect(&all.collect(), None).unwrap();
             found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
         };
         let of_page_1 = |n: u32, stage: &str, queued_at: &str, more: Value| {
