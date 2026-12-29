@@ -118,6 +118,8 @@ Good results in one language or typeface say little about another. On 104 pages 
 
 ## How AI can improve OCR at scale
 
+One of our research goals is to improve the OCR models that anyone can download and run on their own computer. Libraries, researchers and volunteers could then read old newspapers without paying a company for every page. Four ideas guide how we use AI along the way:
+
 - **Train small, cheap readers.** Tesseract can be trained on text that people have typed out, one language or typeface at a time. The next section has our results so far.
 - **Save the expensive models for the worst pages.** Many pages already have usable text. We can estimate which ones look damaged and spend graphics card time there first.
 - **Read twice and compare.** When we kept only the words that two Claude readings agreed on, made-up text on the blurred blocks fell from 17% to 5%. It costs about two and a half times as much, which is another reason to choose pages carefully.
@@ -133,7 +135,9 @@ Most of the models we use were made by others, and we run them as they are. We h
 - **Yiddish.** Training cut the errors in the book test above from 8.7% to 4.0%.
 - **Cherokee**, for the lettering of the Cherokee Phoenix, first printed in 1828. It made fewer errors than the standard model in our tests, but we have only 70 lines checked by hand, too few to give a firm figure. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-cherokee/report.md" target="_blank" rel="noreferrer">The Cherokee report</a> has the details.
 
-We can't use Claude's readings to train these models. <a href="https://www.anthropic.com/legal/aup" target="_blank" rel="noreferrer">Anthropic's usage policy</a> forbids using its models' output to train an AI model without its permission, and we don't have that permission. We use Claude's readings only to test and compare, and our training text comes from other sources.
+The <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-yidj2-20261105" target="_blank" rel="noreferrer">Yiddish</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-chr-phoenix-20261109" target="_blank" rel="noreferrer">Cherokee</a> models are free to download. The Yiddish one is for non-commercial use, because of the license on the text it was trained on. We haven't released the German one yet.
+
+We can't use Claude's readings to train these models, even though we give the results away. <a href="https://www.anthropic.com/legal/aup" target="_blank" rel="noreferrer">Anthropic's usage policy</a> forbids using its models' output to train an AI model without its permission, and we don't have that permission. We use Claude's readings only to test and compare, and our training text comes from other sources.
 
 <Bars
   title="Characters read wrong in German Fraktur newspapers, before and after training"
