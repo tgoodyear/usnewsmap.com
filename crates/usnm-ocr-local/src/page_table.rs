@@ -117,6 +117,41 @@ impl PageRow {
     }
 }
 
+impl PageRow {
+    /// Takes over what `new`, a request of the same time and work, asks for. What has happened
+    /// to the request since stays.
+    fn ask_as(&mut self, new: PageRow) -> Applied {
+        let asked = PageRow {
+            state: self.state,
+            blocked: self.blocked.clone(),
+            // The queue's own message, which `store_messages` stored, is that of the new request
+            // only if the request is the same.
+            message: new.message.clone().or_else(|| self.message.clone()),
+            request: new.request.clone().or_else(|| self.request.clone()),
+            timeout_secs: self.timeout_secs,
+            plan: self.plan.clone(),
+            generation: self.generation,
+            job: self.job.clone(),
+            answered_at: self.answered_at,
+            outcome: self.outcome.clone(),
+            cause: self.cause.clone(),
+            outcome_at: self.outcome_at,
+            changed_at: self.changed_at,
+            ..new.clone()
+        };
+        if asked == *self {
+            return Applied::Older;
+        }
+        *self = PageRow {
+            message: new.message,
+            request: new.request,
+            changed_at: new.changed_at,
+            ..asked
+        };
+        Applied::Changed
+    }
+}
+
 fn work_of(q: &Queued) -> &str {
     q.column_cut_reread.as_deref().unwrap_or(FIRST)
 }
@@ -182,10 +217,20 @@ fn settle(r: &mut PageRow, outcome: String, cause: Option<String>, at: DateTime<
 /// A row holds one outcome, the latest of its request. So if a late request takes that outcome,
 /// the one it had replaced is not brought back, and the earlier row is `superseded` without an
 /// outcome. The page's latest request, the only one that decides anything, is always right.
+///
+/// Of two different rows with the same time, the one applied last counts, as in [`Ledger`]. The
+/// exception is a first reading and a re-read asked for at the same microsecond: the first one
+/// applied stays the latest, and `--check` shows the difference.
 pub fn apply(rows: &mut Vec<PageRow>, event: &Event, now: DateTime<Utc>) -> Applied {
     match event {
         Event::Queued(q) => {
             let mut new = PageRow::waiting(q, now);
+            if let Some(r) = rows
+                .iter_mut()
+                .find(|r| r.queued_at == q.queued_at && r.work == new.work)
+            {
+                return r.ask_as(new);
+            }
             if rows.iter().any(|r| {
                 r.queued_at == q.queued_at || (r.work == new.work && r.queued_at > q.queued_at)
             }) {
@@ -228,7 +273,10 @@ pub fn apply(rows: &mut Vec<PageRow>, event: &Event, now: DateTime<Utc>) -> Appl
             else {
                 return Applied::NoRequest;
             };
-            if r.outcome_at.is_some_and(|at| at >= o.at) {
+            let again = r.outcome.as_ref() == Some(&o.outcome) && r.cause == o.cause;
+            if r.outcome_at
+                .is_some_and(|at| at > o.at || (at == o.at && again))
+            {
                 return Applied::Older;
             }
             let last = newest == Some(r.queued_at);
@@ -832,6 +880,37 @@ mod tests {
         let rows = replay(&events);
         assert_eq!((rows.len(), rows[0].state), (1, State::Waiting));
         assert_eq!((&rows[0].blocked, &rows[0].outcome), (&None, &None));
+    }
+
+    /// The ledger keeps the last of two rows with the same time.
+    #[test]
+    fn of_two_rows_with_the_same_time_the_last_counts() {
+        let mut other = queued(PAGE, 1);
+        other.plan = "q".into();
+        let mut events = vec![
+            Event::Queued(queued(PAGE, 1)),
+            Event::Queued(other),
+            Event::Outcome(outcome(PAGE, 2, DEAD_LETTERED, Some(UNROUTABLE))),
+            Event::Outcome(outcome(PAGE, 2, IMPORTED, None)),
+        ];
+        let rows = replay_once(&events);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].queued_by.as_str(), rows[0].state),
+            ("q", State::Done)
+        );
+        let mut ledger = Ledger::default();
+        ledger.add_queued(match &events[1] {
+            Event::Queued(q) => q.clone(),
+            Event::Outcome(_) => unreachable!(),
+        });
+        ledger.add_outcome(outcome(PAGE, 2, IMPORTED, None));
+        assert_eq!(difference(&rows, &ledger, PAGE), None);
+        // The same row again changes nothing.
+        let (mut again, last) = (rows.clone(), events.pop().unwrap());
+        assert_eq!(apply(&mut again, &events[1], at(9)), Applied::Older);
+        assert_eq!(apply(&mut again, &last, at(9)), Applied::Older);
+        assert_eq!(again, rows);
     }
 
     #[test]
