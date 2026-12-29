@@ -2,6 +2,8 @@
 // matches (#1620). The page is static (public/); this Worker answers /api/*, /clips/* and
 // /admin/*. README.md describes the data, the settling rule and how tasks are loaded.
 
+import { cleanBoxes, consensus, focusError, settleBoxes, BOXES_MAX } from "./boxes.mjs";
+
 // `badcrop` (README.md, "Bad crop") says the box itself is wrong: it shows more than one line, cuts off the word or marks the wrong
 // thing. Every task kind takes it. It never makes a reading win: a task where it wins settles as `bad_crop` and is held.
 export const CHOICES = new Set(["a", "b", "neither", "unsure", "notext", "badcrop"]);
@@ -13,6 +15,9 @@ export const GUTTER_REFUSED = new Set(["neither", "notext"]);
 // notext = the block holds no text, unsure, and badcrop. Neither has no meaning for it and is refused. What the build measured
 // (`private.measure`) would hint at the answer, so it is never served or exported.
 export const COVER_REFUSED = new Set(["neither"]);
+// A word box task (kind "boxes", README.md "Word boxes") asks for a box round each word in a marked strip: a = boxes drawn (they come
+// with the answer and go to box_answers), notext, unsure and badcrop. There is no second reading, so b and neither are refused.
+export const BOXES_REFUSED = new Set(["b", "neither"]);
 // A gutter task's `line` as fractions of the crop: x at y0, y0..y1 down the crop, and optionally x1, its x at y1, for a line
 // that leans to follow a tilted page (absent: a vertical line, x1 = x), with y0 < y1. /admin/tasks refuses a gutter task with
 // any other line.
@@ -71,6 +76,14 @@ export const NOTES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS notes (
   task_id TEXT NOT NULL,
   contributor TEXT NOT NULL,
   text TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (task_id, contributor)
+)`;
+// The table of word boxes, as in schema.sql and migrations/0009-box-answers.sql, run first for the same reason as the notes table.
+export const BOX_TABLE_SQL = `CREATE TABLE IF NOT EXISTS box_answers (
+  task_id TEXT NOT NULL,
+  contributor TEXT NOT NULL,
+  boxes TEXT NOT NULL,
   at INTEGER NOT NULL,
   PRIMARY KEY (task_id, contributor)
 )`;
@@ -324,16 +337,20 @@ async function api(request, env, url) {
   }
   if (p === "/api/answers" && request.method === "POST") {
     const c = await contributorOf(request, env, { limited: true });
-    const b = await body(request);
+    const b = await body(request, 8192); // room for BOXES_MAX boxes
     if (typeof b.task !== "string" || b.task.length > 300 || !CHOICES.has(b.choice)) throw new HttpError(400, "task and choice required");
     const t = await env.DB.prepare(`SELECT id, settled, held, confusable_display, json_type(body, '$.private') AS blind, json_extract(body, '$.kind') AS kind, ${NEEDS_CURRENT_PAGE} AS current_page FROM tasks WHERE id = ?`).bind(b.task).first();
     if (!t) throw new HttpError(404, "no such task");
     if (t.kind === "gutter" && GUTTER_REFUSED.has(b.choice)) throw new HttpError(400, "this question takes yes, no or can't tell (or bad crop)");
     if (t.kind === "cover" && COVER_REFUSED.has(b.choice)) throw new HttpError(400, "this question takes yes, no, not text or can't tell (or bad crop)");
+    if (t.kind === "boxes" && BOXES_REFUSED.has(b.choice)) throw new HttpError(400, "this question takes boxes, not text or can't tell (or bad crop)");
+    const boxes = t.kind === "boxes" && b.choice === "a" ? cleanBoxes(b.boxes) : null;
+    if (t.kind === "boxes" && b.choice === "a" && !boxes) throw new HttpError(400, `boxes must be 1 to ${BOXES_MAX} boxes of four fractions of the picture`);
     if (t.settled && t.blind) throw new HttpError(409, "this word is already checked");
     if (t.held) throw new HttpError(409, "this word is not open for answers");
     if (t.current_page && !(Number(b.display) >= DISPLAY_REVISION)) throw new HttpError(426, "this page is out of date: reload it, then answer again");
-    await record(env, b.task, c, b.choice, Date.now(), Number(b.display) || 0, fontOf(b.font), namesOf(b.names_shown));
+    if (t.kind === "boxes") await recordBoxes(env, b.task, c, b.choice, boxes);
+    else await record(env, b.task, c, b.choice, Date.now(), Number(b.display) || 0, fontOf(b.font), namesOf(b.names_shown));
     return json({ ok: true });
   }
   if (p === "/api/suggestions" && request.method === "POST") {
@@ -410,6 +427,11 @@ async function api(request, env, url) {
       .all();
     const notes = new Map();
     for (const s of nt.results) notes.set(s.task_id, [...(notes.get(s.task_id) || []), s.text]);
+    // Word box tasks (README.md, "Word boxes"): the drawings, without contributor.
+    await env.DB.prepare(BOX_TABLE_SQL).run();
+    const bx = await env.DB.prepare(`${DRAWINGS_SQL} JOIN tasks t ON t.id = d.task_id WHERE t.lang = ? AND t.settled = 1 ORDER BY d.at, d.contributor`).bind(l).all();
+    const drawn = new Map();
+    for (const d of bx.results) drawn.set(d.task_id, [...(drawn.get(d.task_id) || []), JSON.parse(d.boxes)]);
     const fontCounts = (r) => ({ loaded: r.f_loaded || 0, not_loaded: r.f_not_loaded || 0, none: r.f_none || 0, unknown: r.f_unknown || 0 });
     const namesCounts = (r) => ({ shown: r.n_shown || 0, not_shown: r.n_not_shown || 0, unknown: r.n_unknown || 0 });
     const choiceCounts = (r) => ({ a: r.a || 0, b: r.b || 0, neither: r.neither || 0, unsure: r.unsure || 0, notext: r.notext || 0, badcrop: r.badcrop || 0 });
@@ -431,6 +453,8 @@ async function api(request, env, url) {
         ...(t.kind === "gutter" ? { kind: "gutter", line: t.line, ...Object.fromEntries(GUTTER_REVEALED.filter((k) => reveal[k] !== undefined).map((k) => [k, reveal[k]])) } : {}),
         // A cover task: its one reading and the block in page pixels. `private.measure` is never exported.
         ...(t.kind === "cover" ? { kind: "cover", text: t.text, block_box: t.block_box } : {}),
+        // A word box task: the strip, and once settled, every drawing, the words most people marked and what `private` held.
+        ...(t.kind === "boxes" ? { kind: "boxes", crop: t.crop, focus: t.focus, crop_box: t.crop_box, ...(r.settled ? { drawings: drawn.get(r.id) || [], agreed: consensus(drawn.get(r.id) || []), ...reveal } : {}) } : {}),
         // Pairs of one base letter that differ only in combining marks (lookalike.py): {a, a_marks, b, b_marks, base}.
         ...(t.mark_only ? { mark_only: t.mark_only } : {}),
         counts: choiceCounts(r),
@@ -452,7 +476,7 @@ async function api(request, env, url) {
         ...(r.outcome_withdrawn ? { outcome_withdrawn: r.outcome_withdrawn, withdrawn_reason: r.withdrawn_reason, withdrawn_at: r.withdrawn_at } : {}),
         // A word that settled as bad_crop (README.md, "Bad crop"): the box is a build defect, to be rebuilt, not reader evidence.
         // `clips` names its pictures (a pick task's line and word, a gutter task's crop) so the rebuild can find them.
-        ...(r.outcome === BAD_CROP ? { clips: t.kind === "gutter" ? { crop: t.crop } : t.kind === "cover" ? { pageview: t.pageview, block: t.block } : { line: t.line, word: t.word } } : {}),
+        ...(r.outcome === BAD_CROP ? { clips: t.kind === "gutter" || t.kind === "boxes" ? { crop: t.crop } : t.kind === "cover" ? { pageview: t.pageview, block: t.block } : { line: t.line, word: t.word } } : {}),
         // What volunteers typed for a word they judged neither reading right (README.md, "Suggestions"): text only, no contributor.
         suggestions: suggestions.get(r.id) || [],
         // What volunteers wrote about a word, apart from their answer (README.md, "Notes"): text only, oldest first, no contributor.
@@ -606,6 +630,39 @@ export async function record(env, task, contributor, choice, at = Date.now(), di
   // Zero rows written: the task settled (blind), was held, or was marked and the page is out of date, between the check in
   // /api/answers and this statement.
   if (res && res[0] && res[0].meta && res[0].meta.changes === 0) throw new HttpError(409, "this word can't take that answer now; reload the page");
+}
+
+// ---------- word boxes (README.md, "Word boxes") ----------
+
+// The drawings that belong to a standing answer: a drawing whose answer was changed to another choice, or set aside, is left out.
+export const DRAWINGS_SQL = `SELECT d.task_id, d.boxes FROM box_answers d JOIN answers a ON a.task_id = d.task_id AND a.contributor = d.contributor AND a.choice = 'a' AND a.at = d.at`;
+// ?5 and ?6 are what the settling read. If an answer was written since, this changes nothing: that request settles after its own write.
+export const BOX_SETTLE_SQL = `UPDATE tasks SET n = ?2, settled = ?3, outcome = ?4,
+  held = CASE WHEN ?4 = '${BAD_CROP}' THEN 1 ELSE held END,
+  hold_reason = CASE WHEN ?4 = '${BAD_CROP}' THEN '${BAD_CROP}' ELSE hold_reason END
+WHERE id = ?1 AND ?5 = (SELECT COUNT(*) FROM answers WHERE task_id = ?1) AND ?6 = (SELECT COALESCE(SUM(at), 0) FROM answers WHERE task_id = ?1)`;
+
+// Saves a word box answer and settles the strip. Whether drawings agree can't be said in SQL, so the answers are read back in one
+// batch (one moment) and the outcome is written only if they are still the same.
+export async function recordBoxes(env, task, contributor, choice, boxes, at = Date.now()) {
+  await env.DB.prepare(BOX_TABLE_SQL).run();
+  const saved = await env.DB.batch([
+    env.DB.prepare(ANSWER_SQL).bind(task, contributor, choice, at, DISPLAY_REVISION, "none", "unknown"),
+    // Only beside the answer just written: a refused answer leaves no drawing behind.
+    ...(boxes ? [env.DB.prepare(`INSERT INTO box_answers (task_id, contributor, boxes, at)
+      SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM answers WHERE task_id = ?1 AND contributor = ?2 AND at = ?4)
+      ON CONFLICT (task_id, contributor) DO UPDATE SET boxes = excluded.boxes, at = excluded.at`).bind(task, contributor, JSON.stringify(boxes), at)] : []),
+  ]);
+  if (saved[0].meta && saved[0].meta.changes === 0) throw new HttpError(409, "this strip can't take that answer now; reload the page");
+  const [given, drawings] = await env.DB.batch([
+    env.DB.prepare("SELECT choice, at FROM answers WHERE task_id = ?").bind(task),
+    env.DB.prepare(`${DRAWINGS_SQL} WHERE d.task_id = ?`).bind(task),
+  ]);
+  const counts = { a: 0, unsure: 0, notext: 0, badcrop: 0 };
+  let sum = 0;
+  for (const r of given.results) { counts[r.choice]++; sum += r.at; }
+  const s = settleBoxes(counts, drawings.results.map((d) => JSON.parse(d.boxes)));
+  await env.DB.prepare(BOX_SETTLE_SQL).bind(task, s.n, s.settled, s.outcome, s.n, sum).run();
 }
 
 // ---------- words whose readings look alike (README.md, "Words whose readings look alike") ----------
@@ -777,6 +834,11 @@ async function admin(request, env, url) {
         const bad = gutterLineError(shown.line);
         if (bad) throw new HttpError(400, `${id}: ${bad}`);
       }
+      if (shown.kind === "boxes") {
+        // Always blind: a settled strip takes no more answers, so its drawings can be exported.
+        const bad = focusError(shown.focus) || (typeof shown.crop === "string" && shown.crop ? null : "a boxes task needs crop") || (shown.private && typeof shown.private === "object" ? null : "a boxes task needs private");
+        if (bad) throw new HttpError(400, `${id}: ${bad}`);
+      }
       if (expected !== undefined) {
         if (typeof expected !== "string") throw new HttpError(400, "if_body must be the stored body text");
         stmts.push(env.DB.prepare("UPDATE tasks SET body = ? WHERE id = ? AND lang = ? AND set_name = ? AND body = ?").bind(JSON.stringify(shown), id, l, set, expected));
@@ -813,7 +875,8 @@ async function admin(request, env, url) {
     // Everything in D1 as JSON lines, one {"table", "row"} per line, for the nightly backup
     // (backup/README.md). The reads run as one batch, which D1 runs as one transaction,
     // so tasks' counts and the answers come from the same moment and no row is read twice.
-    const tables = [["languages", "code"], ["tasks", "id"], ["answers", "task_id, contributor"], ["answers_excluded", "task_id, contributor"], ["suggestions", "task_id, contributor"], ["notes", "task_id, contributor"]];
+    const tables = [["languages", "code"], ["tasks", "id"], ["answers", "task_id, contributor"], ["answers_excluded", "task_id, contributor"], ["suggestions", "task_id, contributor"], ["notes", "task_id, contributor"], ["box_answers", "task_id, contributor"]];
+    await env.DB.prepare(BOX_TABLE_SQL).run();
     await env.DB.prepare(NOTES_TABLE_SQL).run(); // the notes table may not exist yet (see NOTES_TABLE_SQL)
     const results = await env.DB.batch(tables.map(([table, order]) => env.DB.prepare(`SELECT * FROM ${table} ORDER BY ${order}`)));
     const out = [];
@@ -832,6 +895,8 @@ async function admin(request, env, url) {
       // An answer set aside for a marked task stays set aside when its file is loaded again (same contributor and time).
       const old = await env.DB.prepare("SELECT 1 AS x FROM answers_excluded WHERE task_id = ? AND contributor = ? AND (at = ? OR ? = 0)").bind(a.task, a.contributor, at, at).first();
       if (old) { skipped++; continue; }
+      const box = await env.DB.prepare("SELECT 1 AS x FROM tasks WHERE id = ? AND json_extract(body, '$.kind') = 'boxes'").bind(a.task).first();
+      if (box) throw new HttpError(400, "a word box task takes no seed answers");
       await record(env, a.task, a.contributor, a.choice, at || Date.now());
       k++;
     }

@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { BOXES_MAX, cleanBoxes, consensus, iou, settleBoxes } from "./boxes.mjs";
 import worker, { DISPLAY_REVISION, NOTES_TABLE_SQL, NOTE_MAX, SUGGEST_MAX, cleanNote, cleanSuggestion, settle, signSession, verifySession } from "./worker.mjs";
 
 test("a word settles at three answers with two thirds agreeing", () => {
@@ -158,7 +159,7 @@ test("/admin/tasks with if_body replaces a body only while it is still the one t
 test("the dump has every table's rows", async () => {
   const data = { languages: [{ code: "chr", config: "{}" }], tasks: [{ id: "t1" }, { id: "t2" }], answers: [{ task_id: "t1", contributor: "c", choice: "a", at: 1 }],
     answers_excluded: [{ task_id: "t2", contributor: "d", choice: "b", at: 2 }], suggestions: [{ task_id: "t1", contributor: "c", text: "x", at: 3 }],
-    notes: [{ task_id: "t1", contributor: "c", text: "J not I", at: 4 }] };
+    notes: [{ task_id: "t1", contributor: "c", text: "J not I", at: 4 }], box_answers: [{ task_id: "t2", contributor: "e", boxes: "[]", at: 5 }] };
   let batches = 0;
   const DB = {
     prepare: (sql) => ({ sql, run: async () => {} }),
@@ -167,7 +168,7 @@ test("the dump has every table's rows", async () => {
   const r = await worker.fetch(new Request("https://check.usnewsmap.com/admin/dump", { headers: { authorization: "Bearer secret-admin" } }), { ...env, DB }, {});
   assert.equal(r.status, 200);
   const lines = (await r.text()).trim().split("\n").map((l) => JSON.parse(l));
-  assert.deepEqual(lines.map((l) => l.table), ["languages", "tasks", "tasks", "answers", "answers_excluded", "suggestions", "notes"]);
+  assert.deepEqual(lines.map((l) => l.table), ["languages", "tasks", "tasks", "answers", "answers_excluded", "suggestions", "notes", "box_answers"]);
   assert.equal(lines[3].row.choice, "a");
   assert.equal(lines[4].row.choice, "b");
   assert.equal(batches, 1, "one batch, so one snapshot");
@@ -260,7 +261,7 @@ test("a blind task's private fields stay off /api/next, and off /api/export unti
     { id: "en/s/2", set_name: "s", body: JSON.stringify(open), outcome: "b", settled: 1, a: 0, b: 3 },
     { id: "chr/s/3", set_name: "s", body: JSON.stringify(plain), outcome: null, settled: 0, a: 1, b: 0 },
   ];
-  const DB = { prepare: (sql) => ({ bind: () => ({ first: async () => (sql.includes("FROM tasks t WHERE lang") ? { id: "en/s/1", body: rows[0].body, n: 1 } : { k: 0 }), all: async () => ({ results: sql.includes("answers_excluded") || sql.includes("FROM notes") ? [] : rows }) }), all: async () => ({ results: rows }), run: async () => ({}) }) };
+  const DB = { prepare: (sql) => ({ bind: () => ({ first: async () => (sql.includes("FROM tasks t WHERE lang") ? { id: "en/s/1", body: rows[0].body, n: 1 } : { k: 0 }), all: async () => ({ results: sql.includes("answers_excluded") || sql.includes("FROM notes") || sql.includes("FROM box_answers") ? [] : rows }) }), all: async () => ({ results: rows }), run: async () => ({}) }) };
   const token = await signSession(env.SESSION_KEY, "c1");
   const next = await worker.fetch(new Request("https://check.usnewsmap.com/api/next?lang=en", { headers: { authorization: "Bearer " + token } }), { ...env, DB }, {});
   const task = (await next.json()).task;
@@ -430,7 +431,7 @@ test("marking a task confusable_display sets its answers aside, keeps them, and 
 test("the page and the Worker agree on the display revision", () => {
   const app = readFileSync(new URL("./public/app.js", import.meta.url), "utf8");
   assert.equal(Number(app.match(/const DISPLAY = (\d+);/)[1]), DISPLAY_REVISION);
-  assert.match(app, /JSON\.stringify\(\{ task: task\.id, choice, display: DISPLAY, font: fontState\(task\), names_shown: namesState\(task\) \}\)/);
+  assert.match(app, /JSON\.stringify\(\{ task: task\.id, choice, display: DISPLAY, font: fontState\(task\), names_shown: namesState\(task\), \.\.\.\(isBoxes\(task\) && choice === "a" \? \{ boxes: drawings\.get\(task\.id\) \} : \{\}\) \}\)/);
 });
 
 test("marking is atomic: a copy that misses a row fails the batch and leaves the answers where they were", async () => {
@@ -1093,13 +1094,13 @@ test("the page offers Bad crop on every task kind, on key 6, with a line of help
   assert.ok(html.includes(`<p class="how hint" id="badcrop-help">${pickHelp}</p>`));
   assert.ok(app.includes(`const BADCROP_HELP = "${pickHelp}";`), "the page's help and the script's agree");
   // a gutter task gets its own help: its crop holds many lines, and a line across print is a No
-  assert.match(app, /if \(task\) \$\("badcrop-help"\)\.textContent = isGutter\(task\) \? GUTTER_BADCROP_HELP : isCover\(task\) \? COVER_BADCROP_HELP : BADCROP_HELP;/);
+  assert.match(app, /if \(task\) \$\("badcrop-help"\)\.textContent = isGutter\(task\) \? GUTTER_BADCROP_HELP : isCover\(task\) \? COVER_BADCROP_HELP : isBoxes\(task\) \? BOXES_BADCROP_HELP : BADCROP_HELP;/);
   assert.match(app, /const GUTTER_BADCROP_HELP = "[^"]*A line that crosses print is a No, not a bad crop\.";/);
   assert.match(app, /\$\("badcrop"\)\.addEventListener\("click", \(\) => choose\("badcrop"\)\);/);
   assert.match(app, /else if \(e\.key === "6"\) choose\("badcrop"\);/);
   assert.match(app, /\$\("badcrop"\)\.disabled = /);
   // only neither and not text are hidden on a gutter task, and choose() refuses only those there
-  assert.match(app, /\$\("neither"\)\.hidden = isGutter\(task\) \|\| isCover\(task\);\n  \$\("notext"\)\.hidden = isGutter\(task\);/);
+  assert.match(app, /\$\("neither"\)\.hidden = !!task && !isPick\(task\);\n  \$\("notext"\)\.hidden = isGutter\(task\);/);
   assert.match(app, /if \(isGutter\(task\) && \(choice === "neither" \|\| choice === "notext"\)\) return;/);
 });
 
@@ -1237,14 +1238,14 @@ test("the page sends a suggestion only after Neither, in a box that keeps the an
   assert.match(app, /lang, autocomplete: "off"/, "the box takes the language's code");
   assert.match(app, /if \(e\.target && e\.target\.id === "suggest-text"\) return;/);
   assert.match(app, /authed\("\/api\/suggestions"/);
-  assert.match(app, /const holds = choice === "neither" && !isGutter\(task\) && !isCover\(task\);/);
+  assert.match(app, /const holds = choice === "neither" && isPick\(task\);/);
   assert.match(app, /if \(holds\) \{ suggestFor = id; suggestOpening = \{\}; suggestDraft = ""; render\(\); const box = \$\("suggest-text"\); if \(box\) box\.focus\(\); return; \}/);
   assert.match(app, /if \(suggestOpening === opening\) moveOnFromSuggestion\(id\);/, "a save finishing after its box closed moves on nothing");
   assert.match(app, /if \(!holds\) \{ history\.push\(\{ task, choice \}\);/, "history gets the word once, not while the box is open");
   assert.doesNotMatch(app, /maxLength: SUGGEST_MAX/, "no native cap: it counts UTF-16 units");
   assert.match(app, /if \(e\.key === "Enter" && !e\.isComposing\)/);
   // the answer body is unchanged (see the test above)
-  assert.match(app, /JSON\.stringify\(\{ task: task\.id, choice, display: DISPLAY, font: fontState\(task\), names_shown: namesState\(task\) \}\)/);
+  assert.match(app, /JSON\.stringify\(\{ task: task\.id, choice, display: DISPLAY, font: fontState\(task\), names_shown: namesState\(task\), \.\.\.\(isBoxes\(task\) && choice === "a" \? \{ boxes: drawings\.get\(task\.id\) \} : \{\}\) \}\)/);
 });
 
 // ---------- cover tasks: is any of a block missing from our reading? ----------
@@ -1610,4 +1611,120 @@ test("sync creates a language that includes others before it has tasks, and skip
   assert.equal(umbrella({ name: "E", includes: ["en-read"] }), true);
   assert.equal(umbrella({ name: "E", includes: [] }), false);
   assert.equal(umbrella({ name: "E" }), false);
+});
+
+// ---------- word boxes ----------
+
+const W = [[0.1, 0.4, 0.2, 0.6], [0.25, 0.4, 0.4, 0.6], [0.45, 0.4, 0.6, 0.6], [0.65, 0.4, 0.75, 0.6], [0.8, 0.4, 0.9, 0.6]];
+const nudge = (boxes, d) => boxes.map(([x0, y0, x1, y1]) => [x0 + d, y0, x1 + d, y1]);
+
+test("a drawing must be 1 to BOXES_MAX boxes with room inside the picture, and is stored in reading order", () => {
+  assert.deepEqual(cleanBoxes([[0.5, 0, 0.6, 1], [0.1234567, 0, 0.2, 1]]), [[0.12346, 0, 0.2, 1], [0.5, 0, 0.6, 1]]);
+  for (const bad of [undefined, null, "x", {}, [], [[0, 0, 1]], [[0, 0, 0, 1]], [[0.5, 0, 0.4, 1]], [[0, 0, 1.1, 1]], [[-0.1, 0, 1, 1]], [[0, 0, "1", 1]], [[0, 0, NaN, 1]], [[0.1, 0, 0.100001, 1]], Array(BOXES_MAX + 1).fill([0, 0, 1, 1])]) {
+    assert.equal(cleanBoxes(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(cleanBoxes(Array(BOXES_MAX).fill([0, 0, 1, 1])).length, BOXES_MAX);
+});
+
+test("consensus joins boxes on the same word, takes the median edge, and leaves out what most people didn't draw", () => {
+  assert.equal(iou([0, 0, 1, 1], [0, 0, 1, 1]), 1);
+  assert.equal(iou([0, 0, 0.5, 1], [0.5, 0, 1, 1]), 0);
+  const three = [W, nudge(W, 0.002), nudge(W, 0.01)];
+  const c = consensus(three);
+  assert.equal(c.share, 1);
+  assert.deepEqual(c.words.map((w) => w.people), [3, 3, 3, 3, 3]);
+  assert.deepEqual(c.words[0].box, [0.102, 0.4, 0.202, 0.6]);
+  assert.deepEqual(consensus([three[2], three[0], three[1]]), c, "the order of the people changes nothing");
+  // one person joins two words in one box: the box matches neither word, and both words still have two people
+  const joined = consensus([W, W, [[0.1, 0.4, 0.4, 0.6], ...W.slice(2)]]);
+  assert.deepEqual(joined.words.map((w) => w.people), [2, 3, 3, 3, 3], "the wide box overlaps the longer word by half");
+  assert.equal(joined.share, 14 / 15, "the shorter word is one box missing");
+  assert.equal(consensus([W, W, [W[0]]]).share, 11 / 15, "words a person left out count against agreement");
+  assert.deepEqual(consensus([]), { words: [], share: 0 });
+  // the same word boxed twice by one person counts that person once
+  assert.deepEqual(consensus([[W[0], W[0]], [W[0]], [W[0]]]).words.map((w) => w.people), [3]);
+});
+
+test("a strip settles when three people's boxes agree, stays open while they don't, and closes as disputed at seven", () => {
+  const c = (a, o = {}) => ({ a, unsure: 0, notext: 0, badcrop: 0, ...o });
+  assert.deepEqual(settleBoxes(c(2), [W, W]), { n: 2, settled: 0, outcome: null });
+  assert.deepEqual(settleBoxes(c(3), [W, W, W]), { n: 3, settled: 1, outcome: "a" });
+  const wild = nudge(W, 0.08);
+  assert.equal(settleBoxes(c(3), [W, W, wild]).settled, 0, "a third drawing that marks other places keeps it open");
+  assert.equal(settleBoxes(c(2, { unsure: 1 }), [W, W]).settled, 0, "two drawings are not enough");
+  assert.equal(settleBoxes(c(3, { unsure: 1 }), [W, W, W]).outcome, "a");
+  assert.equal(settleBoxes(c(0, { notext: 3 }), []).outcome, "notext");
+  assert.equal(settleBoxes(c(1, { badcrop: 2 }), [W]).outcome, "bad_crop");
+  assert.deepEqual(settleBoxes(c(7), [W, W, W, wild, wild, wild, wild]), { n: 7, settled: 1, outcome: "disputed" });
+});
+
+const boxTask = (word = "l1") => ({ id: `en-boxes/b1/p~${word}`, lang: "en-boxes", set: "b1", kind: "boxes", crop: "en-boxes/b1/p.jpg", focus: [0.05, 0.3, 0.95, 0.7], source: "https://example.test/p", private: { page_id: "secretpage" } });
+const boxSetup = async (tasks) => {
+  const { db, DB } = await sqliteD1();
+  const E = { ...env, DB };
+  const load = await adminCall(DB, "/admin/tasks", null, tasks.map((t) => JSON.stringify(t)).join("\n"));
+  const post = async (who, choice, boxes, task = "en-boxes/b1/p~l1") => worker.fetch(new Request("https://check.usnewsmap.com/api/answers", { method: "POST", headers: { authorization: "Bearer " + (await signSession(env.SESSION_KEY, who)) }, body: JSON.stringify({ task, choice, boxes }) }), E, {});
+  const exported = async () => (await (await worker.fetch(new Request("https://check.usnewsmap.com/api/export?lang=en-boxes"), E, {})).text()).trim().split("\n").map((l) => JSON.parse(l));
+  return { db, DB, load, post, exported };
+};
+
+test("a word box answer needs boxes, other choices need none, and neither and b are refused", async () => {
+  const { db, load, post } = await boxSetup([boxTask()]);
+  assert.equal(load.status, 200);
+  for (const [choice, boxes] of [["a", undefined], ["a", []], ["a", [[0, 0, 2, 1]]], ["b", W], ["neither", W]]) assert.equal((await post("c1", choice, boxes)).status, 400, choice);
+  assert.equal(db.prepare("SELECT COUNT(*) AS k FROM answers").get().k, 0);
+  assert.equal((await post("c1", "a", W)).status, 200);
+  assert.equal(db.prepare("SELECT COUNT(*) AS k FROM box_answers").get().k, 1);
+  assert.equal((await post("c1", "a", Array(BOXES_MAX).fill([0.12345, 0.12345, 0.98765, 0.98765]))).status, 200, "the largest drawing fits in a request");
+  assert.equal(db.prepare("SELECT COUNT(*) AS k FROM box_answers").get().k, 1, "a changed drawing replaces the first");
+});
+
+test("a strip settles from its drawings; the export shows them, without who drew them, only once it has", async () => {
+  const { db, DB, post, exported } = await boxSetup([boxTask()]);
+  await post("person-one", "a", W); await post("person-two", "a", nudge(W, 0.002));
+  let [row] = await exported();
+  assert.deepEqual([row.kind, row.settled, "drawings" in row, "agreed" in row, "page_id" in row], ["boxes", false, false, false, false]);
+  await post("person-three", "a", nudge(W, 0.004));
+  [row] = await exported();
+  assert.deepEqual([row.settled, row.outcome, row.drawings.length, row.agreed.words.length, row.agreed.share, row.page_id], [true, "a", 3, 5, 1, "secretpage"]);
+  assert.deepEqual(row.focus, [0.05, 0.3, 0.95, 0.7]);
+  assert.equal(JSON.stringify(row).includes("person-"), false);
+  assert.equal((await post("person-four", "a", W)).status, 409, "a settled strip takes no more answers");
+  assert.equal(db.prepare("SELECT COUNT(*) AS k FROM box_answers").get().k, 3);
+  const dump = (await (await worker.fetch(new Request("https://check.usnewsmap.com/admin/dump", { headers: { authorization: "Bearer secret-admin" } }), { ...env, DB }, {})).text()).trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(dump.filter((d) => d.table === "box_answers").length, 3, "the backup keeps the drawings");
+});
+
+test("a drawing changed to another choice no longer counts, and bad crop holds the strip", async () => {
+  const { db, post } = await boxSetup([boxTask()]);
+  await post("c1", "a", W); await post("c2", "a", W);
+  await post("c2", "badcrop"); await post("c3", "badcrop");
+  assert.deepEqual({ ...db.prepare("SELECT n, settled, outcome, held, hold_reason FROM tasks").get() }, { n: 3, settled: 1, outcome: "bad_crop", held: 1, hold_reason: "bad_crop" });
+});
+
+test("a settling that read the answers before another one was written changes nothing", async () => {
+  const { BOX_SETTLE_SQL } = await import("./worker.mjs");
+  const { db, post } = await boxSetup([boxTask()]);
+  await post("c1", "a", W);
+  const { at } = db.prepare("SELECT at FROM answers").get();
+  await post("c2", "a", W);
+  db.prepare(BOX_SETTLE_SQL).run("en-boxes/b1/p~l1", 1, 1, "a", 1, at);
+  assert.deepEqual({ ...db.prepare("SELECT n, settled FROM tasks").get() }, { n: 2, settled: 0 });
+});
+
+test("a word box task without a strip, a picture or private fields is not loaded, and takes no seed answers", async () => {
+  for (const over of [{ focus: undefined }, { focus: [0, 0, 1] }, { focus: [0.5, 0, 0.4, 1] }, { focus: [0, 0, 1.2, 1] }, { crop: undefined }, { private: undefined }]) {
+    assert.equal((await boxSetup([{ ...boxTask(), ...over }])).load.status, 400, JSON.stringify(over));
+  }
+  const { db, DB } = await boxSetup([boxTask()]);
+  const r = await adminCall(DB, "/admin/answers", null, JSON.stringify({ task: "en-boxes/b1/p~l1", choice: "a", contributor: "seed:x" }));
+  assert.equal(r.status, 400);
+  assert.equal(db.prepare("SELECT COUNT(*) AS k FROM answers").get().k, 0);
+});
+
+test("the word box table is the same in the Worker, the schema and the migration", async () => {
+  const { BOX_TABLE_SQL } = await import("./worker.mjs");
+  const plain = (s) => s.replace(/--.*$/gm, "").replace(/\s+/g, " ").trim();
+  const table = plain(BOX_TABLE_SQL);
+  for (const f of ["./schema.sql", "./migrations/0009-box-answers.sql"]) assert.ok(plain(readFileSync(new URL(f, import.meta.url), "utf8")).includes(table), f);
 });

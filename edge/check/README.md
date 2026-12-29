@@ -11,6 +11,7 @@ Cherokee (the _Cherokee Phoenix_, 1828–34) was the first language, Yiddish (Ne
 | `worker.mjs`                   | The Worker: `/api/*` for the page, `/clips/*` from R2, `/admin/*` for loading data.                                         |
 | `public/`                      | The page (static assets). `/` lists languages; `/<code>` (e.g. `/chr`) shows words.                                         |
 | `public/fonts/`                | The Cherokee font the page serves, with its licence and source (`fonts/README.md`).                                         |
+| `boxes.mjs`, `public/boxes.js` | Word box tasks: how drawings are compared and settled, and the drawing on the page ([below](#word-boxes)).                  |
 | D1 `usnm-check`                | `languages`, `tasks`, `answers` (`schema.sql`).                                                                             |
 | R2 `usnm-check-clips`          | Line and word images, and the example letters, at `<lang>/<set>/...`.                                                       |
 | Turnstile widget `usnm-check`  | The browser check before a session is issued.                                                                               |
@@ -29,6 +30,7 @@ Cherokee (the _Cherokee Phoenix_, 1828–34) was the first language, Yiddish (Ne
 | `tools/merged_lines.py`        | The merged-line rule (a TextLine box over 1.6 times its page's median) the three line tools share.                          |
 | `tools/merged_lines_loaded.py` | Lists loaded tasks cut from a merged line, measured from LoC's ALTO in the bulk OCR archives; read-only.                    |
 | `tools/bad_crops.py`           | Lists tasks that settled as `bad_crop`, with set, page and clip keys, from exports, for rebuilding.                         |
+| `tools/box_tasks.py`           | Cuts pictures of blocks of print into word box tasks: strips, clips and a configuration.                                    |
 | `languages/<code>.json`        | A language's name, intro, writing direction and letter notes, plus build options.                                           |
 | `confusable.sh`                | Marks tasks (`confusable_display` or `merged_line`), or reopens `confusable_display` ones, run by hand.                     |
 | `load.sh`, `set-secrets.sh`    | Loading data and setting secrets, run by hand.                                                                              |
@@ -497,6 +499,25 @@ python3 tools/en_cover.py --pages pages-cover.jsonl --set cover-v1 --language-co
 edge/check/load.sh --vault NAME --host USER@HOST --dir out-cover --lang en-cover
 ```
 
+## Word boxes
+
+`en-boxes` is a separate, unlisted language (`/en-boxes`). Every reader says where its words are on the page, and nothing here could say how right that is: LoC's boxes, Tesseract's boxes and a detector's boxes are all machine output. A word box task asks people to mark the words themselves.
+
+**The task.** The picture is half of one printed line with some print around it. The strip to mark (`focus`, `[x0, y0, x1, y1]`, fractions of the picture `crop`) is bright and the rest is faded. Nothing is drawn in advance, so no reader's boxes can lead the answer. People drag a box round each word (mouse, touch, or **Add a box** and the arrow keys: arrows move, Shift with an arrow resizes, Delete removes) and press Done. A drag always draws a new box, because words sit close together; a tap on a box picks it, and only then do its corners show and can it be moved. On a narrow screen the picture is enlarged until the strip is 48 px tall, with buttons to move it sideways. The answer is stored as `a`, with the boxes. Not text, Can't tell and Bad crop are the other answers; `b` and `neither` are refused.
+
+**Storage.** `box_answers (task_id, contributor, boxes, at)`, one drawing per volunteer and strip, 1 to 60 boxes as fractions of the picture, exactly as drawn. `migrations/0009-box-answers.sql` adds the table, and the Worker creates it if it is missing. A drawing counts only while its answer stands (same contributor and time, choice `a`).
+
+**When a strip settles** (`boxes.mjs`). Two boxes mark the same word when they overlap by half (intersection over union 0.5 or more). A word more than half of the people drew is an agreed word, and its box is the median of each edge. Agreement is the boxes on agreed words, over all boxes drawn plus every agreed word a person left out. A strip settles after at least three drawings, when two thirds of the answers are drawings and agreement is 0.8 or more. After seven answers without that it closes as `disputed`. Two thirds for Not text or Can't tell settles as that answer, and Bad crop holds the strip.
+
+**Export.** Tasks are always blind, so a settled strip takes no more answers. The export then gives `drawings` (every drawing, without who made it), `agreed` (the agreed words and `share`) and what `private` held, including `crop_px`, the picture's place in the region it was cut from. Report disputed strips beside the settled ones: they are the hard ones, and leaving them out flatters every reader.
+
+**Making tasks.** `tools/box_tasks.py` takes one JSON line per picture of a block of print. It finds lines from ink alone, uses only lines of an ordinary height (so headlines are under-represented) and cuts each at a gap between words near the middle. Look at the strips before loading them.
+
+```sh
+python3 tools/box_tasks.py --regions regions.jsonl --root pictures --set boxes-v1 --seed boxes-v1 --pages 200 --language-config languages/en-boxes.json --out-dir out-boxes
+edge/check/load.sh --vault NAME --host USER@HOST --dir out-boxes --lang en-boxes
+```
+
 ## Letter key
 
 Under the readings of a pick-between-readings task, **Letter key (K)** opens the language's letters as they are printed in that paper: each letter's label and up to three small pictures of it, cut from words both readers agree on. A judge compares the disputed letters with known-good letters in the same type. The letters in question (those the highlights mark in either reading, with their `equivalents`, ſ for s) come first, outlined. The key is open by default on wide screens and closed on phones; the visitor's choice is kept in the browser. It only helps the eye: it changes nothing about the readings, how they are drawn or what an answer means, so `DISPLAY_REVISION` stays. A task without `key` shows no key.
@@ -638,6 +659,8 @@ From now on, when a language's tasks are built, the inputs are archived before t
 - `tool-commit.txt`, the output of `git rev-parse HEAD` for the checkout that ran them, plus `git status --porcelain` (empty for a clean build);
 - `SHA256SUMS` for all of the above.
 
+A word box set has no lines file. Its directory holds `regions.jsonl`, the pictures of the pages it used, the `box_tasks.py` command and the files it wrote, with the same `tool-commit.txt` and `SHA256SUMS`.
+
 On the build host, after the build and before loading:
 
 ```sh
@@ -670,7 +693,7 @@ CI deploys the site: after `ci` passes on main, `.github/workflows/check-site-de
 
 Every run, whether it deploys or not, also sends `languages/*.json` to the site with `sync-languages.mjs`, so a merged change to a name, intro or letter note goes live with it. The site's `examples` are kept and the build options are left out, as `from_tap_data.py` does; a language the site doesn't have yet is skipped, since it needs its tasks and clips through `load.sh`. The CI identity reads `usnm-prod-check-admin-token` for this through the grant in `infra/modules/edge-worker-ci.bicep`. To see what a sync would change without sending anything: `node edge/check/sync-languages.mjs --dry-run`.
 
-Changes to an existing database are in `migrations/`, run once in order (`0005-mark-reason.sql` before the Worker that marks with a reason is, and `0004-answer-names.sql` before the Worker that stores `names_shown` is): `0001-answers-notext.sql` must run before a page with "Not text" is deployed, `0002-confusable-display.sql` before the Worker that marks `confusable_display` is, and `0003-answer-font.sql` before the Worker that stores `font` is, `0004-answer-names.sql` before the Worker that stores `names_shown` is, and `0005-mark-reason.sql` before the Worker that stores `mark_reason` is, `0006-answer-badcrop.sql` before the page with "Bad crop" is, and `0007-suggestions.sql` before the Worker with `POST /api/suggestions` is. `0008-notes.sql` can run before or after the Worker with `POST /api/notes` (which creates the table itself if it is missing). The D1 schema is applied with `wrangler d1 execute usnm-check --remote --file schema.sql`, or through the D1 API; every statement is idempotent.
+Changes to an existing database are in `migrations/`, run once in order (`0005-mark-reason.sql` before the Worker that marks with a reason is, and `0004-answer-names.sql` before the Worker that stores `names_shown` is): `0001-answers-notext.sql` must run before a page with "Not text" is deployed, `0002-confusable-display.sql` before the Worker that marks `confusable_display` is, and `0003-answer-font.sql` before the Worker that stores `font` is, `0004-answer-names.sql` before the Worker that stores `names_shown` is, and `0005-mark-reason.sql` before the Worker that stores `mark_reason` is, `0006-answer-badcrop.sql` before the page with "Bad crop" is, and `0007-suggestions.sql` before the Worker with `POST /api/suggestions` is. `0008-notes.sql` can run before or after the Worker with `POST /api/notes` (which creates the table itself if it is missing), and so can `0009-box-answers.sql` with the Worker that takes word box answers. The D1 schema is applied with `wrangler d1 execute usnm-check --remote --file schema.sql`, or through the D1 API; every statement is idempotent.
 
 ### Secrets
 
