@@ -47,6 +47,12 @@
     "sha256": null,
     "tag": null
   },
+  "report-2026-12-tesseract-repeat": {
+    "asset": "report-2026-12-tesseract-repeat.tar.gz",
+    "members": "docs/reports/2026-12-tesseract-repeat/data and the source-rights notice",
+    "sha256": null,
+    "tag": null
+  },
   "report-data": {
     "asset": "report-data.tar.gz",
     "members": "docs/reports and docs/data files that are not prose or code",
