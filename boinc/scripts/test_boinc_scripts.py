@@ -1685,7 +1685,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                     dict(HANDOFF_RENEW=f"sn1_1900-01-01_ed-1_seq-1:{'A' * 64}"),
                     dict(HANDOFF_RENEW=f"../x:{sha}"),
                     dict(HANDOFF_RENEW=f"sn1_1900-01-01_ed-1_seq-1:{sha}:$(id)"),
-                    dict(HANDOFF_RENEW=",".join([f"sn1_1900-01-01_ed-1_seq-1:{sha}"] * 101)),
+                    dict(HANDOFF_RENEW=",".join([f"sn1_1900-01-01_ed-1_seq-1:{sha}"] * 501)),
                     dict(BATCH_SCOPE="Bad_Scope")):
             r = self.handoff("renew", **{**base, **bad})
             self.assertNotEqual(r.returncode, 0, bad)

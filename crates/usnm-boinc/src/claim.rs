@@ -27,6 +27,7 @@
 use crate::LedgerRow;
 use anyhow::{bail, ensure, Context};
 use chrono::{SecondsFormat, Utc};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
@@ -815,6 +816,13 @@ pub async fn renew(
     }
 }
 
+/// Most claims one `claim renew` run takes.
+pub const RENEW_CLAIMS: usize = 500;
+
+/// How many of them it renews at once. The step holds the hand-off lock on its own, so every
+/// other hand-off step waits while it runs.
+const RENEW_TOGETHER: usize = 8;
+
 /// What `claim renew` did with each claim it was given.
 #[derive(Debug, Default)]
 pub struct RenewReport {
@@ -847,8 +855,8 @@ impl RenewReport {
     }
 }
 
-/// [`renew`] each of `claims` (doc id, message sha256, `claimed_at`), in order. A claim that
-/// fails doesn't stop the rest.
+/// [`renew`] each of `claims` (doc id, message sha256, `claimed_at`), a few at a time; the report
+/// keeps their order. A claim that fails doesn't stop the rest.
 pub async fn renew_all(
     handoff: &dyn ObjectStore,
     queue: &dyn Queue,
@@ -856,8 +864,21 @@ pub async fn renew_all(
     lease: Duration,
 ) -> RenewReport {
     let mut report = RenewReport::default();
-    for &(doc_id, message_sha256, claimed_at) in claims {
-        match renew(handoff, queue, doc_id, message_sha256, claimed_at, lease).await {
+    // Two renewals of one page's claim must follow each other: the second needs the first's receipt.
+    let mut pages = HashSet::new();
+    let together = if claims.iter().all(|(doc_id, ..)| pages.insert(*doc_id)) {
+        RENEW_TOGETHER
+    } else {
+        1
+    };
+    let mut asked = futures::stream::iter(claims)
+        .map(|&(doc_id, message_sha256, claimed_at)| async move {
+            let result = renew(handoff, queue, doc_id, message_sha256, claimed_at, lease).await;
+            (doc_id, message_sha256, result)
+        })
+        .buffered(together);
+    while let Some((doc_id, message_sha256, result)) = asked.next().await {
+        match result {
             Ok(Renewed::Renewed(claim)) => {
                 report.renewed.push(serde_json::json!({
                     "doc_id": doc_id,

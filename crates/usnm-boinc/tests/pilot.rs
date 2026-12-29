@@ -7056,6 +7056,16 @@ mod queue_feed {
         )
         .await;
         assert_eq!(again.renewed.len(), 1);
+        // The same claim twice in one run: the second takes the first's receipt, not the old one.
+        let named = (DOC, sha.as_str(), Some(first.claimed_at.as_str()));
+        let twice = claim::renew_all(
+            f.handoff.as_ref(),
+            q,
+            &[named, named],
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert_eq!((twice.renewed.len(), twice.lost.len()), (2, 0));
         let saved = handoff_claim(&f).await;
 
         // Another claim of the page, another message, no claim at all: each left as it is.

@@ -180,7 +180,7 @@ fn flags(text: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
         "--plan-scope",
         "--collect-worker",
     ];
-    const VALUED: [&str; 30] = [
+    const VALUED: [&str; 31] = [
         "--low-watermark",
         "--high-watermark",
         "--max-global-pending",
@@ -206,6 +206,7 @@ fn flags(text: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
         "--release-container-spot-hold",
         "--note",
         "--step-lock-wait-secs",
+        "--renew-batch",
         "--admission-wait-secs",
         "--admission-priority-plan",
         "--admission-lock",
