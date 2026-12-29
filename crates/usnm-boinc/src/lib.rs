@@ -3489,9 +3489,23 @@ mod collect_ledger_tests {
                 _ = &mut cancelled => panic!("the read is stuck"),
                 () = reading.notified() => {}
             }
+            // The files are read side by side, so the stuck read can start before the first
+            // file is merged.
+            while ledgers
+                .tracked()
+                .ledger
+                .for_page("b")
+                .outstanding("b")
+                .is_none()
+            {
+                tokio::select! {
+                    _ = &mut cancelled => panic!("the read is stuck"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
         })
         .await
-        .expect("the round read");
+        .expect("the round merged its first file");
         assert_eq!(
             ledgers.tracked().ledger.for_page("b").outstanding("b"),
             Some(&b)
