@@ -614,7 +614,7 @@ test("the letter key marks the letters in question, with their equivalents, and 
   // K opens and closes it; the toggle is a button that says whether it is open; the answer sent is unchanged by it
   assert.match(appJs, /e\.key === "k" \|\| e\.key === "K"\) toggleKey\(\)/);
   assert.match(appJs, /setAttribute\("aria-expanded"/);
-  assert.match(appJs, /JSON\.stringify\(\{ task: task\.id, choice, display: DISPLAY, font: fontState\(task\), names_shown: namesState\(task\) \}\)/);
+  assert.match(appJs, /JSON\.stringify\(\{ task: task\.id, choice, display: DISPLAY, font: fontState\(task\), names_shown: namesState\(task\), \.\.\.\(isBoxes\(task\) && choice === "a" \? \{ boxes: drawings\.get\(task\.id\) \} : \{\}\) \}\)/);
   assert.match(appJs, /const DISPLAY = 4;/);
   // a ligature's entry ("ct") is marked when any of its letters is in question
   assert.match(appJs, /hot\.has\(el\.dataset\.g\) \|\| letters\(el\.dataset\.g\)\.some\(\(l\) => hot\.has\(l\)\)/);
@@ -632,7 +632,7 @@ test("Neither matches puts the cursor in the suggestion box, and key 3 doesn't t
   // the keydown that opens it is cancelled, so its "3" isn't typed into the box that now has focus
   assert.match(appJs, /else if \(e\.key === "3"\) \{ e\.preventDefault\(\); choose\("neither"\); \}/);
   // leaving the word from the box (Enter, Send or Skip) gives the next word's first reading focus, as a focused button would
-  assert.match(appJs, /function controlFocused\(\) \{ const a = document\.activeElement; return !!a && \(a\.tagName === "BUTTON" \|\| a\.id === "suggest-text"\); \}/);
+  assert.match(appJs, /function controlFocused\(\) \{ const a = document\.activeElement; return !!a && \(a\.tagName === "BUTTON" \|\| a\.id === "suggest-text" \|\| a\.classList\.contains\("wbox"\)\); \}/);
 });
 
 test("the suggestion box offers fraction buttons that insert at the cursor and keep the box focused", () => {
@@ -669,7 +669,7 @@ test("a card drawn with another language's configuration than the page's carries
 test("Back to a word answered Neither shows Neither and reopens its box with its text, and brings its note back", () => {
   assert.equal((appJs.match(/history\.push\(\{ task, choice: "neither" \}\)/g) || []).length, 1, "every Neither leaves through pushNeither");
   assert.match(appJs, /function pushNeither\(\) \{\n[^\n]*\n  keepTyped\(task\.id, \{ suggest: suggestDraft \}\);/);
-  assert.match(appJs, /if \(h\.choice === "neither" && !isGutter\(task\) && !isCover\(task\)\) \{ suggestFor = task\.id; suggestOpening = \{\}; suggestDraft = k\.suggest \|\| ""; \}/);
+  assert.match(appJs, /if \(h\.choice === "neither" && isPick\(task\)\) \{ suggestFor = task\.id; suggestOpening = \{\}; suggestDraft = k\.suggest \|\| ""; \}/);
   assert.match(appJs, /noteDone\.add\(id\); if \(rev > \(savedRevs\.get\(id\) \|\| 0\)\) \{ savedRevs\.set\(id, rev\); keepTyped\(id, \{ saved: text \}\); \}/, "a saved note, apart from the draft: the newest save that succeeded, whatever order saves answer or fail in");
   assert.match(appJs, /failed = true;\n[^\n]*\n    const k = task && typed\.get\(task\.id\);\n    if \(k && k\.noteOpen && k\.draft\) \{ noteDraft = k\.draft; noteFor = task\.id; noteOpening = \{\}; \}/, "a failed load keeps the note box");
   assert.match(appJs, /if \(task\) keepTyped\(task\.id, noteFor === task\.id && noteDraft\.trim\(\) \? \{ draft: noteDraft, noteOpen: true \} : \{ draft: null, noteOpen: false \}\);/, "an open draft, or none once cleared or cancelled");
