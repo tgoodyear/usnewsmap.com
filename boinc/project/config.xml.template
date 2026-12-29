@@ -130,8 +130,10 @@
         <daemon>
             <cmd>file_deleter -d 2 --preserve_wu_files</cmd>
         </daemon>
+        <!-- A new export every 1000 jobs: the readings table reads only finished exports, and
+             without a limit one stays open until the daemon stops. -->
         <daemon>
-            <cmd>db_purge -d 2 --min_age_days 30</cmd>
+            <cmd>db_purge -d 2 --min_age_days 30 --max_wu_per_file 1000</cmd>
         </daemon>
         @APP_DAEMONS@
     </daemons>
