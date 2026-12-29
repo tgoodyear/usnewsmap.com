@@ -349,6 +349,24 @@ fn an_attempt_an_export_names_but_lacks_is_missing_until_a_later_one_has_it() {
 }
 
 #[test]
+fn other_work_read_whole_is_not_missing_when_a_later_export_only_names_it() {
+    let p = Project::new();
+    let of = |id| Try { id, unit: 1, ..OK };
+    p.export(100, &[(1, "3aa/quality_json")], &[of(10)], END);
+    p.export(200, &[(2, CROPS)], &[], "");
+    let first = update(&p.args(), at(0)).unwrap().unwrap();
+    assert_eq!(first.exports[&100].other_work, 1);
+    assert_eq!(first.other, BTreeSet::from([10]));
+
+    // The next `db_purge` began the same attempts again and was stopped too.
+    let index = "10     200    unit_1_0\n11     200    unit_1_1\n";
+    std::fs::write(result_index(&p.path("archives"), 200), index).unwrap();
+    p.export(300, &[(2, CROPS)], &[], END);
+    let next = update(&p.args(), at(1)).unwrap().unwrap();
+    assert_eq!(next.missing, BTreeSet::from([11]));
+}
+
+#[test]
 fn a_finished_export_must_hold_the_attempts_its_index_names() {
     let p = Project::new();
     let one = Try {

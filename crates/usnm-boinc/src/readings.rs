@@ -114,6 +114,9 @@ pub struct Pointer {
     /// a later export, and it stays out then too, whatever the list says by that time.
     #[serde(default)]
     pub withheld: BTreeSet<i64>,
+    /// The attempts of work that isn't a reading, which were read whole and have no rows.
+    #[serde(default)]
+    pub other: BTreeSet<i64>,
     /// Attempts an export names but doesn't hold whole, because `db_purge` was stopped while it
     /// wrote them, and that no other export has given. The table lacks them.
     #[serde(default)]
@@ -309,15 +312,32 @@ fn units_elsewhere(
     Ok((found, from))
 }
 
+/// Attempts (`result_id`) by what became of them in the exports read so far.
+#[derive(Default)]
+struct Known {
+    /// In the table.
+    seen: BTreeSet<i64>,
+    /// As in [`Pointer`].
+    withheld: BTreeSet<i64>,
+    other: BTreeSet<i64>,
+    missing: BTreeSet<i64>,
+}
+
+impl Known {
+    fn read(&self, id: i64) -> bool {
+        [&self.seen, &self.withheld, &self.other]
+            .iter()
+            .any(|ids| ids.contains(&id))
+    }
+}
+
 /// Reads one export into `writer`. `missing` gains the attempts it names and doesn't hold, and
 /// loses the ones it does hold.
 fn take_export(
     args: &ReadingsArgs,
     stamp: u64,
     withhold: &BTreeSet<String>,
-    seen: &mut BTreeSet<i64>,
-    withheld: &mut BTreeSet<i64>,
-    missing: &mut BTreeSet<i64>,
+    known: &mut Known,
     writer: &mut table::Writer,
 ) -> anyhow::Result<Export> {
     let (result_bytes, workunit_bytes) = sizes(&args.archives, stamp)?;
@@ -336,20 +356,21 @@ fn take_export(
 
     let mut rows: Vec<Row> = Vec::new();
     let mut take = |attempt: &Attempt, unit: &Workunit, export: &mut Export| {
-        if seen.contains(&attempt.id) || withheld.contains(&attempt.id) {
+        if known.read(attempt.id) {
             export.repeated += 1;
             return Ok(());
         }
         if withhold.contains(&unit.name) {
-            withheld.insert(attempt.id);
+            known.withheld.insert(attempt.id);
             export.withheld += 1;
             return Ok(());
         }
         let Some(list) = &unit.list else {
+            known.other.insert(attempt.id);
             export.other_work += 1;
             return Ok(());
         };
-        seen.insert(attempt.id);
+        known.seen.insert(attempt.id);
         let new = rows_of(stamp, attempt, unit, list, &args.download, export)?;
         *export.kept.entry(attempt.outcome.to_owned()).or_default() += 1;
         export.rows += new.len() as u64;
@@ -406,14 +427,14 @@ fn take_export(
         ids.len(),
         named.len()
     );
-    missing.extend(
-        named
-            .into_iter()
-            .chain(read.cut_off.into_iter().flatten())
-            .filter(|id| !seen.contains(id) && !withheld.contains(id)),
-    );
+    let lacking: Vec<i64> = named
+        .into_iter()
+        .chain(read.cut_off.into_iter().flatten())
+        .filter(|id| !known.read(*id))
+        .collect();
+    known.missing.extend(lacking);
     for id in &ids {
-        missing.remove(id);
+        known.missing.remove(id);
     }
     ensure!(
         read.source == export.attempts,
@@ -457,10 +478,7 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
         }
     }
     let old = old.filter(|_| !args.from_scratch);
-    let (mut exports, mut withheld, mut missing) = old
-        .as_ref()
-        .map(|p| (p.exports.clone(), p.withheld.clone(), p.missing.clone()))
-        .unwrap_or_default();
+    let mut exports = old.as_ref().map(|p| p.exports.clone()).unwrap_or_default();
     let mut new = Vec::new();
     for stamp in finished_exports(&args.archives)? {
         if !exports.contains_key(&stamp) {
@@ -476,11 +494,16 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
     ensure!(!path.exists(), "{} exists", path.display());
     let temporary = tempfile::NamedTempFile::new_in(&args.out)?;
     let mut writer = table::Writer::new(temporary.reopen()?)?;
-    let mut seen = match &old {
-        Some(p) => writer
-            .copy(&args.out.join(&p.table))
-            .with_context(|| format!("copying {}", p.table))?,
-        None => BTreeSet::new(),
+    let mut known = match &old {
+        Some(p) => Known {
+            seen: writer
+                .copy(&args.out.join(&p.table))
+                .with_context(|| format!("copying {}", p.table))?,
+            withheld: p.withheld.clone(),
+            other: p.other.clone(),
+            missing: p.missing.clone(),
+        },
+        None => Known::default(),
     };
     let mut waiting = new.len() as u64;
     let mut added = 0;
@@ -488,15 +511,7 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
         if args.max_attempts.is_some_and(|most| added >= most) {
             break;
         }
-        let export = take_export(
-            args,
-            stamp,
-            &withhold,
-            &mut seen,
-            &mut withheld,
-            &mut missing,
-            &mut writer,
-        )?;
+        let export = take_export(args, stamp, &withhold, &mut known, &mut writer)?;
         added += export.kept.values().sum::<u64>();
         waiting -= 1;
         exports.insert(stamp, export);
@@ -527,8 +542,9 @@ pub fn update(args: &ReadingsArgs, now: DateTime<Utc>) -> anyhow::Result<Option<
         made_at: now,
         rows,
         waiting,
-        withheld,
-        missing,
+        withheld: known.withheld,
+        other: known.other,
+        missing: known.missing,
         exports,
     };
     crate::atomic_with_permissions(
