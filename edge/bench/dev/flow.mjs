@@ -10,6 +10,11 @@ const call = async (path, body, token, raw) => {
   const r = await fetch(BASE + path, { method: body === undefined ? "GET" : "POST", headers: token ? { authorization: "Bearer " + token } : {}, body: raw ? body : body === undefined ? undefined : JSON.stringify(body) });
   return { status: r.status, body: await r.json().catch(() => null) };
 };
+const settle = async () => {   // as admin.sh does after approve and disable, and load.mjs after our readings
+  let added = 0, steps = 0;
+  for (let after = 0; after !== null; steps++) { const { body } = await call("/admin/pairs", { after }, ADMIN); added += body.added; after = body.next; }
+  return { added, steps };
+};
 const jl = (rows) => rows.map((r) => JSON.stringify(r)).join("\n");
 const IMG = "0".repeat(32) + ".jpg";
 const N = 24;
@@ -76,6 +81,7 @@ assert.equal((await call("/admin/accounts", {}, "")).status, 401);
 // one of our readers that arrives late is compared with everything already there
 assert.ok((await call("/admin/accounts", {}, ADMIN)).body.accounts.every((a) => a.id && !("token_hash" in a)));
 await call("/admin/readings", jl(tasks.map((t) => ({ reader: qwen, task: t.id, text: "the white horse here" }))), ADMIN, true);
+await settle(); assert.equal((await settle()).added, 0);
 const batch = JSON.stringify((await call("/api/batch?size=5&model=" + (await call("/api/models", { name: "other", provider: "y", settings: {}, terms: true }, ann)).body.model, undefined, ann)).body.items);
 assert.ok(batch.length > 100 && !/house|"page"|word|"p0"|lang/.test(batch), "a batch says nothing about the page or the answer");
 
@@ -161,11 +167,6 @@ assert.deepEqual((await table(annNow)).find((r) => r.id === model), before);
 const apart = (await table(cat)).find((r) => r.id === model + "~");
 assert.equal(apart.unconfirmed, true); assert.equal(apart.ranked, false); assert.equal(apart.accounts, 1); assert.equal(apart.tasks, N); assert.equal(apart.repeat, null, "unconfirmed runs aren't compared with other people's");
 assert.ok(!(await table(annNow)).some((r) => r.unconfirmed), "a short unconfirmed run is listed only for the person who sent it");
-const settle = async () => {   // as admin.sh does after approve and disable
-  let added = 0, steps = 0;
-  for (let after = 0; after !== null; steps++) { const { body } = await call("/admin/pairs", { after }, ADMIN); added += body.added; after = body.next; }
-  return { added, steps };
-};
 const more = [];
 for (const name of ["one", "two", "three"]) more.push(await call("/api/models", { name, provider: "y", terms: true }, cat));
 assert.deepEqual(more.map((r) => r.status), [200, 200, 403]);
@@ -259,9 +260,14 @@ for (const i of [1, 2, 3]) {
   for (const task of ["t1", "t2"]) assert.equal((await call("/api/readings", { model: big, task, text: "abc"[i - 1].repeat(8000) }, crowd[i])).status, 200);
 }
 for (const x of (await accounts()).filter((x) => [101, 102, 103].includes(x.github))) await call("/admin/approve", { account: x.id }, ADMIN);
-const { steps } = await settle();
-assert.ok(steps > 2, `${steps} steps`);
-assert.equal((await has(crowd[1], big)).repeat.pages, 2);
+// one of our readers arrives late with a long text: one reading alone then needs more than one step
+const late = { name: "Late", provider: "ours", settings: {} };
+assert.equal((await call("/admin/readings", jl([{ reader: late, task: "t1", text: "d".repeat(8000) }]), ADMIN, true)).body.skipped, 0);
+const places = [];
+for (let after = 0; after !== null; ) { after = (await call("/admin/pairs", { after }, ADMIN)).body.next; places.push(after); }
+assert.ok(places.length > 3, `${places}`);
+const long = await has(crowd[1], big), lateId = (await call("/api/results", undefined, crowd[1])).body.readers.find((r) => r.name === "Late").id;
+assert.equal(long.repeat.pages, 2); assert.equal(long.agreement[lateId].pages, 1); assert.equal((await has(crowd[34], many)).agreement[lateId].pages, 1);
 assert.equal((await settle()).added, 0);
 hub.close(); fake.close();
 console.log("flow ok");

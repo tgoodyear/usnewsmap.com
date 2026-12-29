@@ -59,7 +59,7 @@ The GitHub sign-in needs a GitHub OAuth app with the callback address `https://b
 | `admin.sh --action approve --account ID` | Confirms an account that signed in with GitHub, so its readings count.                                 |
 | `admin.sh --action set-github`           | Turns the GitHub sign-in on.                                                                           |
 | `admin.sh --action disable --account ID` | Stops an account and deletes its readings. This can't be undone.                                       |
-| `admin.sh --action load --dir DIR`       | Loads a set. `--readings-from N` resumes a load that stopped.                                          |
+| `admin.sh --action load --dir DIR`       | Loads a set, then compares it. `--readings-from N` resumes a load that stopped.                        |
 
 `load.mjs` loads a set: `tasks.jsonl`, `images.jsonl` and `readings.jsonl` in one folder. Task ids and picture names are random, so they don't give away the page.
 

@@ -20,7 +20,9 @@ const TRIAL_MODELS = 3, TRIAL_BOXES = 65536, trialReadings = (env) => Number(env
 const trialBatch = (env) => Number(env.TRIAL_BATCH) || 20;
 const GITHUB_DAYS = 30;   // how old a GitHub account must be
 const COMPARED = 10;      // a contributor's reading is compared with this many others at most
-const PAIR_WORK = 1e8;    // /admin/pairs ends a step once the lengths it compared multiply up to this; two full texts make 64 million
+const PAIR_WORK = 1e8;    // comparisons are saved each time the lengths compared multiply up to this; two full texts make 64 million
+const BOX_WORK = 10;      // what pairing two boxes counts for, against two letters
+const PAIR_LOOK = 2000;   // readings one /admin/pairs request looks through
 const enc = new TextEncoder();
 
 export class HttpError extends Error {
@@ -301,87 +303,86 @@ async function send(request, env, me) {
   if (why) throw new HttpError(422, why);
   const task = await env.DB.prepare("SELECT id, word, word_at FROM tasks WHERE id = ?1").bind(String(b.task)).first();
   if (!task) throw new HttpError(404, "no such task");
-  // The first reading stays, so sending one again changes nothing and doesn't use up the allowance.
-  if (await env.DB.prepare("SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3").bind(task.id, model, me.id).first()) return json({ ok: true });
-  await store(env, task, { model, account: me.id, text, boxes, status, tokens_in: count(b.tokens_in), tokens_out: count(b.tokens_out) });
+  // The first reading stays, so sending one again changes nothing and doesn't use up the allowance. It does finish the comparisons if
+  // they were cut short.
+  await save(env, task, { model, account: me.id, text, boxes, status, tokens_in: count(b.tokens_in), tokens_out: count(b.tokens_out) });
+  while ((await pair(env, { task: task.id, model, account: me.id }, PAIR_WORK)).more);
   return json({ ok: true });   // no score, so nobody tunes to one picture
 }
 
-// Saves a reading and its comparisons in one transaction, so there is never one without the other. The first reading of a task by an
-// account and model stays. If another reading of the task arrived since we looked, nothing is saved and we look again.
-// A contributor's reading is compared with ours and, if the account is approved, with the earliest ones of its model from other approved
-// accounts, COMPARED in all. So what unconfirmed accounts send makes no work for anyone else. A reading that is already there only
-// gets the comparisons it lacks. Returns how much there was to compare.
-async function store(env, task, r) {
-  const ok = task.word ? Number(wordAt(r.text, task.word, task.word_at)) : null;
-  // The readings this one may be compared with, and itself. Saving checks the same list, so an approval in between counts as a change.
-  const approved = (who) => `EXISTS (SELECT 1 FROM accounts WHERE id = ${who} AND approved = 1)`;
-  const near = `task = ?1 AND (?3 = 'own' OR account = 'own' OR (model = ?2 AND (account = ?3 OR (${approved("account")} AND ${approved("?3")}))))`;
-  const put = env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of)
-    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3)
-    AND EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = CASE ?4 WHEN 'self' THEN ?2 ELSE ?4 END AND account = ?5) ON CONFLICT DO NOTHING`);
+// Saves a reading. The first one of a task by an account and model stays. An account that isn't approved has an allowance; the check is
+// part of the statement, so requests at the same time can't pass it together.
+async function save(env, task, r) {
   const most = trialReadings(env) + trialBatch(env) * TRIAL_MODELS;
-  for (let n = 0; n < 8; n++) {
-    // The account is read before the readings, so a copy of this one that used the last place is seen below.
-    const [[me], [seen], there, done] = (await env.DB.batch([
-      env.DB.prepare(`SELECT approved, CASE approved WHEN 0 THEN ${SENT(1)} END AS sent FROM accounts WHERE id = ?1 AND disabled = 0`).bind(r.account),
-      env.DB.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(at), 0) AS stamp FROM readings WHERE ${near}`).bind(task.id, r.model, r.account),
-      env.DB.prepare(`SELECT model, account, text, boxes FROM readings WHERE ${near}
-        ORDER BY (model = ?2 AND account = ?3) DESC, account = 'own' DESC, at LIMIT CASE WHEN ?3 = 'own' THEN -1 ELSE ${COMPARED + 1} END`).bind(task.id, r.model, r.account),
-      env.DB.prepare("SELECT model, account, against, other FROM compared WHERE task = ?1 AND (model = ?2 OR against = ?2) AND (?3 = 'own' OR ?3 IN (account, other))").bind(task.id, r.model, r.account),
-    ])).map((x) => x.results);
-    const had = there.find((o) => o.model === r.model && o.account === r.account);
-    if (!had && r.account !== "own") {
-      if (!me) throw new HttpError(401, "sign in first");   // stopped a moment ago
-      if (!me.approved && me.sent >= most) throw spent(env);
-    }
-    const mine = had ?? { ...r, boxes: r.boxes ? JSON.stringify(r.boxes) : null };
-    // The account must be as it was when we looked, or an approval in between would leave this reading without its comparisons.
-    const sql = had ? [] : [env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at, boxes)
-      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE (?3 = 'own' OR EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND disabled = 0 AND approved = ?14 AND (approved = 1 OR ${SENT(3)} < ?13)))
-      AND (SELECT COUNT(*) FROM readings WHERE ${near}) = ?11 AND (SELECT COALESCE(SUM(at), 0) FROM readings WHERE ${near}) = ?12 ON CONFLICT DO NOTHING`)
-      .bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, Date.now(), mine.boxes, seen.n, seen.stamp, most, me?.approved ?? 1)];
-    const key = (...x) => x.join(" "), known = new Set(done.map((c) => key(c.model, c.account, c.against, c.other)));
-    let work = 0;
-    for (const o of there) {
-      if (o === mine) continue;
-      const rows = [];
-      if (o.account === "own") rows.push([mine.model, mine.account, o.model, "own"]);
-      if (mine.account === "own") rows.push([o.model, o.account, mine.model, "own"]);
-      else if (o.account !== "own") {   // two runs of one model make one row, whichever came first
-        const [a, b] = [mine.account, o.account].sort();
-        rows.push([mine.model, a, "self", b]);
-      }
-      const lacking = rows.filter((x) => !known.has(key(...x)));
-      if (!lacking.length) continue;
-      const { d, m } = compare(mine.text, o.text), p = mine.boxes && o.boxes ? place(JSON.parse(mine.boxes), JSON.parse(o.boxes)) : {};
-      work += mine.text.length * o.text.length;
-      for (const x of lacking) sql.push(put.bind(task.id, ...x, d, m, ...["lines", "lines_of", "words", "words_same", "words_of"].map((k) => p[k] ?? null)));
-    }
-    const saved = sql.length ? await env.DB.batch(sql) : [];
-    if (had || saved[0].meta.changes) return work;
-  }
-  throw new HttpError(503, "busy, try again");
+  const ok = task.word ? Number(wordAt(r.text, task.word, task.word_at)) : null;
+  const [put, [there], [me]] = await env.DB.batch([
+    env.DB.prepare(`INSERT INTO readings (task, model, account, text, status, word_ok, tokens_in, tokens_out, at, boxes)
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE ?3 = 'own' OR EXISTS (SELECT 1 FROM accounts WHERE id = ?3 AND disabled = 0 AND (approved = 1 OR ${SENT(3)} < ?11))
+      ON CONFLICT DO NOTHING`).bind(task.id, r.model, r.account, r.text, r.status, ok, r.tokens_in, r.tokens_out, Date.now(), r.boxes ? JSON.stringify(r.boxes) : null, most),
+    env.DB.prepare("SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3").bind(task.id, r.model, r.account),
+    env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?1 AND disabled = 0").bind(r.account),
+  ]).then((x) => x.map((y, i) => i ? y.results : y));
+  if (put.meta.changes || there) return;
+  throw me ? spent(env) : new HttpError(401, "sign in first");   // stopped a moment ago
 }
 
-// Approving or stopping an account changes which readings a run is compared with. This finds approved accounts' readings that lack
-// comparisons they are due with other approved accounts, adds them for a few, and says where to go on. It stops early when the texts
-// are long, so one request never has much to do.
-async function pairUp(env, after, some = 10) {
-  const { results } = await env.DB.prepare(`SELECT r.rowid AS row, r.task, r.model, r.account, r.text, t.word, t.word_at
-    FROM readings r JOIN accounts a ON a.id = r.account AND a.approved = 1 JOIN tasks t ON t.id = r.task WHERE r.rowid > ?1 AND
-    (SELECT COUNT(*) FROM compared c JOIN accounts o ON o.id = CASE c.account WHEN r.account THEN c.other ELSE c.account END AND o.approved = 1
-      WHERE c.task = r.task AND c.model = r.model AND c.against = 'self' AND r.account IN (c.account, c.other))
-    < MIN(${COMPARED} - (SELECT COUNT(*) FROM readings w WHERE w.task = r.task AND w.account = 'own'),
-      (SELECT COUNT(*) FROM readings w JOIN accounts o ON o.id = w.account AND o.approved = 1 WHERE w.task = r.task AND w.model = r.model AND w.account <> r.account))
-    ORDER BY r.rowid LIMIT ?2`).bind(after, some).all();
-  let added = 0, work = 0;
-  for (const { row, task, word, word_at, ...r } of results) {
-    work += await store(env, { id: task, word, word_at }, r);
-    added++;
-    if (work > PAIR_WORK) return { added, next: row };
+// What a reading is compared with: every one of our readers and, if its account is approved, the earliest runs of the same model by
+// other approved accounts, COMPARED in all. So what unconfirmed accounts send makes no work for anyone else.
+const APPROVED = "(SELECT id FROM accounts WHERE approved = 1)";
+const DUE_OURS = (r) => `(SELECT COUNT(*) FROM readings w WHERE w.task = ${r}.task AND w.account = 'own' AND NOT (${r}.account = 'own' AND w.model = ${r}.model))`;
+
+// Adds comparisons a saved reading lacks and saves them. It starts no more of them once the work passes `most`, so there is always
+// time to save, and the next call goes on from there. A reading is saved before this looks, so of two that arrive together the later
+// one sees the other.
+async function pair(env, { task, model, account }, most) {
+  const [[mine], ours, runs] = (await env.DB.batch([
+    env.DB.prepare("SELECT text, boxes FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3").bind(task, model, account),
+    env.DB.prepare(`SELECT o.model AS against, o.account, o.text, o.boxes FROM readings o WHERE o.task = ?1 AND o.account = 'own' AND NOT (?3 = 'own' AND o.model = ?2)
+      AND NOT EXISTS (SELECT 1 FROM compared c WHERE c.task = ?1 AND c.model = ?2 AND c.account = ?3 AND c.against = o.model AND c.other = 'own')`).bind(task, model, account),
+    env.DB.prepare(`SELECT 'self' AS against, o.account, o.text, o.boxes FROM (SELECT * FROM readings r WHERE r.task = ?1 AND r.model = ?2 AND r.account <> ?3
+        AND ?3 IN ${APPROVED} AND r.account IN ${APPROVED} ORDER BY r.at, r.rowid LIMIT MAX(0, ${COMPARED} - (SELECT COUNT(*) FROM readings WHERE task = ?1 AND account = 'own'))) o
+      WHERE NOT EXISTS (SELECT 1 FROM compared c WHERE c.task = ?1 AND c.model = ?2 AND c.against = 'self' AND c.account = MIN(?3, o.account) AND c.other = MAX(?3, o.account))`).bind(task, model, account),
+  ])).map((x) => x.results);
+  const others = mine ? [...ours, ...runs] : [], boxes = mine?.boxes && JSON.parse(mine.boxes), sql = [];
+  let work = 0;
+  for (const o of others) {
+    if (work > most) break;
+    const theirs = boxes && o.boxes && JSON.parse(o.boxes), { d, m } = compare(mine.text, o.text), p = theirs ? place(boxes, theirs) : {};
+    work += mine.text.length * o.text.length + (theirs ? BOX_WORK * boxes.items.length * theirs.items.length : 0);
+    // Two runs of one model make one row, whichever came first.
+    const [a, b] = o.against === "self" ? [account, o.account].sort() : [account, o.account];
+    sql.push(env.DB.prepare(`INSERT INTO compared (task, model, account, against, other, d, m, lines, lines_of, words, words_same, words_of)
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = ?2 AND account = ?3)
+      AND EXISTS (SELECT 1 FROM readings WHERE task = ?1 AND model = CASE ?4 WHEN 'self' THEN ?2 ELSE ?4 END AND account = ?5) ON CONFLICT DO NOTHING`)
+      .bind(task, model, a, o.against, b, d, m, ...["lines", "lines_of", "words", "words_same", "words_of"].map((k) => p[k] ?? null)));
   }
-  return { added, next: results.length < some ? null : results.at(-1).row };
+  if (sql.length) await env.DB.batch(sql);
+  return { work, added: sql.length, more: sql.length < others.length };
+}
+
+// Finds readings that lack comparisons they are due and adds them: after one of our readers is loaded, and after an account is approved
+// or stopped. One request looks at PAIR_LOOK readings, works on `some` of them at most and stops early when the texts are long. `next`
+// says where to go on, and is the same reading again if it isn't finished.
+async function pairUp(env, after, some = 50) {
+  const look = `(SELECT rowid AS row, task, model, account FROM readings WHERE rowid > ?1 ORDER BY rowid LIMIT ${PAIR_LOOK})`;
+  const [due, [seen]] = (await env.DB.batch([
+    env.DB.prepare(`SELECT r.* FROM ${look} r WHERE
+      (SELECT COUNT(*) FROM compared c WHERE c.task = r.task AND c.model = r.model AND c.account = r.account AND c.against <> 'self') < ${DUE_OURS("r")}
+      OR (r.account IN ${APPROVED} AND
+        (SELECT COUNT(*) FROM compared c WHERE c.task = r.task AND c.model = r.model AND c.against = 'self' AND r.account IN (c.account, c.other)
+          AND CASE c.account WHEN r.account THEN c.other ELSE c.account END IN ${APPROVED})
+        < MIN(${COMPARED} - ${DUE_OURS("r")}, (SELECT COUNT(*) FROM readings w WHERE w.task = r.task AND w.model = r.model AND w.account <> r.account AND w.account IN ${APPROVED})))
+      ORDER BY r.row LIMIT ?2`).bind(after, some),
+    env.DB.prepare(`SELECT COUNT(*) AS n, MAX(row) AS last FROM ${look}`).bind(after),
+  ])).map((x) => x.results);
+  let added = 0, work = 0;
+  for (const r of due) {
+    const did = await pair(env, r, PAIR_WORK - work);
+    added += did.added; work += did.work;
+    if (did.more) return { added, next: r.row - 1 };
+    if (work > PAIR_WORK) return { added, next: r.row };
+  }
+  return { added, next: due.length === some ? due.at(-1).row : seen.n < PAIR_LOOK ? null : seen.last };
 }
 
 // Working the figures out reads every row, so a copy is kept for RESULTS_SECONDS (0 or unset: none).
@@ -487,7 +488,7 @@ async function admin(request, env, path) {
     await env.DB.batch(["UPDATE accounts SET disabled = 1 WHERE id = ?1", "DELETE FROM compared WHERE account = ?1 OR other = ?1", "DELETE FROM readings WHERE account = ?1"].map((q) => env.DB.prepare(q).bind(id)));
     return json({ ok: true });
   }
-  if (route === "POST pairs") {   // after approve and disable, until next is null
+  if (route === "POST pairs") {   // after readings, approve and disable, until next is null
     const after = count((await readJson(request)).after ?? 0);
     if (after === null) throw new HttpError(400, "after must be a whole number");
     return json(await pairUp(env, after));
@@ -505,7 +506,7 @@ async function admin(request, env, path) {
     for (let i = 0; i < rows.length; i += 100) await env.DB.batch(rows.slice(i, i + 100).map((t) => q.bind(t.id, t.ord, t.lang, t.year ?? null, t.page, t.image, t.width, t.height, t.word ?? null, t.word_at ?? null)));
     return json({ rows: rows.length });
   }
-  if (route === "POST readings") {   // this project's own readers: {reader: {name, provider, settings}, task, text, boxes}
+  if (route === "POST readings") {   // this project's own readers: {reader: {name, provider, settings}, task, text, boxes}. Only saves; pairs compares them
     const rows = await lines(), seen = new Map();
     let skipped = 0;
     for (const r of rows) {
@@ -520,7 +521,7 @@ async function admin(request, env, path) {
       let boxes;
       try { boxes = boxesOf(r.boxes); } catch { skipped++; continue; }   // one bad row doesn't stop the rest
       if (!task || typeof r.text !== "string" || r.text.length > TEXT_MAX || unfit(r.text) || unfit(boxText(boxes))) { skipped++; continue; }
-      await store(env, task, { model: seen.get(key), account: "own", text: r.text, boxes, status: "ok", tokens_in: null, tokens_out: null });
+      await save(env, task, { model: seen.get(key), account: "own", text: r.text, boxes, status: "ok", tokens_in: null, tokens_out: null });
     }
     return json({ rows: rows.length, skipped });
   }

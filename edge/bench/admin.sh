@@ -63,7 +63,7 @@ post() {   # path, body; the token goes to curl on a file descriptor, not its co
     --data "$2" "$SITE/admin/$1"
   echo
 }
-# Approving or stopping an account changes which readings are compared. Safe to repeat: run the same action again if this stops.
+# Approving or stopping an account changes which readings are compared, a few in each request. Safe to repeat: run the same action again if this stops.
 pairs() {
   local after=0 out
   while [ "$after" != null ]; do
