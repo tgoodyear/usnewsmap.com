@@ -174,7 +174,8 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
             }
         };
         if let Some(&(bytes, pages)) = known {
-            if (u64::try_from(bytes), usize::try_from(pages)) == (Ok(tail.bytes), Ok(tail.entries.len()))
+            if (u64::try_from(bytes), usize::try_from(pages))
+                == (Ok(tail.bytes), Ok(tail.entries.len()))
             {
                 s.already += 1;
             } else {
@@ -335,8 +336,16 @@ mod tests {
             .unwrap();
 
         // A name the table doesn't take, sorted before the others, stops none of them.
-        write_pack(&packs, &format!("{run}+_ver01.pack"), &[(&page, KIND_LOC_ALTO)]);
-        write_pack(&packs, &format!("{run}_e_ver01.pack"), &[(&page, KIND_LOC_ALTO)]);
+        write_pack(
+            &packs,
+            &format!("{run}+_ver01.pack"),
+            &[(&page, KIND_LOC_ALTO)],
+        );
+        write_pack(
+            &packs,
+            &format!("{run}_e_ver01.pack"),
+            &[(&page, KIND_LOC_ALTO)],
+        );
         let named = run_ok(&opts(None)).await;
         assert_eq!((named.loaded, named.already, named.failed), (1, 2, 2));
 
