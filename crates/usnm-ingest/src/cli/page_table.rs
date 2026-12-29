@@ -13,7 +13,7 @@ pub(crate) struct PageTableArgs {
     #[arg(long, env = "USNM_OCR_QUEUE_URL")]
     queue_url: String,
     /// Also read the whole ledger, compare every page with the table, and record the result.
-    /// The command fails if a page differs.
+    /// The command fails if a page differs and no change made meanwhile explains it.
     #[arg(long)]
     check: bool,
     /// Keep copies of the ledger's files here between runs, so that `--check`, which reads every
@@ -43,7 +43,7 @@ pub(crate) async fn page_table_command(cli: &Cli, args: &PageTableArgs) -> anyho
         .sum();
     anyhow::ensure!(
         differing == 0,
-        "{differing} pages differ between the page table and the ledger"
+        "{differing} pages differ between the page table and the ledger, with no known reason"
     );
     Ok(())
 }

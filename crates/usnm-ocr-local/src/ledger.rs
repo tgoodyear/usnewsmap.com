@@ -845,6 +845,22 @@ pub struct LedgerFile {
 }
 
 impl LedgerFile {
+    fn decode(path: String, queued: bool, bytes: Bytes) -> anyhow::Result<Self> {
+        let rows = if queued {
+            let run = path
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".parquet"))
+                .unwrap_or_default()
+                .to_owned();
+            let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
+            Rows::Queued { run, rows }
+        } else {
+            Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
+        };
+        Ok(Self { path, rows })
+    }
+
     pub(crate) fn path(&self) -> &str {
         &self.path
     }
@@ -910,23 +926,7 @@ pub async fn read_file(
     let bytes = ledger_file(curated, &path, cache).await?;
     // Decoding is most of a load's work, so files read at once are decoded at once too, each on
     // a blocking thread, not in turn on the reader's own.
-    let (path, rows) = decode_within(&DECODES, move || {
-        let rows = if queued {
-            let run = path
-                .rsplit('/')
-                .next()
-                .and_then(|name| name.strip_suffix(".parquet"))
-                .unwrap_or_default()
-                .to_owned();
-            let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
-            Rows::Queued { run, rows }
-        } else {
-            Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
-        };
-        anyhow::Ok((path, rows))
-    })
-    .await?;
-    Ok(LedgerFile { path, rows })
+    decode_within(&DECODES, move || LedgerFile::decode(path, queued, bytes)).await
 }
 
 /// One ledger file's bytes, from `cache` if it holds them. A partly written copy can't be read:
@@ -975,18 +975,7 @@ pub async fn write_queued(
     if rows.is_empty() {
         return Ok(None);
     }
-    let path = queued_path(at, run);
-    if !curated
-        .put_new(
-            &path,
-            encode_queued(rows)?,
-            "application/vnd.apache.parquet",
-        )
-        .await?
-    {
-        bail!("{path} already exists");
-    }
-    Ok(Some(path))
+    write_new(curated, queued_path(at, run), true, encode_queued(rows)?).await
 }
 
 /// Write outcome rows as one create-only file; `None` for no rows.
@@ -999,16 +988,35 @@ pub async fn write_outcomes(
     if rows.is_empty() {
         return Ok(None);
     }
-    let path = outcomes_path(at, run);
+    write_new(
+        curated,
+        outcomes_path(at, run),
+        false,
+        encode_outcomes(rows)?,
+    )
+    .await
+}
+
+/// Creates a ledger file and then, if this process writes to the page table too
+/// ([`crate::page_mirror`]), offers it the file as any reader would decode it. That never fails.
+async fn write_new(
+    curated: &dyn ObjectStore,
+    path: String,
+    queued: bool,
+    bytes: Vec<u8>,
+) -> anyhow::Result<Option<String>> {
+    let mirror = crate::page_mirror::installed().map(|m| (m, Bytes::from(bytes.clone())));
     if !curated
-        .put_new(
-            &path,
-            encode_outcomes(rows)?,
-            "application/vnd.apache.parquet",
-        )
+        .put_new(&path, bytes, "application/vnd.apache.parquet")
         .await?
     {
         bail!("{path} already exists");
+    }
+    if let Some((mirror, bytes)) = mirror {
+        match LedgerFile::decode(path.clone(), queued, bytes) {
+            Ok(file) => mirror.ledger_file(&file).await,
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "page table: file not applied"),
+        }
     }
     Ok(Some(path))
 }

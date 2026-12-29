@@ -269,6 +269,10 @@ pub(super) async fn send_all(
         );
     }
     report.ledger = ledger::write_queued(curated, &rows, context.now, context.run).await?;
+    if let Some(mirror) = crate::page_mirror::installed() {
+        // Before the first is sent, so that a claim finds the row as it will be.
+        mirror.messages(batch.iter().map(|(_, m)| m.encode())).await;
+    }
     for (i, (q, m)) in batch.iter().enumerate() {
         if context.deadline.is_some_and(|d| Instant::now() >= d) {
             unsent(curated, &context, &batch[i..]).await;

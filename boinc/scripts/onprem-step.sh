@@ -150,8 +150,9 @@ HANDOFF_EXPORT_VARS=" HANDOFF_PAGES HANDOFF_BATCH HANDOFF_BATCHES EXPORT_TOGETHE
 # handoff.env must set these, as the Azure job sets them (its AZURE_CLIENT_ID is Container
 # Apps' identity; the Arc identity needs none).
 HANDOFF_HOST_VARS=" HANDOFF_URL COSMOS_ENDPOINT CURATED_URL REFERENCE_URL OUT_URL QUEUE_URL IDENTITY_ENDPOINT IMDS_ENDPOINT "
-# What it may set besides: the exporter build on new records (docs/boinc/server/job-gate.md).
-HANDOFF_HOST_OPTIONAL_VARS=" USNM_RECORD_EXPORTER_BUILD "
+# What it may set besides: the exporter build on new records (docs/boinc/server/job-gate.md), and
+# the claim steps' writes to the page table (docs/boinc/server/page-table.md).
+HANDOFF_HOST_OPTIONAL_VARS=" USNM_RECORD_EXPORTER_BUILD USNM_PAGE_TABLE_WRITE "
 CONTROL_VARS='^(BASH.*|ENV|SHELLOPTS|BASHOPTS|PS[0-9]|PROMPT_COMMAND|IFS|PATH|CDPATH|GLOBIGNORE|HOME|TMPDIR|LD_.*|PYTHON.*|PERL.*|RUBY.*|NODE_.*|LANG|LC_.*|TZ|HOSTALIASES|SSL_.*|CURL_.*|HTTPS?_PROXY|NO_PROXY|ALL_PROXY|IDENTITY_.*|IMDS_.*|AZURE_.*|MYSQL.*|RCLONE_.*)$'
 
 CONF=${USNM_BOINC_CONF:-/etc/usnm-boinc}

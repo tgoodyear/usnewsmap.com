@@ -1,6 +1,7 @@
 //! The page table in shadow (docs/boinc/server/page-table.md): one row per page and piece of
 //! work in the queue database, filled from the ledger's files and compared with the ledger.
-//! Nothing takes work from it.
+//! Nothing takes work from it. [`crate::page_mirror`] writes to it from the steps that change
+//! today's records.
 //!
 //! [`apply`] is the whole rule for how a ledger row changes a page's rows. It has no database in
 //! it. [`PageTable::apply_files`] reads the pages a group of ledger files names, applies their
@@ -36,6 +37,14 @@ const FILE_READS: usize = 16;
 const MESSAGES: i64 = 10_000;
 /// Pages named in a report for each kind of difference.
 const SAMPLES: usize = 5;
+/// How often a check looks again at the pages that differ, for changes made while it ran.
+const LOOK_AGAIN: usize = 3;
+/// How long a page the claim step dead-lettered may wait for its ledger row.
+const DEAD_LETTER_HOURS: i64 = 24;
+/// [`difference`]'s name for such a page.
+const DEAD_LETTER: &str = "dead_letter_without_outcome";
+/// The cause the claim step's dead letters carry (`Cause::Permanent`).
+const PERMANENT: &str = "permanent";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -191,17 +200,22 @@ pub enum Applied {
     NoRequest,
 }
 
-/// Gives a request the outcome that settled it. A request with a later one after it (`last` is
-/// false) is over, even if the outcome alone would leave it open.
-fn settle(r: &mut PageRow, outcome: String, cause: Option<String>, at: DateTime<Utc>, last: bool) {
-    (r.state, r.blocked) = match (outcome.as_str(), cause.as_deref()) {
+/// The state and block an outcome gives its request.
+fn settled(outcome: &str, cause: Option<&str>) -> (State, Option<String>) {
+    match (outcome, cause) {
         // No node could route the page. The seeder asks again later, and until then the
         // request is outstanding.
         (DEAD_LETTERED, Some(UNROUTABLE)) => (State::Waiting, Some(UNROUTABLE.to_owned())),
         (IMPORTED | ALREADY_IMPORTED, _) => (State::Done, None),
         (WITHDRAWN, _) => (State::Withdrawn, None),
         _ => (State::Failed, None),
-    };
+    }
+}
+
+/// Gives a request the outcome that settled it. A request with a later one after it (`last` is
+/// false) is over, even if the outcome alone would leave it open.
+fn settle(r: &mut PageRow, outcome: String, cause: Option<String>, at: DateTime<Utc>, last: bool) {
+    (r.state, r.blocked) = settled(&outcome, cause.as_deref());
     if r.state.open() && !last {
         r.state = State::Superseded;
     }
@@ -298,13 +312,28 @@ pub fn difference(rows: &[PageRow], ledger: &Ledger, page: &str) -> Option<&'sta
     if r.queued_at != q.queued_at || r.queued_by != q.plan || r.work != work_of(q) {
         return Some("other_request");
     }
-    if r.state.open() != ledger.outstanding(page).is_some() {
-        return Some("open_differs");
-    }
     // An outcome older than the request belongs to an earlier one.
     let last = ledger.outcomes.get(page).filter(|o| o.at >= q.queued_at);
+    let outstanding = ledger.outstanding(page).is_some();
+    if r.state.open() != outstanding {
+        // The claim step closes the row when it sends the dead letter. The ledger has the
+        // outcome once `ocr-sync` has read that letter.
+        let sent = outstanding
+            && r.state == State::Failed
+            && r.cause.as_deref() == Some(PERMANENT)
+            && r.outcome_at == last.map(|o| o.at);
+        return Some(if sent { DEAD_LETTER } else { "open_differs" });
+    }
     if r.outcome_at != last.map(|o| o.at) || r.outcome.as_ref() != last.map(|o| &o.outcome) {
         return Some("other_outcome");
+    }
+    if r.cause.as_ref() != last.and_then(|o| o.cause.as_ref()) {
+        return Some("other_cause");
+    }
+    // Whether an open row is waiting or assigned is not the ledger's to say.
+    if last.is_some_and(|o| !r.state.open() && r.state != settled(&o.outcome, o.cause.as_deref()).0)
+    {
+        return Some("other_state");
     }
     None
 }
@@ -317,6 +346,13 @@ pub struct Loaded {
     pub changed: usize,
     pub older: usize,
     pub no_request: usize,
+    /// The first files applied. With the steps writing to both, a file the daily run still
+    /// has to apply is one that no step applied.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<String>,
+    /// All of them, for the log.
+    #[serde(skip)]
+    names: Vec<String>,
 }
 
 /// The messages in the work queues, held against the table's open rows.
@@ -344,6 +380,10 @@ pub struct Check {
     pub open: usize,
     pub open_without_message: usize,
     pub states: BTreeMap<String, usize>,
+    /// Pages that differed only because something changed while the check ran, or that wait
+    /// for a ledger row that is on its way.
+    pub explained: BTreeMap<&'static str, usize>,
+    /// Pages that differ with no such reason.
     pub differences: BTreeMap<&'static str, usize>,
     pub samples: BTreeMap<&'static str, Vec<String>>,
 }
@@ -357,7 +397,12 @@ impl Check {
         }
     }
 
-    fn page(&mut self, rows: &[PageRow], ledger: &Ledger) {
+    fn explained(&mut self, kind: &'static str) {
+        *self.explained.entry(kind).or_default() += 1;
+    }
+
+    /// Counts a page's rows, and returns whether they differ from the ledger.
+    fn page(&mut self, rows: &[PageRow], ledger: &Ledger) -> bool {
         self.table_pages += 1;
         for r in rows {
             *self
@@ -367,8 +412,18 @@ impl Check {
             self.open += usize::from(r.state.open());
             self.open_without_message += usize::from(r.state.open() && r.message.is_none());
         }
-        if let Some(kind) = difference(rows, ledger, &rows[0].page) {
-            self.differs(kind, &rows[0].page);
+        difference(rows, ledger, &rows[0].page).is_some()
+    }
+
+    /// Files a difference that stayed after the check looked again.
+    fn stays(&mut self, kind: &'static str, rows: &[PageRow], page: &str, now: DateTime<Utc>) {
+        let latest = rows.iter().max_by_key(|r| r.queued_at);
+        let recent =
+            latest.is_some_and(|r| now - r.changed_at < chrono::Duration::hours(DEAD_LETTER_HOURS));
+        if kind == DEAD_LETTER && recent {
+            self.explained("dead_letter_on_its_way");
+        } else {
+            self.differs(kind, page);
         }
     }
 }
@@ -380,6 +435,84 @@ pub struct Report {
     pub messages: Messages,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<Check>,
+}
+
+/// What a claim step did to a page's request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimChange {
+    /// To `assigned`, unless the row knows this claim or a later one.
+    Claimed,
+    /// To `waiting`, unless the row knows a later claim.
+    Released,
+    /// An open row to `failed`. Its outcome comes from the ledger.
+    DeadLettered,
+    /// Another try with this page deadline. The claim is still held, so the state stays.
+    DeadlineRetry,
+}
+
+/// A request a claim step names: a page and the message's sha256, with the message when the step
+/// has it. The row is found by the sha256, or by the message's time if the row has none yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Asked {
+    page: String,
+    request: String,
+    at: Option<DateTime<Utc>>,
+    message: Option<String>,
+    timeout_secs: Option<i32>,
+    /// Which claim of the message: it can be released and claimed again.
+    claimed_at: Option<DateTime<Utc>>,
+}
+
+impl Asked {
+    /// From a queue message's text; `None` if it can't be read.
+    pub fn of(text: &str) -> Option<Self> {
+        let (page, at) = parse(text)?;
+        Some(Asked {
+            page,
+            request: usnm_ocr_contract::boinc::sha256(text.as_bytes()),
+            at: Some(at),
+            message: Some(text.to_owned()),
+            timeout_secs: None,
+            claimed_at: None,
+        })
+    }
+
+    /// From a claim: its message's text and its `claimed_at`.
+    pub fn claimed(text: &str, claimed_at: &str) -> Option<Self> {
+        let at = DateTime::parse_from_rfc3339(claimed_at).ok()?;
+        Some(Asked {
+            claimed_at: Some(at.with_timezone(&Utc)),
+            ..Self::of(text)?
+        })
+    }
+
+    pub fn deadline(page: &str, message_sha256: &str, timeout_secs: u32) -> Self {
+        Asked {
+            page: page.to_owned(),
+            request: message_sha256.to_owned(),
+            at: None,
+            message: None,
+            timeout_secs: i32::try_from(timeout_secs).ok(),
+            claimed_at: None,
+        }
+    }
+}
+
+/// How long a connection may keep its caller waiting.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub connect: Duration,
+    pub statement: Duration,
+    pub lock: Duration,
+}
+
+impl Limits {
+    /// For the daily run, which nothing waits for.
+    pub const RUN: Limits = Limits {
+        connect: Duration::from_secs(15),
+        statement: Duration::from_secs(60),
+        lock: Duration::from_secs(10),
+    };
 }
 
 /// The table, over one connection.
@@ -397,10 +530,15 @@ impl Drop for PageTable {
 impl PageTable {
     /// Connects with a queue location (`USNM_OCR_QUEUE_URL`).
     pub async fn connect(location: &str) -> anyhow::Result<Self> {
+        Self::connect_within(location, Limits::RUN).await
+    }
+
+    /// [`PageTable::connect`] with the caller's own limits.
+    pub async fn connect_within(location: &str, limits: Limits) -> anyhow::Result<Self> {
         let (mut config, tls, label) = usnm_store::pgmq::connection_options(location)?;
         config
             .application_name("usnm-page-table")
-            .connect_timeout(Duration::from_secs(15));
+            .connect_timeout(limits.connect);
         let (client, connection) = config
             .connect(tls)
             .await
@@ -412,11 +550,28 @@ impl PageTable {
         // The queues share this server: a statement that takes long is given up, not waited for.
         table
             .client
-            .batch_execute(
-                "SET statement_timeout = '60s'; SET lock_timeout = '10s'; SET timezone = 'UTC'",
-            )
+            .batch_execute(&format!(
+                "SET statement_timeout = {}; SET lock_timeout = {}; SET timezone = 'UTC'",
+                limits.statement.as_millis(),
+                limits.lock.as_millis()
+            ))
             .await?;
         Ok(table)
+    }
+
+    /// Whether the connection has ended.
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
+    /// A transaction that holds the table's writer lock. Every write takes it, so no writer
+    /// overwrites what another wrote after the first had read the row.
+    async fn writer(&mut self) -> anyhow::Result<tokio_postgres::Transaction<'_>> {
+        let tx = self.client.transaction().await?;
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&WRITER_LOCK])
+            .await
+            .context("another writer holds the page table")?;
+        Ok(tx)
     }
 
     /// The names of the ledger files the table holds.
@@ -431,10 +586,19 @@ impl PageTable {
 
     /// Applies ledger files in one transaction, leaving out those applied before.
     pub async fn apply_files(&mut self, files: &[LedgerFile]) -> anyhow::Result<Loaded> {
-        let tx = self.client.transaction().await?;
-        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&WRITER_LOCK])
-            .await
-            .context("another run is writing the page table")?;
+        self.apply_group(files, false).await
+    }
+
+    /// Applies one file as its writer does, right after writing it. An outcome whose request the
+    /// table does not have yet would be lost for good, because the file is applied only once. So
+    /// then nothing is written, `no_request` is not 0, and the file is left to [`run`], which
+    /// applies the missing request first.
+    pub async fn apply_new(&mut self, file: &LedgerFile) -> anyhow::Result<Loaded> {
+        self.apply_group(std::slice::from_ref(file), true).await
+    }
+
+    async fn apply_group(&mut self, files: &[LedgerFile], whole: bool) -> anyhow::Result<Loaded> {
+        let tx = self.writer().await?;
         let record: Vec<serde_json::Value> = files
             .iter()
             .map(|f| serde_json::json!({"file": f.path(), "rows": f.rows().len()}))
@@ -474,6 +638,12 @@ impl PageTable {
         let mut done = Loaded {
             files: new.len(),
             rows: events.len(),
+            names: files
+                .iter()
+                .map(|f| f.path())
+                .filter(|p| new.contains(*p))
+                .map(str::to_owned)
+                .collect(),
             ..Loaded::default()
         };
         let now = Utc::now();
@@ -487,6 +657,10 @@ impl PageTable {
                 Applied::Older => done.older += 1,
                 Applied::NoRequest => done.no_request += 1,
             }
+        }
+        if whole && done.no_request > 0 {
+            tx.rollback().await?;
+            return Ok(done);
         }
         // Closed rows first, so that a page's new request never meets its old one still open.
         for open in [false, true] {
@@ -508,7 +682,7 @@ impl PageTable {
 
     /// Reads both work queues and stores each message in the open row it asked for. It takes
     /// and hides no message.
-    pub async fn store_messages(&self) -> anyhow::Result<Messages> {
+    pub async fn store_messages(&mut self) -> anyhow::Result<Messages> {
         let mut total = Messages::default();
         for queue in ["pgmq.q_ocr_priority", "pgmq.q_ocr_bulk"] {
             let sql = format!(
@@ -534,24 +708,19 @@ impl PageTable {
     }
 
     async fn match_messages(
-        &self,
+        &mut self,
         texts: impl Iterator<Item = String>,
         total: &mut Messages,
     ) -> anyhow::Result<()> {
         let mut found = Vec::new();
         for text in texts {
             total.read += 1;
-            match parse(&text) {
-                Some((page, at)) => found.push(serde_json::json!({
-                    "page": page,
-                    "at": at,
-                    "request": usnm_ocr_contract::boinc::sha256(text.as_bytes()),
-                    "message": text,
-                })),
+            match Asked::of(&text) {
+                Some(asked) => found.push(asked),
                 None => total.invalid += 1,
             }
         }
-        let found = serde_json::Value::from(found);
+        let found = serde_json::to_value(found)?;
         for r in self.client.query(CLASSIFY, &[&found]).await? {
             let n = usize::try_from(r.get::<_, i64>(1))?;
             match r.get::<_, &str>(0) {
@@ -561,17 +730,106 @@ impl PageTable {
                 _ => total.no_page += n,
             }
         }
-        total.stored += usize::try_from(self.client.execute(STORE, &[&found]).await?)?;
+        total.stored += self.store(&found).await?;
         Ok(())
     }
 
-    /// Compares every page with the ledger, which must hold exactly the files applied.
-    pub async fn check(&self, ledger: &Ledger) -> anyhow::Result<Check> {
+    /// Stores messages just sent, or about to be, in the open rows they ask for. Returns how
+    /// many rows took one.
+    pub async fn store_sent(&mut self, asked: &[Asked]) -> anyhow::Result<usize> {
+        self.store(&serde_json::to_value(asked)?).await
+    }
+
+    async fn store(&mut self, asked: &serde_json::Value) -> anyhow::Result<usize> {
+        let tx = self.writer().await?;
+        let stored = tx.execute(STORE, &[asked]).await?;
+        tx.commit().await?;
+        Ok(usize::try_from(stored)?)
+    }
+
+    /// Records what a claim step did, in one transaction. A row changes only if it is still in a
+    /// state the change starts from and still asks for that request, so a change that is
+    /// repeated, or comes after the row moved on, does nothing. Each row keeps the time of the
+    /// latest claim it was told of, so changes that arrive out of order end as the latest one.
+    /// Returns how many rows changed.
+    pub async fn claim_changes(
+        &mut self,
+        changes: &[(ClaimChange, Vec<Asked>)],
+    ) -> anyhow::Result<usize> {
+        let tx = self.writer().await?;
+        let mut changed = 0;
+        for (change, asked) in changes {
+            // `boinc_claim` may update only the columns named here (pages.sql).
+            let (set, state) = match change {
+                ClaimChange::Claimed => (
+                    "state = 'assigned', message = coalesce(p.message, m.message), \
+                     request = coalesce(p.request, m.request), claimed_at = m.claimed_at",
+                    "p.state IN ('waiting', 'assigned') \
+                     AND (p.claimed_at IS NULL OR p.claimed_at < m.claimed_at)",
+                ),
+                ClaimChange::Released => (
+                    "state = 'waiting', plan = NULL, generation = NULL, job = NULL, \
+                     claimed_at = m.claimed_at",
+                    // Also a row that was never told of the claim: the claim's own write may
+                    // still come.
+                    "p.state IN ('waiting', 'assigned') \
+                     AND (p.claimed_at IS NULL OR p.claimed_at < m.claimed_at \
+                       OR (p.claimed_at = m.claimed_at AND p.state = 'assigned'))",
+                ),
+                ClaimChange::DeadLettered => (
+                    "state = 'failed', cause = 'permanent'",
+                    "p.state IN ('waiting', 'assigned', 'submitted') \
+                     AND (p.claimed_at IS NULL OR p.claimed_at <= m.claimed_at)",
+                ),
+                ClaimChange::DeadlineRetry => (
+                    "timeout_secs = m.timeout_secs",
+                    "p.state IN ('waiting', 'assigned', 'submitted') \
+                     AND p.timeout_secs IS DISTINCT FROM m.timeout_secs",
+                ),
+            };
+            let sql = format!(
+                "UPDATE usnm_pages.pages p SET changed_at = now(), {set} \
+                 FROM jsonb_to_recordset($1) AS m(page text, request text, at timestamptz, \
+                   message text, timeout_secs integer, claimed_at timestamptz) \
+                 WHERE p.page = m.page AND {state} \
+                   AND (p.request = m.request OR (p.request IS NULL AND p.message_at = m.at))"
+            );
+            changed += tx
+                .execute(&sql, &[&serde_json::to_value(asked)?])
+                .await
+                .with_context(|| format!("writing {change:?}"))?;
+        }
+        tx.commit().await?;
+        Ok(usize::try_from(changed)?)
+    }
+
+    /// The rows of some pages, by page.
+    async fn rows_of(&self, pages: &[String]) -> anyhow::Result<HashMap<String, Vec<PageRow>>> {
+        let mut found: HashMap<String, Vec<PageRow>> = HashMap::new();
+        for r in self
+            .client
+            .query(
+                "SELECT to_jsonb(p) FROM usnm_pages.pages p WHERE page = ANY($1)",
+                &[&pages],
+            )
+            .await
+            .context("reading pages again")?
+        {
+            let row: PageRow = serde_json::from_value(r.get(0)).context("a page table row")?;
+            found.entry(row.page.clone()).or_default().push(row);
+        }
+        Ok(found)
+    }
+
+    /// Compares every page with the ledger. Returns the counts, and the pages that differ,
+    /// which are not in the counts yet: a file written since the ledger was read is no fault.
+    pub async fn check(&self, ledger: &Ledger) -> anyhow::Result<(Check, Vec<String>)> {
         let mut check = Check {
             ledger_pages: ledger.queued.len(),
             ..Check::default()
         };
-        let mut found = 0;
+        let mut differing = Vec::new();
+        let mut found: HashSet<&str> = HashSet::new();
         let mut after = String::new();
         loop {
             // By page and not by row, so that all of a page's rows come together.
@@ -592,14 +850,22 @@ impl PageTable {
             let Some(last) = rows.last() else { break };
             after = last.page.clone();
             for page in rows.chunk_by_mut(|a, b| a.page == b.page) {
-                found += usize::from(ledger.queued.contains_key(&page[0].page));
-                check.page(page, ledger);
+                if let Some((name, _)) = ledger.queued.get_key_value(&page[0].page) {
+                    found.insert(name);
+                }
+                if check.page(page, ledger) {
+                    differing.push(page[0].page.clone());
+                }
             }
         }
-        if found < ledger.queued.len() {
-            *check.differences.entry("not_in_table").or_default() += ledger.queued.len() - found;
-        }
-        Ok(check)
+        differing.extend(
+            ledger
+                .queued
+                .keys()
+                .filter(|p| !found.contains(p.as_str()))
+                .cloned(),
+        );
+        Ok((check, differing))
     }
 
     pub async fn record(&self, report: &Report) -> anyhow::Result<()> {
@@ -671,6 +937,16 @@ fn whole(applied: &HashSet<String>, listed: &[ledger::Listed]) -> anyhow::Result
     Ok(())
 }
 
+/// The ledger's files. The outcomes are listed before the requests, so that a request made
+/// between the two listings can't be missing for an outcome that is there.
+async fn list(curated: &dyn ObjectStore) -> anyhow::Result<Vec<ledger::Listed>> {
+    let mut listed = ledger::list_files(curated).await?;
+    listed.retain(|l| !l.is_queued());
+    let requests = ledger::list_files(curated).await?;
+    listed.extend(requests.into_iter().filter(|l| l.is_queued()));
+    Ok(listed)
+}
+
 /// Applies the ledger files the table does not hold, oldest first, then stores the queues'
 /// messages. With `check` it reads the whole ledger and records how the table compares.
 pub async fn run(
@@ -680,18 +956,12 @@ pub async fn run(
     check: bool,
 ) -> anyhow::Result<Report> {
     let applied = table.applied().await?;
-    // The outcomes are listed before the requests, so that a request made between the two
-    // listings can't be missing for an outcome that is there.
-    let mut listed = ledger::list_files(curated).await?;
-    listed.retain(|l| !l.is_queued());
-    let requests = ledger::list_files(curated).await?;
-    listed.extend(requests.into_iter().filter(|l| l.is_queued()));
+    let mut listed = list(curated).await?;
     listed.sort_by(|a, b| a.order().cmp(&b.order()));
     whole(&applied, &listed)?;
     let mut report = Report::default();
     let mut tracked = Tracked::default();
     let mut group: Vec<LedgerFile> = Vec::new();
-    let mut rows = 0;
     let mut files = futures::stream::iter(
         listed
             .into_iter()
@@ -701,13 +971,9 @@ pub async fn run(
     .buffered(FILE_READS);
     while let Some(file) = files.try_next().await? {
         if !applied.contains(file.path()) {
-            if !group.is_empty()
-                && (rows + file.rows().len() > GROUP_ROWS || group.len() >= GROUP_FILES)
-            {
+            if full(&group, &file) {
                 flush(table, &mut group, &mut report.loaded, &mut tracked, check).await?;
-                rows = 0;
             }
-            rows += file.rows().len();
             group.push(file);
         } else {
             tracked.merge(file);
@@ -716,10 +982,72 @@ pub async fn run(
     flush(table, &mut group, &mut report.loaded, &mut tracked, check).await?;
     report.messages = table.store_messages().await?;
     if check {
-        report.check = Some(table.check(&tracked.ledger).await?);
+        let (mut check, differing) = table.check(&tracked.ledger).await?;
+        look_again(
+            curated,
+            table,
+            cache,
+            &mut tracked,
+            &mut report.loaded,
+            &mut check,
+            differing,
+        )
+        .await?;
+        report.check = Some(check);
         table.record(&report).await?;
     }
     Ok(report)
+}
+
+/// Compares the pages that differ again, each time with the ledger files written since. The
+/// steps write while a check runs, so the ledger it read and the rows it read are not of one
+/// moment. A page that no longer differs was one of those.
+async fn look_again(
+    curated: &dyn ObjectStore,
+    table: &mut PageTable,
+    cache: Option<&Path>,
+    tracked: &mut Tracked,
+    loaded: &mut Loaded,
+    check: &mut Check,
+    mut differing: Vec<String>,
+) -> anyhow::Result<()> {
+    for round in 1..=LOOK_AGAIN {
+        if differing.is_empty() {
+            break;
+        }
+        let mut new = tracked.unseen(list(curated).await?);
+        new.sort_by(|a, b| a.order().cmp(&b.order()));
+        let mut files = Vec::new();
+        for listed in new {
+            let file = ledger::read_file(curated, listed, cache).await?;
+            // Those the table has are left out by `apply_files`, and merged here all the same.
+            if full(&files, &file) {
+                flush(table, &mut files, loaded, tracked, true).await?;
+            }
+            files.push(file);
+        }
+        flush(table, &mut files, loaded, tracked, true).await?;
+        let mut left = Vec::new();
+        for pages in differing.chunks(20_000) {
+            let rows = table.rows_of(pages).await?;
+            for page in pages {
+                let rows = rows.get(page).map_or(&[][..], Vec::as_slice);
+                match difference(rows, &tracked.ledger, page) {
+                    None => check.explained("changed_during_check"),
+                    Some(kind) if round == LOOK_AGAIN => check.stays(kind, rows, page, Utc::now()),
+                    Some(_) => left.push(page.clone()),
+                }
+            }
+        }
+        differing = left;
+    }
+    Ok(())
+}
+
+/// Whether a group must be applied before `next` joins it.
+fn full(group: &[LedgerFile], next: &LedgerFile) -> bool {
+    let rows: usize = group.iter().map(|f| f.rows().len()).sum();
+    !group.is_empty() && (rows + next.rows().len() > GROUP_ROWS || group.len() >= GROUP_FILES)
 }
 
 async fn flush(
@@ -738,6 +1066,14 @@ async fn flush(
     total.changed += n.changed;
     total.older += n.older;
     total.no_request += n.no_request;
+    for path in n.names {
+        // Every one: the report names only a few, and with the steps writing to both, each is a
+        // write that no step made.
+        tracing::info!(file = path, "applied a ledger file");
+        if total.samples.len() < SAMPLES {
+            total.samples.push(path);
+        }
+    }
     tracing::info!(
         files = total.files,
         rows = total.rows,
@@ -1056,6 +1392,50 @@ mod tests {
         assert_eq!(apply(&mut rows, &early, at(0)), Applied::NoRequest);
     }
 
+    #[test]
+    fn causes_and_states_are_compared_too() {
+        let mut ledger = Ledger::default();
+        ledger.add_queued(queued(PAGE, 1));
+        ledger.add_outcome(outcome(PAGE, 2, DEAD_LETTERED, Some("dequeue_count")));
+        let mut rows = replay_once(&[
+            Event::Queued(queued(PAGE, 1)),
+            Event::Outcome(outcome(PAGE, 2, DEAD_LETTERED, Some(PERMANENT))),
+        ]);
+        assert_eq!(difference(&rows, &ledger, PAGE), Some("other_cause"));
+        rows[0].cause = Some("dequeue_count".into());
+        assert_eq!(difference(&rows, &ledger, PAGE), None);
+        rows[0].state = State::Withdrawn;
+        assert_eq!(difference(&rows, &ledger, PAGE), Some("other_state"));
+    }
+
+    #[test]
+    fn a_dead_letter_explains_an_open_ledger_row_for_a_day() {
+        let mut ledger = Ledger::default();
+        ledger.add_queued(queued(PAGE, 1));
+        let mut rows = replay_once(&[Event::Queued(queued(PAGE, 1))]);
+        rows[0].state = State::Assigned;
+        assert_eq!(difference(&rows, &ledger, PAGE), None);
+        rows[0].state = State::Failed;
+        assert_eq!(difference(&rows, &ledger, PAGE), Some("open_differs"));
+        rows[0].cause = Some(PERMANENT.into());
+        assert_eq!(difference(&rows, &ledger, PAGE), Some(DEAD_LETTER));
+        let changed = rows[0].changed_at;
+        for (hours, explained, differs) in [(23, 1, 0), (24, 0, 1)] {
+            let mut check = Check::default();
+            let now = changed + chrono::Duration::hours(hours);
+            check.stays(DEAD_LETTER, &rows, PAGE, now);
+            assert_eq!(
+                (check.explained.len(), check.differences.len()),
+                (explained, differs)
+            );
+        }
+        // The outcome closes it for good.
+        let sent = outcome(PAGE, 2, DEAD_LETTERED, Some(PERMANENT));
+        ledger.add_outcome(sent.clone());
+        apply(&mut rows, &Event::Outcome(sent), at(3));
+        assert_eq!(difference(&rows, &ledger, PAGE), None);
+    }
+
     /// Against the fixture (scripts/onprem/queue/ci-fixture.sh), with pages of its own.
     #[tokio::test]
     async fn pg_pages_fill_once_and_match_the_ledger() {
@@ -1187,5 +1567,137 @@ mod tests {
             .unwrap();
         assert_eq!(row.get::<_, Option<String>>(0), None);
         assert_eq!(row.get::<_, Option<String>>(1), None);
+
+        written_as_the_steps_do(&store, &mut table).await;
+    }
+
+    async fn new_file(store: &LocalStore, name: &str) -> LedgerFile {
+        let listed = list(store).await.unwrap();
+        let one = listed.into_iter().find(|l| l.path().contains(name));
+        ledger::read_file(store, one.unwrap(), None).await.unwrap()
+    }
+
+    async fn clean(store: &LocalStore, table: &mut PageTable) -> (Loaded, Check) {
+        let report = run(store, table, None, true).await.unwrap();
+        let check = report.check.unwrap();
+        assert!(check.differences.is_empty(), "{check:?}");
+        (report.loaded, check)
+    }
+
+    /// The writes the steps make, on the table the test above has filled.
+    async fn written_as_the_steps_do(store: &LocalStore, table: &mut PageTable) {
+        use crate::page_mirror::{Mirror, FILE_WAIT};
+        use ClaimChange::*;
+        let location = std::env::var("USNM_TEST_PAGES").unwrap();
+        let claims = std::env::var("USNM_TEST_PAGES_CLAIM").expect("USNM_TEST_PAGES_CLAIM");
+        let mut claims = PageTable::connect(&claims).await.unwrap();
+        let (d, e, f) = (
+            "sn83045462_1890-05-03_ed-1_seq-4",
+            "sn83045462_1890-05-03_ed-1_seq-5",
+            "sn83045462_1890-05-03_ed-1_seq-6",
+        );
+
+        // A step that stops between the ledger file and the rows. The outcome after it is not
+        // applied without its request, and the daily run then applies both, in order.
+        let rows = [queued(d, 10), queued(e, 10), queued(f, 10)];
+        ledger::write_queued(store, &rows, at(10), "20260101T000000000010Z-d")
+            .await
+            .unwrap();
+        let answer = [outcome(d, 11, IMPORTED, None)];
+        ledger::write_outcomes(store, &answer, at(11), "20260101T000000000011Z-d")
+            .await
+            .unwrap();
+        let answer = new_file(store, "000011Z-d").await;
+        let early = table.apply_new(&answer).await.unwrap();
+        assert_eq!((early.changed, early.no_request), (0, 1));
+        assert!(!table.applied().await.unwrap().contains(answer.path()));
+        let (loaded, _) = clean(store, table).await;
+        assert_eq!((loaded.files, loaded.samples.len()), (2, 2));
+        // Applied again, by a step that was slower than the daily run.
+        let again = table.apply_new(&answer).await.unwrap();
+        assert_eq!((again.files, again.changed), (0, 0));
+
+        // The claim steps, over their own role. Each change repeated does nothing.
+        let claim = |page: &str, secs: i64| {
+            let message = queued(page, 10).message_with_score(Some(0.5)).unwrap();
+            Asked::claimed(&message.encode(), &at(secs).to_rfc3339()).unwrap()
+        };
+        let asked = |page: &str| claim(page, 20);
+        assert_eq!(table.store_sent(&[asked(e)]).await.unwrap(), 1);
+        assert_eq!(table.store_sent(&[asked(e)]).await.unwrap(), 0);
+        let deadline = Asked::deadline(e, &asked(e).request, 900);
+        for (change, asked, changed) in [
+            // `d` is done: a claim, release or dead letter that comes late leaves it alone.
+            (Claimed, vec![asked(d), asked(e), asked(f)], 2),
+            (Released, vec![asked(d), asked(e)], 1),
+            // The released claim's own write, late, does not take the page back.
+            (Claimed, vec![asked(e)], 0),
+            // Claimed again, and once more before the release in between arrives.
+            (Claimed, vec![claim(e, 21)], 1),
+            (Claimed, vec![claim(e, 22)], 1),
+            (Released, vec![claim(e, 21)], 0),
+            (DeadLettered, vec![claim(e, 21)], 0),
+            // Its release arrives before its claim.
+            (Released, vec![claim(e, 23)], 1),
+            (Claimed, vec![claim(e, 23)], 0),
+            (Claimed, vec![claim(e, 24)], 1),
+            (DeadlineRetry, vec![deadline], 1),
+            (DeadLettered, vec![asked(d), claim(e, 24)], 1),
+        ] {
+            let change = [(change, asked)];
+            assert_eq!(claims.claim_changes(&change).await.unwrap(), changed);
+            assert_eq!(claims.claim_changes(&change).await.unwrap(), 0);
+        }
+        // Another request of the page is not this one.
+        let other = queued(f, 9).message_with_score(None).unwrap().encode();
+        let other = Asked::claimed(&other, &at(30).to_rfc3339()).unwrap();
+        let other = [(Released, vec![other])];
+        assert_eq!(claims.claim_changes(&other).await.unwrap(), 0);
+        let rows = table.rows_of(&[e.into(), f.into()]).await.unwrap();
+        assert_eq!(
+            (rows[e][0].state, rows[e][0].timeout_secs),
+            (State::Failed, Some(900))
+        );
+        assert_eq!(rows[f][0].state, State::Assigned);
+        assert_eq!(rows[f][0].message, asked(f).message);
+
+        // The dead letter's ledger row is on its way, and then it is there.
+        let (loaded, check) = clean(store, table).await;
+        assert_eq!(loaded.files, 0);
+        assert_eq!(
+            check.explained,
+            BTreeMap::from([("dead_letter_on_its_way", 1)])
+        );
+        let mirror = Mirror::new(location, FILE_WAIT);
+        let rows = [
+            outcome(e, 12, DEAD_LETTERED, Some(PERMANENT)),
+            outcome(f, 12, IMPORTED, None),
+        ];
+        ledger::write_outcomes(store, &rows, at(12), "20260101T000000000012Z-e")
+            .await
+            .unwrap();
+        mirror
+            .ledger_file(&new_file(store, "000012Z-e").await)
+            .await;
+        let late = [(Released, vec![claim(e, 30), claim(f, 30)])];
+        assert_eq!(claims.claim_changes(&late).await.unwrap(), 0);
+        let (loaded, check) = clean(store, table).await;
+        assert_eq!((loaded.files, check.explained.len()), (0, 0));
+
+        // While another writer holds the table, a step gives up within its limit. The daily run
+        // finds the file.
+        ledger::write_queued(store, &[queued(d, 13)], at(13), "20260101T000000000013Z-d")
+            .await
+            .unwrap();
+        let file = new_file(store, "000013Z-d").await;
+        let held = table.writer().await.unwrap();
+        let started = std::time::Instant::now();
+        mirror.ledger_file(&file).await;
+        assert!(started.elapsed() < FILE_WAIT + Duration::from_secs(1));
+        held.rollback().await.unwrap();
+        // Left alone for a while, even though the table is free again.
+        mirror.ledger_file(&file).await;
+        let (loaded, _) = clean(store, table).await;
+        assert_eq!(loaded.samples, [file.path()]);
     }
 }

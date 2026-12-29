@@ -63,6 +63,7 @@ pub mod held_pages;
 pub mod ledger;
 pub mod ocr_damage;
 pub mod ocr_prefetch;
+pub mod page_mirror;
 pub mod page_table;
 pub mod pages;
 pub mod quality_db;
@@ -74,6 +75,9 @@ pub mod requests;
 pub mod rule;
 pub mod scan_gate;
 pub mod seed;
+#[cfg(test)]
+#[path = "../tests/silent/mod.rs"]
+mod silent;
 pub mod supersession;
 pub mod sync;
 

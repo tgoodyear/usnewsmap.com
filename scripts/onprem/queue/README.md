@@ -24,11 +24,11 @@ pgmq names its tables after its queues, so the Azure names map with `-` turned
 into `_`: `ocr-priority`, `ocr-bulk` and `ocr-deadletter` are `ocr_priority`,
 `ocr_bulk` and `ocr_deadletter`.
 
-| Role              | May                                                                                   |
-| ----------------- | ------------------------------------------------------------------------------------- |
-| `boinc_claim`     | Read (hide for a lease), send and delete on the work queues; send to `ocr_deadletter` |
-| `ingest_producer` | Send to every queue; read and delete `ocr_deadletter`                                 |
-| `dash_reader`     | Metrics and peek                                                                      |
+| Role              | May                                                                                                                                             |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `boinc_claim`     | Read (hide for a lease), send and delete on the work queues; send to `ocr_deadletter`; with `pages.sql`, say who holds a page in the page table |
+| `ingest_producer` | Send to every queue; read and delete `ocr_deadletter`                                                                                           |
+| `dash_reader`     | Metrics and peek                                                                                                                                |
 
 `controller.sql` adds the BOINC controller's job table and reservation ledger in their own schema,
 `usnm_controller`, and its role `controller_service`, which may use nothing
@@ -40,8 +40,8 @@ worker starts: `usnm-controller restore`, in the design's section 10.
 `refill.sql` adds the tables of the Refill worker and is run after it.
 
 `pages.sql` adds the [page table](../../../docs/boinc/server/page-table.md) in
-its own schema, `usnm_pages`, and is run by hand after `setup.sql`. Nothing
-takes work from it, and a restored backup catches up by itself on the next run.
+its own schema, `usnm_pages`, and is run by hand after `setup.sql`. Run it
+again after an update to add new grants. Nothing takes work from the table, and a restored backup catches up by itself on the next run.
 
 Each role logs in only with a certificate whose CN is the role
 (`queue-ct.sh --issue-client --role <name>`), and none has a password. Tested
