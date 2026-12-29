@@ -26,9 +26,10 @@ python3 docs/reports/2026-12-frontier-readers/scripts/check_scores.py
 
 - `wr`, `wp`, `wf`: word recall, precision and F1. `tr`, `tp`, `tf`: the same for runs of three words.
 - `ie`, `in`: edits and characters for the line CER, blank on English pages.
-- `text_lines`, `unread`: lines of the truth, and how many weren't read.
-- `words`, `visible`, `number`, `silent`: words written, and the wrong ones by kind.
-- `truth`: words in the truth. `made_up_words`: words in passages that match nothing in the truth and read as language, before any picture check. `remarks`, `remark_words`: remarks about the picture. `untruthed`: words in all passages without a match, readable or not.
+- `text_lines`, `unread`: lines of the truth, and how many weren't read. Lines under 15 characters or three words are left out.
+- `words`: words of the truth on those lines that were read, less two for each line, because the words at its ends can be parts of words. It is the denominator of the silent-error rate, not the length of the reading.
+- `silent`: wrong words on those lines that are real words, or numbers. `number`: the numbers among them. `visible`: the other wrong words.
+- `truth`: words in the truth. `made_up_words`: words in passages that match nothing in the truth or in another family's readings and that read as language, before any picture check. `remarks`, `remark_words`: remarks about the picture. `untruthed`: words in passages that match nothing in the truth but that another family of readers also has. They aren't in `made_up_words`, so this isn't a total of unmatched words.
 - `cover`, `lines`, `succ`, `pairs`: counts for coverage and reading order. They are blank for the arms and pages that have no boxes.
 
 ## What to know before using it
@@ -37,4 +38,4 @@ python3 docs/reports/2026-12-frontier-readers/scripts/check_scores.py
 - Rates in part 3 are worked out for each language first and then averaged over the four languages. Pooling all rows gives different numbers.
 - The ten English pages (`lang` is `en`) decide nothing, because their truth covers part of each page.
 - `loc` rows in `crops.csv` cover `en-as` only. The truth of `en-op` was made by correcting the Library of Congress text, so it can't score that text.
-- The judge declined 10 of the 82 pages. Its answers there are recorded as not printed.
+- The judge declined 10 of the 82 pages. Those rows aren't answers: `printed` is 0 for the readers' passages and the printed controls, and 1 for the controls that aren't printed, so both kinds of control count as wrong.
