@@ -30,7 +30,7 @@ A page has one row for its first reading (`work` is `first`) and one for each re
 
 A ledger file is applied once, in the transaction that records its name, so a run that was cut off goes on where it stopped. Without `--check`, a run reads only the files it has not applied. `--ledger-cache <dir>` keeps the files between runs. A run fails if the ledger lists no files, or lacks one the table was filled from.
 
-Files are applied by day, and requests before outcomes within a day. A file's name does not give its place, because some start with a time and some with a hash.
+Files are applied by day, and requests before outcomes within a day. A file's name does not give its place, because some start with a time and some with a hash. A request that comes late still goes to its place among the page's rows, and takes the outcome that was its own. An outcome that comes before every request of its page is counted in `no_request` and not kept. If its request arrives in a later run, the comparison reports the page as `open_differs` or `other_outcome`; to repair that, drop the schema and fill it again, which takes a few minutes.
 
 ## The comparison
 

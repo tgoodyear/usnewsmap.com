@@ -156,19 +156,58 @@ pub enum Applied {
     NoRequest,
 }
 
+/// Gives a request the outcome that settled it. A request with a later one after it (`last` is
+/// false) is over, even if the outcome alone would leave it open.
+fn settle(r: &mut PageRow, outcome: String, cause: Option<String>, at: DateTime<Utc>, last: bool) {
+    (r.state, r.blocked) = match (outcome.as_str(), cause.as_deref()) {
+        // No node could route the page. The seeder asks again later, and until then the
+        // request is outstanding.
+        (DEAD_LETTERED, Some(UNROUTABLE)) => (State::Waiting, Some(UNROUTABLE.to_owned())),
+        (IMPORTED | ALREADY_IMPORTED, _) => (State::Done, None),
+        (WITHDRAWN, _) => (State::Withdrawn, None),
+        _ => (State::Failed, None),
+    };
+    if r.state.open() && !last {
+        r.state = State::Superseded;
+    }
+    r.outcome = Some(outcome);
+    r.cause = cause;
+    r.outcome_at = Some(at);
+}
+
 /// Applies one ledger row to its page's rows, `rows`. They stay in the order of their requests'
-/// times only by those times, not by place. Applying a row again changes nothing.
+/// times only by those times, not by place. Applying a row again changes nothing. A row that
+/// comes after later ones, from a file written or read late, still goes to its own place.
 pub fn apply(rows: &mut Vec<PageRow>, event: &Event, now: DateTime<Utc>) -> Applied {
     match event {
         Event::Queued(q) => {
-            let new = PageRow::waiting(q, now);
-            // A later request of the page is known: this one was over when that was made.
-            if rows.iter().any(|r| r.queued_at >= q.queued_at) {
+            let mut new = PageRow::waiting(q, now);
+            if rows.iter().any(|r| {
+                r.queued_at == q.queued_at || (r.work == new.work && r.queued_at > q.queued_at)
+            }) {
                 return Applied::Older;
             }
-            for r in rows.iter_mut().filter(|r| r.state.open()) {
-                r.state = State::Superseded;
-                r.changed_at = now;
+            let last = rows.iter().all(|r| r.queued_at < q.queued_at);
+            if !last {
+                new.state = State::Superseded;
+            }
+            // The request before this one may hold an outcome that came after this one, and so
+            // is this one's.
+            if let Some(before) = rows
+                .iter_mut()
+                .filter(|r| r.queued_at < q.queued_at)
+                .max_by_key(|r| r.queued_at)
+            {
+                if let Some(at) = before.outcome_at.filter(|at| *at >= q.queued_at) {
+                    before.outcome_at = None;
+                    let outcome = before.outcome.take().unwrap_or_default();
+                    settle(&mut new, outcome, before.cause.take(), at, last);
+                    (before.state, before.blocked) = (State::Superseded, None);
+                    before.changed_at = now;
+                } else if before.state.open() {
+                    before.state = State::Superseded;
+                    before.changed_at = now;
+                }
             }
             match rows.iter_mut().find(|r| r.work == new.work) {
                 Some(r) => *r = new,
@@ -177,6 +216,7 @@ pub fn apply(rows: &mut Vec<PageRow>, event: &Event, now: DateTime<Utc>) -> Appl
             Applied::Changed
         }
         Event::Outcome(o) => {
+            let newest = rows.iter().map(|r| r.queued_at).max();
             let Some(r) = rows
                 .iter_mut()
                 .filter(|r| r.queued_at <= o.at)
@@ -187,22 +227,9 @@ pub fn apply(rows: &mut Vec<PageRow>, event: &Event, now: DateTime<Utc>) -> Appl
             if r.outcome_at.is_some_and(|at| at >= o.at) {
                 return Applied::Older;
             }
-            r.outcome = Some(o.outcome.clone());
-            r.cause = o.cause.clone();
-            r.outcome_at = Some(o.at);
+            let last = newest == Some(r.queued_at);
+            settle(r, o.outcome.clone(), o.cause.clone(), o.at, last);
             r.changed_at = now;
-            if r.state != State::Superseded {
-                (r.state, r.blocked) = match (o.outcome.as_str(), o.cause.as_deref()) {
-                    // No node could route the page. The seeder asks again later, and until
-                    // then the request is outstanding.
-                    (DEAD_LETTERED, Some(UNROUTABLE)) => {
-                        (State::Waiting, Some(UNROUTABLE.to_owned()))
-                    }
-                    (IMPORTED | ALREADY_IMPORTED, _) => (State::Done, None),
-                    (WITHDRAWN, _) => (State::Withdrawn, None),
-                    _ => (State::Failed, None),
-                };
-            }
             Applied::Changed
         }
     }
@@ -535,11 +562,16 @@ impl PageTable {
     }
 }
 
+// A message stored since the rows were read stays: only `store_messages` learns a first reading's.
 const UPSERT: &str = "INSERT INTO usnm_pages.pages AS p \
     SELECT r.* FROM jsonb_populate_recordset(NULL::usnm_pages.pages, $1) r \
     ON CONFLICT (page, work) DO UPDATE SET \
-      state = excluded.state, blocked = excluded.blocked, message = excluded.message, \
-      request = excluded.request, message_at = excluded.message_at, batch = excluded.batch, \
+      state = excluded.state, blocked = excluded.blocked, \
+      message = CASE WHEN p.queued_at = excluded.queued_at THEN coalesce(p.message, excluded.message) \
+        ELSE excluded.message END, \
+      request = CASE WHEN p.queued_at = excluded.queued_at THEN coalesce(p.request, excluded.request) \
+        ELSE excluded.request END, \
+      message_at = excluded.message_at, batch = excluded.batch, \
       batch_version = excluded.batch_version, language = excluded.language, \
       reason = excluded.reason, queued_at = excluded.queued_at, queued_by = excluded.queued_by, \
       attempt = excluded.attempt, timeout_secs = excluded.timeout_secs, plan = excluded.plan, \
@@ -735,6 +767,14 @@ mod tests {
         }
     }
 
+    fn replay_once(events: &[Event]) -> Vec<PageRow> {
+        let mut rows = Vec::new();
+        for e in events {
+            apply(&mut rows, e, at(0));
+        }
+        rows
+    }
+
     /// Applies the events in order, checks the table's answer against the ledger's after each,
     /// and that a second time changes nothing.
     fn replay(events: &[Event]) -> Vec<PageRow> {
@@ -817,6 +857,73 @@ mod tests {
         ];
         events.sort_by_key(Event::order);
         assert_eq!(replay(&events)[0].state, State::Done);
+    }
+
+    /// One request, a re-read of it, and an outcome of each: the rows are the same in whatever
+    /// order the ledger's files bring them, as long as a request comes before its own outcome.
+    #[test]
+    fn rows_that_come_late_go_to_their_own_place() {
+        let mut reread = queued(PAGE, 3);
+        reread.column_cut_reread = Some("a".repeat(64));
+        for (early, cause, state, blocked) in [
+            (IMPORTED, None, State::Done, None),
+            (
+                DEAD_LETTERED,
+                Some(UNROUTABLE),
+                State::Superseded,
+                Some(UNROUTABLE),
+            ),
+        ] {
+            let events = [
+                Event::Queued(queued(PAGE, 1)),
+                Event::Outcome(outcome(PAGE, 2, early, cause)),
+                Event::Queued(reread.clone()),
+                Event::Outcome(outcome(PAGE, 4, WITHDRAWN, None)),
+            ];
+            for order in [[0, 1, 2, 3], [0, 2, 1, 3], [2, 0, 1, 3], [2, 3, 0, 1]] {
+                let (mut rows, mut ledger) = (Vec::new(), Ledger::default());
+                for i in order {
+                    apply(&mut rows, &events[i], at(0));
+                    match events[i].clone() {
+                        Event::Queued(q) => ledger.add_queued(q),
+                        Event::Outcome(o) => ledger.add_outcome(o),
+                    }
+                    assert_eq!(difference(&rows, &ledger, PAGE), None, "{order:?} {i}");
+                    assert!(rows.iter().filter(|r| r.state.open()).count() <= 1);
+                }
+                rows.sort_by_key(|r| r.queued_at);
+                assert_eq!(rows.len(), 2, "{order:?}");
+                assert_eq!((rows[0].state, rows[0].outcome_at), (state, Some(at(2))));
+                assert_eq!(rows[0].blocked.as_deref(), blocked);
+                assert_eq!(rows[1].state, State::Withdrawn, "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_request_takes_the_outcome_that_was_its_own() {
+        let mut reread = queued(PAGE, 3);
+        reread.column_cut_reread = Some("a".repeat(64));
+        for late in [reread, queued(PAGE, 3)] {
+            let same = late.column_cut_reread.is_none();
+            let rows = replay_once(&[
+                Event::Queued(queued(PAGE, 1)),
+                Event::Outcome(outcome(PAGE, 4, IMPORTED, None)),
+                Event::Queued(late),
+            ]);
+            let newest = rows.iter().max_by_key(|r| r.queued_at).unwrap();
+            assert_eq!(
+                (newest.state, newest.outcome_at),
+                (State::Done, Some(at(4)))
+            );
+            assert_eq!(rows.len(), if same { 1 } else { 2 });
+            if !same {
+                assert_eq!(
+                    (rows[0].state, &rows[0].outcome),
+                    (State::Superseded, &None)
+                );
+            }
+        }
     }
 
     #[test]
@@ -919,6 +1026,23 @@ mod tests {
             no_page: 2,
         };
         assert_eq!(total, expect);
+        let row = table
+            .client
+            .query_one(
+                "SELECT message, request FROM usnm_pages.pages WHERE page = $1",
+                &[&b],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), texts[0]);
+        // A run that read the row before its message was stored doesn't take the message away.
+        let stale = PageRow::waiting(&queued(b, 1), Utc::now());
+        assert_eq!(stale.message, None);
+        table
+            .client
+            .execute(UPSERT, &[&serde_json::to_value([stale]).unwrap()])
+            .await
+            .unwrap();
         let row = table
             .client
             .query_one(
