@@ -385,7 +385,8 @@ where
 
 /// [`cached_body`] of a computation that also says whether its body may be
 /// kept. One that may not goes to the requests waiting for it with
-/// `no-store`, and the next request computes it again.
+/// `no-store`, and the next request computes it again. When it took longer
+/// than a visitor waits, requests of the next `abandon_after` get it too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn cached_body_if<F, T>(
     state: &Arc<AppState>,
@@ -528,7 +529,9 @@ where
 /// Spawn the computation for `key`. It ends once nobody has waited on it for
 /// `abandon_after` (not a warm-up's), or at the limits in [`produce`],
 /// stores a body that may be kept in the in-process cache, and leaves the map (see
-/// [`Landing`]) after that.
+/// [`Landing`]) after that. A body that may not be kept and that outlasted a
+/// visitor's wait stays in the map for `abandon_after` instead, for the
+/// visitor who polls for it.
 fn start<F, T>(
     state: &Arc<AppState>,
     job: Job,
@@ -577,7 +580,17 @@ where
         if let Ok(Made { body, keep: true }) = &result {
             state.cache.insert(landing.key.clone(), body.clone()).await;
         }
-        drop(landing);
+        // A visitor may have been told to ask again, and no cache has a body
+        // that may not be kept: hold it for them, or each poll would start
+        // the same search anew.
+        if matches!(&result, Ok(made) if !made.keep) && started.elapsed() >= visitor_wait(&state) {
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                drop(landing);
+            });
+        } else {
+            drop(landing);
+        }
         if !job.warm_up
             && job.search
             && (outcome == "busy" || started.elapsed() >= visitor_wait(&state))

@@ -63,8 +63,20 @@ impl Connected {
 #[derive(Default)]
 struct Session {
     connected: Option<Arc<Connected>>,
-    /// Set while connecting, and left when that fails or is given up.
+    /// Set when connecting fails or is given up.
     retry_at: Option<Instant>,
+}
+
+/// One attempt to connect. It holds the session, so a caller that gives up
+/// sets `retry_at` as it drops this, without waiting for the lock.
+struct Attempt<'a>(tokio::sync::MutexGuard<'a, Session>);
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if self.0.connected.is_none() {
+            self.0.retry_at = Some(Instant::now() + RECONNECT_AFTER);
+        }
+    }
 }
 
 /// The table in PostgreSQL: one connection, made on first use and again
@@ -98,12 +110,10 @@ impl PgPageTable {
             return Ok(connected.clone());
         }
         session.connected = None;
-        let now = Instant::now();
-        if session.retry_at.is_some_and(|at| now < at) {
+        if session.retry_at.is_some_and(|at| Instant::now() < at) {
             anyhow::bail!("the page-text database didn't answer a moment ago");
         }
-        // Set before the attempt: a caller that gives up drops this future.
-        session.retry_at = Some(now + RECONNECT_AFTER);
+        let mut attempt = Attempt(session);
         let (mut config, tls, what) = crate::pgmq::connection_options(&self.location)?;
         config
             .application_name("usnm-page-text")
@@ -126,7 +136,7 @@ impl PgPageTable {
             client,
             stalled: AtomicBool::new(false),
         });
-        *session = Session {
+        *attempt.0 = Session {
             connected: Some(connected.clone()),
             retry_at: None,
         };
@@ -184,6 +194,18 @@ mod tests {
         assert!(table.places(&[1], WITHIN).await.is_err());
         let again = table.places(&[1], WITHIN).await.unwrap_err();
         assert!(again.to_string().contains("a moment ago"), "{again:#}");
+    }
+
+    #[tokio::test]
+    async fn the_wait_after_an_attempt_that_is_given_up_starts_when_it_ends() {
+        let session = tokio::sync::Mutex::new(Session::default());
+        let attempt = async {
+            let _attempt = Attempt(session.lock().await);
+            std::future::pending::<()>().await;
+        };
+        let given_up = Instant::now() + Duration::from_millis(100);
+        assert!(timeout_at(given_up, attempt).await.is_err());
+        assert!(session.lock().await.retry_at.unwrap() >= given_up + RECONNECT_AFTER);
     }
 
     /// Against a real database (CI's queue job, or

@@ -38,7 +38,8 @@ pub(crate) type Flight = Shared<BoxFuture<'static, Result<Made, ApiError>>>;
 
 /// A response body, and whether it may be kept: a cache holds a body for as
 /// long as its version is served, so one made while something it wanted to
-/// name couldn't be asked is given to those who wait for it and no one else.
+/// name couldn't be asked is given to those who wait or poll for it, and no
+/// cache holds it.
 #[derive(Clone, Debug)]
 pub(crate) struct Made {
     pub(crate) body: Arc<Vec<u8>>,

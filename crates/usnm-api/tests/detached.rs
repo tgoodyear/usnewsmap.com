@@ -15,6 +15,7 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 use usnm_api::config::Config;
+use usnm_api::loc_alto::LocAlto;
 use usnm_api::refdata::RefData;
 use usnm_api::searchlog::{self, LogConfig, Record, SearchLog};
 use usnm_api::{app, AppState};
@@ -25,6 +26,7 @@ use usnm_search::memory::MemoryBackend;
 use usnm_search::{
     Capabilities, CubeCell, HitsPage, HitsQuery, IndexSet, SearchBackend, SearchError, Summary,
 };
+use usnm_store::page_text::{PageTable, Place};
 use usnm_store::LocalStore;
 
 fn data_dir() -> PathBuf {
@@ -514,6 +516,51 @@ async fn hits_are_detached_too() {
     let (status, body, _) = poll(&state, &hits).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["total"].as_u64().unwrap() > 0);
+}
+
+/// The table of LoC's pages while its database is away.
+#[derive(Debug)]
+struct Away;
+
+#[async_trait]
+impl PageTable for Away {
+    async fn places(&self, _: &[u64], _: Duration) -> anyhow::Result<Vec<Place>> {
+        anyhow::bail!("the database is away")
+    }
+}
+
+#[tokio::test]
+async fn hits_that_end_between_polls_are_kept_for_the_next_one() {
+    let backend = Slow::new(Duration::ZERO);
+    let mut cfg = config();
+    cfg.abandon_after = Duration::from_millis(1500);
+    let refdata = RefData::load(&LocalStore::new(data_dir())).await.unwrap();
+    let loc = LocAlto::new(data_dir(), Arc::new(Away));
+    let state = Arc::new(AppState::new(cfg, backend.clone(), refdata).with_loc_alto(loc.into()));
+    let (_, _, agg) = get(&state, GOLD).await;
+    let place = agg["places"]["id"][0].as_str().unwrap().to_owned();
+    settled(&state).await;
+
+    backend.set_delay(Duration::from_millis(300));
+    let calls = backend.calls();
+    let hits = format!("/v1/hits?q=gold&from=1896-01-01&to=1896-12-31&place={place}");
+    assert_eq!(get(&state, &hits).await.0, StatusCode::ACCEPTED);
+    // It ends while nobody waits: the next poll has it, without its links.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let (status, headers, body) = get(&state, &hits).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(backend.calls(), calls + 1);
+    // It isn't held for longer than that.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.flights.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the body is let go");
+    assert_eq!(get(&state, &hits).await.0, StatusCode::ACCEPTED);
+    assert_eq!(backend.calls(), calls + 2);
 }
 
 #[tokio::test]
