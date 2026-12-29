@@ -30,7 +30,7 @@ With `lanes` above 1, a hold works on that many groups at once. Each lane takes 
 - Uploads of the trust list wait for each other on the BOINC host, so an older list never replaces a newer one.
 - The next hold begins after the groups that ended without a gap.
 
-Every lane is a container of its own on the BOINC host, which publishes up to `--collect-parallel` pages at once. Raise `lanes` one at a time and look at that computer's load and memory.
+Every lane is a container of its own on the BOINC host, which publishes up to `--collect-parallel` pages at once. Raise `lanes` one at a time and look at that computer's load and memory. Each container also gets its own access token when a store needs one. If the identity endpoint answers HTTP 429, that group fails and is tried again; lower `lanes` when this happens often.
 
 ## Results kept for a gold report
 

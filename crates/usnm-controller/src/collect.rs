@@ -348,7 +348,9 @@ impl<'a, R: Runner> Worker<'a, R> {
             let Some(group) = groups.get(n) else {
                 return Ok(());
             };
-            if (n > 0 && from.elapsed() >= HOLD_MOST) || self.idle()?.is_some() {
+            // However long the reading took, every lane has a group.
+            let late = turn.done.get().groups > 0 && from.elapsed() >= HOLD_MOST;
+            if late || self.idle()?.is_some() {
                 return Ok(());
             }
             host.check()?;
@@ -378,6 +380,10 @@ impl<'a, R: Runner> Worker<'a, R> {
                         "the step failed; its jobs are tried again"
                     );
                 }
+            }
+            // A refused collect published nothing, so the next hold brings the group again.
+            if published.is_err() {
+                host.check()?;
             }
             let mut done = turn.done.get();
             done.groups += 1;
@@ -493,8 +499,8 @@ mod tests {
         takes: Duration,
         /// A step with this job goes on until the file is there.
         until: RefCell<Option<(usize, PathBuf)>>,
-        /// The lane whose record another holder took.
-        taken_over: Option<&'static str>,
+        /// The step and the lane whose record another holder took before it.
+        taken_over: Option<(&'static str, &'static str)>,
         /// The lock records of each hold.
         acquired: RefCell<Vec<String>>,
         nonce: RefCell<String>,
@@ -527,9 +533,10 @@ mod tests {
                     .map(|j| usize::from_str_radix(&j[..64], 16).unwrap())
                     .collect()
             };
-            if step == "spool-out" && self.taken_over == Some(scope.as_str()) {
-                let why = "error: the controller lock is not this controller's; spool-out not run";
-                return Err(why.into());
+            if self.taken_over == Some((step.as_str(), scope.as_str())) {
+                return Err(format!(
+                    "error: the controller lock is not this controller's; {step} not run"
+                ));
             }
             let mut jobs = Vec::new();
             let said = match step.as_str() {
@@ -828,7 +835,7 @@ mod tests {
     async fn a_lane_whose_record_is_gone_stops_the_others() {
         let mut bench = Bench::new(1..=300);
         bench.lanes(2, 3);
-        bench.fake.taken_over = Some("plan-1-collect-2");
+        bench.fake.taken_over = Some(("spool-out", "plan-1-collect-2"));
         bench.fake.takes = Duration::from_millis(20);
         let error = bench.worker().hold().await.unwrap_err();
         assert!(error.to_string().contains("was lost"), "{error:#}");
@@ -837,6 +844,18 @@ mod tests {
         assert!(ran
             .iter()
             .all(|(_, jobs)| jobs.first().is_none_or(|n| *n == 1)));
+    }
+
+    #[tokio::test]
+    async fn a_group_whose_collect_was_refused_for_its_record_is_brought_again() {
+        let mut bench = Bench::new(1..=300);
+        bench.lanes(1, 3);
+        bench.fake.taken_over = Some(("collect", "plan-1-collect"));
+        let mut worker = bench.worker();
+        let error = worker.hold().await.unwrap_err();
+        assert!(error.to_string().contains("was lost"), "{error:#}");
+        let after = std::mem::take(&mut worker.after);
+        assert_eq!(*after.borrow(), "");
     }
 
     #[tokio::test]
