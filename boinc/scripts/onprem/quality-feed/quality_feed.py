@@ -317,8 +317,8 @@ class Revocation:
         if v["column_cut_reread"] is not None and not re.fullmatch(r"[0-9a-f]{64}", v["column_cut_reread"]):
             raise ValueError("has a `column_cut_reread` that isn't 64 lowercase hex digits")
         if v["hosts"] is not None and (
-                not v["hosts"] or any(type(h) is not int or h < 0 for h in v["hosts"])):
-            raise ValueError("has an empty host list or a host that isn't a number")
+                not v["hosts"] or any(type(h) is not int or not 0 <= h < 2**64 for h in v["hosts"])):
+            raise ValueError("has an empty host list or a host that isn't a 64-bit number")
         listed = set()
         for d in v["doc_ids"] or []:
             if not isinstance(d, str) or not d or d.strip() != d:
@@ -342,13 +342,14 @@ class Revocation:
     def _time(name, text):
         if not isinstance(text, str):
             raise ValueError(f"has a `{name}` that isn't a time")
-        if re.search(r"[.,]\d{7}", text):
+        # Python reads more forms than RFC 3339, such as a time without seconds.
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ]([01][0-9]|2[0-3]):[0-9]{2}:[0-9]{2}([.][0-9]+)?"
+                            r"([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])", text):
+            raise ValueError(f"has a `{name}` that isn't an RFC 3339 time with a time zone")
+        if re.search(r"[.][0-9]{7}", text):
             # Python would cut it to microseconds and could then match a row the release doesn't.
             raise ValueError(f"has a `{name}` finer than a microsecond")
-        at = datetime.datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", text))
-        if at.tzinfo is None:
-            raise ValueError(f"has a `{name}` without a time zone")
-        return at
+        return datetime.datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", text))
 
     @staticmethod
     def fields(pairs):
@@ -372,12 +373,19 @@ class Revocation:
                 and (v["hosts"] is None or row["node"].startswith("boinc-")))
 
 
+def alto_name(row):
+    """The ALTO stored with an ocr-local row, `<doc_id>.<node>.<stamp>.xml`, or None when the row
+    doesn't say. The worker's part it came from, `pages/<issue>.<node>.<stamp>.parquet`, has the
+    same stamp, so another reading by the same node is never taken for it."""
+    m = re.fullmatch(r"pages/[^/]+?\.(.+)\.([0-9]{8}T[0-9]{6,12}Z)\.parquet", row["source_part"] or "")
+    return f"{row['doc_id']}.{row['node']}.{m[2]}.xml" if m and m[1] == row["node"] else None
+
+
 class Texts:
     """LoC's text, American Stories and ocr-local for a set of pages, from the curated copy."""
 
     def __init__(self, curated):
         self.curated = curated
-        self._ours_alto = None
         self._revoked = {}
         self._has_loc = set()
 
@@ -432,41 +440,27 @@ class Texts:
         return [self._revoked[name] for name in names]
 
     def ours(self, lccn, docs):
-        """doc_id -> (engine, source, text, node of the ALTO that goes with it or None): each
+        """doc_id -> (engine, source, text, name of its ALTO or None): each
         page's newest reading that isn't withdrawn."""
         import pyarrow.parquet as pq
 
         revoked = self.revocations()
-        got, withdrawn = {}, set()
+        got = {}
         files = sorted(glob.glob(os.path.join(self.curated, "ocr-local/pages", lccn, "*.parquet")))
         for fp in files:  # names start with the run time, so the newest wins
             run = os.path.basename(fp)[:-len(".parquet")]
-            columns = ["doc_id", "ocr_engine", "ocr_source", "text", "node", "ocred_at"]
+            columns = ["doc_id", "ocr_engine", "ocr_source", "text", "node", "ocred_at", "source_part"]
             if "column_cut_reread" in pq.read_schema(fp).names:  # only files with marked rows have it
                 columns.append("column_cut_reread")
             for x in pq.read_table(fp, columns=columns).to_pylist():
-                if x["doc_id"] not in docs:
-                    continue
-                # A withdrawn reading counts even without text: its ALTO is there all the same.
-                if any(r.matches(x, run) for r in revoked):
-                    withdrawn.add((x["doc_id"], x["node"]))
-                elif x["text"]:
-                    got[x["doc_id"]] = (x["ocr_engine"] or "", x["ocr_source"] or "", x["text"], x["node"])
-        # An ALTO's name gives its node, not its run: where the same node also has a withdrawn
-        # reading of the page, the file could be that one's.
-        return {d: (*g[:3], None if (d, g[3]) in withdrawn else g[3]) for d, g in got.items()}
+                if x["doc_id"] in docs and x["text"] and not any(r.matches(x, run) for r in revoked):
+                    got[x["doc_id"]] = (x["ocr_engine"] or "", x["ocr_source"] or "", x["text"], alto_name(x))
+        return got
 
-    def ours_alto(self, doc_id, node):
-        """The newest ALTO `node` wrote for the page (`<doc_id>.<node>.<stamp>.xml`)."""
-        if self._ours_alto is None:
-            idx = {}
-            for name in sorted(os.listdir(os.path.join(self.curated, "ocr-local/alto"))):
-                parts = name.split(".")
-                if len(parts) >= 4 and parts[-1] == "xml":
-                    idx[parts[0], ".".join(parts[1:-2])] = name  # sorted: the newest file wins
-            self._ours_alto = idx
-        name = self._ours_alto.get((doc_id, node))
-        return os.path.join(self.curated, "ocr-local/alto", name) if name else None
+    def ours_alto(self, name):
+        """The path of the ALTO `ours` named, or None if the curated copy doesn't have it."""
+        path = os.path.join(self.curated, "ocr-local/alto", name)
+        return path if os.path.isfile(path) else None
 
 
 class ScanGone(Exception):
@@ -704,7 +698,7 @@ def prepare_page(server, texts, p, loc_text, as_text, ours, full_res=False):
         readers.append({"alto": False, "name": reader_name(ours[0], ours[1]), "regions": [],
                         "source": "ocr-local:" + (ours[1] or "tesseract"), "text": normalize_text(ours[2])})
     # Only beside the reading it belongs to: any other ALTO may be a withdrawn reading's.
-    alto = texts.ours_alto(p["doc_id"], ours[3]) if ours and ours[3] else None
+    alto = texts.ours_alto(ours[3]) if ours and ours[3] else None
     return jpg, empty_alto(w, h), {"page": None, "readers": readers}, alto
 
 

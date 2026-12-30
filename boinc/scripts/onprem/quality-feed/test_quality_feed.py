@@ -1364,6 +1364,10 @@ class FollowChunkTest(unittest.TestCase):
 
     PAGE = "sn1_1900-01-01_ed-1_seq-1"
 
+    @staticmethod
+    def stamp(i):
+        return f"2026120{1 + i}T000000000000Z"
+
     def ours_store(self, rows):
         """A curated copy with one ocr-local part and one ALTO a (run, node, extra columns) row,
         oldest first; returns its Texts."""
@@ -1377,9 +1381,10 @@ class FollowChunkTest(unittest.TestCase):
             at = feed.datetime.datetime(2026, 12, 1 + i, tzinfo=feed.datetime.timezone.utc)
             pq.write_table(pa.Table.from_pylist([{
                 "doc_id": self.PAGE, "ocr_engine": "tesseract/5.5.0 psm=3 profile=eng", "ocr_source": "tesseract",
-                "text": f"text of {run}", "node": node, "ocred_at": at, **extra}]),
+                "text": f"text of {run}", "node": node, "ocred_at": at,
+                "source_part": f"pages/sn1_1900-01-01_ed-1.{node}.{self.stamp(i)}.parquet", **extra}]),
                 base / f"pages/sn1/{run}.parquet")
-            (base / f"alto/{self.PAGE}.{node}.{run}Z.xml").write_text(run)
+            (base / f"alto/{self.PAGE}.{node}.{self.stamp(i)}.xml").write_text(run)
         return feed.Texts(str(self.root / "curated"))
 
     def revoke(self, name="a", **fields):
@@ -1419,27 +1424,36 @@ class FollowChunkTest(unittest.TestCase):
         self.assertEqual(newest(), "text of r2")
         self.revoke("b", node="two")
         ours = texts.ours("sn1", {self.PAGE})[self.PAGE]
-        self.assertEqual(ours, ("tesseract/5.5.0 psm=3 profile=eng", "tesseract", "text of r1", "boinc-1"))
-        self.assertEqual(Path(texts.ours_alto(self.PAGE, ours[3])).read_text(), "r1")
-        self.assertIsNone(texts.ours_alto(self.PAGE, "none"))
+        self.assertEqual(ours, ("tesseract/5.5.0 psm=3 profile=eng", "tesseract", "text of r1",
+                                f"{self.PAGE}.boinc-1.{self.stamp(0)}.xml"))
+        self.assertEqual(Path(texts.ours_alto(ours[3])).read_text(), "r1")
+        self.assertIsNone(texts.ours_alto("none.xml"))
         self.revoke("c", hosts=[7])
         self.assertIsNone(newest())
 
     @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
-    def test_an_alto_that_may_be_a_withdrawn_readings_is_left_out(self):
-        texts = self.ours_store([("r1", "one", {}), ("r2", "one", {})])
-        self.revoke(run="r2")
-        self.assertEqual(texts.ours("sn1", {self.PAGE})[self.PAGE][2:], ("text of r1", None))
+    def test_an_alto_is_the_readings_own_not_another_by_the_same_node(self):
+        texts = self.ours_store([("r1", "one", {}), ("r2", "one", {}), ("r3", "one", {"text": ""})])
+        alto = self.root / "curated/ocr-local/alto"
 
-    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
-    def test_a_withdrawn_reading_without_text_still_holds_back_its_alto(self):
-        for text in ("", None):
-            with self.subTest(text=text):
-                self.root = Path(tempfile.mkdtemp(dir=self.root))
-                texts = self.ours_store([("r1", "one", {}), ("r2", "one", {"text": text})])
-                self.assertEqual(texts.ours("sn1", {self.PAGE})[self.PAGE][2:], ("text of r1", "one"))
-                self.revoke(run="r2")
-                self.assertEqual(texts.ours("sn1", {self.PAGE})[self.PAGE][2:], ("text of r1", None))
+        def sent():
+            *_, text, name = texts.ours("sn1", {self.PAGE})[self.PAGE]
+            path = name and texts.ours_alto(name)
+            return text, path and Path(path).read_text()
+
+        self.assertEqual(sent(), ("text of r2", "r2"))
+        (alto / f"{self.PAGE}.one.{self.stamp(1)}.xml").unlink()
+        self.assertEqual(sent(), ("text of r2", None))
+        self.revoke(run="r2")
+        self.assertEqual(sent(), ("text of r1", "r1"))
+
+    def test_a_row_that_does_not_say_its_part_has_no_alto(self):
+        row = {"doc_id": self.PAGE, "node": "n.1", "source_part": "pages/sn1_1900-01-01_ed-1.n.1.20261201T000000000001Z.parquet"}
+        self.assertEqual(feed.alto_name(row), f"{self.PAGE}.n.1.20261201T000000000001Z.xml")
+        for part in (None, "", "pages/x.parquet", "pages/sn1_1900-01-01_ed-1.two.20261201T000000Z.parquet",
+                     "pages/sn1_1900-01-01_ed-1.n.1.later.parquet"):
+            with self.subTest(part=part):
+                self.assertIsNone(feed.alto_name({**row, "source_part": part}))
 
     @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
     def test_a_page_goes_out_with_the_alto_of_the_reading_it_carries(self):
@@ -1465,8 +1479,11 @@ class FollowChunkTest(unittest.TestCase):
             {"doc_ids": [], "at": "2026-12-28T00:00:00Z", "source": "s"},
             {"doc_ids": [" x"], "at": "2026-12-28T00:00:00Z", "source": "s"},
             {"doc_hashes": ["ABC"], "at": "2026-12-28T00:00:00Z", "source": "s"},
-            {"hosts": []}, {"hosts": ["7"]}, {"column_cut_reread": "ab"}, {"from": "2026-12-28T00:00:00"},
+            {"hosts": []}, {"hosts": ["7"]}, {"hosts": [2**64]}, {"column_cut_reread": "ab"}, {"from": "2026-12-28T00:00:00"},
             {"from": "2026-12-28T00:00:00.0000001Z"},
+            {"from": "2026-12-28T00:00Z"}, {"from": "2026-12-28"}, {"from": "20261228T000000Z"},
+            {"from": "2026-12-28T00:00:00+24:00"}, {"from": "2026-12-28T00:00:00+01:60"},
+            {"from": "2026-12-28T00:00:00+01:00:30"}, {"from": "2026-12-28T00:00:00,5Z"},
             {"from": "soon"}, {"from": "2026-12-28T00:00:00Z", "to": "2026-12-27T00:00:00Z"},
         ]:
             with self.subTest(fields=fields):
