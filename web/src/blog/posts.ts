@@ -4,11 +4,20 @@
  * post's text is the MDX file `posts/<slug>.mdx`. A slug is lowercase letters,
  * digits and hyphens and starts with the post's date. `title` is short enough for
  * the browser tab and a search result; a post may have a longer `headline` for the
- * page itself.
+ * page itself. A post with `imageAlt` has its own link preview image, described by
+ * that text: `web/public/blog-images/<slug>.png`, 1200 by 630 pixels. Only the API
+ * uses it, in the page's head.
  */
 import manifest from "./posts.json";
 
-export type Post = { date: string; description: string; headline?: string; slug: string; title: string };
+export type Post = {
+  date: string;
+  description: string;
+  headline?: string;
+  imageAlt?: string;
+  slug: string;
+  title: string;
+};
 
 export const BLOG_PATH = "/blog";
 

@@ -61,7 +61,14 @@ export function pageFingerprint(root: string, entry: string, skip: readonly stri
   return hash.digest("hex");
 }
 
-type BlogPost = { date: string; description: string; headline?: string; slug: string; title: string };
+type BlogPost = {
+  date: string;
+  description: string;
+  headline?: string;
+  imageAlt?: string;
+  slug: string;
+  title: string;
+};
 
 /** A posts.json entry as text that doesn't depend on its key order or spacing. */
 function entryText(post: BlogPost): string {
