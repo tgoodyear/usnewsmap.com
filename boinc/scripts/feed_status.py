@@ -148,13 +148,16 @@ ARCHIVE_TIMER_HOLD_S = 10 * 60
 # "server_root_disk_min_free_gb" changes it (feed_collect.collect puts the result in
 # facts["server_root_disk_limits"]).
 ROOT_DISK_MIN_FREE_BYTES = 50 * 1024**3
+# Tasks whose container docker_wrapper couldn't stop (#2796), on only when the config sets
+# "wrapper_stops". The scan runs once a day, so its last record is stale after two missed runs.
+WRAPPER_STOPS_MAX_AGE_S = 50 * 3600
 # Which source each check waits on (#1698). An unknown check carries the first of its sources
 # that is down as `cause` ("source:server"), and the alert rule raises one alert per cause, not one
 # per check: a server source going down turned six checks unknown, and each was its own email.
 DEPENDS = (
     ("server", ("qwen_refill_window", "usnm_ocr_no_work", "usnm_qwen_no_work", "cpu_shortage",
                 "gpu_shortage", "feeder_allocation", "general_admission", "handoff_r2_copy",
-                "main_timer_stopped", "server_root_disk")),
+                "main_timer_stopped", "server_root_disk", "wrapper_stops")),
     ("controller", ("controller_tick", "plan_discovery", "main_timer_stopped", "archive_timer_stopped")
      + CONTROLLER_SIGNAL_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
@@ -505,6 +508,9 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
     disk = facts.get("server_root_disk")
     if disk is not None:
         root_disk_check(check, disk, facts.get("server_root_disk_limits"))
+    stops = facts.get("wrapper_stops")
+    if stops is not None:
+        wrapper_stops_check(check, stops, now)
     stopped = facts.get("main_timer_stopped")
     if stopped is not None:
         main_timer_check(check, stopped)
@@ -618,6 +624,25 @@ def root_disk_check(check, disk, limits=None):
     check("server_root_disk", low, generation="root_disk_low" if low else None,
           reason="root_disk_low" if low else None, free_gb=round(disk["free_bytes"] / 1024**3, 1),
           threshold_gb=round(floor / 1024**3, 1))
+
+
+def wrapper_stops_check(check, stops, now):
+    """wrapper_stops (#2796) from the server source's record of the daily scan: fires while the last
+    scan found a task whose container kept running although BOINC had suspended or ended it, or a
+    version built without the fix. A fault stays until the next day's scan finds none. No scan, or
+    an old one, is as bad: the check is turned on only with the scan's timer."""
+    if stops["status"] == "unknown":
+        missing = stops["reason"] == "scan_missing"
+        check("wrapper_stops", True if missing else None, generation=stops["reason"], reason=stops["reason"])
+        return
+    age = max(0, now - stops["until"])
+    if stops["status"] == "fault":
+        check("wrapper_stops", True, generation=stops["reason"], reason=stops["reason"], seconds=age,
+              results=stops["results"], hosts=stops["hosts"], versions=stops["versions"])
+    elif age > WRAPPER_STOPS_MAX_AGE_S:
+        check("wrapper_stops", True, generation="scan_stale", reason="scan_stale", seconds=age)
+    else:
+        check("wrapper_stops", False, seconds=age)
 
 
 def handoff_r2_check(check, copy, now, limits=None):
@@ -854,7 +879,7 @@ def metrics(document):
             lines.append(f'boinc_feed_check{{check={label},state="{state}"}} {int(check["state"] == state)}')
         lines.append(f'boinc_feed_condition_seconds{{check={label}}} {check["duration_s"]}')
         for field in ("remaining_s", "backlog", "last_workunit_at", "idle_slots", "eligible_results", "seconds",
-                      "percent", "free_gb", "paused_age_s", "p50_s", "threshold_p50_s", "per_hour", "hours_to_cap"):
+                      "percent", "free_gb", "results", "hosts", "paused_age_s", "p50_s", "threshold_p50_s", "per_hour", "hours_to_cap"):
             if check.get(field) is not None:
                 lines.append(f'boinc_feed_{field}{{check={label}}} {check[field]}')
     return "\n".join(lines) + "\n"

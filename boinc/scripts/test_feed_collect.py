@@ -1945,7 +1945,8 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(server.call_args.kwargs, {"handoff_r2_status": status,
                                                        "handoff_r2_timer_unit": C.HANDOFF_R2_TIMER,
                                                        "admission_journal": False,
-                                                       "root_disk_path": None})
+                                                       "root_disk_path": None,
+                                                       "wrapper_stops_file": None})
 
     def test_handoff_r2_copy_follows_the_timer_before_the_status_file(self):
         line = ('{"event":"boinc_handoff_r2_copy","result":"%s","rclone_exit":%d,'
@@ -2044,6 +2045,191 @@ class CollectionTests(unittest.TestCase):
             for value in (0, 1000001, "50", 50.0, True, None):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     C.collect(config | {"server_root_disk_min_free_gb": value})
+
+    def stop_rows(self, *rows):
+        """Rows as the wrapper-stops PHP prints them, from (app, version, host, {counts})."""
+        return [{"app": app, "version": version, "host": identity, "results": 100, "pause_failed": 0,
+                 "unhandled": 0, "brief": 0, "not_stopped": 0, "not_removed": 0} | counts
+                for app, version, identity, counts in rows]
+
+    def test_wrapper_faults_ignore_old_versions_and_name_the_worst_fault(self):
+        # #2796: 1.06 fails a quarter of its pauses. That is the known bug, not a new one.
+        old = ("usnm_ocr", 106, 9, {"results": 20000, "pause_failed": 5387, "unhandled": 5387})
+        versions, fault = C.wrapper_faults(self.stop_rows(old, old[:2] + (10, {"unhandled": 1})))
+        self.assertIsNone(fault)
+        self.assertEqual([(v["app"], v["version"], v["hosts"], v["results"], v["unhandled"]) for v in versions],
+                         [("usnm_ocr", 106, 2, 20100, 5388)])
+        self.assertEqual(C.wrapper_faults([]), ([], None))
+        # A few are tasks that finished as they were paused, and brief failures recovered.
+        for counts in ({"unhandled": 4}, {"unhandled": 5, "results": 501}, {"brief": 100, "pause_failed": 100}):
+            self.assertIsNone(C.wrapper_faults(self.stop_rows(("usnm_ocr", 114, 9, counts)))[1])
+        # A version built without the patch, over all its hosts; an unknown app counts as patched.
+        for app, version in (("usnm_ocr", 114), ("usnm_gold", 110), ("usnm_new", 100)):
+            _, fault = C.wrapper_faults(self.stop_rows(old, (app, version, 9, {"unhandled": 3}),
+                                                       (app, version, 10, {"unhandled": 2})))
+            self.assertEqual(fault, {"reason": "pause_failure_unhandled", "results": 5, "hosts": [9, 10],
+                                     "versions": [f"{app} {version}"]})
+        # One task that kept running is enough, whatever the version, and comes first.
+        rows = [("usnm_ocr", 114, 9, {"unhandled": 50, "not_removed": 2}), ("usnm_gold", 110, 10, {"not_stopped": 1})]
+        self.assertEqual(C.wrapper_faults(self.stop_rows(*rows))[1],
+                         {"reason": "container_not_stopped", "results": 1, "hosts": [10], "versions": ["usnm_gold 110"]})
+        self.assertEqual(C.wrapper_faults(self.stop_rows(rows[0]))[1]["reason"], "container_not_removed")
+        with self.assertRaises(ValueError):
+            C.wrapper_faults(self.stop_rows(("usnm_ocr", 114, 9, {"unhandled": "1"})))
+
+    def test_the_wrapper_stops_scan_continues_from_the_last_one_and_keeps_its_file_when_it_fails(self):
+        now, settled = NOW + 0.5, NOW - C.WRAPPER_STOPS_SETTLE_S
+        rows = self.stop_rows(("usnm_ocr", 114, 9, {"not_stopped": 1}))
+        with tempfile.TemporaryDirectory() as folder, patch.object(C.time, "time", return_value=now), \
+                contextlib.redirect_stdout(io.StringIO()) as printed, contextlib.redirect_stderr(io.StringIO()) as errors:
+            path = Path(folder) / "wrapper-stops.json"
+            command = ["wrapper-stops", "--project", folder, "--output", str(path)]
+            for last, since in ((None, settled - 86400), (settled - 90000, settled - 90000),
+                                (settled - 30 * 86400, settled - 7 * 86400), (NOW + 5, settled - 86400),
+                                ("soon", settled - 86400)):
+                with self.subTest(last=last), patch.object(C, "php", return_value={"rows": rows}) as php:
+                    if last is not None:
+                        path.write_text(json.dumps({"until": last}))
+                    self.assertEqual(C.main(command), 0)
+                    self.assertEqual(php.call_args.args[-2:], (str(since), str(settled)))
+                    scan = json.loads(path.read_text())
+                    self.assertEqual((scan["since"], scan["until"], scan["fault"]["hosts"]), (since, settled, [9]))
+            self.assertEqual(json.loads(printed.getvalue().splitlines()[-1])["fault"]["reason"], "container_not_stopped")
+            before = path.read_bytes()
+            for answer in ({"side_effect": C.SourceFailed("database_query_timeout")}, {"return_value": {"rows": [{}]}},
+                           {"return_value": []}):
+                with patch.object(C, "php", **answer):
+                    self.assertEqual(C.main(command), 1)
+                self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(errors.getvalue().splitlines(), ["wrapper-stops: database_query_timeout",
+                                                              "wrapper-stops: inventory_invalid",
+                                                              "wrapper-stops: inventory_invalid"])
+
+    def test_the_wrapper_stops_record_has_no_host_and_never_fails_the_server_source(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(C.time, "time", return_value=NOW):
+            path = Path(folder) / "wrapper-stops.json"
+            empty = {"until": None, "results": 0, "hosts": 0, "versions": []}
+            self.assertEqual(C.wrapper_stops(path), {"status": "unknown", "reason": "scan_missing"} | empty)
+            scan = {"schema_version": 1, "source": "wrapper-stops", "observed_at": NOW, "since": NOW - 86400,
+                    "until": NOW - 60, "versions": [], "fault": None}
+            path.write_text(json.dumps(scan))
+            self.assertEqual(C.wrapper_stops(path), {"status": "ok", "reason": "no_fault"} | empty | {"until": NOW - 60})
+            fault = {"reason": "container_not_stopped", "results": 3, "hosts": [9, 10], "versions": ["usnm_ocr 114"]}
+            path.write_text(json.dumps(scan | {"fault": fault}))
+            self.assertEqual(C.wrapper_stops(path), {"status": "fault", "reason": "container_not_stopped",
+                                                     "until": NOW - 60, "results": 3, "hosts": 2,
+                                                     "versions": ["usnm_ocr 114"]})
+            for bad in ("", "[]", "null", json.dumps(scan | {"until": NOW + 60}), json.dumps(scan | {"source": "server"}),
+                        json.dumps(scan | {"fault": {}}), json.dumps(scan | {"fault": fault | {"reason": "other"}}),
+                        json.dumps(scan | {"fault": fault | {"versions": ["a b c"]}})):
+                with self.subTest(bad=bad):
+                    path.write_text(bad)
+                    self.assertEqual(C.wrapper_stops(path)["reason"], "scan_invalid")
+            path.unlink()
+            path.mkdir()
+            self.assertEqual(C.wrapper_stops(path)["reason"], "scan_unreadable")
+            with patch.object(C, "server", return_value={}) as server, patch.object(C, "fresh"):
+                C.main(["server", "--project", folder, "--window-env", folder, "--output",
+                        str(Path(folder) / "server.json"), "--wrapper-stops", str(path)])
+            self.assertEqual(server.call_args.kwargs["wrapper_stops_file"], path)
+
+    def test_wrapper_stops_is_opt_in_and_invalid_records_fail_the_server_source(self):
+        docs = self.documents()
+        config = {"server": "/server", "controller": "/controller"}
+        watched = config | {"wrapper_stops": True}
+        fault = {"status": "fault", "reason": "container_not_stopped", "until": NOW - 60, "results": 3, "hosts": 2,
+                 "versions": ["usnm_ocr 114"]}
+        ok = {"status": "ok", "reason": "no_fault", "until": NOW - 60, "results": 0, "hosts": 0, "versions": []}
+        unknown = ok | {"status": "unknown", "reason": "scan_missing", "until": None}
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            self.assertNotIn("wrapper_stops", C.collect(config))
+            self.assertEqual(C.collect(watched)["wrapper_stops"], unknown | {"reason": "not_reported"})
+            for good in (fault, ok, unknown):
+                docs["/server"]["wrapper_stops"] = good
+                self.assertEqual(C.collect(watched)["wrapper_stops"], good)
+                self.assertNotIn("wrapper_stops", C.collect(config))
+            for bad in (fault | {"status": "bad"}, fault | {"reason": "no_fault"}, ok | {"reason": "container_not_stopped"},
+                        fault | {"until": None}, unknown | {"until": NOW}, fault | {"until": NOW + 60},
+                        fault | {"results": 0}, fault | {"hosts": 4}, ok | {"results": 1}, fault | {"versions": "x"},
+                        fault | {"versions": ["usnm_ocr 114"] * 21}, fault | {"versions": ["<b> 1"]},
+                        fault | {"extra": 1}, "ok"):
+                with self.subTest(bad=bad):
+                    docs["/server"]["wrapper_stops"] = bad
+                    facts = C.collect(watched)
+                    self.assertIn("server", facts["errors"])
+                    self.assertEqual(facts["wrapper_stops"]["reason"], "server_unavailable")
+            for value in ("yes", 1, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"wrapper_stops": value})
+
+    def test_the_wrapper_stops_scan_looks_for_what_the_wrapper_prints(self):
+        # The scan would find nothing, and stay healthy, if a message in the wrapper changed.
+        patcher = (ROOT / "boinc/scripts/patch-wrapper-suspend.py").read_text().replace("\\'", "'")
+        for text in ("can't stop the container; trying again", "can't stop the container; not exiting yet",
+                     "can't remove the container; trying again", "stopped the container's processes instead",
+                     "killed the container; it will start again"):
+            with self.subTest(text=text):
+                self.assertIn(text, patcher)
+                self.assertIn(text, C.WRAPPER_STOPS_PHP)
+
+    def test_the_wrapper_stops_php_counts_each_kind_of_output(self):
+        failed = "pause command failed: -1\n"
+        suspend, leave = "can't stop the container; trying again\n", "can't stop the container; not exiting yet\n"
+        remove = "can't remove the container; trying again\n"
+        outputs = {
+            1: "finished\n", 2: failed, 3: failed + "stopped the container's processes instead\n",
+            4: failed + "killed the container; it will start again from its checkpoint\n",
+            5: failed + suspend * 4, 6: failed + suspend * 5, 7: leave * 9, 8: leave * 10,
+            9: remove * 4, 10: remove * 5, 11: "unpause command failed: -1\n",
+            12: failed + "stopped the container's processes instead\n" + failed,
+            13: failed + "unpause command failed: -1\n", 14: None}
+        with server_fixture() as root:
+            (root / "html/inc/boinc_db.inc").write_text("""<?php
+class Result {
+    private $rows;
+    function __construct($rows) { $this->rows=$rows; }
+    function fetch_assoc() { return array_shift($this->rows); }
+}
+class BoincDb {
+    static $instance = null;
+    static function get_aux($dbnum) { if ($dbnum !== 1) throw new Exception(); self::$instance = new BoincDb(); }
+    function base_errno() { return 3024; }
+    function do_query($sql) {
+        if ($sql === 'SET SESSION TRANSACTION READ ONLY') return true;
+        if (!str_starts_with($sql,'SELECT /*+ MAX_EXECUTION_TIME(60000) */')) throw new Exception('not a bounded read');
+        $outputs = json_decode(file_get_contents(__DIR__.'/outputs.json'), true);
+        if (!$outputs) return false;
+        if (preg_match('/received_time >= 100 AND received_time < 200 /',$sql))
+            return new Result(array_map(fn($id) => ['id'=>(string)$id], array_keys($outputs)));
+        if (!preg_match('/r\.id IN \(([0-9,]+)\)$/',$sql,$m)) throw new Exception('unexpected query');
+        $rows = [];
+        foreach (explode(',',$m[1]) as $id)
+            $rows[] = ['app'=>'usnm_ocr','app_version_num'=>'114','hostid'=>$id > 1000 ? '10' : '9','stderr_out'=>$outputs[$id]];
+        return new Result($rows);
+    }
+}
+""")
+            answers = root / "html/inc/outputs.json"
+            scan = lambda: C.php(C.WRAPPER_STOPS_PHP, root, None, None, 30, "100", "200")["rows"]
+            counted = {"pause_failed": 0, "unhandled": 0, "brief": 0, "not_stopped": 0, "not_removed": 0}
+            expected = {2: {"pause_failed": 1, "unhandled": 1}, 3: {"pause_failed": 1}, 4: {"pause_failed": 1},
+                        5: {"pause_failed": 1, "brief": 1}, 6: {"pause_failed": 1, "not_stopped": 1}, 7: {"brief": 1},
+                        8: {"not_stopped": 1}, 10: {"not_removed": 1}, 12: {"pause_failed": 1, "unhandled": 1},
+                        13: {"pause_failed": 1, "unhandled": 1}}
+            for identity, text in outputs.items():
+                with self.subTest(identity=identity):
+                    answers.write_text(json.dumps({identity: text}))
+                    self.assertEqual(scan(), [{"app": "usnm_ocr", "version": 114, "host": 9, "results": 1}
+                                              | counted | expected.get(identity, {})])
+            # More than one group of results, on two hosts.
+            answers.write_text(json.dumps({identity: failed for identity in range(800, 1250)}))
+            self.assertEqual([(row["host"], row["results"], row["unhandled"]) for row in scan()],
+                             [(9, 201, 201), (10, 249, 249)])
+            answers.write_text("{}")
+            with self.assertRaises(C.SourceFailed) as error:
+                scan()
+            self.assertEqual(error.exception.reason, "database_query_timeout")
 
     def test_the_handoff_r2_interval_sets_the_alert_limits(self):
         docs = self.documents()

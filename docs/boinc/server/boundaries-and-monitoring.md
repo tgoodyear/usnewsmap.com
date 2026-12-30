@@ -269,6 +269,39 @@ To turn it on, in this order:
 3. Add `--root-disk /` to the server source's `SOURCE_ARGS` and check that `server.json` has `root_disk` with status `ok`.
 4. Set `"server_root_disk": true` in the evaluator config, with `server_root_disk_min_free_gb` if 50 is not the floor wanted. That resets the durations once.
 
+#### Containers that could not be stopped
+
+Up to usnm_ocr 1.13, a task could keep running after BOINC suspended it or was shut down (#2796). We learned of it from a volunteer, although the output of the tasks had said so all along. The wrapper patch (`boinc/scripts/patch-wrapper-suspend.py`) stops the work another way when the pause fails. This check finds a repeat.
+
+Once a day `feed_collect.py wrapper-stops` reads the output of the tasks the server has received since the last scan, in groups of 200, and changes nothing in the database. It writes `wrapper-stops.json` on the BOINC host with counts for each app version, and the fault it found, if any, with the ids of the computers. There are three faults, and the first one found is reported:
+
+| Reason | What the output says |
+| --- | --- |
+| `container_not_stopped` | One task or more where the wrapper failed to stop the container at least 5 times in a row for a suspend (about 20 seconds), or 10 times for an exit (about 10 seconds). Fewer are counted as `brief` and are no fault. |
+| `container_not_removed` | One task or more where the container could not be removed after at least 5 tries. |
+| `pause_failure_unhandled` | A version that should have the patch, where a pause failed and nothing says how the work was stopped instead, in at least 5 tasks and at least 1% of the version's tasks. The version was probably built without the patch. A few such tasks are normal, because a pause also fails when the task has just finished. |
+
+`WRAPPER_FIXED_FROM` in `feed_collect.py` has the first version of each app with the patch. Failed pauses in older versions are counted and are no fault. An app that isn't in the list counts as patched.
+
+A scan starts where the last one ended, and at most 7 days back. It leaves out the newest 5 minutes. A scan that fails logs a fixed reason and leaves the last file as it was, so the next scan covers the same tasks.
+
+A few cases don't show. A wrapper that was killed writes nothing more, a task that is never returned has no output on the server, and BOINC keeps only part of a very long output.
+
+With `--wrapper-stops FILE`, the server source adds `wrapper_stops`: the outcome, the end of the time the scan covered, how many tasks and computers, and the app versions. No host id leaves the host. With `"wrapper_stops": true` in the evaluator config it becomes a check:
+
+- It is healthy when the last scan found no fault.
+- It fires at once on a fault and keeps firing until a later scan finds none. Look at the file on the BOINC host for the computers.
+- It fires with `scan_missing` when there is no file, and with `scan_stale` when the last scan ended more than 50 hours ago (`WRAPPER_STOPS_MAX_AGE_S` in `feed_status.py`), which is two missed runs.
+- It is unknown with `scan_invalid`, `scan_unreadable` or `not_reported` (a server source without the flag), which `collection` counts, and waits on `source:server` with the server source down.
+
+To turn it on, in this order:
+
+1. Deploy a dashboard that accepts the check (`OPTIONAL_CHECKS` in `crates/usnm-ocr-dash/src/feed.rs`).
+2. Update the feed monitor's scripts on the server source's host and on the evaluator's host.
+3. On the server source's host, install `boinc/scripts/onprem/usnm-boinc-wrapper-stops.{service,timer}` and create `/etc/usnm-boinc/wrapper-stops.env` with the server source's own project and container: `SCAN_ARGS="--project [host-project-path] --container usnm-boinc-server --container-project /project/usnmocr"`. Start the service once, read `/var/lib/usnm-boinc-feed-source/wrapper-stops.json`, then enable the timer.
+4. Add `--wrapper-stops /var/lib/usnm-boinc-feed-source/wrapper-stops.json` to the server source's `SOURCE_ARGS` and check that `server.json` has `wrapper_stops` with status `ok`.
+5. Set `"wrapper_stops": true` in the evaluator config. That resets the durations once.
+
 ### Outputs
 
 `feed-health.prom` has one-hot `boinc_feed_check{check,state}` gauges (`healthy`, `pending`, `firing`, `unknown`), their durations and `boinc_feed_observed_at_seconds`. The dashboard reads `feed-health.json` through `USNM_OCRDASH_FEED_HEALTH`, shows the checks under **BOINC feed / stale data**, includes them in `/api/view.json`, and treats evidence older than 180 s as unknown.

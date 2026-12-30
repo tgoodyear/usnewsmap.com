@@ -66,6 +66,24 @@ ROOT_DISK_STATUSES = ("ok", "unknown")
 # The evaluator's "server_root_disk_min_free_gb" setting: the check fires under this much free.
 # 50 GB is the floor the Qwen feed already holds shipments at (qwen_feed.py --min-free-gb).
 ROOT_DISK_MIN_FREE_GB = 50
+# Tasks whose container docker_wrapper couldn't stop (#2796), from the daily `wrapper-stops` scan of
+# the task output. The first version of each app built with patch-wrapper-suspend.py: in an older
+# one a failed pause is the known bug, counted and never a fault. An app that isn't listed counts
+# as having the patch, so a new one is watched from its first version.
+WRAPPER_FIXED_FROM = {"usnm_ocr": 114, "usnm_gold": 110, "usnm_ndlocr": 102, "usnm_surya": 107,
+                      "usnm_iris": 103, "usnm_qwen_train": 101}
+# With the patch a failed pause is followed by a line that says how the work was stopped instead.
+# One without is normal when the task finished just then. As many as this in one version mean that
+# it was built without the patch, whose absence showed in a quarter of the results of 1.06.
+WRAPPER_UNHANDLED_MIN, WRAPPER_UNHANDLED_SHARE = 5, 0.01
+WRAPPER_STOPS_REASONS = ("container_not_stopped", "container_not_removed", "pause_failure_unhandled")
+WRAPPER_STOPS_STATUSES = ("ok", "fault", "unknown")
+# What a scan reads when no earlier one says where to start, and at most (after days without a scan).
+WRAPPER_STOPS_WINDOW_S, WRAPPER_STOPS_MAX_WINDOW_S = 86400, 7 * 86400
+# A result is stamped a moment before its transaction ends, so the newest few minutes wait for the next scan.
+WRAPPER_STOPS_SETTLE_S = 300
+WRAPPER_STOPS_TIMEOUT = 1500
+WRAPPER_VERSION = re.compile(r"[a-z0-9_]{1,60} [0-9]{1,6}")
 GUARD_UNAVAILABLE = {"status": "unknown", "reason": "guard_unavailable", "app_ids": []}
 # The plan policy against the newest native cohort journal (#1715): native-qwen-cohort.php writes a
 # record to <project>/ops-issue-559/native-cohort before each policy change, with the classes the
@@ -722,6 +740,8 @@ def valid(document, now, kind):
                 raise ValueError("invalid root disk")
             if disk["status"] == "ok" and not 0 <= natural(disk["free_bytes"]) <= natural(disk["total_bytes"]):
                 raise ValueError("root disk free space over its size")
+        if "wrapper_stops" in document:
+            validate_wrapper_stops(document["wrapper_stops"], now)
         if "general_admission" in document:
             record = document["general_admission"]
             if (not isinstance(record, dict) or set(record) != {"status", "reason", "plan_classes"}
@@ -989,14 +1009,96 @@ def general_admission(project, plans):
     return {"status": "match", "reason": "policy_matches_journal", "plan_classes": []}
 
 
+WRAPPER_STOPS_PHP = r"""
+// Reads the output of the tasks received from $argv[1] up to $argv[2] and prints one JSON object:
+// counts for each app, version and host. A failure is one fixed code, as in PHP above.
+function stops_fail($code) {
+    echo "\n", json_encode(['feed_failure' => $code]), "\n";
+    exit(3);
+}
+try {
+require_once 'boinc_db.inc';
+BoincDb::get_aux(1);
+$db = BoincDb::$instance;
+if (!$db || !$db->do_query('SET SESSION TRANSACTION READ ONLY')) stops_fail('database_unavailable');
+function read($sql) {
+    global $db;
+    $r = $db->do_query($sql);
+    if (!$r) {
+        $errno = method_exists($db, 'base_errno') ? intval($db->base_errno()) : 0;
+        stops_fail($errno === 3024 ? 'database_query_timeout' : 'database_query_failed');
+    }
+    while ($row = $r->fetch_assoc()) yield $row;
+}
+$since = intval($argv[1]);
+$until = intval($argv[2]);
+$ids = [];
+foreach (read("SELECT /*+ MAX_EXECUTION_TIME(60000) */ id FROM result
+    WHERE received_time >= $since AND received_time < $until ORDER BY id LIMIT 1000001") as $row)
+    $ids[] = intval($row['id']);
+if (count($ids) > 1000000) stops_fail('database_row_limit');
+$counts = [];
+// The output is up to 64 KB a task, so it is read in small groups by key, with a rest between them.
+foreach (array_chunk($ids, 200) as $i => $chunk) {
+    if ($i) usleep(50000);
+    $list = implode(',', $chunk);
+    foreach (read("SELECT /*+ MAX_EXECUTION_TIME(60000) */ a.name AS app,r.app_version_num,r.hostid,r.stderr_out
+            FROM result r JOIN app a ON a.id=r.appid WHERE r.id IN ($list)") as $row) {
+        $text = (string)$row['stderr_out'];
+        $key = $row['app'].' '.intval($row['app_version_num']).' '.intval($row['hostid']);
+        if (!isset($counts[$key])) {
+            $counts[$key] = ['app' => $row['app'], 'version' => intval($row['app_version_num']),
+                'host' => intval($row['hostid']), 'results' => 0, 'pause_failed' => 0, 'unhandled' => 0,
+                'brief' => 0, 'not_stopped' => 0, 'not_removed' => 0];
+        }
+        $c = &$counts[$key];
+        $c['results']++;
+        $failed = strrpos($text, 'pause command failed');
+        // "unpause command failed" is a failed resume.
+        while ($failed !== false && $failed >= 2 && substr($text, $failed - 2, 2) === 'un') {
+            $failed = $failed >= 3 ? strrpos(substr($text, 0, $failed - 2), 'pause command failed') : false;
+        }
+        // One line for each failed try: every 5 seconds for a suspend, and every second at first for an exit.
+        // A few are a moment when Podman didn't answer, and the next try worked.
+        $suspend = substr_count($text, "can't stop the container; trying again");
+        $exit = substr_count($text, "can't stop the container; not exiting yet");
+        if ($failed !== false) {
+            $c['pause_failed']++;
+            $after = substr($text, $failed);
+            if (!$suspend && !$exit && strpos($after, "stopped the container's processes instead") === false &&
+                strpos($after, 'killed the container; it will start again') === false) $c['unhandled']++;
+        }
+        if ($suspend >= 5 || $exit >= 10) $c['not_stopped']++;
+        elseif ($suspend || $exit) $c['brief']++;
+        if (substr_count($text, "can't remove the container; trying again") >= 5) $c['not_removed']++;
+        unset($c);
+    }
+}
+echo json_encode(['rows' => array_values($counts)]), "\n";
+} catch (Throwable $e) {
+    stops_fail('inventory_php_error');
+}
+"""
+
+
 def inventory(project, container=None, container_project="/project/usnmocr"):
     """The PHP database inventory, or SourceFailed with the stage that failed."""
-    command = ["php", "-r", PHP]
+    data = php(PHP, project, container, container_project, INVENTORY_TIMEOUT)
+    with stage("inventory_invalid"):
+        if not isinstance(data, dict) or not all(isinstance(data.get(key), list)
+                                                 for key in ("apps", "versions", "units", "preferences")):
+            raise ValueError("invalid inventory")
+    return data
+
+
+def php(code, project, container, container_project, timeout, *arguments):
+    """Run PHP in the project's html/inc and return the JSON it prints, or SourceFailed."""
+    command = ["php", "-r", code, *(("--", *arguments) if arguments else ())]
     if container:
         command = ["podman", "exec", "--workdir", container_project + "/html/inc", container, *command]
     try:
         output = run(command, cwd=None if container else project / "html/inc",
-                     exits=(0, PHP_FAILURE_EXIT), timeout=INVENTORY_TIMEOUT)
+                     exits=(0, PHP_FAILURE_EXIT), timeout=timeout)
     except TimeoutError:
         raise SourceFailed("inventory_timeout") from None
     except Exception:
@@ -1011,11 +1113,7 @@ def inventory(project, container=None, container_project="/project/usnmocr"):
         raise SourceFailed(report["feed_failure"] if report["feed_failure"] in PHP_FAILURES
                            else "inventory_php_error")
     with stage("inventory_invalid"):
-        data = json.loads(output)
-        if not isinstance(data, dict) or not all(isinstance(data.get(key), list)
-                                                 for key in ("apps", "versions", "units", "preferences")):
-            raise ValueError("invalid inventory")
-    return data
+        return json.loads(output)
 
 
 def handoff_r2_timer(timer):
@@ -1086,9 +1184,94 @@ def root_disk(path):
     return {"status": "ok", "reason": "measured", "free_bytes": free, "total_bytes": total}
 
 
+def wrapper_stops_scan(project, previous, container=None, container_project="/project/usnmocr"):
+    """The tasks received since the last scan whose output says that docker_wrapper couldn't stop the
+    container (#2796): counts by app and version, and the fault to report, if any. Read-only."""
+    now = int(time.time())
+    until, since = now - WRAPPER_STOPS_SETTLE_S, now - WRAPPER_STOPS_SETTLE_S - WRAPPER_STOPS_WINDOW_S
+    try:
+        last = json.loads(read_file(previous, 1024 * 1024))["until"]
+        if type(last) is int and last < until:
+            since = max(last, until - WRAPPER_STOPS_MAX_WINDOW_S)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    report = php(WRAPPER_STOPS_PHP, project, container, container_project, WRAPPER_STOPS_TIMEOUT,
+                 str(since), str(until))
+    with stage("inventory_invalid"):
+        versions, fault = wrapper_faults(report["rows"])
+    return {"since": since, "until": until, "versions": versions, "fault": fault}
+
+
+def wrapper_faults(rows):
+    """The scan's per-host counts by app and version, and the worst fault with its hosts."""
+    counted = ("results", "pause_failed", "unhandled", "brief", "not_stopped", "not_removed")
+    versions = {}
+    for row in rows:
+        total = versions.setdefault((row["app"], row["version"]), dict.fromkeys(counted, 0) | {"hosts": 0})
+        total["hosts"] += 1
+        for field in counted:
+            total[field] += natural(row[field])
+
+    def without_patch(key):
+        total = versions[key]
+        return (key[1] >= WRAPPER_FIXED_FROM.get(key[0], 0) and total["unhandled"] >= WRAPPER_UNHANDLED_MIN
+                and total["unhandled"] >= WRAPPER_UNHANDLED_SHARE * total["results"])
+
+    fault = None
+    for reason, field in zip(WRAPPER_STOPS_REASONS, ("not_stopped", "not_removed", "unhandled")):
+        found = [row for row in rows if row[field]
+                 and (field != "unhandled" or without_patch((row["app"], row["version"])))]
+        if found:
+            fault = {"reason": reason, "results": sum(row[field] for row in found),
+                     "hosts": sorted({row["host"] for row in found}),
+                     "versions": [f"{app} {version}" for app, version
+                                  in sorted({(row["app"], row["version"]) for row in found})]}
+            break
+    return [{"app": app, "version": version} | versions[app, version] for app, version in sorted(versions)], fault
+
+
+def wrapper_stops(path):
+    """The last scan's outcome for the server source: counts and versions, no host. Never fails the
+    server source: a file that can't be used is "unknown" with a fixed reason."""
+    unknown = {"status": "unknown", "until": None, "results": 0, "hosts": 0, "versions": []}
+    try:
+        scan = json.loads(read_file(path, 1024 * 1024))
+        if scan["source"] != "wrapper-stops" or not 0 < natural(scan["until"]) <= time.time():
+            raise ValueError("not a scan")
+        fault = scan["fault"]
+        record = ({"status": "ok", "reason": "no_fault", "until": scan["until"], "results": 0, "hosts": 0,
+                   "versions": []} if fault is None else
+                  {"status": "fault", "reason": fault["reason"], "until": scan["until"], "results": fault["results"],
+                   "hosts": len(fault["hosts"]), "versions": fault["versions"][:20]})
+        validate_wrapper_stops(record, time.time())
+        return record
+    except FileNotFoundError:
+        return unknown | {"reason": "scan_missing"}
+    except OSError:
+        return unknown | {"reason": "scan_unreadable"}
+    except (ValueError, KeyError, TypeError):
+        return unknown | {"reason": "scan_invalid"}
+
+
+def validate_wrapper_stops(record, now):
+    if (not isinstance(record, dict)
+            or set(record) != {"status", "reason", "until", "results", "hosts", "versions"}
+            or record["status"] not in WRAPPER_STOPS_STATUSES
+            or not isinstance(record["reason"], str) or not NAME.fullmatch(record["reason"])
+            or (record["status"] == "fault") != (record["reason"] in WRAPPER_STOPS_REASONS)
+            or (record["until"] is None) != (record["status"] == "unknown")
+            or not isinstance(record["versions"], list) or len(record["versions"]) > 20
+            or not all(isinstance(v, str) and WRAPPER_VERSION.fullmatch(v) for v in record["versions"])):
+        raise ValueError("invalid wrapper stops")
+    if (natural(record["results"]) > 0) != (record["status"] == "fault") or natural(record["hosts"]) > record["results"]:
+        raise ValueError("invalid wrapper stop counts")
+    if record["until"] is not None and natural(record["until"]) > now:
+        raise ValueError("wrapper stops from the future")
+
+
 def server(project, env_file, container=None, container_project="/project/usnmocr", feeder_guard=None,
            cohort_unit=None, cohort_timer=None, handoff_r2_status=None, handoff_r2_timer_unit=None,
-           admission_journal=False, root_disk_path=None):
+           admission_journal=False, root_disk_path=None, wrapper_stops_file=None):
     # PHP validates config in its own namespace; only inventory crosses the container boundary.
     # Each stage's failure is its own fixed code (SERVER_FAILURES), so a failing minute says where.
     with stage("policy_unreadable"):
@@ -1135,6 +1318,8 @@ def server(project, env_file, container=None, container_project="/project/usnmoc
         data["handoff_r2_copy"] = handoff_r2_copy(handoff_r2_status, handoff_r2_timer_unit)
     if root_disk_path:
         data["root_disk"] = root_disk(root_disk_path)
+    if wrapper_stops_file:
+        data["wrapper_stops"] = wrapper_stops(wrapper_stops_file)
     return data
 
 
@@ -2695,6 +2880,11 @@ def collect(config):
     min_free_gb = config.get("server_root_disk_min_free_gb", ROOT_DISK_MIN_FREE_GB)
     if type(min_free_gb) is not int or not 1 <= min_free_gb <= 1000000:
         raise ValueError("server_root_disk_min_free_gb must be a number of GB from 1 to 1000000")
+    # Opt-in (#2796): tasks whose container couldn't be stopped, from the server source's
+    # wrapper_stops record (--wrapper-stops). Set it only once the dashboard accepts the check.
+    stops_check = config.get("wrapper_stops", False)
+    if type(stops_check) is not bool:
+        raise ValueError("wrapper_stops must be true or false")
     interval = config.get("handoff_r2_interval_s", HANDOFF_R2_INTERVAL_S)
     if type(interval) is not int or not 60 <= interval <= 86400:
         raise ValueError("handoff_r2_interval_s must be a number of seconds from 60 to 86400")
@@ -2861,6 +3051,11 @@ def collect(config):
         facts["server_root_disk"] = documents.get("server", {}).get(
             "root_disk", {"status": "unknown", "reason": reason, "free_bytes": None, "total_bytes": None})
         facts["server_root_disk_limits"] = {"min_free_bytes": min_free_gb * 1024**3}
+    if stops_check:
+        reason = "not_reported" if "server" in documents else "server_unavailable"
+        facts["wrapper_stops"] = documents.get("server", {}).get(
+            "wrapper_stops", {"status": "unknown", "reason": reason, "until": None, "results": 0, "hosts": 0,
+                              "versions": []})
     if timer_check:
         # The timer's state comes with a tick or with the no-recent-tick envelope a stopped timer
         # leaves. Unsent counts every usnm_ocr result the server source lists as not yet sent.
@@ -2941,6 +3136,14 @@ def main(argv=None):
                    "%(default)s); a copy whose timer is not installed or not on is reported as off")
     p.add_argument("--root-disk", type=Path, help="A path on the server's root filesystem (such as /), "
                    "read-only (statvfs) and reported as root_disk for the optional server_root_disk check")
+    p.add_argument("--wrapper-stops", type=Path, help="The file the daily wrapper-stops scan leaves, read-only "
+                   "and reported as wrapper_stops for the optional check of that name (#2796)")
+    p = sub.add_parser("wrapper-stops", help="Daily: read the output of the tasks received since the last scan for "
+                       "containers that docker_wrapper couldn't stop (#2796). A scan that fails leaves the "
+                       "last one's file as it was")
+    p.add_argument("--project", type=Path, required=True)
+    p.add_argument("--container", help="Existing local BOINC container; the database reads run inside it")
+    p.add_argument("--container-project", default="/project/usnmocr")
     p = sub.add_parser("client")
     p.add_argument("--data-dir", type=Path, required=True)
     p.add_argument("--port", type=int, default=31416)
@@ -2981,11 +3184,23 @@ def main(argv=None):
     p.add_argument("--bucket", default="usnm-boinc-db-backup")
     p.add_argument("--drill-file", type=Path, default=Path("/var/lib/usnm-db-backup/last-drill.json"),
                    help="The record restore-drill.sh leaves here after each drill")
-    for p in sub.choices.values():
+    for name, p in sub.choices.items():
         p.add_argument("--output", type=Path, required=True)
-        p.add_argument("--push-url", help="Existing private OCR dashboard /api/feed-source/<name>")
+        if name != "wrapper-stops":
+            p.add_argument("--push-url", help="Existing private OCR dashboard /api/feed-source/<name>")
     args = parser.parse_args(argv)
     result = {"schema_version": 1, "source": args.source, "observed_at": int(time.time())}
+    if args.source == "wrapper-stops":
+        try:
+            result.update(wrapper_stops_scan(args.project, args.output, args.container, args.container_project))
+        except Exception as error:
+            reason = error.reason if isinstance(error, SourceFailed) else "scan_failed"
+            print(f"wrapper-stops: {reason}", file=sys.stderr)
+            return 1
+        atomic_json(args.output, result)
+        print(json.dumps({"event": "boinc_wrapper_stops"} | {key: result[key] for key in
+                         ("since", "until", "versions", "fault")}, separators=(",", ":")))
+        return 0
     try:
         if args.source == "server":
             result.update(server(args.project, args.window_env, args.container, args.container_project,
@@ -2993,7 +3208,8 @@ def main(argv=None):
                                  handoff_r2_status=args.handoff_r2_status,
                                  handoff_r2_timer_unit=args.handoff_r2_timer,
                                  admission_journal=args.admission_journal,
-                                 root_disk_path=args.root_disk))
+                                 root_disk_path=args.root_disk,
+                                 wrapper_stops_file=args.wrapper_stops))
         elif args.source == "client":
             session = args.output.with_name(args.output.stem + ".session.json")
             client_deadline = time.monotonic() + CLIENT_BUDGET_S

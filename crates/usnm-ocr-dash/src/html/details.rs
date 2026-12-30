@@ -268,6 +268,15 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
                 }
                 _ => check.reason.clone(),
             },
+            // Tasks whose container couldn't be stopped (#2796), or why that isn't known.
+            "wrapper_stops" => match (check.results, check.hosts, check.versions.as_ref()) {
+                (Some(results), Some(hosts), Some(versions)) => Some(format!(
+                    "{}: {results} tasks on {hosts} computers, {}",
+                    check.reason.as_deref().unwrap_or("fault"),
+                    versions.join(", ")
+                )),
+                _ => check.reason.clone(),
+            },
             "general_admission" => check.reason.as_ref().map(|reason| {
                 let classes = check.plan_classes.as_deref().unwrap_or_default();
                 if classes.is_empty() {
