@@ -1,0 +1,228 @@
+import { Bars, Columns, Figures } from "../charts";
+
+Many people ask why we don't just use AI to reread every historic newspaper. We do use it, and for some jobs it is the best tool we have. Pointing it at the whole collection is a different matter. This post covers where AI is useful, where it falls short, and how we plan to use it to improve OCR (optical character recognition, the software that turns scans into searchable text) at the scale of 23.8 million pages.
+
+By AI we mean two kinds of model that read text from a picture. Frontier models, such as Claude, are run by a company that charges for each use. Open models, such as Qwen3-VL and Xiaomi-OCR-0, can be downloaded and run on any suitable graphics card. Most of the text in our search comes from the Library of Congress's OCR, and most of our own rereading uses Tesseract, a free OCR program that runs on ordinary processors.
+
+## Where AI is useful
+
+AI models can often read worn print that ordinary OCR turns into nonsense. They use the words around a broken letter to work out what it must be.
+
+That same habit causes the first problem below.
+
+## Where it falls short
+
+### It can make up text
+
+When Tesseract cannot read a word, it usually leaves something that looks wrong, like "presidcnt" for "president". When an AI model cannot read a word, it is more likely to write a real one that was never printed. A reader has no reason to doubt it, and a search will find it.
+
+We tested this by blurring 300 blocks of newspaper text until they could hardly be read. Tesseract wrote three or more real words that were not there on 11% of them. Three Claude models did so on 17%, 29% and 47%. Two of those models also read much more of the blurred print correctly, so part of this is the price of trying harder. Blurring is an artificial test, too: it shows what a model does when it cannot read, not how often that happens on real pages.
+
+On print that could be read, the result went the other way. Across 82 test pages from European newspapers, the same three models wrote 12 to 17 wrong words per 1,000 that were real words, and so hard to spot. Tesseract wrote 36.
+
+<Bars
+  title="Blurred blocks that came back with three or more real words that were not printed"
+  format="percent"
+  digits={1}
+  data={[
+    { label: "Tesseract", value: 10.7 },
+    { label: "Claude Haiku 5.5", value: 16.9 },
+    { label: "Claude Haiku 5.5, read twice", value: 5.3, note: "agreed words only" },
+    { label: "Claude Opus 5.6", value: 28.5 },
+    { label: "Claude Sonnet 5.6", value: 47.0 },
+  ]}
+  sources={[
+    {
+      label: "Claude test report",
+      href: "https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md#made-up-text",
+    },
+    {
+      label: "about the data",
+      href: "https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/data-notes.md",
+    },
+  ]}
+>
+  300 blocks from French, Finnish, Swedish and German newspapers. Each figure is the average of the four languages and
+  leaves out blocks the model refused to read.
+</Bars>
+
+### It costs too much
+
+At the prices of 23 December 2026, one reading of the whole collection by the cheapest Claude model we tested comes to about $134,000. Having it read every page twice, the second time at a higher setting, and keeping only the words both readings agree on comes to about $328,000. That was the only Claude setup that passed all our tests for made-up text. The most expensive model we tested on all 82 pages, Claude Opus 5.6, comes to about $2.8 million. If a better model came out next year, we would have to pay again.
+
+<Bars
+  title="Estimated price for 23.8 million pages"
+  format="dollars"
+  data={[
+    { label: "Claude Haiku 5.5", value: 134000 },
+    { label: "Claude Haiku 5.5, read twice", value: 328000 },
+    { label: "Claude Sonnet 5.6", value: 1475000 },
+    { label: "Claude Opus 5.6", value: 2761000 },
+  ]}
+  sources={[
+    {
+      label: "Claude test report",
+      href: "https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md#what-it-cost",
+    },
+    {
+      label: "about the data",
+      href: "https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/data-notes.md",
+    },
+  ]}
+>
+  Worked out from what 82 test pages cost at the discounted batch prices of 23 December 2026. All were from European
+  newspapers and most were clean scans, so this is a rough guide. Haiku was sent one block of text at a time, and the
+  cost of finding the blocks is not included. Sonnet and Opus were sent the whole page.
+</Bars>
+
+Open models have no fee per page, but they need graphics cards, and the time depends on how they are run. We rented one card (an RTX 3090) for $0.20 an hour and ran Xiaomi-OCR-0 on it. Reading one piece of a page at a time, it took about 23 seconds a page. Sending many pieces at once was nearly ten times as fast: <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#full-pages-many-crops-at-once-29-december-2026" target="_blank" rel="noreferrer">it read 200 full English pages in about eight minutes</a>, or 1,500 pages an hour. At that rate, one card would take almost two years to read the whole collection, and renting it would cost about $3,200.
+
+So price does not rule out an open model the way it does the frontier models. But that figure covers only the reading. The pages had already been cut into about 49 pieces each, and finding those pieces on 23.8 million pages is a job of its own. The test also measured speed, not accuracy. On 612 pieces of newspaper that people had typed out, Xiaomi-OCR-0 got 4% of the characters wrong and Tesseract 9%. In a later test on new pages, it did clearly worse than Tesseract on two sets of German newspapers. We have not checked it on enough American newspaper pages to trust it with the whole collection.
+
+### It does not give the same answer twice
+
+We had one Claude model read the same 1,009 pieces of newspaper two times. Only 591 of those pieces came out identical both times. The overall error rate hardly moved, but the text did. Open models can vary too: Xiaomi-OCR-0 on two different graphics cards gave identical text for 566 of 612 pieces. Both counts are in our reports, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md#refusals-and-repeatability" target="_blank" rel="noreferrer">for Claude</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#validation-across-cards" target="_blank" rel="noreferrer">for Xiaomi-OCR-0</a>.
+
+Tesseract is more repeatable. We had it read 900 pieces twice with the same copy of the program on the same computer, and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-tesseract-repeat/report.md" target="_blank" rel="noreferrer">all 900 results were identical</a>. That can change with the setup. A different type of processor can cause small differences: on 33 pages the text matched, but the program's confidence in a word changed slightly on two of them. A different build of the program can change much more: our Windows and Linux builds disagreed on 0.8% to 8% of the characters on ten of 12 pages, and on far more on the other two, which both read badly. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-tesseract-repeat/report.md#what-it-doesnt-show" target="_blank" rel="noreferrer">The same report</a> sums up those comparisons.
+
+The practical difference is that we can keep the exact Tesseract program and model, run them again later on the same setup and expect the same text. A company can change or retire a frontier model, and then nobody can repeat the reading. For a historical record, we want to be able to say how each word got there.
+
+### Old typefaces and other languages are uneven
+
+Good results in one language or typeface say little about another. On 104 pages from Yiddish books, Qwen3-VL got 30% of the characters wrong, reading lines that had already been cut out. Tesseract's standard Yiddish model got 14% wrong on the same lines and 9% on whole pages. We have no typed-out Yiddish newspapers to test against, so we do not know how any of these readers does on those.
+
+<Bars
+  title="Characters read wrong in Yiddish books"
+  format="percent"
+  digits={1}
+  data={[
+    { label: "Tesseract, trained further by us", value: 4.03 },
+    { label: "Tesseract, standard Yiddish model", value: 8.72 },
+    { label: "Qwen3-VL", value: 30.15 },
+  ]}
+  sources={[
+    {
+      label: "Qwen3-VL and standard Tesseract",
+      href: "https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#book-accuracy",
+    },
+    {
+      label: "our trained model",
+      href: "https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#book-accuracy-1",
+    },
+  ]}
+>
+  104 pages. Tesseract read whole pages, and Qwen3-VL read lines already cut out. Our training used other pages from the
+  same 60 books, so it may do less well on a book it has not seen. The best reader in this test was Jochre 3, a Yiddish
+  OCR program, with 1.5% wrong. Its training was not independent of these books either.
+</Bars>
+
+## How AI can improve OCR at scale
+
+One of our research goals is to improve the OCR models that anyone can download and run on their own computer. Libraries, researchers and volunteers could then turn old newspapers into searchable text without paying a company for every page. Four ideas guide the work:
+
+- **Train small, cheap readers.** Tesseract can be trained on text that people have typed out, one language or typeface at a time. The next section has our results so far.
+- **Save the expensive models for the worst pages.** Many pages already have usable text. We can estimate which ones look damaged and spend graphics card time there first.
+- **Read twice and compare.** When we kept only the words that two Claude readings agreed on, made-up text on the blurred blocks fell from 17% to 5%. On print that could be read, it left about as many hard-to-spot wrong words as a single reading did. It costs about two and a half times as much.
+- **Let people decide.** Volunteers at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> look at the scan and pick between two unlabeled readings. Their answers show whether a new reader is better on real pages.
+
+### A small reader for each language
+
+Tesseract has a separate model for each language, and some for a particular typeface, so a Polish page and an Italian page are read by different models. Each one is small enough to run on an ordinary processor, including those of <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">our volunteers</a>.
+
+Most of the models we use were made by others, and we run them as they are. We have trained three of them further:
+
+- **German Fraktur**, the old blackletter type. Training cut the errors from 10.2% of characters to 4.6% on 115 pages it had not seen. Those pages were printed in Germany, so we are still checking how it does on German newspapers from the United States. It is not used in search yet.
+- **Yiddish.** Training cut the errors in the book test above from 8.7% to 4.0%. We haven't been able to test it on newspapers, and it is not used in search.
+- **Cherokee**, for the lettering of the Cherokee Phoenix, first printed in 1828. It made fewer errors than the standard model in our tests, but we have only 70 lines checked by hand, too few to give a firm figure. Our search now uses its readings of 190 pages, which were added after the report was written. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-cherokee/report.md" target="_blank" rel="noreferrer">The Cherokee report</a> has the details.
+
+<Bars
+  title="Characters read wrong in German Fraktur newspapers, before and after training"
+  format="percent"
+  digits={1}
+  data={[
+    { label: "Tesseract, standard Fraktur model", value: 10.21 },
+    { label: "Tesseract, trained further by us", value: 4.62 },
+  ]}
+  sources={[
+    {
+      label: "German training report",
+      href: "https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-fraktur-training/report.md#result",
+    },
+    {
+      label: "full data",
+      href: "https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-fraktur-training/report.md#data",
+    },
+  ]}
+>
+  115 pages from 18 newspapers. The lines were already cut out, so mistakes in finding them are not counted. On the 21
+  pages whose reference text was finished, the figures were 15.0% and 9.0%.
+</Bars>
+
+The <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-yidj2-20261105" target="_blank" rel="noreferrer">Yiddish</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-chr-phoenix-20261109" target="_blank" rel="noreferrer">Cherokee</a> models are free to download. The Yiddish one is for non-commercial use, because of the license on the text it was trained on. We haven't released the German one yet.
+
+We can't use Claude's readings to train these models. <a href="https://www.anthropic.com/legal/aup" target="_blank" rel="noreferrer">Anthropic's usage policy</a> forbids using its models' output to train an AI model without its permission, and we don't have that permission. We use Claude's readings only to test and compare, and our training text comes from other sources.
+
+## Sharing the work with volunteers
+
+A small reader that needs no graphics card can run on ordinary computers, so we don't have to do all the reading ourselves. We hand it out through <a href="https://boinc.berkeley.edu/" target="_blank" rel="noreferrer">BOINC</a>, the free software behind many volunteer science projects. Computers with Podman or Docker installed, nearly all running Linux, download a batch of scans (often ten pages), read them with Tesseract and send back the text. Others do shorter jobs that estimate how good a page's scan and text are. A few tasks run open AI models, mostly on volunteers' graphics cards, to help us measure how well they read.
+
+From 23 December to the evening of 29 December 2026:
+
+<Figures
+  items={[
+    { label: "Pages read", value: "433,000" },
+    { label: "Read on volunteers' computers", value: "83%" },
+    { label: "Volunteers' computers, all tasks", value: "144" },
+    { label: "Volunteers' accounts, all tasks", value: "43" },
+  ]}
+/>
+
+Of the 144 computers, 52 read at least one page. The rest did other tasks, such as estimating page quality. The week before, only 10 volunteers' computers returned accepted work of any kind.
+
+<Columns
+  title="Pages read through BOINC each day, December 2026"
+  data={[
+    { label: "23", value: 39551 },
+    { label: "24", value: 11504 },
+    { label: "25", value: 32792 },
+    { label: "26", value: 47276 },
+    { label: "27", value: 49029 },
+    { label: "28", value: 115411 },
+    { label: "29", value: 137925 },
+  ]}
+>
+  Days are in UTC, and 29 December runs only to 19:34. The counts are pages in finished Tesseract tasks, on volunteers'
+  computers and our own. A page sent out twice counts twice. About 1,000 pages read by a version that needs no Podman or
+  Docker are left out. The numbers of computers and accounts cover every kind of task. Source: the project database, 29
+  December.
+</Columns>
+
+Paying a provider by the page doesn't scale the same way. A provider could handle this many pages, but the bill grows with every one, and rereading them with a better model means paying again. Those 433,000 pages would have cost about $2,400 with the cheapest Claude setup above, or about $6,000 with the one that passed our tests for made-up text. When another volunteer joins, we can read more pages, as long as we have tasks ready, and pay no extra fee per page. At that week's pace, going through 23.8 million pages once would take about a year.
+
+It isn't free, and it isn't a like-for-like swap. Volunteers pay for the electricity, we still run the server and store the scans, and Tesseract made more mistakes than the Claude models in most of our tests. A page that has been read again is not always better, either: new text has to pass our checks before a search uses it. But when we train a better small reader, the same computers can run it.
+
+### How to join
+
+Create an account at <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">boinc.usnewsmap.com</a>, install BOINC and add the project in its BOINC Manager program. There are steps for <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/windows.md" target="_blank" rel="noreferrer">Windows</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/macos.md" target="_blank" rel="noreferrer">macOS</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/linux.md" target="_blank" rel="noreferrer">Linux</a>. You don't need a graphics card. Nearly all page-reading tasks need Podman or Docker, and the <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/README.md" target="_blank" rel="noreferrer">volunteer guide</a> explains the setup. Without it, you will mostly get tasks that estimate page quality. In the week counted above, all the volunteers' computers that read pages ran Linux or macOS, and none ran Windows. BOINC lets you choose how much of your computer it may use, and when. We sometimes run short of tasks, so a new computer may have to wait for work.
+
+If you would rather read than lend a computer, the word checks at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> need no account or software.
+
+## Try your favorite model
+
+You can see how your own favorite AI model reads old newspapers at <a href="https://bench.usnewsmap.com/" target="_blank" rel="noreferrer">bench.usnewsmap.com</a>. We cut 10,415 pictures from American newspaper pages in 24 languages. Sign in with a GitHub account that is at least 30 days old, download a short Python script and point it at a model, either one you pay for or one running on your own computer. You choose how many pictures it reads.
+
+After 100 pages, the site shows how often your model's text agrees with Tesseract's and Claude's. Agreement is not accuracy, because two readers can make the same mistake. Where volunteers have settled a word from the print, the site can also show how often your model got it right.
+
+If you use a paid model, you pay its provider. You can set a spending limit, and your key for that service stays on your computer. New accounts can test up to three models and send 3,000 readings, and their results are marked unconfirmed until we approve the account.
+
+## What we don't know yet
+
+We do not yet have a large enough test to say how our own readings, the Library's text and AI models compare across American newspapers.
+
+Most of the test figures above come from our <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-12-frontier-readers/report.md" target="_blank" rel="noreferrer">Claude tests</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md" target="_blank" rel="noreferrer">graphics card studies</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-fraktur-training/report.md" target="_blank" rel="noreferrer">German training test</a>. The volunteer figures come from the project database. A Claude-based coding assistant ran the tests. For the Claude tests and the German training test, we wrote down how we would judge the results before looking at them. We did not do that for the Yiddish tests or for the 900 pieces that Tesseract read twice.
+
+## So why don't we just use AI?
+
+We do use it for some jobs, and plan to save it for the pages that are hardest to read. Reading the whole collection with the frontier models costs too much. An open model can cost far less, but we haven't shown that any of them reads American newspapers well enough. AI models can also write a believable word that was never printed, so their text needs checking.
+
+Small OCR models, run by us and our volunteers, will do most of the reading. We'll keep training them, and when one does better and its license allows, we want to release it so anyone can download and use it.

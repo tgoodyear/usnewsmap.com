@@ -6,7 +6,7 @@
 - a word-initial Ꮎ is printed as a block G;
 - 16 letters are Latin small capitals.
 
-LoC's OCR misreads these letters by the hundred. On the frozen Cherokee test set the model misreads them far less often than LoC and has a lower error rate overall. **It isn't deployed yet**: the next step is a BOINC re-OCR of the pre-1835 Cherokee pages.
+LoC's OCR misreads these letters by the hundred. On the frozen Cherokee test set the model misreads them far less often than LoC and has a lower error rate overall. BOINC line jobs used it to re-read the Cherokee lines of 190 pages, and search has used those readings since the index published on 22 November 2026. It reads only cut lines, not whole pages.
 
 | File              | What it is                                                                         |
 | ----------------- | ---------------------------------------------------------------------------------- |
