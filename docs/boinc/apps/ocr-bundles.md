@@ -829,6 +829,10 @@ maintainer's approval and runs through the session that owns production. Steps i
    binds the new worker in `gold-engine-platforms.json`. A gold release refuses without the
    binding. An image without this change has no `ocr_app_versions` in its inventory (the
    controller only warns) and no `app-version-hold.php` (copy it in with `podman cp`).
+   The commit must also list the new worker in `boinc/project/served-ocr-workers.json`. That list
+   is built into the image, and with `USNM_REFUSE_UNTESTED_KINDS=1` the server refuses every job
+   of a worker that isn't in it ([job-gate.md](../server/job-gate.md)). Open the pairings of this
+   build for the new worker before step 5.
 3. **Rotation window.** On the feed monitor host, defer the alerts that a rotation trips:
 
    ```sh
