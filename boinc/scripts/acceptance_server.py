@@ -308,9 +308,10 @@ RETRY_PLAN_CLASSES = ('docker', 'docker_lines')
 
 
 def verify_retry_worker(project, version_num, engine, plan_class='docker'):
-    """A retry's pinned usnm_ocr version: one active version_num in `plan_class` (`docker`, or
+    """A retry's pinned usnm_ocr version: an active `version_num` in `plan_class` (`docker`, or
     `docker_lines` for a line job, #1621), whose active rows (one per platform) all name the same
-    signed worker, and that worker is `engine`."""
+    signed worker, and that worker is `engine`. Other active version numbers don't matter: the
+    workunit is pinned to this one, and a release keeps the earlier versions active."""
     if plan_class not in RETRY_PLAN_CLASSES:
         raise ValueError('retry plan class must be docker or docker_lines')
     db = db_connect(project)
@@ -323,9 +324,9 @@ def verify_retry_worker(project, version_num, engine, plan_class='docker'):
         # sharing it would be an unchecked worker.
         if any(row['version_num'] == version_num and row['plan_class'] != plan_class for row in rows):
             raise ValueError('retry requires one unambiguous active usnm_ocr container version')
-        rows = [row for row in rows if row['plan_class'] == plan_class]
-        if (not rows or {row['version_num'] for row in rows} != {version_num}
-                or len({row['platform'] for row in rows}) != len(rows)):
+        rows = [row for row in rows
+                if row['plan_class'] == plan_class and row['version_num'] == version_num]
+        if (not rows or len({row['platform'] for row in rows}) != len(rows)):
             raise ValueError('retry requires one unambiguous active usnm_ocr container version')
         workers = set()
         for row in rows:
