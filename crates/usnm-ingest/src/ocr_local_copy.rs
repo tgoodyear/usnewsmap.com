@@ -19,6 +19,10 @@
 //! read-only. A copy that differs is reported and left for an operator. The one exception is the
 //! tool's own stale `.partial`.
 //!
+//! A copy's modification time is the time the lake created the object. A revocation with a start
+//! time is compared with it when the site reads this dataset, so the time of copying would hide
+//! older readings too.
+//!
 //! A copy counts once its directory entry is durable. Each run syncs the directories on an
 //! object's path before accepting it, so a run that died or failed between linking a copy and
 //! syncing its directory is finished by the next one. A sync that fails leaves the object
@@ -344,8 +348,11 @@ async fn fetch_into(
     }
     ensure!(n == info.size, "read {n} of the {} bytes listed", info.size);
     file.flush().await?;
-    file.sync_all().await?;
-    drop(file);
+    let file = file.into_std().await;
+    if let Some(created) = info.created {
+        file.set_modified(created)?;
+    }
+    tokio::task::spawn_blocking(move || file.sync_all()).await??;
     let received = md5_of(&hash.finalize());
     if let Some(expected) = &info.content_md5 {
         ensure!(
