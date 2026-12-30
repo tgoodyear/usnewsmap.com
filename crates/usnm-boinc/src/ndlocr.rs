@@ -400,11 +400,8 @@ pub async fn work(dir: &Path) -> anyhow::Result<()> {
     )?;
     atomic(&dir.join("fraction_done"), b"1.0\n")?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for name in OUTPUTS.into_iter().chain(["fraction_done"]) {
-            crate::set_mode(&dir.join(name), std::fs::Permissions::from_mode(0o644))?;
-        }
+    for name in OUTPUTS.into_iter().chain(["fraction_done"]) {
+        crate::slot_readable(&std::fs::File::open(dir.join(name))?)?;
     }
     Ok(())
 }

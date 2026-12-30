@@ -293,17 +293,9 @@ fn check_headroom(
 /// Asks the client to end this run of the task and start it again in `secs` seconds.
 fn temporary_exit(work: &Path, secs: u32, reason: &str) -> anyhow::Result<()> {
     // Readable by the host client, which may run as another user than the container.
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        Some(fs::Permissions::from_mode(0o644))
-    };
-    #[cfg(not(unix))]
-    let mode = None;
-    crate::atomic_with_permissions(
+    crate::atomic_in_slot(
         &work.join(TEMPORARY_EXIT_FILE),
         format!("{secs}\n{reason}\n").as_bytes(),
-        mode,
     )
     .context("writing the temporary exit")
 }

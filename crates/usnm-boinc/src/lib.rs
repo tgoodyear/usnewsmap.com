@@ -192,44 +192,62 @@ pub(crate) fn public_dirs(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sets a file's mode, or keeps the one it has if the system refuses the change and the file
-/// already grants everything asked for. In a container under WSL the slot is a Windows folder
-/// whose files show a fixed owner and mode 0777, so a container without `CAP_FOWNER` may not
-/// change them, and has no need to.
-pub(crate) fn set_mode(path: &Path, wanted: std::fs::Permissions) -> std::io::Result<()> {
-    #[cfg(unix)]
-    let ask = std::os::unix::fs::PermissionsExt::mode(&wanted) & 0o7777;
-    let set = std::fs::set_permissions(path, wanted);
-    #[cfg(unix)]
-    let set = accept_refusal(path, ask, set);
-    set
+/// Makes a worker's file in its BOINC slot readable by the host client (0644), or keeps the mode
+/// it has if the system refuses the change and the file already grants that. In a container under
+/// WSL the slot is a Windows folder whose files show a fixed owner and mode 0777, so a container
+/// without `CAP_FOWNER` may not change them, and has no need to. Files the server publishes must
+/// get exactly their mode: use [`atomic_with_permissions`] for those.
+#[cfg(unix)]
+pub(crate) fn slot_readable(file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let set = file.set_permissions(std::fs::Permissions::from_mode(0o644));
+    accept_refusal(file, set)
 }
 
-/// Turns a refused mode change into success if the file at `path` already allows all that mode
-/// `ask` does. Any other result is returned as it is.
+/// Turns a refused change to 0644 into success if the file already grants all of it. Any other
+/// result is returned as it is.
 #[cfg(unix)]
-fn accept_refusal(path: &Path, ask: u32, set: std::io::Result<()>) -> std::io::Result<()> {
-    if matches!(&set, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
-        let has = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path)?.permissions());
-        if has & ask == ask {
-            return Ok(());
-        }
+fn accept_refusal(file: &File, set: std::io::Result<()>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if matches!(&set, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        && file.metadata()?.permissions().mode() & 0o644 == 0o644
+    {
+        return Ok(());
     }
     set
 }
 
+/// Writes a worker's file in its BOINC slot, readable by the host client (see [`slot_readable`])
+/// from the moment it appears.
+pub(crate) fn atomic_in_slot(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    return atomic_prepared(path, bytes, slot_readable);
+    #[cfg(not(unix))]
+    atomic(path, bytes)
+}
+
+/// Writes a file that has exactly `permissions` from the moment it appears.
 pub(crate) fn atomic_with_permissions(
     path: &Path,
     bytes: &[u8],
     permissions: Option<std::fs::Permissions>,
 ) -> anyhow::Result<()> {
+    atomic_prepared(path, bytes, |f| {
+        permissions.map_or(Ok(()), |p| f.set_permissions(p))
+    })
+}
+
+/// Writes a temporary file, applies `prepare` to it, then gives it its final name.
+fn atomic_prepared(
+    path: &Path,
+    bytes: &[u8],
+    prepare: impl FnOnce(&File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
     let parent = path.parent().context("no parent directory")?;
     std::fs::create_dir_all(parent)?;
     let mut f = tempfile::NamedTempFile::new_in(parent)?;
     f.write_all(bytes)?;
-    if let Some(permissions) = permissions {
-        set_mode(f.path(), permissions)?;
-    }
+    prepare(f.as_file())?;
     f.as_file().sync_all()?;
     f.persist(path).map_err(|e| e.error)?;
     // Windows can't open a directory as a file, so its entry isn't synced there.
@@ -3755,21 +3773,18 @@ mod scan_group_tests {
 }
 
 #[cfg(all(test, unix))]
-mod set_mode_tests {
-    use super::{accept_refusal, set_mode};
+mod slot_mode_tests {
+    use super::{accept_refusal, atomic_in_slot};
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::PermissionsExt as _;
 
-    fn mode(bits: u32) -> std::fs::Permissions {
-        std::fs::Permissions::from_mode(bits)
-    }
-
     #[test]
     fn a_refused_change_passes_only_if_the_file_already_grants_it() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = tempfile::tempfile().unwrap();
         let after = |has: u32, refusal: ErrorKind| {
-            std::fs::set_permissions(file.path(), mode(has)).unwrap();
-            accept_refusal(file.path(), 0o644, Err(Error::from(refusal)))
+            file.set_permissions(std::fs::Permissions::from_mode(has))
+                .unwrap();
+            accept_refusal(&file, Err(Error::from(refusal)))
         };
         // 0777 is what a Windows folder shows under WSL.
         after(0o777, ErrorKind::PermissionDenied).unwrap();
@@ -3784,12 +3799,12 @@ mod set_mode_tests {
     }
 
     #[test]
-    fn an_own_file_gets_exactly_the_mode() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        set_mode(file.path(), mode(0o644)).unwrap();
-        let has = file.path().metadata().unwrap().permissions().mode();
+    fn a_slot_file_is_readable_by_the_client() {
+        let slot = tempfile::tempdir().unwrap();
+        let path = slot.path().join("fraction_done");
+        atomic_in_slot(&path, b"0.5\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"0.5\n");
+        let has = path.metadata().unwrap().permissions().mode();
         assert_eq!(has & 0o7777, 0o644);
-        let missing = file.path().with_extension("gone");
-        assert!(set_mode(&missing, mode(0o644)).is_err());
     }
 }

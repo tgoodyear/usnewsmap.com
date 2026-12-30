@@ -197,7 +197,8 @@ impl Ndlocr {
             .into());
         };
         let source = dir.path().join(format!("page.{ext}"));
-        std::fs::copy(image, &source)?;
+        // Not `fs::copy`: it also sets the mode, which a Windows folder under WSL refuses.
+        std::io::copy(&mut File::open(image)?, &mut File::create_new(&source)?)?;
         let output = dir.path().join("output");
         std::fs::create_dir(&output)?;
         let log = OpenOptions::new()
