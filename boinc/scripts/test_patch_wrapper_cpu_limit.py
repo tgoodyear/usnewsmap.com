@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -72,7 +73,7 @@ int start() {
 '''
 
 # What the wrapper has around those parts. The stand-in prints each command it gets, and a start
-# fails with $REFUSAL: always, or only for a container with a CPU limit. As in BOINC's library, a
+# fails with $REFUSAL: always, or only for a container with a limit ($LIMITS: what counts as one). As in BOINC's library, a
 # failed command returns its output but doesn't print it. On Windows it returns 0 ($WINDOWS).
 HARNESS = r'''
 #include <cstdio>
@@ -101,7 +102,11 @@ static struct {
         if (c.find("create") == 0) {
             if (exists) error = "Error: the name is in use";
             exists = true;
-            limited = c.find("--cpus") != string::npos;
+            limited = false;
+            for (const char* p = getenv("LIMITS") ? getenv("LIMITS") : "--cpus"; p; p = strchr(p, ' ')) {
+                p += *p == ' ';
+                limited |= c.find(string(p, strcspn(p, " "))) != string::npos;
+            }
         } else if (c.find("container rm") == 0) {
             exists = false;
         } else if (c.find("start") == 0 && getenv("REFUSAL") && (limited || getenv("ALWAYS"))) {
@@ -122,6 +127,14 @@ int main(int, char** argv) {
 '''
 REFUSAL = ("Error: OCI runtime error: unable to start container \"5abc\": "
            "the requested cgroup controller `cpu` is not available")
+# runc's words for that, from Podman 4.9.3 in a user session without the cpu controller.
+RUNC_CPU_REFUSAL = ("Error: unable to start container \"5abc\": runc: runc create failed: unable to start container process: "
+                    "error during container init: error setting cgroup config for procHooks process: openat2 "
+                    "/sys/fs/cgroup/user.slice/libpod-5abc.scope/cpu.max: no such file or directory: OCI runtime error")
+# From a volunteer's computer, and from Podman 4.9.3 with runc 1.3.4 in a service.
+RUNC_REFUSAL = ("Error: unable to start container \"5abc\": runc: runc create failed: unable to start container process: "
+                "unable to apply cgroup configuration: rootless needs no limits + no cgrouppath when no permission "
+                "is granted for cgroups: mkdir /sys/fs/cgroup/libpod_parent: read-only file system: OCI runtime error")
 
 
 class CpuLimit(unittest.TestCase):
@@ -143,13 +156,27 @@ class CpuLimit(unittest.TestCase):
         # The base image is rebuilt when the patch changes.
         self.assertIn(f"HEAD:boinc/scripts/{name}", (HERE / "build-boinc-images.sh").read_text())
 
-    def test_every_job_writes_its_cpu_limit_the_way_the_patch_removes_it(self):
-        jobs = [p for p in (HERE.parent / "apps").rglob("job*.toml") if "--cpus" in p.read_text()]
+    def test_the_check_with_a_real_podman_uses_the_options_of_a_real_task(self):
+        sys.path.insert(0, str(HERE))
+        self.addCleanup(sys.path.remove, str(HERE))
+        self.assertEqual(tomllib.loads(load("check_wrapper_suspend").JOB),
+                         tomllib.loads((HERE.parent / "apps/job.toml").read_text()))
+
+    def test_every_job_writes_its_limits_the_way_the_patch_removes_them(self):
+        jobs = [args for p in (HERE.parent / "apps").rglob("job*.toml")
+                if (args := tomllib.loads(p.read_text()).get("create_args"))]
         self.assertTrue(jobs)
-        for path in jobs:
-            args = tomllib.loads(path.read_text())["create_args"]
-            self.assertEqual(args.count("--cpus"), args.count("--cpus="), path)
-            self.assertLessEqual(args.count("--cpus="), 1, path)
+        removed = ("--cpus", "--memory", "--memory-swap", "--pids-limit")
+        # These need no cgroup. A new option goes here only if runc starts a container with it and
+        # without a cgroup, and else into the patch.
+        kept = ("--network", "--read-only", "--cap-drop", "--cap-add", "--security-opt", "--tmpfs")
+        for args in jobs:
+            options = args.split()
+            names = [option.partition("=")[0] for option in options]
+            self.assertEqual(set(names) - set(removed + kept), set(), args)
+            for name in removed:
+                self.assertLessEqual(names.count(name), 1, args)
+                self.assertNotIn(name, options, args)  # it has its value after a "="
 
     @unittest.skipUnless(os.environ.get("BOINC_SOURCE_ROOT"), "needs the pinned BOINC source")
     def test_the_pinned_source_takes_all_the_wrapper_patches(self):
@@ -180,18 +207,35 @@ class CpuLimit(unittest.TestCase):
             self.assertNotIn("cgroup", stderr)
 
             self.assertEqual(start(patched), (0, limited, ""))
-            for env in ({}, {"WINDOWS": "1"}):
-                with self.subTest(env=env):
-                    code, commands, stderr = start(patched, REFUSAL=REFUSAL, **env)
+            for refusal, env in ((r, e) for r in (REFUSAL, RUNC_CPU_REFUSAL) for e in ({}, {"WINDOWS": "1"})):
+                with self.subTest(refusal=refusal, env=env):
+                    code, commands, stderr = start(patched, REFUSAL=refusal, **env)
                     self.assertEqual((code, commands), (0, retried))
-                    self.assertIn(REFUSAL, stderr)
+                    self.assertIn(refusal, stderr)
                     # Refused again: one retry, then the task fails.
-                    code, commands, _ = start(patched, REFUSAL=REFUSAL, ALWAYS="1", **env)
+                    code, commands, _ = start(patched, REFUSAL=refusal, ALWAYS="1", **env)
                     self.assertEqual((code, commands), (1, retried))
                     # Any other failure keeps the limit.
                     code, commands, stderr = start(patched, REFUSAL="Error: no such image", **env)
                     self.assertEqual((code, commands), (1, limited))
                     self.assertIn("Error: no such image", stderr)
+
+            # runc without a cgroup refuses any limit, so all of them go, and nothing else does.
+            job = tomllib.loads((HERE.parent / "apps/job.toml").read_text())["create_args"]
+            security = ("--network=none --read-only --cap-drop=ALL --cap-add=DAC_OVERRIDE "
+                        "--security-opt=no-new-privileges --tmpfs=/tmp:rw,size=512m")
+            every = {"REFUSAL": RUNC_REFUSAL, "LIMITS": "--cpus --memory --pids-limit"}
+            for args, ncpus, first in ((job, "1", ""), (job.replace("--cpus=1 ", ""), "4", "--cpus 4.000000 ")):
+                for env in ({}, {"WINDOWS": "1"}):
+                    with self.subTest(args=args, env=env):
+                        code, commands, stderr = start(patched, args, ncpus, **every, **env)
+                        self.assertEqual((code, commands), (0, [
+                            f"create --name job {first}{args}", "start job", "container rm job",
+                            f"create --name job {security}", "start job"]))
+                        self.assertIn(RUNC_REFUSAL, stderr)
+                        self.assertIn("no CPU, memory or process limit is possible here", stderr)
+                        code, commands, _ = start(patched, args, ncpus, ALWAYS="1", **every, **env)
+                        self.assertEqual((code, len(commands)), (1, 5))
 
             # The limit can also be last, or come from the number of CPUs the client assigned.
             for args, ncpus, first, second in (

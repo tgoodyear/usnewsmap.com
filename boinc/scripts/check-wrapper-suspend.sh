@@ -2,24 +2,26 @@
 # Run check_wrapper_suspend.py on the docker_wrapper in a server image (#2796), as a user of its own
 # whom this script creates. For a disposable machine with systemd and Podman, such as a CI runner.
 #
-#   check-wrapper-suspend.sh --expect frozen|killed|paused --image IMAGE
+#   check-wrapper-suspend.sh --expect frozen|killed|paused [--runtime crun|runc] --image IMAGE
 #
 # frozen, killed: as the packaged Linux BOINC service runs it, with no systemd user session.
 # paused: as a user with a lingering one, as boinc/scripts/setup_volunteer.py sets up.
+# --runtime: what Podman starts containers with, instead of its default (#2748).
 set -euo pipefail
-usage() { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
-expect='' image=''
+usage() { sed -n '2,9s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+expect='' image='' runtime=''
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || usage
   case $1 in
     --expect) expect=$2 ;;
     --image) image=$2 ;;
+    --runtime) runtime=$2 ;;
     *) usage ;;
   esac
   shift 2
 done
 [ -n "$expect" ] && [ -n "$image" ] || usage
-user=usnm-suspend-$expect
+user=usnm-suspend-$expect${runtime:+-$runtime}
 here=$(cd "$(dirname "$0")" && pwd)
 
 # useradd gives an ordinary user the subordinate ids rootless Podman needs.
@@ -33,7 +35,8 @@ sudo install -m 644 "$here/check_wrapper_suspend.py" "$here/check_old_podman.py"
 sudo chown "$user:" "$home/docker_wrapper"
 podman --version
 
-check=(python3 -I -u "$home/check_wrapper_suspend.py" --expect "$expect" --wrapper "$home/docker_wrapper" --work "$home/work")
+check=(python3 -I -u "$home/check_wrapper_suspend.py" --expect "$expect" --wrapper "$home/docker_wrapper" --work "$home/work"
+  ${runtime:+--runtime "$runtime"})
 # The settings of Debian's and Ubuntu's boinc-client.service that matter to Podman.
 service=(-p "User=$user" -p "WorkingDirectory=$home" -p ProtectSystem=strict -p ProtectControlGroups=true
   -p "ReadWritePaths=$home /tmp /var/tmp")

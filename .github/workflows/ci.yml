@@ -560,19 +560,21 @@ jobs:
         run: docker image inspect usnm-boinc-server:check --format 'server image id {{.Id}}'
       # A volunteer who suspends BOINC must get the CPU back (#2796). The runner's own Podman runs a
       # container under the wrapper that volunteers get, in the three ways a computer can stop it.
+      # With runc, a container in the packaged BOINC service starts only without limits (#2748).
       - name: The wrapper stops a container's work when BOINC is suspended or stopped
         timeout-minutes: 30
         run: |
           shellcheck -S warning boinc/scripts/check-wrapper-suspend.sh
           jobs=()
-          for way in frozen killed paused; do
-            boinc/scripts/check-wrapper-suspend.sh --expect "$way" --image usnm-boinc-server:check > "$RUNNER_TEMP/$way.log" 2>&1 &
+          ways=(frozen-crun killed-crun paused-crun frozen-runc paused-runc)
+          for way in "${ways[@]}"; do
+            boinc/scripts/check-wrapper-suspend.sh --expect "${way%-*}" --runtime "${way#*-}" --image usnm-boinc-server:check > "$RUNNER_TEMP/$way.log" 2>&1 &
             jobs+=("$!")
           done
           failed=0
           for job in "${jobs[@]}"; do wait "$job" || failed=1; done
-          for way in frozen killed paused; do echo "::group::$way"; cat "$RUNNER_TEMP/$way.log"; echo "::endgroup::"; done
-          grep -HE '^FAIL|failed$' "$RUNNER_TEMP"/{frozen,killed,paused}.log || true
+          for way in "${ways[@]}"; do echo "::group::$way"; cat "$RUNNER_TEMP/$way.log"; echo "::endgroup::"; done
+          (cd "$RUNNER_TEMP" && grep -HE '^FAIL|failed$' "${ways[@]/%/.log}") || true
           exit "$failed"
       - name: The actual server installs and restarts a full private TLS-required project
         timeout-minutes: 15
