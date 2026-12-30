@@ -1101,11 +1101,8 @@ fn run_blocking(work: &Path) -> anyhow::Result<()> {
     )?;
     atomic(&work.join("fraction_done"), b"1.0\n")?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        for name in outputs().into_iter().chain(["fraction_done"]) {
-            std::fs::set_permissions(work.join(name), std::fs::Permissions::from_mode(0o644))?;
-        }
+    for name in outputs().into_iter().chain(["fraction_done"]) {
+        crate::slot_readable(&std::fs::File::open(work.join(name))?)?;
     }
     Ok(())
 }

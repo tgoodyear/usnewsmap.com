@@ -35,6 +35,13 @@ them. This has been checked with an OCI runtime and a deliberately foreign-owned
 slot; it still needs confirmation through the actual BOINC wrapper on each
 supported host.
 
+On Windows the slot is a Windows folder seen through WSL: its files show a
+fixed owner and mode 0777, and without `CAP_FOWNER` the container may not change
+their mode. For the files it writes in the slot, the worker keeps the mode a file
+has if the change is refused and the file is already readable by the client
+(`slot_readable` in `crates/usnm-boinc/src/lib.rs`), so the job needs no further
+capability there. Files the server publishes still must get exactly their mode.
+
 Register the application in the BOINC admin interface (`boinc/project/project.xml`). Install a container app candidate using a trusted stock wrapper and the pullable worker image digest, or a native app candidate using `--kind native --binary`:
 
 ```sh

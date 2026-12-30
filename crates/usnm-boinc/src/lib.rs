@@ -192,18 +192,62 @@ pub(crate) fn public_dirs(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Makes a worker's file in its BOINC slot readable by the host client (0644), or keeps the mode
+/// it has if the system refuses the change and the file already grants that. In a container under
+/// WSL the slot is a Windows folder whose files show a fixed owner and mode 0777, so a container
+/// without `CAP_FOWNER` may not change them, and has no need to. Files the server publishes must
+/// get exactly their mode: use [`atomic_with_permissions`] for those.
+#[cfg(unix)]
+pub(crate) fn slot_readable(file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let set = file.set_permissions(std::fs::Permissions::from_mode(0o644));
+    accept_refusal(file, set)
+}
+
+/// Turns a refused change to 0644 into success if the file already grants all of it. Any other
+/// result is returned as it is.
+#[cfg(unix)]
+fn accept_refusal(file: &File, set: std::io::Result<()>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if matches!(&set, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        && file.metadata()?.permissions().mode() & 0o644 == 0o644
+    {
+        return Ok(());
+    }
+    set
+}
+
+/// Writes a worker's file in its BOINC slot, readable by the host client (see [`slot_readable`])
+/// from the moment it appears.
+pub(crate) fn atomic_in_slot(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    return atomic_prepared(path, bytes, slot_readable);
+    #[cfg(not(unix))]
+    atomic(path, bytes)
+}
+
+/// Writes a file that has exactly `permissions` from the moment it appears.
 pub(crate) fn atomic_with_permissions(
     path: &Path,
     bytes: &[u8],
     permissions: Option<std::fs::Permissions>,
 ) -> anyhow::Result<()> {
+    atomic_prepared(path, bytes, |f| {
+        permissions.map_or(Ok(()), |p| f.set_permissions(p))
+    })
+}
+
+/// Writes a temporary file, applies `prepare` to it, then gives it its final name.
+fn atomic_prepared(
+    path: &Path,
+    bytes: &[u8],
+    prepare: impl FnOnce(&File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
     let parent = path.parent().context("no parent directory")?;
     std::fs::create_dir_all(parent)?;
     let mut f = tempfile::NamedTempFile::new_in(parent)?;
     f.write_all(bytes)?;
-    if let Some(permissions) = permissions {
-        f.as_file().set_permissions(permissions)?;
-    }
+    prepare(f.as_file())?;
     f.as_file().sync_all()?;
     f.persist(path).map_err(|e| e.error)?;
     // Windows can't open a directory as a file, so its entry isn't synced there.
@@ -3725,5 +3769,42 @@ mod scan_group_tests {
         assert_eq!(of(&[half, half + 1, 1]), 1);
         // One larger than the bound still goes, alone.
         assert_eq!(of(&[SCAN_BYTES_TOGETHER + 1, 1]), 1);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod slot_mode_tests {
+    use super::{accept_refusal, atomic_in_slot};
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_refused_change_passes_only_if_the_file_already_grants_it() {
+        let file = tempfile::tempfile().unwrap();
+        let after = |has: u32, refusal: ErrorKind| {
+            file.set_permissions(std::fs::Permissions::from_mode(has))
+                .unwrap();
+            accept_refusal(&file, Err(Error::from(refusal)))
+        };
+        // 0777 is what a Windows folder shows under WSL.
+        after(0o777, ErrorKind::PermissionDenied).unwrap();
+        after(0o644, ErrorKind::PermissionDenied).unwrap();
+        for short in [0o600, 0o640] {
+            let e = after(short, ErrorKind::PermissionDenied).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        }
+        // Any other failure stands, whatever the mode.
+        let e = after(0o777, ErrorKind::ReadOnlyFilesystem).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ReadOnlyFilesystem);
+    }
+
+    #[test]
+    fn a_slot_file_is_readable_by_the_client() {
+        let slot = tempfile::tempdir().unwrap();
+        let path = slot.path().join("fraction_done");
+        atomic_in_slot(&path, b"0.5\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"0.5\n");
+        let has = path.metadata().unwrap().permissions().mode();
+        assert_eq!(has & 0o7777, 0o644);
     }
 }
