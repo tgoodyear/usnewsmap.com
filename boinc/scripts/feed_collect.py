@@ -1063,6 +1063,8 @@ foreach (array_chunk($ids, 200) as $i => $chunk) {
         // One line for each failed try: every 5 seconds for a suspend, and every second at first for an exit.
         // A few are a moment when Podman didn't answer, and the next try worked. So count the tries in a
         // row: they end where the output says that the work was stopped, resumed or started again.
+        // The wrapper reports only the first time it stops the processes itself, and never that they go on.
+        // Failed tries after that add up over the task: rather a false alarm than a miss.
         $suspend = $exit = 0;
         foreach (preg_split($ends, $text) as $part) {
             $suspend = max($suspend, substr_count($part, "can't stop the container; trying again"));
@@ -3208,8 +3210,10 @@ def main(argv=None):
             print(f"wrapper-stops: {reason}", file=sys.stderr)
             return 1
         atomic_json(args.output, result)
-        print(json.dumps({"event": "boinc_wrapper_stops"} | {key: result[key] for key in
-                         ("since", "until", "versions", "fault")}, separators=(",", ":")))
+        # The journal has more readers than the file, so it gets how many computers, not which.
+        fault = result["fault"] and result["fault"] | {"hosts": len(result["fault"]["hosts"])}
+        print(json.dumps({"event": "boinc_wrapper_stops", "since": result["since"], "until": result["until"],
+                          "versions": result["versions"], "fault": fault}, separators=(",", ":")))
         return 0
     try:
         if args.source == "server":

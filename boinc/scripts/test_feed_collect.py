@@ -2094,7 +2094,9 @@ class CollectionTests(unittest.TestCase):
                     self.assertEqual(php.call_args.args[-2:], (str(since), str(settled)))
                     scan = json.loads(path.read_text())
                     self.assertEqual((scan["since"], scan["until"], scan["fault"]["hosts"]), (since, settled, [9]))
-            self.assertEqual(json.loads(printed.getvalue().splitlines()[-1])["fault"]["reason"], "container_not_stopped")
+            # The ids of the computers are in the file only.
+            self.assertEqual(json.loads(printed.getvalue().splitlines()[-1])["fault"],
+                             {"reason": "container_not_stopped", "results": 1, "hosts": 1, "versions": ["usnm_ocr 114"]})
             before = path.read_bytes()
             for answer in ({"side_effect": C.SourceFailed("database_query_timeout")}, {"return_value": {"rows": [{}]}},
                            {"return_value": []}):
@@ -2188,9 +2190,13 @@ class CollectionTests(unittest.TestCase):
             15: (failed + suspend * 2 + "running docker command: unpause x\n") * 5,
             16: (suspend * 2 + "killed the container; it will start again from its checkpoint\n") * 5,
             17: (leave * 6 + "docker_wrapper 22 starting\n") * 3,
-            18: suspend * 2 + "running docker command: start x\n" + (failed + suspend) * 5}
+            18: suspend * 2 + "running docker command: start x\n" + (failed + suspend) * 5,
+            # After the first freeze the wrapper doesn't say that a later one worked, so these add up.
+            19: failed + "stopped the container's processes instead\n" + suspend * 6}
         with server_fixture() as root:
             (root / "html/inc/boinc_db.inc").write_text("""<?php
+// The test runner's PHP may have no mysqli.
+if (!class_exists('mysqli_sql_exception')) { class mysqli_sql_exception extends RuntimeException {} }
 class Result {
     private $rows;
     function __construct($rows) { $this->rows=$rows; }
@@ -2224,7 +2230,8 @@ class BoincDb {
                         5: {"pause_failed": 1, "brief": 1}, 6: {"pause_failed": 1, "not_stopped": 1}, 7: {"brief": 1},
                         8: {"not_stopped": 1}, 10: {"not_removed": 1}, 12: {"pause_failed": 1, "unhandled": 1},
                         13: {"pause_failed": 1, "unhandled": 1}, 15: {"pause_failed": 1, "brief": 1},
-                        16: {"brief": 1}, 17: {"brief": 1}, 18: {"pause_failed": 1, "not_stopped": 1}}
+                        16: {"brief": 1}, 17: {"brief": 1}, 18: {"pause_failed": 1, "not_stopped": 1},
+                        19: {"pause_failed": 1, "not_stopped": 1}}
             for identity, text in outputs.items():
                 with self.subTest(identity=identity):
                     answers.write_text(json.dumps({identity: text}))

@@ -273,7 +273,7 @@ To turn it on, in this order:
 
 Up to usnm_ocr 1.13, a task could keep running after BOINC suspended it or was shut down (#2796). We learned of it from a volunteer, although the output of the tasks had said so all along. The wrapper patch (`boinc/scripts/patch-wrapper-suspend.py`) stops the work another way when the pause fails. This check finds a repeat.
 
-Once a day `feed_collect.py wrapper-stops` reads the output of the tasks the server has received since the last scan, in groups of 200, and changes nothing in the database. It writes `wrapper-stops.json`, readable only by its owner, on the BOINC host with counts for each app version, and the fault it found, if any, with the ids of the computers. There are three faults, and the first one found is reported:
+Once a day `feed_collect.py wrapper-stops` reads the output of the tasks the server has received since the last scan, in groups of 200, and changes nothing in the database. It writes `wrapper-stops.json`, readable only by its owner, on the BOINC host with counts for each app version, and the fault it found, if any, with the ids of the computers. The system journal gets the same without the ids. There are three faults, and the first one found is reported:
 
 | Reason                    | What the output says                                                                                                                                                                                                                                                                                                    |
 | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -284,6 +284,8 @@ Once a day `feed_collect.py wrapper-stops` reads the output of the tasks the ser
 `WRAPPER_FIXED_FROM` in `feed_collect.py` has the first version of each app with the patch. Failed pauses in older versions are counted and are no fault. An app that isn't in the list counts as patched.
 
 A scan starts where the last one ended, and at most 7 days back. It leaves out the newest 5 minutes. A scan that fails logs a fixed reason and leaves the last file as it was, so the next scan covers the same tasks.
+
+The wrapper reports only the first time it stops the container's processes itself, and never that they go on. Failed tries for later suspends of that task therefore add up, so `container_not_stopped` can also mean several short failures. Read the task's output before you treat it as one long one.
 
 A few cases don't show. A wrapper that was killed writes nothing more, a task that is never returned has no output on the server, and BOINC keeps only part of a very long output.
 
