@@ -1,4 +1,4 @@
-import { Bars, Columns, Figures } from "../charts";
+import { Bars, Figures } from "../charts";
 
 Many people ask why we don't just use AI to reread every historic newspaper. We do use it, and for some jobs it is the best tool we have. Pointing it at the whole collection is a different matter. This post covers where AI is useful, where it falls short, and how we plan to use it to improve OCR (optical character recognition, the software that turns scans into searchable text) at the scale of 23.8 million pages.
 
@@ -179,31 +179,38 @@ From 23 December to the evening of 29 December 2026:
 
 Of the 144 computers, 52 read at least one page. The rest did other tasks, such as estimating page quality. The week before, only 10 volunteers' computers returned accepted work of any kind.
 
-<Columns
-  title="Pages read through BOINC each day, December 2026"
+Those page counts cover finished Tesseract tasks from 23 December to 19:34 UTC on 29 December, on volunteers' computers and our own. A page sent out twice counts twice. About 1,000 pages read by a version that needs no Podman or Docker are left out.
+
+<Bars
+  title="OCR jobs completed through BOINC each week"
   data={[
-    { label: "23", value: 39551 },
-    { label: "24", value: 11504 },
-    { label: "25", value: 32792 },
-    { label: "26", value: 47276 },
-    { label: "27", value: 49029 },
-    { label: "28", value: 115411 },
-    { label: "29", value: 137925 },
+    { label: "12 Oct", value: 2 },
+    { label: "19 Oct", value: 2381 },
+    { label: "26 Oct", value: 3333 },
+    { label: "2 Nov", value: 15632 },
+    { label: "9 Nov", value: 9261 },
+    { label: "16 Nov", value: 15564 },
+    { label: "23 Nov", value: 13265 },
+    { label: "30 Nov", value: 9527 },
+    { label: "7 Dec", value: 12946 },
+    { label: "14 Dec", value: 17152 },
+    { label: "21 Dec", value: 30210 },
+    { label: "28 Dec", value: 33636, note: "(two days)" },
   ]}
 >
-  Days are in UTC, and 29 December runs only to 19:34. The counts are pages in finished Tesseract tasks, on volunteers'
-  computers and our own. A page sent out twice counts twice. About 1,000 pages read by a version that needs no Podman or
-  Docker are left out. The numbers of computers and accounts cover every kind of task. Source: the project database, 29
-  December.
-</Columns>
+  We sent out our first BOINC tasks on 14 October 2026. Each row is a week starting on Monday, in UTC, and the last one
+  holds only 28 and 29 December. A job is one or more pages read with Tesseract, and it counts once however many
+  computers read it. Through 8 November each job held a single page, and many now hold ten. Page-quality tasks, tests
+  and jobs that run open AI models are left out. Source: the project database and its archives, 29 December.
+</Bars>
 
-Paying a provider by the page doesn't scale the same way. A provider could handle this many pages, but the bill grows with every one, and rereading them with a better model means paying again. Those 433,000 pages would have cost about $2,400 with the cheapest Claude setup above, or about $6,000 with the one that passed our tests for made-up text. When another volunteer joins, we can read more pages, as long as we have tasks ready, and pay no extra fee per page. At that week's pace, going through 23.8 million pages once would take about a year.
+Paying a provider by the page doesn't scale the same way. A provider could handle this many pages, but the bill grows with every one, and rereading them with a better model means paying again. Those 433,000 pages would have cost about $2,400 with the cheapest Claude setup above, or about $6,000 with the one that passed our tests for made-up text. When another volunteer joins, we can read more pages, as long as we have tasks ready, and pay no extra fee per page. At the pace of 23 to 29 December, going through 23.8 million pages once would take about a year.
 
 It isn't free, and it isn't a like-for-like swap. Volunteers pay for the electricity, we still run the server and store the scans, and Tesseract made more mistakes than the Claude models in most of our tests. A page that has been read again is not always better, either: new text has to pass our checks before a search uses it. But when we train a better small reader, the same computers can run it.
 
 ### How to join
 
-Create an account at <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">boinc.usnewsmap.com</a>, install BOINC and add the project in its BOINC Manager program. There are steps for <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/windows.md" target="_blank" rel="noreferrer">Windows</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/macos.md" target="_blank" rel="noreferrer">macOS</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/linux.md" target="_blank" rel="noreferrer">Linux</a>. You don't need a graphics card. Nearly all page-reading tasks need Podman or Docker, and the <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/README.md" target="_blank" rel="noreferrer">volunteer guide</a> explains the setup. Without it, you will mostly get tasks that estimate page quality. In the week counted above, all the volunteers' computers that read pages ran Linux or macOS, and none ran Windows. BOINC lets you choose how much of your computer it may use, and when. We sometimes run short of tasks, so a new computer may have to wait for work.
+Create an account at <a href="https://boinc.usnewsmap.com/" target="_blank" rel="noreferrer">boinc.usnewsmap.com</a>, install BOINC and add the project in its BOINC Manager program. There are steps for <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/windows.md" target="_blank" rel="noreferrer">Windows</a>, <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/macos.md" target="_blank" rel="noreferrer">macOS</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/linux.md" target="_blank" rel="noreferrer">Linux</a>. You don't need a graphics card. Nearly all page-reading tasks need Podman or Docker, and the <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/boinc/volunteer/README.md" target="_blank" rel="noreferrer">volunteer guide</a> explains the setup. Without it, you will mostly get tasks that estimate page quality. From 23 to 29 December, all the volunteers' computers that read pages ran Linux or macOS, and none ran Windows. BOINC lets you choose how much of your computer it may use, and when. We sometimes run short of tasks, so a new computer may have to wait for work.
 
 If you would rather read than lend a computer, the word checks at <a href="https://check.usnewsmap.com/" target="_blank" rel="noreferrer">check.usnewsmap.com</a> need no account or software.
 
