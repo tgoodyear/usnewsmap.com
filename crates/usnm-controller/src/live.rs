@@ -926,7 +926,10 @@ impl<'a, R: Runner> Worker<'a, R> {
                 Some(_) if pages == 0 => None,
                 _ => ready.take(),
             };
-            let more = submits.is_empty() && ready.is_none() && !closing && slices > 0;
+            // The try after a busy claim waits until the host has answered this submit: it may
+            // refuse, and then nothing more is claimed.
+            let draining = locked.is_some() && submit.is_some() && !closing;
+            let more = submits.is_empty() && ready.is_none() && !closing && !draining && slices > 0;
             let (next, made, sent) = tokio::join!(
                 async {
                     if more {
@@ -978,13 +981,15 @@ impl<'a, R: Runner> Worker<'a, R> {
             // again: this one tries on for a while. What is under way goes out before that, as the
             // next claim waits for it.
             let mut again = false;
-            if next.busy {
-                let since = *locked.get_or_insert_with(Instant::now);
+            if next.busy || draining {
+                // The time counts from the busy claim, not from the end of the work beside it.
+                let busy = || work.locked.get().unwrap_or_else(Instant::now);
+                let since = *locked.get_or_insert_with(busy);
                 let left = || {
                     let hold = HOLD_MOST.saturating_sub(work.from.elapsed());
                     hold.min(LOCKED_HERE.0.saturating_sub(since.elapsed()))
                 };
-                if made.slice.is_none() && !made.full {
+                if next.busy && made.slice.is_none() && !made.full {
                     self.rest(LOCKED_HERE.1.min(left())).await?;
                 }
                 // No try begins after either time is up.

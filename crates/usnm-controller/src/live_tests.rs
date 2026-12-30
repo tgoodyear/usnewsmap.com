@@ -108,8 +108,9 @@ struct World {
     collected: bool,
     /// Claims that end at their time limit after so many pages.
     spent: Option<usize>,
-    /// Claims that find the fetcher at work.
+    /// Claims that find the fetcher at work, after so many that don't.
     busy: usize,
+    free: usize,
     /// The second claim goes on once an export runs, so it hangs if they do not overlap.
     overlap: bool,
     /// This submit goes on once so many exports have begun, or fails the test.
@@ -306,8 +307,9 @@ impl World {
                 ok(json!({"journals": all}))
             }
             "claim" => {
-                let busy = self.busy > 0;
-                self.busy = self.busy.saturating_sub(1);
+                let busy = self.busy > 0 && self.free == 0;
+                self.busy -= usize::from(busy);
+                self.free = self.free.saturating_sub(1);
                 let most = if busy {
                     0
                 } else {
@@ -767,6 +769,32 @@ async fn pg_controller_a_slice_exported_beside_a_refused_one_goes_out_later() {
     assert_eq!(result["refill"]["ended"], "jobs_refused");
     assert_eq!(result["refill"]["submitted"], 10);
     assert_eq!(bench.ran("export"), 3);
+    assert_eq!(bench.submitted().len(), 10);
+    bench.fake.world.borrow_mut().refuse.clear();
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done(1..=PAGES, "").await;
+}
+
+/// The fetcher has its lock beside an export. Nothing is claimed beside the submit of that slice, as
+/// BOINC refuses it.
+#[tokio::test]
+async fn pg_controller_a_busy_claim_is_tried_again_after_the_submit_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        (world.free, world.busy) = (2, 1);
+        world.refuse = (11..=20).collect();
+    }
+    bench.step("w1").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["ended"], "jobs_refused");
+    assert_eq!(bench.fake.world.borrow().busy, 0);
+    assert_eq!(bench.ran("claim"), 3);
     assert_eq!(bench.submitted().len(), 10);
     bench.fake.world.borrow_mut().refuse.clear();
     bench.job().await;
