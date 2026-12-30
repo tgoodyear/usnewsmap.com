@@ -351,6 +351,26 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_IDS:-}" ]; then
   [ -z "${JOB_ID:-}" ] || fail "set JOB_ID or JOB_IDS, not both"
   [[ $JOB_IDS =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,99}$ ]] || fail "JOB_IDS is 1 to 100 comma-separated job ids"
   IFS=, read -r -a batch_ids <<< "$JOB_IDS"
+  # Only an operator's retries (#1869) come with their stores. One process submits them all: it
+  # takes the ledger's lease and reads the ledger once, where a process a job did both each time,
+  # 12 s a job (30 Dec 2026). It stops at the first failure and names it, as the loop below does.
+  if [ -n "${COSMOS_ENDPOINT:-}" ] && [ -n "${CURATED_URL:-}" ] &&
+    [ -z "${LINE_APP_VERSION:-}${LINE_TARGET_HOST:-}${BUNDLE_APP_VERSION:-}${GIVE_UP_REFUSED:-}${RETRY_TARGET_HOST:-}${NATIVE_TARGET_HOST:-}" ]; then
+    validate_handoff_location
+    : "${HANDOFF_DIR:?}"
+    umask 0002
+    pull_args=()
+    for id in "${batch_ids[@]}"; do pull_args+=(--job "$id"); done
+    states=$(usnm-boinc handoff pull --from-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --list --parallel "$PULL_PARALLEL" \
+      "${pull_args[@]}" ${scan_args[@]+"${scan_args[@]}"}) || fail "the pull failed; none of the jobs was submitted"
+    [ "$(wc -l <<< "$states")" -eq "${#batch_ids[@]}" ] || fail "the pull did not report every job; none was submitted"
+    submit_args=()
+    while read -r id state; do
+      if [ "$state" = reserved ]; then submit_args+=(--job "$id"); else log "job $id is already $state on the server; nothing submitted"; fi
+    done <<< "$states"
+    [ "${#submit_args[@]}" -gt 0 ] || exit 0
+    exec usnm-boinc submit --root "$HANDOFF_DIR" --project "$PROJ" --cosmos "$COSMOS_ENDPOINT" --curated-url "$CURATED_URL" "${submit_args[@]}"
+  fi
   for id in "${batch_ids[@]}"; do
     log "submit-remote $id"
     JOB_ID=$id JOB_IDS="" "${BASH_SOURCE[0]}" || fail "submit-remote stopped at $id; the jobs after it were not submitted"

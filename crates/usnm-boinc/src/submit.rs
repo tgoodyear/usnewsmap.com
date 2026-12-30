@@ -82,6 +82,24 @@ pub async fn submit_with_download(
 pub struct RetryNative<'a> {
     pub state: &'a usnm_state::state::State,
     pub curated: &'a dyn usnm_store::ObjectStore,
+    /// The lease and ledger of a submit of several jobs. Without them each retry takes its own.
+    pub held: Option<usnm_ocr_local::boinc::HeldRetries>,
+    /// The retry workers (app version, image, plan class) this process has found published.
+    pub verified: std::sync::Mutex<std::collections::BTreeSet<(u32, String, &'static str)>>,
+}
+
+impl<'a> RetryNative<'a> {
+    pub fn new(
+        state: &'a usnm_state::state::State,
+        curated: &'a dyn usnm_store::ObjectStore,
+    ) -> Self {
+        Self {
+            state,
+            curated,
+            held: None,
+            verified: Default::default(),
+        }
+    }
 }
 
 pub async fn submit_checked(
@@ -581,7 +599,20 @@ async fn submit_unit(
     let submission = |lease: Option<usnm_ocr_local::boinc::SubmissionLease>| async move {
         // A native retry's signed build is the one `native_version` found in the project; the
         // container's signed Dockerfile check doesn't apply to it.
-        if let Some(retry) = record.retry.as_ref().filter(|_| !native_unit) {
+        let worker = record.retry.as_ref().map(|retry| {
+            (
+                retry.app_version_num,
+                job.engine.image.clone(),
+                retry_plan_class(&job),
+            )
+        });
+        let known = native.zip(worker.as_ref()).is_some_and(|(native, worker)| {
+            native
+                .verified
+                .lock()
+                .is_ok_and(|verified| verified.contains(worker))
+        });
+        if let Some(retry) = record.retry.as_ref().filter(|_| !native_unit && !known) {
             let output = tokio::time::timeout(
             std::time::Duration::from_secs(90),
             Command::new("python3")
@@ -599,6 +630,11 @@ async fn submit_unit(
                 "retry signed worker/app-version verification failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            if let Some((native, worker)) = native.zip(worker) {
+                if let Ok(mut verified) = native.verified.lock() {
+                    verified.insert(worker);
+                }
+            }
         }
         let remote = if let Some(download) = download {
             Some(download.prepare(&scan.bytes, &job.scan.sha256).await?)
@@ -724,6 +760,11 @@ async fn submit_unit(
     };
     if is_retry {
         let native = native.context("retry submission requires native stores")?;
+        if let Some(held) = &native.held {
+            return held
+                .submit(&expected, |lease| submission(Some(lease)))
+                .await;
+        }
         usnm_ocr_local::boinc::with_retry_reservation(
             native.state,
             native.curated,
@@ -1196,10 +1237,7 @@ mod native_tests {
             usnm_state::docs::MemoryDocs::default(),
         ));
         let curated = usnm_store::open(s.root.join("curated").to_str().unwrap()).unwrap();
-        let stores = RetryNative {
-            state: &state,
-            curated: curated.as_ref(),
-        };
+        let stores = RetryNative::new(&state, curated.as_ref());
         // An untrusted host gets nothing, retry or not: the trust check is the same one.
         let trust = trust(&s.root, &[13]);
         let error = submit_native_retry(

@@ -1510,6 +1510,40 @@ async fn a_failed_marked_re_read_of_an_imported_page_can_be_retried() {
     })
     .await
     .unwrap();
+    // Several submits share one lease; one that isn't the outstanding row runs nothing, and the
+    // next goes on.
+    let mut stale = next.clone();
+    stale.queued_at -= chrono::Duration::seconds(1);
+    let state = &fx.state;
+    let ran = std::cell::Cell::new(0);
+    super::boinc::with_held_retries(state, fx.stores.curated.as_ref(), |held| {
+        let (ran, next, stale) = (&ran, &next, &stale);
+        async move {
+            for (row, ok) in [(next, true), (stale, false), (next, true)] {
+                let done = held
+                    .submit(row, |lease| async move {
+                        lease.check()?;
+                        assert!(state
+                            .lock("ocr-sync", "another", chrono::Duration::seconds(60))
+                            .await
+                            .is_err());
+                        ran.set(ran.get() + 1);
+                        Ok(())
+                    })
+                    .await;
+                assert_eq!(done.is_ok(), ok);
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ran.get(), 2);
+    state
+        .lock("ocr-sync", "another", chrono::Duration::seconds(60))
+        .await
+        .unwrap();
+    state.unlock("ocr-sync", "another").await.unwrap();
     // The retry's own import settles it.
     let later = next.queued_at + chrono::Duration::seconds(1);
     ledger::write_outcomes(

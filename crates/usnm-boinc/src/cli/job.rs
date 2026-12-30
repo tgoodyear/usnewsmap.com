@@ -308,8 +308,11 @@ pub struct SubmitArgs {
     root: PathBuf,
     #[arg(long)]
     project: PathBuf,
-    #[arg(long)]
-    job: String,
+    /// The job to submit. Repeat it, for up to 100 jobs that go to no target host, to submit
+    /// them in that order up to the first failure. Retries among them share one lease and one
+    /// reading of the ledger, which take most of the time of a retry submitted alone.
+    #[arg(long, required = true)]
+    job: Vec<String>,
     /// Public HTTPS prefix serving immutable content-addressed page bytes.
     #[arg(long)]
     download_base_url: Option<String>,
@@ -366,7 +369,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     let SubmitArgs {
         root,
         project,
-        job,
+        job: jobs,
         download_base_url,
         download_root,
         curated_url,
@@ -380,6 +383,21 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         native_versions,
         give_up_refused,
     } = args;
+    let [job, more @ ..] = jobs.as_slice() else {
+        anyhow::bail!("submit needs a --job")
+    };
+    anyhow::ensure!(
+        more.is_empty()
+            || (jobs.len() <= 100
+                && target_host.is_none()
+                && trust.is_none()
+                && app == SubmitApp::UsnmOcr),
+        "more than one --job is for up to 100 usnm_ocr jobs that go to no target host"
+    );
+    anyhow::ensure!(
+        jobs.iter().collect::<std::collections::BTreeSet<_>>().len() == jobs.len(),
+        "a --job is given twice"
+    );
     if app == SubmitApp::UsnmOcrNative {
         anyhow::ensure!(
             app_version_num.is_none() && page_app_version_num.is_none(),
@@ -424,22 +442,19 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         )),
         _ => anyhow::bail!("submission native stores require --curated-url and exactly one of --state-file/--cosmos"),
     };
-    let sources = native
+    let mut sources = native
         .as_ref()
-        .map(|(state, curated)| crate::submit::RetryNative {
-            state,
-            curated: curated.as_ref(),
-        });
+        .map(|(state, curated)| crate::submit::RetryNative::new(state, curated.as_ref()));
     if let Some(trust) = &trust {
         // A retry's child (#1919) revalidates its reservation under the lease, so it takes the
         // native stores; a first attempt ignores them (the bridge passes both).
-        let is_retry = crate::load(&root, &job)?.retry.is_some();
+        let is_retry = crate::load(&root, job)?.retry.is_some();
         match (&sources, is_retry) {
             (Some(native), true) => {
                 crate::submit::submit_native_retry(
                     &root,
                     &project,
-                    &job,
+                    job,
                     download.as_ref(),
                     native,
                     target_host,
@@ -453,7 +468,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
                 crate::submit::submit_native(
                     &root,
                     &project,
-                    &job,
+                    job,
                     download.as_ref(),
                     target_host,
                     trust,
@@ -472,7 +487,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         crate::submit::submit_retry_targeted(
             &root,
             &project,
-            &job,
+            job,
             download.as_ref(),
             sources.as_ref(),
             target_host,
@@ -481,26 +496,59 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         .await?;
         return Ok(());
     }
-    let pinned = crate::load(&root, &job)?.job;
-    let pin = if pinned.lines.is_some() || crate::is_psu(&pinned) {
-        app_version_num
-    } else {
-        page_app_version_num
+    let submit_each = async |sources: Option<&crate::submit::RetryNative<'_>>| {
+        for job in &jobs {
+            let one = async {
+                let pinned = crate::load(&root, job)?.job;
+                let pin = if pinned.lines.is_some() || crate::is_psu(&pinned) {
+                    app_version_num
+                } else {
+                    page_app_version_num
+                };
+                crate::submit::submit_placed(
+                    &root,
+                    &project,
+                    job,
+                    download.as_ref(),
+                    sources,
+                    pin,
+                    target_host,
+                )
+                .await?;
+                if give_up_refused {
+                    crate::gate::give_up(&root, &project, job)?;
+                }
+                Ok(())
+            };
+            let done: anyhow::Result<()> = one.await;
+            if more.is_empty() {
+                done?;
+            } else {
+                done.with_context(|| {
+                    format!("submit stopped at {job}; the jobs after it were not submitted")
+                })?;
+            }
+        }
+        Ok(())
     };
-    crate::submit::submit_placed(
-        &root,
-        &project,
-        &job,
-        download.as_ref(),
-        sources.as_ref(),
-        pin,
-        target_host,
-    )
-    .await?;
-    if give_up_refused {
-        crate::gate::give_up(&root, &project, &job)?;
+    let mut retries = false;
+    if !more.is_empty() {
+        for job in &jobs {
+            retries |= crate::load(&root, job)?.retry.is_some();
+        }
     }
-    Ok(())
+    match (&native, &mut sources) {
+        (Some((state, curated)), Some(sources)) if retries => {
+            usnm_ocr_local::boinc::with_held_retries(state, curated.as_ref(), |held| async {
+                sources.held = Some(held);
+                let done = submit_each(Some(&*sources)).await;
+                sources.held = None;
+                done
+            })
+            .await
+        }
+        _ => submit_each(sources.as_ref()).await,
+    }
 }
 
 #[derive(Args)]
