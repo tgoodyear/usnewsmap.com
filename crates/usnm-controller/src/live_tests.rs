@@ -113,8 +113,8 @@ struct World {
     free: usize,
     /// The second claim goes on once an export runs, so it hangs if they do not overlap.
     overlap: bool,
-    /// This submit goes on once so many exports have begun, or fails the test.
-    submit_beside: Option<(usize, usize)>,
+    /// This run of a step goes on once so many exports have begun, or fails the test.
+    beside: Option<(&'static str, usize, usize)>,
     /// This submit tells the test, and goes on when the test says so.
     submit_waits: Option<usize>,
     /// Pages of all exports.
@@ -416,15 +416,15 @@ impl Runner for Fake {
             self.hung.notify_one();
             self.go_on.notified().await;
         }
-        let beside = self.world.borrow().submit_beside;
-        if let Some((_, exports)) = beside.filter(|(n, _)| step == "submit-remote" && nth == *n) {
+        let beside = self.world.borrow().beside;
+        if let Some((_, _, exports)) = beside.filter(|(s, n, _)| step == *s && nth == *n) {
             let begun = async {
                 while self.world.borrow().ran.get("export").copied() < Some(exports) {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             };
             let begun = tokio::time::timeout(Duration::from_secs(20), begun).await;
-            begun.expect("no export ran beside the submit");
+            begun.expect("no export ran beside the step");
         }
         let out = if step == "push" {
             self.world.borrow().push(argv)
@@ -735,7 +735,7 @@ async fn pg_controller_a_slice_is_exported_beside_a_submit() {
         return;
     };
     bench.refill().hold_slices = 4;
-    bench.fake.world.borrow_mut().submit_beside = Some((2, 3));
+    bench.fake.world.borrow_mut().beside = Some(("submit-remote", 2, 3));
     assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
     bench.all_done(1..=PAGES, "").await;
     let result = bench.result().await;
@@ -1957,6 +1957,21 @@ async fn pg_controller_pages_are_claimed_ahead_of_the_room() {
         assert_eq!(bench.submitted().len(), sent);
         assert!(bench.submitted().values().all(|times| *times == 1));
     }
+}
+
+/// The third claim step ends only once the third slice is exported, from the stock.
+#[tokio::test]
+async fn pg_controller_a_slice_with_enough_pages_waits_for_no_claim() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(60, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().beside = Some(("claim", 3, 3));
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    assert!(bench.ran("claim") >= 3);
+    bench.all_done(1..=60, "").await;
 }
 
 /// Each claim waits for the fetcher's lock, so a hold with pages left does not try at every slice.
