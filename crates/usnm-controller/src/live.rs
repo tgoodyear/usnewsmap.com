@@ -974,7 +974,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         limits: &Limits,
     ) -> anyhow::Result<Hold> {
         let whole = |n: i64| n.max(0) as usize;
-        let cap = whole(work.settings.refill_cap);
+        let cap = refill.hold_pages.unwrap_or(whole(work.settings.refill_cap));
         let (mut exported, mut waiting) = (Vec::new(), Waiting::default());
         if !limits.no_submit {
             let claims = work.claims.borrow();

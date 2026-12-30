@@ -59,6 +59,10 @@ pub struct Refill {
     /// Slices before the locks are given back.
     #[serde(default = "hold_slices")]
     pub hold_slices: usize,
+    /// Pages before the locks are given back, in place of the tick's `--refill-cap`, which can't
+    /// pass 10,000: a hold may be longer than one tick's refill.
+    #[serde(default)]
+    pub hold_pages: Option<usize>,
     /// Pages to claim beyond those of the next slice, for the times when the fetcher holds its
     /// lock and nothing can be claimed. None unless set.
     #[serde(default)]
@@ -200,8 +204,12 @@ impl Refill {
             "slice_pages is 1 to 500"
         );
         ensure!(
-            (1..=20).contains(&self.hold_slices),
-            "hold_slices is 1 to 20"
+            (1..=60).contains(&self.hold_slices),
+            "hold_slices is 1 to 60"
+        );
+        ensure!(
+            self.hold_pages.is_none_or(|n| (2..=30_000).contains(&n)),
+            "hold_pages is 2 to 30000"
         );
         ensure!(self.claim_ahead <= 10_000, "claim_ahead is at most 10000");
         ensure!(
@@ -356,6 +364,9 @@ mod tests {
             ("\"flags\"", "\"slice_pages\":501,\"flags\""),
             ("\"flags\"", "\"slice_pages\":1,\"hold_slices\":1,\"flags\""),
             ("\"flags\"", "\"hold_slices\":0,\"flags\""),
+            ("\"flags\"", "\"hold_slices\":61,\"flags\""),
+            ("\"flags\"", "\"hold_pages\":1,\"flags\""),
+            ("\"flags\"", "\"hold_pages\":30001,\"flags\""),
             ("\"flags\"", "\"claim_ahead\":10001,\"flags\""),
             ("\"flags\"", "\"refused_tries\":1,\"flags\""),
             ("\"flags\"", "\"refusals_pause\":0,\"flags\""),
