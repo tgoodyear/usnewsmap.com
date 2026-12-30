@@ -1,7 +1,7 @@
 import { createElement, useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { Brand } from "../components/Brand";
 import { TITLES } from "../route";
-import { longDate, postPath, POSTS, type Post } from "./posts";
+import { longDate, postHeadline, postPath, POSTS, type Post } from "./posts";
 
 // Each post's text is its own chunk, loaded when the post is opened.
 const bodies = import.meta.glob<{ default: ComponentType }>("./posts/*.mdx");
@@ -49,7 +49,7 @@ export default function BlogPage({ post }: { post: Post | null }) {
           <p className="blog-back">
             <a href="/blog">Blog</a>
           </p>
-          <h1>{post.title}</h1>
+          <h1>{postHeadline(post)}</h1>
           <p className="privacy-updated">
             <time dateTime={post.date}>{longDate(post.date)}</time>
           </p>
@@ -65,7 +65,7 @@ export default function BlogPage({ post }: { post: Post | null }) {
           <ul className="blog-list">
             {POSTS.map((entry) => (
               <li key={entry.slug}>
-                <a href={postPath(entry)}>{entry.title}</a>
+                <a href={postPath(entry)}>{postHeadline(entry)}</a>
                 <time dateTime={entry.date}>{longDate(entry.date)}</time>
                 <p>{entry.description}</p>
               </li>
