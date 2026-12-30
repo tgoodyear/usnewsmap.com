@@ -1212,6 +1212,20 @@ class FollowChunkTest(unittest.TestCase):
         self.root = Path(folder.name)
         (self.root / "curated" / "pages").mkdir(parents=True)
 
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required for the follower")
+    def test_loc_text_is_the_newest_runs_and_only_the_listed_pages(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        base = self.root / "curated/pages/xx_test/v01"
+        for run, text in (("20260101T000000Z", "old"), ("20260201T000000Z", "new")):
+            (base / run).mkdir(parents=True)
+            pq.write_table(pa.table({"doc_id": ["a", "b", "c"], "ocr_source": ["loc"] * 3,
+                                     "text": [text, text, ""]}), base / run / "p.parquet")
+        texts = feed.Texts(str(self.root / "curated"))
+        self.assertEqual(texts.loc("xx_test", 1, {"a", "c", "z"}), ({"a": "new"}, True))
+        self.assertEqual(texts.loc("xx_other", 1, {"a"}), ({}, False))
+
     @unittest.skipUnless(importlib.util.find_spec("pyarrow") and importlib.util.find_spec("PIL"),
                          "PyArrow and Pillow required for the follower")
     def test_a_part_chunk_waits_for_more_pages_until_overdue(self):
