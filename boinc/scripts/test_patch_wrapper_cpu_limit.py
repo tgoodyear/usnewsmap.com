@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -154,6 +155,12 @@ class CpuLimit(unittest.TestCase):
         self.assertIn(name, (HERE.parents[1] / ".github/workflows/boinc-mac-wrapper.yml").read_text())
         # The base image is rebuilt when the patch changes.
         self.assertIn(f"HEAD:boinc/scripts/{name}", (HERE / "build-boinc-images.sh").read_text())
+
+    def test_the_check_with_a_real_podman_uses_the_options_of_a_real_task(self):
+        sys.path.insert(0, str(HERE))
+        self.addCleanup(sys.path.remove, str(HERE))
+        self.assertEqual(tomllib.loads(load("check_wrapper_suspend").JOB),
+                         tomllib.loads((HERE.parent / "apps/job.toml").read_text()))
 
     def test_every_job_writes_its_limits_the_way_the_patch_removes_them(self):
         jobs = [args for p in (HERE.parent / "apps").rglob("job*.toml")

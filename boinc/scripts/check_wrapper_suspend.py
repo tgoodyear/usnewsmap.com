@@ -17,7 +17,7 @@ frozen  Podman can't, so the wrapper stops the processes. That is the packaged L
 killed  neither works, so the wrapper kills the container and starts it again later. For this
         `podman inspect` doesn't give the process ids, as if Podman were a client of another machine.
 
-The container has the limits of a real task. Where Podman can pause it they must hold. Without a
+The container has the options of a real task. Where Podman can pause it they must hold. Without a
 cgroup, crun ignores them and runc refuses to start the container, and the wrapper must then start
 it without them (#2748). --runtime picks one of the two instead of Podman's default. The security
 options must hold everywhere.
@@ -44,8 +44,8 @@ MARK = f"usnm-suspend-check-{os.getuid()}."
 BUSY = (f': {MARK}; echo run >> runs; n=$(cat turns 2>/dev/null || echo 0); '
         f'while [ ! -e finish ]; do sh -c ": {MARK}; i=0; while [ \\$i -lt 300000 ] || [ -e long ]; do i=\\$((i+1)); done"; '
         'n=$((n+1)); echo $n > turns; done')
-JOB = ('workdir = "/work"\ncreate_args = "--network=none --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges '
-       '--cpus=1 --memory=1536m --memory-swap=1536m --pids-limit=64"\n')
+JOB = ('workdir = "/work"\ncreate_args = "--network=none --read-only --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges '
+       '--cpus=1 --memory=1536m --memory-swap=1536m --pids-limit=64 --tmpfs=/tmp:rw,size=512m"\n')
 LIMITS = {"cpu.max": "100000 100000", "memory.max": str(1536 << 20), "memory.swap.max": "0", "pids.max": "64"}
 NO_LIMITS = "no CPU, memory or process limit is possible here"
 QUIET_SECS = 12  # longer than the 10 s between the wrapper's looks at the container
@@ -148,6 +148,15 @@ class Scenario:
         status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
         self.check(int(status["CapBnd"], 16) == 1 << 1 and status["NoNewPrivs"].strip() == "1",
                    "it has only the DAC_OVERRIDE capability and can't get more")
+        mounts = {}
+        for line in Path(f"/proc/{pid}/mountinfo").read_text().splitlines():
+            before, after = line.split(" - ")
+            mounts[before.split()[4]] = (before.split()[5].split(","), after.split()[0], after.split()[2])
+        self.check("ro" in mounts["/"][0], "its root filesystem is read-only")
+        tmp = mounts.get("/tmp", ((), "", ""))
+        self.check(tmp[1] == "tmpfs" and "size=524288k" in tmp[2].split(","), "/tmp is a tmpfs of 512 MiB")
+        interfaces = {line.split(":")[0].strip() for line in Path(f"/proc/{pid}/net/dev").read_text().splitlines()[2:]}
+        self.check(interfaces == {"lo"}, f"it has no network: {interfaces}")
         dropped = NO_LIMITS in (self.task.dir / "stderr.txt").read_text()
         if self.expect == "paused":
             found = limits(pid)
