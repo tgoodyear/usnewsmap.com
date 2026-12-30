@@ -2,7 +2,7 @@
 
 Run OCR and quality checks on historical newspapers with BOINC on Linux, macOS or Windows. Tasks process page images, extracted text or word crops. The project checks returned outputs before using them in search or quality audits.
 
-Status: a pilot for trusted friends. The project server is up and work goes out only in small hand-picked cohorts. Every step below that has not been tried on a real host is marked UNVERIFIED. Operator docs: [docs/boinc/README.md](../README.md) and [boinc-quality.md](../apps/quality.md).
+Status: open to anyone. Create an account at <https://boinc.usnewsmap.com/> and join. Work goes out as pages become ready, and it sometimes runs short. Every step below that has not been tried on a real host is marked UNVERIFIED. Operator docs: [docs/boinc/README.md](../README.md) and [boinc-quality.md](../apps/quality.md).
 
 ## Why volunteer?
 
@@ -36,7 +36,7 @@ Use only a computer you own or have permission to use. BOINC lets you limit
 resources, run only while idle, pause, or select **No new tasks** while existing
 work finishes. Local computing preferences affect other BOINC projects too.
 
-This pilot may have no work or supported app for your device. You can install
+There may be no work or supported app for your device. You can install
 BOINC and register or attach later. Start with the
 [Linux quick start](linux.md), [Windows quick start](windows.md),
 [macOS quick start](macos.md)
@@ -591,13 +591,13 @@ boinccmd --get_project_status   # expect: an entry whose master URL is https://b
 
 `boinccmd --get_messages 0` then shows `Master file download succeeded` and `Scheduler request completed`. For **container apps only**, the client also logs `Docker: version ... (podman)` at start-up; a missing runtime prevents container work, not native CPU or GPU apps.
 
-Set idle-only processing and conservative limits in your BOINC preferences, as the pilot asks. On a headless host or a container, the client may log `Suspending computation - CPU is busy` because it sees the whole machine's load; set `<suspend_cpu_usage>0</suspend_cpu_usage>` in `/var/lib/boinc/global_prefs_override.xml` and run `boinccmd --read_global_prefs_override`.
+Set idle-only processing and conservative limits in your BOINC preferences, as the project asks. On a headless host or a container, the client may log `Suspending computation - CPU is busy` because it sees the whole machine's load; set `<suspend_cpu_usage>0</suspend_cpu_usage>` in `/var/lib/boinc/global_prefs_override.xml` and run `boinccmd --read_global_prefs_override`.
 
 To view your task history, log in to the project website with the same account and open your account page's **Tasks** link. The account-scoped list checks ownership. **Privacy limitation:** BOINC also accepts a `hostid` on the results page without checking that the signed-in user owns that host, so another signed-in volunteer with a host ID can view its task history.
 
 ## 3. What you will run
 
-Work goes out in explicit cohorts of 1 to 100 pages that the project selects by hand ([boinc/boundaries-and-monitoring.md](../server/boundaries-and-monitoring.md#boundaries)), so it's normal to see no tasks for a while. Container apps pull a pinned OCI worker image named in the app version; native apps (`usnm_quality` and `usnm_qwen`) run directly on the host without a container runtime.
+Most work comes from an automatic queue ([how the queue is fed](../server/batch-scheduler.md#queue-fed-work)). It sometimes runs short, so it's normal to see no tasks for a while. Container apps pull a pinned OCI worker image named in the app version; native apps (`usnm_quality` and `usnm_qwen`) run directly on the host without a container runtime.
 
 | App            | Runtime                                                                                                                  | What a task does                                                                                                                                                                                          | Downloads                                                                                              | Returns                                                                                                         |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
@@ -665,7 +665,7 @@ Success: a task moves from downloading to running to uploaded, and the event log
 
 ## 6. Troubleshooting
 
-- **No tasks.** Work goes out in small cohorts; there may be none queued. Run `boinccmd --project https://boinc.usnewsmap.com/ update` and check the event log.
+- **No tasks.** The queue sometimes runs short, so there may be none waiting. Run `boinccmd --project https://boinc.usnewsmap.com/ update` and check the event log.
 - **Client will not start.** Read `journalctl -u boinc-client.service`. A slot or SELinux error needs the slots-only label; missing limits need a working user systemd session, cgroup v2 and writable delegated cgroups. Re-run the setup preview and fix its diagnostic. Do not disable the preflight to accept work.
 - **Tasks fail at once.** Check the event log for a runtime or slot error. A hello-world check alone is insufficient; the startup preflight exercises the real task limits and mount.
 - **Upload fails.** An upload error is not a completed acceptance test even if the scheduler receives a completion report. Preserve a local result when diagnosing, stop requesting new tasks, and report the upload-server message to the project operator.
