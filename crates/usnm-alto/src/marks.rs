@@ -44,8 +44,9 @@ pub struct Reading {
     pub software: Option<String>,
     /// When the page was read, as written in the header. BOINC reads don't hold it.
     pub processed: Option<String>,
-    /// The BOINC host that read the page.
-    pub host: Option<u64>,
+    /// The BOINC hosts its notes name. The controller adds its note to the worker's own XML and
+    /// leaves any the worker wrote, so a second one is the worker's word.
+    pub hosts: Vec<u64>,
     /// The re-read list it was read under ([`column_cut_reread`]).
     pub column_cut_reread: Option<String>,
 }
@@ -65,17 +66,17 @@ pub fn reading(alto: &[u8]) -> Reading {
             .map(|(name, version)| format!("{name}/{version}")),
     };
     let processed = between(head, "<processingDateTime>", "<").map(|t| t.trim().to_owned());
-    let host = between(
-        head,
-        &format!("fileIdentifierLocation=\"{BOINC_HOST_NOTE}\">"),
-        "<",
-    )
-    .and_then(|h| h.trim().parse().ok());
+    // All of the text: a comment with `<Layout` in it doesn't hide the controller's note.
+    let hosts = text
+        .split(&format!("fileIdentifierLocation=\"{BOINC_HOST_NOTE}\">"))
+        .skip(1)
+        .filter_map(|rest| rest.split_once('<')?.0.trim().parse().ok())
+        .collect();
     Reading {
         engine,
         software,
         processed,
-        host,
+        hosts,
         column_cut_reread: column_cut_reread(head.as_bytes()),
     }
 }
@@ -108,10 +109,21 @@ mod tests {
                 engine: None,
                 software: Some("tesseract/5.5.0".into()),
                 processed: None,
-                host: Some(208),
+                hosts: vec![208],
                 column_cut_reread: Some(list),
             }
         );
+    }
+
+    #[test]
+    fn a_note_the_worker_wrote_does_not_hide_the_controllers() {
+        let note = |h: &str| {
+            format!(
+                "<fileIdentifier fileIdentifierLocation=\"usnm_boinc_host\">{h}</fileIdentifier>"
+            )
+        };
+        let alto = format!("<alto>{}<!-- <Layout -->{}", note("999"), note("208"));
+        assert_eq!(reading(alto.as_bytes()).hosts, [999, 208]);
     }
 
     #[test]
@@ -120,7 +132,7 @@ mod tests {
             b"<alto><processingDateTime>2026-10-18T14:26:04Z</processingDateTime>\
               <processingStepSettings>ocr_engine=tesseract/5.5.0 profile=frak2021 image=x\n\
               granularity=word</processingStepSettings><softwareName>tesseract</softwareName>\
-              <Layout><x fileIdentifierLocation=\"usnm_boinc_host\">3</x>",
+              <Layout><softwareName>other 1.0</softwareName>",
         );
         assert_eq!(
             r,

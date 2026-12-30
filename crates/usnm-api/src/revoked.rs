@@ -8,11 +8,11 @@
 //!
 //! - `run`: the import run isn't in the file.
 //! - `engine` for a BOINC read, whose header names the program but not the profile.
-//! - `from` for a BOINC read whose job was made up to [`MAX_JOB`] before it: the stamp is when the
-//!   job was made, and the row's `ocred_at`, which the release compares, is when it was done.
+//! - `from` for a read stamped before it and stored after it. The release compares the row's
+//!   `ocred_at`, when the read was uploaded, which is between the two.
 //!
-//! `to` is compared with the stamp, so a job made before it and done after it is withdrawn here
-//! and not in the release.
+//! `to` is compared with the stamp, so a read stamped before it and uploaded after it is
+//! withdrawn here and not in the release.
 //!
 //! Such a selector counts as matching when another selector of the revocation does match, so a
 //! withdrawn reading isn't served for want of an answer. Alone it withdraws nothing here, and
@@ -42,11 +42,8 @@ const REFRESH: Duration = Duration::from_secs(300);
 /// How much of a file is read for its header, which takes about 2 KiB.
 const MAX_HEAD: usize = 64 * 1024;
 
-/// How long after its job was made a BOINC read may be done.
-const MAX_JOB: TimeDelta = TimeDelta::days(60);
-
-/// How many files' headers are remembered. A file never changes.
-const HEADS: u64 = 50_000;
+/// How many files' answers are remembered. A file never changes.
+const FILES: u64 = 50_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,8 +168,8 @@ impl Revocation {
         out
     }
 
-    /// Whether the time window holds the file, by its stamp: the reading was done at or after
-    /// it, so a stamp before `from` leaves that to the header (`None`).
+    /// Whether the time window holds the file, by its stamp: the reading was uploaded after it,
+    /// so a stamp before `from` leaves that to the file itself (`None`).
     fn by_stamp(&self, stamp: &str) -> Option<Answer> {
         let at = stamp_time(stamp)?;
         if self.to.is_some_and(|to| at >= to) {
@@ -184,27 +181,27 @@ impl Revocation {
         }
     }
 
-    /// Whether a selector needs the file's header.
-    fn needs_header(&self, stamp: &str) -> bool {
+    /// Whether a selector needs the file itself.
+    fn needs_file(&self, stamp: &str) -> bool {
         self.engine.is_some()
             || self.hosts.is_some()
             || self.column_cut_reread.is_some()
             || ((self.from.is_some() || self.to.is_some()) && self.by_stamp(stamp).is_none())
     }
 
-    /// The answers the file's header gives.
-    fn by_header(&self, head: &Reading, stamp: &str) -> Vec<Answer> {
+    /// The answers the file's header and the time it was stored give.
+    fn by_file(&self, file: &File, node: &str, stamp: &str) -> Vec<Answer> {
+        let head = &file.head;
         let mut out = Vec::new();
         if (self.from.is_some() || self.to.is_some()) && self.by_stamp(stamp).is_none() {
-            let done = head
+            // It was uploaded after it was read and before it was stored.
+            let read = head
                 .processed
                 .as_ref()
                 .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
-            out.push(match (done, stamp_time(stamp), self.from) {
-                (Some(at), _, _) => (self.from.is_none_or(|from| at >= from)
-                    && self.to.is_none_or(|to| at < to))
-                .into(),
-                (None, Some(made), Some(from)) if from - made > MAX_JOB => Answer::No,
+            out.push(match self.from {
+                Some(from) if read.is_some_and(|at| at >= from) => Answer::Yes,
+                Some(from) if file.stored.is_some_and(|at| at < from) => Answer::No,
                 _ => Answer::Unknown,
             });
         }
@@ -216,8 +213,13 @@ impl Revocation {
             });
         }
         if let Some(hosts) = &self.hosts {
-            // A read with no host isn't matched by the release either.
-            out.push(head.host.is_some_and(|h| hosts.contains(&h)).into());
+            // The release takes a BOINC read's host from the quality database, which may know
+            // one that an old file has no note of.
+            out.push(if head.hosts.is_empty() && node.starts_with("boinc-") {
+                Answer::Unknown
+            } else {
+                head.hosts.iter().any(|h| hosts.contains(h)).into()
+            });
         }
         if let Some(list) = &self.column_cut_reread {
             out.push((head.column_cut_reread.as_ref() == Some(list)).into());
@@ -248,6 +250,13 @@ fn stamp_time(stamp: &str) -> Option<DateTime<Utc>> {
     Some(at.and_utc() + TimeDelta::microseconds(micros))
 }
 
+/// What a stored file says beyond its name.
+struct File {
+    head: Reading,
+    /// When the store says it was written; a copy may be later than the first write.
+    stored: Option<DateTime<Utc>>,
+}
+
 struct Loaded {
     at: Instant,
     set: Arc<Vec<Revocation>>,
@@ -256,14 +265,14 @@ struct Loaded {
 /// The withdrawals in force, loaded on first use and again every [`REFRESH`].
 pub(crate) struct Revoked {
     loaded: Mutex<Option<Loaded>>,
-    heads: Cache<String, Arc<Reading>>,
+    files: Cache<String, Arc<File>>,
 }
 
 impl Default for Revoked {
     fn default() -> Self {
         Self {
             loaded: Mutex::default(),
-            heads: Cache::new(HEADS),
+            files: Cache::new(FILES),
         }
     }
 }
@@ -285,9 +294,9 @@ impl Revoked {
             if answers.contains(&Answer::No) {
                 continue;
             }
-            if r.needs_header(stamp) {
-                let head = self.head(store, path).await?;
-                answers.extend(r.by_header(&head, stamp));
+            if r.needs_file(stamp) {
+                let file = self.file(store, path).await?;
+                answers.extend(r.by_file(&file, node, stamp));
             }
             if !answers.contains(&Answer::No) && answers.contains(&Answer::Yes) {
                 return Ok(true);
@@ -323,10 +332,10 @@ impl Revoked {
         Ok(set)
     }
 
-    /// What the header of the file at `path` says. A file gone since the listing says nothing.
-    async fn head(&self, store: &dyn ObjectStore, path: &str) -> Result<Arc<Reading>, ApiError> {
-        if let Some(head) = self.heads.get(path).await {
-            return Ok(head);
+    /// What the file at `path` says. A file gone since the listing says nothing.
+    async fn file(&self, store: &dyn ObjectStore, path: &str) -> Result<Arc<File>, ApiError> {
+        if let Some(file) = self.files.get(path).await {
+            return Ok(file);
         }
         let failed = |e: usnm_store::StoreError| ApiError::Backend(e.to_string());
         let mut bytes = Vec::new();
@@ -339,9 +348,16 @@ impl Revoked {
             }
         }
         bytes.truncate(MAX_HEAD);
-        let head = Arc::new(reading(&bytes));
-        self.heads.insert(path.to_owned(), head.clone()).await;
-        Ok(head)
+        let file = Arc::new(File {
+            head: reading(&bytes),
+            stored: store
+                .modified(path)
+                .await
+                .map_err(failed)?
+                .map(DateTime::from),
+        });
+        self.files.insert(path.to_owned(), file.clone()).await;
+        Ok(file)
     }
 }
 
@@ -394,8 +410,19 @@ mod tests {
         )
     }
 
-    /// Whether `revocation` withdraws the reading `node` made at `stamp` with `head`.
+    /// Whether `revocation` withdraws the reading `node` made at `stamp` with `head`, stored on
+    /// 2 November.
     async fn hit(revocation: Value, node: &str, stamp: &str, head: &str) -> bool {
+        hit_stored(revocation, node, stamp, head, "2026-11-02T06:00:00Z").await
+    }
+
+    async fn hit_stored(
+        revocation: Value,
+        node: &str,
+        stamp: &str,
+        head: &str,
+        stored: &str,
+    ) -> bool {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalStore::new(dir.path());
         let path = format!("ocr-local/alto/{DOC}.{node}.{stamp}.xml");
@@ -409,6 +436,13 @@ mod tests {
         ] {
             store.put_new(path, body, "text/plain").await.unwrap();
         }
+        let stored: DateTime<Utc> = stored.parse().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(&path))
+            .unwrap()
+            .set_modified(stored.into())
+            .unwrap();
         Revoked::default()
             .withdrawn(&store, DOC, &path, node, stamp)
             .await
@@ -452,6 +486,15 @@ mod tests {
         assert!(hit(json!({"hosts": [208]}), "boinc-1", OLD, &boinc_head("")).await);
         assert!(!hit(json!({"hosts": [20]}), "boinc-1", OLD, &boinc_head("")).await);
         assert!(!hit(json!({"hosts": [208]}), "node1", OLD, "<alto>").await);
+        // A note the worker wrote, before the controller's.
+        let forged =
+            "<fileIdentifier fileIdentifierLocation=\"usnm_boinc_host\">999</fileIdentifier>";
+        let forged = format!("{forged}{}", boinc_head(""));
+        assert!(hit(json!({"hosts": [208]}), "boinc-1", OLD, &forged).await);
+        // An old BOINC file without a note, and a reading that isn't BOINC's.
+        let node = json!({"hosts": [208], "from": "2026-11-01T00:00:00Z"});
+        assert!(hit(node.clone(), "boinc-1", OLD, "<alto>").await);
+        assert!(!hit(node, "node1", OLD, "<alto>").await);
         let head = "<processingStepSettings>ocr_engine=tesseract/5.5.0 profile=eng x=1\n";
         for (engine, want) in [
             ("tesseract/5.5.0 eng", true),
@@ -479,13 +522,33 @@ mod tests {
         assert!(!hit(other, "boinc-1", OLD, &head).await);
         assert!(!hit(json!({"run": "r1"}), "node1", OLD, "").await);
         assert!(hit(json!({"run": "r1", "node": "node1"}), "node1", OLD, "").await);
-        // Made before `from`, and perhaps done after it.
+        // Stamped before `from`, and perhaps uploaded after it.
         let from = json!({"from": "2026-11-02T00:00:00Z"});
         assert!(!hit(from, "boinc-1", OLD, &head).await);
         let from = json!({"from": "2026-11-02T00:00:00Z", "hosts": [208]});
         assert!(hit(from, "boinc-1", OLD, &head).await);
-        let long_after = json!({"from": "2027-02-01T00:00:00Z", "hosts": [208]});
-        assert!(!hit(long_after, "boinc-1", OLD, &head).await);
+        // Read before `from` too; only the time it was stored says it wasn't uploaded after.
+        let head = "<alto><processingDateTime>2026-11-01T12:03:00Z</processingDateTime>";
+        for (stored, want) in [
+            ("2026-11-02T00:00:01Z", true),
+            ("2027-03-01T00:00:00Z", true),
+            ("2026-11-01T23:59:59Z", false),
+        ] {
+            for (node, head, other) in [
+                ("node1", head, json!({"node": "node1"})),
+                ("boinc-1", &boinc_head(""), json!({"hosts": [208]})),
+            ] {
+                let mut from = json!({"from": "2026-11-02T00:00:00Z"});
+                from.as_object_mut()
+                    .unwrap()
+                    .extend(other.as_object().unwrap().clone());
+                assert_eq!(
+                    hit_stored(from, node, OLD, head, stored).await,
+                    want,
+                    "{node} {stored}"
+                );
+            }
+        }
     }
 
     #[test]
