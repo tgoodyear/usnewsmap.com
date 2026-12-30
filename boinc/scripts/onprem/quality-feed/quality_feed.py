@@ -5,7 +5,8 @@ It runs in the batch container and makes no LoC request. Each page's
 scan comes from the storage host's scan server (the keep set on tank, read over the LAN), its texts
 from the on-prem curated copy (/srv/curated, read-only), and its ALTO is empty, as in
 v1-wave9 (LoC's ALTO would be a LoC request, and the scan-fetch container's fetcher is the only LoC client).
-Our own ALTO, where ocr-local has it, goes beside the texts as <doc_id>.ours.xml.
+Our own reading is the newest that ocr-local/revoked/ hasn't withdrawn; its ALTO goes beside
+the texts as <doc_id>.ours.xml. A revocation file that can't be read stops the run.
 
   quality_feed.py select --index FILE --staged FILE --curated DIR --count N --out FILE
       [--order damage|fetched]
@@ -42,6 +43,7 @@ A file it can't read fails it, naming the file on stderr.
 """
 import argparse
 import concurrent.futures
+import datetime
 import glob
 import hashlib
 import io
@@ -262,12 +264,109 @@ def cmd_select(a):
 # --- run ------------------------------------------------------------------------------
 
 
+class BadRevocation(Exception):
+    """A file under ocr-local/revoked/ that can't be applied. The run stops: a withdrawn reading
+    mustn't be scored as ours because the file that withdraws it has a typo."""
+
+
+def engine_key(tag):
+    """usnm_ocr_local::report::engine_key: `<family>/<version> <profile>`, or the tag as it is."""
+    first, *rest = tag.split(" ")
+    profile = next((x[len("profile="):] for x in rest if x.startswith("profile=")), None)
+    return tag if profile is None else f"{first} {profile}"
+
+
+def doc_hash(doc_id):
+    """usnm_state::ocr_local::doc_hash as 16 lowercase hex digits, the form doc_hashes lists."""
+    return hashlib.sha256(doc_id.encode()).hexdigest()[:16]
+
+
+class Revocation:
+    """One ocr-local/revoked/<stamp>.json, with the fields, checks and match rules of
+    usnm_ocr_local::replace::Revocation: every selector given must match.
+
+    `hosts` names BOINC computers, which only the quality database can tie to a reading. The
+    feeder has no database, so it treats every BOINC reading the other selectors match as
+    withdrawn: some good readings go unscored, and no withdrawn one is sent."""
+
+    TEXT = ("reason", "reference", "node", "engine", "run", "source", "column_cut_reread")
+    TIMES = ("from", "to", "at")
+    LISTS = ("doc_ids", "doc_hashes", "hosts")
+    SELECTORS = ("node", "engine", "run", "from", "to", "doc_ids", "doc_hashes", "hosts", "column_cut_reread")
+
+    def __init__(self, raw):
+        if not isinstance(raw, dict):
+            raise ValueError("isn't a JSON object")
+        unknown = sorted(set(raw) - {*self.TEXT, *self.TIMES, *self.LISTS})
+        if unknown:
+            raise ValueError(f"has unknown fields: {', '.join(unknown)}")
+        v = {k: raw.get(k) for k in (*self.TEXT, *self.TIMES, *self.LISTS)}
+        for k in self.TEXT:
+            if v[k] is not None and (not isinstance(v[k], str) or not v[k].strip()):
+                raise ValueError(f"has an empty `{k}` or one that isn't text")
+        for k in self.TIMES:
+            if v[k] is not None:
+                v[k] = self._time(k, v[k])
+        for k in self.LISTS:
+            if v[k] is not None and not isinstance(v[k], list):
+                raise ValueError(f"has a `{k}` that isn't a list")
+        if v["reason"] is None or v["reference"] is None:
+            raise ValueError("has no reason or reference")
+        if all(v[k] is None for k in self.SELECTORS):
+            raise ValueError("names no node, engine, run, time, host, page or re-read list")
+        if v["column_cut_reread"] is not None and not re.fullmatch(r"[0-9a-f]{64}", v["column_cut_reread"]):
+            raise ValueError("has a `column_cut_reread` that isn't 64 lowercase hex digits")
+        if v["hosts"] is not None and (
+                not v["hosts"] or any(type(h) is not int or h < 0 for h in v["hosts"])):
+            raise ValueError("has an empty host list or a host that isn't a number")
+        listed = set()
+        for d in v["doc_ids"] or []:
+            if not isinstance(d, str) or not d or d.strip() != d:
+                raise ValueError(f"lists an empty doc id or one with spaces around it: {d!r}")
+            listed.add(doc_hash(d))
+        for h in v["doc_hashes"] or []:
+            if not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{16}", h):
+                raise ValueError(f"has a doc hash that isn't 16 lowercase hex digits: {h!r}")
+            listed.add(h)
+        self.listed = listed if v["doc_ids"] is not None or v["doc_hashes"] is not None else None
+        if self.listed is not None:
+            if not listed:
+                raise ValueError("has an empty page list")
+            if v["at"] is None or v["source"] is None:
+                raise ValueError("lists pages without `at` and `source`")
+        if v["from"] and v["to"] and v["from"] >= v["to"]:
+            raise ValueError("has `from` at or after `to`, which matches nothing")
+        self.v = v
+
+    @staticmethod
+    def _time(name, text):
+        if not isinstance(text, str):
+            raise ValueError(f"has a `{name}` that isn't a time")
+        at = datetime.datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", text))
+        if at.tzinfo is None:
+            raise ValueError(f"has a `{name}` without a time zone")
+        return at
+
+    def matches(self, row, run):
+        v, at = self.v, row["ocred_at"]
+        engine = row["ocr_engine"] or ""
+        return ((v["node"] is None or v["node"] == row["node"])
+                and (v["engine"] is None or v["engine"] in (engine, engine_key(engine)))
+                and (v["run"] is None or v["run"] == run)
+                and (v["column_cut_reread"] is None or v["column_cut_reread"] == row.get("column_cut_reread"))
+                and (v["from"] is None or at >= v["from"])
+                and (v["to"] is None or at < v["to"])
+                and (self.listed is None or doc_hash(row["doc_id"]) in self.listed)
+                and (v["hosts"] is None or row["node"].startswith("boinc-")))
+
+
 class Texts:
     """LoC's text, American Stories and ocr-local for a set of pages, from the curated copy."""
 
     def __init__(self, curated):
         self.curated = curated
         self._ours_alto = None
+        self._revoked = {}
         self._has_loc = set()
 
     def _loc_files(self, batch, bv):
@@ -303,25 +402,57 @@ class Texts:
                         got[x["doc_id"]] = x["text"]
         return got
 
+    def revocations(self):
+        """Every withdrawal under ocr-local/revoked/. The files are create-only, so one that was
+        read once is kept; the directory is listed each time, so a new one counts at once."""
+        base = os.path.join(self.curated, "ocr-local/revoked")
+        try:
+            names = sorted(n for n in os.listdir(base) if n.endswith(".json"))
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            if name not in self._revoked:
+                try:
+                    with open(os.path.join(base, name), encoding="utf-8") as f:
+                        self._revoked[name] = Revocation(json.load(f))
+                except ValueError as e:  # JSON and UTF-8 errors are ValueErrors too
+                    raise BadRevocation(f"ocr-local/revoked/{name} {e}") from e
+        return [self._revoked[name] for name in names]
+
     def ours(self, lccn, docs):
+        """doc_id -> (engine, source, text, node of the ALTO that goes with it or None): each
+        page's newest reading that isn't withdrawn."""
         import pyarrow.parquet as pq
 
-        got = {}
+        revoked = self.revocations()
+        got, withdrawn = {}, set()
         files = sorted(glob.glob(os.path.join(self.curated, "ocr-local/pages", lccn, "*.parquet")))
         for fp in files:  # names start with the run time, so the newest wins
-            for x in pq.read_table(fp, columns=["doc_id", "ocr_engine", "ocr_source", "text"]).to_pylist():
-                if x["doc_id"] in docs and x["text"]:
-                    got[x["doc_id"]] = (x["ocr_engine"] or "", x["ocr_source"] or "", x["text"])
-        return got
+            run = os.path.basename(fp)[:-len(".parquet")]
+            columns = ["doc_id", "ocr_engine", "ocr_source", "text", "node", "ocred_at"]
+            if "column_cut_reread" in pq.read_schema(fp).names:  # only files with marked rows have it
+                columns.append("column_cut_reread")
+            for x in pq.read_table(fp, columns=columns).to_pylist():
+                if x["doc_id"] not in docs or not x["text"]:
+                    continue
+                if any(r.matches(x, run) for r in revoked):
+                    withdrawn.add((x["doc_id"], x["node"]))
+                else:
+                    got[x["doc_id"]] = (x["ocr_engine"] or "", x["ocr_source"] or "", x["text"], x["node"])
+        # An ALTO's name gives its node, not its run: where the same node also has a withdrawn
+        # reading of the page, the file could be that one's.
+        return {d: (*g[:3], None if (d, g[3]) in withdrawn else g[3]) for d, g in got.items()}
 
-    def ours_alto(self, doc_id):
+    def ours_alto(self, doc_id, node):
+        """The newest ALTO `node` wrote for the page (`<doc_id>.<node>.<stamp>.xml`)."""
         if self._ours_alto is None:
             idx = {}
             for name in sorted(os.listdir(os.path.join(self.curated, "ocr-local/alto"))):
-                if name.endswith(".xml"):
-                    idx[name.split(".", 1)[0]] = name  # sorted: the newest file wins
+                parts = name.split(".")
+                if len(parts) >= 4 and parts[-1] == "xml":
+                    idx[parts[0], ".".join(parts[1:-2])] = name  # sorted: the newest file wins
             self._ours_alto = idx
-        name = self._ours_alto.get(doc_id)
+        name = self._ours_alto.get((doc_id, node))
         return os.path.join(self.curated, "ocr-local/alto", name) if name else None
 
 
@@ -559,7 +690,9 @@ def prepare_page(server, texts, p, loc_text, as_text, ours, full_res=False):
     if ours and normalize_text(ours[2]).strip():
         readers.append({"alto": False, "name": reader_name(ours[0], ours[1]), "regions": [],
                         "source": "ocr-local:" + (ours[1] or "tesseract"), "text": normalize_text(ours[2])})
-    return jpg, empty_alto(w, h), {"page": None, "readers": readers}, texts.ours_alto(p["doc_id"])
+    # Only beside the reading it belongs to: any other ALTO may be a withdrawn reading's.
+    alto = texts.ours_alto(p["doc_id"], ours[3]) if ours and ours[3] else None
+    return jpg, empty_alto(w, h), {"page": None, "readers": readers}, alto
 
 
 def cached_alto(cache, doc):
