@@ -70,6 +70,14 @@ const LOCKED_MOST: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(30 * 60)
 };
+/// How long a hold with nothing left to send tries again itself, and the pause between two tries.
+/// The next hold would first read every journal once more, which takes minutes, and the fetcher
+/// may have its lock again by then.
+const LOCKED_HERE: (Duration, Duration) = if cfg!(test) {
+    (Duration::from_millis(5), Duration::from_millis(10))
+} else {
+    (Duration::from_secs(5 * 60), Duration::from_secs(15))
+};
 /// Why a hold did nothing: the fetcher held its lock, so nobody knows what the queues have.
 const CLAIMS_LOCKED: &str = "claims_locked";
 /// Why a hold did nothing: the ledger holds nothing in its shadow mode.
@@ -358,7 +366,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         Ok(())
     }
 
-    /// Waits without any lock, and ends the wait early with the worker.
+    /// Waits, and ends the wait early with the worker.
     async fn rest(&self, wait: Duration) -> anyhow::Result<()> {
         let from = Instant::now();
         loop {
@@ -906,6 +914,8 @@ impl<'a, R: Runner> Worker<'a, R> {
         // Room that is given back makes for smaller slices, not for more of them. Jobs that wait for
         // another try must not keep new pages out of every hold, so there is always one slice.
         let mut slices = refill.hold_slices.saturating_sub(submits.len()).max(1);
+        // Since when the fetcher's lock is all that stops this hold.
+        let mut locked: Option<Instant> = None;
         loop {
             // Three slices at a time: one is submitted while the next is exported and the one after
             // it is claimed. The host's submit and export take different locks. Until BOINC took
@@ -961,7 +971,23 @@ impl<'a, R: Runner> Worker<'a, R> {
                 why = JOBS_REFUSED;
                 break;
             }
-            // Nothing is left that was claimed before.
+            // Nothing is left that was claimed before. What is under way goes out first: a try
+            // beside it would hold it up.
+            let idle = next.taken == 0
+                && submits.is_empty()
+                && made.slice.is_none()
+                && !made.full
+                && made.unused == 0;
+            if next.busy && idle && work.from.elapsed() < HOLD_MOST {
+                let since = *locked.get_or_insert_with(Instant::now);
+                if since.elapsed() < LOCKED_HERE.0 {
+                    self.rest(LOCKED_HERE.1).await?;
+                    continue;
+                }
+            }
+            if next.taken > 0 {
+                locked = None;
+            }
             if next.busy {
                 why = CLAIMS_LOCKED;
                 closing = true;

@@ -1830,6 +1830,21 @@ async fn pg_controller_a_claim_waits_for_the_fetcher() {
     bench.all_done(1..=5, "").await;
 }
 
+/// A short run of the fetcher does not cost another reading of all journals.
+#[tokio::test]
+async fn pg_controller_a_hold_waits_out_a_short_run_of_the_fetcher() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(5, Mode::Live, "").await else {
+        return;
+    };
+    bench.fake.world.borrow_mut().busy = 1;
+    bench.step("w1").await;
+    bench.all_done(1..=5, "").await;
+    // The second hold finds the queue empty.
+    assert_eq!(bench.result().await["refill"]["holds"], 2);
+    assert_eq!(bench.ran("batch-inventory"), 2);
+}
+
 /// The tick keeps the lock for a whole gold run.
 #[tokio::test]
 async fn pg_controller_a_tick_that_keeps_the_admission_lock_is_no_failure() {
