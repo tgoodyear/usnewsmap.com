@@ -87,7 +87,7 @@ Synthetic fixtures run the real seeder against local stores:
 
 A read-only listing of the production curated store on 5 November 2026 found
 no objects under `ocr-local/alternates/`, `ocr-local/alternate-decisions/` or
-`ocr-local/alternate-supersession/`. Production's ingest settings on CT 215
+`ocr-local/alternate-supersession/`. Production's ingest settings on the preparation container
 don't set `USNM_OCR_SEED_SUPERSESSION`. No page is selected, so confirmed
 avoidable pages remain **0**, and avoided cost remains unknown.
 

@@ -203,9 +203,8 @@ class OnpremPipeline(Pipeline):
             validate(value)
         except (ValueError, KeyError, TypeError) as exc:
             raise PipelineError("invalid on-prem artifact manifest") from exc
-        if (value["env"] != self.config["env"] or value["host"] != self.config["onprem_host"]
-                or value["ct"] != self.config["onprem_ct"] or value["release"] != self.release()):
-            raise PipelineError("on-prem manifest target/release mismatch")
+        if value["env"] != self.config["env"] or value["release"] != self.release():
+            raise PipelineError("on-prem manifest environment/release mismatch")
         return value
 
     def review(self, label, work, keys):
@@ -269,8 +268,8 @@ class OnpremPipeline(Pipeline):
                 raise PipelineError("the connection failed or was lost during the image build" + still_held) from exc
             raise
         images["worker"] = None
-        value = dict(schema=1, env=self.config["env"], host=self.config["onprem_host"],
-                     ct=self.config["onprem_ct"], source_commit=commit,
+        # The target host and container stay out: the manifest is committed to a public repository.
+        value = dict(schema=1, env=self.config["env"], source_commit=commit,
                      release=self.release(), images=images, worker=None)
         path = work / self.settings
         path.parent.mkdir(parents=True, exist_ok=True)

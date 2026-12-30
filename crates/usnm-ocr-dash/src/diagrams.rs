@@ -868,7 +868,13 @@ mod tests {
                 }
             }
             for name in [
-                "pve", "unifi", ".tjg.fyi", "/tank", "/srv/", "ocr-node", "node3",
+                "pve",
+                "unifi",
+                ".lab.example",
+                "/tank",
+                "/srv/",
+                "ocr-node",
+                "node3",
             ] {
                 assert!(!t.to_lowercase().contains(name), "internal name {name}");
             }

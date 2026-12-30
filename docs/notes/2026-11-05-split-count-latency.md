@@ -1,6 +1,6 @@
 # What the split count costs an uncached search
 
-**Status:** measured; nothing changed in production · **Date:** 5 November 2026 · **Measured on:** the public API serving `pages-v20261026-1` (399 splits, 23.77M pages), uncached; and synthetic indexes of 120,000 pages on the shared dev host (CT 240, 4 cores, load average 10 to 30), Quickwit 0.9.1 with production's searcher settings · **Code:** `crates/usnm-ingest/tests/split_latency.rs`, `crates/usnm-ingest/tests/synthetic/mod.rs`; [05 §5.5.1](../design/05-search-and-storage.md#551-quickwit-index-config-validated-in-s-2) · **Issues:** #1430, #1518
+**Status:** measured; nothing changed in production · **Date:** 5 November 2026 · **Measured on:** the public API serving `pages-v20261026-1` (399 splits, 23.77M pages), uncached; and synthetic indexes of 120,000 pages on the shared dev container (4 cores, load average 10 to 30), Quickwit 0.9.1 with production's searcher settings · **Code:** `crates/usnm-ingest/tests/split_latency.rs`, `crates/usnm-ingest/tests/synthetic/mod.rs`; [05 §5.5.1](../design/05-search-and-storage.md#551-quickwit-index-config-validated-in-s-2) · **Issues:** #1430, #1518
 
 ## The question
 

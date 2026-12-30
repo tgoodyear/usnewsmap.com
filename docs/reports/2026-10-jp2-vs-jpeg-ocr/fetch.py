@@ -7,7 +7,7 @@ the sample file):
   page.jp2   the original JP2 from the batch bag
   loc.xml    LoC's own ALTO for the page, from the same bag
 
-A file the scan server in CT 211 already holds (the keep set) comes from
+A file the scan server already holds (the keep set) comes from
 there. Everything else comes from LoC's tile.loc.gov, one request at a time,
 GAP seconds apart (default 5, the loc.gov crawl delay; the storage service's
 own gap is 1 s). Any 403, 429 or 5xx stops the run at once: nothing retries

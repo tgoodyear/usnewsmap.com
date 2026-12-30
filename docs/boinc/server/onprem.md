@@ -171,6 +171,9 @@ repeat automatically. A crash after `server.env` replacement can be reconciled b
 runtime retry, which restarts and reads back the already-reviewed pin. There is no
 automatic rollback, key unlock or destructive recovery. Do not delete state to evade
 an ambiguous publication or acceptance reservation.
+Finish or drop a run that was started before release manifests stopped naming their
+`host` and `ct` with the checkout it was started from: the two formats don't mix, and
+each refuses the other's manifest.
 Native binary/auxiliary inputs are rehashed after copying into private staging;
 only those verified copies are transferred for signing and appver construction.
 

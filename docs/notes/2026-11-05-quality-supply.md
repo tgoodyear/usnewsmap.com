@@ -1,6 +1,6 @@
 # What bounds the quality feed's supply
 
-**Status:** measured; nothing changed · **Date:** 5 November 2026 · **Measured on:** CT 211's scan index and source log from 00:00 UTC on 1 November to 12:00 UTC on 5 November 2026; the image pass's manifests and their `fetched` markers; `usnm-quality-follow`'s journal in CT 215 for the 24 hours to 12:00 UTC on 5 November; `usnm-quality-ship`'s journal on pve-laptop to 13:11 UTC; `quality.unit_pages` and `quality.staging`, read in a read-only transaction; LoC's pacer file in CT 211, read at 12:28:52 and 12:59:03 UTC on 5 November · **Code:** `boinc/scripts/onprem/quality-feed/quality_feed.py` (`follow`), `boinc/scripts/onprem/ocr-feed/ocr_manifest.py` (`build-quality`), `crates/usnm-ocr-worker/src/prefetch.rs` · **Issues:** #1475, #1465, #1415
+**Status:** measured; nothing changed · **Date:** 5 November 2026 · **Measured on:** the batch controller's scan index and source log from 00:00 UTC on 1 November to 12:00 UTC on 5 November 2026; the image pass's manifests and their `fetched` markers; `usnm-quality-follow`'s journal in the preparation container for the 24 hours to 12:00 UTC on 5 November; `usnm-quality-ship`'s journal on the laptop host to 13:11 UTC; `quality.unit_pages` and `quality.staging`, read in a read-only transaction; LoC's pacer file in the batch controller, read at 12:28:52 and 12:59:03 UTC on 5 November · **Code:** `boinc/scripts/onprem/quality-feed/quality_feed.py` (`follow`), `boinc/scripts/onprem/ocr-feed/ocr_manifest.py` (`build-quality`), `crates/usnm-ocr-worker/src/prefetch.rs` · **Issues:** #1475, #1465, #1415
 
 ## The question
 
@@ -12,7 +12,7 @@ Since about 09:00 UTC on 3 November, `usnm_quality` has run out of unsent units:
 
 **After 12:00 on 5 November, the shipper fell behind.** In the 13 hours to 12:00 it shipped each chunk in about a minute and sent 1,660 pages an hour, as many as `follow` made. From about 12:08, each chunk took 2 to 16 minutes, mostly waiting for the BOINC server's step lock. It sent 207 pages from 12:00 to 13:00. From 12:49 the outbox held its 8 chunks, so `follow` waited for room, and the shipper, not the fetcher, bounded the feed. The cause wasn't looked into.
 
-**There is no held backlog to feed first.** The index `follow` reads covers the buffer and the keep set. The 20,000 full JPEGs of the Iris experiment on CT 211 are all on the staged list, and 19,985 of them have units. Feeding held scans first, or the worst pages first, changes the order of the pages, not their number. `follow` already takes every one in each round, and the pass already queues each title and decade's worst issues first.
+**There is no held backlog to feed first.** The index `follow` reads covers the buffer and the keep set. The 20,000 full JPEGs of the Iris experiment on the batch controller are all on the staged list, and 19,985 of them have units. Feeding held scans first, or the worst pages first, changes the order of the pages, not their number. `follow` already takes every one in each round, and the pass already queues each title and decade's worst issues first.
 
 **The fetch rate comes from two queues.** The pass queues 2,000 pages of bucket-served batches every 2 hours 12 minutes, 909 an hour. The fetcher finished each of the 16 pass manifests queued from 01:25 on 4 November to 10:32 on 5 November between 37 and 108 minutes after it was queued (median 57), always before the next one. It spends the rest of each cycle on the `queue-quality-z368-1buffer` backlog: 1,658 manifests not yet fetched. From 12:00 on 2 November, the pass's pages from the bucket ran at 650 to 1,050 an hour. The pages from LoC, from all queues together, ran at 150 to 370 an hour.
 
@@ -30,10 +30,10 @@ Since about 09:00 UTC on 3 November, `usnm_quality` has run out of unsent units:
 
 None of the reads changed anything. Each read a bounded tail of a log, or ran a `SELECT` in a read-only transaction.
 
-- **Fetch rate and origin.** In CT 211, the last 200 MB of `/tank/ocr/scans/index-full.jsonl` and 40 MB of `sources-full.jsonl`. Each index row is counted by its `fetched_at`. Its origin is the bucket if the page has a source record (`ndnp-batches`) since 1 November, a mirror if it has any other source record, and LoC if it has none. A page is the pass's if it is in CT 215's `/var/lib/usnm-ocr-manifest/quality-docs.txt`, OCR's if it is in `ocr-docs.txt`, and other otherwise. Rates are 6-hour counts divided by 6, rounded down. An origin under one page an hour is left out, so a row's columns can add up to a little less than its total.
+- **Fetch rate and origin.** In the batch controller, the last 200 MB of `/tank/ocr/scans/index-full.jsonl` and 40 MB of `sources-full.jsonl`. Each index row is counted by its `fetched_at`. Its origin is the bucket if the page has a source record (`ndnp-batches`) since 1 November, a mirror if it has any other source record, and LoC if it has none. A page is the pass's if it is in the preparation container's `/var/lib/usnm-ocr-manifest/quality-docs.txt`, OCR's if it is in `ocr-docs.txt`, and other otherwise. Rates are 6-hour counts divided by 6, rounded down. An origin under one page an hour is left out, so a row's columns can add up to a little less than its total.
 - **Pass cycle.** The modification times of `manifest.parquet` and `fetched` in each `/tank/ocr/manifests/queue-quality-<stamp>`.
-- **Feed rate and retries.** `journalctl -u usnm-quality-follow -o json --since` in CT 215: the pages of each `chunk ready`, and the failures by page and error.
-- **Shipping.** `journalctl -u usnm-quality-ship -o short-unix` on pve-laptop: the pages of each `submitted` line by hour, and each chunk's time from its first line to `submitted`.
+- **Feed rate and retries.** `journalctl -u usnm-quality-follow -o json --since` in the preparation container: the pages of each `chunk ready`, and the failures by page and error.
+- **Shipping.** `journalctl -u usnm-quality-ship -o short-unix` on the laptop host: the pages of each `submitted` line by hour, and each chunk's time from its first line to `submitted`.
 - **Held scans.** The index's full-resolution rows against `quality.unit_pages` and `quality.staging`, `follow`'s `--staged` list, and its `done.txt` and `skipped.txt`.
 - **Pacer.** `sent` in `/var/lib/usnm-loc/pacer.json`, read twice.
 - **BOINC.** The OCR dashboard.
@@ -75,7 +75,7 @@ The full-resolution scans in the index on 5 November:
 | Neither: the 2 scans that don't decode, and pages just fetched      |      85 |
 | All                                                                 | 417,878 |
 
-LoC's pacer in CT 211 from 12:28:52 to 12:59:03 UTC on 5 November: `sent` rose by 291, 579 requests an hour, against the 1,200 an hour its normal rate allows. The fetcher wrote 182 pages in that time, 179 of them from LoC: 1.6 requests a page, counting every request through the pacer. At 12:59 the pacer's next free slot was 13 minutes in the past. It wasn't slowed, and its generation hadn't changed, so LoC hadn't pushed back.
+LoC's pacer in the batch controller from 12:28:52 to 12:59:03 UTC on 5 November: `sent` rose by 291, 579 requests an hour, against the 1,200 an hour its normal rate allows. The fetcher wrote 182 pages in that time, 179 of them from LoC: 1.6 requests a page, counting every request through the pacer. At 12:59 the pacer's next free slot was 13 minutes in the past. It wasn't slowed, and its generation hadn't changed, so LoC hadn't pushed back.
 
 Each figure is for that moment or window only. The fetch rate depends on which batches the z368 manifests reach, as the jump on 4 November shows.
 

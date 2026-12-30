@@ -554,7 +554,7 @@ systemctl start usnm-language-reads.service   # a first run now; journalctl -u u
 
 ### Public view
 
-The public page is the overview only (12 §12.2.5); the operational panels are on the LAN page, under the same overview. `--public-listen` / `USNM_OCRDASH_PUBLIC_LISTEN` (unset by default) adds a plain-HTTP listener for a Cloudflare Tunnel serving only GET and HEAD of `/`, `/healthz`, `/api/view.json`, `/api/pipeline.json`, `/api/fetch.json` and `/api/languages.json`, redacted (no workbook link, host, node or guest names, container numbers, paths, addresses or seed plan), with `Cache-Control: public, max-age=60`. No pushes, no `--allow` check: bind it to loopback or an address only cloudflared reaches.
+The public page is the overview only (12 §12.2.5); the operational panels are on the LAN page, under the same overview. `--public-listen` / `USNM_OCRDASH_PUBLIC_LISTEN` (unset by default) adds a plain-HTTP listener for a Cloudflare Tunnel serving only GET and HEAD of `/`, `/healthz`, `/api/view.json`, `/api/pipeline.json`, `/api/fetch.json` and `/api/languages.json`, redacted (no workbook link, host, node or guest names, container numbers, paths, addresses or seed plan), with `Cache-Control: public, max-age=60`. No pushes, no `--allow` check: bind it to loopback or an address only cloudflared reaches. It starts only with `--lab-names` / `USNM_OCRDASH_LAB_NAMES`, the internal host names and domains to replace on that view, comma-separated: the names aren't in this repository, so the dashboard has to be told them.
 
 ### Physical cache stock (#368)
 

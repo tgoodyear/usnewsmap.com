@@ -81,7 +81,7 @@
         {
           "char_edits": 5951,
           "crops": 30,
-          "evidence": "Run on VM 206, Windows 11 on an Intel i7-7700K, on 14 Nov 2026; the same total edits as the Windows build fd620775 (issue 1903)",
+          "evidence": "Run on the Windows test VM, Windows 11 on an Intel i7-7700K, on 14 Nov 2026; the same total edits as the Windows build fd620775 (issue 1903)",
           "manifest_sha256": "d8cd7279090a6427c0cc6f0e82573e3771c27f90df6500bf5a44b268f6e0f05f",
           "max_cer": 0.08734328574534386,
           "ref_chars": 82794
@@ -138,7 +138,7 @@
         {
           "char_edits": 5951,
           "crops": 30,
-          "evidence": "Run on VM 206, Windows 11 on an Intel i7-7700K, on 12 Nov 2026 (gold job a6a83163ca92dde342ab6c7afdfe6abd9e381212a26aa98c131025f61b029108); 2 of 30 crops have Linux's edit counts (issue 1779, comment 6840383201)",
+          "evidence": "Run on the Windows test VM, Windows 11 on an Intel i7-7700K, on 12 Nov 2026 (gold job a6a83163ca92dde342ab6c7afdfe6abd9e381212a26aa98c131025f61b029108); 2 of 30 crops have Linux's edit counts (issue 1779, comment 6840383201)",
           "manifest_sha256": "d8cd7279090a6427c0cc6f0e82573e3771c27f90df6500bf5a44b268f6e0f05f",
           "max_cer": 0.08734328574534386,
           "ref_chars": 82794

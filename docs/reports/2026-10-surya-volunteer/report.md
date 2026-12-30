@@ -12,8 +12,8 @@ trial”; all inference here was dispatched by BOINC, not a standalone substitut
 
 | App version | Plan class | Production app_version ID | Host | Units |
 |---|---|---:|---|---:|
-| 1.2 | docker_mt | 54 | CT100 / BOINC host 2, CPU | 3 |
-| 1.3 | docker_nvidia_cuda | 55 | CT214 / BOINC host 10, RTX 2060 SUPER | 20 |
+| 1.2 | docker_mt | 54 | CPU container / BOINC host 2 | 3 |
+| 1.3 | docker_nvidia_cuda | 55 | GPU container / BOINC host 10, RTX 2060 SUPER | 20 |
 
 Campaign IDs: `probe812-20261018-cpu` and `probe812-20261018-gpu`.
 The 23 workunits use exact-host assignment, quorum one, one result, no retries
@@ -185,15 +185,15 @@ The metrics artifact pins the scorer binary SHA256 and per-subset results.
 
 ## Resource cleanup and review receipts
 
-CT100's complete original config was saved before increasing memory from 8192
+The CPU container's complete original config was saved before increasing memory from 8192
 to 14336 MiB (swap 1024, cores 12 unchanged). BOINC saw 15032385536 bytes;
 its unchanged 90% memory allowance admitted the existing 12 GiB CPU bound.
-After all three CPU tasks finished, `pct set 100 --memory 8192` ran at
+After all three CPU tasks finished, `pct set <ctid> --memory 8192` ran at
 2026-10-18T21:25:31.604529+00:00. The **entire** config equaled the original, not just
 three fields. The idle client was then refreshed under the explicit authorization;
 at 2026-10-18T21:26:40.457287+00:00 BOINC reported 8589934592 bytes RAM
 and 1073741824 bytes swap. No unrelated active task was restarted.
-**CT100 reverted: YES**, including the client RAM cache. No claim, controller
+**CPU container reverted: YES**, including the client RAM cache. No claim, controller
 lease, local mutex or GPU reservation remains held by this trial.
 
 The GPU reservation was 18:45–20:45 UTC. All twenty GPU tasks finished naturally

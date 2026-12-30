@@ -50,7 +50,7 @@ Every platform has a single onboarding script that validates prerequisites, conf
 | Platform                          | Onboarding Script                           | Preview (Read-Only)                                                           | Apply & Attach                                                                                  |
 | --------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | **Linux** (`x86_64` / `aarch64`)  | `boinc/scripts/setup_volunteer.py`          | `python3 boinc/scripts/setup_volunteer.py`                                    | `sudo python3 boinc/scripts/setup_volunteer.py --apply`                                         |
-| **Proxmox VE LXC** (Debian 13 CT) | `boinc/scripts/pve-boinc-ct.sh`             | `boinc/scripts/pve-boinc-ct.sh --ctid 101 --name boinc-volunteer-2 --what-if` | `boinc/scripts/pve-boinc-ct.sh --ctid 101 --name boinc-volunteer-2 --authenticator-file <PATH>` |
+| **Proxmox VE LXC** (Debian 13 CT) | `boinc/scripts/pve-boinc-ct.sh`             | `boinc/scripts/pve-boinc-ct.sh --ctid 901 --name boinc-volunteer-2 --what-if` | `boinc/scripts/pve-boinc-ct.sh --ctid 901 --name boinc-volunteer-2 --authenticator-file <PATH>` |
 | **macOS** (Apple Silicon & Intel) | `boinc/scripts/setup_mac_volunteer.py`      | `python3 boinc/scripts/setup_mac_volunteer.py`                                | `python3 boinc/scripts/setup_mac_volunteer.py --apply --authenticator <AUTHENTICATOR>`          |
 | **Windows** (`windows_x86_64`)    | `boinc/scripts/setup_windows_volunteer.ps1` | `.\boinc\scripts\setup_windows_volunteer.ps1`                                 | `.\boinc\scripts\setup_windows_volunteer.ps1 -Apply -InstallBoinc`                              |
 
@@ -685,8 +685,8 @@ The client stops its tasks for this project and deletes the project's files, sti
 To provision an unprivileged Debian 13 (`trixie`) LXC container as a BOINC volunteer client on a Proxmox VE host, run `boinc/scripts/pve-boinc-ct.sh` on the Proxmox host as `root`:
 
 ```sh
-boinc/scripts/pve-boinc-ct.sh --ctid 101 --name boinc-volunteer-2 --what-if
-boinc/scripts/pve-boinc-ct.sh --ctid 101 --name boinc-volunteer-2
+boinc/scripts/pve-boinc-ct.sh --ctid 901 --name boinc-volunteer-2 --what-if
+boinc/scripts/pve-boinc-ct.sh --ctid 901 --name boinc-volunteer-2
 ```
 
 The script creates an unprivileged LXC container with `--features nesting=1,keyctl=1`, installs Docker and `boinc-client >= 8.2.13` from Berkeley's official Debian `trixie` repository, configures `global_prefs_override.xml`, and attaches to `https://boinc.usnewsmap.com/` using either `--authenticator-file <path>` or a newly created account named after `--account-name` (defaulting to `--name`). Because the BOINC server sets `<one_result_per_user_per_wu/>` with `--min_quorum 2`, each PVE container intended to validate a second replica of the same workunit should use a distinct BOINC account.

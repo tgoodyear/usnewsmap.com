@@ -299,18 +299,18 @@ if [ -n "$ONPREM_MANIFEST$ARTIFACT_RECEIPT" ]; then
   [ "$SERVER_MODE" = onprem ] && $PREPARE_ONLY && [ -f "$ONPREM_MANIFEST" ] && [ -n "$ARTIFACT_RECEIPT" ] ||
     die "--onprem-manifest and --artifact-receipt require on-prem --prepare-only"
   git ls-files --error-unmatch "$ONPREM_MANIFEST" >/dev/null || die "on-prem manifest must be tracked and reviewed"
-  SERVER_IMAGE=$(python3 - "$ONPREM_MANIFEST" "$ENV_NAME" "$ONPREM_HOST" "$ONPREM_CT" "$APP" "$VERSION" "$PLATFORM" "$PLAN_CLASS" "$KIND" "$WORKER_IMAGE" "$BINARY" "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}" <<'PY'
+  SERVER_IMAGE=$(python3 - "$ONPREM_MANIFEST" "$ENV_NAME" "$APP" "$VERSION" "$PLATFORM" "$PLAN_CLASS" "$KIND" "$WORKER_IMAGE" "$BINARY" "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}" <<'PY'
 import hashlib, json, pathlib, sys
 sys.path.insert(0, "boinc/scripts")
 from onprem_artifacts import validate
 value = validate(json.load(open(sys.argv[1])))
-env, host, ct, app, version, platform, plan, kind, worker, binary = sys.argv[2:12]
-assert (value["env"], value["host"], value["ct"]) == (env, host, ct)
+env, app, version, platform, plan, kind, worker, binary = sys.argv[2:10]
+assert value["env"] == env
 assert value["release"] == dict(app=app, version=version, platform=platform, plan_class=plan, kind=kind)
 assert kind == "native" or value["images"]["worker"] == worker
 assert kind != "native" or hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest() == value["worker"]["sha256"]
 if kind == "native":
-    extras = dict(spec.split("=", 1) for spec in sys.argv[12:])
+    extras = dict(spec.split("=", 1) for spec in sys.argv[10:])
     assert set(extras) == set(value["worker"]["extra_files"])
     for logical, path in extras.items():
         assert hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() == value["worker"]["extra_files"][logical]["sha256"]

@@ -52,8 +52,13 @@ struct Cli {
     /// `/api/{view,pipeline,fetch}.json`, redacted, with no `--allow` check
     /// and no push routes. Off unless set; bind it to loopback or an
     /// address only the tunnel reaches.
-    #[arg(long, env = "USNM_OCRDASH_PUBLIC_LISTEN")]
+    #[arg(long, env = "USNM_OCRDASH_PUBLIC_LISTEN", requires = "lab_names")]
     public_listen: Option<SocketAddr>,
+    /// The lab's domains and bare host names, which the public listener's
+    /// redaction takes out of free text: comma-separated or repeated.
+    /// Required with `--public-listen`.
+    #[arg(long, env = "USNM_OCRDASH_LAB_NAMES", value_delimiter = ',')]
+    lab_names: Vec<String>,
     /// Where to serve HTTPS.
     #[arg(long, env = "USNM_OCRDASH_TLS_LISTEN", default_value = "0.0.0.0:443")]
     tls_listen: SocketAddr,
@@ -183,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
     let cli = Cli::parse();
+    usnm_ocr_dash::public::set_lab_names(&cli.lab_names)?;
     let mut workers = Vec::new();
     for w in &cli.worker {
         let (name, url) = pair(w, "--worker")?;

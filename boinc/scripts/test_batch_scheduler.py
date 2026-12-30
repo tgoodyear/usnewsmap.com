@@ -34,7 +34,7 @@ def config():
     return {
         "schema_version": 1, "env": "dev", "account": "exchange123", "plan": "batch-test",
         "batch": "test_batch", "manifest": "v1/manifest.parquet", "image": "sha256:" + "a" * 64,
-        "push_command": ["ssh", "-o", "BatchMode=yes", "root@pve.example", "pct", "exec", "211",
+        "push_command": ["ssh", "-o", "BatchMode=yes", "root@pve.example", "pct", "exec", "911",
                          "--", "/opt/usnm/scripts/ocr-node/push-boinc-scan.sh"],
         "scans_root": "/tank/ocr/scans", "manifests_root": "/tank/ocr/manifests",
         "batch_size": 2, "max_pending": 4, "pages_per_host": 2,
