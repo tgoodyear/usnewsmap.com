@@ -257,8 +257,11 @@ struct Work<'w, R> {
     prepared: RefCell<BTreeSet<String>>,
     /// When a claim last found the fetcher at work.
     locked: Cell<Option<Instant>>,
-    /// Kept while pages are claimed: the plan has one claim nonce.
+    /// Kept during a claim step: the plan has one claim nonce.
     claiming: Mutex<()>,
+    /// A claim step failed. Its nonce stays written until the next hold has looked for what it
+    /// took, so no other step may begin.
+    unclaimed: Cell<bool>,
     /// Kept while entries are recorded. The hand-over file never has one without those before it.
     recording: Mutex<()>,
     ahead: Ahead,
@@ -280,6 +283,8 @@ struct Ahead {
     drawn: Cell<Option<usize>>,
     /// The slices have ended.
     ended: Cell<bool>,
+    /// Its last claim found the fetcher at work, and no slice has heard of it yet.
+    busy: Cell<bool>,
     /// It has ended with an error, so the slices end too.
     failed: Cell<bool>,
 }
@@ -781,6 +786,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             prepared: RefCell::default(),
             locked: Cell::default(),
             claiming: Mutex::default(),
+            unclaimed: Cell::default(),
             recording: Mutex::default(),
             ahead: Ahead::default(),
         };
@@ -845,21 +851,30 @@ impl<'a, R: Runner> Worker<'a, R> {
     /// finds enough of them does not wait for a claim step, which takes about as long as an export.
     async fn claim_ahead(&self, refill: &Refill, work: &Work<'_, R>) -> anyhow::Result<()> {
         let done = async {
+            let mut want = 0;
             loop {
-                work.ahead.wake.notified().await;
+                if want == 0 {
+                    work.ahead.wake.notified().await;
+                }
+                // One step at a time: a slice that waits has its turn after each, with what the
+                // step claimed.
+                let _one = work.claiming.lock().await;
                 if work.ahead.ended.get() {
                     return Ok(());
                 }
-                let _one = work.claiming.lock().await;
-                let Some(drawn) = work.ahead.drawn.take() else {
-                    continue;
-                };
-                let waiting = work.waiting.borrow().new.len();
-                let ahead = ahead(refill.claim_ahead, waiting, drawn);
-                if ahead > 0 && !work.ahead.ended.get() && !work.fetching() {
-                    let (claimed, _) = self.claim(refill, work, 0, ahead).await?;
-                    self.stock(work, &claimed, &[])?;
+                if let Some(drawn) = work.ahead.drawn.take() {
+                    let waiting = work.waiting.borrow().new.len();
+                    want = ahead(refill.claim_ahead, waiting, drawn);
                 }
+                if want == 0 || work.fetching() {
+                    want = 0;
+                    continue;
+                }
+                let step = want.min(CLAIM_MOST);
+                let (claimed, busy) = self.claim(refill, work, 0, step).await?;
+                work.ahead.busy.set(busy);
+                self.stock(work, &claimed)?;
+                want = if claimed.len() < step { 0 } else { want - step };
             }
         }
         .await;
@@ -868,12 +883,7 @@ impl<'a, R: Runner> Worker<'a, R> {
     }
 
     /// Puts claimed pages with the waiting ones, and says how many of them can be exported.
-    fn stock(
-        &self,
-        work: &Work<'_, R>,
-        claimed: &BTreeSet<String>,
-        drawn: &[(String, bool)],
-    ) -> anyhow::Result<usize> {
+    fn stock(&self, work: &Work<'_, R>, claimed: &BTreeSet<String>) -> anyhow::Result<usize> {
         if claimed.is_empty() {
             return Ok(0);
         }
@@ -885,8 +895,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         let mut waiting = work.waiting.borrow_mut();
         let mut kept = 0;
         let mut keep = |found: Vec<String>, waiting: &mut Vec<String>| {
-            let drawn = drawn.iter().map(|(page, _)| page);
-            let known: BTreeSet<String> = waiting.iter().chain(drawn).cloned().collect();
+            let known: BTreeSet<String> = waiting.iter().cloned().collect();
             for page in found.into_iter().filter(|page| claimed.contains(page)) {
                 kept += 1;
                 // The queue may have a page twice.
@@ -1183,10 +1192,12 @@ impl<'a, R: Runner> Worker<'a, R> {
         let want = needed + ahead;
         let from = Instant::now();
         let mut pages = BTreeSet::new();
-        while pages.len() < want {
+        while pages.len() < want && !work.unclaimed.get() {
             self.go()?;
             let pull = (want - pages.len()).min(CLAIM_MOST);
             let nonce = host::nonce()?;
+            // Until all it took is recorded.
+            work.unclaimed.set(true);
             store::claiming(self.db, work.fence, &nonce).await?;
             let ran = work.host.claim(&nonce, pull).await;
             // A failed step may have taken pages: they are recorded first. Without its summary the
@@ -1207,6 +1218,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             write_handover(&refill.handover, &work.fence.plan, &work.entries.borrow())?;
             ran?;
             known?;
+            work.unclaimed.set(false);
             if busy {
                 work.locked.set(Some(Instant::now()));
                 return Ok((pages, true));
@@ -1232,7 +1244,12 @@ impl<'a, R: Runner> Worker<'a, R> {
         let short = |pages: &[(String, bool)]| (room - new(pages)).min(most - pages.len());
         let fill = |pages: &mut Vec<(String, bool)>| {
             let (room, most) = (room - new(pages), most - pages.len());
-            pages.extend(draw(&mut work.waiting.borrow_mut(), room, most));
+            let mut waiting = work.waiting.borrow_mut();
+            // The queue may have a page twice, and it may have been claimed again meanwhile.
+            let held: BTreeSet<&String> = pages.iter().map(|(page, _)| page).collect();
+            waiting.counted.retain(|page| !held.contains(page));
+            waiting.new.retain(|page| !held.contains(page));
+            pages.extend(draw(&mut waiting, room, most));
         };
         let mut pages = Vec::new();
         fill(&mut pages);
@@ -1242,17 +1259,16 @@ impl<'a, R: Runner> Worker<'a, R> {
         let locked = |pages: &[(String, bool)]| work.fetching() && !pages.is_empty();
         let mut busy = false;
         if short(&pages) > 0 && !locked(&pages) {
-            let before = work.locked.get();
             let _one = work.claiming.lock().await;
             // Pages may have been claimed ahead meanwhile, or the lock found busy.
             fill(&mut pages);
-            busy = work.locked.get() != before;
+            busy = work.ahead.busy.take() && work.fetching();
             let short = short(&pages);
             if short > 0 && !busy {
                 let claimed;
                 (claimed, busy) = self.claim(refill, work, short, 0).await?;
                 // Claims without a page to export are no sign of an empty queue.
-                made.taken = claimed.len() - self.stock(work, &claimed, &pages)?;
+                made.taken = claimed.len() - self.stock(work, &claimed)?;
                 fill(&mut pages);
             }
         }
