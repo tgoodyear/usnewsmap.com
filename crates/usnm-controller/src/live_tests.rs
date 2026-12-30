@@ -1140,6 +1140,31 @@ async fn pg_controller_room_of_pages_given_back_is_used_again() {
     }
 }
 
+/// `hold_pages` lets a hold go past the tick's own `--refill-cap`.
+#[tokio::test]
+async fn pg_controller_a_hold_can_be_longer_than_a_tick() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    for (pages, holds) in [(None, vec![10, 10, 10, 10]), (Some(30), vec![30, 10])] {
+        let Some(mut bench) = Bench::new(40, Mode::Live, "--refill-cap 10").await else {
+            return;
+        };
+        bench.refill().hold_slices = 4;
+        bench.refill().hold_pages = pages;
+        bench.step("w1").await;
+        let submitted: Vec<i64> = bench
+            .one(
+                "SELECT array_agg(n ORDER BY hold) FROM (
+                     SELECT s.hold, sum(s.submitted)::int8 AS n
+                     FROM usnm_controller.refill_slices s
+                     JOIN usnm_controller.refill_holds h ON h.id = s.hold
+                     WHERE h.plan = $1 GROUP BY s.hold HAVING sum(s.submitted) > 0) x",
+            )
+            .await;
+        assert_eq!(submitted, holds, "hold_pages {pages:?}");
+        bench.all_done(1..=40, "").await;
+    }
+}
+
 #[tokio::test]
 async fn pg_controller_pages_answered_since_their_claim_are_given_back() {
     let _one = ONE_AT_A_TIME.lock().await;

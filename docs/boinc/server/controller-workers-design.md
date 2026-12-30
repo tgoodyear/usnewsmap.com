@@ -299,7 +299,8 @@ In `/etc/usnm/boinc-controller.json`, for the plan:
 | `bad_job_gate_live` | `false` | Section 4's checks 1 to 4 run on the BOINC host. Without it the worker claims and submits nothing. |
 | `handover`          |         | The file the plan's tick reads with `--refill-worker`. The paths must be the same.                 |
 | `slice_pages`       | 500     | Pages in one export, at most 500. The first job is submitted sooner with less.                     |
-| `hold_slices`       | 4       | Slices before the locks are given back, at most 20. Times `slice_pages`, at least two pages.       |
+| `hold_slices`       | 4       | Slices before the locks are given back, at most 60. Times `slice_pages`, at least two pages.       |
+| `hold_pages`        |         | Pages before the locks are given back, 2 to 30,000. Without it, the plan's `--refill-cap`.         |
 | `claim_ahead`       | 0       | Pages claimed beyond the next slice, at most 10,000, for when the fetcher holds its lock.          |
 | `priority`          | `false` | Take the admission lock before other plans' ticks do, as the main plan's tick does.                |
 
