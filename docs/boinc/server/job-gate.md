@@ -61,7 +61,7 @@ A refused job still counts as pending for its plan, so many of them slow the pla
 usnm-boinc-step --env prod --target bridge --step gate --wait-mins 15
 ```
 
-**Before setting it to 1,** run with `preview` for a day and read the submit logs. Today's list has `page`, `page-score`, `retry` and `bundle` for version 106 and `lines` for 108. It has no column-cut kind, and no version released since. To send another kind, or use a new version, add it to the list with its job in `job_set.rs`, let CI pass, and deploy the server image: the image has its own copy of the list.
+**Before setting it to 1,** run with `preview` for a day and read the submit logs. Versions 106, 111 and 114 take pages, version 108 takes `lines`, and only 114 has the column-cut kinds. A column-cut job must be pinned to 114: an unpinned one is refused while an older page worker is on the list. To send another kind, or use a new version, add it to the list with its job in `job_set.rs`, let CI pass, and deploy the server image: the image has its own copy of the list.
 
 To roll back, remove the setting. No record changes.
 
