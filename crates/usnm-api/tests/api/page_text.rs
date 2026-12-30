@@ -258,8 +258,71 @@ async fn current_is_the_reading_the_release_took_and_ours_the_newest() {
     let (_, _, body) = bytes(&s, &uri(LAYOUT_DOC, "alto?source=ours"), None).await;
     assert_eq!(body, later.as_bytes());
 
+    // Withdrawing both leaves the release's own reading, whose text is still in the index.
+    let revoked = dir.path().join("ocr-local/revoked");
+    std::fs::create_dir_all(&revoked).unwrap();
+    let r = json!({"reason": "test", "reference": "#1", "to": "2027-01-01T00:00:00Z"});
+    std::fs::write(revoked.join("1.json"), r.to_string()).unwrap();
+    let withdrawn = state(Some(read_hash("node1", STAMP))).await;
+    let (status, _, body) = get(&withdrawn, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], of_release);
+    let (status, _, body) = get(&withdrawn, &uri(LAYOUT_DOC, "words?source=ours")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // So does a release that doesn't say which file it read.
+    let (status, _, body) = get(&state(None).await, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"]["stamp"], LATER);
+    std::fs::remove_file(revoked.join("1.json")).unwrap();
+
+    // Withdrawing only the newest leaves the older one, which isn't named as the release's: a
+    // release that doesn't say which file it read is taken to have read the newest.
+    let r = json!({"reason": "test", "reference": "#1", "node": "node2"});
+    std::fs::write(revoked.join("2.json"), r.to_string()).unwrap();
+    let (status, headers, body) =
+        get(&state(None).await, &uri(LAYOUT_DOC, "words?source=ours")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["source"],
+        json!({"kind": "ours", "engine": null, "batch": null, "stamp": STAMP, "node": "node1"})
+    );
+    assert!(!headers.contains_key("x-usnm-engine"));
+    std::fs::remove_file(revoked.join("2.json")).unwrap();
+
+    // The same server, before and after that newer file is stored: the older file's response loses
+    // the release's engine, and a client's copy of it isn't confirmed as current.
+    std::fs::write(revoked.join("2.json"), r.to_string()).unwrap();
+    std::fs::remove_file(file("node2", LATER)).unwrap();
+    let s = state(None).await;
+    let ours = uri(LAYOUT_DOC, "words?source=ours");
+    let (_, headers, body) = get(&s, &ours).await;
+    assert_eq!(body["source"], of_release);
+    let old = header_of(&headers, "etag").to_owned();
+    let alto = uri(LAYOUT_DOC, "alto?source=ours");
+    let (_, headers, _) = bytes(&s, &alto, None).await;
+    let old_alto = header_of(&headers, "etag").to_owned();
+    std::fs::write(file("node2", LATER), &later).unwrap();
+    let (_, headers, body) = get(&s, &ours).await;
+    assert_eq!(
+        body["source"],
+        json!({"kind": "ours", "engine": null, "batch": null, "stamp": STAMP, "node": "node1"})
+    );
+    assert_ne!(header_of(&headers, "etag"), old);
+    for (uri, old) in [(&ours, &old), (&alto, &old_alto)] {
+        let (status, headers, _) = bytes(&s, uri, Some(old)).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let now = header_of(&headers, "etag").to_owned();
+        let (status, headers, _) = bytes(&s, uri, Some(&now)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{uri}");
+        assert!(!headers.contains_key("x-usnm-engine"));
+    }
+    std::fs::remove_file(revoked.join("2.json")).unwrap();
+
     // A release that doesn't say which file it read: the newest, as before.
     let s = state(None).await;
+    let (_, _, body) = get(&s, &uri(LAYOUT_DOC, "words?source=ours")).await;
+    assert_eq!(body["source"]["stamp"], LATER);
+    assert_eq!(body["source"]["engine"], "tesseract/5.5.0 eng");
     let (_, _, body) = get(&s, &uri(LAYOUT_DOC, "words")).await;
     assert_eq!(body["source"]["stamp"], LATER);
     assert_eq!(body["source"]["engine"], "tesseract/5.5.0 eng");

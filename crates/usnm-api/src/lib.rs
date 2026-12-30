@@ -36,6 +36,7 @@ pub mod openapi;
 pub mod prewarm;
 pub mod ratelimit;
 pub mod refdata;
+mod revoked;
 mod routes;
 pub mod searcher_metrics;
 pub mod searchlog;
@@ -261,6 +262,8 @@ pub struct AppState {
     pub layout_ids: layout_index::LayoutIndex,
     /// The layout builds in flight and the permits that bound them.
     pub(crate) layouts: routes::layout::Builds,
+    /// Which of our own readings are withdrawn.
+    pub(crate) revoked: revoked::Revoked,
     /// `/v1/openapi.json`'s body, built on its first request.
     pub(crate) openapi: std::sync::OnceLock<Arc<Vec<u8>>>,
     pub(crate) sitemap: site::sitemap::Service,
@@ -314,6 +317,7 @@ impl AppState {
             loc_alto: None,
             layout_ids: layout_index::LayoutIndex::default(),
             layouts: routes::layout::Builds::default(),
+            revoked: revoked::Revoked::default(),
             openapi: std::sync::OnceLock::new(),
             sitemap: site::sitemap::Service::default(),
             previews: site::social::Service::default(),

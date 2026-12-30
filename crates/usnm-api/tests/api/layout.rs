@@ -34,6 +34,7 @@ async fn state_over(name: &str, files: &[(String, Vec<u8>)]) -> Arc<AppState> {
     let _ = std::fs::remove_dir_all(&dir);
     let alto = dir.join("ocr-local/alto");
     std::fs::create_dir_all(&alto).unwrap();
+    std::fs::create_dir_all(dir.join("ocr-local/revoked")).unwrap();
     for (file, bytes) in files {
         std::fs::write(alto.join(file), bytes).unwrap();
     }
@@ -41,6 +42,56 @@ async fn state_over(name: &str, files: &[(String, Vec<u8>)]) -> Arc<AppState> {
         AppState::new(config(), Arc::new(fixture_backend()), refdata().await)
             .with_alto_store(Arc::new(LocalStore::new(dir))),
     )
+}
+
+/// Withdraws `LAYOUT_DOC`'s readings by `node`, or every reading of it.
+fn withdrawal(node: Option<&str>) -> (String, Vec<u8>) {
+    let mut r = json!({"reason": "test", "reference": "#1", "doc_ids": [LAYOUT_DOC],
+        "at": "2026-12-28T00:00:00Z", "source": "test"});
+    if let Some(node) = node {
+        r["node"] = json!(node);
+    }
+    ("../revoked/1.json".into(), r.to_string().into_bytes())
+}
+
+/// A withdrawn reading gives way to the newest that isn't, and a page with none left has no
+/// layout, by this route and by `source=ours`.
+#[tokio::test]
+async fn a_withdrawn_reading_is_not_served() {
+    const LATER: &str = "20261201T120000Z";
+    let file = |node: &str, stamp: &str| {
+        let name = format!("{LAYOUT_DOC}.{node}.{stamp}.xml");
+        (name, fixture_xml())
+    };
+    let both = [file("node1", STAMP), file("node2", LATER)];
+    let ours = format!("/v1/pages/{LAYOUT_DOC}/words?source=ours");
+
+    let mut files = both.to_vec();
+    files.push(withdrawal(Some("node2")));
+    let s = state_over("withdrawn-newest", &files).await;
+    let (status, _, body) = get(&s, &uri(LAYOUT_DOC)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["node"], &body["stamp"]),
+        (&json!("node1"), &json!(STAMP))
+    );
+    let (status, _, body) = get(&s, &ours).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"]["node"], "node1");
+
+    let mut files = both.to_vec();
+    files.push(withdrawal(None));
+    let s = state_over("withdrawn-all", &files).await;
+    for path in [uri(LAYOUT_DOC), ours.clone()] {
+        let (status, _, body) = get(&s, &path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+
+    let mut files = both.to_vec();
+    files.push(("../revoked/1.json".into(), b"{".to_vec()));
+    let s = state_over("withdrawn-unreadable", &files).await;
+    let (status, _, body) = get(&s, &uri(LAYOUT_DOC)).await;
+    assert!(status.is_server_error(), "{status} {body}");
 }
 
 fn fixture_xml() -> Vec<u8> {

@@ -34,36 +34,7 @@ use usnm_overlay::OverlayRow;
 
 const SCHEMA_VERSION_KEY: &str = "usnm.ocr_local.schema_version";
 
-/// The `fileIdentifierLocation` of the note the BOINC controller puts in the
-/// published ALTO of a read made under a column-cut plan's pinned re-read
-/// list (#2122). Its value is the list's sha256 (64 lowercase hex digits).
-pub const COLUMN_CUT_REREAD_NOTE: &str = "usnm_column_cut_reread";
-
-/// The re-read list's sha256 from a published ALTO's
-/// [`COLUMN_CUT_REREAD_NOTE`], or none. Only the exact form the controller
-/// writes counts, once, with a value of 64 lowercase hex digits: an ALTO
-/// with no note, two notes or another value is not a re-read.
-pub fn column_cut_reread(alto: &[u8]) -> Option<String> {
-    let open = format!("fileIdentifierLocation=\"{COLUMN_CUT_REREAD_NOTE}\">");
-    let name = COLUMN_CUT_REREAD_NOTE.as_bytes();
-    let count = alto.windows(name.len()).filter(|w| *w == name).count();
-    if count != 1 {
-        return None;
-    }
-    let at = alto
-        .windows(open.len())
-        .position(|w| w == open.as_bytes())?
-        + open.len();
-    let rest = alto.get(at..)?;
-    let end = rest.iter().position(|b| *b == b'<')?;
-    let value = std::str::from_utf8(&rest[..end]).ok()?;
-    is_sha256(value).then(|| value.to_owned())
-}
-
-/// 64 lowercase hex digits.
-pub fn is_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+pub use usnm_alto::marks::{column_cut_reread, is_sha256, COLUMN_CUT_REREAD_NOTE};
 
 /// One text's scores (`usnm_core::damage::score` against the title's
 /// catalog languages plus English).
