@@ -1050,7 +1050,15 @@ impl<'a, R: Runner> Worker<'a, R> {
                 },
                 async {
                     match export {
-                        Some(ready) => self.export(refill, work, ready).await,
+                        Some(ready) => {
+                            // A queue may have a page twice, and a claim writes its file again.
+                            // With one slice to a hold no claim ever ran beside its export.
+                            let _one = match refill.hold_slices {
+                                1 => Some(work.claiming.lock().await),
+                                _ => None,
+                            };
+                            self.export(refill, work, ready).await
+                        }
                         None => Ok(Made::default()),
                     }
                 },
@@ -1269,7 +1277,8 @@ impl<'a, R: Runner> Worker<'a, R> {
             let _one = work.claiming.lock().await;
             // Pages may have been claimed ahead meanwhile, or the lock found busy.
             fill(&mut pages);
-            busy = work.ahead.busy.get() && work.fetching();
+            // An export may outlast the fetcher's two minutes, and the answer still counts.
+            busy = work.ahead.busy.get();
             if pages.is_empty() {
                 // It is for the slice that has nothing to send.
                 work.ahead.busy.set(false);

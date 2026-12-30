@@ -78,8 +78,9 @@ struct World {
     ran: BTreeMap<String, usize>,
     log: Vec<(String, bool)>,
     hang: Option<At>,
-    /// How long an export takes.
+    /// How long an export takes, and a claim.
     slow_export: Duration,
+    slow_claim: Duration,
     /// The status page's count, which goes away when the worker takes its lock on the host.
     page_fails: Option<Arc<StdMutex<Option<u64>>>>,
     /// The export that fails after its first pages.
@@ -414,6 +415,10 @@ impl Runner for Fake {
         }
         let slow = self.world.borrow().slow_export;
         if step == "export" {
+            tokio::time::sleep(slow).await;
+        }
+        let slow = self.world.borrow().slow_claim;
+        if step == "claim" {
             tokio::time::sleep(slow).await;
         }
         if self.world.borrow().overlap && (step.as_str(), nth) == ("claim", 2) {
@@ -2064,6 +2069,30 @@ async fn pg_controller_a_busy_claim_ahead_is_tried_again_after_the_submit_only()
     assert_eq!(bench.result().await["refill"]["ended"], "jobs_refused");
     assert_eq!(bench.fake.world.borrow().busy, 0);
     assert_eq!(bench.ran("claim"), 3);
+}
+
+/// With one slice to a hold, a claim never writes a page's claim file while an export reads it.
+#[tokio::test]
+async fn pg_controller_nothing_is_claimed_beside_the_export_of_a_holds_only_slice() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(60, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().hold_slices = 1;
+    bench.fake.world.borrow_mut().slow_claim = Duration::from_millis(100);
+    bench.step("w1").await;
+    let log = bench.fake.world.borrow().log.clone();
+    let mut open = BTreeSet::new();
+    for (step, begins) in log {
+        if begins {
+            open.insert(step);
+        } else {
+            open.remove(&step);
+        }
+        assert!(!(open.contains("claim") && open.contains("export")));
+    }
+    assert!(bench.ran("claim") >= 2 && bench.ran("export") >= 1);
 }
 
 /// The claim ahead found the fetcher at work, and the slice after it did not: pages are claimed
