@@ -4329,8 +4329,9 @@ class QueueFeed:
     def renew_lock_wait(self, pages, now):
         """How long the renewal of `pages` waits for the hand-off lock: RENEW_LOCK_WAIT_SECS while
         each claim has time left for later tries: a quarter of its lease, and at least this wait,
-        RENEW_RETRY_SECS and two ticks, as far apart as the last two (renew_quota). None, the step's usual wait, when one has less or its
-        lease isn't known. Read by the clock: earlier steps of the tick may have waited long."""
+        RENEW_RETRY_SECS and two ticks, as far apart as the last two (renew_quota). None, the
+        step's usual wait, when one has less or its lease isn't known. Read by the clock: earlier
+        steps of the tick may have waited long."""
         now = max(now, time.time())
         spare = max(int(self.config.get("lease_hours") or 24) * 3600 / 4,
                     RENEW_LOCK_WAIT_SECS + RENEW_RETRY_SECS
