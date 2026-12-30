@@ -2892,15 +2892,17 @@ class Transport:
         summary's `settled_claims` lists each. `lock_wait_secs` shortens the wait for the
         hand-off lock. A step that finds ocr-sync holding its lock changes nothing. With
         `rereads`, whose newer messages stay hidden if nothing settles them, it is asked again
-        after a pause with no hand-off lock held, until SYNC_LOCK_WAIT_SECONDS have gone; without,
+        after a pause with no hand-off lock held, until those steps and pauses have taken
+        SYNC_LOCK_WAIT_SECONDS, not counting a wait for the hand-off lock (as claim does); without,
         a later tick settles the same claims. A failed step, or a lock still held, raises."""
-        started = time.monotonic()
+        waited = 0.0  # on ocr-sync's lock, those steps included
         while True:
+            started = time.monotonic()
             summary = self.retire_settled_step(claims, confirm, rereads, settled, lock_wait_secs)
             if summary.get("sync_lock_busy") is not True:
                 return summary
-            if not rereads or (time.monotonic() - started + SYNC_LOCK_PAUSE_SECONDS
-                               >= SYNC_LOCK_WAIT_SECONDS):
+            waited += min(time.monotonic() - started, SYNC_BUSY_STEP_SECONDS) + SYNC_LOCK_PAUSE_SECONDS
+            if not rereads or waited >= SYNC_LOCK_WAIT_SECONDS:
                 raise RuntimeError("retire-settled changed nothing: another run holds the ocr-sync lock")
             time.sleep(SYNC_LOCK_PAUSE_SECONDS)
 

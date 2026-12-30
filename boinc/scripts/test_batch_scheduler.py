@@ -8762,14 +8762,14 @@ class QueueTransportTests(unittest.TestCase):
                   if '"boinc_batch_claim_step"' in line]
         return claims, steps, pauses, events
 
-    def retire_past_sync_lock(self, busy_steps, **asked):
+    def retire_past_sync_lock(self, busy_steps, step_seconds=100, **asked):
         """retire_settled(**asked) where the steps numbered in busy_steps (from 1) find ocr-sync's
         lock held: its summary, or the error it raised; the steps' nonces; and the pauses."""
         nonces, pauses, clock = [], [], [0.0]
 
         def step(target, name, **variables):
             nonces.append(variables["RETIRE_NONCE"])
-            clock[0] += 100
+            clock[0] += step_seconds
 
         def sleep(seconds):
             pauses.append(seconds)
@@ -8799,6 +8799,16 @@ class QueueTransportTests(unittest.TestCase):
         error, nonces, pauses = self.retire_past_sync_lock(range(1, 1000), **asked)
         self.assertRegex(str(error), "holds the ocr-sync lock")
         self.assertLess(len(pauses) * (100 + batch.SYNC_LOCK_PAUSE_SECONDS), batch.SYNC_LOCK_WAIT_SECONDS)
+
+    def test_a_hand_off_lock_wait_is_not_counted_against_a_reread(self):
+        # 900 s for the hand-off lock, then 30 s of the sync: asked again, not failed.
+        asked = {"claims": [("doc", "a" * 64, "b" * 64)], "rereads": [("doc", "c" * 64, "at", "b" * 64)]}
+        summary, nonces, pauses = self.retire_past_sync_lock({1}, step_seconds=930, **asked)
+        self.assertNotIn("sync_lock_busy", summary)
+        self.assertEqual((len(nonces), pauses), (2, [batch.SYNC_LOCK_PAUSE_SECONDS]))
+        # Long waits for both locks at every step still end.
+        error, nonces, pauses = self.retire_past_sync_lock(range(1, 1000), step_seconds=930, **asked)
+        self.assertRegex(str(error), "holds the ocr-sync lock")
 
     def test_settled_claims_do_not_wait_for_the_sync_lock(self):
         error, nonces, pauses = self.retire_past_sync_lock(
