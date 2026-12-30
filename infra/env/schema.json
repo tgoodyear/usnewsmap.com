@@ -311,6 +311,10 @@
       "x-usnm-visibility": "public",
       "type": "string"
     },
+    "USNM_OCR_BULK_VISIBLE_TARGET": {
+      "x-usnm-visibility": "public",
+      "type": "string"
+    },
     "USNM_OCR_BULK_WINDOW": {
       "x-usnm-visibility": "public",
       "type": "string"

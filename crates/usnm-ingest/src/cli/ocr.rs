@@ -72,7 +72,7 @@ struct SeedArgs {
     /// Top `ocr-bulk` up to this many messages a claim could take now, in
     /// place of `--bulk-refill-below`; pages claimed for jobs don't count.
     /// Needs a PostgreSQL queue. 0: off.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, env = "USNM_OCR_BULK_VISIBLE_TARGET", default_value_t = 0)]
     bulk_visible_target: u64,
     /// Where new pages come from: `damage` (units ranked from the damage
     /// tables) or `fetched` (the prefetch manifest's keep set in the
