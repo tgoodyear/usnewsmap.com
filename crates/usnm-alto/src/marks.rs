@@ -51,7 +51,8 @@ pub struct Reading {
     pub column_cut_reread: Option<String>,
 }
 
-/// Reads [`Reading`] from `alto`, which may be cut anywhere after its `Description`.
+/// Reads [`Reading`] from `alto`. The controller's notes are looked for in all of it, as the
+/// import does: nothing the worker wrote before them, such as a comment, hides them.
 pub fn reading(alto: &[u8]) -> Reading {
     let text = String::from_utf8_lossy(alto);
     let head = text.split("<Layout").next().unwrap_or_default();
@@ -66,7 +67,6 @@ pub fn reading(alto: &[u8]) -> Reading {
             .map(|(name, version)| format!("{name}/{version}")),
     };
     let processed = between(head, "<processingDateTime>", "<").map(|t| t.trim().to_owned());
-    // All of the text: a comment with `<Layout` in it doesn't hide the controller's note.
     let hosts = text
         .split(&format!("fileIdentifierLocation=\"{BOINC_HOST_NOTE}\">"))
         .skip(1)
@@ -77,7 +77,7 @@ pub fn reading(alto: &[u8]) -> Reading {
         software,
         processed,
         hosts,
-        column_cut_reread: column_cut_reread(head.as_bytes()),
+        column_cut_reread: column_cut_reread(alto),
     }
 }
 
@@ -124,6 +124,12 @@ mod tests {
         };
         let alto = format!("<alto>{}<!-- <Layout -->{}", note("999"), note("208"));
         assert_eq!(reading(alto.as_bytes()).hosts, [999, 208]);
+        let list = "ab".repeat(32);
+        let alto = format!(
+            "<alto><!-- <Layout --><fileIdentifier \
+             fileIdentifierLocation=\"usnm_column_cut_reread\">{list}</fileIdentifier>"
+        );
+        assert_eq!(reading(alto.as_bytes()).column_cut_reread, Some(list));
     }
 
     #[test]

@@ -5,9 +5,13 @@ to LoC's text are picked by a comparison (for example by decade and damage
 band) and no node, engine, run or time window selects them. Pages whose rows
 are all withdrawn keep LoC's text at the next full index rebuild; published
 indexes keep ours until then. The API stops serving a withdrawn reading's
-layout (`/layout`, and `/alto` and `/words` with `source=ours`) within minutes,
-apart from copies in caches
-([06 §6.3.12](../design/06-api-design.md)). Nothing is revoked until the file is in the
+layout (`/layout`, and `/alto` and `/words` with `source=ours`) within minutes
+of the file reaching the store it reads, apart from copies in caches
+([06 §6.3.12](../design/06-api-design.md)). An API that reads a daily copy of the
+curated store
+([`scripts/onprem/ocr-local-copy`](../../scripts/onprem/ocr-local-copy/README.md))
+gets the file with the next copy: start `usnm-ocr-local-copy.service` by hand as
+soon as the withdrawal is stored. Nothing is revoked until the file is in the
 curated store, and nothing is rebuilt by writing it.
 
 ## The file

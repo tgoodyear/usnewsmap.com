@@ -269,6 +269,10 @@ async fn current_is_the_reading_the_release_took_and_ours_the_newest() {
     assert_eq!(body["source"], of_release);
     let (status, _, body) = get(&withdrawn, &uri(LAYOUT_DOC, "words?source=ours")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // So does a release that doesn't say which file it read.
+    let (status, _, body) = get(&state(None).await, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"]["stamp"], LATER);
     std::fs::remove_file(revoked.join("1.json")).unwrap();
 
     // A release that doesn't say which file it read: the newest, as before.

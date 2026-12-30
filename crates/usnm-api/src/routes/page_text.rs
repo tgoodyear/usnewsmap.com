@@ -30,7 +30,7 @@ use usnm_core::page_id::{PageId, Source};
 use usnm_core::params::RawParams;
 use usnm_state::ocr_local::read_hash;
 
-use super::layout::{self, Fetch, Render, Stored, MAX_WORDS};
+use super::layout::{self, Fetch, Pick, Render, Stored, MAX_WORDS};
 use crate::error::ApiError;
 use crate::loc_alto::{LocAlto, LocPage};
 use crate::telemetry::ServedVersion;
@@ -172,7 +172,7 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
     // holds our Latin-script reading. Its hits are marked as ours whether or
     // not the first list has it.
     let latin = id.source() == Source::Loc && snap.refdata.ja_latin.contains_key(id.local());
-    let ours = || layout::stored(state, raw_id, None, no_reading);
+    let ours = || layout::stored(state, raw_id, Pick::NewestKept, no_reading);
     // The stored file the release's text came from. None for a release that
     // doesn't say, whose text is taken to be the newest file's.
     let read = entry.and_then(|e| e.read);
@@ -184,7 +184,8 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
         // Refused above.
         (Want::Loc, _, None) => return Err(no_loc(&id)),
         (Want::Current, Some(e), _) => {
-            let found = layout::stored(state, raw_id, read, |id| match read {
+            let pick = read.map_or(Pick::Newest, Pick::Named);
+            let found = layout::stored(state, raw_id, pick, |id| match read {
                 // A replica with no curated store never has the file.
                 Some(_) if state.alto.is_some() => no_release_reading(id, &release),
                 _ => no_reading(id),

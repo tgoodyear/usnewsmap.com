@@ -4,43 +4,51 @@
 //! A release leaves out the rows a revocation matches (`usnm_ocr_local::replace::Revocation`,
 //! whose fields and checks [`Revocation`] repeats: change them together). The routes serve ALTO
 //! files, not rows, so each selector is answered from the file's name or, for the engine, the
-//! host and the re-read list, from its header. Three things a file can't always answer:
+//! host and the re-read list, from the file itself. Three things a file can't always answer:
 //!
 //! - `run`: the import run isn't in the file.
 //! - `engine` for a BOINC read, whose header names the program but not the profile.
 //! - `from` for a read stamped before it and stored after it. The release compares the row's
 //!   `ocred_at`, when the read was uploaded, which is between the two.
 //!
-//! `to` is compared with the stamp, so a read stamped before it and uploaded after it is
-//! withdrawn here and not in the release.
-//!
 //! Such a selector counts as matching when another selector of the revocation does match, so a
 //! withdrawn reading isn't served for want of an answer. Alone it withdraws nothing here, and
 //! loading it logs a warning. The page holds of the quality database aren't applied: the API has
 //! no connection to it.
+//!
+//! Three answers differ from the release's, each because the careful one would withdraw good
+//! readings by the thousand:
+//!
+//! - `to` is compared with the stamp, unless the file was stored before `to`. So a read stamped
+//!   before it and uploaded after it is withdrawn only here, and one stamped at or after it by a
+//!   clock that ran ahead is withdrawn only in the release.
+//! - A BOINC read's header names a program other than `engine`'s: not that engine's. A revocation
+//!   of one engine's reading of a page must leave another engine's reading of it.
+//! - A BOINC read names a host that isn't in `hosts`: not a held host's. The release also holds a
+//!   job that ran on several hosts when any of them is listed, which only the quality database
+//!   knows. List those pages by id to withdraw them here.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
-use futures::StreamExt;
 use moka::future::Cache;
 use serde::Deserialize;
-use tokio::sync::Mutex;
 use usnm_alto::marks::{is_sha256, reading, Reading};
 use usnm_state::ocr_local::doc_hash;
 use usnm_store::ObjectStore;
 
 use crate::error::ApiError;
+use crate::routes::layout::{read_capped, MAX_ALTO_BYTES};
 
 const DIR: &str = "ocr-local/revoked";
 
 /// How long a loaded set is used before the files are read again.
 const REFRESH: Duration = Duration::from_secs(300);
 
-/// How much of a file is read for its header, which takes about 2 KiB.
-const MAX_HEAD: usize = 64 * 1024;
+/// How long a failed first load is answered from memory before the files are tried again.
+const RETRY: Duration = Duration::from_secs(10);
 
 /// How many files' answers are remembered. A file never changes.
 const FILES: u64 = 50_000;
@@ -151,7 +159,7 @@ impl Revocation {
     }
 
     /// The answers the file's name gives, for the selectors it can answer.
-    fn by_name(&self, doc: u64, node: &str, stamp: &str) -> Vec<Answer> {
+    fn by_name(&self, doc: u64, node: &str) -> Vec<Answer> {
         let mut out = Vec::new();
         if let Some(n) = &self.node {
             out.push((n == node).into());
@@ -162,49 +170,51 @@ impl Revocation {
         if self.run.is_some() {
             out.push(Answer::Unknown);
         }
-        if self.from.is_some() || self.to.is_some() {
-            out.extend(self.by_stamp(stamp));
-        }
         out
     }
 
-    /// Whether the time window holds the file, by its stamp: the reading was uploaded after it,
-    /// so a stamp before `from` leaves that to the file itself (`None`).
-    fn by_stamp(&self, stamp: &str) -> Option<Answer> {
-        let at = stamp_time(stamp)?;
-        if self.to.is_some_and(|to| at >= to) {
-            Some(Answer::No)
-        } else {
-            self.from
-                .is_none_or(|from| at >= from)
-                .then_some(Answer::Yes)
-        }
-    }
-
     /// Whether a selector needs the file itself.
-    fn needs_file(&self, stamp: &str) -> bool {
+    fn needs_file(&self) -> bool {
         self.engine.is_some()
             || self.hosts.is_some()
             || self.column_cut_reread.is_some()
-            || ((self.from.is_some() || self.to.is_some()) && self.by_stamp(stamp).is_none())
+            || self.from.is_some()
+            || self.to.is_some()
+    }
+
+    /// The answers for the time window. The reading was uploaded after its stamp and after it
+    /// was read, and before the file was stored.
+    fn by_time(&self, file: &File, stamp: &str) -> Vec<Answer> {
+        let stamped = stamp_time(stamp);
+        let read = file
+            .head
+            .processed
+            .as_ref()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+        let mut out = Vec::new();
+        if let Some(from) = self.from {
+            out.push(if file.stored.is_some_and(|at| at < from) {
+                Answer::No
+            } else if stamped.is_some_and(|at| at >= from) || read.is_some_and(|at| at >= from) {
+                Answer::Yes
+            } else {
+                Answer::Unknown
+            });
+        }
+        if let Some(to) = self.to {
+            out.push(match stamped {
+                _ if file.stored.is_some_and(|at| at < to) => Answer::Yes,
+                Some(at) => (at < to).into(),
+                None => Answer::Unknown,
+            });
+        }
+        out
     }
 
     /// The answers the file's header and the time it was stored give.
     fn by_file(&self, file: &File, node: &str, stamp: &str) -> Vec<Answer> {
         let head = &file.head;
-        let mut out = Vec::new();
-        if (self.from.is_some() || self.to.is_some()) && self.by_stamp(stamp).is_none() {
-            // It was uploaded after it was read and before it was stored.
-            let read = head
-                .processed
-                .as_ref()
-                .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
-            out.push(match self.from {
-                Some(from) if read.is_some_and(|at| at >= from) => Answer::Yes,
-                Some(from) if file.stored.is_some_and(|at| at < from) => Answer::No,
-                _ => Answer::Unknown,
-            });
-        }
+        let mut out = self.by_time(file, stamp);
         if let Some(e) = &self.engine {
             out.push(match (&head.engine, &head.software) {
                 (Some(tag), _) => (e == tag || *e == engine_key(tag)).into(),
@@ -257,14 +267,32 @@ struct File {
     stored: Option<DateTime<Utc>>,
 }
 
+type Set = Arc<Vec<Revocation>>;
+
+/// The last load: its set, or why there is none yet.
+#[derive(Clone)]
 struct Loaded {
     at: Instant,
-    set: Arc<Vec<Revocation>>,
+    set: Result<Set, String>,
+}
+
+impl Loaded {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < if self.set.is_ok() { REFRESH } else { RETRY }
+    }
+
+    fn answer(&self) -> Result<Set, ApiError> {
+        self.set
+            .clone()
+            .map_err(|e| ApiError::Backend(format!("the withdrawn readings can't be read: {e}")))
+    }
 }
 
 /// The withdrawals in force, loaded on first use and again every [`REFRESH`].
 pub(crate) struct Revoked {
     loaded: Mutex<Option<Loaded>>,
+    /// Held by the one request that reads the files.
+    loading: tokio::sync::Mutex<()>,
     files: Cache<String, Arc<File>>,
 }
 
@@ -272,6 +300,7 @@ impl Default for Revoked {
     fn default() -> Self {
         Self {
             loaded: Mutex::default(),
+            loading: tokio::sync::Mutex::default(),
             files: Cache::new(FILES),
         }
     }
@@ -290,11 +319,11 @@ impl Revoked {
         let set = self.current(store).await?;
         let doc = doc_hash(doc_id);
         for r in set.iter() {
-            let mut answers = r.by_name(doc, node, stamp);
+            let mut answers = r.by_name(doc, node);
             if answers.contains(&Answer::No) {
                 continue;
             }
-            if r.needs_file(stamp) {
+            if r.needs_file() {
                 let file = self.file(store, path).await?;
                 answers.extend(r.by_file(&file, node, stamp));
             }
@@ -307,53 +336,65 @@ impl Revoked {
 
     /// The set in force. A failed first load is an error, so a withdrawn reading isn't served
     /// because its file has a typo or the store is down; after that, a failed load keeps the
-    /// last good set.
-    async fn current(&self, store: &dyn ObjectStore) -> Result<Arc<Vec<Revocation>>, ApiError> {
-        let mut loaded = self.loaded.lock().await;
-        if let Some(l) = loaded.as_ref().filter(|l| l.at.elapsed() < REFRESH) {
-            return Ok(l.set.clone());
+    /// last good set. One request loads: with a set in hand the others use it meanwhile, and
+    /// with none they wait for its result.
+    async fn current(&self, store: &dyn ObjectStore) -> Result<Set, ApiError> {
+        let last = self.last();
+        let _loading = match &last {
+            Some(l) if l.fresh() => return l.answer(),
+            Some(l) if l.set.is_ok() => match self.loading.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return l.answer(),
+            },
+            _ => self.loading.lock().await,
+        };
+        // Another request may have loaded it since.
+        let last = self.last();
+        if let Some(l) = last.as_ref().filter(|l| l.fresh()) {
+            return l.answer();
         }
-        let set = match (load(store).await, loaded.as_ref()) {
-            (Ok(set), _) => Arc::new(set),
-            (Err(e), Some(last)) => {
+        let set = match (load(store).await, last.map(|l| l.set)) {
+            (Ok(set), _) => Ok(Arc::new(set)),
+            (Err(e), Some(Ok(kept))) => {
                 tracing::warn!(error = %e, "keeping the last loaded withdrawals");
-                last.set.clone()
+                Ok(kept)
             }
-            (Err(e), None) => {
-                return Err(ApiError::Backend(format!(
-                    "the withdrawn readings can't be read: {e}"
-                )))
+            (Err(e), _) => {
+                tracing::error!(error = %e, "the withdrawn readings can't be read");
+                Err(e)
             }
         };
-        *loaded = Some(Loaded {
+        let now = Loaded {
             at: Instant::now(),
-            set: set.clone(),
-        });
-        Ok(set)
+            set,
+        };
+        *self.loaded.lock().unwrap_or_else(PoisonError::into_inner) = Some(now.clone());
+        now.answer()
     }
 
-    /// What the file at `path` says. A file gone since the listing says nothing.
+    fn last(&self) -> Option<Loaded> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// What the file at `path` says. A file gone since the listing says nothing. It is read
+    /// whole, up to the size the routes serve: the controller's notes come after whatever the
+    /// worker wrote.
     async fn file(&self, store: &dyn ObjectStore, path: &str) -> Result<Arc<File>, ApiError> {
         if let Some(file) = self.files.get(path).await {
             return Ok(file);
         }
-        let failed = |e: usnm_store::StoreError| ApiError::Backend(e.to_string());
-        let mut bytes = Vec::new();
-        if let Some(mut chunks) = store.get_stream(path).await.map_err(failed)? {
-            while bytes.len() < MAX_HEAD {
-                match chunks.next().await {
-                    Some(chunk) => bytes.extend_from_slice(&chunk.map_err(failed)?),
-                    None => break,
-                }
-            }
-        }
-        bytes.truncate(MAX_HEAD);
+        let bytes = read_capped(store, path, MAX_ALTO_BYTES)
+            .await?
+            .unwrap_or_default();
         let file = Arc::new(File {
             head: reading(&bytes),
             stored: store
                 .modified(path)
                 .await
-                .map_err(failed)?
+                .map_err(|e| ApiError::Backend(e.to_string()))?
                 .map(DateTime::from),
         });
         self.files.insert(path.to_owned(), file.clone()).await;
@@ -454,7 +495,12 @@ mod tests {
         let to = json!({"node": "node1", "to": "2026-11-01T12:00:01Z"});
         assert!(hit(to.clone(), "node1", OLD, "").await);
         assert!(!hit(to.clone(), "node2", OLD, "").await);
-        assert!(!hit(to, "node1", "20261101T120001000000Z", "").await);
+        let late = "20261101T120001000000Z";
+        assert!(!hit(to.clone(), "node1", late, "").await);
+        // A clock that ran ahead: the file was stored before `to`, whatever its stamp says.
+        assert!(hit_stored(to, "node1", late, "", "2026-11-01T12:00:00Z").await);
+        let from = json!({"node": "node1", "from": "2026-11-01T12:00:00Z"});
+        assert!(!hit_stored(from, "node1", late, "", "2026-11-01T11:59:59Z").await);
         let from = json!({"from": "2026-11-01T12:00:00Z"});
         assert!(hit(from.clone(), "node1", OLD, "").await);
         // The stamp is the start of a run, which may have read the page after `from`.
@@ -491,6 +537,10 @@ mod tests {
             "<fileIdentifier fileIdentifierLocation=\"usnm_boinc_host\">999</fileIdentifier>";
         let forged = format!("{forged}{}", boinc_head(""));
         assert!(hit(json!({"hosts": [208]}), "boinc-1", OLD, &forged).await);
+        // Notes after more of the worker's text than a header takes.
+        let long = format!("<!--{}-->{}", "x".repeat(200_000), boinc_head(&note));
+        assert!(hit(json!({"hosts": [208]}), "boinc-1", OLD, &long).await);
+        assert!(hit(json!({"column_cut_reread": list()}), "boinc-1", OLD, &long).await);
         // An old BOINC file without a note, and a reading that isn't BOINC's.
         let node = json!({"hosts": [208], "from": "2026-11-01T00:00:00Z"});
         assert!(hit(node.clone(), "boinc-1", OLD, "<alto>").await);
@@ -601,12 +651,38 @@ mod tests {
         }
         // The same reader, with its set gone stale and a bad file in the way.
         let revoked = Revoked::default();
-        *revoked.loaded.lock().await = Some(Loaded {
+        let stale = Loaded {
             at: Instant::now()
                 .checked_sub(REFRESH)
                 .expect("the host has been up for five minutes"),
-            set: Arc::new(vec![Revocation::parse(good.to_string().as_bytes()).unwrap()]),
-        });
+            set: Ok(Arc::new(vec![Revocation::parse(
+                good.to_string().as_bytes(),
+            )
+            .unwrap()])),
+        };
+        *revoked.loaded.lock().unwrap() = Some(stale.clone());
         assert_eq!(revoked.current(&store).await.unwrap().len(), 1);
+        assert!(revoked.last().unwrap().fresh());
+        // While another request reads the files, the stale set answers at once.
+        *revoked.loaded.lock().unwrap() = Some(stale);
+        let _loading = revoked.loading.lock().await;
+        assert_eq!(revoked.current(&store).await.unwrap().len(), 1);
+        assert!(!revoked.last().unwrap().fresh());
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_load_is_remembered_briefly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        let path = dir.path().join("ocr-local/revoked/1.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        let revoked = Revoked::default();
+        assert!(revoked.current(&store).await.is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(revoked.current(&store).await.is_err());
+        let past = Instant::now().checked_sub(RETRY).unwrap();
+        revoked.loaded.lock().unwrap().as_mut().unwrap().at = past;
+        assert!(revoked.current(&store).await.unwrap().is_empty());
     }
 }

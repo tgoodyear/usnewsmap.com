@@ -47,7 +47,7 @@ pub(crate) const KEYS: &[&str] = &["fallback"];
 
 /// The largest ALTO file read. A newspaper page's is about 1 to 3 MB; the
 /// ingest's own check allows 32 MiB.
-pub(super) const MAX_ALTO_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_ALTO_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most words a response holds. A dense page has some 30,000 to 50,000.
 pub(super) const MAX_WORDS: usize = 150_000;
@@ -247,7 +247,7 @@ fn named<'a>(
 }
 
 /// A file read at most `max` bytes: `None` if it isn't there.
-pub(super) async fn read_capped(
+pub(crate) async fn read_capped(
     store: &dyn ObjectStore,
     path: &str,
     max: usize,
@@ -311,18 +311,28 @@ pub(super) struct Stored {
     pub stamp: String,
 }
 
-/// Finds the stored ALTO `read` names (`usnm_state::ocr_local::read_hash`)
-/// of the page `raw` names, or with no `read` the newest that isn't
-/// withdrawn. A malformed id is a 400; an id of another source, a page without that ALTO and a replica
+/// Which of a page's stored ALTO files is wanted.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Pick {
+    /// The one the release's text came from (`usnm_state::ocr_local::read_hash`).
+    Named(NonZeroU64),
+    /// The newest, for a release that doesn't say which it took.
+    Newest,
+    /// The newest that isn't withdrawn (`crate::revoked`).
+    NewestKept,
+}
+
+/// Finds `pick` among the stored ALTO of the page `raw` names. A malformed id
+/// is a 400; an id of another source, a page without that ALTO and a replica
 /// with no curated store are `not_found`'s 404.
 pub(super) async fn stored(
     state: &AppState,
     raw: &str,
-    read: Option<NonZeroU64>,
+    pick: Pick,
     not_found: impl Fn(&PageId) -> ApiError,
 ) -> Result<Stored, ApiError> {
     let id = page_id(raw)?;
-    match stored_of(state, &id, read).await? {
+    match stored_of(state, &id, pick).await? {
         Some(found) => Ok(found),
         None => Err(not_found(&id)),
     }
@@ -334,14 +344,9 @@ fn page_id(raw: &str) -> Result<PageId, ApiError> {
         .map_err(|e: usnm_core::page_id::PageIdError| ApiError::BadRequest(e.to_string()))
 }
 
-/// The stored ALTO of ours for `id` that `read` names, or with no `read` the
-/// newest that isn't withdrawn (`crate::revoked`): `None` for an id of
-/// another source, a page without that ALTO and a replica with no curated store.
-async fn stored_of(
-    state: &AppState,
-    id: &PageId,
-    read: Option<NonZeroU64>,
-) -> Result<Option<Stored>, ApiError> {
+/// `pick` among our stored ALTO for `id`: `None` for an id of another source,
+/// a page without that ALTO and a replica with no curated store.
+async fn stored_of(state: &AppState, id: &PageId, pick: Pick) -> Result<Option<Stored>, ApiError> {
     // Only LoC pages have stored ALTO under their bare id.
     if id.source() != Source::Loc {
         return Ok(None);
@@ -355,9 +360,10 @@ async fn stored_of(
         .list_stem(&stem)
         .await
         .map_err(|e| ApiError::Backend(e.to_string()))?;
-    let found = match read {
-        Some(read) => named(&paths, &doc_id, read),
-        None => {
+    let found = match pick {
+        Pick::Named(read) => named(&paths, &doc_id, read),
+        Pick::Newest => newest_first(&paths, &doc_id).into_iter().next(),
+        Pick::NewestKept => {
             let mut kept = None;
             for (path, node, stamp) in newest_first(&paths, &doc_id) {
                 let gone = state
@@ -408,7 +414,7 @@ pub async fn layout(
         }
     };
     let id = page_id(&raw)?;
-    let Some(found) = stored_of(&state, &id, None).await? else {
+    let Some(found) = stored_of(&state, &id, Pick::NewestKept).await? else {
         return match (fallback, &state.loc_alto) {
             (true, Some(packs)) => loc_layout(&state, packs, id, &request_headers).await,
             (true, None) => Err(ApiError::NotFound(format!(
