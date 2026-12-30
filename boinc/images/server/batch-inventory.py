@@ -430,7 +430,8 @@ def read_journals(root, cache_path=None):
             kept = cached.get(job_id)
             if isinstance(kept, list) and len(kept) == 6 and kept[:3] == key and \
                     isinstance(kept[3], str) and kept[3] in STAGES and \
-                    (kept[4] is None or isinstance(kept[4], str) and ID.fullmatch(kept[4])):
+                    (kept[4] is None or isinstance(kept[4], str) and ID.fullmatch(kept[4])) and \
+                    (kept[5] is None or isinstance(kept[5], str)):
                 out.append(((job_id, *kept[3:]), key, False))
                 continue
             record = json.loads(path.read_text())

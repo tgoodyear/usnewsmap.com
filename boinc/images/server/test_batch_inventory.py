@@ -287,7 +287,8 @@ class InventoryTests(unittest.TestCase):
         for text in ("", "{", "[]", "null", json.dumps({**good, "version": 0}), json.dumps({**good, "journals": []}),
                      *(json.dumps({**good, "journals": {self.job: bad}})
                        for bad in (None, row[:5], [*row[:3], ["x"], *row[4:]], [*row[:3], "other", *row[4:]],
-                                   [*row[:4], 7, row[5]], [*row[:4], "x", row[5]], [0, *row[1:]]))):
+                                   [*row[:4], 7, row[5]], [*row[:4], "x", row[5]], [*row[:5], 7],
+                                   [0, *row[1:]]))):
             cache.write_text(text)
             self.assertEqual(self.cached()[1], [self.job], text)
 
