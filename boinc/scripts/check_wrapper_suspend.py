@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that a real Linux docker_wrapper with a real Podman stops all work when BOINC says so (#2796).
 
-    check_wrapper_suspend.py --wrapper W --expect paused|frozen|killed --work EMPTY_DIR
+    check_wrapper_suspend.py --wrapper W --expect paused|frozen|killed [--runtime crun|runc] --work EMPTY_DIR
 
 A volunteer who suspends BOINC, or quits it, must get the CPU back at once. The script stands in for
 the client and runs a small container that keeps starting processes that use the CPU, as the OCR
@@ -16,6 +16,11 @@ frozen  Podman can't, so the wrapper stops the processes. That is the packaged L
         sudo systemd-run --wait --pipe -p User=boinc -p ProtectControlGroups=true ...
 killed  neither works, so the wrapper kills the container and starts it again later. For this
         `podman inspect` doesn't give the process ids, as if Podman were a client of another machine.
+
+The container has the limits of a real task. Where Podman can pause it they must hold. Without a
+cgroup, crun ignores them and runc refuses to start the container, and the wrapper must then start
+it without them (#2748). --runtime picks one of the two instead of Podman's default. The security
+options must hold everywhere.
 
 Only one run at a time for each user. Nothing is fetched from or reported to the project.
 """
@@ -39,7 +44,10 @@ MARK = f"usnm-suspend-check-{os.getuid()}."
 BUSY = (f': {MARK}; echo run >> runs; n=$(cat turns 2>/dev/null || echo 0); '
         f'while [ ! -e finish ]; do sh -c ": {MARK}; i=0; while [ \\$i -lt 300000 ] || [ -e long ]; do i=\\$((i+1)); done"; '
         'n=$((n+1)); echo $n > turns; done')
-JOB = 'workdir = "/work"\ncreate_args = "--network=none --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges"\n'
+JOB = ('workdir = "/work"\ncreate_args = "--network=none --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges '
+       '--cpus=1 --memory=1536m --memory-swap=1536m --pids-limit=64"\n')
+LIMITS = {"cpu.max": "100000 100000", "memory.max": str(1536 << 20), "memory.swap.max": "0", "pids.max": "64"}
+NO_LIMITS = "no CPU, memory or process limit is possible here"
 QUIET_SECS = 12  # longer than the 10 s between the wrapper's looks at the container
 
 
@@ -59,7 +67,19 @@ def processes():
     return found
 
 
-def podman_stand_in(folder, hide_process_ids):
+def limits(pid):
+    """The limits on a process, each from the nearest cgroup that sets one."""
+    path = Path(f"/proc/{pid}/cgroup").read_text().strip().rpartition("::")[2]
+    found = {}
+    for folder in (Path("/sys/fs/cgroup" + path), *Path("/sys/fs/cgroup" + path).parents):
+        for name in LIMITS:
+            file = folder / name
+            if name not in found and file.exists() and not (value := file.read_text().strip()).startswith("max"):
+                found[name] = value
+    return found
+
+
+def podman_stand_in(folder, hide_process_ids, runtime):
     """Put a podman first on the PATH, for the wrapper, that runs the real one.
 
     It can hide the process ids of a container. Files beside it hold a pattern for a command's arguments:
@@ -70,7 +90,7 @@ def podman_stand_in(folder, hide_process_ids):
     """
     folder.mkdir(parents=True)
     stand_in = folder / "podman"
-    real = shlex.quote(shutil.which("podman"))
+    real = shlex.quote(shutil.which("podman")) + (f" --runtime {runtime}" if runtime else "")
     check_old_podman.PODMAN_COMMAND = shutil.which("podman")
     hide = 'case "$*" in *State.ConmonPid*) echo "no process ids here" >&2; exit 125;; esac' if hide_process_ids else ":"
     stand_in.write_text(f"""#!/bin/sh
@@ -95,6 +115,7 @@ exec {real} "$@"
 class Scenario:
     def __init__(self, a, name, failed):
         self.name, self.expect, self.failed, self.bin = name, a.expect, failed, a.work / "bin"
+        self.runtime = a.runtime
         work = a.work / name
         inputs = work / "inputs"
         inputs.mkdir(parents=True)
@@ -118,6 +139,21 @@ class Scenario:
     def works(self, what="the container works"):
         before = self.lines("turns")
         self.check(self.task.wait(lambda: self.lines("turns") != before and processes(), 300), what)
+
+    def has_its_options(self):
+        """The security options, and the limits of a real task where they are possible."""
+        runtime = podman("inspect", "--format", "{{.OCIRuntime}}", container().split("|")[0])
+        self.check(not self.runtime or Path(runtime).name == self.runtime, f"the container runs with {runtime}")
+        pid = min(processes())
+        status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+        self.check(int(status["CapBnd"], 16) == 1 << 1 and status["NoNewPrivs"].strip() == "1",
+                   "it has only the DAC_OVERRIDE capability and can't get more")
+        dropped = NO_LIMITS in (self.task.dir / "stderr.txt").read_text()
+        if self.expect == "paused":
+            found = limits(pid)
+            self.check(found == LIMITS and not dropped, f"it has all its limits: {found}")
+        else:
+            self.check(dropped == (Path(runtime).name == "runc"), "limits are left out only for runc, which refuses them")
 
     def send(self, message):
         self.task.send(CONTROL, f"<{message}/>")
@@ -191,6 +227,7 @@ class Scenario:
 def suspend(s):
     s.task.start()
     s.works()
+    s.has_its_options()
     for turn in ("suspend", "second suspend"):
         s.send("suspend")
         s.is_stopped(turn)
@@ -567,6 +604,7 @@ def main():
     parser.add_argument("--wrapper", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--expect", choices=("paused", "frozen", "killed"), required=True)
+    parser.add_argument("--runtime", choices=("crun", "runc"))
     parser.add_argument("--only", choices=SCENARIOS, action="append")
     a = parser.parse_args()
     a.work = a.work.resolve()
@@ -575,7 +613,7 @@ def main():
     version = podman("--version")
     a.version = version.split()[-1]
     print(version, "uid", os.getuid(), flush=True)
-    podman_stand_in(a.work / "bin", hide_process_ids=a.expect == "killed")
+    podman_stand_in(a.work / "bin", hide_process_ids=a.expect == "killed", runtime=a.runtime)
     failed = []
     for name in a.only or SCENARIOS:
         s = Scenario(a, name, failed)

@@ -113,7 +113,8 @@ class Suspend(unittest.TestCase):
         # The base image is rebuilt when the patch changes.
         self.assertIn(f"HEAD:boinc/scripts/{NAME}", (HERE / "build-boinc-images.sh").read_text())
         ci = (workflows / "ci.yml").read_text()
-        self.assertIn('for way in frozen killed paused; do\n            boinc/scripts/check-wrapper-suspend.sh --expect "$way" ', ci)
+        self.assertIn("ways=(frozen killed paused frozen-runc paused-runc)\n", ci)
+        self.assertIn('boinc/scripts/check-wrapper-suspend.sh --expect "${way%-runc}" "${runtime[@]}" ', ci)
 
     def test_the_release_checks_look_for_what_the_patch_adds(self):
         for system in ("linux", "mac", "windows"):

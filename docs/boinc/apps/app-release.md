@@ -1232,6 +1232,7 @@ maintainer publishes and signs from the merged commit.
    `boinc/scripts/patch-wrapper-suspend.py` so a suspend stops the work where a container
    can't be paused ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)),
    `boinc/scripts/patch-wrapper-cpu-limit.py` so the wrapper reports why Podman failed
+   and starts a container without the limits Podman refuses
    ([#2748](https://github.com/tgoodyear/usnewsmap.com/issues/2748)), and
    `boinc/scripts/patch-wrapper-build-retry.py` so it can build with an older Podman
    and doesn't fail a task over a build that worked or could work
