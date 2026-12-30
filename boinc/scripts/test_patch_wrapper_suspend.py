@@ -113,8 +113,17 @@ class Suspend(unittest.TestCase):
         # The base image is rebuilt when the patch changes.
         self.assertIn(f"HEAD:boinc/scripts/{NAME}", (HERE / "build-boinc-images.sh").read_text())
         ci = (workflows / "ci.yml").read_text()
-        self.assertIn("ways=(frozen-crun killed-crun paused-crun frozen-runc paused-runc)\n", ci)
-        self.assertIn('boinc/scripts/check-wrapper-suspend.sh --expect "${way%-*}" --runtime "${way#*-}" ', ci)
+        self.assertIn("boinc/scripts/check-wrapper-suspend.sh --expect all --image usnm-boinc-server:check\n", ci)
+        self.assertIn("ways=(frozen-crun killed-crun paused-crun frozen-runc paused-runc) ",
+                      (HERE / "check-wrapper-suspend.sh").read_text())
+
+    def test_an_ocr_image_is_checked_under_the_wrapper_before_it_is_pushed(self):
+        github = HERE.parents[1] / ".github"
+        build = (github / "actions/boinc-worker-build/action.yml").read_text()
+        self.assertIn('boinc/scripts/check-ocr-image.sh --image "$IMAGE_TAG" --wrapper boinc-wrapper/docker_wrapper ', build)
+        publish = (github / "workflows/boinc-worker.yml").read_text().split("\n  publish:\n")[1]
+        self.assertLess(publish.index("uses: ./.github/actions/boinc-worker-build"), publish.index("docker push"))
+        self.assertLess(publish.index("wrapper_tests: 'yes'"), publish.index("docker push"))
 
     def test_the_release_checks_look_for_what_the_patch_adds(self):
         for system in ("linux", "mac", "windows"):

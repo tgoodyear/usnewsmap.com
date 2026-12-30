@@ -516,7 +516,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.contrib == 'true'
     # GitHub-hosted: Docker: BuildKit image builds.
-    timeout-minutes: 45
+    # The wrapper check alone takes up to 20 minutes, and a new base image as long again.
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -565,17 +566,7 @@ jobs:
         timeout-minutes: 30
         run: |
           shellcheck -S warning boinc/scripts/check-wrapper-suspend.sh
-          jobs=()
-          ways=(frozen-crun killed-crun paused-crun frozen-runc paused-runc)
-          for way in "${ways[@]}"; do
-            boinc/scripts/check-wrapper-suspend.sh --expect "${way%-*}" --runtime "${way#*-}" --image usnm-boinc-server:check > "$RUNNER_TEMP/$way.log" 2>&1 &
-            jobs+=("$!")
-          done
-          failed=0
-          for job in "${jobs[@]}"; do wait "$job" || failed=1; done
-          for way in "${ways[@]}"; do echo "::group::$way"; cat "$RUNNER_TEMP/$way.log"; echo "::endgroup::"; done
-          (cd "$RUNNER_TEMP" && grep -HE '^FAIL|failed$' "${ways[@]/%/.log}") || true
-          exit "$failed"
+          boinc/scripts/check-wrapper-suspend.sh --expect all --image usnm-boinc-server:check
       - name: The actual server installs and restarts a full private TLS-required project
         timeout-minutes: 15
         run: |

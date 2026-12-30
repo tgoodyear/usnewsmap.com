@@ -733,6 +733,10 @@ class BuildInputs(unittest.TestCase):
         for path, image in [
             ("boinc/apps/Containerfile", "boinc_worker"),
             ("boinc/scripts/smoke-worker.py", "boinc_worker"),
+            ("boinc/scripts/check-ocr-image.sh", "boinc_worker"),
+            ("boinc/scripts/check_ocr_image.py", "boinc_worker"),
+            ("boinc/scripts/patch-wrapper-suspend.py", "boinc_worker"),
+            ("boinc/apps/job.toml", "boinc_worker"),
             ("boinc/apps/qwen/Containerfile", "boinc_qwen"),
             ("boinc/scripts/qwen_disk.py", "boinc_qwen"),
             ("ocr/engines/ndlocr-lite/Containerfile", "boinc_ndlocr"),
@@ -741,6 +745,8 @@ class BuildInputs(unittest.TestCase):
             with self.subTest(path=path):
                 on = self.select(path)
                 self.assertEqual(on & (BOINC_IMAGES | DASHBOARD | {"ocr_worker"}), {image}, on)
+        # The contrib images job runs the wrapper's own tests; a pull request's worker build doesn't.
+        self.assertFalse(self.select("boinc/scripts/check-wrapper-suspend.sh") & BOINC_IMAGES)
 
     def test_scripts_grouped_by_purpose_still_select_their_jobs(self):
         # The loose scripts moved under scripts/azure, boinc, data, dev and ops; the paths in
