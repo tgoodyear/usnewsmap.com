@@ -59,24 +59,24 @@ class PythonSettingsTest(unittest.TestCase):
 
     # quality_results.py: every run reaches the server.
     def results_main(self, *argv):
-        base = ["--campaign", "test", "--engine-image", ENGINE, "--ctid", "102", "--lock", str(self.tmp / "lock")]
+        base = ["--campaign", "test", "--engine-image", ENGINE, "--ctid", "902", "--lock", str(self.tmp / "lock")]
         with mock.patch.object(results, "run", return_value={}) as run:
             code, err = self.silently(results.main, [*base, *argv])
         return code, err, run
 
     def test_results_take_the_environment_when_no_flag_is_given(self):
-        with environment(SERVER_HOST="env.example.invalid", SERVER_CT="104"):
+        with environment(SERVER_HOST="env.example.invalid", SERVER_CT="904"):
             code, _, run = self.results_main()
         self.assertIsNone(code)
         self.assertEqual((run.call_args.args[0].server_host, run.call_args.args[0].server_ct),
-                         ("env.example.invalid", 104))
+                         ("env.example.invalid", 904))
 
     def test_results_flags_win_over_the_environment(self):
-        with environment(SERVER_HOST="env.example.invalid", SERVER_CT="104"):
-            code, _, run = self.results_main("--server-host", "flag.example.invalid", "--server-ct", "105")
+        with environment(SERVER_HOST="env.example.invalid", SERVER_CT="904"):
+            code, _, run = self.results_main("--server-host", "flag.example.invalid", "--server-ct", "905")
         self.assertIsNone(code)
         self.assertEqual((run.call_args.args[0].server_host, run.call_args.args[0].server_ct),
-                         ("flag.example.invalid", 105))
+                         ("flag.example.invalid", 905))
 
     def test_results_without_settings_name_the_flag_and_the_variable(self):
         for env, flags, expected in (({}, [], ("--server-host", "SERVER_HOST")),
@@ -92,7 +92,7 @@ class PythonSettingsTest(unittest.TestCase):
 
     # quality_results_partial.py: only the host-side modes reach the server.
     def partial_main(self, *argv):
-        base = ["--campaign", "test", "--engine-image", ENGINE, "--collector", "/project/x", "--ctid", "102",
+        base = ["--campaign", "test", "--engine-image", ENGINE, "--collector", "/project/x", "--ctid", "902",
                 "--lock", str(self.tmp / "lock"), "--inventory-lock", str(self.tmp / "inventory-lock"),
                 "--state-dir", str(self.tmp / "state")]
         with mock.patch.object(partial, "host_passes", return_value={}) as passes, \
@@ -105,18 +105,18 @@ class PythonSettingsTest(unittest.TestCase):
     def test_partial_host_modes_take_the_environment_then_the_flags(self):
         for mode in ((), ("--refresh-inventory-only",)):
             with self.subTest(mode=mode):
-                with environment(SERVER_HOST="env.example.invalid", SERVER_CT="104"):
+                with environment(SERVER_HOST="env.example.invalid", SERVER_CT="904"):
                     code, _, passes, refresh, _, _ = self.partial_main(*mode)
                     called = refresh if mode else passes
                     self.assertIsNone(code)
                     self.assertEqual((called.call_args.args[0].server_host, called.call_args.args[0].server_ct),
-                                     ("env.example.invalid", 104))
-                with environment(SERVER_HOST="env.example.invalid", SERVER_CT="104"):
+                                     ("env.example.invalid", 904))
+                with environment(SERVER_HOST="env.example.invalid", SERVER_CT="904"):
                     code, _, passes, refresh, _, _ = self.partial_main(
-                        *mode, "--server-host", "flag.example.invalid", "--server-ct", "105")
+                        *mode, "--server-host", "flag.example.invalid", "--server-ct", "905")
                     called = refresh if mode else passes
                     self.assertEqual((called.call_args.args[0].server_host, called.call_args.args[0].server_ct),
-                                     ("flag.example.invalid", 105))
+                                     ("flag.example.invalid", 905))
 
     def test_partial_host_modes_without_settings_fail_before_doing_anything(self):
         for mode in ((), ("--refresh-inventory-only",)):
@@ -145,18 +145,18 @@ class PythonSettingsTest(unittest.TestCase):
     # qwen_feed.py: the feed itself and the subset shipment.
     def feed_main(self, *argv):
         base = ["qwen_feed.py", "--campaign", "test", "--state", str(self.tmp), "--archive-host", "a.example.invalid",
-                "--scan-server", "http://scan.example.invalid:8380", "--prep-ct", "102", "--server-host", "s.invalid"]
+                "--scan-server", "http://scan.example.invalid:8380", "--prep-ct", "902", "--server-host", "s.invalid"]
         with mock.patch.object(sys, "argv", [*base, *argv]), mock.patch.object(feed, "tick") as tick:
             code, err = self.silently(feed.main)
         return code, err, tick
 
     def test_feed_container_comes_from_the_flag_then_the_environment(self):
-        with environment(SERVER_CT="104"):
+        with environment(SERVER_CT="904"):
             code, _, tick = self.feed_main()
             self.assertIsNone(code)
-            self.assertEqual(tick.call_args.args[0].server_ct, 104)
-            code, _, tick = self.feed_main("--server-ct", "105")
-            self.assertEqual(tick.call_args.args[0].server_ct, 105)
+            self.assertEqual(tick.call_args.args[0].server_ct, 904)
+            code, _, tick = self.feed_main("--server-ct", "905")
+            self.assertEqual(tick.call_args.args[0].server_ct, 905)
         with environment():
             code, err, tick = self.feed_main()
             self.assertEqual(code, 2)
@@ -174,14 +174,14 @@ class PythonSettingsTest(unittest.TestCase):
         return code, err, ship
 
     def test_subset_shipment_takes_flags_then_the_environment(self):
-        with environment(SERVER_HOST="env.example.invalid", SERVER_CT="104"):
+        with environment(SERVER_HOST="env.example.invalid", SERVER_CT="904"):
             code, _, ship = self.ship_main()
             self.assertIsNone(code)
             self.assertEqual((ship.call_args.args[0].server_host, ship.call_args.args[0].server_ct),
-                             ("env.example.invalid", 104))
-            code, _, ship = self.ship_main("--server-host", "flag.example.invalid", "--server-ct", "105")
+                             ("env.example.invalid", 904))
+            code, _, ship = self.ship_main("--server-host", "flag.example.invalid", "--server-ct", "905")
             self.assertEqual((ship.call_args.args[0].server_host, ship.call_args.args[0].server_ct),
-                             ("flag.example.invalid", 105))
+                             ("flag.example.invalid", 905))
 
     def test_subset_shipment_without_settings_does_nothing(self):
         for env, expected in (({}, "SERVER_HOST"), ({"SERVER_HOST": "h.example.invalid"}, "SERVER_CT")):
@@ -196,7 +196,7 @@ class PythonSettingsTest(unittest.TestCase):
     def source_main(self, *argv):
         base = ["qwen_source.py", "--campaign", "test", "--state", str(self.tmp), "--server-host", "s.invalid",
                 "--scan-server", "http://scan.example.invalid:8380", "--archive-host", "a.invalid",
-                "--prep-ct", "102"]
+                "--prep-ct", "902"]
         with mock.patch.object(sys, "argv", [*base, *argv]), \
                 mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"source": {}, "max_pages": 1}))), \
                 mock.patch.object(source, "specification", side_effect=RuntimeError("reached the request")):
@@ -213,10 +213,10 @@ class PythonSettingsTest(unittest.TestCase):
             self.assertIn("--server-ct", err)
             self.assertIn("SERVER_CT", err)
             self.assertEqual(self.source_main("--mode", "register")[0], "reached")
-        with environment(SERVER_CT="104"):
+        with environment(SERVER_CT="904"):
             self.assertEqual(self.source_main("--mode", "inspect")[0], "reached")
         with environment():
-            self.assertEqual(self.source_main("--mode", "inspect", "--server-ct", "105")[0], "reached")
+            self.assertEqual(self.source_main("--mode", "inspect", "--server-ct", "905")[0], "reached")
 
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
@@ -256,11 +256,11 @@ class ShellSettingsTest(unittest.TestCase):
         for script, host_flag, ct_flag, extra, past in scripts:
             name = script.name
             with self.subTest(script=name, case="environment"):
-                result = self.run_script(script, *extra, env={"SERVER_HOST": "env.example.invalid", "SERVER_CT": "104"})
+                result = self.run_script(script, *extra, env={"SERVER_HOST": "env.example.invalid", "SERVER_CT": "904"})
                 self.assertIn(past, result.stderr)
             with self.subTest(script=name, case="flags win"):
                 # The environment would be rejected as a host name or a number; the flags are fine.
-                result = self.run_script(script, host_flag, "flag.example.invalid", ct_flag, "105", *extra,
+                result = self.run_script(script, host_flag, "flag.example.invalid", ct_flag, "905", *extra,
                                          env={"SERVER_HOST": "bad host", "SERVER_CT": "x"})
                 self.assertIn(past, result.stderr)
             for env, flags, expected in (({}, (), (host_flag, "SERVER_HOST")),
@@ -280,46 +280,46 @@ class ShellSettingsTest(unittest.TestCase):
     # The installers and the one-off setup script take required named flags only.
     def test_writer_setup_requires_its_three_flags(self):
         script = HERE / "qe_loc_writer_setup.sh"
-        full = ["--src-ct", "102", "--dst-host", "h.example.invalid", "--dst-ct", "103"]
+        full = ["--src-ct", "902", "--dst-host", "h.example.invalid", "--dst-ct", "903"]
         for drop, flag in ((0, "--src-ct"), (2, "--dst-host"), (4, "--dst-ct")):
             with self.subTest(missing=flag):
                 result = self.run_script(script, *full[:drop], *full[drop + 2:],
-                                         env={"SERVER_HOST": "env.example.invalid", "SERVER_CT": "104"})
+                                         env={"SERVER_HOST": "env.example.invalid", "SERVER_CT": "904"})
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(flag, result.stderr)
                 self.assertEqual(self.calls(), [])
         result = self.run_script(script, *full)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
-        self.assertTrue(any(c.startswith("pct exec 102 -- tar") for c in calls), calls)
-        self.assertTrue(any(c.startswith("ssh") and "h.example.invalid" in c and "pct exec 103" in c for c in calls), calls)
+        self.assertTrue(any(c.startswith("pct exec 902 -- tar") for c in calls), calls)
+        self.assertTrue(any(c.startswith("ssh") and "h.example.invalid" in c and "pct exec 903" in c for c in calls), calls)
 
     def test_handoff_installer_requires_its_three_flags(self):
         script = HERE.parent / "handoff-retention/install.sh"
-        full = ["--host", "h.example.invalid", "--ctid", "103", "--storage-host", "s.example.invalid"]
+        full = ["--host", "h.example.invalid", "--ctid", "903", "--storage-host", "s.example.invalid"]
         for drop, flag in ((0, "--host"), (2, "--ctid"), (4, "--storage-host")):
             with self.subTest(missing=flag):
                 result = self.run_script(script, *full[:drop], *full[drop + 2:],
-                                         env={"SERVER_HOST": "env.example.invalid", "SERVER_CT": "104"})
+                                         env={"SERVER_HOST": "env.example.invalid", "SERVER_CT": "904"})
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(flag, result.stderr)
                 self.assertEqual(self.calls(), [])
         result = self.run_script(script, *full)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
-        self.assertTrue(any("root@h.example.invalid" in c and "bash -s -- 103" in c for c in calls), calls)
+        self.assertTrue(any("root@h.example.invalid" in c and "bash -s -- 903" in c for c in calls), calls)
         self.assertTrue(any("root@s.example.invalid" in c for c in calls), calls)
 
     def test_quality_installer_requires_host_container_scan_server_and_server_flags(self):
         script = HERE / "quality-feed-install.sh"
-        full = ["--campaign", "test", "--engine-image", ENGINE, "--host", "h.example.invalid", "--ctid", "102",
+        full = ["--campaign", "test", "--engine-image", ENGINE, "--host", "h.example.invalid", "--ctid", "902",
                 "--scan-server", "http://scan.example.invalid:8380",
-                "--server-host", "s.example.invalid", "--server-ct", "103"]
+                "--server-host", "s.example.invalid", "--server-ct", "903"]
         for flag in ("--host", "--ctid", "--scan-server", "--server-host", "--server-ct"):
             with self.subTest(missing=flag):
                 at = full.index(flag)
                 result = self.run_script(script, *full[:at], *full[at + 2:],
-                                         env={"SERVER_HOST": "env.example.invalid", "SERVER_CT": "104"})
+                                         env={"SERVER_HOST": "env.example.invalid", "SERVER_CT": "904"})
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(flag, result.stderr)
                 self.assertEqual(self.calls(), [])
@@ -328,7 +328,7 @@ class ShellSettingsTest(unittest.TestCase):
         remote = [c for c in self.calls() if c.startswith("ssh") and "bash -s --" in c]
         self.assertEqual(len(remote), 1, self.calls())
         self.assertIn("root@h.example.invalid", remote[0])
-        self.assertIn("s.example.invalid 103", remote[0])
+        self.assertIn("s.example.invalid 903", remote[0])
 
 
 if __name__ == "__main__":

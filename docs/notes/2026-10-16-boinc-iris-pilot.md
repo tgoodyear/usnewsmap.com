@@ -32,7 +32,7 @@ Use the normal release PR and publication process. Deploy compatible server/brid
 images with the app registration, Intel plan class, validator, and assigned-job
 configuration before dispatch. Do not overwrite concurrent runtime pins.
 
-On Computer 9, expose only `/dev/dri/renderD128` to CT 110, provide the Intel OpenCL
+On Computer 9, expose only `/dev/dri/renderD128` to the laptop's client container, provide the Intel OpenCL
 runtime, and verify BOINC reports an Intel OpenCL GPU. Keep existing attachments,
 preferences, and tasks. Drain before any required client restart. Preserve other
 app settings and add this to the local project configuration:

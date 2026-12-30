@@ -348,7 +348,7 @@ pub(crate) mod tests {
         assert!(refused(&|d| d["buckets"][0]["hostid"] = json!(12)));
         assert!(refused(&|d| d["host"] = json!("pve")));
         assert!(refused(
-            &|d| d["buckets"][0]["queued"]["pve-big.tjg.fyi"] = json!(1)
+            &|d| d["buckets"][0]["queued"]["pve-lab.lab.example"] = json!(1)
         ));
         assert!(refused(
             &|d| d["buckets"][0]["completed"]["Issue559 acceptance"] = json!(1)

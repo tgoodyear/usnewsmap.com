@@ -51,15 +51,11 @@ def inspect(image, source=None):
 
 
 def validate(value):
-    required = {"schema", "env", "host", "ct", "source_commit", "release", "images", "worker"}
+    required = {"schema", "env", "source_commit", "release", "images", "worker"}
     if set(value) not in (required, required | {"signing_source"}):
         raise ValueError("invalid on-prem manifest fields")
     if value["schema"] != 1 or value["env"] not in ("prod", "dev"):
         raise ValueError("invalid on-prem manifest schema/environment")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", value["host"]):
-        raise ValueError("invalid manifest host")
-    if not re.fullmatch(r"[1-9][0-9]{2,8}", value["ct"]):
-        raise ValueError("invalid manifest container")
     if not re.fullmatch(r"[0-9a-f]{40}", value["source_commit"]):
         raise ValueError("invalid manifest source")
     images = value["images"]

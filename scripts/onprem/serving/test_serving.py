@@ -998,7 +998,7 @@ class Static(unittest.TestCase):
         self.assertIn("dest=https://usnewsmap.com/v1/hits?[query removed] ip=198.41.200.13", out)
         self.assertIn("INF Registered tunnel connection\n", out)
 
-    def test_no_private_addresses_or_internal_names(self):
+    def test_no_private_addresses(self):
         private = re.compile(r"(^|[^0-9.])(10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)")
         for name in os.listdir(HERE):
             path = os.path.join(HERE, name)
@@ -1007,9 +1007,6 @@ class Static(unittest.TestCase):
             with open(path, errors="replace") as f:
                 text = f.read()
             self.assertIsNone(private.search(text), name)
-            # The home network's domain, from its parts, so it isn't written here either.
-            self.assertNotIn("tjg" + "." + "fyi", text, name)
-            self.assertIsNone(re.search(r"\bpve(-big)?\b", text), name)
 
 
 if __name__ == "__main__":

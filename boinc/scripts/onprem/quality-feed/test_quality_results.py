@@ -25,7 +25,7 @@ results = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(results)
 
 
-_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "903",
                                          "SCAN_SERVER": "http://scan.example.invalid:8380"})
 
 
@@ -40,7 +40,7 @@ def tearDownModule():
 
 class ResultsTest(unittest.TestCase):
     def setUp(self):
-        env = mock.patch.dict(os.environ, {"CTID": "101"})
+        env = mock.patch.dict(os.environ, {"CTID": "901"})
         env.start()
         self.addCleanup(env.stop)
         fixed = mock.patch.object(results.uuid, "uuid4", return_value=types.SimpleNamespace(hex="a" * 32))
@@ -54,7 +54,7 @@ class ResultsTest(unittest.TestCase):
 
     def args(self):
         return types.SimpleNamespace(campaign="v1-test", engine_image="sha256:" + "a" * 64,
-                                     server_host="server.example", server_ct=103, ctid=102,
+                                     server_host="server.example", server_ct=903, ctid=902,
                                      qwen_campaign=None, incremental=False, max_dirty_units=8,
                                      collector="usnm-boinc", step_lock_wait_secs=0)
 
@@ -187,8 +187,8 @@ class ResultsTest(unittest.TestCase):
             self.assertIn("--spool /project/usnmocr/results/0", collect[-1])
             self.assertIn("--snapshot-only", pull)
             self.assertEqual(pull[pull.index("--snapshot-id") + 1], "a" * 32)
-            self.assertEqual(pull[pull.index("--ctid") + 1], "102")
-            self.assertEqual(load[:4], ["pct", "exec", "102", "--"])
+            self.assertEqual(pull[pull.index("--ctid") + 1], "902")
+            self.assertEqual(load[:4], ["pct", "exec", "902", "--"])
             self.assertIn('$(cat /etc/usnm/quality-db/dsn)', load[-1])
             self.assertIn("/results/v1-test/snapshots/" + "a" * 32 + "/out/pages.parquet", load[-1])
             self.assertEqual(cleanup[-1], "/var/lib/usnm-quality-feed/results/v1-test/snapshots/" + "a" * 32)
@@ -199,14 +199,14 @@ class ResultsTest(unittest.TestCase):
     def test_local_ctid_runs_batch_side_directly_and_keeps_server_hop(self):
         args = self.args()
         args.ctid = "local"
-        args.server_host, args.server_ct = "example.invalid", 102
+        args.server_host, args.server_ct = "example.invalid", 902
         with mock.patch.object(results.subprocess, "run") as run:
             results.run(args)
         collect, pull, load, cleanup = [c.args[0] for c in run.call_args_list]
         self.assertEqual(collect[:6], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "root@example.invalid"])
-        self.assertIn("pct exec 102 --", collect[-1])
+        self.assertIn("pct exec 902 --", collect[-1])
         self.assertEqual(pull[pull.index("--ctid") + 1], "local")
-        self.assertEqual(pull[pull.index("--server-ct") + 1], "102")
+        self.assertEqual(pull[pull.index("--server-ct") + 1], "902")
         self.assertEqual(load[:2], ["timeout", "--signal=TERM"])
         self.assertEqual(cleanup[:3], ["rm", "-rf", "/var/lib/usnm-quality-feed/results/v1-test/snapshots/" + "a" * 32])
         self.assertFalse(any(part == "pct" for call in (load, cleanup) for part in call))
@@ -372,8 +372,8 @@ class ResultsTest(unittest.TestCase):
         for name, change in (("new rows", lambda: None),
                              ("collector", lambda: setattr(args, "collector", "/project/ops/other/usnm-boinc")),
                              ("engine image", lambda: setattr(args, "engine_image", "sha256:" + "b" * 64)),
-                             ("server", lambda: setattr(args, "server_ct", 104)),
-                             ("batch container", lambda: setattr(args, "ctid", 105)),
+                             ("server", lambda: setattr(args, "server_ct", 904)),
+                             ("batch container", lambda: setattr(args, "ctid", 905)),
                              ("old", lambda: results.published_path(args).write_text(json.dumps(
                                  {"at": time.time() - 3601, "inputs": json.loads(
                                      results.published_path(args).read_text())["inputs"]})))):
@@ -758,7 +758,7 @@ class NativeCampaignsTest(unittest.TestCase):
 
     def main(self, run, *extra):
         with mock.patch.object(results, "run", side_effect=run), \
-                mock.patch.dict(os.environ, {"CTID": "101"}), \
+                mock.patch.dict(os.environ, {"CTID": "901"}), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             results.main(["--engine-image", self.ENGINE, "--lock", os.devnull,
                           "--state-dir", str(self.state), *extra])
@@ -850,7 +850,7 @@ raise SystemExit(int(os.environ.get("SSH_EXIT", "0")))
             path.chmod(0o755)
         self.env = {**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
                     "CALL": str(self.root / "call.json"), "SERVER_HOST": "example.invalid",
-                    "SERVER_CT": "102", "CTID": "101"}
+                    "SERVER_CT": "902", "CTID": "901"}
 
     def test_snapshot_only_requires_fresh_file_and_propagates_remote_failure(self):
         for code in (0, 1):
@@ -884,7 +884,7 @@ raise SystemExit(int(os.environ.get("SSH_EXIT", "0")))
             with mock.patch.object(results, "run") as run:
                 with self.assertRaises(BlockingIOError):
                     results.main(["--campaign", "v1-test", "--engine-image",
-                                  "sha256:" + "a" * 64, "--ctid", "101", "--lock", str(path)])
+                                  "sha256:" + "a" * 64, "--ctid", "901", "--lock", str(path)])
                 run.assert_not_called()
 
     def test_invalid_native_campaign_never_reaches_a_host(self):

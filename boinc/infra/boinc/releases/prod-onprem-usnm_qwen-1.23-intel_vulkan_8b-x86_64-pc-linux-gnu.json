@@ -1,7 +1,5 @@
 {
-  "ct": "230",
   "env": "prod",
-  "host": "usnm2.tjg.fyi",
   "images": {
     "appver": "sha256:972f419d5a078179a1cc5c88667b46811a7732f44deb64bcb48ba6accdb31d2a",
     "base": "sha256:2baebfb17c4e6077458efe82a45cd1ca4bf868ec60b886f0eeb1a64daaf17363",

@@ -61,4 +61,4 @@ for f in $(git ls-files 'boinc/infra/*.bicep'); do bicep build "$f" --stdout > /
 
 CI runs the same when a pull request touches this directory (`scripts/ci/changes.sh`). `bicep build` only compiles on the local machine; nothing in this repository is deployed by these commands.
 
-The repository's rules in [CONTRIBUTING](../CONTRIBUTING.md) apply here too: no private addresses, no secrets, and scripts take `--flags`, never positional arguments. The server template has three exceptions to the Entra-only rule, listed in ADR-0019, including the database password in its Key Vault.
+The repository's rules in [CONTRIBUTING](../CONTRIBUTING.md) apply here too: no private addresses, host names or container numbers, no secrets, and scripts take `--flags`, never positional arguments. The server template has three exceptions to the Entra-only rule, listed in ADR-0019, including the database password in its Key Vault.

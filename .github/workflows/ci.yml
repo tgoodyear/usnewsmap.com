@@ -1148,8 +1148,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci/ocr-worker-release.sh --dist dist
 
-  # Every change, documentation included: no private (RFC 1918) address
-  # may be committed anywhere, and the Rust version is the one in rust-toolchain.toml
+  # Every change, documentation included: no private (RFC 1918) address, container or VM
+  # number, or private host name may be committed anywhere, and the Rust version is the one in rust-toolchain.toml
   # (scripts/ci/check-rust-toolchain.py; a change to one workflow must not skip it).
   # Docker Hub base images are pulled from their GHCR copies (scripts/ci/base-images.sh).
   private-addresses:
@@ -1160,7 +1160,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The names to look for are a repository secret, since this file is public. A fork's pull
+      # request has none, and the check then says it didn't look for names.
       - run: scripts/ci/no-private-addresses.sh
+        env:
+          USNM_PRIVATE_NAMES: ${{ secrets.USNM_PRIVATE_NAMES }}
       - name: Rust toolchain pin agrees across workflows and images
         run: scripts/ci/check-rust-toolchain.py
       - name: Base images come from the GHCR copies, not mirror.gcr.io

@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 # Fail on any RFC 1918 private IPv4 address (the 10/8, 172.16/12 and
 # 192.168/16 blocks) written out in a tracked file: code, scripts, Bicep,
-# docs, READMEs and tests alike. Refer to a private host by its name, by a
-# constant or environment variable, or best a constant that holds the name;
-# tests use the RFC 5737 documentation ranges, or build a private address
+# docs, READMEs and tests alike; on a literal container or VM number; and on
+# a private host name or domain. Code reads all of these from an environment
+# variable or a key-value store, and prose names the machine by what it does.
+# Tests use the RFC 5737 documentation ranges, or build a private address
 # from its parts at run time. A standalone package pin in pip-freeze.txt is
 # treated as a version, not an address.
 #
-#   no-private-addresses.sh [--repo DIR]
+#   USNM_PRIVATE_NAMES="host-a internal.example" no-private-addresses.sh [--repo DIR]
 #
 # --repo: the git checkout to scan (default: the one this script is in).
+# USNM_PRIVATE_NAMES: the private names, separated by commas or white space.
+# They can't be listed here, because this file is public: CI passes a
+# repository secret. A match prints as file and line number only, since the
+# log is public too. Without the variable (a fork's pull request, a local
+# run) names aren't checked, and the last line says so.
+# Container and VM numbers from 900 up are free for tests and examples.
 # Binary files are skipped. Exits 1 listing every match.
 set -euo pipefail
 usage() { echo "usage: no-private-addresses.sh [--repo DIR]" >&2; exit 2; }
@@ -42,9 +49,50 @@ if [ -n "$found" ]; then
   found=$(printf '%s\n' "$found" | grep -Ev '(^|/)pip-freeze\.txt:[0-9]+:[A-Za-z0-9][A-Za-z0-9._-]*==[0-9]+(\.[0-9]+){3}$') || rc=$?
   [ "$rc" -le 1 ] || { echo "error: could not filter package pins ($rc)" >&2; exit 2; }
 fi
+bad=false
 if [ -n "$found" ]; then
-  echo "Private (RFC 1918) addresses in tracked files. Use a host name, a constant or an environment variable instead:"
+  echo "Private (RFC 1918) addresses in tracked files. Use an environment variable or a key-value lookup instead:"
   echo "$found"
-  exit 1
+  bad=true
 fi
-echo "no private addresses"
+
+# A container or VM number: "CT 9xx" in prose, or the number given to a
+# Proxmox command. yidj2's provenance record is a published release asset
+# that package_yidj2.py verifies by sha256, so it stays as released.
+number='[1-8][0-9]{2}([^0-9A-Za-z]|$)'
+verbs='exec|enter|push|pull|start|stop|shutdown|reboot|set|config|status|destroy|mount|unmount|migrate|snapshot'
+guests="(^|[^0-9A-Za-z])((CT|VM|LXC)[ -]?|(pct|qm) ($verbs) )$number"
+rc=0
+found=$(git -C "$REPO" grep -I -n -E "$guests" -- . ':(exclude,top)ocr/models/yidj2/provenance.json') || rc=$?
+[ "$rc" -le 1 ] || { echo "error: git grep failed ($rc) in $REPO; guest numbers were not scanned" >&2; exit 2; }
+if [ -n "$found" ]; then
+  echo "Container or VM numbers in tracked files. Read the number from an environment variable, or say what the machine does:"
+  echo "$found"
+  bad=true
+fi
+
+names=()
+read -r -d '' -a names <<< "$(tr ',' ' ' <<< "${USNM_PRIVATE_NAMES:-}")" || true
+if [ "${#names[@]}" -gt 0 ]; then
+  patterns=""
+  for name in "${names[@]}"; do
+    [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9.-]+[A-Za-z0-9]$ ]] ||
+      { echo "error: USNM_PRIVATE_NAMES holds something that isn't a host name or domain" >&2; exit 2; }
+    patterns+="(^|[^0-9A-Za-z])${name//./\\.}([^0-9A-Za-z]|\$)"$'\n'
+  done
+  rc=0
+  # The patterns go in on a file descriptor, so they aren't in the process list.
+  found=$(git -C "$REPO" grep -I -n -i -E -f <(printf '%s' "$patterns")) || rc=$?
+  [ "$rc" -le 1 ] || { echo "error: git grep failed ($rc) in $REPO; private names were not scanned" >&2; exit 2; }
+  if [ -n "$found" ]; then
+    echo "Private host names or domains in tracked files (the text isn't shown, because this log is public). Read the name from an environment variable, or say what the machine does:"
+    cut -d: -f1,2 <<< "$found"
+    bad=true
+  fi
+fi
+if $bad; then exit 1; fi
+if [ "${#names[@]}" -gt 0 ]; then
+  echo "no private addresses, guest numbers or host names"
+else
+  echo "no private addresses or guest numbers; host names not checked (USNM_PRIVATE_NAMES is not set)"
+fi

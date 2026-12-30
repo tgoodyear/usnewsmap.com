@@ -1145,7 +1145,7 @@ class AppReleaseArgs(unittest.TestCase):
         # #961: checked with the other arguments, before the settings are read.
         r = subprocess.run(
             [APP_RELEASE_SCRIPT, "--env", "prod", "--version", "1.0", "--signing-host", "fixture.invalid",
-             "--app", "usnm_ocr", "--onprem-host", "bad host!", "--onprem-ct", "230"],
+             "--app", "usnm_ocr", "--onprem-host", "bad host!", "--onprem-ct", "930"],
             cwd=ROOT, capture_output=True, text=True)
         self.assertIn("--onprem-host must be a host name", r.stderr)
         for ct in ("23", "abc", "230; id"):
@@ -1180,7 +1180,7 @@ class AppReleaseArgs(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertNotIn("unknown keys", r.stderr)
         self.assertIn('has "server": "onprem": give --onprem-host and --onprem-ct', r.stderr)
-        r = self.run_with_settings("azure", "--onprem-host", "pve.example", "--onprem-ct", "230", "--what-if")
+        r = self.run_with_settings("azure", "--onprem-host", "pve.example", "--onprem-ct", "930", "--what-if")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('--onprem-host and --onprem-ct are for "server": "onprem"', r.stderr)
 

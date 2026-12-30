@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Study 5 rentals. --step guard-val|new2b|train8|surya6|export2b|deploy2b|surya6c|test8; run on the node with GPU_STUDY_ROOT set.
+# Study 5 rentals. --step guard-val|new2b|train8|surya6|export2b|deploy2b|surya6c|test8; run on the node with GPU_STUDY_ROOT set (sweep also needs GPU_CT, the GPU client container's id).
 set -uo pipefail
 W=${GPU_STUDY_ROOT:?}; cd "$W" || exit 1
 TRAIN=ghcr.io/tgoodyear/usnm-boinc-worker@sha256:960ba48cb33e6c164764246bba2c9aded7d791b48a6aed49f39c3a95acff3ee1
@@ -63,7 +63,7 @@ case "$STEP" in
   new2b-dta) P=push/s5-new3; rm -rf "$P"; mkdir -p "$P/images"; ln -s "$PWD/s5sets/images/dta" "$P/images/dta"; jq -c 'select(.id|startswith("dta19"))' push/s5-new/new.jsonl >"$P/new.jsonl"
     cp scripts/jobs/lora_infer.py results/s2-1/adapter-r8-s1000.safetensors "$P/"; sed 's/^python .*new-baseline.*$//' scripts/jobs/lora-new.sh >/tmp/lora-rest3.sh
     scripts/rent.sh --study s5new3 --image "$TRAIN" --gpu "RTX 3060" --min-gpu-ram-mb 11000 --max-dph 0.12 --max-hours 2 --cap-dollars 1 --disk 30 --push-dir "$P" --job /tmp/lora-rest3.sh --out results/s5-new3;;
-  sweep) P=push/s7; rm -rf "$P"; mkdir -p "$P/c" "$P/rt"; S=s7; D=${GPU_STUDY_DEV:-/tank/usnm-dev/gpu-studies}/data/conv/austrian
+  sweep) : "${GPU_CT:?set GPU_CT to the id of the GPU client container}"; P=push/s7; rm -rf "$P"; mkdir -p "$P/c" "$P/rt"; S=s7; D=${GPU_STUDY_DEV:-/tank/usnm-dev/gpu-studies}/data/conv/austrian
     python3 -c "
 import json
 s=json.load(open('s7/selection.json')); m=json.load(open('s7/crops/manifest.json'))
@@ -74,8 +74,8 @@ for u,c in zip(s,m): print(u['job'][:16]+'.'+u['crop']+'\\t'+c['file']+'\\t'+str
     jq -r .crop_id "$D/crops.jsonl" | while read -r c; do printf '%s %s\n' "$(printf 'gpu-studies-202611:s7:%s' "$c" | sha256sum | cut -d' ' -f1)" "$c"; done | LC_ALL=C sort | head -60 | cut -d' ' -f2 >s7/austrian.ids
     jq -c --rawfile l s7/austrian.ids '($l|split("\n")) as $x|select(.crop_id as $i|$x|index($i))|{id:.crop_id,ref:.transcription,page:.title,source:"austrian",lang:"deu",file:(.image|sub("images/";""))}' "$D/crops.jsonl" >s7/austrian.jsonl
     jq -r '.file' s7/austrian.jsonl | while read -r f; do ln -s "$D/images/$f" "$P/c/"; done; jq -r '[.id,("c/"+.file),"2048"]|@tsv' s7/austrian.jsonl >>"$P/list.tsv"
-    wc -l "$P/list.tsv"; pct exec 214 -- tar -C /var/lib/boinc-client/projects/boinc.usnewsmap.com -chf - --transform 's/^usnm_qwen_1.15_x86_64-pc-linux-gnu_nvidia_vulkan_8b_//' $(pct exec 214 -- ls /var/lib/boinc-client/projects/boinc.usnewsmap.com | grep '^usnm_qwen_1.15_x86_64-pc-linux-gnu_nvidia_vulkan_8b_') | tar -C "$P/rt" -xf -
-    pct exec 214 -- sh -c 'ls -l /var/lib/boinc-client/projects/boinc.usnewsmap.com/usnm_qwen_1.15_x86_64-pc-linux-gnu_nvidia_vulkan_8b' >"s7/native-app.txt"; cp "$P/rt"/usnm_qwen_1.15_x86_64-pc-linux-gnu_nvidia_vulkan_8b "$P/rt/llama-server" 2>/dev/null; chmod +x "$P/rt/"* 2>/dev/null
+    wc -l "$P/list.tsv"; pct exec "$GPU_CT" -- tar -C /var/lib/boinc-client/projects/boinc.usnewsmap.com -chf - --transform 's/^usnm_qwen_1.15_x86_64-pc-linux-gnu_nvidia_vulkan_8b_//' $(pct exec "$GPU_CT" -- ls /var/lib/boinc-client/projects/boinc.usnewsmap.com | grep '^usnm_qwen_1.15_x86_64-pc-linux-gnu_nvidia_vulkan_8b_') | tar -C "$P/rt" -xf -
+    pct exec "$GPU_CT" -- sh -c 'ls -l /var/lib/boinc-client/projects/boinc.usnewsmap.com/usnm_qwen_1.15_x86_64-pc-linux-gnu_nvidia_vulkan_8b' >"s7/native-app.txt"; cp "$P/rt"/usnm_qwen_1.15_x86_64-pc-linux-gnu_nvidia_vulkan_8b "$P/rt/llama-server" 2>/dev/null; chmod +x "$P/rt/"* 2>/dev/null
     scripts/rent.sh --study s7 --image ghcr.io/tgoodyear/usnm-boinc-worker@sha256:6676d88226f050c63ad821c220aacd1205ac9f35c964c02dbdca8b93b031193e --gpu "RTX 3060" --min-gpu-ram-mb 11000 --max-dph 0.12 --max-hours 6 --cap-dollars 2 --disk 30 --push-dir "$P" --job scripts/jobs/s7.sh --out results/s7;;
   test8b) P=push/s5-t83; rm -rf "$P"; cp -r push/s5-t82 "$P"; echo adapter >"$P/part.txt"; cp scripts/jobs/lora8b-2.sh /tmp/lora8b-2b.sh
     scripts/rent.sh --study s5t83 --image "$TRAIN" --gpu "RTX 4090" --max-dph 0.55 --max-hours 6 --cap-dollars 4 --disk 70 --push-dir "$P" --job scripts/jobs/lora8b-2.sh --out results/s5-t83;;
