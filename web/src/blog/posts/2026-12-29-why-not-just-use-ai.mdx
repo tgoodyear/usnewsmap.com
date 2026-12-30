@@ -116,6 +116,8 @@ Good results in one language or typeface say little about another. We tested Qwe
   OCR program, with 1.5% wrong. Its training was not independent of these books either.
 </Bars>
 
+Cherokee went worse. We gave Claude Haiku 5.5 pictures of Cherokee print from 120 pages of the Cherokee Phoenix, 1828 to 1833, one picture from each page. On 77 of them it wrote no Cherokee letters at all, only Latin and Greek ones that look similar. We set aside two readings where it had added a remark of its own. On the other 118 pictures, its text matched that of our own Cherokee model on only 19% of characters. That measures agreement, not accuracy, because nobody has typed out these pictures to check either reader against. We used the same instructions as for other languages and tried only this one Claude model, so better instructions or a larger model might do better. These figures are new and are not in a report yet.
+
 ## How AI can improve OCR at scale
 
 One of our research goals is to improve the OCR models that anyone can download and run on their own computer. Libraries, researchers and volunteers could then turn old newspapers into searchable text without paying a company for every page. Four ideas guide the work:
@@ -164,7 +166,7 @@ We can't use Claude's readings to train these models. <a href="https://www.anthr
 
 ### What we have done with open models
 
-Besides Tesseract, one open reader is already in our search. NDLOCR-Lite, from Japan's National Diet Library, read 12,382 Japanese pages, and it runs without a graphics card. We have also tested larger open models that need one:
+Besides Tesseract, one open reader is already in our search. <a href="https://github.com/ndl-lab/ndlocr-lite" target="_blank" rel="noreferrer">NDLOCR-Lite</a>, from Japan's National Diet Library, read 12,382 Japanese pages, and it runs without a graphics card. We have also tested larger open models that need one:
 
 - **We stopped Qwen3-VL from repeating itself.** Sometimes it got stuck and wrote the same words over and over. On 1,060 pieces of German print from 187 newspaper pages, that happened only nine times, but it pushed the errors to 50% of characters. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#loop-guard" target="_blank" rel="noreferrer">Stopping the model when it starts to repeat</a> brought them down to 11%, against 18% for Tesseract. It didn't settle the question: on 81 other German pages, Tesseract did better, with 6.5% wrong to Qwen3-VL's 12.4%.
 - **We trained Qwen3-VL on old newspapers.** We used 4,032 pieces of European newspapers. Errors on lines from 20 German newspaper pages fell from 12.2% to 8.4%. On German books and London newspapers <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#deployed-path" target="_blank" rel="noreferrer">they hardly changed</a>, so we don't use the trained version.
