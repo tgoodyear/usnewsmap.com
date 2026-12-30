@@ -69,6 +69,11 @@ struct SeedArgs {
     /// 0: half the window.
     #[arg(long, env = "USNM_OCR_BULK_REFILL_BELOW", default_value_t = 0)]
     bulk_refill_below: u64,
+    /// Top `ocr-bulk` up to this many messages a claim could take now, in
+    /// place of `--bulk-refill-below`; pages claimed for jobs don't count.
+    /// Needs a PostgreSQL queue. 0: off.
+    #[arg(long, default_value_t = 0)]
+    bulk_visible_target: u64,
     /// Where new pages come from: `damage` (units ranked from the damage
     /// tables) or `fetched` (the prefetch manifest's keep set in the
     /// fetcher's order, only pages whose scans are on the storage host, from the
@@ -124,6 +129,7 @@ impl SeedArgs {
             max_pages: self.seed_max_pages,
             window: self.bulk_window,
             refill_below: self.bulk_refill_below,
+            visible_target: self.bulk_visible_target,
             pilot: self.seed_pilot,
             skip_american_stories: self.seed_skip_american_stories,
             dry_run,
@@ -1199,6 +1205,7 @@ mod tests {
         assert_eq!(opts.max_pages, Some(3000));
         assert_eq!(opts.window, 1000);
         assert_eq!(opts.refill_below, 0);
+        assert_eq!(opts.visible_target, 0);
         assert!(opts.pilot && !opts.skip_american_stories);
         assert!((opts.min_damage - 0.25).abs() < 1e-12);
         assert_eq!(opts.supersession, None);

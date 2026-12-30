@@ -2576,3 +2576,110 @@ async fn a_run_past_its_ranking_deadline_still_takes_the_lock() {
     let r = fx.seed(&late).await.unwrap();
     assert!(r.queued > 0);
 }
+
+/// The fixture's queue, able to say how many of its messages are visible.
+#[derive(Debug)]
+struct Counting {
+    inner: Arc<dyn Queue>,
+    visible: u64,
+}
+
+#[async_trait::async_trait]
+impl Queue for Counting {
+    async fn receive(
+        &self,
+        queue: &str,
+        visibility: std::time::Duration,
+    ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
+        self.inner.receive(queue, visibility).await
+    }
+    async fn delete(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
+        self.inner.delete(msg).await
+    }
+    async fn send(&self, queue: &str, text: &str) -> anyhow::Result<()> {
+        self.inner.send(queue, text).await
+    }
+    async fn approximate_count(&self, queue: &str) -> anyhow::Result<u64> {
+        self.inner.approximate_count(queue).await
+    }
+    async fn visible_count(&self, _: &str) -> anyhow::Result<Option<u64>> {
+        Ok(Some(self.visible))
+    }
+}
+
+/// A fixture with three of the plan's pages claimed for jobs: outstanding in the ledger,
+/// their messages on the queue. Seeds with `visible` messages left to claim.
+async fn seed_with_visible(visible: u64, opts: &Options) -> SeedReport {
+    let fx = fixture().await;
+    let now = Utc::now();
+    let rows: Vec<Queued> = [doc(GER, 3, 1), doc(GER, 3, 2), doc(GER, 3, 3)]
+        .iter()
+        .map(|d| mine(d, 1, now))
+        .collect();
+    ledger::write_queued(fx.curated.as_ref(), &rows, now, "r1")
+        .await
+        .unwrap();
+    for _ in &rows {
+        fx.queue.send(BULK, "claimed").await.unwrap();
+    }
+    let queue: Arc<dyn Queue> = Arc::new(Counting {
+        inner: Arc::clone(&fx.queue),
+        visible,
+    });
+    let stores = seed::Stores {
+        curated: fx.curated.as_ref(),
+        reference: fx.reference.as_ref(),
+        queue: &queue,
+        out: Some(fx.out.as_ref()),
+        american_stories: None,
+        handoff: None,
+        gate: None,
+    };
+    seed::run(&fx.state, "test", &stores, opts).await.unwrap()
+}
+
+#[tokio::test]
+async fn claimed_pages_do_not_hold_back_a_refill_to_the_visible_target() {
+    // Without a target the three claimed pages' messages look like enough work.
+    let by_depth = Options {
+        refill_below: 2,
+        ..plan(100)
+    };
+    let r = seed_with_visible(0, &by_depth).await;
+    assert_eq!((r.refill, r.queued, r.queue_visible), (false, 0, None));
+
+    let to_target = Options {
+        visible_target: 2,
+        ..by_depth
+    };
+    let r = seed_with_visible(0, &to_target).await;
+    assert_eq!((r.refill, r.queued, r.queue_visible), (true, 2, Some(0)));
+    // One is there to claim already: only the other is added.
+    let r = seed_with_visible(1, &to_target).await;
+    assert_eq!((r.refill, r.queued), (true, 1));
+    let r = seed_with_visible(2, &to_target).await;
+    assert_eq!((r.refill, r.queued), (false, 0));
+}
+
+#[tokio::test]
+async fn the_window_still_limits_a_refill_to_the_visible_target() {
+    let opts = Options {
+        visible_target: 50,
+        ..plan(4)
+    };
+    let r = seed_with_visible(0, &opts).await;
+    assert_eq!((r.in_flight, r.queued), (3, 1));
+}
+
+#[tokio::test]
+async fn a_visible_target_fails_on_a_queue_that_cannot_count_visible_messages() {
+    let fx = fixture().await;
+    let err = fx
+        .seed(&Options {
+            visible_target: 2,
+            ..plan(5)
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("can't count visible messages"));
+}

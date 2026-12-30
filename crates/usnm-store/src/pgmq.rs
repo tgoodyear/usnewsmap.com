@@ -481,6 +481,17 @@ impl Queue for PgmqQueue {
         Ok(u64::try_from(row.get::<_, i64>(0)).unwrap_or(0))
     }
 
+    async fn visible_count(&self, queue: &str) -> anyhow::Result<Option<u64>> {
+        let name = pg_name(queue)?;
+        let client = self.client().await?;
+        let sql = format!("SELECT count(*) FROM pgmq.q_{name} WHERE vt <= clock_timestamp()");
+        let row = client
+            .query_one(&sql, &[])
+            .await
+            .with_context(|| format!("counting the visible messages of {name}"))?;
+        Ok(Some(u64::try_from(row.get::<_, i64>(0)).unwrap_or(0)))
+    }
+
     async fn peek(&self, queue: &str, n: u32) -> anyhow::Result<Vec<String>> {
         ensure!((1..=32).contains(&n), "peek takes 1 to 32 messages");
         let name = pg_name(queue)?;
@@ -668,6 +679,7 @@ mod tests {
         );
         q.send("ocr-deadletter", &text).await.unwrap();
         assert!(q.peek("ocr-deadletter", 32).await.unwrap().contains(&text));
+        assert!(q.visible_count("ocr-deadletter").await.unwrap() >= Some(1));
         let mut got = None;
         while let Some(m) = q
             .receive("ocr-deadletter", Duration::from_secs(30))
