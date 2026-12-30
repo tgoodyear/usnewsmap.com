@@ -1272,14 +1272,22 @@ maintainer publishes and signs from the merged commit.
 
 ### Linux ARM and Windows wrappers
 
-The repository has no build for the `aarch64-unknown-linux-gnu` and `windows_x86_64`
-wrappers. Build them from the BOINC commit pinned by the server Containerfile, after
-patching the source with `python3 boinc/scripts/patch-wrapper-temporary-exit.py --source
-samples/docker_wrapper/docker_wrapper.cpp` and then the same command with
-`patch-wrapper-cpu-limit.py`, `patch-wrapper-build-retry.py` and `patch-wrapper-suspend.py`. The release script
-refuses a wrapper without the first or the last patch on every platform. A stock one can lose a task that asks to be
-retried later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)), and lets a container run on after a
-suspend where it can't be paused ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)).
+The `boinc-windows-wrapper` workflow builds `docker_wrapper_windows_x86_64.exe` with
+`boinc/scripts/build-windows-wrapper.ps1 -Out DIR`, from the BOINC commit that the server
+Containerfile pins and with the four patches below. Its artifact also holds `SHA256SUMS` and
+`BOINC_COMMIT`. The workflow checks the platform, the patches and the source pin, and that the
+program loads only Windows' own DLLs. It doesn't start a container: test each new build by hand on
+Windows with WSL, including suspend, resume, quit and reopen, before publishing it.
+
+The repository has no build for the `aarch64-unknown-linux-gnu` wrapper. Build it from the same
+BOINC commit, after patching the source with `python3 boinc/scripts/patch-wrapper-temporary-exit.py
+--source samples/docker_wrapper/docker_wrapper.cpp` and then the same command with
+`patch-wrapper-cpu-limit.py`, `patch-wrapper-build-retry.py` and `patch-wrapper-suspend.py`.
+
+The release script refuses a wrapper without the first or the last patch on every platform. A stock
+one can lose a task that asks to be retried later
+([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)), and lets a container run on after
+a suspend where it can't be paused ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)).
 
 ### Mac test findings
 

@@ -1,0 +1,45 @@
+name: boinc-windows-wrapper
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/boinc-windows-wrapper.yml
+      - boinc/scripts/build-windows-wrapper.ps1
+      - boinc/scripts/patch-wrapper-temporary-exit.py
+      - boinc/scripts/patch-wrapper-cpu-limit.py
+      - boinc/scripts/patch-wrapper-build-retry.py
+      - boinc/scripts/patch-wrapper-suspend.py
+      - boinc/scripts/check-windows-wrapper.py
+      - boinc/apps/native/check-windows-imports.ps1
+      - boinc/images/base/Containerfile
+permissions:
+  contents: read
+jobs:
+  build:
+    timeout-minutes: 20
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        shell: pwsh
+        run: boinc/scripts/build-windows-wrapper.ps1 -Out (Join-Path $env:RUNNER_TEMP 'windows-wrapper')
+      - name: Verify the artifact
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/windows-wrapper"
+          sha256sum -c SHA256SUMS
+          sha=$(cut -d ' ' -f 1 SHA256SUMS)
+          python "$GITHUB_WORKSPACE/boinc/scripts/check-windows-wrapper.py" \
+            --wrapper docker_wrapper_windows_x86_64.exe --platform windows_x86_64 \
+            --sha256 "$sha" --source-pin BOINC_COMMIT
+      # A volunteer's computer may not have the C++ runtime.
+      - name: It loads only Windows' own DLLs
+        shell: pwsh
+        run: boinc/apps/native/check-windows-imports.ps1 -Exe (Join-Path $env:RUNNER_TEMP 'windows-wrapper/docker_wrapper_windows_x86_64.exe')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: boinc-windows-wrapper
+          path: ${{ runner.temp }}/windows-wrapper/
+          if-no-files-found: error
