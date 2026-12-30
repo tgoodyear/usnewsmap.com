@@ -1064,6 +1064,13 @@ MAX_STEP_LOCK_WAIT_SECS = 1200
 # 0 the host's own wait applies, as for every step). On 27 Dec 2026 one waited 682 s behind another
 # worker's slow spool-out, with the round's claims behind it.
 CLEANUP_LOCK_WAIT_SECS = 60
+# A renew step waits for the hand-off lock at its gate, and every later step waits behind it there.
+# On 30 Dec 2026 one waited 343 s for the collect worker's inventory to end, and the refill's claim
+# and export, which could have run beside that inventory, stood still for as long. So it gives up
+# after this and the tick leaves its renewals to the next one, except those of claims near the end
+# of their lease (renew_lock_wait). Like CLEANUP_LOCK_WAIT_SECS it only shortens
+# --step-lock-wait-secs: without that flag the wait is the host's own setting.
+RENEW_LOCK_WAIT_SECS = 150
 # Plans that tick side by side (#1836, --plan-scope): the BOINC host's steps that take the plan's
 # scope (onprem-step.sh PLAN_SCOPE). Its hand-off steps, spool-out and batch-inventory then share
 # the host's hand-off lock with other plans' and take one of the plan's own; batch-inventory, renew,
@@ -2887,7 +2894,7 @@ class Transport:
             self.step("handoff", "release", HANDOFF_DOCS=",".join(group))
 
     @timed("renew")
-    def renew(self, claims):
+    def renew(self, claims, lock_wait_secs=None):
         """Extend the leases of held claims (#2146), at most `renew_batch`: `claims` are (doc id,
         message sha256, claimed_at or None). One hand-off renew step; returns its summary, which
         names the claims renewed (with their new lease_until) and those no longer held. A failed
@@ -2899,7 +2906,8 @@ class Transport:
         require(len(",".join(entries)) <= RENEW_LIST_CHARS, "too long a list for one renew step")
         failure = None
         try:
-            self.step("handoff", "renew", HANDOFF_RENEW=",".join(entries), RENEW_NONCE=nonce,
+            self.step("handoff", "renew", _lock_wait_secs=lock_wait_secs,
+                      HANDOFF_RENEW=",".join(entries), RENEW_NONCE=nonce,
                       CLAIM_LEASE_HOURS=self.config["lease_hours"])
         except RuntimeError as error:
             failure = error
@@ -4264,7 +4272,7 @@ class QueueFeed:
         # so one bad claim can't hold back the renewal of healthy ones.
         # Each step waits for the hand-off lock, so the claims that don't fit by their length are
         # left to the next tick instead of taking a step of their own.
-        batch, first = self.renew_batch(), 0
+        batch, first, busy = self.renew_batch(), 0, False
         for _ in range(-(-len(ordered) // batch)):
             count = used = 0
             for page in ordered[first:first + batch]:
@@ -4272,8 +4280,11 @@ class QueueFeed:
                 if used > RENEW_LIST_CHARS:
                     break
                 count += 1
-            self.renew_step(renew, ordered[first:first + count], now)
+            pages = ordered[first:first + count]
             first += count
+            if busy and self.renew_lock_wait(pages, now) is not None:
+                continue  # the lock was held just now: these have time, so the next tick asks
+            busy = self.renew_step(renew, pages, now)
 
     def renew_claim(self, page):
         """The held claim of `page` as a renew step names it."""
@@ -4294,6 +4305,7 @@ class QueueFeed:
         lease = int(self.config.get("lease_hours") or 24) * 3600
         last = self.state.get("renew_tick_at")
         interval = now - last if type(last) in (int, float) and last < now else RENEW_DEFAULT_INTERVAL_SECS
+        self.renew_interval = max(interval, RENEW_DEFAULT_INTERVAL_SECS)
         interval = min(max(interval, RENEW_MIN_INTERVAL_SECS), lease / 4)
         self.state["renew_tick_at"] = int(now)
         held = sum(1 for claim in self.claims.values()
@@ -4314,11 +4326,26 @@ class QueueFeed:
         step can wait for the hand-off lock longer than RENEW_RETRY_SECS after it."""
         return int(max(now, time.time())) + RENEW_RETRY_SECS
 
+    def renew_lock_wait(self, pages, now):
+        """How long the renewal of `pages` waits for the hand-off lock: RENEW_LOCK_WAIT_SECS while
+        each claim has time left for later tries: a quarter of its lease, and at least this wait,
+        RENEW_RETRY_SECS and two ticks, as far apart as the last two (renew_quota). None, the
+        step's usual wait, when one has less or its lease isn't known. Read by the clock: earlier
+        steps of the tick may have waited long."""
+        now = max(now, time.time())
+        spare = max(int(self.config.get("lease_hours") or 24) * 3600 / 4,
+                    RENEW_LOCK_WAIT_SECS + RENEW_RETRY_SECS
+                    + 2 * getattr(self, "renew_interval", RENEW_DEFAULT_INTERVAL_SECS))
+        ends = [self.claims[page].get("lease_until") for page in pages]
+        near = any(type(until) is not int or until - now < spare for until in ends)
+        return None if near else RENEW_LOCK_WAIT_SECS
+
     def renew_step(self, renew, pages, now):
         """One renew step of at most renew_batch claims. A failure marks its claims to wait
-        RENEW_RETRY_SECS and is logged."""
+        RENEW_RETRY_SECS and is logged. True when the hand-off lock stayed held."""
         try:
-            summary = renew([self.renew_claim(page) for page in pages])
+            summary = renew([self.renew_claim(page) for page in pages],
+                            lock_wait_secs=self.renew_lock_wait(pages, now))
         except (RuntimeError, ValueError, OSError) as error:
             retry_at = self.renew_retry_at(now)
             for page in pages:
@@ -4326,7 +4353,7 @@ class QueueFeed:
             self.persist()
             log_event({"event": "boinc_batch_claim_renew_failed", "schema_version": 1,
                        "plan": self.config["plan"], "claims": len(pages), "error": str(error)[:500]})
-            return
+            return isinstance(error, StepLockTimeout)
         by_doc = {self.claims[page]["doc_id"]: page for page in pages}
         renewed, lost = [], []
         for entry in summary.get("renewed") or []:
