@@ -6856,6 +6856,18 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
                           leased(2, NOW - 3 * quarter - 60, NOW + quarter - 60)], 2, now=NOW)
         self.feed.renew_held({}, NOW)
         self.assertEqual((len(self.fake.renewals[0]), self.fake.lock_waits), (2, [None]))
+        # The clock counts, not the tick's start: earlier steps may have waited long.
+        self.setUp()
+        self.feed.record([leased(1, NOW + 60 - 3 * quarter, NOW + quarter + 60)], 1, now=NOW)
+        with patch.object(batch.time, "time", return_value=NOW + 120):
+            self.feed.renew_held({}, NOW)
+        self.assertEqual(self.fake.lock_waits, [None])
+        # A quarter of a one-hour lease doesn't cover the retry's delay and the next ticks.
+        self.setUp()
+        self.feed.config["lease_hours"] = 1
+        self.feed.record([leased(1, NOW - 2640, NOW + 960)], 1, now=NOW)
+        self.feed.renew_held({}, NOW)
+        self.assertEqual(self.fake.lock_waits, [None])
         cfg = {**self.config, "step_command": ["ssh", "boinc.example", "--"]}
         transport = batch.Transport(cfg, Path("."), step_lock_wait_secs=1200, onprem_handoff=("claim",))
         sent = []
@@ -6865,6 +6877,30 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     transport.renew([("a_b", "c" * 64, None)], lock_wait_secs=wait)
                 self.assertEqual(sent[-1][sent[-1].index("--lock-wait-secs") + 1], asked)
+
+    def test_a_tick_asks_no_further_renewals_that_can_wait_once_the_lock_stayed_held(self):
+        size, quarter = batch.RENEW_BATCH, int(self.config["lease_hours"]) * 900
+        for left, error, steps in ((quarter + 900, batch.StepLockTimeout("held"), 1),
+                                   (quarter + 900, RuntimeError("renew failed"), 3),
+                                   (quarter - 900, batch.StepLockTimeout("held"), 3)):
+            with self.subTest(left=left, error=error), \
+                    patch.object(batch, "log_event"):
+                self.setUp()
+                self.feed.record([leased(seq, NOW + left - 4 * quarter, NOW + left)
+                                  for seq in range(1, 3 * size + 1)], 3 * size, now=NOW)
+                asked = []
+
+                def renew(claims, lock_wait_secs=None):
+                    asked.append(len(claims))
+                    raise error
+
+                with patch.object(self.fake, "renew", renew), \
+                        patch.object(self.feed, "renew_quota", return_value=3 * size):
+                    self.feed.renew_held({}, NOW)
+                self.assertEqual(asked, [size] * steps)
+                # Those not asked aren't marked as failed: the next tick asks for them.
+                marked = sum("renew_retry_at" in claim for claim in self.feed.claims.values())
+                self.assertEqual(marked, size * steps)
 
     def test_a_tick_renews_enough_steps_for_all_held_claims_within_their_lease(self):
         # 13 Dec 2026: one step a tick renewed 100 of about 115,000 claims and half the leases

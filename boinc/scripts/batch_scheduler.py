@@ -1067,8 +1067,8 @@ CLEANUP_LOCK_WAIT_SECS = 60
 # A renew step waits for the hand-off lock at its gate, and every later step waits behind it there.
 # On 30 Dec 2026 one waited 343 s for the collect worker's inventory to end, and the refill's claim
 # and export, which could have run beside that inventory, stood still for as long. So it gives up
-# after this and its claims are tried again (RENEW_RETRY_SECS), unless one of them is near the end
-# of its lease (renew_lock_wait).
+# after this and the tick leaves its renewals to the next one, except those of claims near the end
+# of their lease (renew_lock_wait).
 RENEW_LOCK_WAIT_SECS = 150
 # Plans that tick side by side (#1836, --plan-scope): the BOINC host's steps that take the plan's
 # scope (onprem-step.sh PLAN_SCOPE). Its hand-off steps, spool-out and batch-inventory then share
@@ -4271,7 +4271,7 @@ class QueueFeed:
         # so one bad claim can't hold back the renewal of healthy ones.
         # Each step waits for the hand-off lock, so the claims that don't fit by their length are
         # left to the next tick instead of taking a step of their own.
-        batch, first = self.renew_batch(), 0
+        batch, first, busy = self.renew_batch(), 0, False
         for _ in range(-(-len(ordered) // batch)):
             count = used = 0
             for page in ordered[first:first + batch]:
@@ -4279,8 +4279,11 @@ class QueueFeed:
                 if used > RENEW_LIST_CHARS:
                     break
                 count += 1
-            self.renew_step(renew, ordered[first:first + count], now)
+            pages = ordered[first:first + count]
             first += count
+            if busy and self.renew_lock_wait(pages, now) is not None:
+                continue  # the lock was held just now: these have time, so the next tick asks
+            busy = self.renew_step(renew, pages, now)
 
     def renew_claim(self, page):
         """The held claim of `page` as a renew step names it."""
@@ -4323,16 +4326,19 @@ class QueueFeed:
 
     def renew_lock_wait(self, pages, now):
         """How long the renewal of `pages` waits for the hand-off lock: RENEW_LOCK_WAIT_SECS while
-        each claim has a quarter of its lease left, which is time for many more tries. None, the
-        step's usual wait, when one has less or its lease isn't known."""
-        spare = int(self.config.get("lease_hours") or 24) * 3600 / 4
+        each claim has time left for later tries: a quarter of its lease, and at least this wait,
+        RENEW_RETRY_SECS and two ticks. None, the step's usual wait, when one has less or its
+        lease isn't known. Read by the clock: earlier steps of the tick may have waited long."""
+        now = max(now, time.time())
+        spare = max(int(self.config.get("lease_hours") or 24) * 3600 / 4,
+                    RENEW_LOCK_WAIT_SECS + RENEW_RETRY_SECS + 2 * RENEW_DEFAULT_INTERVAL_SECS)
         ends = [self.claims[page].get("lease_until") for page in pages]
         near = any(type(until) is not int or until - now < spare for until in ends)
         return None if near else RENEW_LOCK_WAIT_SECS
 
     def renew_step(self, renew, pages, now):
         """One renew step of at most renew_batch claims. A failure marks its claims to wait
-        RENEW_RETRY_SECS and is logged."""
+        RENEW_RETRY_SECS and is logged. True when the hand-off lock stayed held."""
         try:
             summary = renew([self.renew_claim(page) for page in pages],
                             lock_wait_secs=self.renew_lock_wait(pages, now))
@@ -4343,7 +4349,7 @@ class QueueFeed:
             self.persist()
             log_event({"event": "boinc_batch_claim_renew_failed", "schema_version": 1,
                        "plan": self.config["plan"], "claims": len(pages), "error": str(error)[:500]})
-            return
+            return isinstance(error, StepLockTimeout)
         by_doc = {self.claims[page]["doc_id"]: page for page in pages}
         renewed, lost = [], []
         for entry in summary.get("renewed") or []:
