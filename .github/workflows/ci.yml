@@ -566,11 +566,9 @@ jobs:
         run: |
           shellcheck -S warning boinc/scripts/check-wrapper-suspend.sh
           jobs=()
-          ways=(frozen killed paused frozen-runc paused-runc)
+          ways=(frozen-crun killed-crun paused-crun frozen-runc paused-runc)
           for way in "${ways[@]}"; do
-            runtime=()
-            case $way in *-runc) runtime=(--runtime runc) ;; esac
-            boinc/scripts/check-wrapper-suspend.sh --expect "${way%-runc}" "${runtime[@]}" --image usnm-boinc-server:check > "$RUNNER_TEMP/$way.log" 2>&1 &
+            boinc/scripts/check-wrapper-suspend.sh --expect "${way%-*}" --runtime "${way#*-}" --image usnm-boinc-server:check > "$RUNNER_TEMP/$way.log" 2>&1 &
             jobs+=("$!")
           done
           failed=0

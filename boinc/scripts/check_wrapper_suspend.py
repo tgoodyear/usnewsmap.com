@@ -17,8 +17,8 @@ frozen  Podman can't, so the wrapper stops the processes. That is the packaged L
 killed  neither works, so the wrapper kills the container and starts it again later. For this
         `podman inspect` doesn't give the process ids, as if Podman were a client of another machine.
 
-The container has the options of a real task. Where Podman can pause it they must hold. Without a
-cgroup, crun ignores them and runc refuses to start the container, and the wrapper must then start
+The container has the options of a real task. Where Podman can pause it they must hold, except the
+CPU limit in a session that systemd gives no `cpu` controller. Without a cgroup, crun ignores them and runc refuses to start the container, and the wrapper must then start
 it without them (#2748). --runtime picks one of the two instead of Podman's default. The security
 options must hold everywhere.
 
@@ -48,6 +48,7 @@ JOB = ('workdir = "/work"\ncreate_args = "--network=none --read-only --cap-drop=
        '--cpus=1 --memory=1536m --memory-swap=1536m --pids-limit=64 --tmpfs=/tmp:rw,size=512m"\n')
 LIMITS = {"cpu.max": "100000 100000", "memory.max": str(1536 << 20), "memory.swap.max": "0", "pids.max": "64"}
 NO_LIMITS = "no CPU, memory or process limit is possible here"
+NO_CPU_LIMIT = "no CPU limit is possible here"
 QUIET_SECS = 12  # longer than the 10 s between the wrapper's looks at the container
 
 
@@ -77,6 +78,13 @@ def limits(pid):
             if name not in found and file.exists() and not (value := file.read_text().strip()).startswith("max"):
                 found[name] = value
     return found
+
+
+def session_has_cpu_controller():
+    """Whether systemd lets this user's session limit the CPU, which some distributions don't."""
+    uid = os.getuid()
+    session = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service")
+    return "cpu" in (session / "cgroup.controllers").read_text().split()
 
 
 def podman_stand_in(folder, hide_process_ids, runtime):
@@ -157,10 +165,15 @@ class Scenario:
         self.check(tmp[1] == "tmpfs" and "size=524288k" in tmp[2].split(","), "/tmp is a tmpfs of 512 MiB")
         interfaces = {line.split(":")[0].strip() for line in Path(f"/proc/{pid}/net/dev").read_text().splitlines()[2:]}
         self.check(interfaces == {"lo"}, f"it has no network: {interfaces}")
-        dropped = NO_LIMITS in (self.task.dir / "stderr.txt").read_text()
+        log = (self.task.dir / "stderr.txt").read_text()
+        dropped = NO_LIMITS in log
         if self.expect == "paused":
-            found = limits(pid)
-            self.check(found == LIMITS and not dropped, f"it has all its limits: {found}")
+            found, possible = limits(pid), dict(LIMITS)
+            has_cpu = session_has_cpu_controller()
+            if not has_cpu:
+                del possible["cpu.max"]
+            self.check(found == possible and not dropped, f"it has all the limits possible here: {found}")
+            self.check((NO_CPU_LIMIT in log) != has_cpu, "the CPU limit is left out only without the cpu controller")
         else:
             self.check(dropped == (Path(runtime).name == "runc"), "limits are left out only for runc, which refuses them")
 
