@@ -1,8 +1,10 @@
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -160,7 +162,7 @@ class InventoryTests(unittest.TestCase):
         (deeper / ("usnm_" + self.job + "_error")).write_text("too deep")
         self.assertIsNone(self.payload()["jobs"][self.job]["spool"])
 
-    def test_other_apps_results_are_neither_listed_nor_counted(self):
+    def test_other_apps_results_are_not_counted(self):
         # #2008: the cost follows the controller's jobs. 50 other-app files in a batch directory
         # leave spool_entries at the directory (1) plus the job's file (1), and the cap, set below
         # the other files' number, doesn't trip.
@@ -183,37 +185,137 @@ class InventoryTests(unittest.TestCase):
         with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 3), self.assertRaisesRegex(ValueError, "spool limit"):
             self.payload()  # four entries listed
 
-    def test_directory_and_lookup_limits_fail_closed(self):
+    def test_directory_and_listing_limits_fail_closed(self):
         with patch.object(inventory, "MAX_SPOOL_DIRS", 1), self.assertRaisesRegex(ValueError, "directories"):
             self.payload()
-        with patch.object(inventory, "MAX_LOOKUPS", 9), self.assertRaisesRegex(ValueError, "lookups"):
-            self.payload()  # two directories, five names
-        with patch.object(inventory, "MAX_LOOKUPS", 10):
+        for i in range(3):
+            (self.spool / f"usnm_quality_{i}").write_text("other app")
+        with patch.object(inventory, "MAX_LISTED", 3), self.assertRaisesRegex(ValueError, "too many files"):
+            self.payload()  # batch1 in results, three files in batch1
+        with patch.object(inventory, "MAX_LISTED", 4):
             self.payload()
 
-    def test_only_the_jobs_own_paths_are_looked_up(self):
-        # The walk lists results once and makes one lstat per output name of each journalled job,
-        # in each directory, and never lists a batch directory (#2008).
+    def test_only_the_jobs_own_files_are_looked_at(self):
+        # One lstat for each output file that is there, however many names a job could have and
+        # however many files other apps and unknown jobs left.
         for i in range(50):
             (self.spool / f"usnm_quality_{i}").write_text("other app")
-        scanned, statted = [], []
-        real_scandir, real_lstat = os.scandir, os.lstat
-
-        def scandir(path):
-            scanned.append(str(path))
-            return real_scandir(path)
+        (self.spool / ("usnm_" + "d" * 64 + "_error")).write_text("not a journalled job")
+        (self.spool / ("usnm_ocrb_" + self.job + "_error")).write_text("not a known bundle")
+        self.write("__file_text.txt")
+        self.write("_error")
+        statted = []
+        real_lstat = os.lstat
 
         def lstat(path, *args, **kwargs):
             statted.append(Path(path).name)
             return real_lstat(path, *args, **kwargs)
 
-        with patch.object(inventory.os, "scandir", scandir), patch.object(inventory.os, "lstat", lstat):
-            self.payload()
-        # (Reading the journals lists root/jobs; os is shared, so only results matters here.)
-        self.assertEqual([path for path in scanned if str(self.results) in path], [str(self.results)])
-        statted = [name for name in statted if name.startswith("usnm_")]
-        self.assertEqual(len(statted), 10)  # 2 directories x 5 names
-        self.assertTrue(all(name.startswith("usnm_" + self.job) for name in statted))
+        with patch.object(inventory.os, "lstat", lstat):
+            found, _ = inventory.spool_candidates(self.results, {self.job: {}})
+        self.assertEqual(sorted(statted), ["usnm_" + self.job + "__file_text.txt", "usnm_" + self.job + "_error"])
+        self.assertEqual(len(found), 2)
+
+    def test_a_batch_directory_or_file_removed_meanwhile_is_passed_over(self):
+        self.write("_error")
+        real_listdir = os.listdir
+
+        def listdir(path):
+            names = real_listdir(path)
+            if Path(path) == self.spool:
+                (self.spool / ("usnm_" + self.job + "_error")).unlink()
+            return names
+
+        with patch.object(inventory.os, "listdir", listdir):
+            self.assertIsNone(self.payload()["jobs"][self.job]["spool"])
+
+        def gone(path):
+            if Path(path) == self.spool:
+                raise FileNotFoundError(path)
+            return real_listdir(path)
+
+        with patch.object(inventory.os, "listdir", gone):
+            self.assertIsNone(self.payload()["jobs"][self.job]["spool"])
+
+    def cached(self, settle=-60):
+        """(what read_journals returns, the journals it opened), with the cache in use."""
+        opened = []
+        real = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            opened.append(path.parent.name)
+            return real(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", read_text), patch.object(inventory, "CACHE_SETTLE_SECS", settle):
+            journals = inventory.read_journals(self.root, str(self.root / "cache.json"))
+        self.assertEqual(journals, inventory.read_journals(self.root))
+        return journals, opened
+
+    def replace_journal(self, job, stage):
+        directory = self.root / "jobs" / job
+        directory.mkdir(exist_ok=True)
+        (directory / "new").write_text(json.dumps({"job": {"id": job}, "stage": stage}))
+        (directory / "new").replace(directory / "record.json")
+
+    def test_a_journal_is_opened_again_only_when_it_changed(self):
+        other = "c" * 64
+        self.replace_journal(other, "reserved")
+        self.assertEqual(self.cached()[1], [self.job, other])
+        self.assertEqual(self.cached()[1], [])
+        self.replace_journal(other, "submitted")
+        journals, opened = self.cached()
+        self.assertEqual(opened, [other])
+        self.assertEqual(journals[1], (other, "submitted", None, None))
+        # Written over in place, same size: the change time moves.
+        path = self.root / "jobs" / other / "record.json"
+        time.sleep(0.02)
+        path.write_text(path.read_text().replace("submitted", "published"))
+        self.assertEqual(self.cached()[0][1][1], "published")
+        # A journal that is gone is gone, whatever the cache holds.
+        path.unlink()
+        self.assertEqual([journal[0] for journal in self.cached()[0]], [self.job])
+
+    def test_a_journal_just_changed_is_not_kept(self):
+        self.assertEqual(self.cached(settle=60)[1], [self.job])
+        self.assertEqual(self.cached(settle=60)[1], [self.job])
+
+    def test_a_damaged_cache_is_ignored(self):
+        cache = self.root / "cache.json"
+        self.cached()
+        good = json.loads(cache.read_text())
+        row = good["journals"][self.job]
+        for text in ("", "{", "[]", "null", json.dumps({**good, "version": 0}), json.dumps({**good, "journals": []}),
+                     *(json.dumps({**good, "journals": {self.job: bad}})
+                       for bad in (None, row[:5], [*row[:3], ["x"], *row[4:]], [*row[:3], "other", *row[4:]],
+                                   [*row[:4], 7, row[5]], [*row[:4], "x", row[5]], [0, *row[1:]]))):
+            cache.write_text(text)
+            self.assertEqual(self.cached()[1], [self.job], text)
+
+    def test_the_cache_still_fails_closed_on_the_journals(self):
+        self.cached()
+        with patch.object(inventory, "MAX_JOBS", 0), self.assertRaisesRegex(ValueError, "job limit"):
+            inventory.read_journals(self.root, str(self.root / "cache.json"))
+        path = self.root / "jobs" / self.job / "record.json"
+        path.rename(self.root / "elsewhere")
+        path.symlink_to(self.root / "elsewhere")
+        with self.assertRaisesRegex(ValueError, "invalid inventory journal"):
+            inventory.read_journals(self.root, str(self.root / "cache.json"))
+
+    def test_an_unwritable_cache_costs_nothing(self):
+        with patch("sys.stderr", io.StringIO()) as stderr:
+            journals = inventory.read_journals(self.root, str(self.root / "missing" / "cache.json"))
+        self.assertEqual(journals[0][0], self.job)
+        self.assertIn("journal cache not written", stderr.getvalue())
+
+    def test_the_cache_path_is_read_from_the_environment(self):
+        self.assertIsNone(inventory.journal_cache({}))
+        self.assertEqual(inventory.journal_cache({"USNM_JOURNAL_CACHE": " /x/y.json "}), "/x/y.json")
+        with self.assertRaisesRegex(ValueError, "USNM_JOURNAL_CACHE"):
+            inventory.journal_cache({"USNM_JOURNAL_CACHE": "y.json"})
+        cache = self.root / "cache.json"
+        with patch.dict(inventory.os.environ, {"USNM_JOURNAL_CACHE": str(cache)}):
+            self.run_main("2\n")
+        self.assertTrue(cache.exists())
 
     def test_bundle_outputs_are_found_by_name(self):
         bundle = "e" * 64
@@ -446,7 +548,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_the_journal_cap_is_read_from_the_environment(self):
         # The controller's --max-journals: bridge.env's USNM_MAX_JOURNALS raises the journal and
-        # pending caps here too, and the lookup limit with it; unset keeps 10,000.
+        # pending caps here too; unset keeps 10,000.
         self.assertEqual(inventory.max_journals({}), inventory.DEFAULT_MAX_JOBS)
         self.assertEqual(inventory.max_journals({"USNM_MAX_JOURNALS": " 110000 "}), 110000)
         for value in ("0", "-1", "1e5", "abc", str(inventory.MAX_JOURNALS_CEILING + 1)):
@@ -459,11 +561,6 @@ class InventoryTests(unittest.TestCase):
             with patch.dict(inventory.os.environ, {"USNM_MAX_JOURNALS": "20000"}):
                 self.run_main("2\n")
             self.assertEqual(inventory.MAX_JOBS, 20000)
-        with patch.object(inventory, "MAX_LOOKUPS", 5), patch.object(inventory, "MAX_JOBS", 20000):
-            self.payload()  # two directories, five names: 10 lookups fit 5 doubled
-        with patch.object(inventory, "MAX_LOOKUPS", 4), patch.object(inventory, "MAX_JOBS", 20000), \
-                self.assertRaisesRegex(ValueError, "lookups"):
-            self.payload()
 
     def test_the_spool_cap_is_read_from_the_environment(self):
         # #1864: the default is unchanged, bridge.env can raise or lower it within the ceiling,
