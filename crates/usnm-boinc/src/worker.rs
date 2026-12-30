@@ -88,7 +88,7 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
         let path = work.join(name);
         std::fs::File::open(&path)
             .and_then(|f| crate::slot_readable(&f))
-            .with_context(|| format!("chmod 644 on {}", path.display()))?;
+            .with_context(|| format!("make {} readable by the BOINC client", path.display()))?;
     }
     Ok(())
 }
