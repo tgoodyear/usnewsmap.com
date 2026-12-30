@@ -2066,6 +2066,39 @@ async fn pg_controller_a_busy_claim_ahead_is_tried_again_after_the_submit_only()
     assert_eq!(bench.ran("claim"), 3);
 }
 
+/// The claim ahead found the fetcher at work, and the slice after it did not: pages are claimed
+/// ahead again.
+#[tokio::test]
+async fn pg_controller_pages_are_claimed_ahead_again_once_the_fetcher_is_done() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 20";
+    let Some(mut bench) = Bench::new(60, Mode::Live, flags).await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        (world.free, world.busy) = (1, 1);
+    }
+    bench.step("w1").await;
+    assert_eq!(bench.fake.world.borrow().busy, 0);
+    assert_eq!(bench.submitted().len(), 20);
+    assert!(bench.fake.world.borrow().queue.len() < 60 - 20);
+}
+
+/// The second slice finds five pages and then an empty queue. Only the third looks once more.
+#[tokio::test]
+async fn pg_controller_nothing_is_claimed_ahead_from_an_empty_queue() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(15, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.step("w1").await;
+    bench.all_done(1..=15, "").await;
+    assert_eq!(bench.ran("claim"), 4);
+}
+
 /// Each claim waits for the fetcher's lock, so a hold with pages left does not try at every slice.
 #[tokio::test]
 async fn pg_controller_a_busy_fetcher_holds_up_one_slice_only() {

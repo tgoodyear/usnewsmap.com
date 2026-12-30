@@ -67,7 +67,7 @@ const LOCKED_WAITS: (Duration, Duration) = if cfg!(test) {
     (Duration::from_secs(15), Duration::from_secs(120))
 };
 const LOCKED_MOST: Duration = if cfg!(test) {
-    Duration::from_millis(500)
+    Duration::from_millis(2500)
 } else {
     Duration::from_secs(30 * 60)
 };
@@ -75,7 +75,7 @@ const LOCKED_MOST: Duration = if cfg!(test) {
 /// The next hold would first read every journal once more, which takes minutes, and the fetcher
 /// may have its lock again by then.
 const LOCKED_HERE: (Duration, Duration) = if cfg!(test) {
-    (Duration::from_millis(120), Duration::from_millis(1))
+    (Duration::from_millis(600), Duration::from_millis(1))
 } else {
     (Duration::from_secs(5 * 60), Duration::from_secs(15))
 };
@@ -281,7 +281,7 @@ struct Ahead {
     wake: Notify,
     /// Pages drawn from the stock since its last look; none when nothing is to be claimed.
     drawn: Cell<Option<usize>>,
-    /// The slices have ended.
+    /// The hold takes no further pages.
     ended: Cell<bool>,
     /// Its last claim found the fetcher at work, and no slice has heard of it yet.
     busy: Cell<bool>,
@@ -859,7 +859,8 @@ impl<'a, R: Runner> Worker<'a, R> {
                 // One step at a time: a slice that waits has its turn after each, with what the
                 // step claimed.
                 let _one = work.claiming.lock().await;
-                if work.ahead.ended.get() {
+                // The hold keeps its locks until this ends, so none begins once it closes.
+                if work.ahead.ended.get() || work.from.elapsed() >= HOLD_MOST {
                     return Ok(());
                 }
                 if let Some(drawn) = work.ahead.drawn.take() {
@@ -1134,6 +1135,10 @@ impl<'a, R: Runner> Worker<'a, R> {
             if elapsed >= TICKET_MOST {
                 break;
             }
+            if closing {
+                work.ahead.ended.set(true);
+                work.ahead.wake.notify_one();
+            }
             most = most.saturating_sub(next.taken);
             room = room.saturating_sub(next.new) + made.unused;
         }
@@ -1223,6 +1228,8 @@ impl<'a, R: Runner> Worker<'a, R> {
                 work.locked.set(Some(Instant::now()));
                 return Ok((pages, true));
             }
+            // The fetcher is done.
+            work.locked.set(None);
             // Only what the slice needs is worth another try after a short step.
             if (got < pull && (!spent || pages.len() >= needed)) || from.elapsed() > CLAIM_SECS {
                 break;
@@ -1257,22 +1264,29 @@ impl<'a, R: Runner> Worker<'a, R> {
         // The fetcher keeps its lock for minutes at a time, and nothing can be claimed meanwhile.
         // Pages claimed before that keep the exports going, and do not wait for its lock.
         let locked = |pages: &[(String, bool)]| work.fetching() && !pages.is_empty();
-        let mut busy = false;
+        let (mut busy, mut dry) = (false, false);
         if short(&pages) > 0 && !locked(&pages) {
             let _one = work.claiming.lock().await;
             // Pages may have been claimed ahead meanwhile, or the lock found busy.
             fill(&mut pages);
-            busy = work.ahead.busy.take() && work.fetching();
+            busy = work.ahead.busy.get() && work.fetching();
+            if pages.is_empty() {
+                // It is for the slice that has nothing to send.
+                work.ahead.busy.set(false);
+            }
             let short = short(&pages);
-            if short > 0 && !busy {
+            // An error of the claims ahead ends this hold.
+            if short > 0 && !busy && !work.ahead.failed.get() {
                 let claimed;
                 (claimed, busy) = self.claim(refill, work, short, 0).await?;
+                dry = !busy && claimed.len() < short;
                 // Claims without a page to export are no sign of an empty queue.
                 made.taken = claimed.len() - self.stock(work, &claimed)?;
                 fill(&mut pages);
             }
         }
-        if room > 0 && refill.claim_ahead > 0 && !locked(&pages) {
+        // A queue that had too little for this slice has nothing for the next ones.
+        if room > 0 && refill.claim_ahead > 0 && !dry && !locked(&pages) {
             let drawn = work.ahead.drawn.take().unwrap_or(0) + new(&pages);
             work.ahead.drawn.set(Some(drawn));
             work.ahead.wake.notify_one();
