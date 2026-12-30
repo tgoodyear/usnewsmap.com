@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, Notify};
 
 use crate::admission::Admission;
 use crate::config::{Plan, Refill};
@@ -66,7 +67,7 @@ const LOCKED_WAITS: (Duration, Duration) = if cfg!(test) {
     (Duration::from_secs(15), Duration::from_secs(120))
 };
 const LOCKED_MOST: Duration = if cfg!(test) {
-    Duration::from_millis(500)
+    Duration::from_millis(2500)
 } else {
     Duration::from_secs(30 * 60)
 };
@@ -74,7 +75,7 @@ const LOCKED_MOST: Duration = if cfg!(test) {
 /// The next hold would first read every journal once more, which takes minutes, and the fetcher
 /// may have its lock again by then.
 const LOCKED_HERE: (Duration, Duration) = if cfg!(test) {
-    (Duration::from_millis(120), Duration::from_millis(1))
+    (Duration::from_millis(600), Duration::from_millis(1))
 } else {
     (Duration::from_secs(5 * 60), Duration::from_secs(15))
 };
@@ -256,6 +257,36 @@ struct Work<'w, R> {
     prepared: RefCell<BTreeSet<String>>,
     /// When a claim last found the fetcher at work.
     locked: Cell<Option<Instant>>,
+    /// Kept during a claim step: the plan has one claim nonce.
+    claiming: Mutex<()>,
+    /// A claim step failed. Its nonce stays written until the next hold has looked for what it
+    /// took, so no other step may begin.
+    unclaimed: Cell<bool>,
+    /// Kept while entries are recorded. The hand-over file never has one without those before it.
+    recording: Mutex<()>,
+    ahead: Ahead,
+}
+
+impl<R> Work<'_, R> {
+    /// The fetcher had its lock a moment ago, so another claim would only wait for it.
+    fn fetching(&self) -> bool {
+        let recent = |at: Instant| at.elapsed() < LOCKED_SECS;
+        self.locked.get().is_some_and(recent)
+    }
+}
+
+/// What the slices tell `claim_ahead`, which claims beside them.
+#[derive(Default)]
+struct Ahead {
+    wake: Notify,
+    /// Pages drawn from the stock since its last look; none when nothing is to be claimed.
+    drawn: Cell<Option<usize>>,
+    /// The hold takes no further pages.
+    ended: Cell<bool>,
+    /// Its last claim found the fetcher at work, and no slice has heard of it yet.
+    busy: Cell<bool>,
+    /// It has ended with an error, so the slices end too.
+    failed: Cell<bool>,
 }
 
 /// Takes up to `most` waiting pages, of which `room` may be new, and says which have a journal.
@@ -754,6 +785,10 @@ impl<'a, R: Runner> Worker<'a, R> {
             waiting: RefCell::default(),
             prepared: RefCell::default(),
             locked: Cell::default(),
+            claiming: Mutex::default(),
+            unclaimed: Cell::default(),
+            recording: Mutex::default(),
+            ahead: Ahead::default(),
         };
         if let Some(nonce) = left.claim {
             // An earlier worker's claim step. Its end is known now, so without its summary it took
@@ -798,7 +833,81 @@ impl<'a, R: Runner> Worker<'a, R> {
             ),
         ]);
         work.room.plan_workunits = Some(limits.plan_room + back(Resource::Workunits));
-        self.slices(refill, &work, &limits).await
+        let (done, claimed) = tokio::join!(
+            async {
+                let done = self.slices(refill, &work, &limits).await;
+                work.ahead.ended.set(true);
+                work.ahead.wake.notify_one();
+                done
+            },
+            self.claim_ahead(refill, &work)
+        );
+        let done = done?;
+        claimed?;
+        Ok(done)
+    }
+
+    /// Claims pages for later slices, beside the export and the submit of this one. A slice that
+    /// finds enough of them does not wait for a claim step, which takes about as long as an export.
+    async fn claim_ahead(&self, refill: &Refill, work: &Work<'_, R>) -> anyhow::Result<()> {
+        let done = async {
+            let mut want = 0;
+            loop {
+                if want == 0 {
+                    work.ahead.wake.notified().await;
+                }
+                // One step at a time: a slice that waits has its turn after each, with what the
+                // step claimed.
+                let _one = work.claiming.lock().await;
+                // The hold keeps its locks until this ends, so none begins once it closes.
+                if work.ahead.ended.get() || work.from.elapsed() >= HOLD_MOST {
+                    return Ok(());
+                }
+                if let Some(drawn) = work.ahead.drawn.take() {
+                    let waiting = work.waiting.borrow().new.len();
+                    want = ahead(refill.claim_ahead, waiting, drawn);
+                }
+                if want == 0 || work.fetching() {
+                    want = 0;
+                    continue;
+                }
+                let step = want.min(CLAIM_MOST);
+                let (claimed, busy) = self.claim(refill, work, 0, step).await?;
+                work.ahead.busy.set(busy);
+                self.stock(work, &claimed)?;
+                want = if claimed.len() < step { 0 } else { want - step };
+            }
+        }
+        .await;
+        work.ahead.failed.set(done.is_err());
+        done
+    }
+
+    /// Puts claimed pages with the waiting ones, and says how many of them can be exported.
+    fn stock(&self, work: &Work<'_, R>, claimed: &BTreeSet<String>) -> anyhow::Result<usize> {
+        if claimed.is_empty() {
+            return Ok(0);
+        }
+        // It reads through all journals, and only the pages just claimed are taken from it.
+        let found = {
+            let claims = work.claims.borrow();
+            work.view.waiting(work.journals, &claims, host::now())?
+        };
+        let mut waiting = work.waiting.borrow_mut();
+        let mut kept = 0;
+        let mut keep = |found: Vec<String>, waiting: &mut Vec<String>| {
+            let known: BTreeSet<String> = waiting.iter().cloned().collect();
+            for page in found.into_iter().filter(|page| claimed.contains(page)) {
+                kept += 1;
+                // The queue may have a page twice.
+                if !known.contains(&page) {
+                    waiting.push(page);
+                }
+            }
+        };
+        keep(found.counted, &mut waiting.counted);
+        keep(found.new, &mut waiting.new);
+        Ok(kept)
     }
 
     /// Looks up how the submits that an earlier worker or hold did not see the end of ended. The
@@ -941,7 +1050,15 @@ impl<'a, R: Runner> Worker<'a, R> {
                 },
                 async {
                     match export {
-                        Some(ready) => self.export(refill, work, ready).await,
+                        Some(ready) => {
+                            // A queue may have a page twice, and a claim writes its file again.
+                            // With one slice to a hold no claim ever ran beside its export.
+                            let _one = match refill.hold_slices {
+                                1 => Some(work.claiming.lock().await),
+                                _ => None,
+                            };
+                            self.export(refill, work, ready).await
+                        }
                         None => Ok(Made::default()),
                     }
                 },
@@ -964,6 +1081,8 @@ impl<'a, R: Runner> Worker<'a, R> {
                 return Err(error);
             }
             let next = next?;
+            // Its error is the hold's.
+            closing |= work.ahead.failed.get();
             pages += sent.pages;
             settled += next.gone + made.settled + sent.settled;
             if self.all_refused(refill) {
@@ -1024,6 +1143,10 @@ impl<'a, R: Runner> Worker<'a, R> {
             if elapsed >= TICKET_MOST {
                 break;
             }
+            if closing {
+                work.ahead.ended.set(true);
+                work.ahead.wake.notify_one();
+            }
             most = most.saturating_sub(next.taken);
             room = room.saturating_sub(next.new) + made.unused;
         }
@@ -1045,6 +1168,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         entries: Vec<Entry>,
         claimed: bool,
     ) -> anyhow::Result<()> {
+        let _one = work.recording.lock().await;
         let entries = store::append(self.db, work.fence, entries, claimed).await?;
         for (_, entry) in &entries {
             work.claims.borrow_mut().apply(entry)?;
@@ -1081,10 +1205,12 @@ impl<'a, R: Runner> Worker<'a, R> {
         let want = needed + ahead;
         let from = Instant::now();
         let mut pages = BTreeSet::new();
-        while pages.len() < want {
+        while pages.len() < want && !work.unclaimed.get() {
             self.go()?;
             let pull = (want - pages.len()).min(CLAIM_MOST);
             let nonce = host::nonce()?;
+            // Until all it took is recorded.
+            work.unclaimed.set(true);
             store::claiming(self.db, work.fence, &nonce).await?;
             let ran = work.host.claim(&nonce, pull).await;
             // A failed step may have taken pages: they are recorded first. Without its summary the
@@ -1105,10 +1231,13 @@ impl<'a, R: Runner> Worker<'a, R> {
             write_handover(&refill.handover, &work.fence.plan, &work.entries.borrow())?;
             ran?;
             known?;
+            work.unclaimed.set(false);
             if busy {
                 work.locked.set(Some(Instant::now()));
                 return Ok((pages, true));
             }
+            // The fetcher is done.
+            work.locked.set(None);
             // Only what the slice needs is worth another try after a short step.
             if (got < pull && (!spent || pages.len() >= needed)) || from.elapsed() > CLAIM_SECS {
                 break;
@@ -1126,54 +1255,50 @@ impl<'a, R: Runner> Worker<'a, R> {
         room: usize,
         most: usize,
     ) -> anyhow::Result<Prepared> {
-        let mut pages = draw(&mut work.waiting.borrow_mut(), room, most);
         let new = |pages: &[(String, bool)]| pages.iter().filter(|(_, counted)| !counted).count();
+        let short = |pages: &[(String, bool)]| (room - new(pages)).min(most - pages.len());
+        let fill = |pages: &mut Vec<(String, bool)>| {
+            let (room, most) = (room - new(pages), most - pages.len());
+            let mut waiting = work.waiting.borrow_mut();
+            // The queue may have a page twice, and it may have been claimed again meanwhile.
+            let held: BTreeSet<&String> = pages.iter().map(|(page, _)| page).collect();
+            waiting.counted.retain(|page| !held.contains(page));
+            waiting.new.retain(|page| !held.contains(page));
+            pages.extend(draw(&mut waiting, room, most));
+        };
+        let mut pages = Vec::new();
+        fill(&mut pages);
         let mut made = Prepared::default();
-        let short = (room - new(&pages)).min(most - pages.len());
         // The fetcher keeps its lock for minutes at a time, and nothing can be claimed meanwhile.
         // Pages claimed before that keep the exports going, and do not wait for its lock.
-        let locked = work
-            .locked
-            .get()
-            .is_some_and(|at| at.elapsed() < LOCKED_SECS);
-        let (short, ahead) = if locked && !pages.is_empty() {
-            (0, 0)
-        } else if room > 0 {
-            let waiting = work.waiting.borrow().new.len();
-            (short, ahead(refill.claim_ahead, waiting, new(&pages)))
-        } else {
-            (short, 0)
-        };
-        let mut busy = false;
-        if short + ahead > 0 {
-            let claimed;
-            (claimed, busy) = self.claim(refill, work, short, ahead).await?;
-            // It reads through all journals, and only the pages just claimed are taken from it.
-            let found = if claimed.is_empty() {
-                Waiting::default()
-            } else {
-                let claims = work.claims.borrow();
-                work.view.waiting(work.journals, &claims, host::now())?
-            };
-            let mut waiting = work.waiting.borrow_mut();
-            let mut kept = 0;
-            let mut keep = |found: Vec<String>, waiting: &mut Vec<String>| {
-                let drawn = pages.iter().map(|(page, _)| page);
-                let known: BTreeSet<String> = waiting.iter().chain(drawn).cloned().collect();
-                for page in found.into_iter().filter(|page| claimed.contains(page)) {
-                    kept += 1;
-                    // The queue may have a page twice.
-                    if !known.contains(&page) {
-                        waiting.push(page);
-                    }
-                }
-            };
-            keep(found.counted, &mut waiting.counted);
-            keep(found.new, &mut waiting.new);
-            // Claims without a page to export are no sign of an empty queue.
-            made.taken = claimed.len() - kept;
-            let (room, most) = (room - new(&pages), most - pages.len());
-            pages.extend(draw(&mut waiting, room, most));
+        let locked = |pages: &[(String, bool)]| work.fetching() && !pages.is_empty();
+        let (mut busy, mut dry) = (false, false);
+        if short(&pages) > 0 && !locked(&pages) {
+            let _one = work.claiming.lock().await;
+            // Pages may have been claimed ahead meanwhile, or the lock found busy.
+            fill(&mut pages);
+            // An export may outlast the fetcher's two minutes, and the answer still counts.
+            busy = work.ahead.busy.get();
+            if pages.is_empty() {
+                // It is for the slice that has nothing to send.
+                work.ahead.busy.set(false);
+            }
+            let short = short(&pages);
+            // An error of the claims ahead ends this hold.
+            if short > 0 && !busy && !work.ahead.failed.get() {
+                let claimed;
+                (claimed, busy) = self.claim(refill, work, short, 0).await?;
+                dry = !busy && claimed.len() < short;
+                // Claims without a page to export are no sign of an empty queue.
+                made.taken = claimed.len() - self.stock(work, &claimed)?;
+                fill(&mut pages);
+            }
+        }
+        // A queue that had too little for this slice has nothing for the next ones.
+        if room > 0 && refill.claim_ahead > 0 && !dry && !locked(&pages) {
+            let drawn = work.ahead.drawn.take().unwrap_or(0) + new(&pages);
+            work.ahead.drawn.set(Some(drawn));
+            work.ahead.wake.notify_one();
         }
         made.taken += pages.len();
         made.new = new(&pages);

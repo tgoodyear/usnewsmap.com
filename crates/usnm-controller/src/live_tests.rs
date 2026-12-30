@@ -78,8 +78,9 @@ struct World {
     ran: BTreeMap<String, usize>,
     log: Vec<(String, bool)>,
     hang: Option<At>,
-    /// How long an export takes.
+    /// How long an export takes, and a claim.
     slow_export: Duration,
+    slow_claim: Duration,
     /// The status page's count, which goes away when the worker takes its lock on the host.
     page_fails: Option<Arc<StdMutex<Option<u64>>>>,
     /// The export that fails after its first pages.
@@ -111,10 +112,12 @@ struct World {
     /// Claims that find the fetcher at work, after so many that don't.
     busy: usize,
     free: usize,
+    /// What this claim took cannot be read the first time.
+    unread_claim: Option<usize>,
     /// The second claim goes on once an export runs, so it hangs if they do not overlap.
     overlap: bool,
-    /// This submit goes on once so many exports have begun, or fails the test.
-    submit_beside: Option<(usize, usize)>,
+    /// This run of a step goes on once so many exports have begun, or fails the test.
+    beside: Option<(&'static str, usize, usize)>,
     /// This submit tells the test, and goes on when the test says so.
     submit_waits: Option<usize>,
     /// Pages of all exports.
@@ -270,7 +273,15 @@ impl World {
                         "pairings": "1"}});
                 ok("")
             }
-            "read-object" if var("OBJECT").ends_with("claims.json") => ok(&self.claims),
+            "read-object" if var("OBJECT").ends_with("claims.json") => {
+                if self.unread_claim.is_some()
+                    && self.unread_claim == self.ran.get("claim").copied()
+                {
+                    self.unread_claim = None;
+                    return failed("not readable just now");
+                }
+                ok(&self.claims)
+            }
             "read-object" => ok(&self.inventory),
             "read-journals" => {
                 let mut all: serde_json::Map<String, Value> = self
@@ -406,6 +417,10 @@ impl Runner for Fake {
         if step == "export" {
             tokio::time::sleep(slow).await;
         }
+        let slow = self.world.borrow().slow_claim;
+        if step == "claim" {
+            tokio::time::sleep(slow).await;
+        }
         if self.world.borrow().overlap && (step.as_str(), nth) == ("claim", 2) {
             while !self.world.borrow().ran.contains_key("export") {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -416,15 +431,15 @@ impl Runner for Fake {
             self.hung.notify_one();
             self.go_on.notified().await;
         }
-        let beside = self.world.borrow().submit_beside;
-        if let Some((_, exports)) = beside.filter(|(n, _)| step == "submit-remote" && nth == *n) {
+        let beside = self.world.borrow().beside;
+        if let Some((_, _, exports)) = beside.filter(|(s, n, _)| step == *s && nth == *n) {
             let begun = async {
                 while self.world.borrow().ran.get("export").copied() < Some(exports) {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             };
             let begun = tokio::time::timeout(Duration::from_secs(20), begun).await;
-            begun.expect("no export ran beside the submit");
+            begun.expect("no export ran beside the step");
         }
         let out = if step == "push" {
             self.world.borrow().push(argv)
@@ -735,7 +750,7 @@ async fn pg_controller_a_slice_is_exported_beside_a_submit() {
         return;
     };
     bench.refill().hold_slices = 4;
-    bench.fake.world.borrow_mut().submit_beside = Some((2, 3));
+    bench.fake.world.borrow_mut().beside = Some(("submit-remote", 2, 3));
     assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
     bench.all_done(1..=PAGES, "").await;
     let result = bench.result().await;
@@ -1957,6 +1972,160 @@ async fn pg_controller_pages_are_claimed_ahead_of_the_room() {
         assert_eq!(bench.submitted().len(), sent);
         assert!(bench.submitted().values().all(|times| *times == 1));
     }
+}
+
+/// The third claim step ends only once the third slice is exported, from the stock.
+#[tokio::test]
+async fn pg_controller_a_slice_with_enough_pages_waits_for_no_claim() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(60, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().beside = Some(("claim", 3, 3));
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    assert!(bench.ran("claim") >= 3);
+    bench.all_done(1..=60, "").await;
+}
+
+/// The second slice waits while pages are claimed ahead. What that step took is not known, so the
+/// slice claims nothing: another step would write over its nonce.
+#[tokio::test]
+async fn pg_controller_a_claim_with_an_unknown_end_is_the_last_of_its_hold() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(60, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().unread_claim = Some(2);
+    bench.step("w1").await;
+    assert_eq!(bench.ran("claim"), 2);
+    assert_eq!(bench.fake.world.borrow().unread_claim, None);
+    // The next hold finds those pages.
+    bench.refill().hold_slices = 20;
+    bench.expire().await;
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done(1..=60, "").await;
+}
+
+/// The second step of a claim ahead ends only once the second slice, made of what the first step
+/// claimed, is exported.
+#[tokio::test]
+async fn pg_controller_a_slice_has_its_turn_after_each_claim_step() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(600, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 1000;
+    bench.refill().hold_slices = 2;
+    bench.fake.world.borrow_mut().beside = Some(("claim", 3, 2));
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    assert!(bench.ran("claim") >= 3);
+    assert!(bench.submitted().values().all(|times| *times == 1));
+}
+
+/// The third slice has pages 21 to 24 and waits for more. The step that claims those gets page 22
+/// again.
+#[tokio::test]
+async fn pg_controller_a_page_claimed_again_beside_its_slice_goes_out_once() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(0, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 14;
+    bench.refill().hold_slices = 4;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.queue = (1..=24).chain([22]).chain(25..=34).collect();
+        world.beside = Some(("claim", 3, 2));
+    }
+    bench.step("w1").await;
+    bench.all_done(1..=34, "").await;
+    let mut exported = bench.fake.world.borrow().exported.clone();
+    exported.sort_unstable();
+    assert_eq!(exported, (1..=34).collect::<Vec<_>>());
+}
+
+/// The claim ahead found the fetcher at work beside the first export. The third slice, which has no
+/// page, claims nothing until the second is submitted, and BOINC refuses that one.
+#[tokio::test]
+async fn pg_controller_a_busy_claim_ahead_is_tried_again_after_the_submit_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 10;
+    bench.refill().hold_slices = 4;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        (world.free, world.busy) = (2, 1);
+        world.refuse = (11..=20).collect();
+        world.slow_export = Duration::from_millis(100);
+    }
+    bench.step("w1").await;
+    assert_eq!(bench.result().await["refill"]["ended"], "jobs_refused");
+    assert_eq!(bench.fake.world.borrow().busy, 0);
+    assert_eq!(bench.ran("claim"), 3);
+}
+
+/// With one slice to a hold, a claim never writes a page's claim file while an export reads it.
+#[tokio::test]
+async fn pg_controller_nothing_is_claimed_beside_the_export_of_a_holds_only_slice() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(60, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().hold_slices = 1;
+    bench.fake.world.borrow_mut().slow_claim = Duration::from_millis(100);
+    bench.step("w1").await;
+    let log = bench.fake.world.borrow().log.clone();
+    let mut open = BTreeSet::new();
+    for (step, begins) in log {
+        if begins {
+            open.insert(step);
+        } else {
+            open.remove(&step);
+        }
+        assert!(!(open.contains("claim") && open.contains("export")));
+    }
+    assert!(bench.ran("claim") >= 2 && bench.ran("export") >= 1);
+}
+
+/// The claim ahead found the fetcher at work, and the slice after it did not: pages are claimed
+/// ahead again.
+#[tokio::test]
+async fn pg_controller_pages_are_claimed_ahead_again_once_the_fetcher_is_done() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 20";
+    let Some(mut bench) = Bench::new(60, Mode::Live, flags).await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        (world.free, world.busy) = (1, 1);
+    }
+    bench.step("w1").await;
+    assert_eq!(bench.fake.world.borrow().busy, 0);
+    assert_eq!(bench.submitted().len(), 20);
+    assert!(bench.fake.world.borrow().queue.len() < 60 - 20);
+}
+
+/// The second slice finds five pages and then an empty queue. Only the third looks once more.
+#[tokio::test]
+async fn pg_controller_nothing_is_claimed_ahead_from_an_empty_queue() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(15, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.step("w1").await;
+    bench.all_done(1..=15, "").await;
+    assert_eq!(bench.ran("claim"), 4);
 }
 
 /// Each claim waits for the fetcher's lock, so a hold with pages left does not try at every slice.
