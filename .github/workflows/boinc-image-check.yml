@@ -1,0 +1,46 @@
+name: boinc-image-check
+# The checks of a new OCR worker image (boinc-worker.yml), by hand for one that exists: a published
+# version or an image. It reads from public addresses only, and publishes nothing.
+run-name: boinc-image-check (${{ inputs.version || inputs.image }})
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: A published usnm_ocr version such as 1.14, also one on hold, with its own wrapper
+        required: false
+        default: ''
+      image:
+        description: Or a public image, with the wrapper built from this branch
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  check:
+    # GitHub-hosted: the check creates users and needs systemd, Docker and Podman.
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version }}
+      IMAGE: ${{ inputs.image }}
+    steps:
+      - name: One of the two is given
+        run: |
+          [ -n "$VERSION$IMAGE" ] && { [ -z "$VERSION" ] || [ -z "$IMAGE" ]; } || { echo '::error::give a version or an image'; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: inputs.image != ''
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: inputs.image != ''
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
+        with:
+          source: .
+          files: boinc/images/ci.hcl
+          targets: wrapper
+      - if: inputs.image != ''
+        run: |
+          docker pull --quiet "$IMAGE"
+          boinc/scripts/check-ocr-image.sh --image "$IMAGE" --wrapper boinc-wrapper/docker_wrapper --wrapper-tests yes
+      - if: inputs.version != ''
+        run: boinc/scripts/check-ocr-image.sh --version "$VERSION" --wrapper-tests yes

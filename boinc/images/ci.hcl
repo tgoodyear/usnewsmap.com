@@ -15,6 +15,17 @@ target "base" {
   cache-to   = CI_CACHE_WRITE == "true" ? ["type=gha,scope=boinc-base,mode=max"] : []
 }
 
+# Only the docker_wrapper that volunteers get, as a file, for check-ocr-image.sh. Name the folder
+# with `--set wrapper.output=type=local,dest=DIR`.
+target "wrapper" {
+  contexts          = { "usnm-boinc-base:check" = "target:base" }
+  dockerfile-inline = <<EOT
+FROM scratch
+COPY --from=usnm-boinc-base:check /usr/local/lib/usnm-boinc/docker_wrapper /docker_wrapper
+EOT
+  output            = ["type=local,dest=boinc-wrapper"]
+}
+
 target "server" {
   context    = "."
   dockerfile = "boinc/images/server/Containerfile"

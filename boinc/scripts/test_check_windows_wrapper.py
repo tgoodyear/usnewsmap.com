@@ -46,7 +46,8 @@ class CheckWindowsWrapper(unittest.TestCase):
                 )
             )
             module.check(wrapper, "windows_x86_64", digest, pin)
-            self.assertEqual(set(module.PATCH_MARKS), {"patch-wrapper-temporary-exit.py", "patch-wrapper-suspend.py"})
+            self.assertEqual(set(module.PATCH_MARKS), {"patch-wrapper-temporary-exit.py", "patch-wrapper-suspend.py",
+                                                       "patch-wrapper-cpu-limit.py"})
             stock = root / "stock"
             for patch, mark in module.PATCH_MARKS.items():
                 stock.write_bytes(wrapper.read_bytes().replace(mark, b""))
