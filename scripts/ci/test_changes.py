@@ -733,6 +733,10 @@ class BuildInputs(unittest.TestCase):
         for path, image in [
             ("boinc/apps/Containerfile", "boinc_worker"),
             ("boinc/scripts/smoke-worker.py", "boinc_worker"),
+            ("boinc/scripts/check-ocr-image.sh", "boinc_worker"),
+            ("boinc/scripts/check_ocr_image.py", "boinc_worker"),
+            ("boinc/scripts/patch-wrapper-suspend.py", "boinc_worker"),
+            ("boinc/apps/job.toml", "boinc_worker"),
             ("boinc/apps/qwen/Containerfile", "boinc_qwen"),
             ("boinc/scripts/qwen_disk.py", "boinc_qwen"),
             ("ocr/engines/ndlocr-lite/Containerfile", "boinc_ndlocr"),

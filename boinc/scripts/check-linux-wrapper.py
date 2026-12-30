@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Verify a Linux docker_wrapper's architecture, the glibc it needs, the temporary exit and suspend patches,
-plus, for a separately built artifact, its checksum and upstream source pin.
+"""Verify a Linux docker_wrapper's architecture, the glibc it needs, the temporary exit, suspend and
+CPU limit patches, plus, for a separately built artifact, its checksum and upstream source pin.
 
 --server-built checks the wrapper the server image was built with: the image digest already pins its
 bytes and its source, so there's no separate checksum or pin to compare."""
@@ -21,10 +21,12 @@ MACHINE = CPU
 OLDEST_GLIBC = (2, 31)
 # Text that only a wrapper built with each of these patches contains. A stock one gets a task that
 # asked for a retry aborted or finished without outputs (#2732), and lets a container run on after
-# the volunteer has suspended BOINC (#2796).
+# the volunteer has suspended BOINC (#2796). Without the last one, tasks fail where Podman can't
+# limit a container (#2748).
 PATCH_MARKS = {
     "patch-wrapper-temporary-exit.py": b"the app asked for a temporary exit",
     "patch-wrapper-suspend.py": b"can't stop the container; trying again",
+    "patch-wrapper-cpu-limit.py": b"no CPU, memory or process limit is possible here",
 }
 PT_LOAD, PT_DYNAMIC = 1, 2
 DT_NULL, DT_STRTAB, DT_VERNEED, DT_VERNEEDNUM = 0, 5, 0x6FFFFFFE, 0x6FFFFFFF

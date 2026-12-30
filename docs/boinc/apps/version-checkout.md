@@ -59,6 +59,10 @@ outside the repository. Check it against these sha256 sums before each use:
 
 ### 1. Try it outside BOINC
 
+Before the rows below, let CI pause and restart the published x86-64 Linux version on drawn pages:
+`gh workflow run boinc-image-check.yml --ref main -f version=VERSION`. It must pass. It doesn't
+replace row 4, whose Podman is older.
+
 On rows 4 and 6, run the short bundle by hand with the version's real files, before any test
 job exists.
 

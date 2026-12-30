@@ -16,6 +16,9 @@ inputs:
   rust_image:
     description: Pinned Rust build base for this architecture
     required: true
+  wrapper_tests:
+    description: Also run the wrapper's own pause and limit tests on amd64 (yes or no)
+    default: 'no'
 outputs:
   tesseract_image:
     description: Native engine configuration/image ID
@@ -58,3 +61,35 @@ runs:
         echo "tesseract_image=$engine" >> "$GITHUB_OUTPUT"
         python3 boinc/scripts/smoke-worker.py --image "$WORKER_IMAGE:$TAG" --build-image usnm-boinc-build:worker \
           --arch "$ARCH" --dir "$RUNNER_TEMP/boinc-worker-smoke"
+    # The image under the wrapper that volunteers get, on a real Podman: it is paused, stopped and
+    # started again, and must return the same text (#2796, #2748). Before any push. The wrapper is
+    # for x86-64 Linux; arm64 has its own, which the server image doesn't build.
+    - if: inputs.arch == 'amd64'
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    # A registry sometimes answers 429 for a pinned base, so a failed bake is tried once more, as in
+    # ci.yml's contrib-images.
+    - id: wrapper
+      if: inputs.arch == 'amd64'
+      continue-on-error: true
+      uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
+      with:
+        source: .
+        files: boinc/images/ci.hcl
+        targets: wrapper
+    - if: inputs.arch == 'amd64' && steps.wrapper.outcome == 'failure'
+      shell: bash
+      run: sleep 60
+    - if: inputs.arch == 'amd64' && steps.wrapper.outcome == 'failure'
+      uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
+      with:
+        source: .
+        files: boinc/images/ci.hcl
+        targets: wrapper
+    - if: inputs.arch == 'amd64'
+      shell: bash
+      env:
+        IMAGE_TAG: ${{ inputs.image }}:${{ inputs.tag }}
+        WRAPPER_TESTS: ${{ inputs.wrapper_tests }}
+      run: |
+        shellcheck -S warning boinc/scripts/check-ocr-image.sh
+        boinc/scripts/check-ocr-image.sh --image "$IMAGE_TAG" --wrapper boinc-wrapper/docker_wrapper --wrapper-tests "$WRAPPER_TESTS"

@@ -288,9 +288,11 @@ ocr_dashboard=$ocr_dash
 # The BOINC worker images (.github/workflows/boinc-*.yml) build usnm-boinc from
 # the checkout (COPY . .), so what each one adds to the crates is its own
 # Containerfile, its smoke tests and what they download or pin. The worker and
-# NDLOCR images also build usnm-boinc's examples (narrow_examples).
+# NDLOCR images also build usnm-boinc's examples (narrow_examples). The worker's build also runs
+# its image under the wrapper that volunteers get (check-ocr-image.sh), so what makes that wrapper
+# and that check runs it too.
 # shellcheck disable=SC2034 # read by name through ${!part}
-boinc_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|boinc/apps/Containerfile$|boinc/scripts/smoke-worker\.py$|scripts/ci/tesseract-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
+boinc_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|boinc/apps/(Containerfile|job\.toml)$|boinc/images/(ci\.hcl|base/Containerfile)$|boinc/scripts/((smoke-worker|check_ocr_image|check_old_podman|check_wrapper_suspend|native_test_bundle|patch-wrapper-[a-z-]+)\.py|check-(ocr-image|wrapper-suspend)\.sh)$|scripts/ci/tesseract-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
 # The Qwen image also reads its pinned apt base with scripts/ci/apt-base.sh and installs it with
 # boinc/apps/apt-ubuntu-snapshot.sh (#1683).
 # shellcheck disable=SC2034 # read by name through ${!part}
