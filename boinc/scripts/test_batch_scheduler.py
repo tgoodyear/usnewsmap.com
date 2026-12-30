@@ -6855,6 +6855,20 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.assertEqual([len(r) for r in self.fake.renewals], [500])  # 9 ticks a quarter-lease cover 4,500
         self.assertEqual(self.feed.renew_quota(NOW + 9 * self.HOUR), 5 * 500)
 
+    def test_a_renew_step_fits_the_line_podman_reads(self):
+        # Podman refuses an env file with a line of 64 KiB, which 500 of the longest claims pass.
+        self.held_due(2500)
+        self.fake.renew_batch = 500
+        for claim in self.feed.claims.values():
+            claim["claimed_at"] = "2026-11-25T01:02:03.456789+00:00"
+            claim["message"] = "a" * 100
+        self.feed.renew_held({}, NOW)
+        # One step, as the quota says: the claims that don't fit wait for the next tick.
+        [step] = self.fake.renewals
+        self.assertTrue(300 < len(step) < 500, len(step))
+        line = "HANDOFF_RENEW=" + ",".join(batch.renew_entry(*claim) for claim in step)
+        self.assertLess(len(line), 65_536)
+
     def test_the_transport_takes_a_renew_batch_the_step_accepts(self):
         for bad in (0, 99, 501):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -6870,8 +6884,9 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         summary = lambda name: {"schema_version": 1, "nonce": sent["RENEW_NONCE"], "renewed": [], "lost": []}
         with patch.object(transport, "step", side_effect=step), patch.object(transport, "blob", side_effect=summary):
             transport.renew((claims * 5)[:500])
-        # The list goes to the BOINC host in one command line, which Linux limits to 128 KiB.
-        self.assertLess(len(sent["HANDOFF_RENEW"]), batch.EXPORT_LIST_CHARS)
+        self.assertLessEqual(len(sent["HANDOFF_RENEW"]), batch.RENEW_LIST_CHARS)
+        with self.assertRaisesRegex(ValueError, "too long a list"):
+            transport.renew([("a" * 40, "b" * 64, "c" * 32)] * 500)
 
     def test_the_quota_follows_the_measured_tick_interval(self):
         self.held_due(2500)

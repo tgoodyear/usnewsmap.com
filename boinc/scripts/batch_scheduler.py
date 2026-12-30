@@ -1233,6 +1233,9 @@ SYNC_BUSY_COLLECT_SECONDS = 300
 RENEW_BATCH = STEP_IDS
 # The most the renew step takes (handoff-job.sh and `usnm-boinc claim renew`).
 MAX_RENEW_BATCH = 500
+# Most characters one renew step's list takes. The step's settings reach podman in an env file, and
+# podman refuses a file with a line of 64 KiB or more: the step would renew nothing.
+RENEW_LIST_CHARS = 65_000
 # A tick renews as many steps as its plan's held claims need (renew_quota): a claim is due once
 # half its lease has gone, so every held claim must be renewed within that half-lease. With
 # about 115,000 claims on 36-hour leases and one step a tick, about half the leases lapsed
@@ -1425,6 +1428,11 @@ class Admission:
             finally:
                 self._file.close()
                 self._file = None
+
+
+def renew_entry(doc_id, message, claimed_at):
+    """One claim in the list a renew step takes."""
+    return f"{doc_id}:{message}" + (f":{claimed_at}" if claimed_at else "")
 
 
 class Transport:
@@ -2845,8 +2853,8 @@ class Transport:
         receipts already."""
         require(len(claims) <= (self.renew_batch or RENEW_BATCH), "too many claims for one renew step")
         nonce = uuid.uuid4().hex
-        entries = [f"{doc_id}:{message}" + (f":{claimed_at}" if claimed_at else "")
-                   for doc_id, message, claimed_at in claims]
+        entries = [renew_entry(*claim) for claim in claims]
+        require(len(",".join(entries)) <= RENEW_LIST_CHARS, "too long a list for one renew step")
         failure = None
         try:
             self.step("handoff", "renew", HANDOFF_RENEW=",".join(entries), RENEW_NONCE=nonce,
@@ -4159,8 +4167,9 @@ class QueueFeed:
         another plan to claim. A claim is renewed when its page's journal here (`journals`: page
         -> this plan's current journal) isn't settled, or it has none yet, and more than half
         of its lease has gone; a claim recorded without its lease is due. At most renew_quota a
-        tick, those whose lease ends first, in steps of renew_batch. A failed renewal is logged and the tick goes on; a
-        claim no longer held is marked `lease_lost` and logged, and nothing is deleted."""
+        tick, those whose lease ends first, in steps of renew_batch, or fewer when
+        their list would be longer than RENEW_LIST_CHARS. A failed renewal is logged and the tick
+        goes on; a claim no longer held is marked `lease_lost` and logged, and nothing is deleted."""
         renew = getattr(self.transport, "renew", None)
         if renew is None:
             return
@@ -4185,9 +4194,23 @@ class QueueFeed:
         ordered = [page for _, page in sorted(due)[:quota]]
         # A failed step only delays its own claims (RENEW_RETRY_SECS): the later steps still run,
         # so one bad claim can't hold back the renewal of healthy ones.
-        batch = self.renew_batch()
-        for first in range(0, len(ordered), batch):
-            self.renew_step(renew, ordered[first:first + batch], now)
+        # Each step waits for the hand-off lock, so the claims that don't fit by their length are
+        # left to the next tick instead of taking a step of their own.
+        batch, first = self.renew_batch(), 0
+        for _ in range(-(-len(ordered) // batch)):
+            count = used = 0
+            for page in ordered[first:first + batch]:
+                used += len(renew_entry(*self.renew_claim(page))) + 1
+                if used > RENEW_LIST_CHARS:
+                    break
+                count += 1
+            self.renew_step(renew, ordered[first:first + count], now)
+            first += count
+
+    def renew_claim(self, page):
+        """The held claim of `page` as a renew step names it."""
+        claim = self.claims[page]
+        return claim["doc_id"], claim["message"], claim.get("claimed_at")
 
     def renew_batch(self):
         """The claims one renew step takes: --renew-batch, or RENEW_BATCH."""
@@ -4227,8 +4250,7 @@ class QueueFeed:
         """One renew step of at most renew_batch claims. A failure marks its claims to wait
         RENEW_RETRY_SECS and is logged."""
         try:
-            summary = renew([(self.claims[page]["doc_id"], self.claims[page]["message"],
-                              self.claims[page].get("claimed_at")) for page in pages])
+            summary = renew([self.renew_claim(page) for page in pages])
         except (RuntimeError, ValueError, OSError) as error:
             retry_at = self.renew_retry_at(now)
             for page in pages:

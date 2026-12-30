@@ -155,15 +155,15 @@ fn whole(flags: &BTreeMap<String, Vec<String>>, name: &str) -> anyhow::Result<Op
     let Some(values) = flags.get(name) else {
         return Ok(None);
     };
-    // The last one counts, but the tick refuses its flags over any of them.
+    // The last one counts, but the tick refuses its flags over any that isn't a whole number.
     let mut value = None;
     for v in values {
         let v: i64 = v
             .parse()
             .with_context(|| format!("{name} takes a whole number"))?;
-        ensure!(v >= 0, "{name} is not negative");
         value = Some(v);
     }
+    ensure!(value.is_none_or(|v| v >= 0), "{name} is not negative");
     Ok(value
         .with_context(|| format!("{name} takes a whole number"))?
         .into())
@@ -787,6 +787,9 @@ pub(crate) mod tests {
         assert!(collecting(&short, COLLECT_FLAGS).is_ok());
         short["lease_hours"] = serde_json::json!(0);
         assert!(collecting(&short, COLLECT_FLAGS).is_err());
+        // The tick checks the range of the last one only.
+        assert!(settings(&config(), "--refill-cap -1 --refill-cap 10").is_ok());
+        assert!(settings(&config(), "--refill-cap 10 --refill-cap -1").is_err());
         for (cap, collects) in [(1, true), (0, false)] {
             let flags = format!("--refill-cap {cap}");
             assert!(settings(&config(), &flags).is_err());
