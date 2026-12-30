@@ -575,11 +575,13 @@ def _validate_gold_onboarding(entries):
 def _validate_earlier_workers(config):
     """`earlier_workers` lists the workers the plan has had, the one it began with first: each an
     engine image and the usnm_ocr version that carries it. The plan's present worker may be among
-    them, after going back to an earlier one, and then has the version it had."""
+    them, after going back to an earlier one, and then has the version it had. Only a plan that
+    sends bundles pins its units, and a version carries one image, so no unit mixes two."""
     workers = config["earlier_workers"]
-    require("bundle_app_version" in config and isinstance(workers, list)
-            and 1 <= len(workers) <= EARLIER_WORKERS_MAX,
-            f"earlier_workers lists 1 to {EARLIER_WORKERS_MAX} workers of a plan with bundle_app_version")
+    require("bundle_app_version" in config
+            and any(size > 1 for size in config.get("pages_per_unit", {}).values())
+            and isinstance(workers, list) and 1 <= len(workers) <= EARLIER_WORKERS_MAX,
+            f"earlier_workers lists 1 to {EARLIER_WORKERS_MAX} workers of a plan that sends bundles")
     for worker in workers:
         require(isinstance(worker, dict) and set(worker) == {"image", "bundle_app_version"}
                 and isinstance(worker["image"], str)
@@ -591,6 +593,8 @@ def _validate_earlier_workers(config):
     require(len(pins) == len(workers), "earlier_workers names an image twice")
     require(pins.get(config["image"], config["bundle_app_version"]) == config["bundle_app_version"],
             "the plan's image is among earlier_workers with another bundle_app_version")
+    pins[config["image"]] = config["bundle_app_version"]
+    require(len(set(pins.values())) == len(pins), "earlier_workers has two images with one bundle_app_version")
 
 
 def worker_pins(config):

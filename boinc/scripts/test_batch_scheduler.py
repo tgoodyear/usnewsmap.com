@@ -7322,13 +7322,17 @@ class BundleTests(unittest.TestCase):
             # The same change without the list is another plan.
             self.assertNotEqual(batch.digest(load({**before, **new})), digest)
             for bad in ([], {}, [old, old], [{"image": old["image"]}], [{**old, "bundle_app_version": True}],
-                        [{**old, "image": "x"}], [{**new, "bundle_app_version": 113}], [{**old, "more": 1}],
+                        [{**old, "image": "x"}], [{**new, "bundle_app_version": 113}], [{**old, "more": 1}], None,
+                        [{**old, "bundle_app_version": 114}], [{**old, "bundle_app_version": 1000000000}],
+                        [old, {"image": "sha256:" + "c" * 64, "bundle_app_version": 106}],
                         [{"image": f"sha256:{n:064x}", "bundle_app_version": 1} for n in range(9)]):
                 with self.assertRaisesRegex(ValueError, "earlier_workers|earlier worker"):
                     load({**after, "earlier_workers": bad})
             unpinned = {k: v for k, v in after.items() if k not in ("bundle_app_version", "pages_per_unit")}
-            with self.assertRaisesRegex(ValueError, "earlier_workers"):
-                load(unpinned)
+            alone = {k: v for k, v in after.items() if k != "pages_per_unit"}
+            for bad in (unpinned, alone, {**after, "pages_per_unit": {"ocr-bulk": 1}}):
+                with self.assertRaisesRegex(ValueError, "earlier_workers"):
+                    load(bad)
 
     def test_a_plan_with_a_new_worker_goes_on_with_the_earlier_ones_jobs(self):
         _, cfg = self.rotated()

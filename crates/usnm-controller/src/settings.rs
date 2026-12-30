@@ -1,7 +1,7 @@
 //! A plan's limits, from the files the Python tick reads: its configuration (JSON), its flags and
 //! its state. The worker refuses a plan with a setting it does not follow.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{bail, ensure, Context};
@@ -82,13 +82,18 @@ pub struct Controller {
     unit_pages_now: BTreeMap<String, usize>,
     pub bundle_app_version: Option<i64>,
     /// The workers that the plan has had, the one it began with first.
-    #[serde(default)]
-    earlier_workers: Vec<Worker>,
+    #[serde(default, deserialize_with = "present")]
+    earlier_workers: Option<Vec<Worker>>,
     pub claim_queues: Vec<String>,
     pub lease_hours: i64,
     claim_languages: Option<Vec<String>>,
     server_status_url: Option<String>,
     gold_onboarding: Option<Vec<GoldScope>>,
+}
+
+/// A list that is there, an empty one too. A null is refused, as the scheduler refuses it.
+fn present<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Vec<Worker>>, D::Error> {
+    Vec::deserialize(from).map(Some)
 }
 
 /// An engine image and the version of the app that carries it.
@@ -348,6 +353,15 @@ fn word(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
 }
 
+fn image_digest(text: &str) -> bool {
+    text.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// `scan_in_place`, by the scheduler's rules: the host's `kept-scans` file has room for eight.
 fn scan_directories<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
     let roots = Vec::<String>::deserialize(from)?;
@@ -379,15 +393,19 @@ impl Controller {
         Some(format!("in-place:{hash}"))
     }
 
+    fn earlier(&self) -> &[Worker] {
+        self.earlier_workers.as_deref().unwrap_or_default()
+    }
+
     /// Whether a job of the plan may have this image: its worker's, or an earlier one's.
     pub fn has_image(&self, image: Option<&str>) -> bool {
-        image.is_some_and(|i| i == self.image || self.earlier_workers.iter().any(|w| w.image == i))
+        image.is_some_and(|i| i == self.image || self.earlier().iter().any(|w| w.image == i))
     }
 
     /// The version that a job of this image is pinned to: the one its worker came with.
     pub fn pin(&self, image: Option<&str>) -> Option<i64> {
         let worker = self
-            .earlier_workers
+            .earlier()
             .iter()
             .find(|w| image != Some(&self.image) && image == Some(&w.image));
         worker.map_or(self.bundle_app_version, |w| Some(w.bundle_app_version))
@@ -494,22 +512,28 @@ impl Settings {
                 && (largest == 1 || c.bundle_app_version.is_some()),
             "pages per unit are 1 to 32, with bundle_app_version above 1"
         );
-        let workers = &c.earlier_workers;
-        let mut images: Vec<&str> = workers.iter().map(|w| w.image.as_str()).collect();
-        images.sort_unstable();
-        images.dedup();
-        ensure!(
-            workers.len() <= 8
-                && images.len() == workers.len()
-                && (workers.is_empty() || c.bundle_app_version.is_some())
-                && workers.iter().all(|w| {
-                    word(&w.image)
-                        && w.bundle_app_version > 0
-                        && (w.image != c.image
-                            || c.bundle_app_version == Some(w.bundle_app_version))
-                }),
-            "earlier_workers are at most 8 images, each once and with its own bundle_app_version"
-        );
+        if let Some(workers) = &c.earlier_workers {
+            // The scheduler's rules: only bundles are pinned, and a version carries one image.
+            let mut pins = BTreeMap::new();
+            let once = workers
+                .iter()
+                .all(|w| pins.insert(&w.image, w.bundle_app_version).is_none());
+            let now = c.bundle_app_version.unwrap_or_default();
+            let same = pins.insert(&c.image, now).is_none_or(|pin| pin == now);
+            let versions: BTreeSet<i64> = pins.values().copied().collect();
+            ensure!(
+                (1..=8).contains(&workers.len())
+                    && c.sends_bundles()
+                    && once
+                    && same
+                    && versions.len() == pins.len()
+                    && workers.iter().all(|w| {
+                        image_digest(&w.image) && (1..=999_999_999).contains(&w.bundle_app_version)
+                    }),
+                "earlier_workers are 1 to 8 images of a plan that sends bundles, each once and \
+                 with its own bundle_app_version"
+            );
+        }
         ensure!(
             !c.column_cut || c.column_cut_app_version.is_some(),
             "column_cut needs column_cut_app_version"
@@ -1106,9 +1130,17 @@ pub(crate) mod tests {
             serde_json::json!([other_pin]),
             serde_json::json!([{"image": old["image"]}]),
             serde_json::json!([{"image": old["image"], "bundle_app_version": 0}]),
+            serde_json::json!([{"image": old["image"], "bundle_app_version": 1_000_000_000}]),
+            serde_json::json!([{"image": old["image"], "bundle_app_version": 114}]),
+            serde_json::json!([{"image": "x", "bundle_app_version": 106}]),
+            serde_json::json!([]),
+            Value::Null,
         ] {
             assert!(read(&with(&new, earlier.clone())).is_err(), "{earlier}");
         }
+        let mut alone = forward.clone();
+        alone["pages_per_unit"] = serde_json::json!({"ocr-bulk": 1});
+        assert!(read(&alone).is_err());
     }
 
     #[test]

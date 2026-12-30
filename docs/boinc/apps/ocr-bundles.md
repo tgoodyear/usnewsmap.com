@@ -857,9 +857,11 @@ maintainer's approval and runs through the session that owns production. Steps i
    Gold units already out for the old image are refused from the release on; let them expire.
 
 5. **Rotate OCR.** Stop the scan-fetch container's controller timer between ticks, then, together:
-   1. `app-version-hold.php --action min-version --min-version <old pin>`. The feeder then
-      keeps the old version loaded beside the new one, so the old plan's unsent bundles still
-      go out while it drains.
+   1. `app-version-hold.php --action min-version --min-version <oldest pin still needed>`: the
+      oldest version that an unfinished workunit is pinned to, or that a `prepared` or `reserved`
+      journal of the plan has as its worker. After one rotation that is usually the old pin, but
+      it can be an older one. The feeder then keeps that version loaded beside the new one, so
+      the jobs made for it still go out.
    2. `app-version-hold.php --action release` for each new `usnm_ocr` app version. It refuses
       while a change would strand unfinished units pinned to a version.
    3. Change the live plan's worker, as below.
@@ -867,8 +869,10 @@ maintainer's approval and runs through the session that owns production. Steps i
       then turn the timer back on.
 6. **Close the window** once ticks are clean and `cpu_shortage` is healthy:
    `feed_status.py --rotation-end --state-dir /var/lib/usnm-boinc-feed-health`.
-7. **Later.** Once every workunit pinned to the old version has finished, raise
-   `min_version` to the new pin, or leave it. The hold tool refuses a raise that strands work.
+7. **Later.** Raise `min_version` to the new pin, or leave it. Raise it only once every workunit
+   pinned to the old version has finished and no `prepared` or `reserved` journal of the plan has
+   the old worker's image. The hold tool refuses a raise that strands workunits, but it doesn't
+   see the journals: check those yourself.
 
 **Changing the worker in the plan.** Set `image` and `bundle_app_version` to the new worker's, and
 list the worker the plan had until now in `earlier_workers`. `gold_onboarding` stays as step 4 set
@@ -879,12 +883,18 @@ it. The digests are shortened here:
 "earlier_workers": [{"image": "sha256:dac9c123…", "bundle_app_version": 106}]
 ```
 
-- The list holds at most 8 workers, the one the plan began with first. Add to its end at the next
-  rotation. The plan's hash is taken with that first worker, so the plan keeps its name, state,
-  journals and archive batches.
+- Only a plan that sends bundles can have the list, and each image needs its own version.
+- The list holds at most 8 workers, the one the plan began with first. At the next rotation, add
+  the outgoing worker to its end, unless it is listed already. Never reorder or shorten it.
+  The plan's hash is taken with that first worker, so the plan keeps its name, state, journals and
+  archive batches.
 - Jobs already made for an earlier worker stay the plan's. They are submitted pinned to that
   worker's version, so keep `min_version` at the oldest version that still has unsent jobs. A page
   whose export was interrupted is exported again with the worker it had.
+- The export takes a job's other engine values (Tesseract version, model digest, profile) from
+  the exporter, not from the plan. If the server image of step 2 changes one of them, let the
+  ticks finish every `prepared` page before that switch: exported again after it, such a page
+  would get another job id, and the plan would refuse it.
 - A checkout or controller from before this field refuses a config that has it. Install both first,
   on every program that reads the config.
 
@@ -892,12 +902,14 @@ it. The digests are shortened here:
 version would strand them, and `app-version-hold.php` refuses. So, in this order:
 
 1. With the controller timer stopped, set `image` and `bundle_app_version` back to the old
-   worker's, and list both workers in `earlier_workers`, the old one still first. Its version is
-   still loaded, because `min_version` is still the old pin from step 5.1: leave it there.
+   worker's. Keep the whole `earlier_workers` list in its order, and add the worker you are leaving
+   to its end if it isn't listed. The old version is still loaded, because `min_version` is still
+   the one from step 5.1: leave it there.
 2. Leave the new `usnm_ocr` versions released, so the outstanding bundles pinned to them go out and
    drain. Turn the timer back on.
-3. Once every workunit pinned to the new version has finished, hold the new versions. Finished
-   means no unsent or in-progress result, nothing awaiting validation or a retry, and
+3. Once every workunit pinned to the new version has finished, and no `prepared` or `reserved`
+   journal of the plan has its image, hold the new versions. The hold tool doesn't see journals.
+   Finished means no unsent or in-progress result, nothing awaiting validation or a retry, and
    assimilated; a bundle still in progress can fail and need a replacement on the new version.
    The hold tool's stranding check counts all of these, so preview first, then apply, with the
    check on (no `--accept-stranded`):
