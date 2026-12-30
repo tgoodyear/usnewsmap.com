@@ -21,7 +21,7 @@ partial = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(partial)
 
 
-_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "903",
                                          "SCAN_SERVER": "http://scan.example.invalid:8380"})
 
 
@@ -36,7 +36,7 @@ def tearDownModule():
 
 class PartialTest(unittest.TestCase):
     def setUp(self):
-        env = mock.patch.dict(os.environ, {"CTID": "101"})
+        env = mock.patch.dict(os.environ, {"CTID": "901"})
         env.start()
         self.addCleanup(env.stop)
         directory = tempfile.TemporaryDirectory()
@@ -47,7 +47,7 @@ class PartialTest(unittest.TestCase):
         self.job = "b" * 64
         self.args = types.SimpleNamespace(
             campaign=self.campaign, snapshot=self.snapshot, after="", through="", qwen_campaign=None,
-            collector=str(self.root / "collector"), server_ct=103, ctid=102,
+            collector=str(self.root / "collector"), server_ct=903, ctid=902,
             server_host="server.example", state_dir=self.root / "state",
             engine_image="sha256:" + "c" * 64, snapshot_dir=self.root / "snapshot",
         )

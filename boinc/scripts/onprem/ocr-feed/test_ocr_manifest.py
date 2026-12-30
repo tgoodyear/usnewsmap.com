@@ -41,7 +41,7 @@ def q(doc, reason, hour, batch="b"):
             "queued_at": dt.datetime(2026, 10, 24, hour, tzinfo=UTC)}
 
 
-_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "903",
                                          "SCAN_SERVER": "http://scan.example.invalid:8380"})
 
 

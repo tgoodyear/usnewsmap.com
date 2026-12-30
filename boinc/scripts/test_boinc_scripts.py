@@ -4590,17 +4590,17 @@ class BoincLockAndPveClient(unittest.TestCase):
 
     def test_pve_boinc_ct_what_if_and_validation(self):
         r = subprocess.run(
-            [PVE_BOINC_CT_SCRIPT, "--ctid", "101", "--name", "boinc-volunteer-2", "--what-if"],
+            [PVE_BOINC_CT_SCRIPT, "--ctid", "901", "--name", "boinc-volunteer-2", "--what-if"],
             cwd=ROOT,
             capture_output=True,
             text=True,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("pct create 101", r.stdout)
+        self.assertIn("pct create 901", r.stdout)
         self.assertIn("--features nesting=1,keyctl=1", r.stdout)
         self.assertIn("ram_max_pct=90", r.stdout)
         self.assertIn("restarts on failure", r.stdout)
-        low = subprocess.run([PVE_BOINC_CT_SCRIPT, "--ram-max-pct", "55", "--what-if"],
+        low = subprocess.run([PVE_BOINC_CT_SCRIPT, "--ctid", "901", "--ram-max-pct", "55", "--what-if"],
                              cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(low.returncode, 0, low.stderr)
         self.assertIn("ram_max_pct=55", low.stdout)
@@ -4613,8 +4613,15 @@ class BoincLockAndPveClient(unittest.TestCase):
             ["--ram-max-pct", "101", "--what-if"],
             ["--project-url", "http://insecure.example.org/", "--what-if"],
         ):
-            res = subprocess.run([PVE_BOINC_CT_SCRIPT, *bad], cwd=ROOT, capture_output=True, text=True)
+            res = subprocess.run([PVE_BOINC_CT_SCRIPT, *bad], cwd=ROOT, capture_output=True, text=True,
+                                 env={**os.environ, "CTID": "901"})
             self.assertNotEqual(res.returncode, 0, bad)
+
+        environment = {k: v for k, v in os.environ.items() if k != "CTID"}
+        missing = subprocess.run([PVE_BOINC_CT_SCRIPT, "--what-if"], cwd=ROOT, capture_output=True, text=True,
+                                 env=environment)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("give --ctid", missing.stderr)
 
 
 QUALITY_CAMPAIGN_SCRIPT = os.path.join(HERE, "boinc-quality-campaign.py")

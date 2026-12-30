@@ -23,7 +23,8 @@ pub fn set_lab_names(names: &[String]) -> anyhow::Result<()> {
         .collect();
     for n in &names {
         let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
-        if n.is_empty() || !n.chars().all(ok) {
+        // Neither end is a hyphen: `scrub` leaves the ones that end a word out of the match.
+        if n.is_empty() || !n.chars().all(ok) || n.starts_with('-') || n.ends_with('-') {
             bail!("--lab-names: {n:?} is not a domain or host name");
         }
     }
@@ -44,15 +45,18 @@ fn lab_names() -> &'static [String] {
     LAB_NAMES.get_or_init(|| vec!["lab.example".into(), "node-a".into()])
 }
 
-/// Whether `host` (lower case) is one of the lab's: under a domain in
-/// `names`, or a bare host name there, alone or with a suffix (`-mesh`, `.lan`).
-fn is_lab_host(host: &str, names: &[String]) -> bool {
+/// Whether `word` (lower case) names one of the lab's hosts: a domain in
+/// `names`, or a bare host name there that isn't part of a longer run of
+/// letters and digits (`node-a`, `node-a.lan`, `queue_node-a_failed`).
+fn names_lab_host(word: &str, names: &[String]) -> bool {
     names.iter().any(|n| {
         if n.contains('.') {
-            return host.contains(n.as_str());
+            return word.contains(n.as_str());
         }
-        host.strip_prefix(n.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
+        word.match_indices(n.as_str()).any(|(at, _)| {
+            let edge = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric());
+            edge(word[..at].chars().next_back()) && edge(word[at + n.len()..].chars().next())
+        })
     })
 }
 
@@ -88,7 +92,7 @@ fn label_for(word: &str) -> Option<&'static str> {
         .next()
         .unwrap_or_default();
     // `pve` is Proxmox's own default host name.
-    if is_lab_host(host, lab_names()) || host == "pve" || host.starts_with("pve-") {
+    if names_lab_host(&lower, lab_names()) || host == "pve" || host.starts_with("pve-") {
         return Some("a lab host");
     }
     if host.contains("ocr-node") {
@@ -193,12 +197,10 @@ pub fn scrub(s: &str) -> String {
 }
 
 /// A failure reason. One from a series name has spaces for its hyphens, which
-/// would hide a name from [`scrub`], so it is looked at joined up too.
+/// would hide a name from [`scrub`], so what is left is looked at joined up too.
 fn scrub_reason(s: &str) -> String {
-    match label_for(&s.replace(' ', "-")) {
-        Some(label) => label.to_owned(),
-        None => scrub(s),
-    }
+    let s = scrub(s);
+    label_for(&s.replace(' ', "-")).map_or(s, str::to_owned)
 }
 
 fn scrub_opt(s: &mut Option<String>) {
@@ -478,6 +480,22 @@ mod tests {
             scrub("node-a, node-a.lan:80 and NODE-A-mesh; node-ab stays"),
             "a lab host, a lab host and a lab host; node-ab stays"
         );
+        for leak in [
+            "node-a_logs",
+            "queue_node-a_failed",
+            "_node-a",
+            "old-node-a:80",
+            "//x.example/logs/node-a/1",
+            "node-ab_node-a",
+        ] {
+            assert_eq!(scrub(leak), "a lab host", "{leak}");
+        }
+        assert_eq!(scrub("xnode-a node-a1"), "xnode-a node-a1");
+        assert_eq!(scrub_reason("queue on node a failed"), "a lab host");
+        assert_eq!(
+            scrub_reason("queue on node-a failed"),
+            "queue on a lab host failed"
+        );
         let mut names = BTreeMap::new();
         assert_eq!(
             scrub_id("local_usnm-ocr-node3_completed_hour", &mut names),
@@ -490,7 +508,7 @@ mod tests {
 
     #[test]
     fn lab_names_are_checked() {
-        for bad in ["", " ", "a b", "http://x"] {
+        for bad in ["", " ", "a b", "http://x", "node-a-", "node-a-.", "-a"] {
             assert!(set_lab_names(&[bad.to_owned()]).is_err(), "{bad:?}");
         }
     }

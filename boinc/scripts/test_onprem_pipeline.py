@@ -48,7 +48,7 @@ class OnpremTests(unittest.TestCase):
 
     def test_target_identity_and_binary_bytes_bound_to_resume(self):
         _, first = onprem.load_onprem(self.config_path, self.args)
-        self.args.onprem_ct = "231"
+        self.args.onprem_ct = "931"
         _, second = onprem.load_onprem(self.config_path, self.args)
         self.assertNotEqual(first, second)
         self.args.onprem_ct = "--bad"

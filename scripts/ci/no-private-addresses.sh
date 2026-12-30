@@ -13,8 +13,8 @@
 # --repo: the git checkout to scan (default: the one this script is in).
 # USNM_PRIVATE_NAMES: the private names, separated by commas or white space.
 # They can't be listed here, because this file is public: CI passes a
-# repository secret. A match prints as file and line number only, since the
-# log is public too. Without the variable (a fork's pull request, a local
+# repository secret. Every match prints as file and line number only, since
+# the log is public too, and one line can hold several kinds. Without the variable (a fork's pull request, a local
 # run) names aren't checked, and the last line says so.
 # Container and VM numbers from 900 up are free for tests and examples.
 # Binary files are skipped. Exits 1 listing every match.
@@ -52,22 +52,25 @@ fi
 bad=false
 if [ -n "$found" ]; then
   echo "Private (RFC 1918) addresses in tracked files. Use an environment variable or a key-value lookup instead:"
-  echo "$found"
+  cut -d: -f1,2 <<< "$found"
   bad=true
 fi
 
-# A container or VM number: "CT 9xx" in prose, or the number given to a
-# Proxmox command. yidj2's provenance record is a published release asset
+# A container or VM number: "CT 9xx" in prose, the number given to a Proxmox
+# command, or the value of a setting, flag or key whose name ends in ct,
+# ctid or vmid, quoted or not. yidj2's provenance record is a published release asset
 # that package_yidj2.py verifies by sha256, so it stays as released.
 number='[1-8][0-9]{2}([^0-9A-Za-z]|$)'
-verbs='exec|enter|push|pull|start|stop|shutdown|reboot|set|config|status|destroy|mount|unmount|migrate|snapshot'
-guests="(^|[^0-9A-Za-z])((CT|VM|LXC)[ -]?|(pct|qm) ($verbs) )$number"
+verbs='exec|enter|push|pull|start|stop|shutdown|reboot|reset|suspend|resume|set|config|pending|status|create|clone|restore|template|destroy|mount|unmount|migrate|resize|unlock|fstrim|fsck|df|snapshot|listsnapshot|delsnapshot|rollback|move[-_]volume|move[-_]disk|disk|guest|agent|terminal|importdisk'
+q="[\"', ]+"  # between words: a space, or the quotes and comma of an argument list
+setting="([0-9A-Za-z]+[_-])*([Cc][Tt]([Ii][Dd])?|[Vv][Mm][Ii][Dd])[\"', =:]+"
+guests="(^|[^0-9A-Za-z])((CT|VM|LXC)[ -]?|(pct|qm)$q($verbs)$q|$setting)$number"
 rc=0
 found=$(git -C "$REPO" grep -I -n -E "$guests" -- . ':(exclude,top)ocr/models/yidj2/provenance.json') || rc=$?
 [ "$rc" -le 1 ] || { echo "error: git grep failed ($rc) in $REPO; guest numbers were not scanned" >&2; exit 2; }
 if [ -n "$found" ]; then
   echo "Container or VM numbers in tracked files. Read the number from an environment variable, or say what the machine does:"
-  echo "$found"
+  cut -d: -f1,2 <<< "$found"
   bad=true
 fi
 
@@ -76,7 +79,7 @@ read -r -d '' -a names <<< "$(tr ',' ' ' <<< "${USNM_PRIVATE_NAMES:-}")" || true
 if [ "${#names[@]}" -gt 0 ]; then
   patterns=""
   for name in "${names[@]}"; do
-    [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9.-]+[A-Za-z0-9]$ ]] ||
+    [[ $name =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] ||
       { echo "error: USNM_PRIVATE_NAMES holds something that isn't a host name or domain" >&2; exit 2; }
     patterns+="(^|[^0-9A-Za-z])${name//./\\.}([^0-9A-Za-z]|\$)"$'\n'
   done

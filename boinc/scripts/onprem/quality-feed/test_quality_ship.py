@@ -19,7 +19,7 @@ class ShipperTest(unittest.TestCase):
         self.bin.mkdir()
         self.env = {**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
                     "SHIP_TEST_ROOT": str(self.root),
-                    "SERVER_HOST": "env.example.invalid", "SERVER_CT": "103"}
+                    "SERVER_HOST": "env.example.invalid", "SERVER_CT": "903"}
         self.stub("curl", """#!/bin/sh
 cat <<EOF
 <server_status><database_file_states>
@@ -159,17 +159,17 @@ elif "python3" in args and "-" in args:
         self.run_ship([])
         targets = self.ssh_targets()
         self.assertEqual({host for host, _ in targets}, {"root@env.example.invalid"})
-        self.assertIn("103", {ct for _, ct in targets})
+        self.assertIn("903", {ct for _, ct in targets})
 
     def test_server_flags_win_over_the_environment(self):
-        self.run_ship(["--server-host", "flag.example.invalid", "--server-ct", "104"])
+        self.run_ship(["--server-host", "flag.example.invalid", "--server-ct", "904"])
         targets = self.ssh_targets()
         self.assertEqual({host for host, _ in targets}, {"root@flag.example.invalid"})
-        self.assertIn("104", {ct for _, ct in targets})
-        self.assertNotIn("103", {ct for _, ct in targets})
+        self.assertIn("904", {ct for _, ct in targets})
+        self.assertNotIn("903", {ct for _, ct in targets})
 
     def test_without_a_server_host_or_container_it_says_so_and_does_nothing(self):
-        for name, flag, other in (("SERVER_HOST", "--server-host", ["--server-ct", "104"]),
+        for name, flag, other in (("SERVER_HOST", "--server-host", ["--server-ct", "904"]),
                                   ("SERVER_CT", "--server-ct", ["--server-host", "flag.example.invalid"])):
             with self.subTest(missing=name):
                 self.env.pop("SERVER_HOST", None)

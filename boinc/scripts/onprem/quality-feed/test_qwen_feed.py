@@ -68,7 +68,7 @@ class BoincWorkunit {
 """)
 
 
-_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "903",
                                          "SCAN_SERVER": "http://scan.example.invalid:8380"})
 
 
@@ -87,7 +87,7 @@ class ConcentrateTest(unittest.TestCase):
         base = ["--campaign", "test", "--archive-host", "archive.invalid", "--state", "/tmp/x", "--server-host", "example.invalid",
                 "--scan-server", "http://scan.invalid"]
         for value, ok in (("1", True), ("32", True), ("0", False), ("33", False)):
-            with self.subTest(value=value), mock.patch.object(sys, "argv", ["qwen_feed.py", *base, "--max-archives", value, "--prep-ct", "101"]):
+            with self.subTest(value=value), mock.patch.object(sys, "argv", ["qwen_feed.py", *base, "--max-archives", value, "--prep-ct", "901"]):
                 with mock.patch.object(qwen_feed, "ship_subsets", return_value=None), \
                         mock.patch.object(qwen_feed, "tick", return_value=None):
                     try:
@@ -317,7 +317,7 @@ class SubsetShipmentTest(unittest.TestCase):
                       "app_versions": [{"plan_class": "test_8b", "platformid": 1, "version_num": 117}],
                       "min_version": 117}
         self.args = types.SimpleNamespace(
-            campaign="test", outbox=self.outbox, server_host="offline", server_ct=103,
+            campaign="test", outbox=self.outbox, server_host="offline", server_ct=903,
             qwen_root=None, prompt_version=3, qwen_yiddish_root=None, yiddish_prompt_version=4,
             engine_image="sha256:" + "a" * 64, readers="loc-hist,as", bundle_size=200,
             max_chunks=1, min_free_gb=50, qwen_max_ready=1000, max_unresolved=2000,
@@ -1402,7 +1402,7 @@ class SourceRequestTest(unittest.TestCase):
 
     def test_local_prep_ct_runs_source_commands_directly(self):
         page = {"doc_id": DOC, "batch": "xx_test", "batch_version": 1}
-        for prep_ct, prefix in ((101, ["pct", "exec", "101", "--"]), ("local", [])):
+        for prep_ct, prefix in ((901, ["pct", "exec", "901", "--"]), ("local", [])):
             with self.subTest(prep_ct=prep_ct), tempfile.TemporaryDirectory() as folder:
                 args = types.SimpleNamespace(state=Path(folder), prep_ct=prep_ct, scan_server="http://scan")
                 spec = source.specification(DOC, 1, "test")
@@ -1415,12 +1415,12 @@ class SourceRequestTest(unittest.TestCase):
                 commands = [call.args[0] for call in command.call_args_list]
                 self.assertEqual(commands[0][:len(prefix) + 1], prefix + ["mkdir"])
                 self.assertEqual(commands[3][len(prefix)], "/opt/usnm-quality-feed/venv/bin/python")
-                self.assertEqual(commands[0][:4] == ["pct", "exec", "101", "--"], prep_ct == 101)
+                self.assertEqual(commands[0][:4] == ["pct", "exec", "901", "--"], prep_ct == 901)
 
     def test_registered_source_replays_without_rerunning_selection(self):
         with tempfile.TemporaryDirectory() as folder:
             state = Path(folder)
-            args = types.SimpleNamespace(state=state, prep_ct=102, scan_server="http://scan")
+            args = types.SimpleNamespace(state=state, prep_ct=902, scan_server="http://scan")
             spec = source.specification(DOC, 1, "test")
             page = {"doc_id": DOC, "batch": "xx_test", "batch_version": 1}
             with mock.patch.object(source.urllib.request, "urlopen",
@@ -1449,7 +1449,7 @@ class SourceRequestTest(unittest.TestCase):
                                 {"request_id": source.digest(spec), "spec": spec, "pages": [page],
                                  "pages_sha256": source.digest([page])})
                 args = types.SimpleNamespace(
-                    state=root, outbox=root, campaign="test", prep_ct=102, server_ct=103,
+                    state=root, outbox=root, campaign="test", prep_ct=902, server_ct=903,
                     server_host="server", archive_host="archive", scan_server="http://scan",
                     archives="/archives", alto_export="/cache", min_free_gb=50, max_ready=1000,
                     max_unresolved=2000, max_pending=3, chunk_pages=100, max_archives=4, reserve_mib=64,
@@ -1728,7 +1728,7 @@ class SourceRequestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "requests").mkdir()
-            args = types.SimpleNamespace(state=root, prep_ct=102, server_ct=103,
+            args = types.SimpleNamespace(state=root, prep_ct=902, server_ct=903,
                                          campaign="test", server_host="server", archive_host="archive")
             spec = source.specification(DOC, 1, "test")
             page = {"doc_id": DOC, "batch": "xx_test", "batch_version": 1}
@@ -1768,7 +1768,7 @@ class SourceRequestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "requests").mkdir()
-            args = types.SimpleNamespace(state=root, prep_ct=102, server_ct=103, campaign="test",
+            args = types.SimpleNamespace(state=root, prep_ct=902, server_ct=903, campaign="test",
                                          server_host="server", archive_host="archive")
             spec, page = source.specification(DOC, 1, "test"), frozen_page()
             record = {"request_id": source.digest(spec), "spec": spec, "pages": [page],
@@ -1793,7 +1793,7 @@ class SourceRequestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "requests").mkdir()
-            args = types.SimpleNamespace(state=root, prep_ct=102, server_ct=103, campaign="test",
+            args = types.SimpleNamespace(state=root, prep_ct=902, server_ct=903, campaign="test",
                                          server_host="server", archive_host="archive")
             other = DOC.replace("seq-3", "seq-4")
             spec, page = source.specification("sn1", 10, "test"), frozen_page()
@@ -1828,7 +1828,7 @@ class SourceRequestTest(unittest.TestCase):
             with self.subTest(expected), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 (root / "requests").mkdir()
-                args = types.SimpleNamespace(state=root, prep_ct=102, server_ct=103, campaign="test",
+                args = types.SimpleNamespace(state=root, prep_ct=902, server_ct=903, campaign="test",
                                              server_host="server", archive_host="archive")
                 spec = source.specification("sn1", 10, "test")
                 record = {"request_id": source.digest(spec), "spec": spec, "pages": pages,
@@ -2328,7 +2328,7 @@ class SourceTest(unittest.TestCase):
         for pool_pct, ready, producer_gb in [(90, 0, 100), (50, 1000, 100), (0, 0, 39)]:
             with self.subTest(pool_pct=pool_pct, ready=ready), tempfile.TemporaryDirectory() as folder:
                 a = types.SimpleNamespace(state=Path(folder), campaign="qwen-test",
-                                          server_host="boinc.example", server_ct=103, prep_ct=102,
+                                          server_host="boinc.example", server_ct=903, prep_ct=902,
                                           outbox=Path(folder), min_free_gb=50, max_ready=1000, max_pending=3,
                                           max_unresolved=2000, reserve_mib=64)
                 inv = {"ready": ready, "fresh_pairs": ready // 2, "unresolved_native": ready // 2,
@@ -2348,7 +2348,7 @@ class SourceTest(unittest.TestCase):
                                          (True, 5, ["--prompt-version", "5"]),
                                          (False, 5, ["--prompt-version", "5"])]:
             with self.subTest(full_res=full_res, version=version):
-                a = types.SimpleNamespace(server_host="boinc.example", server_ct=103, full_res=full_res)
+                a = types.SimpleNamespace(server_host="boinc.example", server_ct=903, full_res=full_res)
                 with mock.patch.object(driver, "remote", return_value="{}") as remote:
                     driver.server_inventory(a, version)
                 argv = remote.call_args.args[1]
@@ -2359,7 +2359,7 @@ class SourceTest(unittest.TestCase):
             pass
         with tempfile.TemporaryDirectory() as folder:
             a = types.SimpleNamespace(state=Path(folder), campaign="qwen-full", full_res=True,
-                                      server_host="boinc.example", server_ct=103, prep_ct=102,
+                                      server_host="boinc.example", server_ct=903, prep_ct=902,
                                       outbox=Path(folder), min_free_gb=50, max_ready=1000, max_pending=3,
                                       max_unresolved=2000, reserve_mib=64, chunk_pages=100)
             full_inv = {"ready": 0, "fresh_pairs": 0, "unresolved_native": 0, "documents": [],
@@ -2391,7 +2391,7 @@ class SourceTest(unittest.TestCase):
             with self.subTest(producer_floor=producer_floor, pool_pct=pool_pct, producer_gb=producer_gb), \
                     tempfile.TemporaryDirectory() as folder:
                 a = types.SimpleNamespace(state=Path(folder), campaign="qwen-test",
-                                          server_host="boinc.example", server_ct=103, prep_ct=102,
+                                          server_host="boinc.example", server_ct=903, prep_ct=902,
                                           outbox=Path(folder), min_free_gb=50, min_producer_free_gb=producer_floor,
                                           max_ready=1000, max_pending=3, max_unresolved=2000, reserve_mib=64,
                                           chunk_pages=100)
@@ -2417,7 +2417,7 @@ class SourceTest(unittest.TestCase):
             driver.half_res_pages({"documents": ["a"]})
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder) / "half.txt"
-            a = types.SimpleNamespace(server_host="boinc.example", server_ct=103, prompt_version=5)
+            a = types.SimpleNamespace(server_host="boinc.example", server_ct=903, prompt_version=5)
             with mock.patch.object(driver, "remote", return_value=json.dumps(inv)) as remote, \
                     contextlib.redirect_stdout(io.StringIO()):
                 driver.write_half_res_pages(a, out)
@@ -2430,7 +2430,7 @@ class SourceTest(unittest.TestCase):
         for full_res in (False, True):
             with tempfile.TemporaryDirectory() as folder:
                 a = types.SimpleNamespace(state=Path(folder), campaign="qwen-test",
-                                          server_host="boinc.example", server_ct=103, prep_ct=102,
+                                          server_host="boinc.example", server_ct=903, prep_ct=902,
                                           archive_host="archive.example", archives="/archives",
                                           alto_export="/cache", scan_server="http://scan.example",
                                           outbox=Path(folder), min_free_gb=50, max_ready=1000,
@@ -2621,7 +2621,7 @@ class SourceTest(unittest.TestCase):
         With `quarantine`, the campaign's quarantine is real and kept from selection there.
         `older` and `newer` are more index rows, before and after each page's own."""
         args = types.SimpleNamespace(
-            state=root, outbox=root, campaign="test", prep_ct=102, server_ct=103, server_host="server",
+            state=root, outbox=root, campaign="test", prep_ct=902, server_ct=903, server_host="server",
             archive_host="archive", scan_server="http://scan", archives="/archives", alto_export="/cache",
             min_free_gb=50, max_ready=1000, max_unresolved=2000, max_pending=3, chunk_pages=100, max_archives=max_archives,
             reserve_mib=64, yiddish_budget=budget, german_budget=german_budget, german_pages=german_pages,
@@ -3041,7 +3041,7 @@ class XiaomiCampaignTest(unittest.TestCase):
                     "--archive-host", "a", "--scan-server", "http://scan"]
             argv += [str(pages) if arg == "PAGES" else arg for arg in extra]
             with mock.patch.object(sys, "argv", argv), mock.patch.object(driver, "tick") as tick, \
-                    mock.patch.dict(os.environ, {"CTID": "101"}), contextlib.redirect_stderr(io.StringIO()):
+                    mock.patch.dict(os.environ, {"CTID": "901"}), contextlib.redirect_stderr(io.StringIO()):
                 try:
                     driver.main()
                 except SystemExit:

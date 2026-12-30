@@ -50,14 +50,16 @@ class PrivateAddresses(unittest.TestCase):
 class GuestNumbers(unittest.TestCase):
     def test_a_real_looking_number_fails(self):
         n = str(100 + 23)  # built here, so this file passes the check
-        for text in (f"on CT {n}'s queue", f"CT{n}", f"VM-{n}.", f"LXC {n}", f"pct exec {n} -- ls", f"qm set {n} --name x"):
+        for text in (f"on CT {n}'s queue", f"CT{n}", f"VM-{n}.", f"LXC {n}", f"pct exec {n} -- ls", f"qm set {n} --name x",
+                     f"pct create {n} x", f'["pct", "exec", "{n}"]', f"CTID={n}", f"SERVER_CT='{n}'", f"--ctid {n}",
+                     f"--onprem-ct={n}", f'"--ctid", "{n}"', f'"ct": "{n}"', f"server_ct={n},", f"vmid: {n}"):
             with self.subTest(text=text):
                 result = scan({"docs/a.md": text + "\n"})
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("docs/a.md:1:", result.stdout)
+                self.assertIn("docs/a.md:1\n", result.stdout)
 
     def test_test_numbers_variables_and_other_words_pass(self):
-        text = 'CT 912\npct exec 903 -- ls\npct exec "$CTID" -- ls\nVM 2\nact 123\nCT 1234\nabcCT100\n100 VMs\nCT 100a\n'
+        text = 'CT 912\npct exec 903 -- ls\npct exec "$CTID" -- ls\nVM 2\nact 123\nCT 1234\nabcCT100\n100 VMs\nCT 100a\nCTID=903\n--ctid 9237\ndirect 200\n"ct", 2\n'
         result = scan({"a.txt": text})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -72,6 +74,18 @@ class PrivateNames(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("b.md:2\n", result.stdout)
                 self.assertNotIn(text, result.stdout + result.stderr)
+
+    def test_a_name_beside_another_match_is_not_printed(self):
+        for other in (".".join(("10", "4", "0", "35")), "CT " + str(100 + 23)):
+            with self.subTest(other=other):
+                result = scan({"b.md": f"node-a is {other}\n"}, self.NAMES)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.count("b.md:1\n"), 2)
+                self.assertNotIn("node-a", result.stdout + result.stderr)
+
+    def test_a_short_name_is_checked(self):
+        self.assertEqual(scan({"b.md": "on gw now\n"}, "gw").returncode, 1)
+        self.assertEqual(scan({"b.md": "gww\n"}, "gw x").returncode, 0)
 
     def test_longer_words_and_a_literal_dot_pass(self):
         result = scan({"b.md": "node-ab\nxnode-a\nlabxexample\n"}, self.NAMES)
