@@ -38,7 +38,7 @@
 #                   [--yield-backlog N --yield-journals-under N]
 #                   [--gold-wait-hours N [--gold-wait-pages N] [--gold-wait-journals-under N]]
 #
-# --pages is 1 to 10000; above 5000 it needs --alongside and --wait-mins 120 or more.
+# --pages is 1 to 20000; above 5000 it needs --alongside and --wait-mins 120 or more.
 #
 # --alongside (default off) pauses the controller only while a batch is dispatched. The bridge step
 # was about two thirds of a batch's time (0.6 of 0.9 s a page, 29 Nov 2026), all of it with the
