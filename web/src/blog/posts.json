@@ -4,6 +4,7 @@
       "date": "2026-12-29",
       "description": "Where AI helps in reading 23.8 million old newspaper pages, where it falls short, and how it can still improve the text you search.",
       "headline": "Why we can't \"just use AI\" to read 23 million historic newspaper pages",
+      "imageAlt": "The post's title above a bar chart of how often a blurred block of newsprint came back with three or more real words that were not printed: Tesseract 10.7%, Claude Haiku 5.5 16.9%, Haiku read twice 5.3%, Claude Opus 5.6 28.5%, Claude Sonnet 5.6 47.0%.",
       "slug": "2026-12-29-why-not-just-use-ai",
       "title": "Why we can't \"just use AI\" on old newspapers"
     },

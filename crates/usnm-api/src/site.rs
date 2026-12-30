@@ -394,6 +394,16 @@ fn shell_for(path: &str, query: &str, index: Vec<u8>) -> Vec<u8> {
     };
     head::apply(&mut html, &head);
     head::set_meta(&mut html, "property", "og:url", &canonical);
+    if let Some(post) = blog::for_path(path) {
+        if let Some(alt) = &post.image_alt {
+            let image = format!("https://usnewsmap.com{}", post.image_path());
+            let alt = escape_html(alt);
+            head::set_meta(&mut html, "property", "og:image", &image);
+            head::set_meta(&mut html, "name", "twitter:image", &image);
+            head::set_meta(&mut html, "property", "og:image:alt", &alt);
+            head::set_meta(&mut html, "name", "twitter:image:alt", &alt);
+        }
+    }
     let html = html.replacen(
         r#"<link rel="canonical" href="https://usnewsmap.com/" />"#,
         &format!(r#"<link rel="canonical" href="{canonical}" />"#),
@@ -1754,6 +1764,39 @@ mod tests {
         assert!(privacy
             .contains(r#"<meta property="og:url" content="https://usnewsmap.com/privacy" />"#));
         assert!(!privacy.contains(r#"href="https://usnewsmap.com/" />"#));
+    }
+
+    #[test]
+    fn a_post_with_its_own_preview_image_names_it_in_the_head() {
+        let index = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/index.html"),
+        )
+        .unwrap();
+        let shell = |path: &str| {
+            String::from_utf8(shell_for(path, "", index.clone().into_bytes())).unwrap()
+        };
+        let slug = "2026-12-29-why-not-just-use-ai";
+        let html = shell(&format!("/blog/{slug}"));
+        let image = format!("https://usnewsmap.com/blog-images/{slug}.png");
+        assert!(html.contains(&format!(
+            r#"<meta property="og:image" content="{image}" />"#
+        )));
+        assert!(html.contains(&format!(
+            r#"<meta name="twitter:image" content="{image}" />"#
+        )));
+        assert!(html.contains(r#"<meta property="og:image:alt" content="The post&#39;s title"#));
+        assert!(html.contains(r#"<meta name="twitter:image:alt" content="The post&#39;s title"#));
+        assert!(html.contains(r#"<meta property="og:image:width" content="1200" />"#));
+        assert!(!html.contains("og-image.png") && !html.contains("cross of gold"));
+        // The list, and a post without an image, keep the site's.
+        for path in ["/blog", "/blog/2026-12-13-update"] {
+            let html = shell(path);
+            assert_eq!(
+                html.matches("https://usnewsmap.com/og-image.png").count(),
+                2
+            );
+            assert!(!html.contains("/blog-images/"));
+        }
     }
 
     #[test]

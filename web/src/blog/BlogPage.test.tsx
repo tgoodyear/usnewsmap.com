@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import BlogPage from "./BlogPage";
@@ -5,13 +6,19 @@ import manifest from "./posts.json";
 import { longDate, postForPath, postHeadline, postPath, POSTS } from "./posts";
 
 const texts = import.meta.glob("./posts/*.mdx", { query: "?raw", import: "default", eager: true });
+const images = import.meta.glob("../../public/blog-images/*", { query: "?url", import: "default" });
 
 describe("the blog's posts", () => {
   it("each have a text file, a dated slug and a head within a search result's limits", () => {
     expect(Object.keys(texts).sort()).toEqual(POSTS.map((post) => `./posts/${post.slug}.mdx`).sort());
     for (const post of manifest.posts) {
       // The API reads the same file and refuses any other field (site/blog.rs).
-      expect(Object.keys(post).filter((key) => key !== "headline")).toEqual(["date", "description", "slug", "title"]);
+      expect(Object.keys(post).filter((key) => !["headline", "imageAlt"].includes(key))).toEqual([
+        "date",
+        "description",
+        "slug",
+        "title",
+      ]);
       // Only where the page's heading says more than the title has room for.
       if ("headline" in post) expect([...post.headline!].length).toBeGreaterThan([...post.title].length);
       expect(post.slug).toMatch(/^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*$/);
@@ -24,6 +31,20 @@ describe("the blog's posts", () => {
       expect([...`${post.title} · US News Map`].length).toBeLessThanOrEqual(60);
       expect([...post.description].length).toBeGreaterThanOrEqual(110);
       expect([...post.description].length).toBeLessThanOrEqual(160);
+    }
+  });
+
+  it("have a preview image of the right size exactly where they describe one", () => {
+    const described = POSTS.filter((post) => post.imageAlt?.trim());
+    expect(Object.keys(images).sort()).toEqual(
+      described.map((post) => `../../public/blog-images/${post.slug}.png`).sort(),
+    );
+    expect(POSTS.filter((post) => "imageAlt" in post)).toEqual(described);
+    // The size index.html states, checked here because a new post alone skips the Rust job.
+    for (const post of described) {
+      const png = readFileSync(`public/blog-images/${post.slug}.png`);
+      expect(png.toString("latin1", 0, 8), post.slug).toBe("\x89PNG\r\n\x1a\n");
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)], post.slug).toEqual([1200, 630]);
     }
   });
 
