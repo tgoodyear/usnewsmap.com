@@ -89,7 +89,7 @@ The practical difference is that we can keep the exact Tesseract program and mod
 
 ### Old typefaces and other languages are uneven
 
-Good results in one language or typeface say little about another. On 104 pages from Yiddish books, Qwen3-VL got 30% of the characters wrong, reading lines that had already been cut out. Tesseract's standard Yiddish model got 14% wrong on the same lines and 9% on whole pages. We have no typed-out Yiddish newspapers to test against, so we do not know how any of these readers does on those.
+Good results in one language or typeface say little about another. We tested Qwen3-VL on 104 pages from Yiddish books whose text people had corrected by hand. We gave it one line of print at a time, so it didn't have to find the lines on the page, and it still got about three characters in ten wrong. Tesseract's standard Yiddish model got 14% wrong on the same lines, and 9% when it read whole pages and found the lines itself. We have no typed-out Yiddish newspapers to test against, so we do not know how any of these readers does on those.
 
 <Bars
   title="Characters read wrong in Yiddish books"
@@ -161,6 +161,17 @@ Most of the models we use were made by others, and we run them as they are. We h
 The <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-yidj2-20261105" target="_blank" rel="noreferrer">Yiddish</a> and <a href="https://github.com/tgoodyear/usnewsmap.com/releases/tag/model-tesseract-chr-phoenix-20261109" target="_blank" rel="noreferrer">Cherokee</a> models are free to download. The Yiddish one is for non-commercial use, because of the license on the text it was trained on. We haven't released the German one yet.
 
 We can't use Claude's readings to train these models. <a href="https://www.anthropic.com/legal/aup" target="_blank" rel="noreferrer">Anthropic's usage policy</a> forbids using its models' output to train an AI model without its permission, and we don't have that permission. We use Claude's readings only to test and compare, and our training text comes from other sources.
+
+### What we have done with open models
+
+Besides Tesseract, one open reader is already in our search. NDLOCR-Lite, from Japan's National Diet Library, read 12,382 Japanese pages, and it runs without a graphics card. We have also tested larger open models that need one:
+
+- **We stopped Qwen3-VL from repeating itself.** Sometimes it got stuck and wrote the same words over and over. On 1,060 pieces of German print from 187 newspaper pages, that happened only nine times, but it pushed the errors to 50% of characters. <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#loop-guard" target="_blank" rel="noreferrer">Stopping the model when it starts to repeat</a> brought them down to 11%, against 18% for Tesseract. It didn't settle the question: on 81 other German pages, Tesseract did better, with 6.5% wrong to Qwen3-VL's 12.4%.
+- **We trained Qwen3-VL on old newspapers.** We used 4,032 pieces of European newspapers. Errors on lines from 20 German newspaper pages fell from 12.2% to 8.4%. On German books and London newspapers <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#deployed-path" target="_blank" rel="noreferrer">they hardly changed</a>, so we don't use the trained version.
+- **We looked at why Xiaomi-OCR-0 lost to Tesseract on German pages.** On one of the two German sets, most of the gap came from <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#where-xiaomi-ocr-0-loses-post-hoc" target="_blank" rel="noreferrer">84 tall columns that we had shrunk to fit</a>. At full size it came close to Tesseract. We tried that only after seeing the first results, so it needs a new test.
+- **We dropped the ones that didn't work.** <a href="https://github.com/tgoodyear/usnewsmap.com/blob/main/docs/reports/2026-11-gpu-studies/report.md#study-6-a-fair-surya-retest" target="_blank" rel="noreferrer">Surya</a>, for example, got 23% of characters wrong on 612 pieces of newspaper where Tesseract got 9%.
+
+None of these larger models is used in our search yet. Next we want to test them on many more American newspaper pages.
 
 ## Sharing the work with volunteers
 
