@@ -1,4 +1,4 @@
-// Loads a set made by pack.py: pictures, tasks, then our own readings. Safe to run again.
+// Loads a set made by pack.py: pictures, tasks, then our own readings, then what those are compared with. Safe to run again.
 //   ADMIN_TOKEN=... node load.mjs --base URL --dir DIR [--images DIR] [--readings-from N]
 //   --images: where the pictures are, as <key>.  --readings-from: skip pictures, tasks and the first N readings (to go on after a stop)
 import { readFile } from "node:fs/promises";
@@ -36,3 +36,10 @@ for (const [f, size] of [["tasks", 500], ["readings", 100]]) {
   }
   console.log(f, rows.length, "skipped", skipped);
 }
+let added = 0;
+for (let after = 0, n = 0; after !== null; n++) {
+  const r = await post("/admin/pairs", JSON.stringify({ after }));
+  added += r.added; after = r.next;
+  if (n % 100 === 99) console.log("comparisons", added);
+}
+console.log("comparisons", added);

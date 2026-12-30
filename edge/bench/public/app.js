@@ -5,6 +5,13 @@ const NAMES = new Intl.DisplayNames(["en"], { type: "language" });
 const EXTRA = { nav: "Navajo", nv: "Navajo" };   // some browsers don't know it
 const langName = (l) => { if (EXTRA[l]) return EXTRA[l]; try { return NAMES.of(l); } catch { return l; } };
 const num = (n) => Number(n).toLocaleString("en-US");
+const SAID = {
+  failed: "Signing in with GitHub didn't work. Try again.",
+  cancelled: "You cancelled signing in with GitHub.",
+  slow: "Too many tries. Wait a minute.",
+  new: "Your GitHub account must be at least 30 days old.",
+  stopped: "This account has been stopped.",
+};
 const pct = (v) => (v * 100).toFixed(1) + "%";
 
 async function call(path, init = {}) {
@@ -46,7 +53,7 @@ async function results() {
   if (!r.rows.length) table($("results"), ["No readings yet"], []);
   else table($("results"), ["Place", "Model", "Read", ...readers.map((o) => "Same text as " + o.name), ...placed.map((o) => "Same places as " + o.name), "Settled words right", "Repeat runs agree"], r.rows.map((m) => [
     cell("td", m.ranked ? String(1 + r.rows.filter((o) => o.ranked && o.word.value > m.word.value).length) : "–"),   // equal shares share a place
-    cell("td", m.name, [m.own ? "ours" : m.provider, settingsOf(m.settings)].filter(Boolean).join(", ")),
+    cell("td", m.name, [m.unconfirmed ? "unconfirmed" : "", m.own ? "ours" : m.provider, settingsOf(m.settings)].filter(Boolean).join(", ")),
     cell("td", num(m.tasks), `${pages(m)}${m.own ? "" : `, ${m.accounts} ${m.accounts === 1 ? "person" : "people"}`}${m.refused ? `, ${num(m.refused)} refused` : ""}${m.cut_off ? `, ${num(m.cut_off)} cut off` : ""}`),
     ...readers.map((o) => (o.id === m.id ? cell("td", "–") : figure(m.agreement[o.id], pages))),
     ...placed.map((o) => {
@@ -62,9 +69,11 @@ async function results() {
 
 async function show() {
   $("signin").hidden = !!token; $("app").hidden = !token;
-  if (!token) return;
+  if (!token) { $("github").hidden = !(await call("signin").catch(() => ({}))).github; return; }
   try {
-    const me = await call("me");
+    const me = await call("me"), t = me.trial;
+    $("trial").hidden = me.approved;
+    $("trial").textContent = `Your account isn't confirmed yet, so your results are marked unconfirmed and get no place. Until then you can run ${t.models} models and send ${num(t.readings)} readings; you've sent ${num(t.sent)}.`;
     $("who").textContent = me.name; $("site").textContent = location.origin;
     const at = $("lang").value;
     $("lang").replaceChildren(new Option("All", ""), ...me.langs.map((l) => new Option(`${langName(l.lang)} (${num(l.tasks)})`, l.lang)));
@@ -76,7 +85,7 @@ async function show() {
     fail(e);
   }
 }
-$("signin").addEventListener("submit", async (ev) => {
+$("invite").addEventListener("submit", async (ev) => {
   ev.preventDefault(); fail();
   try {
     token = (await post("signin", Object.fromEntries(new FormData(ev.target)))).token;
@@ -88,4 +97,10 @@ $("token").addEventListener("click", async () => {
   try { token = (await post("token")).token; localStorage.setItem(KEY, token); $("shown").textContent = token; $("shown").hidden = false; } catch (e) { fail(e); } finally { $("token").disabled = false; }
 });
 $("lang").addEventListener("change", () => { fail(); results().catch(fail); });
+const back = new URLSearchParams(location.search).get("github");
+if (back) {
+  history.replaceState(null, "", "/");
+  if (back === "ok") try { token = (await post("github/token")).token; localStorage.setItem(KEY, token); } catch (e) { fail(e); }
+  else fail(new Error(SAID[back] ?? SAID.failed));
+}
 show();

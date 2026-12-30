@@ -1263,7 +1263,10 @@ HELD_PAGES_PER_PART = 50000
 # about what the hosts returned in that time, so the queue stayed empty. A larger refill spreads
 # the fixed part over more pages. Such a tick can run past tick_trend's median and
 # controller_tick's hour; an empty queue is worse.
-MAX_TICK_PAGES = 6000
+# 10000 (29 Dec 2026): a refill turn of 6,000 pages took 15 minutes, and the next began 7 to 13 minutes
+# later: a pause, then an inventory and a read of 300,000 journals beside the other steps. 10,000 is
+# 20 slices of 500 pages, the most that one hold takes.
+MAX_TICK_PAGES = 10000
 # The journal soft cap sits 1000 journals under the default MAX_JOBS, which holds one refill of
 # this many pages. A larger refill needs the margin its own marks leave (main()).
 MARGIN_TICK_PAGES = 1000

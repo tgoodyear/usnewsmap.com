@@ -5,8 +5,8 @@ Donate your PC's spare time to historical-newspaper OCR at
 official BOINC client if needed, and walks you through joining. Nothing else to
 install: no WSL, Docker, Podman or CUDA toolkit.
 
-**Availability:** this is a limited pilot. Work goes out in small batches, so a
-joined PC can sit idle for a while. That is normal.
+**Availability:** anyone can join. Work sometimes runs short, so a joined PC can
+sit idle for a while. That is normal.
 
 ## 1. What you need
 

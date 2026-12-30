@@ -5,8 +5,8 @@ Donate your computer's spare time to historical-newspaper OCR at
 join the project in BOINC Manager, and set limits. Nothing else to install for
 the native apps: no Docker, Podman or CUDA toolkit.
 
-**Availability:** this is a limited pilot. Work goes out in small batches, so a
-joined computer can sit idle for a while. That is normal. Linux GPU work has
+**Availability:** anyone can join. Work sometimes runs short, so a joined computer can
+sit idle for a while. That is normal. Linux GPU work has
 not yet been verified end to end on a volunteer host; ask the project before
 setting up a whole cluster for it.
 
@@ -99,6 +99,13 @@ a command.
 
 - **Pause:** Manager's **Activity** menu, or the project's **Suspend** button
   (`boinccmd --project https://boinc.usnewsmap.com/ suspend`).
+  With the packaged BOINC service, a container task keeps using the CPU after
+  that. This affects `usnm_ocr` 1.13 or older, and every current version of
+  `usnm_assess`, `usnm_gold` and `usnm_surya`
+  ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)). To get the
+  computer back at once, stop the service: `sudo systemctl stop boinc-client`.
+  This can take 90 seconds. The tasks carry on from their checkpoints after
+  `sudo systemctl start boinc-client`.
 - **Stop taking work:** select the project and click **No new tasks**
   (`... nomorework`); running tasks finish and report.
 - **Leave:** select the project and click **Remove** (`... detach`). Delete

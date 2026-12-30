@@ -6,8 +6,8 @@ project in BOINC Manager, and run one helper script that checks the Mac and
 sets sensible limits. Nothing else to install: no Docker, Podman or virtual
 machine.
 
-**Availability:** this is a limited pilot. Work goes out in small batches, so a
-joined Mac can sit idle for a while. That is normal.
+**Availability:** anyone can join. Work sometimes runs short, so a joined Mac can
+sit idle for a while. That is normal.
 
 ## 1. What you need
 

@@ -1,6 +1,7 @@
-// Walks the whole site against a running local Worker: invites, sign-in, run.py with a stand-in model, scores and refusals.
-//   node dev/flow.mjs --base http://127.0.0.1:PORT   (ADMIN_TOKEN in the environment)
+// Walks the whole site against a running local Worker: invites, sign-in with a stand-in GitHub, run.py with a stand-in model, scores and refusals.
+//   node dev/flow.mjs --base http://127.0.0.1:PORT   (ADMIN_TOKEN and GITHUB_PORT in the environment)
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 const arg = (n) => process.argv[process.argv.indexOf("--" + n) + 1];
@@ -8,6 +9,11 @@ const BASE = arg("base"), PY = process.env.PYTHON ?? "python3", ADMIN = process.
 const call = async (path, body, token, raw) => {
   const r = await fetch(BASE + path, { method: body === undefined ? "GET" : "POST", headers: token ? { authorization: "Bearer " + token } : {}, body: raw ? body : body === undefined ? undefined : JSON.stringify(body) });
   return { status: r.status, body: await r.json().catch(() => null) };
+};
+const settle = async () => {   // as admin.sh does after approve and disable, and load.mjs after our readings
+  let added = 0, steps = 0;
+  for (let after = 0; after !== null; steps++) { const { status, body } = await call("/admin/pairs", { after }, ADMIN); assert.equal(status, 200); added += body.added; after = body.next; }
+  return { added, steps };
 };
 const jl = (rows) => rows.map((r) => JSON.stringify(r)).join("\n");
 const IMG = "0".repeat(32) + ".jpg";
@@ -75,6 +81,7 @@ assert.equal((await call("/admin/accounts", {}, "")).status, 401);
 // one of our readers that arrives late is compared with everything already there
 assert.ok((await call("/admin/accounts", {}, ADMIN)).body.accounts.every((a) => a.id && !("token_hash" in a)));
 await call("/admin/readings", jl(tasks.map((t) => ({ reader: qwen, task: t.id, text: "the white horse here" }))), ADMIN, true);
+await settle(); assert.equal((await settle()).added, 0);
 const batch = JSON.stringify((await call("/api/batch?size=5&model=" + (await call("/api/models", { name: "other", provider: "y", settings: {}, terms: true }, ann)).body.model, undefined, ann)).body.items);
 assert.ok(batch.length > 100 && !/house|"page"|word|"p0"|lang/.test(batch), "a batch says nothing about the page or the answer");
 
@@ -102,6 +109,95 @@ assert.equal((await run(ben, "--count", "50", "--boxes")).code, 0);
 const boxes = (await call("/api/results", undefined, ben)).body.rows.find((r) => r.placed === N && !r.own);
 near(boxes.position[by.Tesseract].lines.value, 2 / 3); near(boxes.agreement[by.Tesseract].value, 20 / 28);
 assert.equal(boxes.position[by.Tesseract].words, null); assert.equal(boxes.position[by.Qwen].lines, null);
+
+// Signing in with GitHub. Codes name the person; the stand-in checks the app's secret and the PKCE pair.
+const month = 31 * 864e5, people = { cat: { id: 7, login: "cat-gh", created_at: "2015-01-01T00:00:00Z" }, kid: { id: 8, login: "kid", created_at: new Date(Date.now() - month + 2 * 864e5).toISOString() } };
+let pkce = "", bad = false;
+const hub = createServer((q, s) => {
+  let b = ""; q.on("data", (c) => (b += c)).on("end", () => {
+    if (q.url === "/user") { assert.ok(q.headers["user-agent"]); return bad ? s.writeHead(502).end("oops") : s.end(JSON.stringify(people[q.headers.authorization.slice(10)])); }
+    const { client_id, client_secret, code, code_verifier } = JSON.parse(b);
+    const ok = client_id === "app" && client_secret === "app-secret" && people[code] && createHash("sha256").update(code_verifier).digest("base64url") === pkce;
+    s.end(JSON.stringify(ok ? { access_token: "gh-" + code } : { error: "bad_verification_code" }));
+  });
+}).listen(Number(process.env.GITHUB_PORT));
+let visit = 0;   // each from its own address, or the sign-in limit would stop the test
+const go = (path, cookies = "") => fetch(BASE + path, { redirect: "manual", headers: { cookie: cookies, "cf-connecting-ip": "192.0.2." + ++visit } });
+const jar = (r, name) => r.headers.getSetCookie().find((c) => c.startsWith(`__Host-${name}=`)) ?? "";
+const github = async (code, change = {}) => {
+  const start = await go("/api/github"), to = new URL(start.headers.get("location")), set = jar(start, "github");
+  assert.match(set, /; Secure; HttpOnly; SameSite=Lax$/);
+  assert.equal(to.searchParams.get("scope"), null); assert.match(to.searchParams.get("redirect_uri"), /\/api\/github\/callback$/);
+  pkce = to.searchParams.get("code_challenge");
+  const r = await go(`/api/github/callback?${change.query ?? "code=" + code}&state=${change.state ?? to.searchParams.get("state")}`, change.cookie ?? set.split(";")[0]);
+  assert.equal(r.status, 302);
+  const why = new URL(r.headers.get("location"), BASE), token = jar(r, "token").split(";")[0];
+  assert.deepEqual([...why.searchParams.keys()], ["github"], "nothing private in the address");
+  return { why: why.searchParams.get("github"), token };
+};
+const signedIn = async (code) => {
+  const { why, token } = await github(code);
+  assert.equal(why, "ok");
+  const r = await fetch(BASE + "/api/github/token", { method: "POST", headers: { cookie: token } });
+  assert.match(jar(r, "token"), /^__Host-token=; .*Max-Age=0/);
+  return (await r.json()).token;
+};
+assert.equal((await call("/api/signin")).body.github, true);
+const lured = await fetch(BASE + "/api/github", { redirect: "manual", headers: { "sec-fetch-site": "cross-site" } });
+assert.equal(lured.headers.get("location"), "/", "another site's link doesn't start a sign-in"); assert.equal(lured.headers.get("set-cookie"), null);
+assert.equal((await github("cat", { state: "0".repeat(64) })).why, "failed");
+assert.equal((await github("cat", { cookie: "" })).why, "failed");
+assert.equal((await github("nobody")).why, "failed");
+assert.equal((await github("", { query: "error=access_denied" })).why, "cancelled");
+assert.equal((await github("kid")).why, "new");
+bad = true; assert.equal((await github("cat")).why, "failed"); bad = false;
+assert.equal((await call("/api/github/token", {})).status, 401);
+const first = await signedIn("cat"), cat = await signedIn("cat");
+assert.equal((await call("/api/me", undefined, first)).status, 401, "signing in again replaces the token");
+const accounts = async () => (await call("/admin/accounts", {}, ADMIN)).body.accounts;
+const mine = (await accounts()).filter((x) => x.github === 7);
+assert.equal(mine.length, 1); assert.equal(mine[0].approved, 0); assert.equal(mine[0].name, "cat-gh");
+assert.equal((await call("/api/me", undefined, cat)).body.approved, false);
+
+// What an unconfirmed account sends is counted apart and changes nothing for the others.
+const table = async (token) => (await call("/api/results", undefined, token)).body.rows;
+const annNow = (await call("/api/signin", { invite: (await call("/admin/invites", { account: (await accounts())[0].id }, ADMIN)).body.invite, name: "Ann" })).body.token;
+const before = (await table(annNow)).find((r) => r.id === model);
+answer = "nothing like it";
+assert.equal((await run(cat, "--count", "50")).code, 0);
+assert.deepEqual((await table(annNow)).find((r) => r.id === model), before);
+const apart = (await table(cat)).find((r) => r.id === model + "~");
+assert.equal(apart.unconfirmed, true); assert.equal(apart.ranked, false); assert.equal(apart.accounts, 1); assert.equal(apart.tasks, N); assert.equal(apart.repeat, null, "unconfirmed runs aren't compared with other people's");
+assert.ok(!(await table(annNow)).some((r) => r.unconfirmed), "a short unconfirmed run is listed only for the person who sent it");
+const more = [];
+for (const name of ["one", "two", "three"]) more.push(await call("/api/models", { name, provider: "y", terms: true }, cat));
+assert.deepEqual(more.map((r) => r.status), [200, 200, 403]);
+assert.equal((await call("/api/models", { name: "one", provider: "y", terms: true }, cat)).status, 200, "a model it already runs is no new one");
+const sends = [];
+const left = async () => (await call("/api/batch?size=20&model=" + more[0].body.model, undefined, cat)).body.items.length;
+assert.equal(await left(), 2, "a batch is no longer than the allowance");
+const sendX = async (task) => (await call("/api/readings", { model: more[0].body.model, task, text: "x" }, cat)).status;
+for (const task of ["t0", "t0", "t1"]) {
+  if (sends.length === 2) assert.equal(await left(), 1, "sending a reading again uses up nothing");
+  sends.push(await sendX(task));
+}
+assert.deepEqual(sends, [200, 200, 200]);
+assert.equal((await call("/api/me", undefined, cat)).body.trial.sent, 26);
+// what was handed out before the allowance ran out (2 pictures for each of 3 models) is still taken; copies of the last one all count as sent
+for (const task of ["t2", "t3", "t4", "t5", "t6"]) assert.equal(await sendX(task), 200);
+assert.deepEqual(await Promise.all(["t7", "t7", "t7", "t7"].map(sendX)), [200, 200, 200, 200]);
+assert.equal(await sendX("t8"), 403); assert.equal(await sendX("t1"), 200);
+assert.equal((await call("/api/batch?model=" + more[1].body.model, undefined, cat)).status, 403);
+assert.equal((await call("/admin/approve", { account: "a_none" }, ADMIN)).status, 404);
+assert.equal((await call("/admin/approve", { account: mine[0].id }, ADMIN)).status, 200);
+assert.equal((await call("/api/batch?model=" + more[1].body.model, undefined, cat)).status, 200);
+await settle();
+const joined = (await table(annNow)).find((r) => r.id === model);
+assert.equal(joined.accounts, 3); assert.ok(joined.repeat.value < before.repeat.value);
+await call("/admin/disable", { account: mine[0].id }, ADMIN);
+assert.equal((await github("cat")).why, "stopped");
+assert.deepEqual((await table(annNow)).find((r) => r.id === model), before);
+
 answer = "x".repeat(7998) + "😀y";   // 8,001 units: cut without splitting the last sign
 assert.equal((await run(ben, "--count", "1", "--extra", '{"seed":1}')).code, 0);
 assert.equal((await call("/api/results", undefined, ben)).body.rows.find((r) => r.settings.includes("seed")).cut_off, 1);
@@ -120,12 +216,71 @@ answer = JSON.stringify(Array.from({ length: 200 }, () => ({ text: "a", box: [0,
 assert.equal((await run(ben, "--count", "1", "--boxes", "--extra", '{"seed":4}')).code, 0);
 const heap = (await call("/api/results", undefined, ben)).body.rows.find((r) => r.settings.includes('"seed":4'));
 assert.equal(heap.placed, 1); assert.equal(heap.refused, 0);
-assert.equal((await call("/api/results?lang=xx", undefined, ann2)).status, 400);
+assert.equal((await call("/api/results?lang=xx", undefined, ben)).status, 400);
 // a stopped account can't send, and its readings leave every figure
-const { accounts } = (await call("/admin/accounts", {}, ADMIN)).body, id = accounts.find((a) => a.name === "Ben").id;
+const { id } = (await accounts()).find((a) => a.name === "Ben");
 for (const x of ["own", "nobody"]) assert.equal((await call("/admin/disable", { account: x }, ADMIN)).status, 404, "our own readings can't be taken out this way");
-assert.equal((await call("/api/results", undefined, ann2)).body.rows.find((r) => r.name === "Tesseract").tasks, N);
+assert.equal((await call("/api/results", undefined, ben)).body.rows.find((r) => r.name === "Tesseract").tasks, N);
 assert.equal((await call("/admin/disable", { account: id }, ADMIN)).status, 200);
 assert.equal((await call("/api/readings", { model, task: "t1", text: "x" }, ben)).status, 401);
-fake.close();
+
+// More unconfirmed accounts than a reading is compared with run one model. Three of the last are approved and still get compared.
+const crowd = [], shared = { name: "crowded", provider: "y", terms: true };
+for (let i = 0; i < 35; i++) {
+  people["c" + i] = { id: 100 + i, login: "c" + i, created_at: "2015-01-01T00:00:00Z" };
+  crowd.push(await signedIn("c" + i));
+}
+const many = (await call("/api/models", shared, crowd[0])).body.model;
+const has = async (token, id) => (await table(token)).find((r) => r.id === id);
+await call("/api/readings", { model: many, task: "t1", text: "the white house here" }, crowd[0]);
+assert.equal((await has(crowd[0], many + "~")).tasks, 1); assert.ok(!("only" in (await has(crowd[0], many + "~"))));
+await call("/api/models", shared, crowd[1]);
+assert.equal(await has(crowd[1], many + "~"), undefined, "naming someone else's model doesn't show what they sent");
+for (const token of crowd.slice(1)) {
+  await call("/api/models", shared, token);
+  assert.equal((await call("/api/readings", { model: many, task: "t1", text: "the white house here" }, token)).status, 200);
+}
+assert.equal(await has(crowd[0], many + "~"), undefined, "nor does running it too");
+for (const x of (await accounts()).filter((x) => x.github >= 132)) assert.equal((await call("/admin/approve", { account: x.id }, ADMIN)).status, 200);
+assert.equal((await has(crowd[34], many)).accounts, 3); assert.equal((await has(crowd[34], many)).repeat, null);
+assert.deepEqual((await call("/admin/pairs", {}, ADMIN)).body, { added: 3, next: null });
+assert.equal((await has(crowd[34], many)).repeat.pages, 1);
+assert.deepEqual((await call("/admin/pairs", {}, ADMIN)).body, { added: 0, next: null });
+// the limit on models holds for requests at the same time
+const burst = await Promise.all([1, 2, 3, 4, 5, 6].map((i) => call("/api/models", { name: "b" + i, provider: "y", terms: true }, crowd[0])));
+assert.deepEqual(burst.map((r) => r.status).sort(), [200, 200, 403, 403, 403, 403]);
+// a full page of boxes passes from an unconfirmed account; boxes stuffed with text don't
+const line = (text, i) => [text, 0.123456789012345, i / 1001, 0.923456789012345, (i + 1) / 1001], full = Array.from({ length: 1000 }, (_, i) => line("ab\"cdef", i));
+const boxed = (task, items) => call("/api/readings", { model: many, task, text: items.map((x) => x[0]).join("\n").slice(0, 8000), boxes: { unit: "line", source: "native", items } }, crowd[0]);
+assert.ok(JSON.stringify(full).length > 65536);
+assert.equal((await boxed("t2", full)).status, 200);
+assert.equal((await boxed("t3", Array.from({ length: 200 }, (_, i) => line("y".repeat(500), i)))).status, 422);
+// long texts are compared a few at a time
+const big = (await call("/api/models", { name: "long", provider: "y", terms: true }, crowd[1])).body.model;
+for (const i of [1, 2, 3]) {
+  await call("/api/models", { name: "long", provider: "y", terms: true }, crowd[i]);
+  for (const task of ["t1", "t2"]) assert.equal((await call("/api/readings", { model: big, task, text: "abc"[i - 1].repeat(8000) }, crowd[i])).status, 200);
+}
+for (const x of (await accounts()).filter((x) => [101, 102, 103].includes(x.github))) await call("/admin/approve", { account: x.id }, ADMIN);
+// one of our readers arrives late with a long text: one reading alone then needs more than one step
+const late = { name: "Late", provider: "ours", settings: {} };
+assert.equal((await call("/admin/readings", jl([{ reader: late, task: "t1", text: "d".repeat(8000) }]), ADMIN, true)).body.skipped, 0);
+const places = [];
+for (let after = 0; after !== null; ) { const { status, body } = await call("/admin/pairs", { after }, ADMIN); assert.equal(status, 200); places.push(after = body.next); }
+assert.ok(places.length > 3, `${places}`);
+const long = await has(crowd[1], big), lateId = (await call("/api/results", undefined, crowd[1])).body.readers.find((r) => r.name === "Late").id;
+assert.equal(long.repeat.pages, 2); assert.equal(long.agreement[lateId].pages, 1); assert.equal((await has(crowd[34], many)).agreement[lateId].pages, 1);
+assert.equal((await settle()).added, 0);
+// with ten readers of ours on a picture, people's runs of one model are still compared with each other
+const tens = Array.from({ length: 10 }, (_, i) => ({ reader: { name: "Ten " + i, provider: "ours", settings: {} }, task: "t9", text: "the white house here" }));
+assert.equal((await call("/admin/readings", jl(tens), ADMIN, true)).body.skipped, 0);
+await settle();
+const ten = (await call("/api/models", { name: "after ten", provider: "y", terms: true }, crowd[32])).body.model;
+for (const i of [32, 33, 34]) {
+  await call("/api/models", { name: "after ten", provider: "y", terms: true }, crowd[i]);
+  assert.equal((await call("/api/readings", { model: ten, task: "t9", text: "the white house here" }, crowd[i])).status, 200);
+}
+assert.equal((await has(crowd[32], ten)).repeat.pages, 1);
+assert.equal((await settle()).added, 0);
+hub.close(); fake.close();
 console.log("flow ok");
