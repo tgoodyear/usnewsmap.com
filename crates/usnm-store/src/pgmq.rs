@@ -481,6 +481,17 @@ impl Queue for PgmqQueue {
         Ok(u64::try_from(row.get::<_, i64>(0)).unwrap_or(0))
     }
 
+    async fn visible_count(&self, queue: &str) -> anyhow::Result<Option<u64>> {
+        let name = pg_name(queue)?;
+        let client = self.client().await?;
+        let sql = format!("SELECT count(*) FROM pgmq.q_{name} WHERE vt <= clock_timestamp()");
+        let row = client
+            .query_one(&sql, &[])
+            .await
+            .with_context(|| format!("counting the visible messages of {name}"))?;
+        Ok(Some(u64::try_from(row.get::<_, i64>(0)).unwrap_or(0)))
+    }
+
     async fn peek(&self, queue: &str, n: u32) -> anyhow::Result<Vec<String>> {
         ensure!((1..=32).contains(&n), "peek takes 1 to 32 messages");
         let name = pg_name(queue)?;
@@ -668,6 +679,7 @@ mod tests {
         );
         q.send("ocr-deadletter", &text).await.unwrap();
         assert!(q.peek("ocr-deadletter", 32).await.unwrap().contains(&text));
+        assert!(q.visible_count("ocr-deadletter").await.unwrap() >= Some(1));
         let mut got = None;
         while let Some(m) = q
             .receive("ocr-deadletter", Duration::from_secs(30))
@@ -755,6 +767,9 @@ mod tests {
         for text in &texts {
             q.send("ocr-deadletter", text).await.unwrap();
         }
+        let sent = q.visible_count("ocr-deadletter").await.unwrap().unwrap();
+        let total = q.approximate_count("ocr-deadletter").await.unwrap();
+        assert!(sent >= 5);
         let mut got = Vec::new();
         let mut first = true;
         loop {
@@ -775,6 +790,10 @@ mod tests {
             got.iter().map(|m| m.text.clone()).collect::<Vec<_>>(),
             texts
         );
+        // Received messages are no longer visible, and are still in the queue.
+        let hidden = q.visible_count("ocr-deadletter").await.unwrap().unwrap();
+        assert!(hidden + 5 <= sent, "{hidden} visible of {sent}");
+        assert_eq!(q.approximate_count("ocr-deadletter").await.unwrap(), total);
         // Each is hidden for the time asked for, longer than the read itself hides it, under the
         // receipt it came with.
         let client = q.client().await.unwrap();
@@ -796,7 +815,10 @@ mod tests {
             q.delete(m).await.unwrap();
         }
         // One that was not is visible again, and its receipt is spent.
+        let before = q.visible_count("ocr-deadletter").await.unwrap().unwrap();
         q.put_back("ocr_deadletter", &got[..1]).await.unwrap();
+        let after = q.visible_count("ocr-deadletter").await.unwrap().unwrap();
+        assert!(after > before, "{after} visible, {before} before");
         let lost = q.delete(&got[0]).await.unwrap_err();
         assert!(lost.downcast_ref::<LeaseLost>().is_some());
         let again = q

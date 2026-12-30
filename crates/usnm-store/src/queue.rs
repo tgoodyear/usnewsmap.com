@@ -83,6 +83,12 @@ pub trait Queue: Send + Sync + std::fmt::Debug {
     /// About how many messages `queue` holds, hidden ones included (Get
     /// Queue Metadata's `x-ms-approximate-messages-count`).
     async fn approximate_count(&self, queue: &str) -> anyhow::Result<u64>;
+    /// How many messages of `queue` a receiver could take now, hidden ones left out. `None`:
+    /// this queue can't tell them apart.
+    async fn visible_count(&self, queue: &str) -> anyhow::Result<Option<u64>> {
+        let _ = queue;
+        Ok(None)
+    }
     /// The texts of up to `n` (1 to 32) visible messages at the front of
     /// `queue`, without taking or hiding them (Peek Messages).
     async fn peek(&self, queue: &str, n: u32) -> anyhow::Result<Vec<String>> {
