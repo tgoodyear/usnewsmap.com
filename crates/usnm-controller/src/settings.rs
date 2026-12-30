@@ -1,7 +1,7 @@
 //! A plan's limits, from the files the Python tick reads: its configuration (JSON), its flags and
 //! its state. The worker refuses a plan with a setting it does not follow.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{bail, ensure, Context};
@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// Kept out of the plan's digest, as the tick has it (`UNALLOCATED`).
-const UNALLOCATED: [&str; 12] = [
+const UNALLOCATED: [&str; 13] = [
     "gold_onboarding",
     "native_hosts",
     "native_spot_check",
@@ -23,6 +23,7 @@ const UNALLOCATED: [&str; 12] = [
     "reread_list",
     "reread_pages",
     "unit_pages_now",
+    "earlier_workers",
 ];
 /// Settings for work only the tick knows how to refill.
 const TICK_ONLY: [&str; 5] = [
@@ -80,11 +81,27 @@ pub struct Controller {
     #[serde(default)]
     unit_pages_now: BTreeMap<String, usize>,
     pub bundle_app_version: Option<i64>,
+    /// The workers that the plan has had, the one it began with first.
+    #[serde(default, deserialize_with = "present")]
+    earlier_workers: Option<Vec<Worker>>,
     pub claim_queues: Vec<String>,
     pub lease_hours: i64,
     claim_languages: Option<Vec<String>>,
     server_status_url: Option<String>,
     gold_onboarding: Option<Vec<GoldScope>>,
+}
+
+/// A list that is there, an empty one too. A null is refused, as the scheduler refuses it.
+fn present<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Vec<Worker>>, D::Error> {
+    Vec::deserialize(from).map(Some)
+}
+
+/// An engine image and the version of the app that carries it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Worker {
+    image: String,
+    bundle_app_version: i64,
 }
 
 /// One scope of the gold onboarding, which stays the tick's.
@@ -313,6 +330,9 @@ fn digest(config: &Value) -> anyhow::Result<String> {
         .as_object()
         .context("the configuration is not an object")?
         .clone();
+    // A plan that changed its worker keeps the digest it began with.
+    let began = config["earlier_workers"].get(0).and_then(Value::as_object);
+    allocation.extend(began.cloned().unwrap_or_default());
     allocation.retain(|key, _| !UNALLOCATED.contains(&key.as_str()));
     // A queue plan's pages come from its claims.
     allocation.insert("pages".into(), Value::Array(vec![]));
@@ -331,6 +351,15 @@ fn word(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+}
+
+fn image_digest(text: &str) -> bool {
+    text.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// `scan_in_place`, by the scheduler's rules: the host's `kept-scans` file has room for eight.
@@ -362,6 +391,24 @@ impl Controller {
         let hash = Sha256::digest(self.scan_in_place.join("\n"));
         let hash: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
         Some(format!("in-place:{hash}"))
+    }
+
+    fn earlier(&self) -> &[Worker] {
+        self.earlier_workers.as_deref().unwrap_or_default()
+    }
+
+    /// Whether a job of the plan may have this image: its worker's, or an earlier one's.
+    pub fn has_image(&self, image: Option<&str>) -> bool {
+        image.is_some_and(|i| i == self.image || self.earlier().iter().any(|w| w.image == i))
+    }
+
+    /// The version that a job of this image is pinned to: the one its worker came with.
+    pub fn pin(&self, image: Option<&str>) -> Option<i64> {
+        let worker = self
+            .earlier()
+            .iter()
+            .find(|w| image != Some(&self.image) && image == Some(&w.image));
+        worker.map_or(self.bundle_app_version, |w| Some(w.bundle_app_version))
     }
 
     /// Whether the plan makes units of more than one page, all pinned to `bundle_app_version`.
@@ -465,6 +512,29 @@ impl Settings {
                 && (largest == 1 || c.bundle_app_version.is_some()),
             "pages per unit are 1 to 32, with bundle_app_version above 1"
         );
+        if let Some(workers) = &c.earlier_workers {
+            // The scheduler's rules: only bundles are pinned, and a version carries one image.
+            let mut pins = BTreeMap::new();
+            let once = workers
+                .iter()
+                .all(|w| pins.insert(&w.image, w.bundle_app_version).is_none());
+            let now = c.bundle_app_version.unwrap_or_default();
+            let same = pins.insert(&c.image, now).is_none_or(|pin| pin == now);
+            let versions: BTreeSet<i64> = pins.values().copied().collect();
+            ensure!(
+                !workers.is_empty()
+                    && pins.len() <= 8
+                    && c.sends_bundles()
+                    && once
+                    && same
+                    && versions.len() == pins.len()
+                    && pins.iter().all(|(image, pin)| {
+                        image_digest(image) && (1..=999_999_999).contains(pin)
+                    }),
+                "earlier_workers and the present worker are at most 8 images of a plan that sends \
+                 bundles, each once and with its own bundle_app_version"
+            );
+        }
         ensure!(
             !c.column_cut || c.column_cut_app_version.is_some(),
             "column_cut needs column_cut_app_version"
@@ -1016,6 +1086,78 @@ pub(crate) mod tests {
                 "{needed}"
             );
         }
+    }
+
+    /// A plan that changes its worker, forward or back, stays the plan it was.
+    #[test]
+    fn a_changed_worker_keeps_the_plans_digest() {
+        let before = main_config();
+        let old = serde_json::json!({"image": before["image"], "bundle_app_version": 106});
+        let new = serde_json::json!({
+            "image": format!("sha256:{}", "c".repeat(64)), "bundle_app_version": 114,
+        });
+        let with = |now: &Value, earlier: Value| {
+            let mut config = before.clone();
+            config["image"] = now["image"].clone();
+            config["bundle_app_version"] = now["bundle_app_version"].clone();
+            config["earlier_workers"] = earlier;
+            config
+        };
+        let forward = with(&new, serde_json::json!([old]));
+        let back = with(&old, serde_json::json!([old, new]));
+        for config in [&forward, &back] {
+            assert_eq!(digest(config).unwrap(), digest(&before).unwrap());
+            assert_eq!(ticks_digest(config), ticks_digest(&before));
+            assert_eq!(digest(config).unwrap(), ticks_digest(config));
+        }
+        let read = |config: &Value| {
+            Settings::parse("plan-main", "usnm_ocr", &config.to_string(), MAIN_FLAGS)
+        };
+        let c = read(&forward).unwrap().controller;
+        for (worker, pin) in [(&old, 106), (&new, 114)] {
+            let image = worker["image"].as_str();
+            assert!(c.has_image(image));
+            assert_eq!(c.pin(image), Some(pin));
+        }
+        assert!(!c.has_image(Some("sha256:other")) && !c.has_image(None));
+        assert_eq!(
+            read(&back).unwrap().controller.pin(new["image"].as_str()),
+            Some(114)
+        );
+        let mut other_pin = new.clone();
+        other_pin["bundle_app_version"] = serde_json::json!(113);
+        for earlier in [
+            serde_json::json!([old, old]),
+            serde_json::json!([other_pin]),
+            serde_json::json!([{"image": old["image"]}]),
+            serde_json::json!([{"image": old["image"], "bundle_app_version": 0}]),
+            serde_json::json!([{"image": old["image"], "bundle_app_version": 1_000_000_000}]),
+            serde_json::json!([{"image": old["image"], "bundle_app_version": 114}]),
+            serde_json::json!([{"image": "x", "bundle_app_version": 106}]),
+            serde_json::json!([]),
+            Value::Null,
+        ] {
+            assert!(read(&with(&new, earlier.clone())).is_err(), "{earlier}");
+        }
+        // Eight workers with the present one, so that the list for going back holds them all.
+        let many = |n: i64| -> Value {
+            (1..=n)
+                .map(|n| serde_json::json!({"image": format!("sha256:{n:064x}"), "bundle_app_version": n}))
+                .collect()
+        };
+        assert!(read(&with(&new, many(7))).is_ok());
+        assert!(read(&with(&new, many(8))).is_err());
+        // The digest doesn't cover the present worker, so it is looked at too.
+        for (image, pin) in [("x", 114), (new["image"].as_str().unwrap(), 0)] {
+            let now = serde_json::json!({"image": image, "bundle_app_version": pin});
+            assert!(
+                read(&with(&now, serde_json::json!([old]))).is_err(),
+                "{now}"
+            );
+        }
+        let mut alone = forward.clone();
+        alone["pages_per_unit"] = serde_json::json!({"ocr-bulk": 1});
+        assert!(read(&alone).is_err());
     }
 
     #[test]

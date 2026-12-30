@@ -700,8 +700,7 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Submits the units of one step. The jobs that the host's checks refused are returned: they
     /// have no workunit, and may be submitted again.
-    pub async fn submit(&self, units: &[&[String]]) -> anyhow::Result<NotSent> {
-        let pin = self.settings.controller.bundle_app_version;
+    pub async fn submit(&self, pin: Option<i64>, units: &[&[String]]) -> anyhow::Result<NotSent> {
         let vars = if units.iter().any(|unit| unit.len() > 1) {
             let pin = pin.context("no bundle_app_version")?;
             vec![
@@ -716,7 +715,7 @@ impl<'a, R: Runner> Host<'a, R> {
                 ("BUNDLE_APP_VERSION", pin.to_string()),
             ]
         } else {
-            self.alone(&units.concat())
+            self.alone(pin, &units.concat())
         };
         let said = self.step("bridge", "submit-remote", &vars).await?;
         Ok(NotSent::parse(&said))
@@ -724,8 +723,12 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Submits each of these jobs alone, and has the host settle those as failed that its checks
     /// refuse again for a lasting reason. None when the host can't yet: then nothing ran.
-    pub async fn submit_or_give_up(&self, jobs: &[String]) -> anyhow::Result<Option<NotSent>> {
-        let mut vars = self.alone(jobs);
+    pub async fn submit_or_give_up(
+        &self,
+        pin: Option<i64>,
+        jobs: &[String],
+    ) -> anyhow::Result<Option<NotSent>> {
+        let mut vars = self.alone(pin, jobs);
         vars.push(("GIVE_UP_REFUSED", "1".into()));
         match self.step("bridge", "submit-remote", &vars).await {
             Ok(said) => Ok(Some(NotSent::parse(&said))),
@@ -735,10 +738,10 @@ impl<'a, R: Runner> Host<'a, R> {
     }
 
     /// Pages alone of a plan that sends bundles are pinned to the bundles' version too.
-    fn alone(&self, jobs: &[String]) -> Vec<(&'static str, String)> {
+    fn alone(&self, pin: Option<i64>, jobs: &[String]) -> Vec<(&'static str, String)> {
         let c = &self.settings.controller;
         let mut vars = vec![("JOB_IDS", jobs.join(","))];
-        if let Some(pin) = c.bundle_app_version.filter(|_| c.sends_bundles()) {
+        if let Some(pin) = pin.filter(|_| c.sends_bundles()) {
             vars.push(("BUNDLE_APP_VERSION", pin.to_string()));
         }
         vars

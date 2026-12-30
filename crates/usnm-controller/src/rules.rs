@@ -233,6 +233,9 @@ impl Inventory {
     }
 }
 
+/// Units of jobs, and the version of the app that they are pinned to.
+type Pinned = (Option<i64>, Vec<Vec<String>>);
+
 /// One dispatch journal, as far as a refill reads it.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Journal {
@@ -951,14 +954,14 @@ impl View<'_> {
 
     /// Whether the journal is of the allocation that the tick's state has for its page. A page
     /// that only the refill worker's hand-over names so far waits for the next tick. A reviewed
-    /// retry may have another image.
+    /// retry may have any image.
     fn allocated(&self, journal: &Journal) -> bool {
         let claim = self.state.claims.get(journal.page());
         let batch = claim.and_then(|c| c.get("batch")).and_then(Value::as_str);
-        let image = self.settings.controller.image.as_str();
+        let image = journal.job.engine.image.as_deref();
         batch.is_some()
             && batch == journal.job.message.batch.as_deref()
-            && (journal.is_retry() || journal.job.engine.image.as_deref() == Some(image))
+            && (journal.is_retry() || self.settings.controller.has_image(image))
     }
 
     /// The last of a page's first jobs, when each after the first is the deadline retry of the
@@ -1181,7 +1184,8 @@ impl View<'_> {
         {
             let page = journal.page();
             let batch = claims.get(page).map(|c| c.batch.as_str());
-            if journal.job.engine.image.as_deref() != Some(&self.settings.controller.image)
+            let image = journal.job.engine.image.as_deref();
+            if !self.settings.controller.has_image(image)
                 || batch.is_some_and(|b| journal.job.message.batch.as_deref() != Some(b))
             {
                 return stop(format!(
@@ -1279,8 +1283,26 @@ impl View<'_> {
         Ok(jobs)
     }
 
-    /// The jobs as units: by queue and page deadline, in their order.
-    pub fn units(&self, jobs: &[&Journal]) -> anyhow::Result<Vec<Vec<String>>> {
+    /// The jobs as units, with the version that they are pinned to: by queue and page deadline, in
+    /// their order. Those of an earlier worker go with its version.
+    pub fn units(&self, jobs: &[&Journal]) -> anyhow::Result<Vec<Pinned>> {
+        let mut pins: Vec<(Option<i64>, Vec<&Journal>)> = Vec::new();
+        for job in jobs {
+            let pin = self
+                .settings
+                .controller
+                .pin(job.job.engine.image.as_deref());
+            match pins.iter_mut().find(|(p, _)| *p == pin) {
+                Some((_, of)) => of.push(job),
+                None => pins.push((pin, vec![job])),
+            }
+        }
+        pins.into_iter()
+            .map(|(pin, jobs)| Ok((pin, self.units_of(pin, &jobs)?)))
+            .collect()
+    }
+
+    fn units_of(&self, pin: Option<i64>, jobs: &[&Journal]) -> anyhow::Result<Vec<Vec<String>>> {
         let c = &self.settings.controller;
         let queue = |journal: &Journal| match journal.job.message.reason.as_deref() {
             Some("user") => "ocr-priority",
@@ -1306,7 +1328,7 @@ impl View<'_> {
         }
         // A plan that sends bundles pins its pages alone too.
         if !units.is_empty() && c.sends_bundles() {
-            let pin = c.bundle_app_version.context("no bundle_app_version")?;
+            let pin = pin.context("no bundle_app_version")?;
             self.inventory.pinned(pin)?;
         }
         if c.column_cut {
@@ -1348,11 +1370,45 @@ pub struct Ready {
     pub counted: bool,
 }
 
-/// The export steps' variables: pages in the order of their batches, so many batches a step.
+/// The export steps' variables: pages in the order of their batches, so many batches a step. A
+/// page that an export left `prepared` is exported as the job it was: with its own worker.
 pub fn exports(
     settings: &Settings,
     journals: &Journals,
     pages: &[Ready],
+) -> Vec<Vec<(&'static str, String)>> {
+    let c = &settings.controller;
+    let left: BTreeMap<&str, &str> = journals
+        .values()
+        .filter(|j| j.stage == "prepared" && !j.is_retry() && j.plan.as_deref() == Some(&c.plan))
+        .filter_map(|j| Some((j.page(), j.job.engine.image.as_deref()?)))
+        .collect();
+    let mut images: BTreeMap<&str, Vec<&Ready>> = BTreeMap::new();
+    for page in pages {
+        let image = left.get(page.page.as_str()).copied().unwrap_or(&c.image);
+        images.entry(image).or_default().push(page);
+    }
+    // The journals of the pages at hand, read out once for all the images.
+    let mut known: BTreeMap<&str, Vec<&str>> = pages
+        .iter()
+        .map(|p| (p.page.as_str(), Vec::new()))
+        .collect();
+    for (id, journal) in journals {
+        if let Some(ids) = known.get_mut(journal.page()) {
+            ids.push(id);
+        }
+    }
+    images
+        .into_iter()
+        .flat_map(|(image, pages)| exports_with(image, settings, &known, &pages))
+        .collect()
+}
+
+fn exports_with(
+    image: &str,
+    settings: &Settings,
+    known: &BTreeMap<&str, Vec<&str>>,
+    pages: &[&Ready],
 ) -> Vec<Vec<(&'static str, String)>> {
     let c = &settings.controller;
     let mut batches: BTreeMap<&str, Vec<&Ready>> = BTreeMap::new();
@@ -1365,10 +1421,6 @@ pub fn exports(
     } else {
         EXPORT_BATCHES
     };
-    let mut known: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (id, journal) in journals {
-        known.entry(journal.page()).or_default().push(id);
-    }
     // What a page adds to the lists, with a comma an item.
     let chars = |p: &Ready| -> usize {
         let jobs = known.get(p.page.as_str()).into_iter().flatten();
@@ -1429,7 +1481,7 @@ pub fn exports(
                 ("HANDOFF_PAGES", join(&|p| p.page.clone())),
                 ("HANDOFF_PLAN", c.plan.clone()),
                 ("HANDOFF_MANIFEST", c.manifest.clone()),
-                ("ENGINE_IMAGE", c.image.clone()),
+                ("ENGINE_IMAGE", image.to_owned()),
                 ("HANDOFF_SCANS", join(&|p| p.scan.clone())),
                 ("HANDOFF_JOBS", ids.join(",")),
             ];
@@ -2310,7 +2362,10 @@ mod tests {
         let jobs: Vec<&Journal> = all.iter().collect();
         assert_eq!(
             view.units(&jobs).unwrap(),
-            [vec![id(1), id(4), id(5)], vec![id(2)], vec![id(3)]]
+            [(
+                Some(7),
+                vec![vec![id(1), id(4), id(5)], vec![id(2)], vec![id(3)]]
+            )]
         );
         for versions in [
             json!({"min_version": 8, "versions": [{"platform": "l", "plan_class": "", "version_num": 7}]}),
@@ -2393,6 +2448,80 @@ mod tests {
         let s = settings(&config(), "").unwrap();
         let many: Vec<Ready> = (0..45).map(|n| ready(n, &format!("dlc_b{n}"))).collect();
         assert_eq!(exports(&s, &journals, &many).len(), 3);
+    }
+
+    #[test]
+    fn a_plan_goes_on_with_the_jobs_of_its_earlier_worker() {
+        let old = config()["image"].clone();
+        let new = format!("sha256:{}", "b".repeat(64));
+        let mut config = config();
+        config["image"] = json!(new);
+        config["bundle_app_version"] = json!(8);
+        config["earlier_workers"] = json!([{"image": old, "bundle_app_version": 7}]);
+        let s = settings(&config, "").unwrap();
+        let served = |minimum: i64| {
+            json!({"ocr_app_versions": {"min_version": minimum, "versions": [
+                {"platform": "l", "plan_class": "", "version_num": 7},
+                {"platform": "l", "plan_class": "", "version_num": 8}]}})
+        };
+        let mut all: Vec<(String, Journal)> = (1..=4)
+            .map(|n| journal(n, "plan-1", "reserved", json!({})))
+            .collect();
+        for n in [1, 3] {
+            all[n].1.job.engine.image = Some(new.clone());
+        }
+        let state = json!({"plan": "plan-1", "claims": {page(1): {"batch": "dlc_a", "scan_base": "keep/x"}}});
+        let state = State::parse(&state.to_string()).unwrap();
+        let jobs: Vec<&Journal> = all.iter().map(|(_, j)| j).collect();
+        // Each job goes with its own worker's version, and only while BOINC still sends that.
+        for (minimum, sent) in [(7, true), (8, false)] {
+            let view = View {
+                settings: &s,
+                inventory: &inventory(served(minimum)),
+                state: &state,
+            };
+            let units = view.units(&jobs);
+            if !sent {
+                assert!(units.is_err());
+                continue;
+            }
+            assert_eq!(
+                units.unwrap(),
+                [
+                    (Some(7), vec![vec![id(1), id(3)]]),
+                    (Some(8), vec![vec![id(2), id(4)]])
+                ]
+            );
+        }
+        // The earlier worker's jobs are collected, those of an image the plan never had are not.
+        let done = json!({"jobs": {id(1): {"stage": "submitted", "spool": "/project/usnmocr/results/batch1"}}});
+        let view = View {
+            settings: &s,
+            inventory: &inventory(done),
+            state: &state,
+        };
+        let mut own: Journals = [all[0].clone()].into();
+        assert_eq!(view.to_collect(&own, None).unwrap().len(), 1);
+        own.get_mut(&id(1)).unwrap().job.engine.image = Some("sha256:other".into());
+        assert!(view.to_collect(&own, None).unwrap().is_empty());
+        // A page left prepared is exported again with its own worker.
+        let ready = |n: u32| Ready {
+            page: page(n),
+            batch: "dlc_a".into(),
+            scan: format!("keep/{n}.jp2"),
+            counted: n == 1,
+        };
+        let journals: Journals = [journal(1, "plan-1", "prepared", json!({}))].into();
+        let steps = exports(&s, &journals, &[ready(1), ready(2)]);
+        let asked: BTreeMap<String, String> = steps
+            .iter()
+            .map(|vars| {
+                let get = |key| vars.iter().find(|(k, _)| *k == key).unwrap().1.clone();
+                (get("HANDOFF_PAGES"), get("ENGINE_IMAGE"))
+            })
+            .collect();
+        let old = old.as_str().unwrap().to_owned();
+        assert_eq!(asked, [(page(1), old), (page(2), new)].into());
     }
 
     #[test]

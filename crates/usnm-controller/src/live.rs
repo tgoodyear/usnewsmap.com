@@ -1487,14 +1487,20 @@ impl<'a, R: Runner> Worker<'a, R> {
         let mut units = work.view.units(jobs)?;
         if last_try {
             // Each alone: one job's reason must not end another.
-            units = units.concat().into_iter().map(|id| vec![id]).collect();
+            for (_, units) in &mut units {
+                *units = units.concat().into_iter().map(|id| vec![id]).collect();
+            }
         }
         if !units.is_empty() {
             self.go()?;
-            store::submitting(self.db, work.fence, slice, &units.concat()).await?;
+            let ids: Vec<String> = units.iter().flat_map(|(_, units)| units.concat()).collect();
+            store::submitting(self.db, work.fence, slice, &ids).await?;
             let pages: BTreeMap<&str, &str> =
                 jobs.iter().map(|j| (j.job.id.as_str(), j.page())).collect();
-            for mut step in rules::steps(&units) {
+            let steps = units
+                .iter()
+                .flat_map(|(pin, units)| rules::steps(units).into_iter().map(|step| (*pin, step)));
+            for (pin, mut step) in steps {
                 self.go()?;
                 // The export and the steps before took their time. The tick renews these claims,
                 // and a later hold submits the jobs.
@@ -1516,7 +1522,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 }
                 let ids = step.concat();
                 let not_sent = if last_try {
-                    match work.host.submit_or_give_up(&ids).await? {
+                    match work.host.submit_or_give_up(pin, &ids).await? {
                         Some(not_sent) => not_sent,
                         None => {
                             store::put_off(self.db, work.fence, &ids).await?;
@@ -1525,7 +1531,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                         }
                     }
                 } else {
-                    work.host.submit(&step).await?
+                    work.host.submit(pin, &step).await?
                 };
                 self.note(refill, work, &not_sent, &ids).await?;
                 if last_try {
