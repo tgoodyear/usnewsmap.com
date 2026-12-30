@@ -1956,6 +1956,35 @@ async fn pg_controller_a_busy_fetcher_holds_up_one_slice_only() {
     assert_eq!(bench.ran("claim"), claims + 1);
 }
 
+/// The claims beside the last claimed slice find the lock busy: the hold sends that slice and goes on.
+#[tokio::test]
+async fn pg_controller_a_hold_goes_on_after_a_busy_claim_beside_its_last_slice() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 10";
+    for busy in 1..=3 {
+        let Some(mut bench) = Bench::new(60, Mode::Live, flags).await else {
+            return;
+        };
+        bench.refill().claim_ahead = 2;
+        bench.refill().slice_pages = 2;
+        bench.refill().hold_slices = 20;
+        bench.step("w1").await;
+        assert_eq!(bench.submitted().len(), 10);
+        let before = bench.ran("batch-inventory");
+        {
+            let mut world = bench.fake.world.borrow_mut();
+            world.busy = busy;
+            world.finished = world.submitted.keys().cloned().collect();
+        }
+        bench.job().await;
+        bench.step("w1").await;
+        assert_eq!(bench.submitted().len(), 20, "{busy}");
+        assert_eq!(bench.fake.world.borrow().busy, 0);
+        // The second hold finds no room left.
+        assert_eq!(bench.ran("batch-inventory"), before + 2, "{busy}");
+    }
+}
+
 #[test]
 fn the_stock_of_claimed_pages_grows_while_slices_use_it() {
     assert_eq!(crate::live::ahead(4000, 0, 0), 500);
