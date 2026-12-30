@@ -112,7 +112,7 @@ RETRIES_ROOT = "dispatch/retries/"
 RETRY_BLOB = re.compile(r"dispatch/retries/([0-9a-f]{64})(\.intent)?\.json")
 REQUESTS = 16
 DEFAULT_PAGES = 1000
-MAX_PAGES = 10000
+MAX_PAGES = 20000
 DEFAULT_MIN_AGE_HOURS = 24
 DEFAULT_FAILED_MIN_AGE_HOURS = 168  # a week in which a failed job can still be retried
 DEFAULT_GOLD_WAIT_PAGES = 20000
@@ -2989,6 +2989,7 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
         require(not present(jobs_root / job), f"{jobs_root / job} has no record.json; stop and reconcile")
         absent.append(job)
     drained = bundles - live_bundles
+    known = bundles | live_bundles  # once: made again for each output, it took minutes
     spool, unowned, entries = [], [], 0
     for path, is_file in walk(results, vanishing=unlocked):
         entries += 1
@@ -2999,7 +3000,7 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
             spool.append({"path": str(path.relative_to(results)), "size": path.stat().st_size,
                           "sha256": sha256_file(path)})
         elif (SPOOL_FILE.fullmatch(path.name) or BUNDLE_SPOOL_FILE.fullmatch(path.name)) \
-                and not is_output_of(path.name, guard.seen, bundles | live_bundles):
+                and not is_output_of(path.name, guard.seen, known):
             unowned.append(path)
     # A job given up has the server's marker for its only output. Any other means it had a workunit,
     # and the marker of another reservation says nothing of this one.

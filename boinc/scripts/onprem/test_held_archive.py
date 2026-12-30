@@ -969,7 +969,7 @@ class HeldArchive(unittest.TestCase):
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("--pages above 5000 needs --alongside and --wait-mins 120", done.stderr)
                 self.assertFalse((self.root / "log").exists())
-        done = self.run_archive("--alongside", "--pages", "10000", "--wait-mins", "120")
+        done = self.run_archive("--alongside", "--pages", "20000", "--wait-mins", "120")
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_an_unfinished_batch_above_5000_pages_needs_the_same_options(self):

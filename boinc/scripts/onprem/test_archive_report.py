@@ -140,12 +140,12 @@ class ArchiveReport(unittest.TestCase):
         (self.root / "archive/batches").mkdir()
         self.assertEqual(self.run_report(result(), "--pages", "0").returncode, 1)
         self.assertEqual(self.run_report(result(), "--pages", "x").returncode, 1)
-        self.assertEqual(self.run_report(result(), "--pages", "10001").returncode, 1)
+        self.assertEqual(self.run_report(result(), "--pages", "20001").returncode, 1)
 
     def test_the_largest_batch_is_the_tools(self):
         tool = (Path(__file__).resolve().parents[1] / "archive_history.py").read_text()
-        self.assertIn("\nMAX_PAGES = 10000\n", tool)
-        done = self.run_report(result(), "--pages", "10000")
+        self.assertIn("\nMAX_PAGES = 20000\n", tool)
+        done = self.run_report(result(), "--pages", "20000")
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_the_service_runs_the_report_with_a_fixed_batch_and_the_timer_is_nightly(self):
