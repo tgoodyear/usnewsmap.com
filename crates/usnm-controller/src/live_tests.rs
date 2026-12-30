@@ -1795,7 +1795,7 @@ async fn pg_controller_a_claim_waits_for_the_fetcher() {
     let Some(bench) = Bench::new(5, Mode::Live, "").await else {
         return;
     };
-    bench.fake.world.borrow_mut().busy = 3;
+    bench.fake.world.borrow_mut().busy = usize::MAX;
     let lock = bench.config.plans[0]
         .refill
         .as_ref()
@@ -1814,19 +1814,21 @@ async fn pg_controller_a_claim_waits_for_the_fetcher() {
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
-        assert!(bench.ran("claim") <= 3, "the worker did not wait");
         assert!(bench.fake.world.borrow().locked.is_empty());
         let charges = ledger::open_charges(&bench.db, bench.plan()).await;
         assert_eq!(charges.unwrap().len(), 0);
+        let tries = bench.ran("claim");
+        bench.fake.world.borrow_mut().busy = 0;
         drop(turn);
+        tries
     };
     // The same job goes on.
-    let (step, ()) = tokio::join!(bench.step("w1"), tick);
+    let (step, tries) = tokio::join!(bench.step("w1"), tick);
     assert_ne!(step, Step::PutBack);
     let result = bench.result().await;
     assert_eq!(result["refill"]["submitted"], 5);
     assert_eq!(result["refill"]["ended"], "dry");
-    assert!(bench.ran("claim") >= 4);
+    assert!(bench.ran("claim") > tries);
     bench.all_done(1..=5, "").await;
 }
 

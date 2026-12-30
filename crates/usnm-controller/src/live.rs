@@ -70,11 +70,11 @@ const LOCKED_MOST: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(30 * 60)
 };
-/// How long a hold with nothing left to send tries again itself, and the pause between two tries.
+/// How long a hold with nothing left to send tries again itself, and the pause after each busy try.
 /// The next hold would first read every journal once more, which takes minutes, and the fetcher
 /// may have its lock again by then.
 const LOCKED_HERE: (Duration, Duration) = if cfg!(test) {
-    (Duration::from_millis(5), Duration::from_millis(10))
+    (Duration::from_millis(50), Duration::from_millis(1))
 } else {
     (Duration::from_secs(5 * 60), Duration::from_secs(15))
 };
@@ -978,10 +978,15 @@ impl<'a, R: Runner> Worker<'a, R> {
                 && made.slice.is_none()
                 && !made.full
                 && made.unused == 0;
-            if next.busy && idle && work.from.elapsed() < HOLD_MOST {
+            if next.busy && idle {
                 let since = *locked.get_or_insert_with(Instant::now);
-                if since.elapsed() < LOCKED_HERE.0 {
-                    self.rest(LOCKED_HERE.1).await?;
+                let left = || {
+                    let hold = HOLD_MOST.saturating_sub(work.from.elapsed());
+                    hold.min(LOCKED_HERE.0.saturating_sub(since.elapsed()))
+                };
+                self.rest(LOCKED_HERE.1.min(left())).await?;
+                // No try begins after either time is up.
+                if !left().is_zero() {
                     continue;
                 }
             }
@@ -1141,9 +1146,13 @@ impl<'a, R: Runner> Worker<'a, R> {
         if short + ahead > 0 {
             let claimed;
             (claimed, busy) = self.claim(refill, work, short, ahead).await?;
-            let found = work
-                .view
-                .waiting(work.journals, &work.claims.borrow(), host::now())?;
+            // It reads through all journals, and only the pages just claimed are taken from it.
+            let found = if claimed.is_empty() {
+                Waiting::default()
+            } else {
+                let claims = work.claims.borrow();
+                work.view.waiting(work.journals, &claims, host::now())?
+            };
             let mut waiting = work.waiting.borrow_mut();
             let mut kept = 0;
             let mut keep = |found: Vec<String>, waiting: &mut Vec<String>| {
