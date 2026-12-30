@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Check that an OCR image works, stops and carries on under the Linux docker_wrapper and a real Podman.
 
-    check_ocr_image.py bundle --out DIR
+    check_ocr_image.py bundle --out DIR --tesseract VERSION --model-sha256 HEX
     check_ocr_image.py run --expect paused|frozen|killed --wrapper W --dockerfile D --job-toml J
                            --reference DIR [--archive IMAGE_TAR] --work EMPTY_DIR
 
 check_wrapper_suspend.py covers the wrapper in many more situations, with a small stand-in for the
 worker. This script runs the image that volunteers get: it reads a few drawn pages, is suspended
 while Tesseract is at work, and is quit and started again after a page. While it is stopped, none of
-the container's processes may use the CPU. The text and layout must then be byte for byte those of
-the reference, a run of the same image on the same pages that nothing interrupted.
+the container's processes may use the CPU. A stop that came just after Tesseract finished its page is
+made again. The text and layout must then be byte for byte those of the reference, a run of the same
+image on the same pages that nothing interrupted.
 
 bundle  writes the inputs, `pages` and `ocr_bundle.json`. They need no scan and no network.
+        The worker refuses a job for another engine, so --tesseract and --model-sha256 (of
+        eng.traineddata) are those of the image.
 run     --reference is a folder with those inputs and the reference's outputs. --expect is explained
         in check_wrapper_suspend.py. --archive is loaded into Podman first, for an image that no
         registry has yet.
@@ -42,12 +45,11 @@ GLYPHS = {
     "W": "#...# #...# #...# #.#.# #.#.# ##.## #...#", " ": "..... ..... ..... ..... ..... ..... .....",
 }
 SCALE, MARGIN, PITCH = 6, 40, 10
-# Tesseract reads these well in this drawing, unlike ROW, RED and DOOR.
-WORDS = ("HELLO", "WORLD", "OLD", "WHEEL", "HOLDER", "WELL", "LOWER", "HERO")
-PAGES, LINES, WORDS_IN_LINE = 4, 30, 10
-# English, as crates/usnm-ocr-worker/src/engine.rs `models_digest` hashes it.
-MODELS_LOCK = Path(__file__).resolve().parents[2] / "ocr/engines/tesseract/models.lock"
-MODEL = "tessdata/eng.traineddata"
+# Tesseract reads these well in this drawing, unlike ROW, RED, OLD and DOOR.
+WORDS = ("HELLO", "WORLD", "WHERE", "WHEEL", "HOLDER", "WELL", "LOWER", "HERO")
+# Long pages: a stop takes a second or two to reach Tesseract, and should find it on the same page.
+PAGES, LINES, WORDS_IN_LINE = 8, 90, 10
+STOPS = 5  # tries to stop the container while Tesseract is at work
 OUTPUTS = ("texts", "layouts")
 
 
@@ -69,17 +71,17 @@ def draw(lines):
 
 
 def page_lines(page):
-    """A page of words, different for each page so that a mix-up of pages shows."""
-    return [" ".join(WORDS[(page * 5 + line * 3 + word * (2 * page + 1)) % len(WORDS)] for word in range(WORDS_IN_LINE))
-            for line in range(LINES)]
+    """A page of three of the words. No two pages share more than one, so that a mix-up of pages shows."""
+    words = [WORDS[(page + n) % len(WORDS)] for n in (0, 1, 3)]
+    return [" ".join(words[(line + word) % 3] for word in range(WORDS_IN_LINE)) for line in range(LINES)]
 
 
-def models(lock):
-    sums = {f[0]: f[2] for f in map(str.split, lock.splitlines()) if len(f) >= 3 and not f[0].startswith("#")}
-    return "sha256:" + hashlib.sha256(f"{MODEL} {sums[MODEL]}\n".encode()).hexdigest()[:12]
+def models(sha256):
+    """The digest of the English model as crates/usnm-ocr-worker/src/engine.rs `models_digest` makes it."""
+    return "sha256:" + hashlib.sha256(f"tessdata/eng.traineddata {sha256}\n".encode()).hexdigest()[:12]
 
 
-def make_bundle(scans, models_digest):
+def make_bundle(scans, tesseract, model_sha256):
     pages, offset = [], 0
     for number, scan in enumerate(scans, 1):
         job = {
@@ -90,8 +92,8 @@ def make_bundle(scans, models_digest):
             "scan": {"url": "https://tile.loc.gov/fixture.jp2", "iiif_base": "https://tile.loc.gov/fixture",
                      "sha256": hashlib.sha256(scan).hexdigest(), "bytes": len(scan), "md5": None},
             # The worker doesn't compare the image with its own.
-            "engine": {"image": "sha256:" + "0" * 64, "version": "5.5.0", "profile": "eng", "models": models_digest,
-                       "psm": 3, "dpi": 300, "timeout_secs": 1200},
+            "engine": {"image": "sha256:" + "0" * 64, "version": tesseract, "profile": "eng",
+                       "models": models(model_sha256), "psm": 3, "dpi": 300, "timeout_secs": 1200},
         }
         job["id"] = job_id(job)
         pages.append({"job": job, "offset": offset})
@@ -101,10 +103,10 @@ def make_bundle(scans, models_digest):
     return bundle
 
 
-def write_bundle(out):
+def write_bundle(out, tesseract, model_sha256):
     scans = [draw(page_lines(n)) for n in range(PAGES)]
     (out / "pages").write_bytes(b"".join(scans))
-    (out / "ocr_bundle.json").write_text(json.dumps(make_bundle(scans, models(MODELS_LOCK.read_text()))))
+    (out / "ocr_bundle.json").write_text(json.dumps(make_bundle(scans, tesseract, model_sha256)))
 
 
 def reference_faults(folder):
@@ -191,7 +193,10 @@ class Check:
         before = self.processes()
         self.task.wait(lambda: False, QUIET_SECS)
         now = self.processes()
-        self.check(now == before and stopped(), f"{after}: no process uses the CPU, of {len(now)}")
+        # No process at all is right only for a container that was ended.
+        quiet = now == before and stopped() and bool(now) == (self.expect != "killed")
+        self.check(quiet, f"{after}: no process uses the CPU, of {len(now)}")
+        return any(name == "tesseract" for _, name, _ in now.values())
 
     def pages_done(self):
         file = self.task.dir / "ocr_checkpoint.json"
@@ -200,25 +205,56 @@ class Check:
         except (OSError, ValueError):
             return 0
 
-    def run(self):
-        self.task.start()
-        if not self.reads("the image reads the first page"):
-            return
+    def suspend(self):
         self.task.send(CONTROL, "<suspend/>")
-        self.is_stopped("suspend")
+        tesseract = self.is_stopped("suspend")
         self.check(not self.task.exited(), "the wrapper stays")
+        return tesseract
+
+    def resume(self):
         self.task.send(CONTROL, "<resume/>")
-        done = self.task.wait(lambda: self.task.exited() or self.pages_done(), 1200) and not self.task.exited()
-        if not self.check(done, "a page is done after the resume") or not self.reads("it reads the next page"):
-            return
+
+    def quit(self):
         self.task.send(CONTROL, "<quit/>")
         self.check(self.task.wait(self.task.exited, 60), "the wrapper exits when BOINC quits")
         self.task.stop()
-        self.is_stopped("quit")
-        pages = self.pages_done()
-        self.check(0 < pages < PAGES, f"{pages} of {PAGES} pages are done, so there is work left")
+        return self.is_stopped("quit")
+
+    def restart(self):
         self.task.shared[:] = bytes(len(self.task.shared))
         self.task.start()
+
+    def stop_at_work(self, stop, go_on):
+        """Stops the container while Tesseract reads a page; again if that page was done just before the stop.
+
+        An ended container has no process left to look at. There the page that was being read must be
+        missing from the checkpoint.
+        """
+        for _ in range(STOPS):
+            pages = self.pages_done()
+            if not self.reads(f"Tesseract reads a page, after {pages} of {PAGES}"):
+                return False
+            tesseract = stop()
+            if self.failed:
+                return False
+            if self.pages_done() == pages if self.expect == "killed" else tesseract:
+                return self.check(True, "Tesseract was stopped in the middle of a page")
+            print("     Tesseract had just finished: once more", flush=True)
+            go_on()
+        return self.check(False, f"Tesseract was stopped in the middle of a page, in {STOPS} tries")
+
+    def run(self):
+        self.task.start()
+        if not self.stop_at_work(self.suspend, self.resume):
+            return
+        pages = self.pages_done()
+        self.resume()
+        done = self.task.wait(lambda: self.task.exited() or self.pages_done() > pages, 1200) and not self.task.exited()
+        if not self.check(done, "a page is done after the resume") or not self.stop_at_work(self.quit, self.restart):
+            return
+        pages = self.pages_done()
+        self.check(0 < pages < PAGES, f"{pages} of {PAGES} pages are done, so there is work left")
+        self.restart()
         self.check(self.task.wait(self.task.exited, 1800), "the wrapper finishes after the restart")
         finish = self.task.dir / "boinc_finish_called"
         code = finish.read_text().split()[0] if finish.exists() else "none"
@@ -246,7 +282,10 @@ class Check:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("bundle").add_argument("--out", type=Path, required=True)
+    bundle = commands.add_parser("bundle")
+    bundle.add_argument("--out", type=Path, required=True)
+    bundle.add_argument("--tesseract", required=True)
+    bundle.add_argument("--model-sha256", required=True)
     run = commands.add_parser("run")
     run.add_argument("--expect", choices=("paused", "frozen", "killed"), required=True)
     for name in ("wrapper", "dockerfile", "job-toml", "reference", "work"):
@@ -254,7 +293,7 @@ def main():
     run.add_argument("--archive", type=Path)
     a = parser.parse_args()
     if a.command == "bundle":
-        write_bundle(a.out)
+        write_bundle(a.out, a.tesseract, a.model_sha256)
         return 0
     faults = reference_faults(a.reference)
     if faults:

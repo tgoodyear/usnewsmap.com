@@ -292,7 +292,7 @@ ocr_dashboard=$ocr_dash
 # its image under the wrapper that volunteers get (check-ocr-image.sh), so what makes that wrapper
 # and that check runs it too.
 # shellcheck disable=SC2034 # read by name through ${!part}
-boinc_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|boinc/apps/(Containerfile|job\.toml)$|boinc/images/(ci\.hcl|base/Containerfile)$|boinc/scripts/((smoke-worker|check_ocr_image|check_old_podman|check_wrapper_suspend|native_test_bundle|patch-wrapper-[a-z-]+)\.py|check-(ocr-image|wrapper-suspend)\.sh)$|scripts/ci/tesseract-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
+boinc_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|boinc/apps/(Containerfile|job\.toml)$|boinc/images/(ci\.hcl|base/Containerfile)$|boinc/scripts/((smoke-worker|check_ocr_image|check_old_podman|check_wrapper_suspend|native_test_bundle|patch-wrapper-[a-z-]+)\.py|check-ocr-image\.sh)$|scripts/ci/tesseract-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
 # The Qwen image also reads its pinned apt base with scripts/ci/apt-base.sh and installs it with
 # boinc/apps/apt-ubuntu-snapshot.sh (#1683).
 # shellcheck disable=SC2034 # read by name through ${!part}

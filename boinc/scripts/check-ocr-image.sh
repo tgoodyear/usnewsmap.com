@@ -55,7 +55,10 @@ failed=0
 if [ "$wrapper_tests" = yes ]; then
   "$here/check-wrapper-suspend.sh" --expect all --wrapper "$work/files/docker_wrapper" || failed=1
 fi
-python3 "$here/check_ocr_image.py" bundle --out "$work/reference"
+# The engine and the English model of this image, which may not be the ones of this checkout.
+tesseract=$(docker run --rm --network=none "$image" tesseract --version 2>&1 | sed -n 's/^tesseract v\{0,1\}//p')
+model=$(docker run --rm --network=none "$image" sh -c 'sha256sum "$TESSDATA_PREFIX/eng.traineddata"' | cut -d ' ' -f 1)
+python3 "$here/check_ocr_image.py" bundle --out "$work/reference" --tesseract "$tesseract" --model-sha256 "$model"
 create_args=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["create_args"])' "$work/files/job.toml")
 read -ra options <<< "$create_args"
 echo "reference run of $image"

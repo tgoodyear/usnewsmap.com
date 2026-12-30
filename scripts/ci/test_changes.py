@@ -745,6 +745,8 @@ class BuildInputs(unittest.TestCase):
             with self.subTest(path=path):
                 on = self.select(path)
                 self.assertEqual(on & (BOINC_IMAGES | DASHBOARD | {"ocr_worker"}), {image}, on)
+        # The contrib images job runs the wrapper's own tests; a pull request's worker build doesn't.
+        self.assertFalse(self.select("boinc/scripts/check-wrapper-suspend.sh") & BOINC_IMAGES)
 
     def test_scripts_grouped_by_purpose_still_select_their_jobs(self):
         # The loose scripts moved under scripts/azure, boinc, data, dev and ops; the paths in
