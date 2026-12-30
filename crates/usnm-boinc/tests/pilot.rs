@@ -7005,6 +7005,129 @@ mod queue_feed {
         assert_eq!(handoff_claim(&f).await.ended.as_deref(), Some("released"));
     }
 
+    /// A queue whose `extend` of message "0" ends only once every other one has, and that of
+    /// message "5" fails.
+    #[derive(Debug, Default)]
+    struct SlowFirstQueue {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        ended: std::sync::Mutex<Vec<String>>,
+        others: usize,
+        rest_ended: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl usnm_store::queue::Queue for SlowFirstQueue {
+        async fn receive(
+            &self,
+            _: &str,
+            _: Duration,
+        ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
+            anyhow::bail!("only extends")
+        }
+        async fn delete(&self, _: &usnm_store::queue::Received) -> anyhow::Result<()> {
+            anyhow::bail!("only extends")
+        }
+        async fn send(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("only extends")
+        }
+        async fn approximate_count(&self, _: &str) -> anyhow::Result<u64> {
+            anyhow::bail!("only extends")
+        }
+        async fn extend(
+            &self,
+            msg: &usnm_store::queue::Received,
+            _: Duration,
+        ) -> anyhow::Result<usnm_store::queue::Received> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.now.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            if msg.id == "0" {
+                self.rest_ended.notified().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            self.now.fetch_sub(1, SeqCst);
+            let ended = {
+                let mut ended = self.ended.lock().unwrap();
+                ended.push(msg.id.clone());
+                ended.len()
+            };
+            if ended == self.others {
+                self.rest_ended.notify_one();
+            }
+            anyhow::ensure!(msg.id != "5", "connection reset");
+            let mut held = msg.clone();
+            held.pop_receipt = format!("renewed-{}", msg.id);
+            Ok(held)
+        }
+    }
+
+    /// Renewals of different pages run eight at a time. A slow one doesn't keep the later ones
+    /// from starting, a failed one doesn't stop them, and the report keeps the order asked.
+    #[tokio::test]
+    async fn claim_renew_runs_a_few_at_a_time_and_reports_in_order() {
+        let f = fed(true).await;
+        let report = pull(&f, &f.fx.tmp.path().join("many"), Duration::from_secs(60)).await;
+        let first = report.claims[0].clone();
+        let sha = usnm_ocr_contract::boinc::sha256(first.text.as_bytes());
+        let docs: Vec<String> = (0..20)
+            .map(|n| format!("sn00000001_1900-01-01_ed-1_seq-{}", n + 1))
+            .collect();
+        let load = async |doc: &str| {
+            let bytes = f.handoff.get(&claim::path(doc)).await.unwrap().unwrap();
+            claim::Claim::load(&bytes).unwrap()
+        };
+        for (n, doc) in docs.iter().enumerate() {
+            let mut one = first.clone();
+            one.message_id = n.to_string();
+            one.pop_receipt = format!("old-{n}");
+            f.handoff
+                .put(
+                    &claim::path(doc),
+                    serde_json::to_vec(&one).unwrap(),
+                    "application/json",
+                )
+                .await
+                .unwrap();
+        }
+        let queue = SlowFirstQueue {
+            others: docs.len() - 1,
+            ..Default::default()
+        };
+        let asked: Vec<_> = docs
+            .iter()
+            .map(|doc| (doc.as_str(), sha.as_str(), None))
+            .collect();
+        let renewed = tokio::time::timeout(
+            Duration::from_secs(20),
+            claim::renew_all(
+                f.handoff.as_ref(),
+                &queue,
+                &asked,
+                Duration::from_secs(3600),
+            ),
+        )
+        .await
+        .expect("the slow first renewal kept the others from starting");
+        assert_eq!(queue.ended.lock().unwrap().last().unwrap(), "0");
+        let most = queue.most.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((2..=8).contains(&most), "{most} at once");
+        let names = |of: &[serde_json::Value]| -> Vec<String> {
+            of.iter()
+                .map(|r| r["doc_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut kept = docs.clone();
+        let failed = kept.remove(5);
+        assert_eq!(names(&renewed.renewed), kept);
+        assert_eq!(names(&renewed.failed), [failed]);
+        assert!(renewed.lost.is_empty());
+        for (n, doc) in docs.iter().enumerate() {
+            let receipt = if n == 5 { "old" } else { "renewed" };
+            assert_eq!(load(doc).await.pop_receipt, format!("{receipt}-{n}"));
+        }
+    }
+
     /// #2146: a plan that holds a claim past its lease renews it, so the message stays hidden
     /// and no other plan claims the page; a claim no longer held is reported and left alone.
     #[tokio::test]
@@ -7056,6 +7179,16 @@ mod queue_feed {
         )
         .await;
         assert_eq!(again.renewed.len(), 1);
+        // The same claim twice in one run: the second takes the first's receipt, not the old one.
+        let named = (DOC, sha.as_str(), Some(first.claimed_at.as_str()));
+        let twice = claim::renew_all(
+            f.handoff.as_ref(),
+            q,
+            &[named, named],
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert_eq!((twice.renewed.len(), twice.lost.len()), (2, 0));
         let saved = handoff_claim(&f).await;
 
         // Another claim of the page, another message, no claim at all: each left as it is.

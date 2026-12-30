@@ -148,16 +148,25 @@ pub struct Settings {
     pub collect_group_jobs: Option<i64>,
 }
 
+/// What the tick takes for `--renew-batch`: held claims a renew step.
+const RENEW_BATCH: std::ops::RangeInclusive<i64> = 100..=500;
+
 fn whole(flags: &BTreeMap<String, Vec<String>>, name: &str) -> anyhow::Result<Option<i64>> {
     let Some(values) = flags.get(name) else {
         return Ok(None);
     };
-    let value: i64 = values
-        .last()
-        .and_then(|v| v.parse().ok())
-        .with_context(|| format!("{name} takes a whole number"))?;
-    ensure!(value >= 0, "{name} is not negative");
-    Ok(Some(value))
+    // The last one counts, but the tick refuses its flags over any that isn't a whole number.
+    let mut value = None;
+    for v in values {
+        let v: i64 = v
+            .parse()
+            .with_context(|| format!("{name} takes a whole number"))?;
+        value = Some(v);
+    }
+    ensure!(value.is_none_or(|v| v >= 0), "{name} is not negative");
+    Ok(value
+        .with_context(|| format!("{name} takes a whole number"))?
+        .into())
 }
 
 /// The flags file: words between blanks, `#` comment lines, and `@` lines for the timer. An
@@ -180,7 +189,7 @@ fn flags(text: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
         "--plan-scope",
         "--collect-worker",
     ];
-    const VALUED: [&str; 30] = [
+    const VALUED: [&str; 31] = [
         "--low-watermark",
         "--high-watermark",
         "--max-global-pending",
@@ -206,6 +215,7 @@ fn flags(text: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
         "--release-container-spot-hold",
         "--note",
         "--step-lock-wait-secs",
+        "--renew-batch",
         "--admission-wait-secs",
         "--admission-priority-plan",
         "--admission-lock",
@@ -563,6 +573,11 @@ impl Settings {
             step_lock_wait_secs.is_none_or(|secs| secs <= MAX_STEP_LOCK_WAIT_SECS),
             "--step-lock-wait-secs is out of range"
         );
+        // The tick's own, but a value it refuses would stop its renewals while the worker claims on.
+        ensure!(
+            whole(&flags, "--renew-batch")?.is_none_or(|n| RENEW_BATCH.contains(&n)),
+            "--renew-batch is out of range"
+        );
         let collect_parallel = whole(&flags, "--collect-parallel")?.unwrap_or(1);
         let collect_group_jobs = whole(&flags, "--collect-group-jobs")?;
         ensure!(
@@ -772,6 +787,9 @@ pub(crate) mod tests {
         assert!(collecting(&short, COLLECT_FLAGS).is_ok());
         short["lease_hours"] = serde_json::json!(0);
         assert!(collecting(&short, COLLECT_FLAGS).is_err());
+        // The tick checks the range of the last one only.
+        assert!(settings(&config(), "--refill-cap -1 --refill-cap 10").is_ok());
+        assert!(settings(&config(), "--refill-cap 10 --refill-cap -1").is_err());
         for (cap, collects) in [(1, true), (0, false)] {
             let flags = format!("--refill-cap {cap}");
             assert!(settings(&config(), &flags).is_err());
@@ -962,6 +980,10 @@ pub(crate) mod tests {
             "--low-watermark 6 --high-watermark 5",
             "--check-state-dir here",
             "--step-lock-wait-secs 1201",
+            "--renew-batch 99",
+            "--renew-batch 501",
+            "--renew-batch abc",
+            "--renew-batch abc --renew-batch 100",
         ] {
             assert!(settings(&config(), more).is_err(), "{more}");
         }

@@ -180,7 +180,7 @@ pub enum ClaimCommands {
         queue_url: String,
         /// A held claim, as `<doc id>:<message sha256>[:<claimed_at>]`: the sha256 of the message
         /// claimed and, when known, the claim's `claimed_at`, as `claim pull`'s summary gives
-        /// them. A claim file that is another claim is left alone. Repeat for more, up to 100.
+        /// them. A claim file that is another claim is left alone. Repeat for more, up to 500.
         #[arg(
             long = "claim",
             value_name = "DOC_ID:MESSAGE_SHA256[:CLAIMED_AT]",
@@ -715,7 +715,11 @@ async fn run_command(command: ClaimCommands, touched: &mut Touched) -> anyhow::R
                 (1..=64).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric()),
                 "--nonce is 1 to 64 letters or digits"
             );
-            anyhow::ensure!(claims.len() <= 100, "renew at most 100 claims a run");
+            anyhow::ensure!(
+                claims.len() <= x::RENEW_CLAIMS,
+                "renew at most {} claims a run",
+                x::RENEW_CLAIMS
+            );
             // All checked before any lease moves.
             let claims = claims
                 .iter()

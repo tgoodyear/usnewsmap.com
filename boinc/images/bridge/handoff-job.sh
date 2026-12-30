@@ -75,7 +75,7 @@
 #                         gives claimed pages back to their queue, for the nodes (a scan that
 #                         wasn't on the scan server after all). An entry that names its claim
 #                         leaves another claim of the page alone (#2667)
-#   HANDOFF_STEP=renew    HANDOFF_RENEW=<doc_id>:<message sha256>[:<claimed_at>][,...] (up to 100)
+#   HANDOFF_STEP=renew    HANDOFF_RENEW=<doc_id>:<message sha256>[:<claimed_at>][,...] (up to 500)
 #                         CLAIM_LEASE_HOURS=<1 to 168> RENEW_NONCE=<8 to 64 letters or digits>
 #                         extends held claims' leases to CLAIM_LEASE_HOURS from now and saves each
 #                         claim with its new receipt (usnm-boinc claim renew, #2146); writes
@@ -933,7 +933,7 @@ case "${HANDOFF_STEP:-}" in
     [[ $hours =~ ^[0-9]+$ ]] && [ "$hours" -ge 1 ] && [ "$hours" -le 168 ] || fail "CLAIM_LEASE_HOURS is 1 to 168"
     [ -n "${HANDOFF_RENEW:-}" ] || fail "HANDOFF_RENEW names the claims to renew"
     IFS=, read -r -a renew_claims <<< "$HANDOFF_RENEW"
-    [ "${#renew_claims[@]}" -le 100 ] || fail "HANDOFF_RENEW is at most 100 claims"
+    [ "${#renew_claims[@]}" -le 500 ] || fail "HANDOFF_RENEW is at most 500 claims"
     renew_args=()
     for c in "${renew_claims[@]}"; do
       [[ $c =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}(:[0-9TZ:.+-]{10,40})?$ ]] ||

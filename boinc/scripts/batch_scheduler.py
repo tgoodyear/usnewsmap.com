@@ -1227,8 +1227,15 @@ SYNC_BUSY_STEP_SECONDS = 120
 # short of work and got none, so the next tick should claim again soon: on 26 Dec 2026 a sync held
 # the lock for 32 minutes, and the 30-minute collect after the claim put the next one off long past its release.
 SYNC_BUSY_COLLECT_SECONDS = 300
-# Held claims one renew step takes (#2146): each hand-off renew call is batched at STEP_IDS.
+# Held claims one renew step takes (#2146), unless --renew-batch says more. The step takes the
+# BOINC host's hand-off lock on its own, so each one waits for every step in flight and holds the
+# others up meanwhile: fewer, larger steps leave more of the lock to refill and collect.
 RENEW_BATCH = STEP_IDS
+# The most the renew step takes (handoff-job.sh and `usnm-boinc claim renew`).
+MAX_RENEW_BATCH = 500
+# Most characters one renew step's list takes. The step's settings reach podman in an env file, and
+# podman refuses a file with a line of 64 KiB or more: the step would renew nothing.
+RENEW_LIST_CHARS = 65_000
 # A tick renews as many steps as its plan's held claims need (renew_quota): a claim is due once
 # half its lease has gone, so every held claim must be renewed within that half-lease. With
 # about 115,000 claims on 36-hour leases and one step a tick, about half the leases lapsed
@@ -1423,12 +1430,18 @@ class Admission:
                 self._file = None
 
 
+def renew_entry(doc_id, message, claimed_at):
+    """One claim in the list a renew step takes."""
+    return f"{doc_id}:{message}" + (f":{claimed_at}" if claimed_at else "")
+
+
 class Transport:
     def __init__(self, config, directory, *, status_url=None, status_file=None,
                  batch_submit=False, batch_spool_out=False, batch_collect=False, batch_export=False,
                  export_together=False, onprem_handoff=(), timings=None, rest_journals=False, collect_parallel=1,
                  collect_group_jobs=None, skip_truncated=False, extra_claim_languages=(), skip_claim_languages=(),
                  step_lock_wait_secs=0, local_lock=False, ssh_reads=False, plan_scope=False, refill_worker=False,
+                 renew_batch=None,
                  collect_worker=False):
         self.config = config
         # --refill-worker: this plan's journals may move while the host reads them too.
@@ -1476,6 +1489,8 @@ class Transport:
         # --step-lock-wait-secs: how long LONG_LOCK_STEPS wait for the host's step lock (0: the host's own).
         require(0 <= step_lock_wait_secs <= MAX_STEP_LOCK_WAIT_SECS, "invalid --step-lock-wait-secs")
         self.step_lock_wait_secs = step_lock_wait_secs
+        require(renew_batch is None or STEP_IDS <= renew_batch <= MAX_RENEW_BATCH, "invalid --renew-batch")
+        self.renew_batch = renew_batch
         # Languages the claim takes beside the configuration's claim_languages (--claim-language):
         # a flag, so adding one doesn't change the allocation digest. It can only widen an
         # explicit list; without claim_languages the claim takes every routable language anyway.
@@ -2831,15 +2846,15 @@ class Transport:
 
     @timed("renew")
     def renew(self, claims):
-        """Extend the leases of held claims (#2146), at most STEP_IDS: `claims` are (doc id,
+        """Extend the leases of held claims (#2146), at most `renew_batch`: `claims` are (doc id,
         message sha256, claimed_at or None). One hand-off renew step; returns its summary, which
         names the claims renewed (with their new lease_until) and those no longer held. A failed
         step raises, once its summary is read if it got that far: the claims it renewed hold new
         receipts already."""
-        require(len(claims) <= STEP_IDS, "renew takes at most STEP_IDS claims a step")
+        require(len(claims) <= (self.renew_batch or RENEW_BATCH), "too many claims for one renew step")
         nonce = uuid.uuid4().hex
-        entries = [f"{doc_id}:{message}" + (f":{claimed_at}" if claimed_at else "")
-                   for doc_id, message, claimed_at in claims]
+        entries = [renew_entry(*claim) for claim in claims]
+        require(len(",".join(entries)) <= RENEW_LIST_CHARS, "too long a list for one renew step")
         failure = None
         try:
             self.step("handoff", "renew", HANDOFF_RENEW=",".join(entries), RENEW_NONCE=nonce,
@@ -4152,8 +4167,9 @@ class QueueFeed:
         another plan to claim. A claim is renewed when its page's journal here (`journals`: page
         -> this plan's current journal) isn't settled, or it has none yet, and more than half
         of its lease has gone; a claim recorded without its lease is due. At most renew_quota a
-        tick, those whose lease ends first, in steps of RENEW_BATCH. A failed renewal is logged and the tick goes on; a
-        claim no longer held is marked `lease_lost` and logged, and nothing is deleted."""
+        tick, those whose lease ends first, in steps of renew_batch, or fewer when
+        their list would be longer than RENEW_LIST_CHARS. A failed renewal is logged and the tick
+        goes on; a claim no longer held is marked `lease_lost` and logged, and nothing is deleted."""
         renew = getattr(self.transport, "renew", None)
         if renew is None:
             return
@@ -4178,14 +4194,33 @@ class QueueFeed:
         ordered = [page for _, page in sorted(due)[:quota]]
         # A failed step only delays its own claims (RENEW_RETRY_SECS): the later steps still run,
         # so one bad claim can't hold back the renewal of healthy ones.
-        for first in range(0, len(ordered), RENEW_BATCH):
-            self.renew_step(renew, ordered[first:first + RENEW_BATCH], now)
+        # Each step waits for the hand-off lock, so the claims that don't fit by their length are
+        # left to the next tick instead of taking a step of their own.
+        batch, first = self.renew_batch(), 0
+        for _ in range(-(-len(ordered) // batch)):
+            count = used = 0
+            for page in ordered[first:first + batch]:
+                used += len(renew_entry(*self.renew_claim(page))) + 1
+                if used > RENEW_LIST_CHARS:
+                    break
+                count += 1
+            self.renew_step(renew, ordered[first:first + count], now)
+            first += count
+
+    def renew_claim(self, page):
+        """The held claim of `page` as a renew step names it."""
+        claim = self.claims[page]
+        return claim["doc_id"], claim["message"], claim.get("claimed_at")
+
+    def renew_batch(self):
+        """The claims one renew step takes: --renew-batch, or RENEW_BATCH."""
+        return getattr(self.transport, "renew_batch", None) or RENEW_BATCH
 
     def renew_quota(self, now):
         """How many held claims this tick renews at most: the held claims spread over the ticks
         that fit in a quarter of the lease (renew_held must renew each within the half of its
         lease left once it is due), at least one step and with no upper cap, in whole
-        steps of RENEW_BATCH. The interval between ticks is measured from the last tick that
+        steps of renew_batch. The interval between ticks is measured from the last tick that
         renewed (`renew_tick_at` in the state), within RENEW_MIN_INTERVAL_SECS and a quarter of
         the lease; RENEW_DEFAULT_INTERVAL_SECS before there is one."""
         lease = int(self.config.get("lease_hours") or 24) * 3600
@@ -4196,14 +4231,14 @@ class QueueFeed:
         held = sum(1 for claim in self.claims.values()
                    if not claim.get("release") and "lease_lost" not in claim)
         ticks = max(1, int((lease / 4) // interval))
-        steps = max(1, -(-held // (ticks * RENEW_BATCH)))
+        steps = max(1, -(-held // (ticks * self.renew_batch())))
         if steps > RENEW_LONG_TICK_STEPS:
             # Not capped: a lapsed lease costs more than a long tick. Said each tick, so the
             # plan's lease_hours can be raised or its held claims cut.
             log_event({"event": "boinc_batch_renew_quota_large", "schema_version": 1,
                        "plan": self.config["plan"], "held": held, "steps": steps,
                        "interval_secs": int(interval), "lease_hours": lease // 3600})
-        return RENEW_BATCH * steps
+        return self.renew_batch() * steps
 
     @staticmethod
     def renew_retry_at(now):
@@ -4212,11 +4247,10 @@ class QueueFeed:
         return int(max(now, time.time())) + RENEW_RETRY_SECS
 
     def renew_step(self, renew, pages, now):
-        """One renew step of at most RENEW_BATCH claims. A failure marks its claims to wait
+        """One renew step of at most renew_batch claims. A failure marks its claims to wait
         RENEW_RETRY_SECS and is logged."""
         try:
-            summary = renew([(self.claims[page]["doc_id"], self.claims[page]["message"],
-                              self.claims[page].get("claimed_at")) for page in pages])
+            summary = renew([self.renew_claim(page) for page in pages])
         except (RuntimeError, ValueError, OSError) as error:
             retry_at = self.renew_retry_at(now)
             for page in pages:
@@ -8613,6 +8647,10 @@ def run_main(argv=None):
                         help="how long submit-remote and the gold steps wait for the BOINC host's step lock "
                              f"(0 to {MAX_STEP_LOCK_WAIT_SECS}; default 0: the host's own wait). Sent to "
                              "usnm-boinc-step as --lock-wait-secs, so install a launcher that takes it first")
+    parser.add_argument("--renew-batch", type=int, metavar="CLAIMS",
+                        help=f"held claims one renew step takes ({STEP_IDS} to {MAX_RENEW_BATCH}; default "
+                             f"{RENEW_BATCH}). Above {STEP_IDS} the BOINC host's server image must take as many "
+                             "first, or every renewal fails")
     parser.add_argument("--rest-journals", action="store_true",
                         help="list and fetch journals over the storage REST API with az's token")
     parser.add_argument("--local-lock", action="store_true",
@@ -8721,6 +8759,7 @@ def run_main(argv=None):
         require(args.collect_parallel == 1 or args.batch_collect, "--collect-parallel needs --batch-collect")
         require(args.collect_group_jobs is None or 1 <= args.collect_group_jobs <= MAX_COLLECT_GROUP_JOBS,
                 "invalid --collect-group-jobs")
+        require(args.renew_batch is None or STEP_IDS <= args.renew_batch <= MAX_RENEW_BATCH, "invalid --renew-batch")
         require(args.collect_group_jobs is None or args.batch_collect, "--collect-group-jobs needs --batch-collect")
         require(not args.export_together or (args.batch_export and config.get("source") == "queue"),
                 "--export-together needs --batch-export and a queue plan")
@@ -8838,6 +8877,7 @@ def run_main(argv=None):
                 extra_claim_languages=tuple(args.claim_language),
                 skip_claim_languages=tuple(args.skip_claim_language),
                 step_lock_wait_secs=args.step_lock_wait_secs, local_lock=args.local_lock,
+                renew_batch=args.renew_batch,
                 ssh_reads=args.ssh_reads, plan_scope=args.plan_scope,
                 refill_worker=args.refill_worker is not None,
                 collect_worker=args.collect_worker,
