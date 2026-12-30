@@ -1064,6 +1064,12 @@ MAX_STEP_LOCK_WAIT_SECS = 1200
 # 0 the host's own wait applies, as for every step). On 27 Dec 2026 one waited 682 s behind another
 # worker's slow spool-out, with the round's claims behind it.
 CLEANUP_LOCK_WAIT_SECS = 60
+# A renew step waits for the hand-off lock at its gate, and every later step waits behind it there.
+# On 30 Dec 2026 one waited 343 s for the collect worker's inventory to end, and the refill's claim
+# and export, which could have run beside that inventory, stood still for as long. So it gives up
+# after this and its claims are tried again (RENEW_RETRY_SECS), unless one of them is near the end
+# of its lease (renew_lock_wait).
+RENEW_LOCK_WAIT_SECS = 150
 # Plans that tick side by side (#1836, --plan-scope): the BOINC host's steps that take the plan's
 # scope (onprem-step.sh PLAN_SCOPE). Its hand-off steps, spool-out and batch-inventory then share
 # the host's hand-off lock with other plans' and take one of the plan's own; batch-inventory, renew,
@@ -2887,7 +2893,7 @@ class Transport:
             self.step("handoff", "release", HANDOFF_DOCS=",".join(group))
 
     @timed("renew")
-    def renew(self, claims):
+    def renew(self, claims, lock_wait_secs=None):
         """Extend the leases of held claims (#2146), at most `renew_batch`: `claims` are (doc id,
         message sha256, claimed_at or None). One hand-off renew step; returns its summary, which
         names the claims renewed (with their new lease_until) and those no longer held. A failed
@@ -2899,7 +2905,8 @@ class Transport:
         require(len(",".join(entries)) <= RENEW_LIST_CHARS, "too long a list for one renew step")
         failure = None
         try:
-            self.step("handoff", "renew", HANDOFF_RENEW=",".join(entries), RENEW_NONCE=nonce,
+            self.step("handoff", "renew", _lock_wait_secs=lock_wait_secs,
+                      HANDOFF_RENEW=",".join(entries), RENEW_NONCE=nonce,
                       CLAIM_LEASE_HOURS=self.config["lease_hours"])
         except RuntimeError as error:
             failure = error
@@ -4314,11 +4321,21 @@ class QueueFeed:
         step can wait for the hand-off lock longer than RENEW_RETRY_SECS after it."""
         return int(max(now, time.time())) + RENEW_RETRY_SECS
 
+    def renew_lock_wait(self, pages, now):
+        """How long the renewal of `pages` waits for the hand-off lock: RENEW_LOCK_WAIT_SECS while
+        each claim has a quarter of its lease left, which is time for many more tries. None, the
+        step's usual wait, when one has less or its lease isn't known."""
+        spare = int(self.config.get("lease_hours") or 24) * 3600 / 4
+        ends = [self.claims[page].get("lease_until") for page in pages]
+        near = any(type(until) is not int or until - now < spare for until in ends)
+        return None if near else RENEW_LOCK_WAIT_SECS
+
     def renew_step(self, renew, pages, now):
         """One renew step of at most renew_batch claims. A failure marks its claims to wait
         RENEW_RETRY_SECS and is logged."""
         try:
-            summary = renew([self.renew_claim(page) for page in pages])
+            summary = renew([self.renew_claim(page) for page in pages],
+                            lock_wait_secs=self.renew_lock_wait(pages, now))
         except (RuntimeError, ValueError, OSError) as error:
             retry_at = self.renew_retry_at(now)
             for page in pages:
