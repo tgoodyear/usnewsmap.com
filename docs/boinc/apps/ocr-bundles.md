@@ -884,8 +884,9 @@ it. The digests are shortened here:
 ```
 
 - Only a plan that sends bundles can have the list, and each image needs its own version.
-- The list holds at most 8 workers, the one the plan began with first. At the next rotation, add
-  the outgoing worker to its end, unless it is listed already. Never reorder or shorten it.
+- The list and the present worker are at most 8 workers together, and the one the plan began with
+  comes first. At the next rotation, add the outgoing worker to the end of the list, unless it is
+  there already. Never reorder or shorten it.
   The plan's hash is taken with that first worker, so the plan keeps its name, state, journals and
   archive batches.
 - Jobs already made for an earlier worker stay the plan's. They are submitted pinned to that
@@ -895,6 +896,10 @@ it. The digests are shortened here:
   the exporter, not from the plan. If the server image of step 2 changes one of them, let the
   ticks finish every `prepared` page before that switch: exported again after it, such a page
   would get another job id, and the plan would refuse it.
+- An export of Penn State pages that stopped half way can leave a page's job id under
+  `psu-pages/<plan>/<page>` without a journal. The plan can't see it, and exports the page with the
+  new worker, which that file refuses. Before the change, run such an export again until each of
+  those ids has its journal ([Penn State pages](penn-state-pages.md)).
 - A checkout or controller from before this field refuses a config that has it. Install both first,
   on every program that reads the config.
 

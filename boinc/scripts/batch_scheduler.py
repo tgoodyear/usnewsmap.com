@@ -218,8 +218,8 @@ OPTIONAL_FIELDS = {
     "page_deadline_secs", "scan_stage", "scan_in_place", "column_cut", "column_cut_app_version",
     "reread_list", "reread_list_sha256", "earlier_workers",
 }
-# The workers a plan may have had before its present one (`earlier_workers`), at most.
-EARLIER_WORKERS_MAX = 8
+# The workers a plan may have, the present one and its `earlier_workers`, at most.
+WORKERS_MAX = 8
 # A re-read list (#2122) is at most this many bytes: one page key a line.
 REREAD_LIST_MAX_BYTES = 4 << 20
 # A plan's own page deadline: the CPU seconds the engine gets for one page (the job's
@@ -580,8 +580,8 @@ def _validate_earlier_workers(config):
     workers = config["earlier_workers"]
     require("bundle_app_version" in config
             and any(size > 1 for size in config.get("pages_per_unit", {}).values())
-            and isinstance(workers, list) and 1 <= len(workers) <= EARLIER_WORKERS_MAX,
-            f"earlier_workers lists 1 to {EARLIER_WORKERS_MAX} workers of a plan that sends bundles")
+            and isinstance(workers, list) and workers,
+            "earlier_workers lists the workers of a plan that sends bundles")
     for worker in workers:
         require(isinstance(worker, dict) and set(worker) == {"image", "bundle_app_version"}
                 and isinstance(worker["image"], str)
@@ -594,6 +594,9 @@ def _validate_earlier_workers(config):
     require(pins.get(config["image"], config["bundle_app_version"]) == config["bundle_app_version"],
             "the plan's image is among earlier_workers with another bundle_app_version")
     pins[config["image"]] = config["bundle_app_version"]
+    # With the present one, so that going back, which lists it too, always stays possible.
+    require(len(pins) <= WORKERS_MAX,
+            f"earlier_workers and the present worker are more than {WORKERS_MAX} workers")
     require(len(set(pins.values())) == len(pins), "earlier_workers has two images with one bundle_app_version")
 
 

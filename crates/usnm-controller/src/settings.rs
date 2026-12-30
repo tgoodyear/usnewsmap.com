@@ -522,16 +522,17 @@ impl Settings {
             let same = pins.insert(&c.image, now).is_none_or(|pin| pin == now);
             let versions: BTreeSet<i64> = pins.values().copied().collect();
             ensure!(
-                (1..=8).contains(&workers.len())
+                !workers.is_empty()
+                    && pins.len() <= 8
                     && c.sends_bundles()
                     && once
                     && same
                     && versions.len() == pins.len()
-                    && workers.iter().all(|w| {
-                        image_digest(&w.image) && (1..=999_999_999).contains(&w.bundle_app_version)
+                    && pins.iter().all(|(image, pin)| {
+                        image_digest(image) && (1..=999_999_999).contains(pin)
                     }),
-                "earlier_workers are 1 to 8 images of a plan that sends bundles, each once and \
-                 with its own bundle_app_version"
+                "earlier_workers and the present worker are at most 8 images of a plan that sends \
+                 bundles, each once and with its own bundle_app_version"
             );
         }
         ensure!(
@@ -1137,6 +1138,22 @@ pub(crate) mod tests {
             Value::Null,
         ] {
             assert!(read(&with(&new, earlier.clone())).is_err(), "{earlier}");
+        }
+        // Eight workers with the present one, so that the list for going back holds them all.
+        let many = |n: i64| -> Value {
+            (1..=n)
+                .map(|n| serde_json::json!({"image": format!("sha256:{n:064x}"), "bundle_app_version": n}))
+                .collect()
+        };
+        assert!(read(&with(&new, many(7))).is_ok());
+        assert!(read(&with(&new, many(8))).is_err());
+        // The digest doesn't cover the present worker, so it is looked at too.
+        for (image, pin) in [("x", 114), (new["image"].as_str().unwrap(), 0)] {
+            let now = serde_json::json!({"image": image, "bundle_app_version": pin});
+            assert!(
+                read(&with(&now, serde_json::json!([old]))).is_err(),
+                "{now}"
+            );
         }
         let mut alone = forward.clone();
         alone["pages_per_unit"] = serde_json::json!({"ocr-bulk": 1});

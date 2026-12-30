@@ -1388,16 +1388,26 @@ pub fn exports(
         let image = left.get(page.page.as_str()).copied().unwrap_or(&c.image);
         images.entry(image).or_default().push(page);
     }
+    // The journals of the pages at hand, read out once for all the images.
+    let mut known: BTreeMap<&str, Vec<&str>> = pages
+        .iter()
+        .map(|p| (p.page.as_str(), Vec::new()))
+        .collect();
+    for (id, journal) in journals {
+        if let Some(ids) = known.get_mut(journal.page()) {
+            ids.push(id);
+        }
+    }
     images
         .into_iter()
-        .flat_map(|(image, pages)| exports_with(image, settings, journals, &pages))
+        .flat_map(|(image, pages)| exports_with(image, settings, &known, &pages))
         .collect()
 }
 
 fn exports_with(
     image: &str,
     settings: &Settings,
-    journals: &Journals,
+    known: &BTreeMap<&str, Vec<&str>>,
     pages: &[&Ready],
 ) -> Vec<Vec<(&'static str, String)>> {
     let c = &settings.controller;
@@ -1411,10 +1421,6 @@ fn exports_with(
     } else {
         EXPORT_BATCHES
     };
-    let mut known: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (id, journal) in journals {
-        known.entry(journal.page()).or_default().push(id);
-    }
     // What a page adds to the lists, with a comma an item.
     let chars = |p: &Ready| -> usize {
         let jobs = known.get(p.page.as_str()).into_iter().flatten();

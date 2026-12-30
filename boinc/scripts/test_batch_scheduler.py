@@ -7321,11 +7321,17 @@ class BundleTests(unittest.TestCase):
                 self.assertEqual(batch.worker_pins(config), {old["image"]: 106, new["image"]: 114})
             # The same change without the list is another plan.
             self.assertNotEqual(batch.digest(load({**before, **new})), digest)
+
+            def many(count):
+                return [{"image": f"sha256:{n:064x}", "bundle_app_version": n} for n in range(1, count + 1)]
+
+            # Eight workers with the present one, so that the list for going back holds them all.
+            load({**after, "earlier_workers": many(7)})
             for bad in ([], {}, [old, old], [{"image": old["image"]}], [{**old, "bundle_app_version": True}],
                         [{**old, "image": "x"}], [{**new, "bundle_app_version": 113}], [{**old, "more": 1}], None,
                         [{**old, "bundle_app_version": 114}], [{**old, "bundle_app_version": 1000000000}],
                         [old, {"image": "sha256:" + "c" * 64, "bundle_app_version": 106}],
-                        [{"image": f"sha256:{n:064x}", "bundle_app_version": 1} for n in range(9)]):
+                        many(8)):
                 with self.assertRaisesRegex(ValueError, "earlier_workers|earlier worker"):
                     load({**after, "earlier_workers": bad})
             unpinned = {k: v for k, v in after.items() if k not in ("bundle_app_version", "pages_per_unit")}
