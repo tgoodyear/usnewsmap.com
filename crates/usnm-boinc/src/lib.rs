@@ -201,17 +201,21 @@ pub(crate) fn set_mode(path: &Path, wanted: std::fs::Permissions) -> std::io::Re
     let ask = std::os::unix::fs::PermissionsExt::mode(&wanted) & 0o7777;
     let set = std::fs::set_permissions(path, wanted);
     #[cfg(unix)]
-    if matches!(&set, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
-        let has = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path)?.permissions());
-        return if grants(has, ask) { Ok(()) } else { set };
-    }
+    let set = accept_refusal(path, ask, set);
     set
 }
 
-/// Whether a file of mode `has` allows all that mode `ask` does.
+/// Turns a refused mode change into success if the file at `path` already allows all that mode
+/// `ask` does. Any other result is returned as it is.
 #[cfg(unix)]
-fn grants(has: u32, ask: u32) -> bool {
-    has & ask == ask
+fn accept_refusal(path: &Path, ask: u32, set: std::io::Result<()>) -> std::io::Result<()> {
+    if matches!(&set, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+        let has = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path)?.permissions());
+        if has & ask == ask {
+            return Ok(());
+        }
+    }
+    set
 }
 
 pub(crate) fn atomic_with_permissions(
@@ -3752,7 +3756,8 @@ mod scan_group_tests {
 
 #[cfg(all(test, unix))]
 mod set_mode_tests {
-    use super::{grants, set_mode};
+    use super::{accept_refusal, set_mode};
+    use std::io::{Error, ErrorKind};
     use std::os::unix::fs::PermissionsExt as _;
 
     fn mode(bits: u32) -> std::fs::Permissions {
@@ -3761,13 +3766,21 @@ mod set_mode_tests {
 
     #[test]
     fn a_refused_change_passes_only_if_the_file_already_grants_it() {
-        // Another user's file at 0644: the system refuses the change, and nothing is missing.
-        // As root the call is allowed and changes nothing.
-        set_mode("/etc/passwd".as_ref(), mode(0o644)).unwrap();
-        // What a Windows folder shows under WSL.
-        assert!(grants(0o100_777, 0o644));
-        assert!(!grants(0o100_600, 0o644));
-        assert!(!grants(0o100_640, 0o644));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let after = |has: u32, refusal: ErrorKind| {
+            std::fs::set_permissions(file.path(), mode(has)).unwrap();
+            accept_refusal(file.path(), 0o644, Err(Error::from(refusal)))
+        };
+        // 0777 is what a Windows folder shows under WSL.
+        after(0o777, ErrorKind::PermissionDenied).unwrap();
+        after(0o644, ErrorKind::PermissionDenied).unwrap();
+        for short in [0o600, 0o640] {
+            let e = after(short, ErrorKind::PermissionDenied).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        }
+        // Any other failure stands, whatever the mode.
+        let e = after(0o777, ErrorKind::ReadOnlyFilesystem).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ReadOnlyFilesystem);
     }
 
     #[test]
