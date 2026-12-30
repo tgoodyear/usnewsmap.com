@@ -18,6 +18,12 @@ use usnm_state::{
 /// that gives up took nothing, and the next tick claims again.
 const PULL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long `claim retire-settled` waits for the `ocr-sync` lock. Its hand-off step holds the
+/// hand-off lock alone, so every other step on the BOINC host waits with it. A run that gives up
+/// changed nothing and says `sync_lock_busy` in its summary; the controller waits with no
+/// hand-off lock held and asks again.
+const RETIRE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The summary `claim pull` writes for the controller.
 fn pull_summary(
     nonce: &str,
@@ -806,7 +812,27 @@ async fn run_command(command: ClaimCommands, touched: &mut Touched) -> anyhow::R
                     )?)?)
                 };
                 let state = State::new(docs);
-                let lock = usnm_ocr_local::boinc::Held::take(&state).await?;
+                let Some(lock) =
+                    usnm_ocr_local::boinc::Held::take_within(&state, RETIRE_LOCK_WAIT).await?
+                else {
+                    let body = serde_json::json!({
+                        "schema_version": 1,
+                        "nonce": nonce,
+                        "confirm": confirm,
+                        "sync_lock_busy": true,
+                        "counts": {},
+                        "settled": [],
+                        "refused": [],
+                        "rereads": [],
+                        "settled_claims": [],
+                    });
+                    crate::atomic(&summary, &serde_json::to_vec_pretty(&body)?)?;
+                    eprintln!(
+                        "retired nothing: another run still held the ocr-sync lock after {} s",
+                        RETIRE_LOCK_WAIT.as_secs()
+                    );
+                    return Ok(());
+                };
                 Some((state, lock))
             };
             let body = async {
@@ -944,7 +970,7 @@ async fn failed_record(
 mod tests {
     use super::{
         parse_renew_claim, parse_reread, parse_retire_claim, run, table_changes, Asked,
-        ClaimChange, ClaimCommands, Touched, CLAIM_FILES_WAIT, PULL_LOCK_WAIT,
+        ClaimChange, ClaimCommands, Touched, CLAIM_FILES_WAIT, PULL_LOCK_WAIT, RETIRE_LOCK_WAIT,
     };
     use std::sync::Arc;
     use usnm_state::{docs::FileDocs, state::State};
@@ -1001,6 +1027,57 @@ mod tests {
         assert_eq!(body["received"], 0);
         assert_eq!(body["claims"], serde_json::json!([]));
         // The message is still there, and not hidden, for the next pull.
+        assert_eq!(queue.peek("ocr-bulk", 32).await.unwrap(), ["a message"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retire_that_finds_the_sync_lock_held_changes_nothing_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let url = |name: &str| {
+            std::fs::create_dir_all(path(name)).unwrap();
+            path(name).to_str().unwrap().to_string()
+        };
+        let state = State::new(Arc::new(FileDocs::open(path("state.json")).unwrap()));
+        state
+            .lock(
+                usnm_ocr_local::LOCK,
+                "ocr-sync-run",
+                chrono::Duration::minutes(15),
+            )
+            .await
+            .unwrap();
+        let queue_url = url("queue");
+        let queue = usnm_store::queue::open(&queue_url).unwrap();
+        queue.send("ocr-bulk", "a message").await.unwrap();
+        let (sha, job) = ("a".repeat(64), "b".repeat(64));
+        let started = tokio::time::Instant::now();
+        run(ClaimCommands::RetireSettled {
+            handoff_url: url("handoff"),
+            curated_url: url("curated"),
+            claims: vec![],
+            confirm: true,
+            rereads: vec![],
+            settled: vec![format!(
+                "sn83045462_1890-05-03_ed-1_seq-7:{sha}:2026-12-30T01:00:00Z:{job}"
+            )],
+            queue_url: Some(queue_url),
+            summary: path("retire-settled.json"),
+            nonce: "abcdefgh12".into(),
+            state_file: Some(path("state.json")),
+            cosmos: None,
+        })
+        .await
+        .unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= RETIRE_LOCK_WAIT, "{waited:?}");
+        assert!(waited < RETIRE_LOCK_WAIT * 3 / 2, "{waited:?}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path("retire-settled.json")).unwrap()).unwrap();
+        assert_eq!(body["sync_lock_busy"], true);
+        assert_eq!(body["nonce"], "abcdefgh12");
+        assert_eq!(body["settled_claims"], serde_json::json!([]));
+        assert_eq!(std::fs::read_dir(path("handoff")).unwrap().count(), 0);
         assert_eq!(queue.peek("ocr-bulk", 32).await.unwrap(), ["a message"]);
     }
 

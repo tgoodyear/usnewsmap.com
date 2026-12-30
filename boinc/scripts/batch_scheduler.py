@@ -2890,7 +2890,24 @@ class Transport:
         one the step finds so (the job published, or a first attempt; the ledger's latest
         outcome for the page an import) gets already_imported and its message deleted; the
         summary's `settled_claims` lists each. `lock_wait_secs` shortens the wait for the
-        hand-off lock. A failed step raises."""
+        hand-off lock. A step that finds ocr-sync holding its lock changes nothing. With
+        `rereads`, whose newer messages stay hidden if nothing settles them, it is asked again
+        after a pause with no hand-off lock held, until those steps and pauses have taken
+        SYNC_LOCK_WAIT_SECONDS, not counting a wait for the hand-off lock (as claim does); without,
+        a later tick settles the same claims. A failed step, or a lock still held, raises."""
+        waited = 0.0  # on ocr-sync's lock, those steps included
+        while True:
+            started = time.monotonic()
+            summary = self.retire_settled_step(claims, confirm, rereads, settled, lock_wait_secs)
+            if summary.get("sync_lock_busy") is not True:
+                return summary
+            waited += min(time.monotonic() - started, SYNC_BUSY_STEP_SECONDS) + SYNC_LOCK_PAUSE_SECONDS
+            if not rereads or waited >= SYNC_LOCK_WAIT_SECONDS:
+                raise RuntimeError("retire-settled changed nothing: another run holds the ocr-sync lock")
+            time.sleep(SYNC_LOCK_PAUSE_SECONDS)
+
+    def retire_settled_step(self, claims, confirm, rereads, settled, lock_wait_secs):
+        """One step of retire_settled; returns its summary."""
         require(0 < len(claims) + len(settled) and len(claims) <= STEP_IDS,
                 "retire-settled takes 1 to STEP_IDS claims a step")
         require(len(rereads) <= STEP_IDS and (confirm or not rereads), "re-reads are settled only when confirmed")
@@ -3907,6 +3924,7 @@ class QueueFeed:
             rereads = [(page, claim) for page, claim in settled if page in retired]
             done = set()
             if rereads:
+                self.persist()  # the other new claims, as this may wait for the ocr-sync lock
                 try:
                     done = self.settle_rereads(rereads, owned, now, errors)
                 except (RuntimeError, ValueError, OSError) as error:
