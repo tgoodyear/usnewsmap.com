@@ -196,7 +196,8 @@ jobs:
           # Apple clang, Xcode (its ar, strip, codesign and otool), the SDK, the linker, the macOS
           # build the compiler targets, then CMake, make and git. Each value is read on its own
           # line, so a missing tool fails the step and does not just change the hash (the
-          # runner's Bash is 3.2, which has no inherit_errexit).
+          # runner's Bash is 3.2, which has no inherit_errexit). `sed -n 1p` reads to the end,
+          # where `head -n 1` can leave make writing to a closed pipe, which fails the step.
           sdk=$(xcrun --show-sdk-version)
           sdk_build=$(xcrun --show-sdk-build-version)
           os=$(sw_vers -productVersion)
@@ -206,10 +207,10 @@ jobs:
             clang --version
             xcodebuild -version
             echo "sdk $sdk $sdk_build"
-            ld -v 2>&1 | head -n 1
+            ld -v 2>&1 | sed -n 1p
             echo "macos $os $os_build"
-            cmake --version | head -n 1
-            /usr/bin/make --version | head -n 1
+            cmake --version | sed -n 1p
+            /usr/bin/make --version | sed -n 1p
             git --version
           } > "$list"
           cat "$list"
