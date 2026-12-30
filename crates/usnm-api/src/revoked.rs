@@ -57,8 +57,12 @@ const RETRY: Duration = Duration::from_secs(10);
 /// the routes' `MAX_ALTO_BYTES`, so a withdrawn file too large to serve doesn't hide an older one.
 const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
 
-/// How many files' answers are remembered. A file never changes.
+/// How many files' stored times are remembered. A file never changes.
 const FILES: u64 = 50_000;
+
+/// How many bytes of what files say about themselves are remembered. A worker's file can say
+/// megabytes, so these are counted by size.
+const HEAD_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +178,11 @@ impl Revocation {
         if self.has_pages() {
             out.push(self.listed.contains(&doc).into());
         }
+        // Only a BOINC read has a host, or a mark that the import takes. Another node's file isn't
+        // read to learn that.
+        if (self.hosts.is_some() || self.column_cut_reread.is_some()) && !by_boinc(node) {
+            out.push(Answer::No);
+        }
         if self.run.is_some() {
             out.push(Answer::Unknown);
         }
@@ -241,7 +250,7 @@ impl Revocation {
         if let Some(hosts) = &self.hosts {
             // The release takes a BOINC read's host from the quality database, which may know
             // one that an old file has no note of.
-            out.push(if head.hosts.is_empty() && by_boinc(node) {
+            out.push(if head.hosts.is_empty() {
                 Answer::Unknown
             } else {
                 head.hosts.iter().any(|h| hosts.contains(h)).into()
@@ -252,6 +261,17 @@ impl Revocation {
         }
         out
     }
+}
+
+/// About how many bytes a remembered [`Reading`] takes.
+fn head_size(path: &str, r: &Reading) -> u32 {
+    let text = [&r.engine, &r.software, &r.processed, &r.column_cut_reread]
+        .into_iter()
+        .flatten()
+        .map(String::capacity)
+        .sum::<usize>();
+    let hosts = r.hosts.capacity() * size_of::<u64>();
+    u32::try_from(size_of::<Reading>() + path.len() + text + hosts).unwrap_or(u32::MAX)
 }
 
 /// Whether `node` stands for the BOINC project's reads.
@@ -318,7 +338,10 @@ impl Default for Revoked {
         Self {
             loaded: Mutex::default(),
             loading: tokio::sync::Mutex::default(),
-            heads: Cache::new(FILES),
+            heads: Cache::builder()
+                .max_capacity(HEAD_BYTES)
+                .weigher(|path: &String, r: &Arc<Reading>| head_size(path, r))
+                .build(),
             stored: Cache::new(FILES),
         }
     }
@@ -619,6 +642,45 @@ mod tests {
         assert!(hit(json!({"hosts": [208]}), "boinc-1", OLD, &large).await);
         let over = "x".repeat(MAX_READ_BYTES + 1);
         assert!(hit(json!({"to": "2026-12-01T00:00:00Z"}), "node1", OLD, &over).await);
+    }
+
+    /// Only a BOINC read can match a host or a re-read list, so another node's file isn't read.
+    #[tokio::test]
+    async fn another_nodes_file_is_not_read_for_a_host_or_a_list() {
+        let over = "x".repeat(MAX_READ_BYTES + 1);
+        for r in [
+            json!({"hosts": [208]}),
+            json!({"column_cut_reread": list()}),
+        ] {
+            assert!(!hit(r, "node1", OLD, &over).await);
+        }
+    }
+
+    /// What is remembered of the files is limited by its size, not by the number of files.
+    #[tokio::test]
+    async fn large_headers_do_not_fill_the_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalStore::new(dir.path()));
+        let time = "9".repeat(5 * 1024 * 1024);
+        let head = format!("<alto><processingDateTime>{time}</processingDateTime>");
+        let (revoked, builds) = (Revoked::default(), Builds::default());
+        for i in 0..6 {
+            let path = format!("{i}.xml");
+            store
+                .put_new(&path, head.clone().into_bytes(), "text/xml")
+                .await
+                .unwrap();
+            let r = revoked.head(&store, &builds, &path).await.unwrap();
+            assert_eq!(r.processed.as_deref(), Some(time.as_str()));
+        }
+        revoked.heads.run_pending_tasks().await;
+        assert!(revoked.heads.entry_count() >= 1);
+        assert!(revoked.heads.weighted_size() <= HEAD_BYTES);
+        let hosts = Reading {
+            hosts: vec![1; 1000],
+            ..Reading::default()
+        };
+        assert!(head_size("", &hosts) >= 8000);
     }
 
     /// Requests for one file share its read, which takes one permit.

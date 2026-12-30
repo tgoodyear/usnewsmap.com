@@ -237,8 +237,15 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
                 Some(r) => r == read_hash(&found.node, &found.stamp),
                 None => found.newest,
             };
+            // Storing a newer reading, withdrawn itself, can change that for a release that
+            // doesn't say, with the file and the release as they were.
+            let other = if engine.is_some() && !same {
+                ".other"
+            } else {
+                ""
+            };
             (
-                format!("\"{}.{}.{release}\"", found.node, found.stamp),
+                format!("\"{}.{}.{release}{other}\"", found.node, found.stamp),
                 engine.filter(|_| same),
                 batch.filter(|_| same),
             )
@@ -641,8 +648,15 @@ async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, 
     let (key, source, fetch) = match r.text {
         Text::Ours(found) | Text::Merged(found) => (
             // A merged page's body isn't found by a `source=ours` request
-            // for the same file, which refuses it.
-            format!("words|{}|{}|{}", r.release, whose.kind(), found.path),
+            // for the same file, which refuses it. Nor is one that names the release's engine by
+            // a request that finds a newer file stored.
+            format!(
+                "words|{}|{}|{}|{}",
+                r.release,
+                whose.kind(),
+                r.engine.is_some(),
+                found.path
+            ),
             SourceOut {
                 kind: whose.kind(),
                 engine: r.engine,
