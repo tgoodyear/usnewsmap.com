@@ -292,11 +292,13 @@ mv "$ETC/api-$idle.env.new" "$ETC/api-$idle.env"
 systemctl restart "usnm-api@$idle.service"
 ready=false
 deadline=$((SECONDS + READY_SECS))
-while [ "$SECONDS" -lt "$deadline" ]; do
+# Checks at least once, however late the first check comes.
+while true; do
   if curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:$port/readyz"; then
     ready=true
     break
   fi
+  [ "$SECONDS" -lt "$deadline" ] || break
   systemctl is-active --quiet "usnm-api@$idle.service" || break
   sleep 2
 done
