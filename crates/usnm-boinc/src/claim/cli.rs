@@ -20,7 +20,8 @@ const PULL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long `claim retire-settled` waits for the `ocr-sync` lock. Its hand-off step holds the
 /// hand-off lock alone, so every other step on the BOINC host waits with it. A run that gives up
-/// changed nothing, and the controller settles the same claims on a later tick.
+/// changed nothing and says `sync_lock_busy` in its summary; the controller waits with no
+/// hand-off lock held and asks again.
 const RETIRE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The summary `claim pull` writes for the controller.
@@ -811,14 +812,27 @@ async fn run_command(command: ClaimCommands, touched: &mut Touched) -> anyhow::R
                     )?)?)
                 };
                 let state = State::new(docs);
-                let lock = usnm_ocr_local::boinc::Held::take_within(&state, RETIRE_LOCK_WAIT)
-                    .await?
-                    .with_context(|| {
-                        format!(
-                            "retired nothing: another run still held the ocr-sync lock after {} s",
-                            RETIRE_LOCK_WAIT.as_secs()
-                        )
-                    })?;
+                let Some(lock) =
+                    usnm_ocr_local::boinc::Held::take_within(&state, RETIRE_LOCK_WAIT).await?
+                else {
+                    let body = serde_json::json!({
+                        "schema_version": 1,
+                        "nonce": nonce,
+                        "confirm": confirm,
+                        "sync_lock_busy": true,
+                        "counts": {},
+                        "settled": [],
+                        "refused": [],
+                        "rereads": [],
+                        "settled_claims": [],
+                    });
+                    crate::atomic(&summary, &serde_json::to_vec_pretty(&body)?)?;
+                    eprintln!(
+                        "retired nothing: another run still held the ocr-sync lock after {} s",
+                        RETIRE_LOCK_WAIT.as_secs()
+                    );
+                    return Ok(());
+                };
                 Some((state, lock))
             };
             let body = async {
@@ -1017,7 +1031,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_retire_that_finds_the_sync_lock_held_gives_up_soon_and_changes_nothing() {
+    async fn a_retire_that_finds_the_sync_lock_held_changes_nothing_and_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
         let url = |name: &str| {
@@ -1038,7 +1052,7 @@ mod tests {
         queue.send("ocr-bulk", "a message").await.unwrap();
         let (sha, job) = ("a".repeat(64), "b".repeat(64));
         let started = tokio::time::Instant::now();
-        let error = run(ClaimCommands::RetireSettled {
+        run(ClaimCommands::RetireSettled {
             handoff_url: url("handoff"),
             curated_url: url("curated"),
             claims: vec![],
@@ -1054,15 +1068,15 @@ mod tests {
             cosmos: None,
         })
         .await
-        .unwrap_err();
+        .unwrap();
         let waited = started.elapsed();
-        assert!(
-            format!("{error:#}").contains("retired nothing"),
-            "{error:#}"
-        );
         assert!(waited >= RETIRE_LOCK_WAIT, "{waited:?}");
         assert!(waited < RETIRE_LOCK_WAIT * 3 / 2, "{waited:?}");
-        assert!(!path("retire-settled.json").exists());
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path("retire-settled.json")).unwrap()).unwrap();
+        assert_eq!(body["sync_lock_busy"], true);
+        assert_eq!(body["nonce"], "abcdefgh12");
+        assert_eq!(body["settled_claims"], serde_json::json!([]));
         assert_eq!(std::fs::read_dir(path("handoff")).unwrap().count(), 0);
         assert_eq!(queue.peek("ocr-bulk", 32).await.unwrap(), ["a message"]);
     }
