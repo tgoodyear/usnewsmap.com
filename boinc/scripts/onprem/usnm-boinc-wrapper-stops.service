@@ -1,0 +1,22 @@
+[Unit]
+Description=Daily read of BOINC task output for containers that could not be stopped (#2796)
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/usnm-boinc/wrapper-stops.env
+StateDirectory=usnm-boinc-feed-source
+# The file has the ids of volunteers' computers.
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/usnm-feed-monitor/feed_collect.py wrapper-stops $SCAN_ARGS --output /var/lib/usnm-boinc-feed-source/wrapper-stops.json
+TimeoutStartSec=30min
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Rootful Podman needs metadata/lock writes even for an exec that only reads the DB.
+# Match these paths to the existing host's Podman storage configuration before install.
+ReadWritePaths=/run/containers/storage /run/libpod /var/lib/containers/storage

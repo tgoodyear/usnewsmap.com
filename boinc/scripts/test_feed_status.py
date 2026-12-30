@@ -445,6 +445,36 @@ class DurationTest(unittest.TestCase):
                              ("unknown", reason))
             self.assertNotEqual(checks["collection"]["state"], "healthy")
 
+    def test_wrapper_stops_is_opt_in_and_fires_on_a_fault_or_without_a_daily_scan(self):
+        # #2796: a suspended task kept running on volunteers' computers and only a volunteer noticed.
+        self.assertNotIn("wrapper_stops", self.tick(0))
+        self.state = {}
+        clean = {"status": "ok", "reason": "no_fault", "until": NOW - 600, "results": 0, "hosts": 0, "versions": []}
+        self.facts["wrapper_stops"] = clean
+        checks = self.tick(0)
+        self.assertEqual((checks["wrapper_stops"]["state"], checks["wrapper_stops"]["seconds"]), ("healthy", 600))
+        self.facts["wrapper_stops"] = clean | {"status": "fault", "reason": "container_not_stopped", "until": NOW,
+                                               "results": 3, "hosts": 2, "versions": ["usnm_ocr 114"]}
+        checks = self.tick(60)
+        self.assertEqual({key: checks["wrapper_stops"][key] for key in ("state", "reason", "results", "hosts", "versions")},
+                         {"state": "firing", "reason": "container_not_stopped", "results": 3, "hosts": 2,
+                          "versions": ["usnm_ocr 114"]})
+        metrics = F.metrics(self.document)
+        self.assertIn('boinc_feed_results{check="wrapper_stops"} 3', metrics)
+        self.assertIn('boinc_feed_hosts{check="wrapper_stops"} 2', metrics)
+        # It stays until a scan finds none, however old the last one is.
+        self.assertEqual(self.tick(F.WRAPPER_STOPS_MAX_AGE_S + 60)["wrapper_stops"]["reason"], "container_not_stopped")
+        self.facts["wrapper_stops"] = clean | {"until": NOW}
+        self.assertEqual(self.tick(F.WRAPPER_STOPS_MAX_AGE_S)["wrapper_stops"]["state"], "healthy")
+        checks = self.tick(F.WRAPPER_STOPS_MAX_AGE_S + 60)
+        self.assertEqual((checks["wrapper_stops"]["state"], checks["wrapper_stops"]["reason"]), ("firing", "scan_stale"))
+        for reason, state in (("scan_missing", "firing"), ("scan_invalid", "unknown"), ("scan_unreadable", "unknown"),
+                              ("not_reported", "unknown")):
+            self.facts["wrapper_stops"] = clean | {"status": "unknown", "reason": reason, "until": None}
+            checks = self.tick(F.WRAPPER_STOPS_MAX_AGE_S + 120)
+            self.assertEqual((checks["wrapper_stops"]["state"], checks["wrapper_stops"]["reason"]), (state, reason))
+        self.assertNotEqual(checks["collection"]["state"], "healthy")
+
     def test_server_root_disk_is_opt_in_and_fires_under_the_free_space_floor(self):
         # #2508: the root filesystem filled and a tick failed in submit with nothing firing first.
         self.assertNotIn("server_root_disk", self.tick(0))
