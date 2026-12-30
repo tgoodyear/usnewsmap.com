@@ -43,15 +43,18 @@ CONFIG = dict(fixture='qwen-cpu', server_command=['server'],
 DATA = b'{"transcription":"actual inference", "unit_error":null}'
 
 class RegisteredVersionRouting(unittest.TestCase):
-    def test_retry_rejects_ambiguous_versions_before_inspecting_worker(self):
-        db = MagicMock()
-        with patch.object(S, "db_connect", return_value=db), \
-                patch.object(S, "query", return_value=[dict(version_num=27, platform="a", plan_class="docker"), dict(version_num=28, platform="a", plan_class="docker")]), \
-                patch.object(S, "verify_version_files") as files:
-            with self.assertRaisesRegex(ValueError, "unambiguous"):
-                S.verify_retry_worker(Path("/unused"), 27, "sha256:" + "a" * 64)
-            files.assert_not_called()
-        db.close.assert_called_once()
+    def test_retry_rejects_an_inactive_or_doubled_version_before_inspecting_worker(self):
+        def row(version, platform):
+            return dict(version_num=version, platform=platform, plan_class="docker")
+        for rows in ([], [row(28, "a")], [row(27, "a"), row(27, "a")]):
+            db = MagicMock()
+            with self.subTest(rows=rows), patch.object(S, "db_connect", return_value=db), \
+                    patch.object(S, "query", return_value=rows), \
+                    patch.object(S, "verify_version_files") as files:
+                with self.assertRaisesRegex(ValueError, "unambiguous"):
+                    S.verify_retry_worker(Path("/unused"), 27, "sha256:" + "a" * 64)
+                files.assert_not_called()
+            db.close.assert_called_once()
 
     def test_retry_binds_registered_signed_worker_not_tesseract_base(self):
         worker = "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:" + "b" * 64
@@ -97,16 +100,21 @@ class RegisteredVersionRouting(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unambiguous"):
                 S.verify_retry_worker(Path("/unused"), 106, image)
 
-    def test_retry_refuses_two_active_versions(self):
+    def test_retry_checks_only_the_pinned_version_when_earlier_ones_stay_active(self):
+        # A release keeps the earlier versions active, each with its own signed worker.
         image = "sha256:" + "d" * 64
-        worker = "ghcr.io/tgoodyear/usnm-boinc-worker@" + image
-        rows = [dict(id=1, version_num=106, xml_doc="x", plan_class="docker", platform="p1"),
-                dict(id=2, version_num=107, xml_doc="x", plan_class="docker", platform="p1")]
+        workers = {"old": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:" + "f" * 64,
+                   "new": "ghcr.io/tgoodyear/usnm-boinc-worker@" + image}
+        rows = [dict(id=1, version_num=106, xml_doc="old", plan_class="docker", platform="p1"),
+                dict(id=2, version_num=114, xml_doc="new", plan_class="docker", platform="p1"),
+                dict(id=3, version_num=114, xml_doc="new", plan_class="docker", platform="p2")]
         with patch.object(S, "db_connect", return_value=MagicMock()), \
                 patch.object(S, "query", return_value=rows), \
-                patch.object(S, "registered_version"), \
-                patch.object(S, "verify_version_files", return_value=worker):
-            with self.assertRaisesRegex(ValueError, "unambiguous"):
+                patch.object(S, "registered_version") as registered, \
+                patch.object(S, "verify_version_files", side_effect=lambda project, _, xml: workers[xml]):
+            S.verify_retry_worker(Path("/unused"), 114, image)
+            self.assertEqual([call.args[1]["version_num"] for call in registered.call_args_list], [114, 114])
+            with self.assertRaisesRegex(ValueError, "worker digest differs"):
                 S.verify_retry_worker(Path("/unused"), 106, image)
 
     def test_retry_refuses_a_platform_row_with_another_digest(self):
