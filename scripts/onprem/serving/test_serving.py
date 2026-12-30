@@ -414,6 +414,17 @@ class UpdateApi(Stubbed):
         r = self.update(STUB_READY_PORTS="8081 8082")
         self.assertIn("held:", r.stdout)
 
+    def test_a_late_first_check_still_counts(self):
+        # Stalls the script past the wait, right after it sets the deadline.
+        stall = os.path.join(self.root, "stall.sh")
+        write(stall, """trap 'if [ -n "${set:-}" ]; then trap - DEBUG; /bin/sleep 1.1; echo stalled
+elif [[ $BASH_COMMAND == deadline=* ]]; then set=1; fi' DEBUG
+""")
+        self.release(SHA["new"], "new")
+        r = self.update(STUB_READY_PORTS="8081", BASH_ENV=stall)
+        self.assertIn("stalled", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
     def test_commit_already_serving_still_holds(self):
         self.serving("blue", SHA["old"], "old")
         r = self.update("--commit", SHA["old"])
