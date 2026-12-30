@@ -182,26 +182,26 @@ Of the 144 computers, 52 read at least one page. The rest did other tasks, such 
 Those page counts cover finished Tesseract tasks from 23 December to 19:34 UTC on 29 December, on volunteers' computers and our own. A page sent out twice counts twice. About 1,000 pages read by a version that needs no Podman or Docker are left out.
 
 <Bars
-  title="OCR jobs completed through BOINC each week"
+  title="Pages read through BOINC each week"
   data={[
     { label: "12 Oct", value: 2 },
     { label: "19 Oct", value: 2381 },
     { label: "26 Oct", value: 3333 },
     { label: "2 Nov", value: 15632 },
-    { label: "9 Nov", value: 9261 },
-    { label: "16 Nov", value: 15564 },
-    { label: "23 Nov", value: 13265 },
-    { label: "30 Nov", value: 9527 },
-    { label: "7 Dec", value: 12946 },
-    { label: "14 Dec", value: 17152 },
-    { label: "21 Dec", value: 30210 },
-    { label: "28 Dec", value: 33636, note: "(two days)" },
+    { label: "9 Nov", value: 22757 },
+    { label: "16 Nov", value: 32282 },
+    { label: "23 Nov", value: 59800 },
+    { label: "30 Nov", value: 84489 },
+    { label: "7 Dec", value: 88028 },
+    { label: "14 Dec", value: 103044 },
+    { label: "21 Dec", value: 200378 },
+    { label: "28 Dec", value: 302284, note: "(two days)" },
   ]}
 >
   We sent out our first BOINC tasks on 14 October 2026. Each row is a week starting on Monday, in UTC, and the last one
-  holds only 28 and 29 December. A job is one or more pages read with Tesseract, and it counts once however many
-  computers read it. Through 8 November each job held a single page, and many now hold ten. Page-quality tasks, tests
-  and jobs that run open AI models are left out. Source: the project database and its archives, 29 December.
+  holds only 28 and 29 December. These are pages in finished Tesseract jobs, each job counted once however many
+  computers read it. A page counts again if a later job read it again. Page-quality tasks, tests and jobs that run open
+  AI models are left out. Source: the project database and its archives, 29 December.
 </Bars>
 
 Paying a provider by the page doesn't scale the same way. A provider could handle this many pages, but the bill grows with every one, and rereading them with a better model means paying again. Those 433,000 pages would have cost about $2,400 with the cheapest Claude setup above, or about $6,000 with the one that passed our tests for made-up text. When another volunteer joins, we can read more pages, as long as we have tasks ready, and pay no extra fee per page. At the pace of 23 to 29 December, going through 23.8 million pages once would take about a year.
