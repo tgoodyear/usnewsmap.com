@@ -33,6 +33,7 @@
 pub mod align;
 pub mod boxes;
 pub mod columns;
+pub mod marks;
 pub mod markup;
 mod model;
 pub mod order;

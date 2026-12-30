@@ -258,6 +258,19 @@ async fn current_is_the_reading_the_release_took_and_ours_the_newest() {
     let (_, _, body) = bytes(&s, &uri(LAYOUT_DOC, "alto?source=ours"), None).await;
     assert_eq!(body, later.as_bytes());
 
+    // Withdrawing both leaves the release's own reading, whose text is still in the index.
+    let revoked = dir.path().join("ocr-local/revoked");
+    std::fs::create_dir_all(&revoked).unwrap();
+    let r = json!({"reason": "test", "reference": "#1", "to": "2027-01-01T00:00:00Z"});
+    std::fs::write(revoked.join("1.json"), r.to_string()).unwrap();
+    let withdrawn = state(Some(read_hash("node1", STAMP))).await;
+    let (status, _, body) = get(&withdrawn, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], of_release);
+    let (status, _, body) = get(&withdrawn, &uri(LAYOUT_DOC, "words?source=ours")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    std::fs::remove_file(revoked.join("1.json")).unwrap();
+
     // A release that doesn't say which file it read: the newest, as before.
     let s = state(None).await;
     let (_, _, body) = get(&s, &uri(LAYOUT_DOC, "words")).await;

@@ -11,9 +11,9 @@
 //! The ALTO is at `curated/ocr-local/alto/<doc_id>.<node>.<stamp>.xml`
 //! (12 §12.5 Step 8), one create-only blob per import, so a page re-read
 //! has several. One listing by the name stem `<doc_id>.` finds them (a
-//! single request, with no read of the directory), and the newest stamp is
-//! the one served. Everything after the listing is keyed on that blob's
-//! path, which never changes content, so the parsed body is cached by path
+//! single request, with no read of the directory), and the newest stamp that
+//! isn't withdrawn (`crate::revoked`) is the one served. Everything after the
+//! listing is keyed on that blob's path, which never changes content, so the parsed body is cached by path
 //! and the served version (the engine comes from it), and the ETag is the
 //! node, stamp and version.
 
@@ -223,13 +223,15 @@ fn node_and_stamp<'a>(path: &'a str, doc_id: &str) -> Option<(&'a str, &'a str)>
     (!node.is_empty() && !stamp.is_empty()).then_some((node, stamp))
 }
 
-/// The newest ALTO among `paths`: the greatest stamp (they are UTC times of
-/// one width, so they order as text), then the greatest node.
-fn newest<'a>(paths: &'a [String], doc_id: &str) -> Option<(&'a str, &'a str, &'a str)> {
-    paths
+/// The page's ALTO among `paths`, newest first: the greatest stamp (they are
+/// UTC times of one width, so they order as text), then the greatest node.
+fn newest_first<'a>(paths: &'a [String], doc_id: &str) -> Vec<(&'a str, &'a str, &'a str)> {
+    let mut found: Vec<_> = paths
         .iter()
         .filter_map(|p| node_and_stamp(p, doc_id).map(|(n, s)| (p.as_str(), n, s)))
-        .max_by(|a, b| (a.2.len(), a.2, a.1).cmp(&(b.2.len(), b.2, b.1)))
+        .collect();
+    found.sort_by(|a, b| (b.2.len(), b.2, b.1).cmp(&(a.2.len(), a.2, a.1)));
+    found
 }
 
 /// The ALTO among `paths` that `read` names.
@@ -310,8 +312,8 @@ pub(super) struct Stored {
 }
 
 /// Finds the stored ALTO `read` names (`usnm_state::ocr_local::read_hash`)
-/// of the page `raw` names, or the newest with no `read`. A malformed id is
-/// a 400; an id of another source, a page without that ALTO and a replica
+/// of the page `raw` names, or with no `read` the newest that isn't
+/// withdrawn. A malformed id is a 400; an id of another source, a page without that ALTO and a replica
 /// with no curated store are `not_found`'s 404.
 pub(super) async fn stored(
     state: &AppState,
@@ -332,9 +334,9 @@ fn page_id(raw: &str) -> Result<PageId, ApiError> {
         .map_err(|e: usnm_core::page_id::PageIdError| ApiError::BadRequest(e.to_string()))
 }
 
-/// The stored ALTO of ours for `id` that `read` names, or the newest with no
-/// `read`: `None` for an id of another source, a page without that ALTO and a
-/// replica with no curated store.
+/// The stored ALTO of ours for `id` that `read` names, or with no `read` the
+/// newest that isn't withdrawn (`crate::revoked`): `None` for an id of
+/// another source, a page without that ALTO and a replica with no curated store.
 async fn stored_of(
     state: &AppState,
     id: &PageId,
@@ -355,7 +357,20 @@ async fn stored_of(
         .map_err(|e| ApiError::Backend(e.to_string()))?;
     let found = match read {
         Some(read) => named(&paths, &doc_id, read),
-        None => newest(&paths, &doc_id),
+        None => {
+            let mut kept = None;
+            for (path, node, stamp) in newest_first(&paths, &doc_id) {
+                let gone = state
+                    .revoked
+                    .withdrawn(store.as_ref(), &doc_id, path, node, stamp)
+                    .await?;
+                if !gone {
+                    kept = Some((path, node, stamp));
+                    break;
+                }
+            }
+            kept
+        }
     };
     let Some((path, node, stamp)) = found else {
         return Ok(None);
@@ -944,10 +959,12 @@ mod tests {
             "a_1896-01-02_ed-1_seq-3.node1.20261102T000000Z",
             "a_1896-01-02_ed-1_seq-30.node1.20270101T000000Z",
         ]);
-        let (path, node, stamp) = newest(&ps, "a_1896-01-02_ed-1_seq-3").unwrap();
+        let found = newest_first(&ps, "a_1896-01-02_ed-1_seq-3");
+        assert_eq!(found.len(), 2);
+        let (path, node, stamp) = found[0];
         assert_eq!((node, stamp), ("node1", "20261102T000000Z"));
         assert!(path.ends_with("node1.20261102T000000Z.xml"));
-        assert!(newest(&ps, "a_1896-01-02_ed-1_seq-4").is_none());
+        assert!(newest_first(&ps, "a_1896-01-02_ed-1_seq-4").is_empty());
     }
 
     #[test]
