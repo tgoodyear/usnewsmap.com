@@ -241,8 +241,8 @@ instead. When the curated store is the local one (`/lake-state/curated`), the
 step mounts it read-only for `submit` and `submit-remote`; without the mount the
 ledger reads as empty and the submission stops with `retry submission no longer
 owns the exact outstanding reservation`, before any workunit is created.
-`JOB_IDS` with the two stores, and with no version, target-host or `GIVE_UP_REFUSED` setting,
-submits up to 100 reserved children in one process. It takes the lease, reads the ledger and
+`RETRY_BATCH=1` with `JOB_IDS` and the two stores submits up to 100 reserved children in one
+process, and takes no units, version, target-host or `GIVE_UP_REFUSED` setting. It takes the lease, reads the ledger and
 checks each worker once for all of them, and stops at the first failure.
 Submission holds the native lease while revalidating the exact outstanding
 child, verifying the signed worker, and crossing the write-ahead/create-work

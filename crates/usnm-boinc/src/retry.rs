@@ -1264,22 +1264,22 @@ mod tests {
             format!("{error:#}").contains("exact outstanding reservation"),
             "{error:#}"
         );
-        // Under a lease the caller already holds, the submit takes no second one (it would wait
-        // for it) and still refuses the replaced reservation.
-        usnm_ocr_local::boinc::with_held_retries(&state, curated.as_ref(), |held| async {
-            let mut native = crate::submit::RetryNative::new(&state, curated.as_ref());
-            native.held = Some(held);
-            let error = crate::submit::submit_checked(&root, &project, &id, None, Some(&native))
-                .await
-                .unwrap_err();
-            assert!(
-                format!("{error:#}").contains("exact outstanding reservation"),
-                "{error:#}"
-            );
-            Ok(())
-        })
+        // A batch refuses the replaced reservation too, and names the job. It doesn't wait for the
+        // lock or the lease it holds itself.
+        let error = crate::submit::submit_retries(
+            &root,
+            &project,
+            std::slice::from_ref(&id),
+            None,
+            &native,
+        )
         .await
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exact outstanding reservation")
+                && format!("{error:#}").contains(&format!("submit stopped at {id}")),
+            "{error:#}"
+        );
         assert_eq!(load(&root, &id).unwrap().stage, Stage::Reserved);
         assert!(!project.join("attempted-args").exists());
         interrupted.stage = Stage::Submitting;

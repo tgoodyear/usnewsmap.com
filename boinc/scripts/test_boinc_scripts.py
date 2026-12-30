@@ -3652,9 +3652,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertEqual(self.calls(), [expected] if expected else [])
 
     def test_bridge_submits_a_batch_of_retries_in_one_process(self):
-        # #1869: JOB_IDS with the retry stores goes to one submit, which holds the ledger's lease
-        # and reads the ledger once. A job past reserved is left out; a plan's settings, a target
-        # host or one store alone keep the run per job.
+        # #1869: JOB_IDS with RETRY_BATCH=1 goes to one submit, which holds the ledger's lease and
+        # reads the ledger once. A job past reserved is left out. Without RETRY_BATCH the run stays
+        # per job, stores or not, and a setting the batch can't honour is refused.
         j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
         bridge, env = self.bridge_batch_copy("none")
         self.stub('if [ "$1 $2" = "handoff pull" ]; then [ -z "${PULL_EXIT:-}" ] || exit "$PULL_EXIT"; prev=; for a in "$@"; do '
@@ -3662,12 +3662,15 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                   f'case $a in {j2}) echo "$a submitted" ;; *) echo "$a ${{PULL_STATE:-reserved}}" ;; esac; fi; prev=$a; done; fi\n'
                   '[ "$1" != submit ] || exit "${SUBMIT_EXIT:-0}"')
         stores = {"COSMOS_ENDPOINT": "https://c.example/", "CURATED_URL": "/lake-state/curated"}
-        batch = {**env, "BRIDGE_STEP": "submit-remote", "JOB_IDS": f"{j1},{j2},{j3}", **stores}
+        batch = {**env, "BRIDGE_STEP": "submit-remote", "JOB_IDS": f"{j1},{j2},{j3}", "RETRY_BATCH": "1", **stores}
         for extra, code, submits, singles in (
                 ({}, 0, 1, 0), ({"SUBMIT_EXIT": "5"}, 5, 1, 0), ({"PULL_EXIT": "3"}, 1, 0, 0),
                 ({"PULL_SILENT": j3}, 1, 0, 0), ({"PULL_STATE": "submitted"}, 0, 0, 0),
-                ({"CURATED_URL": ""}, 0, 0, 3), ({"BUNDLE_APP_VERSION": "114"}, 0, 0, 3),
-                ({"GIVE_UP_REFUSED": "1"}, 0, 0, 3), ({"RETRY_TARGET_HOST": "7"}, 0, 0, 3)):
+                ({"JOB_IDS": j1, "PULL_SILENT": j1}, 1, 0, 0), ({"RETRY_BATCH": ""}, 0, 0, 3),
+                ({"RETRY_BATCH": "yes"}, 1, 0, 0), ({"CURATED_URL": ""}, 1, 0, 0),
+                ({"BUNDLE_APP_VERSION": "114"}, 1, 0, 0), ({"GIVE_UP_REFUSED": "1"}, 1, 0, 0),
+                ({"RETRY_TARGET_HOST": "7"}, 1, 0, 0), ({"JOB_UNITS": j1}, 1, 0, 0),
+                ({"NATIVE_UNITS": f"{j1}=7"}, 1, 0, 0), ({"JOB_IDS": "", "JOB_ID": j1}, 1, 0, 0)):
             with self.subTest(extra=extra):
                 if os.path.exists(self.log):
                     os.remove(self.log)

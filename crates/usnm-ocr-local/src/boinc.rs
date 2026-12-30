@@ -415,11 +415,11 @@ impl SubmissionLease {
 
 /// The native lease and the ledger as it was read under it, for submitting several deliberate
 /// retries in a row. Queued rows and imports are written only under this lease, so the ledger
-/// stays true for as long as [`SubmissionLease::check`] passes.
-#[derive(Clone)]
+/// stays true for as long as [`SubmissionLease::check`] passes. [`with_held_retries`] only lends
+/// it, so it can't be used after the lease is given back.
 pub struct HeldRetries {
     lease: SubmissionLease,
-    ledger: Arc<ledger::Ledger>,
+    ledger: ledger::Ledger,
 }
 
 impl HeldRetries {
@@ -448,16 +448,16 @@ impl HeldRetries {
 
 /// Take the native lease and read the ledger once, for `operation` to submit any number of
 /// deliberate retries with [`HeldRetries::submit`].
-pub async fn with_held_retries<T, F: std::future::Future<Output = anyhow::Result<T>>>(
+pub async fn with_held_retries<T>(
     state: &State,
     curated: &dyn ObjectStore,
-    operation: impl FnOnce(HeldRetries) -> F,
+    operation: impl AsyncFnOnce(&HeldRetries) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let owner = usnm_state::owner_id();
     let lease = SubmissionLease(Arc::new(take_waiting(state, &owner).await?));
     let result = async {
-        let ledger = Arc::new(ledger::load(curated).await?);
-        operation(HeldRetries {
+        let ledger = ledger::load(curated).await?;
+        operation(&HeldRetries {
             lease: lease.clone(),
             ledger,
         })
@@ -482,7 +482,7 @@ pub async fn with_retry_reservation<T, F: std::future::Future<Output = anyhow::R
         expected.retry_run.is_some(),
         "not a deliberate retry reservation"
     );
-    with_held_retries(state, curated, |held| async move {
+    with_held_retries(state, curated, async |held| {
         held.submit(expected, operation).await
     })
     .await

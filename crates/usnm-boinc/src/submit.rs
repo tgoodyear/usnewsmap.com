@@ -82,10 +82,7 @@ pub async fn submit_with_download(
 pub struct RetryNative<'a> {
     pub state: &'a usnm_state::state::State,
     pub curated: &'a dyn usnm_store::ObjectStore,
-    /// The lease and ledger of a submit of several jobs. Without them each retry takes its own.
-    pub held: Option<usnm_ocr_local::boinc::HeldRetries>,
-    /// The retry workers (app version, image, plan class) this process has found published.
-    pub verified: std::sync::Mutex<std::collections::BTreeSet<(u32, String, &'static str)>>,
+    held: Option<&'a HeldBatch<'a>>,
 }
 
 impl<'a> RetryNative<'a> {
@@ -97,9 +94,55 @@ impl<'a> RetryNative<'a> {
             state,
             curated,
             held: None,
-            verified: Default::default(),
         }
     }
+}
+
+/// What the retries of one [`submit_retries`] share: its lease and ledger, and the workers (app
+/// version, image, plan class) it has found published in its project. It exists only while that
+/// call also holds the state directory's lock.
+struct HeldBatch<'a> {
+    retries: &'a usnm_ocr_local::boinc::HeldRetries,
+    verified: std::sync::Mutex<std::collections::BTreeSet<(u32, String, &'static str)>>,
+}
+
+/// Submits deliberate retries that go to no target host, in order, up to the first failure. They
+/// share one lease and one reading of the ledger, which take most of the time of a retry
+/// submitted alone. The state directory is locked before the lease is taken, as for one retry.
+pub async fn submit_retries(
+    root: &Path,
+    project: &Path,
+    ids: &[String],
+    download: Option<&Download>,
+    native: &RetryNative<'_>,
+) -> anyhow::Result<()> {
+    let _lock = Lock::take_for_submit(root).await?;
+    usnm_ocr_local::boinc::with_held_retries(native.state, native.curated, async |retries| {
+        let batch = HeldBatch {
+            retries,
+            verified: Default::default(),
+        };
+        let native = RetryNative {
+            state: native.state,
+            curated: native.curated,
+            held: Some(&batch),
+        };
+        for id in ids {
+            async {
+                ensure!(
+                    load(root, id)?.retry.is_some(),
+                    "a batch takes retries only, and this is a first attempt"
+                );
+                submit_placed(root, project, id, download, Some(&native), None, None).await
+            }
+            .await
+            .with_context(|| {
+                format!("submit stopped at {id}; the jobs after it were not submitted")
+            })?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub async fn submit_checked(
@@ -464,7 +507,12 @@ async fn submit_unit(
     target_host: Option<u64>,
     build: Build<'_>,
 ) -> anyhow::Result<()> {
-    let _lock = Lock::take_for_submit(root).await?;
+    let batch = native.and_then(|native| native.held);
+    // A batch already holds the lock.
+    let _lock = match batch {
+        Some(_) => None,
+        None => Some(Lock::take_for_submit(root).await?),
+    };
     let project = project.canonicalize()?;
     let mut record = load(root, id)?;
     ensure!(
@@ -606,8 +654,8 @@ async fn submit_unit(
                 retry_plan_class(&job),
             )
         });
-        let known = native.zip(worker.as_ref()).is_some_and(|(native, worker)| {
-            native
+        let known = batch.zip(worker.as_ref()).is_some_and(|(batch, worker)| {
+            batch
                 .verified
                 .lock()
                 .is_ok_and(|verified| verified.contains(worker))
@@ -630,8 +678,8 @@ async fn submit_unit(
                 "retry signed worker/app-version verification failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            if let Some((native, worker)) = native.zip(worker) {
-                if let Ok(mut verified) = native.verified.lock() {
+            if let Some((batch, worker)) = batch.zip(worker) {
+                if let Ok(mut verified) = batch.verified.lock() {
                     verified.insert(worker);
                 }
             }
@@ -760,8 +808,9 @@ async fn submit_unit(
     };
     if is_retry {
         let native = native.context("retry submission requires native stores")?;
-        if let Some(held) = &native.held {
-            return held
+        if let Some(batch) = batch {
+            return batch
+                .retries
                 .submit(&expected, |lease| submission(Some(lease)))
                 .await;
         }

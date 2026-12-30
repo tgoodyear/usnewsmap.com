@@ -1516,25 +1516,22 @@ async fn a_failed_marked_re_read_of_an_imported_page_can_be_retried() {
     stale.queued_at -= chrono::Duration::seconds(1);
     let state = &fx.state;
     let ran = std::cell::Cell::new(0);
-    super::boinc::with_held_retries(state, fx.stores.curated.as_ref(), |held| {
-        let (ran, next, stale) = (&ran, &next, &stale);
-        async move {
-            for (row, ok) in [(next, true), (stale, false), (next, true)] {
-                let done = held
-                    .submit(row, |lease| async move {
-                        lease.check()?;
-                        assert!(state
-                            .lock("ocr-sync", "another", chrono::Duration::seconds(60))
-                            .await
-                            .is_err());
-                        ran.set(ran.get() + 1);
-                        Ok(())
-                    })
-                    .await;
-                assert_eq!(done.is_ok(), ok);
-            }
-            Ok(())
+    super::boinc::with_held_retries(state, fx.stores.curated.as_ref(), async |held| {
+        for (row, ok) in [(&next, true), (&stale, false), (&next, true)] {
+            let done = held
+                .submit(row, |lease| async move {
+                    lease.check()?;
+                    assert!(state
+                        .lock("ocr-sync", "another", chrono::Duration::seconds(60))
+                        .await
+                        .is_err());
+                    Ok(())
+                })
+                .await;
+            ran.set(ran.get() + usize::from(done.is_ok()));
+            assert_eq!(done.is_ok(), ok);
         }
+        Ok(())
     })
     .await
     .unwrap();
