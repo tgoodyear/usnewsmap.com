@@ -37,6 +37,7 @@ Such an account starts unconfirmed. Its readings are added up on their own and m
 - Someone who sends many nearly equal runs could still work out something about single pictures from how the shares move. Rounding makes that slower; it doesn't prevent it.
 - Someone can send text a person typed or another model wrote. Three accounts per model and the repeat figure make that harder; they don't rule it out.
 - The pictures come from pages the Library of Congress has already put online, so a model may have seen them in training.
+- The 120 Cherokee pictures all come from one newspaper, the Cherokee Phoenix, 1828 to 1833. Our own reader for them is the Tesseract model `chr_phoenix`, which was trained on lines from 91 of those 120 pages. It may read them better than pages it has never seen, so a high agreement with it says little about accuracy.
 
 ## Running it
 
