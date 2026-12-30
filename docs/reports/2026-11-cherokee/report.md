@@ -13,7 +13,7 @@
 **What it means.**
 
 - Go on with step 4: the 699 pages need a line finder for pages without layout data, which tests at 90% line recall (subsection "The 699 pages"). A pilot of 5 pages comes first.
-- The new text is not searchable yet: the 190 re-read pages wait for a rebuild of the index, and the model is not deployed.
+- The new text is searchable (updated 29 December): the index published on 22 November uses the model's readings of the 190 re-read pages. The model reads only cut lines, in BOINC line jobs, and no whole pages.
 - Open: the only checked set is 70 lines, so how well the model reads unseen news pages is unmeasured, and dark early pages may defeat the line finder.
 
 ![Character error by reading on test set v2. The fine-tuned chr_phoenix model has the lowest error on all lines, on silver lines and on the 70 hand-checked lines, though the gap to LoC on the hand-checked lines is within noise.](figures/cer-by-reading.svg)
@@ -224,7 +224,7 @@ Fine-tune Tesseract's `chr` model with `tesstrain` on the synthetic lines plus t
 - **Some verses may be memorised.** The synthetic text and every test reference are New Testament text. On the 69 silver lines with no word pair in the synthetic text, it still beats LoC, by less: 15.6% against 20.7%. News pages are unscored.
 - **Line mode.** At PSM 7, both it and stock `chr` return nothing on 166 of the 2,160 crops, mostly tall ones; PSM 13 reads them. The stock figures in step 2's tables come from the earlier baseline run; at PSM 13, stock reads the silver lines at 19.7%.
 
-The model is Apache-2.0, like the start model. It is documented in `ocr/models/chr-phoenix/` and isn't deployed.
+The model is Apache-2.0, like the start model. It is documented in `ocr/models/chr-phoenix/`. BOINC line jobs use it; it reads no whole pages.
 
 ### Step 4. OCR the 699 missing pages and re-read the 324 ([#1622](https://github.com/tgoodyear/usnewsmap.com/issues/1622))
 
@@ -244,7 +244,7 @@ The GHN-only pages have no layout. Find text lines with a layout model, classify
 - **Totals.** 94.7% of the 16,666 lines took the model's reading. All 190 pages were accepted. The run's stop rule halts on any line changed that the job hadn't read, which would be a bug, and none changed. `line-report` also gives a damage figure per page for ours and for LoC's text. Averaged over pages it was lower for ours in exports 2, 3 and 4: 0.0261 against 0.0341, 0.0437 against 0.0528, and 0.0631 against 0.0722. Over all 190 pages it was lower for ours on 50, higher on 3 and equal on 137. It is a damage score; step 3 reports character error.
 - **Page not read.** `sn83020874/1829-03-04/ed-1/seq-2` has Cherokee lines but no scan on our storage. It waits until one can be fetched.
 - **Test-set pages.** 29 of the 190 pages are test-set pages (13 in export 2, 10 in export 3, 6 in export 4). The production run read them as approved, so their numbers are production output. The model's training lines were cut from the other 161. None of this measures how well the model reads unseen pages; step 3's test does that.
-- **Search.** `collect` publishes each accepted page to the OCR output (`ocr-out`); the 190 parts have not been listed to confirm it. The pages reach search at the next full rebuild. Whether they wait for the planned one or get one of their own is open.
+- **Search.** `collect` publishes each accepted page to the OCR output (`ocr-out`); the 190 parts have not been listed to confirm it. The pages reached search with the index published on 22 November.
 
 **Check tasks for the re-read, 12 November ([#1620](https://github.com/tgoodyear/usnewsmap.com/issues/1620)).** The 70 fully checked lines are too few to measure the model against LoC (95% page bootstrap −4.9 to +1.9 points). The first check took about 12 answers per resolved line (833 answers, 70 lines). check.usnewsmap.com now has two new Cherokee pages built from the production readings. Both leave the first Cherokee set and its 833 answers as they were.
 
@@ -408,7 +408,7 @@ Made on 6 November 2026:
 We know what is searchable (about 85,000 Cherokee words on 191 of 324 pages), that LoC's Cherokee OCR is weak in specific letters, and that a model fine-tuned on the paper's own glyphs beats it on held-out silver lines by 7.8 points of character error. We are fairly sure of that gain, since it holds on 26 of 29 pages. We are less sure of the gain on real news text, because the only hand-checked set is 70 lines and the references are New Testament text. The 699 missing pages are a smaller prize than planned (about 65,000 words, not 165,000) and the line finder is the weak part.
 
 - Next: pilot 5 GHN pages through the staged layout (finder S1, #2128) and line job, with the stop rule in step 4.
-- Next: decide whether to deploy `chr_phoenix` and when to rebuild the index with the 190 re-read pages.
+- Done: the index published on 22 November has the 190 re-read pages.
 - Open: a set of lines transcribed by a Cherokee reader would be the only fully trustworthy test; none is planned.
 
 ## Reproducing
