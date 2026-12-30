@@ -31,9 +31,10 @@ async fn the_ledger_is_written_when_the_page_table_is_down() {
             .unwrap();
         assert!(dir.path().join(path).is_file());
     }
-    // The first write waited its whole limit for an answer, and the second did not try.
+    // The first write waited its whole limit for an answer, and the second did not try: two waits
+    // take 20 s. A busy CI runner has needed 16 s.
     let waited = started.elapsed().as_secs_f64();
-    assert!((9.5..13.0).contains(&waited), "{waited}");
+    assert!((9.5..19.0).contains(&waited), "{waited}");
     assert_eq!(table.connections(), 1);
     // The file's own rule still holds.
     assert!(ledger::write_outcomes(&store, &[row], at, "a")

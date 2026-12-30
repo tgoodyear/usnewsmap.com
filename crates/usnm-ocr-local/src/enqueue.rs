@@ -1474,7 +1474,8 @@ mod cache_tests {
         };
         let policy = QueuePolicy {
             request_day: Some(day),
-            deadline: Some(Instant::now() + std::time::Duration::from_millis(100)),
+            // Batch a has to be read before this, also on a busy CI runner. Batch b stalls past it.
+            deadline: Some(Instant::now() + std::time::Duration::from_secs(2)),
             ..QueuePolicy::default()
         };
         store
