@@ -1068,7 +1068,8 @@ CLEANUP_LOCK_WAIT_SECS = 60
 # On 30 Dec 2026 one waited 343 s for the collect worker's inventory to end, and the refill's claim
 # and export, which could have run beside that inventory, stood still for as long. So it gives up
 # after this and the tick leaves its renewals to the next one, except those of claims near the end
-# of their lease (renew_lock_wait).
+# of their lease (renew_lock_wait). Like CLEANUP_LOCK_WAIT_SECS it only shortens
+# --step-lock-wait-secs: without that flag the wait is the host's own setting.
 RENEW_LOCK_WAIT_SECS = 150
 # Plans that tick side by side (#1836, --plan-scope): the BOINC host's steps that take the plan's
 # scope (onprem-step.sh PLAN_SCOPE). Its hand-off steps, spool-out and batch-inventory then share
@@ -4304,6 +4305,7 @@ class QueueFeed:
         lease = int(self.config.get("lease_hours") or 24) * 3600
         last = self.state.get("renew_tick_at")
         interval = now - last if type(last) in (int, float) and last < now else RENEW_DEFAULT_INTERVAL_SECS
+        self.renew_interval = max(interval, RENEW_DEFAULT_INTERVAL_SECS)
         interval = min(max(interval, RENEW_MIN_INTERVAL_SECS), lease / 4)
         self.state["renew_tick_at"] = int(now)
         held = sum(1 for claim in self.claims.values()
@@ -4327,11 +4329,12 @@ class QueueFeed:
     def renew_lock_wait(self, pages, now):
         """How long the renewal of `pages` waits for the hand-off lock: RENEW_LOCK_WAIT_SECS while
         each claim has time left for later tries: a quarter of its lease, and at least this wait,
-        RENEW_RETRY_SECS and two ticks. None, the step's usual wait, when one has less or its
+        RENEW_RETRY_SECS and two ticks, as far apart as the last two (renew_quota). None, the step's usual wait, when one has less or its
         lease isn't known. Read by the clock: earlier steps of the tick may have waited long."""
         now = max(now, time.time())
         spare = max(int(self.config.get("lease_hours") or 24) * 3600 / 4,
-                    RENEW_LOCK_WAIT_SECS + RENEW_RETRY_SECS + 2 * RENEW_DEFAULT_INTERVAL_SECS)
+                    RENEW_LOCK_WAIT_SECS + RENEW_RETRY_SECS
+                    + 2 * getattr(self, "renew_interval", RENEW_DEFAULT_INTERVAL_SECS))
         ends = [self.claims[page].get("lease_until") for page in pages]
         near = any(type(until) is not int or until - now < spare for until in ends)
         return None if near else RENEW_LOCK_WAIT_SECS

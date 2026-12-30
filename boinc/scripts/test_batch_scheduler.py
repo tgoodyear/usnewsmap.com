@@ -6868,6 +6868,14 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.feed.record([leased(1, NOW - 2640, NOW + 960)], 1, now=NOW)
         self.feed.renew_held({}, NOW)
         self.assertEqual(self.fake.lock_waits, [None])
+        # Nor does a quarter of six hours for a plan that ticks every three.
+        for since, wait in ((3 * hour, None), (1800, short)):
+            self.setUp()
+            self.feed.config["lease_hours"] = 6
+            self.feed.record([leased(1, NOW - 12000, NOW + 9600)], 1, now=NOW)
+            self.state["renew_tick_at"] = NOW - since
+            self.feed.renew_held({}, NOW)
+            self.assertEqual(self.fake.lock_waits, [wait])
         cfg = {**self.config, "step_command": ["ssh", "boinc.example", "--"]}
         transport = batch.Transport(cfg, Path("."), step_lock_wait_secs=1200, onprem_handoff=("claim",))
         sent = []
