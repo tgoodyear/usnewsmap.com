@@ -34,9 +34,11 @@ MAX_SPOOL_DIRS = 1000
 MAX_LOOKUPS = 5000000
 # Workunits stay in the database for BOINC's delete_delay_hours (168) after they finish, so the
 # existing-workunit count runs well ahead of the journals and needs its own, larger cap (#1483).
+# The cap covers pages as well as rows: every page of a bundle that still has a job folder counts,
+# so the ceiling stays above MAX_JOURNALS_CEILING plus the finished single-page workunits.
 # USNM_MAX_EXISTING_WORKUNITS in bridge.env overrides it, within 1..MAX_EXISTING_WORKUNITS_CEILING.
 DEFAULT_MAX_EXISTING_WORKUNITS = 50000
-MAX_EXISTING_WORKUNITS_CEILING = 400000
+MAX_EXISTING_WORKUNITS_CEILING = 600000
 
 
 def max_existing_workunits(environ=None):
