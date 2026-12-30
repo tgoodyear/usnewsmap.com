@@ -1038,6 +1038,8 @@ foreach (read("SELECT /*+ MAX_EXECUTION_TIME(60000) */ id FROM result
     $ids[] = intval($row['id']);
 if (count($ids) > 1000000) stops_fail('database_row_limit');
 $counts = [];
+$ends = "/stopped the container's processes instead|killed the container; it will start again" .
+    "|running docker command: (?:unpause|start) |docker_wrapper \\d+ starting/";
 // The output is up to 64 KB a task, so it is read in small groups by key, with a rest between them.
 foreach (array_chunk($ids, 200) as $i => $chunk) {
     if ($i) usleep(50000);
@@ -1059,9 +1061,13 @@ foreach (array_chunk($ids, 200) as $i => $chunk) {
             $failed = $failed >= 3 ? strrpos(substr($text, 0, $failed - 2), 'pause command failed') : false;
         }
         // One line for each failed try: every 5 seconds for a suspend, and every second at first for an exit.
-        // A few are a moment when Podman didn't answer, and the next try worked.
-        $suspend = substr_count($text, "can't stop the container; trying again");
-        $exit = substr_count($text, "can't stop the container; not exiting yet");
+        // A few are a moment when Podman didn't answer, and the next try worked. So count the tries in a
+        // row: they end where the output says that the work was stopped, resumed or started again.
+        $suspend = $exit = 0;
+        foreach (preg_split($ends, $text) as $part) {
+            $suspend = max($suspend, substr_count($part, "can't stop the container; trying again"));
+            $exit = max($exit, substr_count($part, "can't stop the container; not exiting yet"));
+        }
         if ($failed !== false) {
             $c['pause_failed']++;
             $after = substr($text, $failed);
@@ -1076,6 +1082,10 @@ foreach (array_chunk($ids, 200) as $i => $chunk) {
 }
 echo json_encode(['rows' => array_values($counts)]), "\n";
 } catch (Throwable $e) {
+    // PHP 8.1+ mysqli throws on a failed query, as in PHP above.
+    if ($e instanceof mysqli_sql_exception) {
+        stops_fail($e->getCode() === 3024 ? 'database_query_timeout' : 'database_query_failed');
+    }
     stops_fail('inventory_php_error');
 }
 """

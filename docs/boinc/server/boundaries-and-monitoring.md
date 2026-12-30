@@ -273,13 +273,13 @@ To turn it on, in this order:
 
 Up to usnm_ocr 1.13, a task could keep running after BOINC suspended it or was shut down (#2796). We learned of it from a volunteer, although the output of the tasks had said so all along. The wrapper patch (`boinc/scripts/patch-wrapper-suspend.py`) stops the work another way when the pause fails. This check finds a repeat.
 
-Once a day `feed_collect.py wrapper-stops` reads the output of the tasks the server has received since the last scan, in groups of 200, and changes nothing in the database. It writes `wrapper-stops.json` on the BOINC host with counts for each app version, and the fault it found, if any, with the ids of the computers. There are three faults, and the first one found is reported:
+Once a day `feed_collect.py wrapper-stops` reads the output of the tasks the server has received since the last scan, in groups of 200, and changes nothing in the database. It writes `wrapper-stops.json`, readable only by its owner, on the BOINC host with counts for each app version, and the fault it found, if any, with the ids of the computers. There are three faults, and the first one found is reported:
 
-| Reason | What the output says |
-| --- | --- |
-| `container_not_stopped` | One task or more where the wrapper failed to stop the container at least 5 times in a row for a suspend (about 20 seconds), or 10 times for an exit (about 10 seconds). Fewer are counted as `brief` and are no fault. |
-| `container_not_removed` | One task or more where the container could not be removed after at least 5 tries. |
-| `pause_failure_unhandled` | A version that should have the patch, where a pause failed and nothing says how the work was stopped instead, in at least 5 tasks and at least 1% of the version's tasks. The version was probably built without the patch. A few such tasks are normal, because a pause also fails when the task has just finished. |
+| Reason                    | What the output says                                                                                                                                                                                                                                                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `container_not_stopped`   | One task or more where the wrapper failed to stop the container at least 5 times in a row for a suspend (about 20 seconds), or 10 times for an exit (about 10 seconds). Fewer are counted as `brief` and are no fault. The count starts again when the output says that the work was stopped, resumed or started again. |
+| `container_not_removed`   | One task or more where the container could not be removed after at least 5 tries.                                                                                                                                                                                                                                       |
+| `pause_failure_unhandled` | A version that should have the patch, where a pause failed and nothing says how the work was stopped instead, in at least 5 tasks and at least 1% of the version's tasks. The version was probably built without the patch. A few such tasks are normal, because a pause also fails when the task has just finished.    |
 
 `WRAPPER_FIXED_FROM` in `feed_collect.py` has the first version of each app with the patch. Failed pauses in older versions are counted and are no fault. An app that isn't in the list counts as patched.
 

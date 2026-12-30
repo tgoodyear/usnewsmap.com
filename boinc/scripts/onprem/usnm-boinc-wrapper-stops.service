@@ -6,6 +6,8 @@ After=network-online.target
 Type=oneshot
 EnvironmentFile=/etc/usnm-boinc/wrapper-stops.env
 StateDirectory=usnm-boinc-feed-source
+# The file has the ids of volunteers' computers.
+UMask=0077
 ExecStart=/usr/bin/python3 /opt/usnm-feed-monitor/feed_collect.py wrapper-stops $SCAN_ARGS --output /var/lib/usnm-boinc-feed-source/wrapper-stops.json
 TimeoutStartSec=30min
 Nice=10

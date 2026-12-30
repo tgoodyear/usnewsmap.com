@@ -2183,7 +2183,12 @@ class CollectionTests(unittest.TestCase):
             5: failed + suspend * 4, 6: failed + suspend * 5, 7: leave * 9, 8: leave * 10,
             9: remove * 4, 10: remove * 5, 11: "unpause command failed: -1\n",
             12: failed + "stopped the container's processes instead\n" + failed,
-            13: failed + "unpause command failed: -1\n", 14: None}
+            13: failed + "unpause command failed: -1\n", 14: None,
+            # Brief failures, each followed by a stop that worked, are not one long one.
+            15: (failed + suspend * 2 + "running docker command: unpause x\n") * 5,
+            16: (suspend * 2 + "killed the container; it will start again from its checkpoint\n") * 5,
+            17: (leave * 6 + "docker_wrapper 22 starting\n") * 3,
+            18: suspend * 2 + "running docker command: start x\n" + (failed + suspend) * 5}
         with server_fixture() as root:
             (root / "html/inc/boinc_db.inc").write_text("""<?php
 class Result {
@@ -2199,6 +2204,8 @@ class BoincDb {
         if ($sql === 'SET SESSION TRANSACTION READ ONLY') return true;
         if (!str_starts_with($sql,'SELECT /*+ MAX_EXECUTION_TIME(60000) */')) throw new Exception('not a bounded read');
         $outputs = json_decode(file_get_contents(__DIR__.'/outputs.json'), true);
+        if ($outputs === null) throw new Exception('no answers');
+        if (isset($outputs['errno'])) throw new mysqli_sql_exception('text', $outputs['errno']);
         if (!$outputs) return false;
         if (preg_match('/received_time >= 100 AND received_time < 200 /',$sql))
             return new Result(array_map(fn($id) => ['id'=>(string)$id], array_keys($outputs)));
@@ -2216,7 +2223,8 @@ class BoincDb {
             expected = {2: {"pause_failed": 1, "unhandled": 1}, 3: {"pause_failed": 1}, 4: {"pause_failed": 1},
                         5: {"pause_failed": 1, "brief": 1}, 6: {"pause_failed": 1, "not_stopped": 1}, 7: {"brief": 1},
                         8: {"not_stopped": 1}, 10: {"not_removed": 1}, 12: {"pause_failed": 1, "unhandled": 1},
-                        13: {"pause_failed": 1, "unhandled": 1}}
+                        13: {"pause_failed": 1, "unhandled": 1}, 15: {"pause_failed": 1, "brief": 1},
+                        16: {"brief": 1}, 17: {"brief": 1}, 18: {"pause_failed": 1, "not_stopped": 1}}
             for identity, text in outputs.items():
                 with self.subTest(identity=identity):
                     answers.write_text(json.dumps({identity: text}))
@@ -2226,10 +2234,13 @@ class BoincDb {
             answers.write_text(json.dumps({identity: failed for identity in range(800, 1250)}))
             self.assertEqual([(row["host"], row["results"], row["unhandled"]) for row in scan()],
                              [(9, 201, 201), (10, 249, 249)])
-            answers.write_text("{}")
-            with self.assertRaises(C.SourceFailed) as error:
-                scan()
-            self.assertEqual(error.exception.reason, "database_query_timeout")
+            # do_query() returns false or, with PHP 8.1 and later, throws.
+            for answer, reason in (("{}", "database_query_timeout"), ('{"errno": 3024}', "database_query_timeout"),
+                                   ('{"errno": 1146}', "database_query_failed"), ("", "inventory_php_error")):
+                with self.subTest(answer=answer), self.assertRaises(C.SourceFailed) as error:
+                    answers.write_text(answer)
+                    scan()
+                self.assertEqual(error.exception.reason, reason)
 
     def test_the_handoff_r2_interval_sets_the_alert_limits(self):
         docs = self.documents()
