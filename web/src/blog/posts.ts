@@ -2,11 +2,13 @@
  * The blog's posts. `posts.json` names each one (the API reads the same file
  * for its page list and page heads, `crates/usnm-api/src/site/blog.rs`); a
  * post's text is the MDX file `posts/<slug>.mdx`. A slug is lowercase letters,
- * digits and hyphens and starts with the post's date.
+ * digits and hyphens and starts with the post's date. `title` is short enough for
+ * the browser tab and a search result; a post may have a longer `headline` for the
+ * page itself.
  */
 import manifest from "./posts.json";
 
-export type Post = { date: string; description: string; slug: string; title: string };
+export type Post = { date: string; description: string; headline?: string; slug: string; title: string };
 
 export const BLOG_PATH = "/blog";
 
@@ -15,6 +17,11 @@ export const POSTS: Post[] = [...manifest.posts].sort((a, b) => b.date.localeCom
 
 export function postPath(post: Post): string {
   return `${BLOG_PATH}/${post.slug}`;
+}
+
+/** A post's name as the blog's pages show it. */
+export function postHeadline(post: Post): string {
+  return post.headline ?? post.title;
 }
 
 /** The post at `/blog/<slug>`, with or without a trailing slash. */

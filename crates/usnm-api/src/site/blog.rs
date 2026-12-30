@@ -19,6 +19,11 @@ pub(super) struct Post {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) date: String,
     pub(super) description: String,
+    /// The heading on the page, where it is longer than `title`. Only the web
+    /// app shows it; the page's head has `title`.
+    #[serde(default)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) headline: Option<String>,
     pub(super) slug: String,
     pub(super) title: String,
 }
@@ -90,6 +95,12 @@ mod tests {
                 "{}",
                 post.title
             );
+            if let Some(headline) = &post.headline {
+                assert!(
+                    headline.chars().count() > post.title.chars().count(),
+                    "{headline}"
+                );
+            }
             assert!(
                 (110..=160).contains(&post.description.chars().count()),
                 "{}",
