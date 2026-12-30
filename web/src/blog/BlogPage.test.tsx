@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import BlogPage from "./BlogPage";
@@ -33,12 +34,18 @@ describe("the blog's posts", () => {
     }
   });
 
-  it("have a preview image exactly where they describe one", () => {
+  it("have a preview image of the right size exactly where they describe one", () => {
     const described = POSTS.filter((post) => post.imageAlt?.trim());
     expect(Object.keys(images).sort()).toEqual(
       described.map((post) => `../../public/blog-images/${post.slug}.png`).sort(),
     );
     expect(POSTS.filter((post) => "imageAlt" in post)).toEqual(described);
+    // The size index.html states, checked here because a new post alone skips the Rust job.
+    for (const post of described) {
+      const png = readFileSync(`public/blog-images/${post.slug}.png`);
+      expect(png.toString("latin1", 0, 8), post.slug).toBe("\x89PNG\r\n\x1a\n");
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)], post.slug).toEqual([1200, 630]);
+    }
   });
 
   it("are found by path and listed newest first", () => {
