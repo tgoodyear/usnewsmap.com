@@ -70,6 +70,14 @@ const LOCKED_MOST: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(30 * 60)
 };
+/// How long a hold without a claimed page tries again itself, and the pause after each busy try.
+/// The next hold would first read every journal once more, which takes minutes, and the fetcher
+/// may have its lock again by then.
+const LOCKED_HERE: (Duration, Duration) = if cfg!(test) {
+    (Duration::from_millis(120), Duration::from_millis(1))
+} else {
+    (Duration::from_secs(5 * 60), Duration::from_secs(15))
+};
 /// Why a hold did nothing: the fetcher held its lock, so nobody knows what the queues have.
 const CLAIMS_LOCKED: &str = "claims_locked";
 /// Why a hold did nothing: the ledger holds nothing in its shadow mode.
@@ -358,7 +366,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         Ok(())
     }
 
-    /// Waits without any lock, and ends the wait early with the worker.
+    /// Waits, and ends the wait early with the worker.
     async fn rest(&self, wait: Duration) -> anyhow::Result<()> {
         let from = Instant::now();
         loop {
@@ -906,6 +914,8 @@ impl<'a, R: Runner> Worker<'a, R> {
         // Room that is given back makes for smaller slices, not for more of them. Jobs that wait for
         // another try must not keep new pages out of every hold, so there is always one slice.
         let mut slices = refill.hold_slices.saturating_sub(submits.len()).max(1);
+        // Since when the fetcher's lock is all that stops this hold.
+        let mut locked: Option<Instant> = None;
         loop {
             // Three slices at a time: one is submitted while the next is exported and the one after
             // it is claimed. The host's submit and export take different locks. Until BOINC took
@@ -916,7 +926,10 @@ impl<'a, R: Runner> Worker<'a, R> {
                 Some(_) if pages == 0 => None,
                 _ => ready.take(),
             };
-            let more = submits.is_empty() && ready.is_none() && !closing && slices > 0;
+            // The try after a busy claim waits until the host has answered this submit: it may
+            // refuse, and then nothing more is claimed.
+            let draining = locked.is_some() && submit.is_some() && !closing;
+            let more = submits.is_empty() && ready.is_none() && !closing && !draining && slices > 0;
             let (next, made, sent) = tokio::join!(
                 async {
                     if more {
@@ -961,13 +974,33 @@ impl<'a, R: Runner> Worker<'a, R> {
                 why = JOBS_REFUSED;
                 break;
             }
-            // Nothing is left that was claimed before.
-            if next.busy {
-                why = CLAIMS_LOCKED;
-                closing = true;
+            if next.taken > 0 {
+                locked = None;
+            }
+            // The fetcher has its lock for minutes, and the next hold would first read all journals
+            // again: this one tries on for a while. What is under way goes out before that, as the
+            // next claim waits for it.
+            let mut again = false;
+            if next.busy || draining {
+                // The time counts from the busy claim, not from the end of the work beside it.
+                let busy = || work.locked.get().unwrap_or_else(Instant::now);
+                let since = *locked.get_or_insert_with(busy);
+                let left = || {
+                    let hold = HOLD_MOST.saturating_sub(work.from.elapsed());
+                    hold.min(LOCKED_HERE.0.saturating_sub(since.elapsed()))
+                };
+                if next.busy && made.slice.is_none() && !made.full {
+                    self.rest(LOCKED_HERE.1.min(left())).await?;
+                }
+                // No try begins after either time is up.
+                again = !left().is_zero();
+                if !again {
+                    why = CLAIMS_LOCKED;
+                    closing = true;
+                }
             }
             // Without room nothing was claimed, and this slice may have given some back.
-            if more && next.taken == 0 && made.unused == 0 {
+            if more && next.taken == 0 && made.unused == 0 && !again {
                 closing = true;
             }
             slices = slices.saturating_sub(usize::from(next.taken > 0));
@@ -1115,9 +1148,13 @@ impl<'a, R: Runner> Worker<'a, R> {
         if short + ahead > 0 {
             let claimed;
             (claimed, busy) = self.claim(refill, work, short, ahead).await?;
-            let found = work
-                .view
-                .waiting(work.journals, &work.claims.borrow(), host::now())?;
+            // It reads through all journals, and only the pages just claimed are taken from it.
+            let found = if claimed.is_empty() {
+                Waiting::default()
+            } else {
+                let claims = work.claims.borrow();
+                work.view.waiting(work.journals, &claims, host::now())?
+            };
             let mut waiting = work.waiting.borrow_mut();
             let mut kept = 0;
             let mut keep = |found: Vec<String>, waiting: &mut Vec<String>| {
