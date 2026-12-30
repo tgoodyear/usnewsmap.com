@@ -171,7 +171,9 @@ class Scenario:
             found, possible = limits(pid), dict(LIMITS)
             has_cpu = session_has_cpu_controller()
             if not has_cpu:
+                # What is left to find is a limit of the user's own slice, not the container's.
                 del possible["cpu.max"]
+                found.pop("cpu.max", None)
             self.check(found == possible and not dropped, f"it has all the limits possible here: {found}")
             self.check((NO_CPU_LIMIT in log) != has_cpu, "the CPU limit is left out only without the cpu controller")
         else:
