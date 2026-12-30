@@ -1432,6 +1432,16 @@ class FollowChunkTest(unittest.TestCase):
         self.assertEqual(texts.ours("sn1", {self.PAGE})[self.PAGE][2:], ("text of r1", None))
 
     @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
+    def test_a_withdrawn_reading_without_text_still_holds_back_its_alto(self):
+        for text in ("", None):
+            with self.subTest(text=text):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                texts = self.ours_store([("r1", "one", {}), ("r2", "one", {"text": text})])
+                self.assertEqual(texts.ours("sn1", {self.PAGE})[self.PAGE][2:], ("text of r1", "one"))
+                self.revoke(run="r2")
+                self.assertEqual(texts.ours("sn1", {self.PAGE})[self.PAGE][2:], ("text of r1", None))
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
     def test_a_page_goes_out_with_the_alto_of_the_reading_it_carries(self):
         texts = self.ours_store([("r1", "one", {}), ("r2", "two", {})])
         self.revoke(node="two")
@@ -1456,15 +1466,18 @@ class FollowChunkTest(unittest.TestCase):
             {"doc_ids": [" x"], "at": "2026-12-28T00:00:00Z", "source": "s"},
             {"doc_hashes": ["ABC"], "at": "2026-12-28T00:00:00Z", "source": "s"},
             {"hosts": []}, {"hosts": ["7"]}, {"column_cut_reread": "ab"}, {"from": "2026-12-28T00:00:00"},
+            {"from": "2026-12-28T00:00:00.0000001Z"},
             {"from": "soon"}, {"from": "2026-12-28T00:00:00Z", "to": "2026-12-27T00:00:00Z"},
         ]:
             with self.subTest(fields=fields):
                 self.revoke(**fields)
                 with self.assertRaisesRegex(feed.BadRevocation, "revoked/a.json"):
                     texts.ours("sn1", {self.PAGE})
-        (self.root / "curated/ocr-local/revoked/a.json").write_text("{")
-        with self.assertRaises(feed.BadRevocation):
-            texts.ours("sn1", {self.PAGE})
+        for text in ("{", '{"reason": "bad", "reference": "#1", "node": "one", "node": "two"}'):
+            with self.subTest(text=text):
+                (self.root / "curated/ocr-local/revoked/a.json").write_text(text)
+                with self.assertRaises(feed.BadRevocation):
+                    texts.ours("sn1", {self.PAGE})
 
     def test_a_fresh_state_is_not_overdue(self):
         state = self.root / "state"

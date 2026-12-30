@@ -342,10 +342,22 @@ class Revocation:
     def _time(name, text):
         if not isinstance(text, str):
             raise ValueError(f"has a `{name}` that isn't a time")
+        if re.search(r"[.,]\d{7}", text):
+            # Python would cut it to microseconds and could then match a row the release doesn't.
+            raise ValueError(f"has a `{name}` finer than a microsecond")
         at = datetime.datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", text))
         if at.tzinfo is None:
             raise ValueError(f"has a `{name}` without a time zone")
         return at
+
+    @staticmethod
+    def fields(pairs):
+        """A JSON object as a dict. Python keeps the last of two fields with one name; the
+        release refuses the file."""
+        got = dict(pairs)
+        if len(got) != len(pairs):
+            raise ValueError("has the same field twice")
+        return got
 
     def matches(self, row, run):
         v, at = self.v, row["ocred_at"]
@@ -414,7 +426,7 @@ class Texts:
             if name not in self._revoked:
                 try:
                     with open(os.path.join(base, name), encoding="utf-8") as f:
-                        self._revoked[name] = Revocation(json.load(f))
+                        self._revoked[name] = Revocation(json.load(f, object_pairs_hook=Revocation.fields))
                 except ValueError as e:  # JSON and UTF-8 errors are ValueErrors too
                     raise BadRevocation(f"ocr-local/revoked/{name} {e}") from e
         return [self._revoked[name] for name in names]
@@ -433,11 +445,12 @@ class Texts:
             if "column_cut_reread" in pq.read_schema(fp).names:  # only files with marked rows have it
                 columns.append("column_cut_reread")
             for x in pq.read_table(fp, columns=columns).to_pylist():
-                if x["doc_id"] not in docs or not x["text"]:
+                if x["doc_id"] not in docs:
                     continue
+                # A withdrawn reading counts even without text: its ALTO is there all the same.
                 if any(r.matches(x, run) for r in revoked):
                     withdrawn.add((x["doc_id"], x["node"]))
-                else:
+                elif x["text"]:
                     got[x["doc_id"]] = (x["ocr_engine"] or "", x["ocr_source"] or "", x["text"], x["node"])
         # An ALTO's name gives its node, not its run: where the same node also has a withdrawn
         # reading of the page, the file could be that one's.
