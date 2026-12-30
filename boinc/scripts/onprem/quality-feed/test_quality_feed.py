@@ -1510,6 +1510,24 @@ class FollowChunkTest(unittest.TestCase):
                 with self.assertRaises(feed.BadRevocation):
                     texts.ours("sn1", {self.PAGE})
 
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
+    def test_parallel_readers_load_a_revocation_once(self):
+        texts = self.ours_store([("r1", "one", {})])
+        self.revoke(node="other")
+        readers = 4
+        loads, real = [], feed.Revocation
+
+        def slow(fields):
+            loads.append(fields)
+            threading.Event().wait(0.05)  # long enough for the other readers to arrive
+            return real(fields)
+
+        slow.fields = real.fields
+        with mock.patch.object(feed, "Revocation", slow), ThreadPoolExecutor(readers) as pool:
+            got = list(pool.map(lambda _: texts.ours("sn1", {self.PAGE}), range(readers)))
+        self.assertEqual(len(loads), 1)
+        self.assertTrue(all(self.PAGE in g for g in got))
+
     def test_a_fresh_state_is_not_overdue(self):
         state = self.root / "state"
         state.mkdir()

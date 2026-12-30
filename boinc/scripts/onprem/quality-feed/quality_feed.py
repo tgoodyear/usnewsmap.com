@@ -54,6 +54,7 @@ import re
 import shutil
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -389,6 +390,7 @@ class Texts:
     def __init__(self, curated):
         self.curated = curated
         self._revoked = {}
+        self._revoked_lock = threading.Lock()  # `ours` runs in several threads
         self._has_loc = set()
 
     def _loc_files(self, batch, bv):
@@ -434,14 +436,15 @@ class Texts:
             names = sorted(n for n in os.listdir(base) if n.endswith(".json"))
         except FileNotFoundError:
             names = []
-        for name in names:
-            if name not in self._revoked:
-                try:
-                    with open(os.path.join(base, name), encoding="utf-8") as f:
-                        self._revoked[name] = Revocation(json.load(f, object_pairs_hook=Revocation.fields))
-                except ValueError as e:  # JSON and UTF-8 errors are ValueErrors too
-                    raise BadRevocation(f"ocr-local/revoked/{name} {e}") from e
-        return [self._revoked[name] for name in names]
+        with self._revoked_lock:
+            for name in names:
+                if name not in self._revoked:
+                    try:
+                        with open(os.path.join(base, name), encoding="utf-8") as f:
+                            self._revoked[name] = Revocation(json.load(f, object_pairs_hook=Revocation.fields))
+                    except ValueError as e:  # JSON and UTF-8 errors are ValueErrors too
+                        raise BadRevocation(f"ocr-local/revoked/{name} {e}") from e
+            return [self._revoked[name] for name in names]
 
     def ours(self, lccn, docs):
         """doc_id -> (engine, source, text, name of its ALTO or None): each
@@ -449,6 +452,7 @@ class Texts:
         import pyarrow.parquet as pq
 
         revoked = self.revocations()
+        wanted = [("doc_id", "in", sorted(docs))]
         got = {}
         files = sorted(glob.glob(os.path.join(self.curated, "ocr-local/pages", lccn, "*.parquet")))
         for fp in files:  # names start with the run time, so the newest wins
@@ -456,7 +460,7 @@ class Texts:
             columns = ["doc_id", "ocr_engine", "ocr_source", "text", "node", "ocred_at", "source_part"]
             if "column_cut_reread" in pq.read_schema(fp).names:  # only files with marked rows have it
                 columns.append("column_cut_reread")
-            for x in pq.read_table(fp, columns=columns).to_pylist():
+            for x in pq.read_table(fp, columns=columns, filters=wanted).to_pylist():
                 if x["doc_id"] in docs and x["text"] and not any(r.matches(x, run) for r in revoked):
                     got[x["doc_id"]] = (x["ocr_engine"] or "", x["ocr_source"] or "", x["text"], alto_name(x))
         return got
