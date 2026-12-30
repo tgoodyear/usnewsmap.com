@@ -192,6 +192,28 @@ pub(crate) fn public_dirs(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sets a file's mode, or keeps the one it has if the system refuses the change and the file
+/// already grants everything asked for. In a container under WSL the slot is a Windows folder
+/// whose files show a fixed owner and mode 0777, so a container without `CAP_FOWNER` may not
+/// change them, and has no need to.
+pub(crate) fn set_mode(path: &Path, wanted: std::fs::Permissions) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let ask = std::os::unix::fs::PermissionsExt::mode(&wanted) & 0o7777;
+    let set = std::fs::set_permissions(path, wanted);
+    #[cfg(unix)]
+    if matches!(&set, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+        let has = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path)?.permissions());
+        return if grants(has, ask) { Ok(()) } else { set };
+    }
+    set
+}
+
+/// Whether a file of mode `has` allows all that mode `ask` does.
+#[cfg(unix)]
+fn grants(has: u32, ask: u32) -> bool {
+    has & ask == ask
+}
+
 pub(crate) fn atomic_with_permissions(
     path: &Path,
     bytes: &[u8],
@@ -202,7 +224,7 @@ pub(crate) fn atomic_with_permissions(
     let mut f = tempfile::NamedTempFile::new_in(parent)?;
     f.write_all(bytes)?;
     if let Some(permissions) = permissions {
-        f.as_file().set_permissions(permissions)?;
+        set_mode(f.path(), permissions)?;
     }
     f.as_file().sync_all()?;
     f.persist(path).map_err(|e| e.error)?;
@@ -3725,5 +3747,36 @@ mod scan_group_tests {
         assert_eq!(of(&[half, half + 1, 1]), 1);
         // One larger than the bound still goes, alone.
         assert_eq!(of(&[SCAN_BYTES_TOGETHER + 1, 1]), 1);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod set_mode_tests {
+    use super::{grants, set_mode};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn mode(bits: u32) -> std::fs::Permissions {
+        std::fs::Permissions::from_mode(bits)
+    }
+
+    #[test]
+    fn a_refused_change_passes_only_if_the_file_already_grants_it() {
+        // Another user's file at 0644: the system refuses the change, and nothing is missing.
+        // As root the call is allowed and changes nothing.
+        set_mode("/etc/passwd".as_ref(), mode(0o644)).unwrap();
+        // What a Windows folder shows under WSL.
+        assert!(grants(0o100_777, 0o644));
+        assert!(!grants(0o100_600, 0o644));
+        assert!(!grants(0o100_640, 0o644));
+    }
+
+    #[test]
+    fn an_own_file_gets_exactly_the_mode() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        set_mode(file.path(), mode(0o644)).unwrap();
+        let has = file.path().metadata().unwrap().permissions().mode();
+        assert_eq!(has & 0o7777, 0o644);
+        let missing = file.path().with_extension("gone");
+        assert!(set_mode(&missing, mode(0o644)).is_err());
     }
 }

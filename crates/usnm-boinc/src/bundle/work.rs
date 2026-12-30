@@ -330,7 +330,7 @@ fn assemble(work: &Path, bundle: &Bundle, cp: Checkpoint) -> anyhow::Result<()> 
     {
         use std::os::unix::fs::PermissionsExt;
         for name in OUTPUTS {
-            std::fs::set_permissions(work.join(name), std::fs::Permissions::from_mode(0o644))?;
+            crate::set_mode(&work.join(name), std::fs::Permissions::from_mode(0o644))?;
         }
     }
     Ok(())

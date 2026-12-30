@@ -1104,7 +1104,7 @@ fn run_blocking(work: &Path) -> anyhow::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt as _;
         for name in outputs().into_iter().chain(["fraction_done"]) {
-            std::fs::set_permissions(work.join(name), std::fs::Permissions::from_mode(0o644))?;
+            crate::set_mode(&work.join(name), std::fs::Permissions::from_mode(0o644))?;
         }
     }
     Ok(())
