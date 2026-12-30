@@ -45,8 +45,8 @@ use crate::AppState;
 /// The query key the route takes.
 pub(crate) const KEYS: &[&str] = &["fallback"];
 
-/// The largest ALTO file read. A newspaper page's is about 1 to 3 MB; the
-/// ingest's own check allows 32 MiB.
+/// The largest ALTO file served. A newspaper page's is about 1 to 3 MB; the
+/// ingest's own check allows 32 MiB, and so does `crate::revoked`.
 pub(crate) const MAX_ALTO_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most words a response holds. A dense page has some 30,000 to 50,000.
@@ -94,7 +94,7 @@ impl Builds {
         }
     }
 
-    pub(super) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    pub(crate) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
         match tokio::time::timeout(self.wait, self.permits.clone().acquire_owned()).await {
             Ok(Ok(permit)) => Ok(permit),
             _ => Err(ApiError::Busy),
@@ -105,7 +105,7 @@ impl Builds {
 /// `work`'s result, from a task of its own that keeps `permit` until `work`
 /// ends: blocking reads and parses go on after the request that asked for
 /// them has gone, and stay counted while they do.
-pub(super) async fn holding<T: Send + 'static>(
+pub(crate) async fn holding<T: Send + 'static>(
     permit: tokio::sync::OwnedSemaphorePermit,
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -309,6 +309,8 @@ pub(super) struct Stored {
     pub path: String,
     pub node: String,
     pub stamp: String,
+    /// Whether it is the newest of them, withdrawn ones included.
+    pub newest: bool,
 }
 
 /// Which of a page's stored ALTO files is wanted.
@@ -368,7 +370,7 @@ async fn stored_of(state: &AppState, id: &PageId, pick: Pick) -> Result<Option<S
             for (path, node, stamp) in newest_first(&paths, &doc_id) {
                 let gone = state
                     .revoked
-                    .withdrawn(store.as_ref(), &doc_id, path, node, stamp)
+                    .withdrawn(&store, &state.layouts, &doc_id, path, node, stamp)
                     .await?;
                 if !gone {
                     kept = Some((path, node, stamp));
@@ -381,6 +383,9 @@ async fn stored_of(state: &AppState, id: &PageId, pick: Pick) -> Result<Option<S
     let Some((path, node, stamp)) = found else {
         return Ok(None);
     };
+    let newest = newest_first(&paths, &doc_id)
+        .first()
+        .is_some_and(|(p, ..)| *p == path);
     let (path, node, stamp) = (path.to_owned(), node.to_owned(), stamp.to_owned());
     Ok(Some(Stored {
         id: id.clone(),
@@ -389,6 +394,7 @@ async fn stored_of(state: &AppState, id: &PageId, pick: Pick) -> Result<Option<S
         path,
         node,
         stamp,
+        newest,
     }))
 }
 

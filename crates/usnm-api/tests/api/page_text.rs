@@ -275,8 +275,25 @@ async fn current_is_the_reading_the_release_took_and_ours_the_newest() {
     assert_eq!(body["source"]["stamp"], LATER);
     std::fs::remove_file(revoked.join("1.json")).unwrap();
 
+    // Withdrawing only the newest leaves the older one, which isn't named as the release's: a
+    // release that doesn't say which file it read is taken to have read the newest.
+    let r = json!({"reason": "test", "reference": "#1", "node": "node2"});
+    std::fs::write(revoked.join("2.json"), r.to_string()).unwrap();
+    let (status, headers, body) =
+        get(&state(None).await, &uri(LAYOUT_DOC, "words?source=ours")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["source"],
+        json!({"kind": "ours", "engine": null, "batch": null, "stamp": STAMP, "node": "node1"})
+    );
+    assert!(!headers.contains_key("x-usnm-engine"));
+    std::fs::remove_file(revoked.join("2.json")).unwrap();
+
     // A release that doesn't say which file it read: the newest, as before.
     let s = state(None).await;
+    let (_, _, body) = get(&s, &uri(LAYOUT_DOC, "words?source=ours")).await;
+    assert_eq!(body["source"]["stamp"], LATER);
+    assert_eq!(body["source"]["engine"], "tesseract/5.5.0 eng");
     let (_, _, body) = get(&s, &uri(LAYOUT_DOC, "words")).await;
     assert_eq!(body["source"]["stamp"], LATER);
     assert_eq!(body["source"]["engine"], "tesseract/5.5.0 eng");

@@ -16,9 +16,12 @@
 //! loading it logs a warning. The page holds of the quality database aren't applied: the API has
 //! no connection to it.
 //!
-//! Three answers differ from the release's, each because the careful one would withdraw good
+//! Four answers differ from the release's, each because the careful one would withdraw good
 //! readings by the thousand:
 //!
+//! - `from` is after the time the file was stored: not in the window. An import that stopped after
+//!   it stored the file, and was run again on a part the node had uploaded anew, gives its row the
+//!   later time. Counting every older file of a node as unanswered would withdraw them all.
 //! - `to` is compared with the stamp, unless the file was stored before `to`. So a read stamped
 //!   before it and uploaded after it is withdrawn only here, and one stamped at or after it by a
 //!   clock that ran ahead is withdrawn only in the release.
@@ -40,7 +43,7 @@ use usnm_state::ocr_local::doc_hash;
 use usnm_store::ObjectStore;
 
 use crate::error::ApiError;
-use crate::routes::layout::{read_capped, MAX_ALTO_BYTES};
+use crate::routes::layout::{holding, read_capped, Builds};
 
 const DIR: &str = "ocr-local/revoked";
 
@@ -49,6 +52,10 @@ const REFRESH: Duration = Duration::from_secs(300);
 
 /// How long a failed first load is answered from memory before the files are tried again.
 const RETRY: Duration = Duration::from_secs(10);
+
+/// The largest file read for its notes: the import's own limit (`usnm_ocr_local::checks`), over
+/// the routes' `MAX_ALTO_BYTES`, so a withdrawn file too large to serve doesn't hide an older one.
+const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
 
 /// How many files' answers are remembered. A file never changes.
 const FILES: u64 = 50_000;
@@ -173,29 +180,28 @@ impl Revocation {
         out
     }
 
-    /// Whether a selector needs the file itself.
-    fn needs_file(&self) -> bool {
+    /// Whether a selector needs the time the file was stored.
+    fn needs_stored(&self) -> bool {
+        self.from.is_some() || self.to.is_some()
+    }
+
+    /// Whether a selector needs what the file of a reading by `node` says.
+    fn needs_head(&self, node: &str) -> bool {
         self.engine.is_some()
             || self.hosts.is_some()
             || self.column_cut_reread.is_some()
-            || self.from.is_some()
-            || self.to.is_some()
+            || (self.from.is_some() && !by_boinc(node))
     }
 
-    /// The answers for the time window. The reading was uploaded after its stamp and after it
-    /// was read, and before the file was stored.
-    fn by_time(&self, file: &File, stamp: &str) -> Vec<Answer> {
+    /// The answers for the time window. The reading was uploaded after its stamp, and before
+    /// the file was stored.
+    fn by_time(&self, stored: Option<DateTime<Utc>>, stamp: &str) -> Vec<Answer> {
         let stamped = stamp_time(stamp);
-        let read = file
-            .head
-            .processed
-            .as_ref()
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
         let mut out = Vec::new();
         if let Some(from) = self.from {
-            out.push(if file.stored.is_some_and(|at| at < from) {
+            out.push(if stored.is_some_and(|at| at < from) {
                 Answer::No
-            } else if stamped.is_some_and(|at| at >= from) || read.is_some_and(|at| at >= from) {
+            } else if stamped.is_some_and(|at| at >= from) {
                 Answer::Yes
             } else {
                 Answer::Unknown
@@ -203,7 +209,7 @@ impl Revocation {
         }
         if let Some(to) = self.to {
             out.push(match stamped {
-                _ if file.stored.is_some_and(|at| at < to) => Answer::Yes,
+                _ if stored.is_some_and(|at| at < to) => Answer::Yes,
                 Some(at) => (at < to).into(),
                 None => Answer::Unknown,
             });
@@ -211,10 +217,20 @@ impl Revocation {
         out
     }
 
-    /// The answers the file's header and the time it was stored give.
-    fn by_file(&self, file: &File, node: &str, stamp: &str) -> Vec<Answer> {
-        let head = &file.head;
-        let mut out = self.by_time(file, stamp);
+    /// The answers the file's header and notes give.
+    fn by_head(&self, head: &Reading, node: &str) -> Vec<Answer> {
+        let mut out = Vec::new();
+        // One of our own nodes uploads a page after reading it. A BOINC file's time is by the
+        // volunteer's clock, which may run ahead.
+        if let Some(from) = self.from.filter(|_| !by_boinc(node)) {
+            let read = head
+                .processed
+                .as_ref()
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+            if read.is_some_and(|at| at >= from) {
+                out.push(Answer::Yes);
+            }
+        }
         if let Some(e) = &self.engine {
             out.push(match (&head.engine, &head.software) {
                 (Some(tag), _) => (e == tag || *e == engine_key(tag)).into(),
@@ -225,7 +241,7 @@ impl Revocation {
         if let Some(hosts) = &self.hosts {
             // The release takes a BOINC read's host from the quality database, which may know
             // one that an old file has no note of.
-            out.push(if head.hosts.is_empty() && node.starts_with("boinc-") {
+            out.push(if head.hosts.is_empty() && by_boinc(node) {
                 Answer::Unknown
             } else {
                 head.hosts.iter().any(|h| hosts.contains(h)).into()
@@ -236,6 +252,11 @@ impl Revocation {
         }
         out
     }
+}
+
+/// Whether `node` stands for the BOINC project's reads.
+fn by_boinc(node: &str) -> bool {
+    node.starts_with("boinc-")
 }
 
 /// `<family>/<version> <profile>` of a full engine tag, as `usnm_ocr_local::report::engine_key`.
@@ -258,13 +279,6 @@ fn stamp_time(stamp: &str) -> Option<DateTime<Utc>> {
         _ => return None,
     };
     Some(at.and_utc() + TimeDelta::microseconds(micros))
-}
-
-/// What a stored file says beyond its name.
-struct File {
-    head: Reading,
-    /// When the store says it was written; a copy may be later than the first write.
-    stored: Option<DateTime<Utc>>,
 }
 
 type Set = Arc<Vec<Revocation>>;
@@ -293,7 +307,10 @@ pub(crate) struct Revoked {
     loaded: Mutex<Option<Loaded>>,
     /// Held by the one request that reads the files.
     loading: tokio::sync::Mutex<()>,
-    files: Cache<String, Arc<File>>,
+    /// What each file says.
+    heads: Cache<String, Arc<Reading>>,
+    /// When the store says each file was written; a copy may be later than the first write.
+    stored: Cache<String, Option<DateTime<Utc>>>,
 }
 
 impl Default for Revoked {
@@ -301,31 +318,35 @@ impl Default for Revoked {
         Self {
             loaded: Mutex::default(),
             loading: tokio::sync::Mutex::default(),
-            files: Cache::new(FILES),
+            heads: Cache::new(FILES),
+            stored: Cache::new(FILES),
         }
     }
 }
 
 impl Revoked {
-    /// Whether the reading of `doc_id` at `path` is withdrawn.
+    /// Whether the reading of `doc_id` at `path` is withdrawn. A file that has to be read takes
+    /// one of the permits of `builds`.
     pub async fn withdrawn(
         &self,
-        store: &dyn ObjectStore,
+        store: &Arc<dyn ObjectStore>,
+        builds: &Builds,
         doc_id: &str,
         path: &str,
         node: &str,
         stamp: &str,
     ) -> Result<bool, ApiError> {
-        let set = self.current(store).await?;
+        let set = self.current(store.as_ref()).await?;
         let doc = doc_hash(doc_id);
         for r in set.iter() {
             let mut answers = r.by_name(doc, node);
-            if answers.contains(&Answer::No) {
-                continue;
+            if !answers.contains(&Answer::No) && r.needs_stored() {
+                let stored = self.stored(store.as_ref(), path).await?;
+                answers.extend(r.by_time(stored, stamp));
             }
-            if r.needs_file() {
-                let file = self.file(store, path).await?;
-                answers.extend(r.by_file(&file, node, stamp));
+            if !answers.contains(&Answer::No) && r.needs_head(node) {
+                let head = self.head(store, builds, path).await?;
+                answers.extend(r.by_head(&head, node));
             }
             if !answers.contains(&Answer::No) && answers.contains(&Answer::Yes) {
                 return Ok(true);
@@ -379,26 +400,50 @@ impl Revoked {
             .clone()
     }
 
-    /// What the file at `path` says. A file gone since the listing says nothing. It is read
-    /// whole, up to the size the routes serve: the controller's notes come after whatever the
-    /// worker wrote.
-    async fn file(&self, store: &dyn ObjectStore, path: &str) -> Result<Arc<File>, ApiError> {
-        if let Some(file) = self.files.get(path).await {
-            return Ok(file);
+    /// When the file at `path` was stored.
+    async fn stored(
+        &self,
+        store: &dyn ObjectStore,
+        path: &str,
+    ) -> Result<Option<DateTime<Utc>>, ApiError> {
+        if let Some(at) = self.stored.get(path).await {
+            return Ok(at);
         }
-        let bytes = read_capped(store, path, MAX_ALTO_BYTES)
+        let at = store
+            .modified(path)
+            .await
+            .map_err(|e| ApiError::Backend(e.to_string()))?
+            .map(DateTime::from);
+        self.stored.insert(path.to_owned(), at).await;
+        Ok(at)
+    }
+
+    /// What the file at `path` says. A file gone since the listing says nothing. It is read
+    /// whole: the controller's notes come after whatever the worker wrote. Requests for the
+    /// same file share one read, which holds a layout build's permit until it ends.
+    async fn head(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        builds: &Builds,
+        path: &str,
+    ) -> Result<Arc<Reading>, ApiError> {
+        let read = async {
+            let permit = builds.acquire().await?;
+            let (store, path) = (store.clone(), path.to_owned());
+            holding(permit, async move {
+                let bytes = read_capped(store.as_ref(), &path, MAX_READ_BYTES)
+                    .await?
+                    .unwrap_or_default();
+                tokio::task::spawn_blocking(move || Arc::new(reading(&bytes)))
+                    .await
+                    .map_err(|e| ApiError::Backend(e.to_string()))
+            })
             .await?
-            .unwrap_or_default();
-        let file = Arc::new(File {
-            head: reading(&bytes),
-            stored: store
-                .modified(path)
-                .await
-                .map_err(|e| ApiError::Backend(e.to_string()))?
-                .map(DateTime::from),
-        });
-        self.files.insert(path.to_owned(), file.clone()).await;
-        Ok(file)
+        };
+        self.heads
+            .try_get_with_by_ref(path, read)
+            .await
+            .map_err(|e: Arc<ApiError>| (*e).clone())
     }
 }
 
@@ -465,7 +510,7 @@ mod tests {
         stored: &str,
     ) -> bool {
         let dir = tempfile::tempdir().unwrap();
-        let store = LocalStore::new(dir.path());
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalStore::new(dir.path()));
         let path = format!("ocr-local/alto/{DOC}.{node}.{stamp}.xml");
         let mut r = json!({"reason": "test", "reference": "#1"});
         r.as_object_mut()
@@ -485,7 +530,7 @@ mod tests {
             .set_modified(stored.into())
             .unwrap();
         Revoked::default()
-            .withdrawn(&store, DOC, &path, node, stamp)
+            .withdrawn(&store, &Builds::default(), DOC, &path, node, stamp)
             .await
             .unwrap()
     }
@@ -510,7 +555,12 @@ mod tests {
         ] {
             let head = format!("<alto><processingDateTime>{done}</processingDateTime>");
             let from = from.clone();
-            assert_eq!(hit(from, "node1", "20261101T115000Z", &head).await, want);
+            assert_eq!(
+                hit(from.clone(), "node1", "20261101T115000Z", &head).await,
+                want
+            );
+            // A volunteer's clock proves nothing.
+            assert!(!hit(from, "boinc-1", "20261101T115000Z", &head).await);
         }
         let pages =
             |key: &str, v: String| json!({key: [v], "at": "2026-12-01T00:00:00Z", "source": "s"});
@@ -558,6 +608,47 @@ mod tests {
                 "{engine}"
             );
         }
+    }
+
+    /// A withdrawn file over the routes' limit is still read, and a time selector alone reads
+    /// no file.
+    #[tokio::test]
+    async fn a_file_is_read_up_to_the_imports_limit_and_only_when_needed() {
+        let pad = "x".repeat(crate::routes::layout::MAX_ALTO_BYTES);
+        let large = format!("<!--{pad}-->{}", boinc_head(""));
+        assert!(hit(json!({"hosts": [208]}), "boinc-1", OLD, &large).await);
+        let over = "x".repeat(MAX_READ_BYTES + 1);
+        assert!(hit(json!({"to": "2026-12-01T00:00:00Z"}), "node1", OLD, &over).await);
+    }
+
+    /// Requests for one file share its read, which takes one permit.
+    #[tokio::test]
+    async fn requests_for_a_file_share_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalStore::new(dir.path()));
+        store
+            .put_new("a.xml", boinc_head("").into_bytes(), "text/xml")
+            .await
+            .unwrap();
+        let (revoked, builds) = (Revoked::default(), Builds::default());
+        let heads =
+            futures::future::join_all((0..8).map(|_| revoked.head(&store, &builds, "a.xml"))).await;
+        let first = heads[0].as_ref().unwrap();
+        assert_eq!(first.hosts, [208]);
+        assert!(heads
+            .iter()
+            .all(|h| Arc::ptr_eq(h.as_ref().unwrap(), first)));
+        // With every permit taken a new file waits, and is refused as busy.
+        let held = (
+            builds.acquire().await.unwrap(),
+            builds.acquire().await.unwrap(),
+        );
+        assert!(revoked.head(&store, &builds, "a.xml").await.is_ok());
+        assert!(matches!(
+            revoked.head(&store, &builds, "b.xml").await,
+            Err(ApiError::Busy)
+        ));
+        drop(held);
     }
 
     /// What a file can't answer counts only beside a selector that matches.

@@ -231,8 +231,12 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
     let (etag, engine, batch) = match &text {
         Text::Ours(found) | Text::Merged(found) => {
             // The release's engine and batch describe the file it read, not
-            // a later one that `source=ours` serves.
-            let same = read.is_none_or(|r| r == read_hash(&found.node, &found.stamp));
+            // another one that `source=ours` serves. A release that doesn't
+            // say which it read is taken to have read the newest.
+            let same = match read {
+                Some(r) => r == read_hash(&found.node, &found.stamp),
+                None => found.newest,
+            };
             (
                 format!("\"{}.{}.{release}\"", found.node, found.stamp),
                 engine.filter(|_| same),
