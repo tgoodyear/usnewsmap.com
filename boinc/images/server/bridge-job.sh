@@ -377,7 +377,7 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_IDS:-}" ]; then
       if [ "$state" = reserved ]; then submit_args+=(--job "$id"); else log "job $id is already $state on the server; nothing submitted"; fi
     done <<< "$states"
     [ "${#submit_args[@]}" -gt 0 ] || exit 0
-    exec usnm-boinc submit --root "$HANDOFF_DIR" --project "$PROJ" --cosmos "$COSMOS_ENDPOINT" --curated-url "$CURATED_URL" "${submit_args[@]}"
+    exec usnm-boinc submit --retry-batch --root "$HANDOFF_DIR" --project "$PROJ" --cosmos "$COSMOS_ENDPOINT" --curated-url "$CURATED_URL" "${submit_args[@]}"
   fi
   for id in "${batch_ids[@]}"; do
     log "submit-remote $id"

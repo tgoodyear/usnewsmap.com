@@ -242,8 +242,9 @@ step mounts it read-only for `submit` and `submit-remote`; without the mount the
 ledger reads as empty and the submission stops with `retry submission no longer
 owns the exact outstanding reservation`, before any workunit is created.
 `RETRY_BATCH=1` with `JOB_IDS` and the two stores submits up to 100 reserved children in one
-process, and takes no units, version, target-host or `GIVE_UP_REFUSED` setting. It takes the lease, reads the ledger and
-checks each worker once for all of them, and stops at the first failure.
+process, and takes no units, version, target-host or `GIVE_UP_REFUSED` setting. It takes the lease and reads the
+ledger once for all of them, checks each job's worker, refuses a first attempt, and stops at the
+first failure.
 Submission holds the native lease while revalidating the exact outstanding
 child, verifying the signed worker, and crossing the write-ahead/create-work
 boundary. A replaced or settled child is refused without submission.

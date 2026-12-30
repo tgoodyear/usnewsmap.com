@@ -3680,6 +3680,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertEqual(len(calls), submits, r.stderr)
                 self.assertEqual(len([c for c in self.calls() if c.startswith("single ")]), singles)
                 if submits:
+                    # Set for one job too, so a first attempt is refused there as well.
+                    self.assertTrue(calls[0].startswith("submit --retry-batch "), calls[0])
                     self.assertTrue(calls[0].endswith(
                         f"--cosmos https://c.example/ --curated-url /lake-state/curated --job {j1} --job {j3}"), calls[0])
 

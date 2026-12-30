@@ -355,6 +355,10 @@ pub struct SubmitArgs {
     /// instead of keeping it reserved (docs/boinc/server/job-gate.md).
     #[arg(long, conflicts_with = "target_host")]
     give_up_refused: bool,
+    /// Every `--job` is a retry, even if there is only one: a first attempt is refused. More than
+    /// one `--job` needs it.
+    #[arg(long)]
+    retry_batch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -381,18 +385,23 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         trust,
         native_versions,
         give_up_refused,
+        retry_batch,
     } = args;
     let [job, more @ ..] = jobs.as_slice() else {
         anyhow::bail!("submit needs a --job")
     };
-    if !more.is_empty() {
+    anyhow::ensure!(
+        retry_batch || more.is_empty(),
+        "more than one --job needs --retry-batch"
+    );
+    if retry_batch {
         anyhow::ensure!(
             jobs.len() <= 100
                 && target_host.is_none()
                 && trust.is_none()
                 && app == SubmitApp::UsnmOcr
                 && !give_up_refused,
-            "more than one --job is for up to 100 usnm_ocr retries that go to no target host, without --give-up-refused"
+            "--retry-batch is for up to 100 usnm_ocr retries that go to no target host, without --give-up-refused"
         );
         anyhow::ensure!(
             jobs.iter().collect::<std::collections::BTreeSet<_>>().len() == jobs.len(),
@@ -446,10 +455,10 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     let sources = native
         .as_ref()
         .map(|(state, curated)| crate::submit::RetryNative::new(state, curated.as_ref()));
-    if !more.is_empty() {
+    if retry_batch {
         let native = sources
             .as_ref()
-            .context("more than one --job needs the retry stores")?;
+            .context("--retry-batch needs the retry stores")?;
         return crate::submit::submit_retries(&root, &project, &jobs, download.as_ref(), native)
             .await;
     }

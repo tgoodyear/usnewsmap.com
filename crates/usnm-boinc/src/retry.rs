@@ -1280,6 +1280,21 @@ mod tests {
                 && format!("{error:#}").contains(&format!("submit stopped at {id}")),
             "{error:#}"
         );
+        // A first attempt in a batch is refused, alone or not, and the job after it isn't tried.
+        for ids in [
+            vec![parent.job.id.clone()],
+            vec![parent.job.id.clone(), id.clone()],
+        ] {
+            let error = crate::submit::submit_retries(&root, &project, &ids, None, &native)
+                .await
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(&format!("submit stopped at {}", parent.job.id))
+                    && error.contains("this is a first attempt"),
+                "{error}"
+            );
+        }
         assert_eq!(load(&root, &id).unwrap().stage, Stage::Reserved);
         assert!(!project.join("attempted-args").exists());
         interrupted.stage = Stage::Submitting;

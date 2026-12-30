@@ -98,12 +98,24 @@ impl<'a> RetryNative<'a> {
     }
 }
 
-/// What the retries of one [`submit_retries`] share: its lease and ledger, and the workers (app
-/// version, image, plan class) it has found published in its project. It exists only while that
-/// call also holds the state directory's lock.
+/// What the retries of one [`submit_retries`] share: its lease and ledger. It exists only while
+/// that call also holds the state directory's lock. Each job's worker is still checked for that
+/// job, as a version can lose its registration while the batch runs.
 struct HeldBatch<'a> {
     retries: &'a usnm_ocr_local::boinc::HeldRetries,
-    verified: std::sync::Mutex<std::collections::BTreeSet<(u32, String, &'static str)>>,
+}
+
+/// Runs `one` for each id in order, up to the first failure, which names its id.
+async fn in_order(
+    ids: &[String],
+    mut one: impl AsyncFnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for id in ids {
+        one(id).await.with_context(|| {
+            format!("submit stopped at {id}; the jobs after it were not submitted")
+        })?;
+    }
+    Ok(())
 }
 
 /// Submits deliberate retries that go to no target host, in order, up to the first failure. They
@@ -118,29 +130,20 @@ pub async fn submit_retries(
 ) -> anyhow::Result<()> {
     let _lock = Lock::take_for_submit(root).await?;
     usnm_ocr_local::boinc::with_held_retries(native.state, native.curated, async |retries| {
-        let batch = HeldBatch {
-            retries,
-            verified: Default::default(),
-        };
+        let batch = HeldBatch { retries };
         let native = RetryNative {
             state: native.state,
             curated: native.curated,
             held: Some(&batch),
         };
-        for id in ids {
-            async {
-                ensure!(
-                    load(root, id)?.retry.is_some(),
-                    "a batch takes retries only, and this is a first attempt"
-                );
-                submit_placed(root, project, id, download, Some(&native), None, None).await
-            }
-            .await
-            .with_context(|| {
-                format!("submit stopped at {id}; the jobs after it were not submitted")
-            })?;
-        }
-        Ok(())
+        in_order(ids, async |id| {
+            ensure!(
+                load(root, id)?.retry.is_some(),
+                "a batch takes retries only, and this is a first attempt"
+            );
+            submit_placed(root, project, id, download, Some(&native), None, None).await
+        })
+        .await
     })
     .await
 }
@@ -647,20 +650,7 @@ async fn submit_unit(
     let submission = |lease: Option<usnm_ocr_local::boinc::SubmissionLease>| async move {
         // A native retry's signed build is the one `native_version` found in the project; the
         // container's signed Dockerfile check doesn't apply to it.
-        let worker = record.retry.as_ref().map(|retry| {
-            (
-                retry.app_version_num,
-                job.engine.image.clone(),
-                retry_plan_class(&job),
-            )
-        });
-        let known = batch.zip(worker.as_ref()).is_some_and(|(batch, worker)| {
-            batch
-                .verified
-                .lock()
-                .is_ok_and(|verified| verified.contains(worker))
-        });
-        if let Some(retry) = record.retry.as_ref().filter(|_| !native_unit && !known) {
+        if let Some(retry) = record.retry.as_ref().filter(|_| !native_unit) {
             let output = tokio::time::timeout(
             std::time::Duration::from_secs(90),
             Command::new("python3")
@@ -678,11 +668,6 @@ async fn submit_unit(
                 "retry signed worker/app-version verification failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            if let Some((batch, worker)) = batch.zip(worker) {
-                if let Ok(mut verified) = batch.verified.lock() {
-                    verified.insert(worker);
-                }
-            }
         }
         let remote = if let Some(download) = download {
             Some(download.prepare(&scan.bytes, &job.scan.sha256).await?)
@@ -1391,6 +1376,33 @@ mod native_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_batch_runs_in_order_and_stops_at_the_first_failure() {
+        let ids = ["a", "b", "c"].map(String::from);
+        let mut seen = Vec::new();
+        super::in_order(&ids, async |id| {
+            seen.push(id.to_owned());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen, ids);
+        seen.clear();
+        let error = super::in_order(&ids, async |id| {
+            seen.push(id.to_owned());
+            anyhow::ensure!(id != "b", "refused");
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(seen, ids[..2]);
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("stopped at b;") && error.ends_with("refused"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn user_pages_get_a_shorter_deadline_and_a_higher_priority() {
