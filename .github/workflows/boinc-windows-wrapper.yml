@@ -12,8 +12,6 @@ on:
       - boinc/scripts/check-windows-wrapper.py
       - boinc/apps/native/check-windows-imports.ps1
       - boinc/images/base/Containerfile
-  push:
-    branches: [claude/windows-container-wrapper]
 permissions:
   contents: read
 jobs:
