@@ -767,6 +767,9 @@ mod tests {
         for text in &texts {
             q.send("ocr-deadletter", text).await.unwrap();
         }
+        let sent = q.visible_count("ocr-deadletter").await.unwrap().unwrap();
+        let total = q.approximate_count("ocr-deadletter").await.unwrap();
+        assert!(sent >= 5);
         let mut got = Vec::new();
         let mut first = true;
         loop {
@@ -787,6 +790,10 @@ mod tests {
             got.iter().map(|m| m.text.clone()).collect::<Vec<_>>(),
             texts
         );
+        // Received messages are no longer visible, and are still in the queue.
+        let hidden = q.visible_count("ocr-deadletter").await.unwrap().unwrap();
+        assert!(hidden + 5 <= sent, "{hidden} visible of {sent}");
+        assert_eq!(q.approximate_count("ocr-deadletter").await.unwrap(), total);
         // Each is hidden for the time asked for, longer than the read itself hides it, under the
         // receipt it came with.
         let client = q.client().await.unwrap();
@@ -808,7 +815,10 @@ mod tests {
             q.delete(m).await.unwrap();
         }
         // One that was not is visible again, and its receipt is spent.
+        let before = q.visible_count("ocr-deadletter").await.unwrap().unwrap();
         q.put_back("ocr_deadletter", &got[..1]).await.unwrap();
+        let after = q.visible_count("ocr-deadletter").await.unwrap().unwrap();
+        assert!(after > before, "{after} visible, {before} before");
         let lost = q.delete(&got[0]).await.unwrap_err();
         assert!(lost.downcast_ref::<LeaseLost>().is_some());
         let again = q
