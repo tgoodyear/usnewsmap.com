@@ -862,9 +862,7 @@ maintainer's approval and runs through the session that owns production. Steps i
       go out while it drains.
    2. `app-version-hold.php --action release` for each new `usnm_ocr` app version. It refuses
       while a change would strand unfinished units pinned to a version.
-   3. Start the new plan: the live config with only the plan name, `image` and
-      `bundle_app_version` changed (`gold_onboarding` stays as step 4 set it). Archive the old
-      plan to drain.
+   3. Change the live plan's worker, as below.
    4. Run one `--apply` tick by hand, check that it submits bundles and that a host takes one,
       then turn the timer back on.
 6. **Close the window** once ticks are clean and `cpu_shortage` is healthy:
@@ -872,13 +870,31 @@ maintainer's approval and runs through the session that owns production. Steps i
 7. **Later.** Once every workunit pinned to the old version has finished, raise
    `min_version` to the new pin, or leave it. The hold tool refuses a raise that strands work.
 
-**Rollback.** Once the new plan has submitted bundles pinned to the new version, holding that
+**Changing the worker in the plan.** Set `image` and `bundle_app_version` to the new worker's, and
+list the worker the plan had until now in `earlier_workers`. `gold_onboarding` stays as step 4 set
+it. The digests are shortened here:
+
+```json
+"image": "sha256:6fd0b83b…", "bundle_app_version": 114,
+"earlier_workers": [{"image": "sha256:dac9c123…", "bundle_app_version": 106}]
+```
+
+- The list holds at most 8 workers, the one the plan began with first. Add to its end at the next
+  rotation. The plan's hash is taken with that first worker, so the plan keeps its name, state,
+  journals and archive batches.
+- Jobs already made for an earlier worker stay the plan's. They are submitted pinned to that
+  worker's version, so keep `min_version` at the oldest version that still has unsent jobs. A page
+  whose export was interrupted is exported again with the worker it had.
+- A checkout or controller from before this field refuses a config that has it. Install both first,
+  on every program that reads the config.
+
+**Rollback.** Once the plan has submitted bundles pinned to the new version, holding that
 version would strand them, and `app-version-hold.php` refuses. So, in this order:
 
-1. With the controller timer stopped, put the old plan back as the live plan and archive the
-   new one to drain. The old plan's pin is still loaded, because `min_version` is still the old
-   pin from step 5.1: leave it there.
-2. Leave the new `usnm_ocr` versions released, so the new plan's outstanding bundles go out and
+1. With the controller timer stopped, set `image` and `bundle_app_version` back to the old
+   worker's, and list both workers in `earlier_workers`, the old one still first. Its version is
+   still loaded, because `min_version` is still the old pin from step 5.1: leave it there.
+2. Leave the new `usnm_ocr` versions released, so the outstanding bundles pinned to them go out and
    drain. Turn the timer back on.
 3. Once every workunit pinned to the new version has finished, hold the new versions. Finished
    means no unsent or in-progress result, nothing awaiting validation or a retry, and

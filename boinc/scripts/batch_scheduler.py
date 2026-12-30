@@ -216,8 +216,10 @@ OPTIONAL_FIELDS = {
     "gold_onboarding", "pages_per_unit", "unit_pages_now", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
     "page_deadline_secs", "scan_stage", "scan_in_place", "column_cut", "column_cut_app_version",
-    "reread_list", "reread_list_sha256",
+    "reread_list", "reread_list_sha256", "earlier_workers",
 }
+# The workers a plan may have had before its present one (`earlier_workers`), at most.
+EARLIER_WORKERS_MAX = 8
 # A re-read list (#2122) is at most this many bytes: one page key a line.
 REREAD_LIST_MAX_BYTES = 4 << 20
 # A plan's own page deadline: the CPU seconds the engine gets for one page (the job's
@@ -570,6 +572,33 @@ def _validate_gold_onboarding(entries):
         seen.add(scope)
 
 
+def _validate_earlier_workers(config):
+    """`earlier_workers` lists the workers the plan has had, the one it began with first: each an
+    engine image and the usnm_ocr version that carries it. The plan's present worker may be among
+    them, after going back to an earlier one, and then has the version it had."""
+    workers = config["earlier_workers"]
+    require("bundle_app_version" in config and isinstance(workers, list)
+            and 1 <= len(workers) <= EARLIER_WORKERS_MAX,
+            f"earlier_workers lists 1 to {EARLIER_WORKERS_MAX} workers of a plan with bundle_app_version")
+    for worker in workers:
+        require(isinstance(worker, dict) and set(worker) == {"image", "bundle_app_version"}
+                and isinstance(worker["image"], str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", worker["image"])
+                and type(worker["bundle_app_version"]) is int
+                and 1 <= worker["bundle_app_version"] <= 999999999,
+                "an earlier worker is an image and its bundle_app_version")
+    pins = {worker["image"]: worker["bundle_app_version"] for worker in workers}
+    require(len(pins) == len(workers), "earlier_workers names an image twice")
+    require(pins.get(config["image"], config["bundle_app_version"]) == config["bundle_app_version"],
+            "the plan's image is among earlier_workers with another bundle_app_version")
+
+
+def worker_pins(config):
+    """The images the plan's own jobs may have, each with the version its units are pinned to."""
+    pins = {worker["image"]: worker["bundle_app_version"] for worker in config.get("earlier_workers", ())}
+    return {**pins, config.get("image"): config.get("bundle_app_version")}
+
+
 def load_config(path):
     config = json.loads(path.read_text())
     if isinstance(config, dict) and config.get("app") == SURYA_APP_NAME:
@@ -700,6 +729,8 @@ def load_config(path):
     require(max(config.get("pages_per_unit", {}).values(), default=1) == 1 or
             "bundle_app_version" in config,
             "bundles need bundle_app_version, the usnm_ocr version_num whose worker reads them")
+    if "earlier_workers" in config:
+        _validate_earlier_workers(config)
     if queue:
         # BOINC is a second consumer of the work queues, beside the on-prem nodes
         # (docs/boinc/server/batch-scheduler.md#queue-fed-work). The page list is whatever it claims.
@@ -792,12 +823,16 @@ def load_reread_list(path, sha256):
 # put them instead. reread_list is where the re-read list is: its sha256 pins
 # what it holds, and reread_pages is load_config's reading of it. unit_pages_now is the size of
 # the units made from now on: units already sent keep theirs, and admission counts pages.
+# earlier_workers lets a plan change its worker: the digest keeps the worker it began with, so the
+# state, the archive's batches and the journals made before stay the plan's.
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
                "pages_per_host_max", "page_deadline_secs", "scan_stage", "scan_in_place", "retire_settled",
-               "reread_list", "reread_pages", "unit_pages_now")
+               "reread_list", "reread_pages", "unit_pages_now", "earlier_workers")
 
 
 def digest(config):
+    if config.get("earlier_workers"):
+        config = {**config, **config["earlier_workers"][0]}
     allocation = {key: value for key, value in config.items() if key not in UNALLOCATED}
     return hashlib.sha256(json.dumps(allocation, sort_keys=True).encode()).hexdigest()
 
@@ -2477,7 +2512,7 @@ class Transport:
         return argv
 
     @timed("export")
-    def export(self, pages, job_ids=()):
+    def export(self, pages, job_ids=(), image=None):
         """Export `pages`, pushing again first any whose scan is not where this export reads it.
         Returns {page: why its JP2 is cut short at LoC} for the pages that push found cut short
         (checked as the first push is, with --skip-truncated-scans, #1457): they are not exported,
@@ -2588,7 +2623,7 @@ class Transport:
             variables = dict(
                 HANDOFF_PAGES=",".join(page["page"] for _, page in group),
                 HANDOFF_PLAN=self.config["plan"],
-                HANDOFF_MANIFEST=self.config["manifest"], ENGINE_IMAGE=self.config["image"],
+                HANDOFF_MANIFEST=self.config["manifest"], ENGINE_IMAGE=image or self.config["image"],
                 HANDOFF_SCANS=",".join(page["scan"][root:] for _, page in group),
                 HANDOFF_JOBS=",".join(ids))
             if batch is None:
@@ -2968,25 +3003,27 @@ class Transport:
             raise
 
     @timed("submit")
-    def submit_batch(self, job_ids, units=None):
+    def submit_batch(self, job_ids, units=None, pin=None):
         """Submit these jobs: one bridge execution for all of them when batch_submit is on.
         The bridge stops at the first failure, as one execution per job would have. With
         `units` (lists of job ids, from units_of) holding a group of more than one, each group
         is one OCR bundle workunit (#1059): JOB_UNITS, one execution per unit, or one for all of
         them when batch_submit is on. Units of one page each go as JOB_IDS, one after another,
         so a page that can't be pulled doesn't hold back the ones before it. Both are pinned to
-        bundle_app_version."""
+        `pin`, by default the plan's bundle_app_version."""
         if not job_ids:
             return
+        if units:
+            pin = pin or self.config["bundle_app_version"]
         if units and any(len(unit) > 1 for unit in units):
             url = self.handoff_url
             groups = unit_steps(units) if self.batch_submit else [[unit] for unit in units]
             for group in groups:
                 self.step("bridge", "submit-remote",
                           JOB_UNITS=",".join("+".join(unit) for unit in group),
-                          BUNDLE_APP_VERSION=self.config["bundle_app_version"], HANDOFF_URL=url)
+                          BUNDLE_APP_VERSION=pin, HANDOFF_URL=url)
             return
-        pin = {"BUNDLE_APP_VERSION": self.config["bundle_app_version"]} if units else {}
+        pin = {"BUNDLE_APP_VERSION": pin} if units else {}
         if not self.batch_submit:
             for job_id in job_ids:
                 self.submit(job_id, **pin)
@@ -3210,16 +3247,22 @@ def column_cut_version_problem(snapshot, minimum):
     return None
 
 
+def pin_of(config, record):
+    """The usnm_ocr version a job's unit is pinned to: its own worker's, else the plan's present one."""
+    return worker_pins(config).get(record["job"].get("engine", {}).get("image"),
+                                   config.get("bundle_app_version"))
+
+
 def units_of(config, records):
-    """Split the records to submit into workunits (#1059): by queue and page deadline (a bundle's
-    pages share one, #1159), in their order, into groups of at most that queue's pages_per_unit
+    """Split the records to submit into workunits (#1059): by queue, page deadline (a bundle's
+    pages share one, #1159) and pinned version, in their order, into groups of at most that queue's pages_per_unit
     (1, a page alone, by default). unit_pages_now replaces that number for units made from now on."""
     sizes = {**config.get("pages_per_unit", {}), **config.get("unit_pages_now", {})}
     groups = {}
     for record in records:
         queue = QUEUE_OF_REASON.get(record["job"]["message"].get("reason"), "ocr-bulk")
         deadline = record["job"].get("engine", {}).get("timeout_secs")
-        groups.setdefault(queue, {}).setdefault(deadline, []).append(record["job"]["id"])
+        groups.setdefault(queue, {}).setdefault((deadline, pin_of(config, record)), []).append(record["job"]["id"])
     units = []
     for queue in QUEUES:
         size = sizes.get(queue, 1)
@@ -3413,7 +3456,7 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         require(wanted.get(page) == job["message"]["batch"],
                 "plan already exists with a different allocation/image; operator migration required")
         by_page.setdefault(page, []).append(record)
-    owned = {}
+    owned, images = {}, worker_pins(config)
     for page, history in by_page.items():
         roots = [record for record in history if not record.get("retry")]
         chain = roots
@@ -3422,7 +3465,7 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         require(len(roots) == 1, "multiple jobs for one allocated page; reconcile before feeding")
         # A deadline retry's dead-lettered roots are the plan's too.
         for record in chain:
-            require(record["job"]["engine"]["image"] == config["image"],
+            require(record["job"]["engine"]["image"] in images,
                     "plan already exists with a different allocation/image; operator migration required")
         current = roots[0]
         remaining = [record for record in history if record.get("retry")]
@@ -7931,8 +7974,17 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                         "message": "the inventory has no ocr_app_versions (a server image from "
                                    "before #1687): units submitted without checking their pin"},
                         sort_keys=True), file=sys.stderr, flush=True)
-                problem = pinned_version_problem(snapshot, config["bundle_app_version"])
-                require(problem is None, problem or "")
+                by_pin = {}
+                for unit in units:
+                    by_pin.setdefault(pin_of(config, by_id[unit[0]]), []).append(unit)
+                for pin in by_pin:
+                    problem = pinned_version_problem(snapshot, pin)
+                    require(problem is None, problem or "")
+                if set(by_pin) != {config["bundle_app_version"]}:
+                    # Jobs of an earlier worker go out pinned to its version, not to the present one.
+                    for pin, group in by_pin.items():
+                        transport.submit_batch([job for unit in group for job in unit], group, pin=pin)
+                    return to_submit
             transport.submit_batch(to_submit, units)
         else:
             transport.submit_batch(to_submit)
@@ -7986,8 +8038,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # retry adds its own, a bundle one for all its pages), so the pages a tick exports
             # bound the journals it adds by the room left under the mark, counted under the lock.
             export = export[:min(refill, journal_room())]
-            groups = list(chunks(export, WIDE_STEP_IDS))  # an export step: WIDE_STEP_IDS pages and journals
-            for number, group in enumerate(groups, 1):
+            # A page left `prepared` is exported again as the job it was: with its own worker.
+            by_image = {}
+            for page in export:
+                left = owned.get(page["page"])
+                image = left["job"]["engine"]["image"] if left and left["stage"] == "prepared" else config["image"]
+                by_image.setdefault(image, []).append(page)
+            # An export step: WIDE_STEP_IDS pages and journals of one image.
+            groups = [(image, group) for image, pages in by_image.items() for group in chunks(pages, WIDE_STEP_IDS)]
+            for number, (image, group) in enumerate(groups, 1):
                 pages = {page["page"] for page in group}
                 # Each journal's page, so each execution reads only its own pages' journals. Not
                 # another plan's whole reading of a page on the re-read list (#2122): the plan
@@ -7998,7 +8057,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                                      and (record["plan"], record["job"]["id"]) in read_past)}
                 require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
-                truncated = transport.export(group, journals)
+                truncated = transport.export(group, journals,
+                                             **({"image": image} if image != config["image"] else {}))
                 gone = getattr(transport, "export_gone", None)
                 if gone and feed:
                     feed.settle_export_gone(gone, selected, owned)

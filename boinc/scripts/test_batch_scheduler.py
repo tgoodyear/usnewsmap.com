@@ -7295,6 +7295,125 @@ class BundleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unit_pages_now"):
                 batch.load_config(path)
 
+    def rotated(self, **extra):
+        """A bundling plan that began with the worker `record` has, 106, and now has 114."""
+        before = dict(queue_config(), pages_per_unit={"ocr-bulk": 2}, bundle_app_version=106,
+                      batch_size=4, max_pending=12, pages_per_host=12)
+        old = {"image": before["image"], "bundle_app_version": 106}
+        return before, {**before, "image": "sha256:" + "b" * 64, "bundle_app_version": 114,
+                        "earlier_workers": [old], **extra}
+
+    def test_a_changed_worker_keeps_the_plans_digest(self):
+        before, after = self.rotated()
+        new = {"image": after["image"], "bundle_app_version": 114}
+        old = after["earlier_workers"][0]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+
+            def load(value):
+                path.write_text(json.dumps({k: v for k, v in value.items() if k != "pages"}))
+                return batch.load_config(path)
+
+            digest = batch.digest(load(before))
+            back = {**before, "earlier_workers": [old, new]}
+            for config in (after, back):
+                self.assertEqual(batch.digest(load(config)), digest)
+                self.assertEqual(batch.worker_pins(config), {old["image"]: 106, new["image"]: 114})
+            # The same change without the list is another plan.
+            self.assertNotEqual(batch.digest(load({**before, **new})), digest)
+            for bad in ([], {}, [old, old], [{"image": old["image"]}], [{**old, "bundle_app_version": True}],
+                        [{**old, "image": "x"}], [{**new, "bundle_app_version": 113}], [{**old, "more": 1}],
+                        [{"image": f"sha256:{n:064x}", "bundle_app_version": 1} for n in range(9)]):
+                with self.assertRaisesRegex(ValueError, "earlier_workers|earlier worker"):
+                    load({**after, "earlier_workers": bad})
+            unpinned = {k: v for k, v in after.items() if k not in ("bundle_app_version", "pages_per_unit")}
+            with self.assertRaisesRegex(ValueError, "earlier_workers"):
+                load(unpinned)
+
+    def test_a_plan_with_a_new_worker_goes_on_with_the_earlier_ones_jobs(self):
+        _, cfg = self.rotated()
+        served = [{"platform": "x86_64-pc-linux-gnu", "plan_class": "docker", "version_num": n}
+                  for n in (106, 114)]
+
+        class Rotating(QueueFake):
+            minimum = 106
+            plan_image = cfg["image"]
+
+            def __init__(self, waiting):
+                super().__init__(waiting)
+                self.sent, self.exported = [], []
+
+            def inventory(self):
+                return {**super().inventory(),
+                        "ocr_app_versions": {"min_version": self.minimum, "versions": served}}
+
+            def export(self, pages, job_ids=(), image=None):
+                self.exported.append((image, sorted(page["page"][-1] for page in pages)))
+                before = len(self.rows)
+                super().export(pages, job_ids)
+                for row in self.rows:
+                    if row["stage"] == "prepared" and row["job"]["message"]["page"] in {p["page"] for p in pages}:
+                        row["stage"] = "reserved"
+                for row in self.rows[before:]:
+                    row["job"]["engine"]["image"] = image or self.plan_image
+
+            def submit_batch(self, job_ids, units=None, pin=None):
+                images = {row["job"]["engine"]["image"] for row in self.rows if row["job"]["id"] in job_ids}
+                self.sent.append((pin, len(job_ids), images))
+                for job_id in job_ids:
+                    self.submit(job_id)
+
+        old, new = cfg["earlier_workers"][0]["image"], cfg["image"]
+
+        def start(minimum=106):
+            fake = Rotating([message(n) for n in range(1, 9)])
+            fake.assertions = []
+            fake.plan_image = old
+            state = {}
+            before = {k: v for k, v in cfg.items() if k != "earlier_workers"}
+            before.update(image=old, bundle_app_version=106)
+            fake.submit_batch = lambda *a, **k: None  # Reserved, and never sent.
+            with patch.object(Rotating, "inventory", QueueFake.inventory), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                batch.tick(before, state, fake, lambda: None, NOW)
+            del fake.submit_batch
+            fake.plan_image = new
+            fake.rows[0]["stage"] = "prepared"
+            fake.minimum, fake.exported = minimum, []
+            return fake, state
+
+        fake, state = start()
+        self.assertEqual(len(fake.rows), 4)
+        for _ in range(3):
+            batch.tick(cfg, state, fake, lambda: None, NOW)
+        self.assertEqual({pin for pin, _, images in fake.sent if images == {old}}, {106})
+        self.assertEqual(sum(n for _, n, images in fake.sent if images == {old}), 4)
+        self.assertEqual({pin for pin, _, images in fake.sent if images == {new}} - {None}, set())
+        self.assertGreater(sum(n for _, n, images in fake.sent if images == {new}), 0)
+        self.assertNotIn({old, new}, [images for _, _, images in fake.sent])
+        self.assertIn((old, ["1"]), fake.exported)
+        # Once BOINC no longer sends the earlier version, nothing of it is submitted.
+        fake, state = start(minimum=114)
+        with self.assertRaisesRegex(ValueError, "106 is below usnm_ocr's min_version 114"):
+            batch.tick(cfg, state, fake, lambda: None, NOW)
+        self.assertEqual(fake.sent, [])
+        # An image the plan never had is still another allocation.
+        fake, state = start()
+        fake.rows[1]["job"]["engine"]["image"] = "sha256:" + "c" * 64
+        with self.assertRaisesRegex(ValueError, "migration"):
+            batch.tick(cfg, state, fake, lambda: None, NOW)
+
+    def test_a_submission_is_pinned_to_the_version_it_is_given(self):
+        _, cfg = self.rotated()
+        a, b, c = self.ids(3)
+        for units in ([[a, b], [c]], [[a], [b], [c]]):
+            for pin, expected in ((None, 114), (106, 106)):
+                t = batch.Transport(cfg, Path("."), batch_submit=True)
+                sent = []
+                with patch.object(t, "step", side_effect=lambda tg, n, **v: sent.append(v)):
+                    t.submit_batch([a, b, c], units, pin=pin)
+                self.assertEqual({v["BUNDLE_APP_VERSION"] for v in sent}, {expected})
+
     def test_units_split_by_queue_into_groups_of_at_most_the_size(self):
         records = self.records(["bulk", "user", "bulk", "bulk", "user", "bulk"])
         ids = [r["job"]["id"] for r in records]

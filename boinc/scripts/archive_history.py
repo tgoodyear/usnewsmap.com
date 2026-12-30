@@ -2267,7 +2267,7 @@ def apart_from(records, pages):
     return [record for record in records if record["job"]["message"]["page"] not in pages]
 
 
-def first_attempts(plans, target, chosen, records, bridge):
+def first_attempts(scheduler, plans, target, chosen, records, bridge):
     """Each given-back page's first attempt, for whoever requests the page again (#2339). A first
     attempt's job id leaves out the plan and the queue time, so a plan with the same engine
     (image and page deadline among it) builds that id again for the same page, batch version
@@ -2290,7 +2290,8 @@ def first_attempts(plans, target, chosen, records, bridge):
         out.append({"page": item["page"], "root": job["id"], "image": engine.get("image"),
                     "timeout_secs": engine.get("timeout_secs"), "bridge_journal": job["id"] in bridge,
                     "same_image": sorted(plan.name for plan in plans
-                                         if plan is not target and plan.config.get("image") == engine.get("image"))})
+                                         if plan is not target
+                                         and engine.get("image") in scheduler.worker_pins(plan.config))})
     return out
 
 
@@ -2380,7 +2381,7 @@ def plan_reconcile(scheduler, target, plans, container, bridge, args):
         summary["left_refusing"] = {
             "count": len(left), "pages": left[:RECONCILE_LISTED],
             "owned_records": ownership(scheduler, plans, apart_from(remaining, left), after_states)}
-        summary["first_attempts"] = first_attempts(plans, target, chosen, records, bridge)[:RECONCILE_LISTED]
+        summary["first_attempts"] = first_attempts(scheduler, plans, target, chosen, records, bridge)[:RECONCILE_LISTED]
     if args.confirm_collision_only:
         # All or nothing: a named page the kind filter or the finders left out is refused too,
         # not silently dropped while the others are applied.
