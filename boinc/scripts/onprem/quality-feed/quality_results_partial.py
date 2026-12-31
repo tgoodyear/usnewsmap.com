@@ -63,6 +63,9 @@ INVENTORY_REFRESH_SECONDS = 3600
 UNITS_PER_RUN = 5
 RUN_BUDGET_SECONDS = 600
 UNIT_GAP_SECONDS = 5
+# How long a pass queues for the step lock. Without a wait it only got in when the lock happened to
+# be free at that instant, and on a busy server a finished unit stayed unloaded for an hour.
+STEP_LOCK_WAIT_SECONDS = 60
 # A unit whose collection runs out of time is retried on a later visit (its finished digest
 # receipts make the retry cheaper), so one timeout defers the pass. This many in a row for one
 # unit fail the run instead: a unit that never fits its budget is a fault to look at.
@@ -783,8 +786,9 @@ def host_pass(args):
     warm = getattr(args, "warm_without_lock", False)
     if warm:
         selection += ["--warm-without-lock"]
+    lock_wait = getattr(args, "step_lock_wait_secs", STEP_LOCK_WAIT_SECONDS)
     remote = [
-        "pct", "exec", str(args.server_ct), "--", "flock", "-n", "-E", "75",
+        "pct", "exec", str(args.server_ct), "--", "flock", "-w", str(lock_wait), "-E", "75",
         "/run/usnm-boinc-step.lock", "sh", "-c",
         # Not exec: the shell stays to say when the lock is let go, so the hold is on record.
         'printf "%s %s\\n" ' + LOCK_ACQUIRED + ' "$(date -u +%FT%TZ)" >&2; "$@"; code=$?; '
@@ -799,7 +803,7 @@ def host_pass(args):
     try:
         response = subprocess.run(
             [*ssh, shlex.join(remote)], input=Path(__file__).read_bytes(),
-            capture_output=True, timeout=270,
+            capture_output=True, timeout=270 + lock_wait,
         )
     except subprocess.TimeoutExpired as error:
         acquired = replay_collection_diagnostics(error.stderr)
@@ -934,6 +938,8 @@ def main(argv=None):
                         help="minimum seconds between full scheduling inventory refreshes")
     parser.add_argument("--units-per-run", type=int, default=UNITS_PER_RUN,
                         help="most units one service run collects and loads, each under its own step lock")
+    parser.add_argument("--step-lock-wait-secs", type=int, default=STEP_LOCK_WAIT_SECONDS,
+                        help="seconds a pass waits for the server's step lock before it ends as busy")
     parser.add_argument("--run-budget-secs", type=int, default=RUN_BUDGET_SECONDS,
                         help="no further unit starts once a run has used this many seconds")
     parser.add_argument("--out-of-time-passes", type=int, default=OUT_OF_TIME_PASSES,
@@ -964,6 +970,7 @@ def main(argv=None):
             or not 60 <= args.inventory_budget_secs <= 7200
             or args.inventory_refresh_secs < 60
             or not 1 <= args.units_per_run <= 50
+            or not 1 <= args.step_lock_wait_secs <= 300
             or not 0 <= args.run_budget_secs <= 3600
             or not 1 <= args.out_of_time_passes <= 100
             or (args.load and args.snapshot_dir is None)):
