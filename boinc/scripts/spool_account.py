@@ -27,7 +27,8 @@ or a new result between this count and a later step. `spool_archive.py` is that 
 this count again under a lock on the archive directory and moves only the files the records
 cover (#2407).
 
-    spool_account.py --spool <results>/8 --campaign <root>=<published table> [...]
+    spool_account.py --spool <results>/8 --campaign <root>=<published table> [...] \\
+        [--recorded-path <project in the collect's container>=<project here>]
 """
 
 import argparse
@@ -91,6 +92,26 @@ def campaign_arg(text):
     return Path(root).resolve(), Path(table).resolve() if table else None
 
 
+def recorded_path_arg(text):
+    """`RECORDED=HERE`: a directory as the collect saw it, and the same directory on this host."""
+    recorded, _, here = text.partition("=")
+    if not (os.path.isabs(recorded) and os.path.isabs(here)) or os.path.normpath(recorded) != recorded:
+        raise argparse.ArgumentTypeError("a recorded path is RECORDED=HERE, two absolute paths")
+    return recorded, here
+
+
+def here(path, recorded_paths):
+    """A path of a coverage record as this host has it, resolved. Collect runs in a container, which
+    can have the project tree under another path, and it records the paths it saw. The longest
+    RECORDED directory that holds the path is replaced. A path under none of them is kept as it is."""
+    if not isinstance(path, str):
+        raise ValueError("a recorded path is not a string")
+    for recorded, local in sorted(recorded_paths, key=lambda pair: len(pair[0]), reverse=True):
+        if path == recorded or path.startswith(recorded.rstrip("/") + "/"):
+            return str(Path(local, os.path.relpath(path, recorded)).resolve())
+    return path
+
+
 def staged_units(root):
     """The workunit names of the units staged under a campaign root, as collect lists them."""
     units = root / UNITS_DIR
@@ -135,10 +156,11 @@ class NoRecord(RuntimeError):
     """A campaign's coverage record is missing or is not one this count can use."""
 
 
-def read_coverage(table, root, spool):
+def read_coverage(table, root, spool, recorded_paths=()):
     """The files the coverage record beside `table` covers in `spool`, and those it lists
     without covering them: two dicts of name to (bytes, mtime_ns), and when the run listed
-    the spool. Raises NoRecord with the reason when the record can't be used."""
+    the spool. `recorded_paths` maps the record's directories to this host's (`here`).
+    Raises NoRecord with the reason when the record can't be used."""
     path = table.with_name(COVERAGE_FILE)
     if not path.is_file():
         raise NoRecord(f"{path} is not a file, so nothing shows which files its collect read")
@@ -152,7 +174,7 @@ def read_coverage(table, root, spool):
         main = next((name for name in (PAGES_TABLE, PAGE_MODE_TABLE) if name in tables), None)
         if main is None:
             raise ValueError(f"it names no {PAGES_TABLE} and no {PAGE_MODE_TABLE}")
-        if record.get("qwen_root") != str(root):
+        if here(record.get("qwen_root"), recorded_paths) != str(root):
             raise NoRecord(f"{path} is the record of {record.get('qwen_root')}, not of {root}")
         # A digest alone can't tell the tables apart: two empty row files have the same one.
         if table.name != main:
@@ -163,6 +185,7 @@ def read_coverage(table, root, spool):
             if not isinstance(name, str) or os.path.basename(name) != name or not beside.is_file() \
                     or sha256_file(beside) != digest:
                 raise NoRecord(f"{path} is not the record of the {name} beside it, so it covers nothing")
+        spools = [here(path, recorded_paths) for path in spools]
         covered, listed = {}, {}
         for unit in units:
             index = unit["spool"]
@@ -189,7 +212,7 @@ def read_coverage(table, root, spool):
         raise NoRecord(f"{path} or a table beside it can't be read ({error})") from error
 
 
-def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
+def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS, recorded_paths=()):
     """The accounting of one batch directory. Reads only."""
     entries = list_spool(spool)
     staged = {root: staged_units(root) for root, _ in campaigns}
@@ -241,7 +264,7 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
         coverage = None
         if files_of[root] and published is not None:
             try:
-                covered, listed, listed_at = read_coverage(table, root, spool)
+                covered, listed, listed_at = read_coverage(table, root, spool, recorded_paths)
             except NoRecord as missing:
                 coverage = {"record": None, "reason": str(missing)}
             else:
@@ -291,6 +314,12 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
     }
 
 
+def add_recorded_path(top):
+    top.add_argument("--recorded-path", type=recorded_path_arg, action="append", default=[], metavar="RECORDED=HERE",
+                     help="a directory as the coverage records name it and the same directory here, when collect ran "
+                          "in a container that has the project tree under another path")
+
+
 def parser():
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     top.add_argument("--spool", type=Path, required=True, help="one batch directory under the project's results/")
@@ -298,13 +327,15 @@ def parser():
                      help="a campaign's staging root and the table its collect publishes (pages.parquet, or "
                           "ocr_outputs.jsonl from qwen page-collect, with qwen-coverage.json beside it). "
                           "Once per campaign that reads this spool")
+    add_recorded_path(top)
     return top
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        emit({"event": "boinc_spool_account", **account(args.spool.resolve(), args.campaign, time.time())})
+        emit({"event": "boinc_spool_account", **account(
+            args.spool.resolve(), args.campaign, time.time(), recorded_paths=args.recorded_path)})
         return 0
     except Refused as refused:
         emit({"event": "boinc_spool_account", "refused": str(refused)}, sys.stderr)

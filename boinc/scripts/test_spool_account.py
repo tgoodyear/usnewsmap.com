@@ -98,13 +98,13 @@ class SpoolAccount(unittest.TestCase):
         return [f"{self.roots[name][0]}={self.roots[name][1]}" if table else str(self.roots[name][0])
                 for name in names or self.roots]
 
-    def run_tool(self, campaigns=None):
+    def run_tool(self, campaigns=None, extra=()):
         argv = ["--spool", str(self.spool)]
         for campaign in self.campaigns() if campaigns is None else campaigns:
             argv += ["--campaign", campaign]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = tool.main(argv)
+            code = tool.main([*argv, *extra])
         lines = [json.loads(line) for line in (out.getvalue() + err.getvalue()).splitlines()]
         self.assertEqual(len(lines), 1, lines)
         return code, lines[0]
@@ -320,6 +320,38 @@ class SpoolAccount(unittest.TestCase):
         _, report = self.run_tool()
         self.assertEqual(self.coverage(report, "first")["not_listed"]["count"], 6)
         self.assertEqual(report["blockers"], [f"{root}: 6 of its 6 files are not covered by {record}"])
+
+    def test_a_record_written_in_a_container_is_read_with_its_paths_mapped(self):
+        self.quiet_spool()
+        for name in ("first", "second"):
+            self.cover(name, qwen_root=f"/project/qwen/{name}", spools=["/project/results/8"])
+        _, report = self.run_tool()
+        self.assertEqual(len(report["blockers"]), 2)
+        self.assertIn("is the record of /project/qwen/first, not of", report["blockers"][0])
+        code, report = self.run_tool(extra=["--recorded-path", f"/project={self.base}"])
+        self.assertEqual((code, report["blockers"]), (0, []))
+        self.assertEqual(self.coverage(report, "first")["covered"], 6)
+        # This host may reach the tree through a symlink.
+        link = self.base / "link"
+        link.symlink_to(self.base)
+        self.assertEqual(self.run_tool(extra=["--recorded-path", f"/project={link}"])[1]["blockers"], [])
+        # Another directory, or one whose name only starts the same way, does not match.
+        for wrong in (f"/project={self.base / 'qwen'}", f"/proj={self.base}"):
+            self.assertEqual(len(self.run_tool(extra=["--recorded-path", wrong])[1]["blockers"]), 2, wrong)
+        # The mapped record of another root or spool still covers nothing.
+        self.cover("first", qwen_root="/project/qwen/second", spools=["/project/results/8"])
+        self.cover("second", qwen_root="/project/qwen/second", spools=["/project/results/7"])
+        report = self.run_tool(extra=["--recorded-path", f"/project={self.base}"])[1]
+        self.assertEqual(len(report["blockers"]), 2)
+
+    def test_the_longest_recorded_path_is_used(self):
+        pairs = [("/project", "/a"), ("/project/results", "/b")]
+        self.assertEqual(tool.here("/project/results/8", pairs), "/b/8")
+        self.assertEqual(tool.here("/project/qwen/x", pairs), "/a/qwen/x")
+        self.assertEqual(tool.here("/elsewhere", pairs), "/elsewhere")
+        for bad in ("/project", "project=/a", "/project=a", "/project/=/a", "="):
+            with self.assertRaises(tool.argparse.ArgumentTypeError):
+                tool.recorded_path_arg(bad)
 
     def test_a_record_this_count_cannot_read_is_a_blocker(self):
         self.quiet_spool()

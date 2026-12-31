@@ -37,7 +37,8 @@ file names the files, and a file is removed only when its verified copy is in th
 A resume is refused while a campaign of the plan is on hold.
 
     spool_archive.py --spool <results>/8 --campaign <root>=<published table> [...] \\
-        --feed-campaign <name> [...] --archive-dir <dir> [--expect-files N --apply]
+        --feed-campaign <name> [...] --archive-dir <dir> \\
+        [--recorded-path <project in the collect's container>=<project here>] [--expect-files N --apply]
 """
 
 import argparse
@@ -175,14 +176,14 @@ def inside(path, parent):
     return path == parent or parent in path.parents
 
 
-def covered_files(spool, campaigns):
+def covered_files(spool, campaigns, recorded_paths=()):
     """Every file the campaigns' coverage records cover in `spool`, by name to (bytes, mtime_ns).
     A campaign without a usable record is refused, whether or not it has files here."""
     covered = {}
     for root, table in campaigns:
         require(table is not None, f"{root}: no published table was given, so no coverage record can be read")
         try:
-            files, _, _ = counted.read_coverage(table, root, spool)
+            files, _, _ = counted.read_coverage(table, root, spool, recorded_paths)
         except counted.NoRecord as missing:
             raise Refused(f"{root}: {missing}") from missing
         covered.update(files)
@@ -227,9 +228,9 @@ def archive(args, now):
 def plan(args, spool, target, now, lock):
     campaigns = [(root, table) for root, table, _ in args.campaign]
     given = given_paths(args.campaign)
-    report = counted.account(spool, campaigns, now)
+    report = counted.account(spool, campaigns, now, recorded_paths=args.recorded_path)
     summary = {"event": "boinc_spool_archive", "applied": False, "archive_dir": str(target), **report}
-    covered = covered_files(spool, campaigns)
+    covered = covered_files(spool, campaigns, args.recorded_path)
     entries = list_spool(spool)
     if len(entries) != report["entries"]:
         report["blockers"].append("the spool changed while it was counted")
@@ -359,6 +360,7 @@ def parser():
                      help="a campaign's staging root and the table its collect publishes (pages.parquet, or "
                           "ocr_outputs.jsonl from qwen page-collect, with qwen-coverage.json beside it). "
                           "Once per campaign that reads this spool")
+    counted.add_recorded_path(top)
     feed = top.add_mutually_exclusive_group(required=True)
     feed.add_argument("--feed-campaign", type=feed_campaign_arg, action="append", metavar="NAME",
                       help="a campaign the scheduled feed collects, once per name in CAMPAIGN, NATIVE_QWEN_ARGS and "

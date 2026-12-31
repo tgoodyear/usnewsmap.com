@@ -600,6 +600,50 @@ mod tests {
         assert!(!dir.path().join("fresh").exists());
     }
 
+    /// A local curated store and the local copy may not be one directory, under any name.
+    #[tokio::test]
+    async fn an_out_dir_in_the_uploads_own_directory_is_refused() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (mut opts, ..) = cached_fixture(dir.path()).await;
+        let store = dir.path().join("curated");
+        let uploaded = store.join("audit/quality/test");
+        opts.curated_url = Some(store.to_str().unwrap().to_owned());
+        let tables = || vec![("pages.parquet".to_owned(), b"new".to_vec(), "x/y")];
+        let refused = |opts: &Options, out: PathBuf| {
+            let mut opts = opts.clone();
+            opts.out_dir = Some(out);
+            async move {
+                let direct = publish(&opts, tables(), None).await.unwrap_err();
+                let whole = run(&opts).await.unwrap_err();
+                for error in [direct, whole] {
+                    assert!(error.to_string().contains("--curated-url uploads to"));
+                }
+            }
+        };
+        // Before either directory exists.
+        refused(&opts, uploaded.clone()).await;
+        assert!(!store.exists());
+        std::fs::create_dir_all(&uploaded).unwrap();
+        std::fs::write(uploaded.join("pages.parquet"), b"old").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(std::fs::canonicalize(&uploaded).unwrap(), &link).unwrap();
+        for out in [
+            uploaded.clone(),
+            uploaded.join("local"),
+            link.clone(),
+            link.join("local"),
+        ] {
+            refused(&opts, out).await;
+        }
+        assert_eq!(
+            std::fs::read(uploaded.join("pages.parquet")).unwrap(),
+            b"old"
+        );
+        // Beside it is fine.
+        opts.out_dir = Some(store.join("audit/quality/test-out"));
+        publish(&opts, tables(), None).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_wholly_excluded_result_is_accounted_for_and_marked() {
         let dir = tempfile::tempdir_in(".").unwrap();

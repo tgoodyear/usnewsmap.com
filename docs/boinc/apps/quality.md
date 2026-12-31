@@ -643,10 +643,13 @@ The assimilator writes each `usnm_qwen` result into its batch directory under `r
 Name every root whose units ran in the batch, each with the `pages.parquet` its collect last wrote. For a page-mode campaign that is the `ocr_outputs.jsonl` in the held root of its `qwen page-collect`. The count reads the coverage record, `qwen-coverage.json`, beside that table ([The Qwen coverage record](#the-qwen-coverage-record-2407)):
 
 ```
-python3 boinc/scripts/spool_account.py --spool /project/usnmocr/results/8 \
-    --campaign /project/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
-    --campaign ...
+python3 boinc/scripts/spool_account.py --spool <project>/usnmocr/results/8 \
+    --campaign <project>/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
+    --campaign ... \
+    --recorded-path /project=<project>
 ```
+
+`<project>` is the project directory as the host running the count has it. Collect runs in a container that has the same directory at `/project`, and its record holds the paths it saw there. `--recorded-path /project=<project>` says that the two are one directory, for the campaign root and the spool alike. Without it a record from the container names another root and is a blocker. Leave it out where collect ran under the same paths as the count. It can be given more than once, and the longest directory that holds a recorded path is used.
 
 It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`, `partial`, and `partial_without_give_up` with a sample of names), the files of no staged unit (`unstaged`), the entries that are not `usnm_qwen` spool files (`unrecognised`), and for each campaign its staged units, its files, its newest file and its `coverage`: the record read, when that collect listed the spool (`listed_at`), how many of the campaign's files the record covers (`covered`), and the files it does not cover, by reason with a sample of names (`not_listed`, `changed_since`, `unit_not_accounted`).
 
@@ -655,7 +658,7 @@ It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`,
 "Collect accounts for a file" is read from the campaign's coverage record (#2407). A file is covered when all of these hold:
 
 - The record is the one of the tables beside it: the SHA-256 of `pages.parquet` (or `ocr_outputs.jsonl`) and of each other table it names is the record's. A record beside other tables covers nothing.
-- The record's `qwen_root` is the root given, and the unit's spool in the record is the directory counted.
+- The record's `qwen_root` is the root given, and the unit's spool in the record is the directory counted, both after `--recorded-path`.
 - The record lists the file with the size and modification time it has now. A file it does not list arrived after the listing (`not_listed`), and one with another size or time changed after it (`changed_since`).
 - The record says the file's unit is accounted for (`unit_not_accounted` otherwise).
 
@@ -675,9 +678,10 @@ An empty `blockers` list does not make a spool ready to archive. Limits that rem
 `boinc/scripts/spool_archive.py` moves one batch directory's files into `--archive-dir`, never part of it. It is a dry run unless `--apply` is given, and `--apply` needs `--expect-files` with the file count of the dry run:
 
 ```
-python3 boinc/scripts/spool_archive.py --spool /project/usnmocr/results/8 \
-    --campaign /project/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
-    --campaign ... --feed-campaign <name> [--feed-campaign ...] \
+python3 boinc/scripts/spool_archive.py --spool <project>/usnmocr/results/8 \
+    --campaign <project>/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
+    --campaign ... --recorded-path /project=<project> \
+    --feed-campaign <name> [--feed-campaign ...] \
     --archive-dir <archive>/8 [--expect-files N --apply]
 ```
 
@@ -717,7 +721,7 @@ A result whose page has no rows yet is listed with `accounted` false. That is th
 
 A reader has to compare each spool file with the record. A file in no unit's `files`, or one whose size or modification time is not the record's, arrived or changed after the listing and is not covered. A file of a unit with `accounted` false is not covered either.
 
-**With `--curated-url`.** The record holds local paths and is read on the host that holds the spool, so it is never uploaded. A run given both `--curated-url` and `--out-dir` uploads the tables first, then writes the same bytes and the record to `--out-dir`. A failed upload leaves no new record. The bridge's `quality-collect` step does this in `<campaign>/curated-out/`.
+**With `--curated-url`.** The record holds local paths and is read on the host that holds the spool, so it is never uploaded. A run given both `--curated-url` and `--out-dir` uploads the tables first, then writes the same bytes and the record to `--out-dir`. A failed upload leaves no new record. An `--out-dir` that is the upload's own directory in a local store, or is inside it, is refused before anything is read or written, also when it is reached through a symlink. The bridge's `quality-collect` step does this in `<campaign>/curated-out/`.
 
 **`qwen page-collect`** writes the same record into its held root on every run, after its row files. `campaign` is the name of the staging root's directory. A page-mode unit has one page or is a bundle of several. `accounted` is true in three cases:
 

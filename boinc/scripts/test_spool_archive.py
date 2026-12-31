@@ -242,6 +242,21 @@ class SpoolArchive(unittest.TestCase):
         self.cover("later")
         self.assertEqual(self.archive("--expect-files", "10", "--apply")[0], 0)
 
+    def test_records_written_in_a_container_are_archived_with_their_paths_mapped(self):
+        self.quiet_spool()
+        for _, table in self.roots.values():
+            record = table.with_name("qwen-coverage.json")
+            record.write_text(record.read_text().replace(str(self.base), "/project"))
+        code, report = self.archive()
+        self.assertEqual(code, 1)
+        self.assertIn("is the record of /project/", report["refused"])
+        mapped = ("--recorded-path", f"/project={self.base}")
+        code, report = self.archive(*mapped)
+        self.assertEqual((code, report["blockers"]), (0, []))
+        code, report = self.archive(*mapped, "--expect-files", "10", "--apply")
+        self.assertEqual((code, report["applied"]), (0, True))
+        self.assertEqual(list(self.spool.iterdir()), [])
+
     def test_a_campaign_given_without_a_table_is_refused(self):
         self.quiet_spool()
         root = self.roots["second"][0]
