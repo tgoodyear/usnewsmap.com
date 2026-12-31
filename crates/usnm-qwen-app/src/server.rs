@@ -1373,6 +1373,7 @@ mod completion_tests {
                 nvidia_2b: false,
                 device_label: "vulkan".into(),
                 probe_timed_out: false,
+                driver_missing: false,
             };
             let result = Server::start(
                 work,
@@ -1432,6 +1433,7 @@ mod completion_tests {
             nvidia_2b: false,
             device_label: "cpu".into(),
             probe_timed_out: false,
+            driver_missing: false,
         };
         // The time a failed launch used is not given back to the next one, so the attempts stop
         // short of PORT_ATTEMPTS; a budget large enough for all of them allows every attempt.
