@@ -19,6 +19,9 @@ What it adds to the count:
 - Before the first removal, on a first run and on a resume, the archive's `files/`, the archive
   directory and each of its ancestors are synced, so the copies and the directories that name
   them are on disk before any original goes.
+- A campaign the scheduled feed collects is refused. The feed's runners read the batch directory by
+  its fixed path, so after the archive they would read an emptied spool. The feed's list is on
+  another host, so the operator gives it: --feed-campaign for each name, or --no-feed-campaigns.
 
 Every file is copied, read back and compared by SHA-256, and only then removed from the spool.
 The copy keeps each file's name and modification time under `<archive-dir>/files`, so a full
@@ -34,13 +37,14 @@ file names the files, and a file is removed only when its verified copy is in th
 A resume is refused while a campaign of the plan is on hold.
 
     spool_archive.py --spool <results>/8 --campaign <root>=<published table> [...] \\
-        --archive-dir <dir> [--expect-files N --apply]
+        --feed-campaign <name> [...] --archive-dir <dir> [--expect-files N --apply]
 """
 
 import argparse
 import fcntl
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -119,6 +123,48 @@ def check_holds(roots):
                       "and collect stays stopped while the spool is half moved")
 
 
+def feed_campaign_arg(text):
+    """A name as the feed's units give it: NAME, or --native-campaign's NAME=COLLECTOR. Anything else,
+    such as a root's path, is refused, because it would match no root and pass unseen."""
+    name = text.partition("=")[0]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", name):
+        raise argparse.ArgumentTypeError("a feed campaign is the bare name the feed's unit gives it, not a path")
+    return name
+
+
+def campaign_arg(text):
+    """`spool_account`'s campaign, and the root's path as it was given, which may be a symlink."""
+    root, table = counted.campaign_arg(text)
+    return root, table, os.path.abspath(text.partition("=")[0])
+
+
+def fed_roots(roots, given, feed_campaigns):
+    """The roots the scheduled feed collects: it reads `/project/qwen/<name>` for each name. `roots`
+    are resolved, and `given` maps each to the paths it was given by. A root counts under the name
+    of each of those paths, under its own, and under any symlink to it beside one of them."""
+    names = set(feed_campaigns)
+
+    def is_fed(root):
+        paths = [Path(root), *map(Path, given.get(str(root), ()))]
+        return any(path.name in names or any((path.parent / name).resolve() == Path(root) for name in names)
+                   for path in paths)
+
+    return sorted(str(root) for root in roots if is_fed(root))
+
+
+def given_paths(campaigns):
+    """Each campaign's resolved root to every path that names it on the command line."""
+    given = {}
+    for root, _, path in campaigns:
+        given.setdefault(str(root), set()).add(path)
+    return {root: sorted(paths) for root, paths in given.items()}
+
+
+def fed_message(roots):
+    return (f"{', '.join(roots)}: the scheduled feed collects this campaign and would read the emptied spool. "
+            "Take it off the feed for good, or leave the spool where it is")
+
+
 def check_files_dir(target):
     """`files/` has to be a real directory inside the archive, so the syncs reach its parents."""
     files = target / FILES
@@ -179,12 +225,17 @@ def archive(args, now):
 
 
 def plan(args, spool, target, now, lock):
-    report = counted.account(spool, args.campaign, now)
+    campaigns = [(root, table) for root, table, _ in args.campaign]
+    given = given_paths(args.campaign)
+    report = counted.account(spool, campaigns, now)
     summary = {"event": "boinc_spool_archive", "applied": False, "archive_dir": str(target), **report}
-    covered = covered_files(spool, args.campaign)
+    covered = covered_files(spool, campaigns)
     entries = list_spool(spool)
     if len(entries) != report["entries"]:
         report["blockers"].append("the spool changed while it was counted")
+    fed = fed_roots([root for root, _ in campaigns], given, args.feed_campaign)
+    if fed:
+        report["blockers"].append(fed_message(fed))
     uncovered = sorted(name for name, entry in entries.items() if entry is None or covered.get(name) != entry)
     if uncovered:
         report["blockers"].append(f"{len(uncovered)} spool files are not covered by a coverage record "
@@ -202,7 +253,7 @@ def plan(args, spool, target, now, lock):
     require(not any((target / FILES).iterdir()), f"{target / FILES} is not empty and no intent file names its files")
     # Only what the records cover, as they list it. The spool was checked equal to that above.
     write_json(target / INTENT, {
-        "schema": SCHEMA_VERSION, "spool": str(spool), "app": APP, "account": report,
+        "schema": SCHEMA_VERSION, "spool": str(spool), "app": APP, "account": report, "given": given,
         "files": {name: list(covered[name]) for name in sorted(entries)},
     })
     return move(spool, target, summary)
@@ -217,6 +268,13 @@ def resume(args, spool, target):
     # The plan's own roots, not this run's --campaign: a hold set after the plan stops the rest of
     # the move too, and a dry run says so.
     check_holds(intent["account"]["campaigns"])
+    # Likewise a campaign put on the feed since the plan, under any path the plan or this run gives.
+    given = given_paths(args.campaign)
+    for root, paths in intent.get("given", {}).items():
+        given[root] = sorted({*paths, *given.get(root, ())})
+    fed = fed_roots(intent["account"]["campaigns"], given, args.feed_campaign)
+    require(not fed, fed_message(fed) + ". The archive is not resumed, and collect stays stopped while the "
+                                        "spool is half moved")
     if not args.apply:
         emit(summary)
         return 0
@@ -296,10 +354,17 @@ def move(spool, target, summary):
 def parser():
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     top.add_argument("--spool", type=Path, required=True, help="one batch directory under the project's results/")
-    top.add_argument("--campaign", type=counted.campaign_arg, action="append", required=True,
+    top.add_argument("--campaign", type=campaign_arg, action="append", required=True,
                      metavar="ROOT=TABLE",
                      help="a campaign's staging root and the table its collect publishes (pages.parquet, with "
                           "qwen-coverage.json beside it). Once per campaign that reads this spool")
+    feed = top.add_mutually_exclusive_group(required=True)
+    feed.add_argument("--feed-campaign", type=feed_campaign_arg, action="append", metavar="NAME",
+                      help="a campaign the scheduled feed collects, once per name in CAMPAIGN, NATIVE_QWEN_ARGS and "
+                           "X08_QWEN_ARGS of the feed's /etc/usnm/quality-results*.env files. A --campaign root "
+                           "of that name is refused")
+    feed.add_argument("--no-feed-campaigns", action="store_const", const=[], dest="feed_campaign",
+                      help="the scheduled feed collects no campaign: its units are stopped and disabled")
     top.add_argument("--archive-dir", type=Path, required=True,
                      help="where this batch's files go; its files/ directory is then the collect spool")
     top.add_argument("--expect-files", type=int, help="the file count of the dry run; required with --apply")
