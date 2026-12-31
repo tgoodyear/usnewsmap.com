@@ -163,9 +163,11 @@ static int freeze_container() {
     if (!root) return -1;
     // A process can start another while we read the list, and end before we get to it.
     // So all must have stopped in two complete lists in a row that are the same.
-    vector<int> tree, stopped;
+    // Stop a process only once its parent has stopped: a parent that has just started a program
+    // (vfork) can't stop until the child runs it, and a stopped child never does.
+    vector<int> tree, stopped, moving;
     for (int i=0; i<50; i++) {
-        bool all_stopped = true;
+        moving.clear();
         if (process_tree(root, tree)) break;
         for (int pid: tree) {
             char state;
@@ -176,9 +178,16 @@ static int freeze_container() {
                 continue_processes(root);
                 return -1;
             }
-            if (!retval && state == 'T') continue;
             if (pid != root && (retval == 1 || state == 'Z' || state == 'X')) continue;
-            all_stopped = false;
+            bool parent_moves = false;
+            for (int m: moving) parent_moves |= !retval && m == ppid;
+            if (!retval && state == 'T' && !parent_moves) continue;
+            moving.push_back(pid);
+            if (parent_moves) {
+                // An earlier wrapper may have stopped the child first
+                if (state == 'T') kill(pid, SIGCONT);
+                continue;
+            }
             sent_stop = true;
             if (kill(pid, SIGSTOP) && errno != ESRCH) {
                 fprintf(stderr, "can't stop process %d: %s\n", pid, strerror(errno));
@@ -186,7 +195,7 @@ static int freeze_container() {
                 return -1;
             }
         }
-        if (all_stopped) {
+        if (moving.empty()) {
             if (tree == stopped) {
                 sent_stop = true;
                 return 0;
