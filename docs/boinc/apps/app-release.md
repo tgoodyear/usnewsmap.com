@@ -549,7 +549,7 @@ fake migration.
 2. **`--kind native --binary`**: stages a native executable built by CI without `docker_wrapper`
    or a container image (#533):
    - **`usnm_quality`**: `.github/workflows/boinc-quality-native.yml` builds static musl, Mach-O
-     and MSVC executables (`usnm_quality_<ver>_<platform>[.exe]`) plus `SHA256SUMS` across all
+     and static-runtime MSVC executables (`usnm_quality_<ver>_<platform>[.exe]`) plus `SHA256SUMS` across all
      five platforms (`x86_64-pc-linux-gnu`, `aarch64-unknown-linux-gnu`, `arm64-apple-darwin`,
      `x86_64-apple-darwin`, `windows_x86_64`). Stage and sign each platform binary with
      `--kind native --binary <FILE> --binary-sha256 <HEX>` (writes

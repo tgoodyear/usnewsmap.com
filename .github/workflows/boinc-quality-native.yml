@@ -38,6 +38,10 @@ jobs:
             ext: ".exe"
     timeout-minutes: 20
     runs-on: ${{ matrix.runner }}
+    env:
+      # Windows: link the C runtime in. A volunteer's computer may not have vcruntime140.dll, and
+      # usnm_quality ships as the executable alone, so it would stop with 0xC0000135.
+      RUSTFLAGS: -D warnings${{ matrix.boinc_platform == 'windows_x86_64' && ' -C target-feature=+crt-static' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,6 +100,15 @@ jobs:
                 "usnm_qwen_${{ matrix.boinc_platform }}${{ matrix.ext }}" llama.lock weights.lock > SHA256SUMS
             fi
           )
+      - name: Check the apps import only system DLLs (Windows)
+        if: matrix.boinc_platform == 'windows_x86_64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($app in @('usnm_quality', 'usnm_qwen')) {
+            "$app imports:"
+            boinc/apps/native/check-windows-imports.ps1 -Exe "boinc-native-windows_x86_64/${app}_windows_x86_64.exe"
+          }
       - name: Build AMD PCI identity helper (Linux x86-64)
         if: matrix.boinc_platform == 'x86_64-pc-linux-gnu'
         shell: bash
