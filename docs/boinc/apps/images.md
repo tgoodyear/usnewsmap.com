@@ -71,7 +71,13 @@ gh workflow run boinc-image-check.yml --ref main -f version=1.14
 gh workflow run boinc-image-check.yml --ref main -f image=ghcr.io/tgoodyear/usnm-boinc-worker@sha256:FULL_DIGEST
 ```
 
-Both cover x86-64 Linux only. Macs, Windows and arm64 Linux still need the [check on a real computer](version-checkout.md).
+Both cover x86-64 Linux only. For Intel Macs, `boinc-mac-image-check.yml` makes the same stops with a published version's own Mac wrapper, a real Podman and BOINC's `Run_Podman`, on GitHub's Intel Mac runner. It has no BOINC client.
+
+```sh
+gh workflow run boinc-mac-image-check.yml --ref main -f version=1.14
+```
+
+Apple Silicon Macs, Windows and arm64 Linux still need the [check on a real computer](version-checkout.md).
 
 ## Build
 
