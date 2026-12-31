@@ -130,19 +130,25 @@ def reference_faults(folder):
     return faults
 
 
-def children(root):
-    """The state, name and CPU time of a process and all below it, by process id."""
-    parents, found = {}, {}
+def process_stats():
+    """The text of /proc/PID/stat of each process on this computer."""
     for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            before, _, after = (entry / "stat").read_text().rpartition(")")
-        except OSError:
-            continue
+        if entry.name.isdigit():
+            try:
+                yield (entry / "stat").read_text()
+            except OSError:
+                continue
+
+
+def children(root, stats):
+    """The state, name and CPU time of a process and all below it, by process id, from process_stats()."""
+    parents, found = {}, {}
+    for text in stats:
+        before, _, after = text.rpartition(")")
+        pid, _, name = before.partition(" (")
         stat = after.split()
-        parents[int(entry.name)] = int(stat[1])
-        found[int(entry.name)] = (stat[0], before.partition("(")[2], int(stat[11]) + int(stat[12]))
+        parents[int(pid)] = int(stat[1])
+        found[int(pid)] = (stat[0], name, int(stat[11]) + int(stat[12]))
     inside = set()
     for pid in parents:
         line, at = [], pid
@@ -169,10 +175,13 @@ class Check:
             self.failed.append(what)
         return ok
 
+    def stats(self):
+        return process_stats()
+
     def processes(self):
         name = container().split("|")[0]
         pid = podman("inspect", "--format", "{{.State.Pid}}", name) if name else ""
-        return children(int(pid)) if pid.isdigit() and pid != "0" else {}
+        return children(int(pid), self.stats()) if pid.isdigit() and pid != "0" else {}
 
     def reads(self, what):
         """The engine is at work: two looks a second apart show it using the CPU."""

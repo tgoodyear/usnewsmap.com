@@ -9,6 +9,7 @@ on:
       - boinc/scripts/patch-wrapper-cpu-limit.py
       - boinc/scripts/patch-wrapper-build-retry.py
       - boinc/scripts/patch-wrapper-suspend.py
+      - boinc/scripts/patch-wrapper-start-retry.py
       - boinc/scripts/check-windows-wrapper.py
       - boinc/apps/native/check-windows-imports.ps1
       - boinc/images/base/Containerfile

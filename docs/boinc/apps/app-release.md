@@ -1283,10 +1283,11 @@ Windows with WSL, including suspend, resume, quit and reopen, before publishing 
 The repository has no build for the `aarch64-unknown-linux-gnu` wrapper. Build it from the same
 BOINC commit, after patching the source with `python3 boinc/scripts/patch-wrapper-temporary-exit.py
 --source samples/docker_wrapper/docker_wrapper.cpp` and then the same command with
-`patch-wrapper-cpu-limit.py`, `patch-wrapper-build-retry.py` and `patch-wrapper-suspend.py`.
+`patch-wrapper-cpu-limit.py`, `patch-wrapper-build-retry.py`, `patch-wrapper-suspend.py` and
+`patch-wrapper-start-retry.py`, in that order.
 
-The release script refuses a wrapper without the first or the last patch on every platform. A stock
-one can lose a task that asks to be retried later
+The release script refuses a wrapper without any of these patches except `patch-wrapper-build-retry.py`
+on every platform. A stock one can lose a task that asks to be retried later
 ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)), and lets a container run on after
 a suspend where it can't be paused ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)).
 

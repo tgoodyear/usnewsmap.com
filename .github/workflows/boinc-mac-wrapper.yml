@@ -10,6 +10,7 @@ on:
       - boinc/scripts/patch-wrapper-cpu-limit.py
       - boinc/scripts/patch-wrapper-build-retry.py
       - boinc/scripts/patch-wrapper-suspend.py
+      - boinc/scripts/patch-wrapper-start-retry.py
       - boinc/scripts/check-mac-wrapper.py
       - boinc/images/base/Containerfile
 permissions:

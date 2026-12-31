@@ -746,7 +746,8 @@ class BuildInputs(unittest.TestCase):
                 self.assertEqual(on & (BOINC_IMAGES | DASHBOARD | {"ocr_worker"}), {image}, on)
         # Both check their image under the volunteers' wrapper.
         for path in ["boinc/scripts/check-ocr-image.sh", "boinc/scripts/check_ocr_image.py",
-                     "boinc/scripts/patch-wrapper-suspend.py"]:
+                     "boinc/scripts/patch-wrapper-suspend.py",
+                     "boinc/scripts/patch-wrapper-start-retry.py"]:
             with self.subTest(path=path):
                 on = self.select(path)
                 self.assertEqual(on & (BOINC_IMAGES | DASHBOARD | {"ocr_worker"}),
