@@ -709,12 +709,37 @@ class HungCommandTest(unittest.TestCase):
             pre.run(["podman", "info"], timeout=0.5)
         self.assert_child_gone()
 
+    def test_a_child_gets_the_grace_period_after_its_command_ended(self):
+        # The command ends at once on SIGTERM and its child needs a moment longer.
+        trap = 'sleep 0.3; echo done > "$STUB_DIR/finished"; exit'
+        with patch.dict(os.environ, {"STUB_CHILD_TRAP": trap}), patch.object(pre, "STOP_GRACE", 5), \
+                self.assertRaisesRegex(pre.CommandTimeout, "was stopped"):
+            pre.run(["podman", "info"], timeout=0.5)
+        self.assertTrue((self.dir / "finished").exists())
+        self.assert_child_gone()
+
+    def test_a_command_no_signal_reaches_is_not_called_stopped(self):
+        started, popen = [], subprocess.Popen
+
+        def start(*args, **kwargs):
+            started.append(popen(*args, **kwargs))
+            return started[-1]
+
+        with patch.object(pre, "signal_group"), patch.object(pre.subprocess, "Popen", side_effect=start), \
+                self.assertRaises(pre.CommandTimeout) as caught:
+            pre.run(["podman", "info"], timeout=0.5)
+        os.killpg(started[0].pid, signal.SIGKILL)
+        started[0].wait()
+        self.assertEqual(str(caught.exception), "`podman info` timed out after 0.5 seconds and could not be stopped, "
+                                                "so it may still be running.")
+
     def test_interrupt_stops_the_command_and_its_child(self):
         def interrupted(signum, frame):
             raise pre.PreflightError("interrupted")
 
         previous = signal.signal(signal.SIGALRM, interrupted)
         self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)   # runs before the handler is put back
         signal.setitimer(signal.ITIMER_REAL, 0.5)
         with self.assertRaisesRegex(pre.PreflightError, "interrupted"):
             pre.run(["podman", "info"], timeout=30)

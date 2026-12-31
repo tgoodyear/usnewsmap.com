@@ -313,6 +313,7 @@ def probe_script(workdir: str = WORKDIR) -> str:
 
 def stop_group(process):
     """Stop a command we started and the children still in its process group, and nothing else.
+    Returns whether they are all gone.
 
     Rootless Podman does its work in a child, so killing only the command can leave the hung part
     running. The command is not reaped until the last signal is sent: until then the kernel cannot
@@ -320,20 +321,41 @@ def stop_group(process):
     a storage write. Its pause process and container monitors have sessions of their own.
     """
     if process.returncode is not None:
-        return
+        return True
     try:
         signal_group(process, signal.SIGTERM)
-        deadline = time.monotonic() + STOP_GRACE
-        while time.monotonic() < deadline:
-            if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
-                break
-            time.sleep(0.05)
+        # A child may still be finishing its write after the command itself has ended.
+        wait_for_group(process.pid)
     finally:
         signal_group(process, signal.SIGKILL)
-    try:
-        process.wait(timeout=STOP_GRACE)
-    except subprocess.TimeoutExpired:
-        pass  # Stuck in the kernel, where no signal reaches it. Report the timeout instead of waiting.
+    gone = wait_for_group(process.pid)
+    if gone:
+        process.wait()
+    return gone  # False: stuck in the kernel, where no signal reaches it. Report that instead of waiting.
+
+
+def wait_for_group(pgid):
+    """Wait up to STOP_GRACE for the group's last process to end. Returns whether it did."""
+    deadline = time.monotonic() + STOP_GRACE
+    while group_running(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def group_running(pgid):
+    """Whether a process of the group still runs. One that ended but isn't reaped yet does not."""
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as stat:
+                    state, _, group = stat.read().rsplit(")", 1)[1].split()[:3]
+            except (OSError, IndexError, ValueError):
+                continue  # Ended meanwhile.
+            if int(group) == pgid and state not in "ZX":
+                return True
+    return False
 
 
 def signal_group(process, signum):
@@ -348,6 +370,9 @@ def run_bounded(args, timeout):
     process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        error.stopped = stop_group(process)
+        raise
     except BaseException:
         stop_group(process)
         raise
@@ -367,7 +392,8 @@ def run(args, timeout=180):
     try:
         result = run_bounded(args, timeout)
     except subprocess.TimeoutExpired as error:
-        raise CommandTimeout(f"`{command_name(args)}` timed out after {timeout} seconds and was stopped.") from error
+        outcome = "was stopped" if error.stopped else "could not be stopped, so it may still be running"
+        raise CommandTimeout(f"`{command_name(args)}` timed out after {timeout} seconds and {outcome}.") from error
     except OSError as error:
         raise PreflightError(f"Cannot run {args[0]}: {error}") from error
     if result.returncode:
