@@ -155,10 +155,13 @@ def children(root):
 
 
 class Check:
+    # The engine's process, the task's app, and its input files.
+    PROCESS, APP, INPUTS = "tesseract", "usnm_ocr", ("pages", "ocr_bundle.json")
+
     def __init__(self, a):
         self.expect, self.reference, self.failed = a.expect, a.reference, []
-        self.task = Task(SimpleNamespace(work=a.work, wrapper=a.wrapper, dockerfile=a.dockerfile, job_toml=a.job_toml,
-                                         pages=a.reference / "pages", bundle=a.reference / "ocr_bundle.json"), a.version)
+        self.task = Task(SimpleNamespace(work=a.work, wrapper=a.wrapper, dockerfile=a.dockerfile, job_toml=a.job_toml),
+                         a.version, app=self.APP, inputs={name: a.reference / name for name in self.INPUTS})
 
     def check(self, ok, what):
         print("ok  " if ok else "FAIL", what, flush=True)
@@ -172,12 +175,12 @@ class Check:
         return children(int(pid)) if pid.isdigit() and pid != "0" else {}
 
     def reads(self, what):
-        """Tesseract is at work: two looks a second apart show it using the CPU."""
+        """The engine is at work: two looks a second apart show it using the CPU."""
         def busy():
             before = self.processes()
             self.task.wait(lambda: False, 1)
             now = self.processes()
-            return any(name == "tesseract" and pid in before and cpu > before[pid][2] for pid, (_, name, cpu) in now.items())
+            return any(name == self.PROCESS and pid in before and cpu > before[pid][2] for pid, (_, name, cpu) in now.items())
         return self.check(self.task.wait(lambda: self.task.exited() or busy(), 600) and not self.task.exited(), what)
 
     def is_stopped(self, after):
@@ -196,7 +199,7 @@ class Check:
         # No process at all is right only for a container that was ended.
         quiet = now == before and stopped() and bool(now) == (self.expect != "killed")
         self.check(quiet, f"{after}: no process uses the CPU, of {len(now)}")
-        return any(name == "tesseract" for _, name, _ in now.values())
+        return any(name == self.PROCESS for _, name, _ in now.values())
 
     def pages_done(self):
         file = self.task.dir / "ocr_checkpoint.json"
@@ -207,9 +210,9 @@ class Check:
 
     def suspend(self):
         self.task.send(CONTROL, "<suspend/>")
-        tesseract = self.is_stopped("suspend")
+        engine = self.is_stopped("suspend")
         self.check(not self.task.exited(), "the wrapper stays")
-        return tesseract
+        return engine
 
     def resume(self):
         self.task.send(CONTROL, "<resume/>")
@@ -255,17 +258,20 @@ class Check:
         pages = self.pages_done()
         self.check(0 < pages < PAGES, f"{pages} of {PAGES} pages are done, so there is work left")
         self.restart()
-        self.check(self.task.wait(self.task.exited, 1800), "the wrapper finishes after the restart")
-        finish = self.task.dir / "boinc_finish_called"
-        code = finish.read_text().split()[0] if finish.exists() else "none"
-        self.check(code == "0", f"the task finishes with {code}")
-        self.check(not container(), "the container is gone")
+        self.finishes()
         for name in OUTPUTS:
             file = self.task.dir / name
             self.check(file.exists() and file.read_bytes() == (self.reference / name).read_bytes(),
                        f"{name} is the same as without a stop")
         if self.expect == "killed":
             self.check(f"resumed from checkpoint: {pages} of {PAGES}" in self.log(), "the image goes on from its checkpoint")
+
+    def finishes(self):
+        self.check(self.task.wait(self.task.exited, 1800), "the wrapper finishes after the restart")
+        finish = self.task.dir / "boinc_finish_called"
+        code = finish.read_text().split()[0] if finish.exists() else "none"
+        self.check(code == "0", f"the task finishes with {code}")
+        self.check(not container(), "the container is gone")
 
     def log(self):
         file = self.task.dir / "stderr.txt"
@@ -279,23 +285,15 @@ class Check:
         print("\n".join(f"     | {line}" for line in self.log().splitlines()), flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = parser.add_subparsers(dest="command", required=True)
-    bundle = commands.add_parser("bundle")
-    bundle.add_argument("--out", type=Path, required=True)
-    bundle.add_argument("--tesseract", required=True)
-    bundle.add_argument("--model-sha256", required=True)
-    run = commands.add_parser("run")
+def add_run_options(run):
     run.add_argument("--expect", choices=("paused", "frozen", "killed"), required=True)
     for name in ("wrapper", "dockerfile", "job-toml", "reference", "work"):
         run.add_argument(f"--{name}", type=Path, required=True)
     run.add_argument("--archive", type=Path)
-    a = parser.parse_args()
-    if a.command == "bundle":
-        write_bundle(a.out, a.tesseract, a.model_sha256)
-        return 0
-    faults = reference_faults(a.reference)
+
+
+def run_check(a, kind, faults):
+    """One run of the image; `faults` are those of the reference. The exit status."""
     if faults:
         sys.exit("the reference run is no good: " + "; ".join(faults))
     if container():
@@ -307,13 +305,28 @@ def main():
     a.version = version.split()[-1]
     print(version, "uid", os.getuid(), flush=True)
     podman_stand_in(a.work / "bin", hide_process_ids=a.expect == "killed", runtime=None)
-    check = Check(a)
+    check = kind(a)
     try:
         check.run()
     finally:
         check.clean_up()
     print(f"{len(check.failed)} failed", *check.failed, sep="\n  ", flush=True)
     return 1 if check.failed else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    bundle = commands.add_parser("bundle")
+    bundle.add_argument("--out", type=Path, required=True)
+    bundle.add_argument("--tesseract", required=True)
+    bundle.add_argument("--model-sha256", required=True)
+    add_run_options(commands.add_parser("run"))
+    a = parser.parse_args()
+    if a.command == "bundle":
+        write_bundle(a.out, a.tesseract, a.model_sha256)
+        return 0
+    return run_check(a, Check, reference_faults(a.reference))
 
 
 if __name__ == "__main__":
