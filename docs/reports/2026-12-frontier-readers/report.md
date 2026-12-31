@@ -324,7 +324,7 @@ Batch prices, in dollars.
 
 ## Reproduction
 
-The scripts are in [`scripts/`](scripts/) and [`scripts/pages/`](scripts/pages/), and each states its use in its header. `analyze.py` and `pages/analyze_pages.py` make the decisions of parts 1 and 3, `score_gold.py` those of part 2, `tables.py` prints the tables of part 1, `pages/posthoc.py` the post hoc ones, and [`figures/make_figures.py`](figures/make_figures.py) draws the figures from the numbers above. The readings of single crops and pages aren't published, because the terms of some sources restrict redistribution.
+The scripts are in [`scripts/`](scripts/) and [`scripts/pages/`](scripts/pages/), and each states its use in its header. `analyze.py` and `pages/analyze_pages.py` make the decisions of parts 1 and 3, `score_gold.py` those of part 2, `tables.py` prints the tables of part 1, `pages/posthoc.py` the post hoc ones, and [`figures/make_figures.py`](figures/make_figures.py) draws the figures from the numbers above. The scores of every crop, page and blurred block are in the report's data set, `report-2026-12-frontier-readers`: edit counts, word counts and page ids, with no text. The [data notes](data-notes.md) describe its files. [`scripts/check_scores.py`](scripts/check_scores.py) works out the main figures of parts 1 and 3 again from them. The readings and the human transcriptions aren't published, because the terms of some sources restrict redistribution.
 
 ## Appendix: more tables for part 1
 

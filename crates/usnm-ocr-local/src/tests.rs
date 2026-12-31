@@ -1198,6 +1198,75 @@ async fn a_run_stopped_before_its_deletes_is_finished_without_importing_again() 
 }
 
 #[tokio::test]
+async fn a_retry_with_a_kept_ledger_sees_an_attempt_written_before_its_lease() {
+    let fx = fixture(false).await;
+    let curated = fx.stores.curated.as_ref();
+    let mut previous = queued(&key(3).doc_id(), BATCH, "user");
+    previous.queued_at = DateTime::from_timestamp(Utc::now().timestamp() - 86400, 0).unwrap();
+    let message = OcrMessage {
+        v: 1,
+        page: key(3).to_string(),
+        batch: BATCH.into(),
+        language: "deu".into(),
+        reason: Reason::User,
+        score: None,
+        queued_at: previous.queued_at.to_rfc3339(),
+    };
+    fx.ask(std::slice::from_ref(&previous)).await;
+    let at = previous.queued_at + chrono::Duration::minutes(1);
+    let failed = ledger::Outcome {
+        doc_id: previous.doc_id.clone(),
+        outcome: ledger::DEAD_LETTERED.into(),
+        cause: Some("permanent".into()),
+        kind: None,
+        source: "terminal-dead-letter".into(),
+        at,
+        run: "prior-failure".into(),
+        message_sha256: Some(usnm_ocr_contract::boinc::sha256(
+            &serde_json::to_vec(&message).unwrap(),
+        )),
+    };
+    ledger::write_outcomes(curated, &[failed], at, "prior-failure")
+        .await
+        .unwrap();
+    let snapshot = super::boinc::Snapshot::load(&fx.state, fx.stores.reference.as_ref())
+        .await
+        .unwrap();
+    let attempt = |mins, node| {
+        let at = at + chrono::Duration::minutes(mins);
+        super::boinc::next_attempt(&previous, at, node).unwrap()
+    };
+    // The caller read the ledger while the failed attempt was the page's latest.
+    let mut tracked = ledger::Tracked::default();
+    tracked.refresh(curated).await.unwrap();
+    assert_eq!(tracked.ledger.queued.get(&previous.doc_id), Some(&previous));
+    // Another writer then makes the next attempt.
+    let other = attempt(1, "boinc-ffffffffffff");
+    ledger::write_queued(
+        curated,
+        std::slice::from_ref(&other),
+        other.queued_at,
+        "another-writer",
+    )
+    .await
+    .unwrap();
+    let error = super::boinc::retry_tracked(
+        &fx.state,
+        curated,
+        &snapshot,
+        &previous,
+        &attempt(2, "boinc-0123456789ab"),
+        &message,
+        &mut tracked,
+        |_| panic!("a page with a newer attempt must not prepare a journal"),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert_eq!(error, "previous attempt is no longer the latest ledger row");
+}
+
+#[tokio::test]
 async fn deliberate_retry_requires_settlement_replays_and_keeps_original_request_day() {
     let fx = fixture(false).await;
     let mut previous = queued(&key(3).doc_id(), BATCH, "user");
@@ -1441,6 +1510,37 @@ async fn a_failed_marked_re_read_of_an_imported_page_can_be_retried() {
     })
     .await
     .unwrap();
+    // Several submits share one lease; one that isn't the outstanding row runs nothing, and the
+    // next goes on.
+    let mut stale = next.clone();
+    stale.queued_at -= chrono::Duration::seconds(1);
+    let state = &fx.state;
+    let ran = std::cell::Cell::new(0);
+    super::boinc::with_held_retries(state, fx.stores.curated.as_ref(), async |held| {
+        for (row, ok) in [(&next, true), (&stale, false), (&next, true)] {
+            let done = held
+                .submit(row, |lease| async move {
+                    lease.check()?;
+                    assert!(state
+                        .lock("ocr-sync", "another", chrono::Duration::seconds(60))
+                        .await
+                        .is_err());
+                    Ok(())
+                })
+                .await;
+            ran.set(ran.get() + usize::from(done.is_ok()));
+            assert_eq!(done.is_ok(), ok);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(ran.get(), 2);
+    state
+        .lock("ocr-sync", "another", chrono::Duration::seconds(60))
+        .await
+        .unwrap();
+    state.unlock("ocr-sync", "another").await.unwrap();
     // The retry's own import settles it.
     let later = next.queued_at + chrono::Duration::seconds(1);
     ledger::write_outcomes(

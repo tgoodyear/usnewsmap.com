@@ -20,7 +20,7 @@ const ORIGIN: &str = "https://usnewsmap.com";
 const PER_FILE: usize = 50_000;
 
 /// The doc_ids listed: our text for the whole page (a line job's page is
-/// LoC's text with some lines of ours, which the view doesn't serve), less
+/// mostly LoC's text, so it isn't listed, though its view has text), less
 /// those whose view this release has served without text.
 fn listed<'a>(rd: &'a RefData, unindexed: &HashSet<String>) -> Vec<&'a str> {
     rd.ocr_local_doc_ids

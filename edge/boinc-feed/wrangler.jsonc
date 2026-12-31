@@ -1,10 +1,14 @@
-// The BOINC dashboard feed Worker's configuration (README.md). It has no bindings, no secrets and
-// no routes: it answers on its workers.dev name, and the project site's config points at that.
+// The BOINC dashboard feed Worker's configuration (README.md). It has no secrets and no routes:
+// it answers on its workers.dev name, and the project site's config points at that. This is the
+// Worker the live project site reads, "-dev" or not: a new name would need that config changed.
 {
   "name": "usnm-boinc-feed-dev",
   "main": "worker.mjs",
   // Pinned, so a runtime change cannot alter the Worker's behaviour unnoticed.
   "compatibility_date": "2026-10-01",
+
+  // The Worker's own version, for the x-feed-* headers deploy.sh checks. It reaches nothing else.
+  "version_metadata": { "binding": "VERSION" },
 
   "workers_dev": true,
   "preview_urls": false,

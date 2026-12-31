@@ -337,6 +337,10 @@ class BoincAppVersion {
             self.assertNotIn('APPVER_HOLD is only', passed.stderr)
             self.assertNotIn('APPVER_HOLD must', passed.stderr)
             self.assertNotIn('is not supported on', passed.stderr)
+        # Native OCR has no plan class, and is held without one.
+        ocr = subprocess.run(['bash', str(self.script)], capture_output=True, text=True,
+                             env={**native, 'APPVER_APP': 'usnm_ocr_native', 'APPVER_PLAN_CLASS': ''})
+        self.assertNotIn('APPVER_HOLD', ocr.stderr)
 
     def test_container_publication_rejects_wrong_or_legacy_model_classes(self):
         for app, plan, platform in (
@@ -534,12 +538,12 @@ class BoincAppVersion {{ static function enum($query) {{
 
     @unittest.skipUnless(shutil.which('php'), 'PHP unavailable')
     def test_native_xiaomi_classes_publish_where_their_qwen_classes_do(self):
-        # #1776: mt_x08 on every platform, the GPU classes on their 8B classes' platforms.
+        # #1776: mt_x08 on every platform but ARM Linux, the GPU classes on their 8B classes' platforms.
         (self.root / 'php').unlink(missing_ok=True)
         platforms = ('x86_64-pc-linux-gnu', 'windows_x86_64', 'aarch64-unknown-linux-gnu',
                      'arm64-apple-darwin', 'x86_64-apple-darwin')
         allowed = {
-            'mt_x08': set(platforms),
+            'mt_x08': set(platforms) - {'aarch64-unknown-linux-gnu'},
             'apple_gpu_x08': {'arm64-apple-darwin'},
             'nvidia_vulkan_x08': {'x86_64-pc-linux-gnu', 'windows_x86_64'},
             'intel_vulkan_x08': {'x86_64-pc-linux-gnu', 'windows_x86_64'},

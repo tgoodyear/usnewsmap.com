@@ -2,14 +2,15 @@
 
 Run OCR and quality checks on historical newspapers with BOINC on Linux, macOS or Windows. Tasks process page images, extracted text or word crops. The project checks returned outputs before using them in search or quality audits.
 
-Status: a pilot for trusted friends. The project server is up and work goes out only in small hand-picked cohorts. Every step below that has not been tried on a real host is marked UNVERIFIED. Operator docs: [docs/boinc/README.md](../README.md) and [boinc-quality.md](../apps/quality.md).
+Status: open to anyone. Create an account at <https://boinc.usnewsmap.com/> and join. Work goes out as pages become ready, and it sometimes runs short. Every step below that has not been tried on a real host is marked UNVERIFIED. Operator docs: [docs/boinc/README.md](../README.md) and [boinc-quality.md](../apps/quality.md).
 
 ## Why volunteer?
 
 Searchable newspapers help genealogists find family names, historians trace
 stories and students study changes in language and public discussion.
 [US News Map](https://usnewsmap.com/) maps where and when search matches were
-printed, using scans from
+printed. The project aims to include any historic American newspaper, whoever
+holds it. Today the scans come primarily from
 [Chronicling America](https://www.loc.gov/collections/chronicling-america/),
 the Library of Congress and National Endowment for the Humanities newspaper
 collection.
@@ -35,7 +36,7 @@ Use only a computer you own or have permission to use. BOINC lets you limit
 resources, run only while idle, pause, or select **No new tasks** while existing
 work finishes. Local computing preferences affect other BOINC projects too.
 
-This pilot may have no work or supported app for your device. You can install
+There may be no work or supported app for your device. You can install
 BOINC and register or attach later. Start with the
 [Linux quick start](linux.md), [Windows quick start](windows.md),
 [macOS quick start](macos.md)
@@ -49,7 +50,7 @@ Every platform has a single onboarding script that validates prerequisites, conf
 | Platform                          | Onboarding Script                           | Preview (Read-Only)                                                           | Apply & Attach                                                                                  |
 | --------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | **Linux** (`x86_64` / `aarch64`)  | `boinc/scripts/setup_volunteer.py`          | `python3 boinc/scripts/setup_volunteer.py`                                    | `sudo python3 boinc/scripts/setup_volunteer.py --apply`                                         |
-| **Proxmox VE LXC** (Debian 13 CT) | `boinc/scripts/pve-boinc-ct.sh`             | `boinc/scripts/pve-boinc-ct.sh --ctid 101 --name boinc-volunteer-2 --what-if` | `boinc/scripts/pve-boinc-ct.sh --ctid 101 --name boinc-volunteer-2 --authenticator-file <PATH>` |
+| **Proxmox VE LXC** (Debian 13 CT) | `boinc/scripts/pve-boinc-ct.sh`             | `boinc/scripts/pve-boinc-ct.sh --ctid 901 --name boinc-volunteer-2 --what-if` | `boinc/scripts/pve-boinc-ct.sh --ctid 901 --name boinc-volunteer-2 --authenticator-file <PATH>` |
 | **macOS** (Apple Silicon & Intel) | `boinc/scripts/setup_mac_volunteer.py`      | `python3 boinc/scripts/setup_mac_volunteer.py`                                | `python3 boinc/scripts/setup_mac_volunteer.py --apply --authenticator <AUTHENTICATOR>`          |
 | **Windows** (`windows_x86_64`)    | `boinc/scripts/setup_windows_volunteer.ps1` | `.\boinc\scripts\setup_windows_volunteer.ps1`                                 | `.\boinc\scripts\setup_windows_volunteer.ps1 -Apply -InstallBoinc`                              |
 
@@ -219,6 +220,8 @@ python3 boinc/scripts/setup_mac_volunteer.py
 python3 boinc/scripts/setup_mac_volunteer.py --apply --authenticator <YOUR_ACCOUNT_KEY>
 ```
 
+On a Mac with Podman, the script also limits the container tasks to what BOINC's VM can hold ([how it does that](#container-task-limits)).
+
 #### Native CPU app (`usnm_quality`)
 
 `usnm_quality` is published as a native Mach-O executable for both `arm64-apple-darwin` and `x86_64-apple-darwin`. It runs directly in the BOINC slot directory with **no Podman installation or Linux VM required**.
@@ -283,11 +286,36 @@ documented Linux multi-CPU and GPU pilot requirements or task resource limits.
    | 16 GiB | 10            |
    | 24 GiB | 15            |
 
-   Pick one of two ways to make the numbers agree: raise the VM's RAM as
-   described next, or lower the task count with `<project_max_concurrent>` (or
-   BOINC's "Use at most N% of the CPUs"). The scheduler cannot do this for you,
-   because it sees the Mac's host RAM, not the VM's. Other containers in the same
-   VM use its memory too, so leave room for them.
+   The scheduler cannot do this for you, because it sees the Mac's host RAM, not
+   the VM's. The onboarding script sets the limit, as described next. To run more
+   tasks at once, raise the VM's RAM. Other containers in the same VM use its
+   memory too, so leave room for them.
+
+   <a id="container-task-limits"></a>**Let the script set the limit.** Once
+   BOINC's VM exists, run `setup_mac_volunteer.py` from the section above. It reads
+   the VM's memory through `Run_Podman`, applies the rule, and sets a
+   `<max_concurrent>` for each container app in the project's `app_config.xml`.
+   BOINC has no limit for a group of apps, so the script divides the number: 1 for
+   `usnm_gold` and the rest for `usnm_ocr`. An 8 GiB VM gets 1 and 3. When there is
+   no `usnm_gold` work, that one place stays empty.
+
+   - The preview shows the limits under `container_task_limits` and writes nothing.
+     `--apply` writes them, and BOINC reads them without a restart. If tasks already
+     run out of memory, click **No new tasks** and let the container tasks finish
+     first: a paused task keeps its memory in the VM.
+   - Every other setting in the file stays, and so does a limit of yours that is
+     lower. The previous version is saved beside it as
+     `app_config.xml.usnm-backup`.
+   - Native apps, such as `usnm_qwen` and `usnm_quality`, are not limited. The script
+     does not set `<project_max_concurrent>`, because that would hold them back too.
+   - If BOINC has no VM yet, the script says so and sets no limits. Run it again
+     when the VM exists.
+   - A VM below 4 GiB can't hold one task of each app. BOINC can't limit an app to
+     less than one task, so the script sets 1 for each and warns you to raise the
+     memory.
+   - If this Mac has not had work from one of the two apps yet, the Event Log may say
+     that `app_config.xml` refers to an unknown application. The limit applies once
+     that app's work arrives.
 
    <a id="raise-the-vms-memory"></a>**Raise the VM's memory.** Do this if a task
    log shows `tesseract exited with signal: 9 (SIGKILL)` or
@@ -312,7 +340,15 @@ documented Linux multi-CPU and GPU pilot requirements or task resource limits.
 
       The last command should show the new memory.
 
-   4. Open BOINC Manager and click **Allow new tasks**.
+   4. Open BOINC Manager, then raise the task limits to match the new memory:
+
+      ```sh
+      python3 boinc/scripts/setup_mac_volunteer.py --apply --raise-task-limits
+      ```
+
+      Without `--raise-task-limits` the script keeps the lower limits from before.
+
+   5. Click **Allow new tasks**.
 
    **When the VM runs out of memory** its kernel kills a process, even though
    every task is inside its own limit. The VM's kernel log then shows
@@ -590,13 +626,13 @@ boinccmd --get_project_status   # expect: an entry whose master URL is https://b
 
 `boinccmd --get_messages 0` then shows `Master file download succeeded` and `Scheduler request completed`. For **container apps only**, the client also logs `Docker: version ... (podman)` at start-up; a missing runtime prevents container work, not native CPU or GPU apps.
 
-Set idle-only processing and conservative limits in your BOINC preferences, as the pilot asks. On a headless host or a container, the client may log `Suspending computation - CPU is busy` because it sees the whole machine's load; set `<suspend_cpu_usage>0</suspend_cpu_usage>` in `/var/lib/boinc/global_prefs_override.xml` and run `boinccmd --read_global_prefs_override`.
+Set idle-only processing and conservative limits in your BOINC preferences, as the project asks. On a headless host or a container, the client may log `Suspending computation - CPU is busy` because it sees the whole machine's load; set `<suspend_cpu_usage>0</suspend_cpu_usage>` in `/var/lib/boinc/global_prefs_override.xml` and run `boinccmd --read_global_prefs_override`.
 
 To view your task history, log in to the project website with the same account and open your account page's **Tasks** link. The account-scoped list checks ownership. **Privacy limitation:** BOINC also accepts a `hostid` on the results page without checking that the signed-in user owns that host, so another signed-in volunteer with a host ID can view its task history.
 
 ## 3. What you will run
 
-Work goes out in explicit cohorts of 1 to 100 pages that the project selects by hand ([boinc/boundaries-and-monitoring.md](../server/boundaries-and-monitoring.md#boundaries)), so it's normal to see no tasks for a while. Container apps pull a pinned OCI worker image named in the app version; native apps (`usnm_quality` and `usnm_qwen`) run directly on the host without a container runtime.
+Most work comes from an automatic queue ([how the queue is fed](../server/batch-scheduler.md#queue-fed-work)). It sometimes runs short, so it's normal to see no tasks for a while. Container apps pull a pinned OCI worker image named in the app version; native apps (`usnm_quality` and `usnm_qwen`) run directly on the host without a container runtime.
 
 | App            | Runtime                                                                                                                  | What a task does                                                                                                                                                                                          | Downloads                                                                                              | Returns                                                                                                         |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
@@ -634,7 +670,7 @@ trusted volunteers, not identity verification or malicious-host protection.
 
 ## 4. Resources, network and privacy
 
-Per container task, from `boinc/apps/job.toml` (`usnm_ocr`, `usnm_assess`, `usnm_gold`, and container `usnm_quality`): one CPU, 1536 MiB of memory with no extra swap, at most 64 processes, a read-only root filesystem, a 512 MiB `/tmp`, all capabilities dropped except `DAC_OVERRIDE`, and `--network=none`. Container `usnm_qwen` (`boinc/apps/qwen/job-*.toml`) uses 6 GiB of memory with no extra swap, at most 1024 processes, `--cpus` from the plan class (`4`–`8` for `docker_mt`, `2` plus `--gpus all` for `docker_nvidia_cuda`), a read-only root filesystem, and `--network=none`. Every container sees only the task's slot directory. Native `usnm_quality` runs single-threaded on the slot's files with no network calls; native `usnm_qwen` spawns `llama-server` bound exclusively to `127.0.0.1` on an ephemeral loopback port.
+Per container task, from `boinc/apps/job.toml` (`usnm_ocr`, `usnm_assess`, `usnm_gold`, and container `usnm_quality`): one CPU, 1536 MiB of memory with no extra swap, at most 64 processes, a read-only root filesystem, a 512 MiB `/tmp`, all capabilities dropped except `DAC_OVERRIDE`, and `--network=none`. Container `usnm_qwen` (`boinc/apps/qwen/job-*.toml`) uses 6 GiB of memory with no extra swap, at most 1024 processes, `--cpus` from the plan class (`4`–`8` for `docker_mt`, `2` plus `--gpus all` for `docker_nvidia_cuda`), a read-only root filesystem, and `--network=none`. If Podman can't limit CPU use for the user running BOINC (seen on Ubuntu 22.04 when BOINC runs from a login), wrappers built with [#2748](https://github.com/tgoodyear/usnewsmap.com/issues/2748)'s fix start the container without the CPU limit and keep the others. The packaged BOINC service on Linux gives Podman no way to set any of these CPU, memory and process limits, unless you have run the [setup helper](#preview-install-then-attach). A container then runs without them, and all the other options still apply. If Podman there uses `runc` (`podman info` shows it as `ociRuntime`), container tasks with an older wrapper fail at the start instead. That includes `usnm_ocr` and `usnm_gold` up to 1.14. Every container sees only the task's slot directory. Native `usnm_quality` runs single-threaded on the slot's files with no network calls; native `usnm_qwen` spawns `llama-server` bound exclusively to `127.0.0.1` on an ephemeral loopback port.
 
 Network, step by step:
 
@@ -664,7 +700,7 @@ Success: a task moves from downloading to running to uploaded, and the event log
 
 ## 6. Troubleshooting
 
-- **No tasks.** Work goes out in small cohorts; there may be none queued. Run `boinccmd --project https://boinc.usnewsmap.com/ update` and check the event log.
+- **No tasks.** The queue sometimes runs short, so there may be none waiting. Run `boinccmd --project https://boinc.usnewsmap.com/ update` and check the event log.
 - **Client will not start.** Read `journalctl -u boinc-client.service`. A slot or SELinux error needs the slots-only label; missing limits need a working user systemd session, cgroup v2 and writable delegated cgroups. Re-run the setup preview and fix its diagnostic. Do not disable the preflight to accept work.
 - **Tasks fail at once.** Check the event log for a runtime or slot error. A hello-world check alone is insufficient; the startup preflight exercises the real task limits and mount.
 - **Upload fails.** An upload error is not a completed acceptance test even if the scheduler receives a completion report. Preserve a local result when diagnosing, stop requesting new tasks, and report the upload-server message to the project operator.
@@ -684,8 +720,8 @@ The client stops its tasks for this project and deletes the project's files, sti
 To provision an unprivileged Debian 13 (`trixie`) LXC container as a BOINC volunteer client on a Proxmox VE host, run `boinc/scripts/pve-boinc-ct.sh` on the Proxmox host as `root`:
 
 ```sh
-boinc/scripts/pve-boinc-ct.sh --ctid 101 --name boinc-volunteer-2 --what-if
-boinc/scripts/pve-boinc-ct.sh --ctid 101 --name boinc-volunteer-2
+boinc/scripts/pve-boinc-ct.sh --ctid 901 --name boinc-volunteer-2 --what-if
+boinc/scripts/pve-boinc-ct.sh --ctid 901 --name boinc-volunteer-2
 ```
 
 The script creates an unprivileged LXC container with `--features nesting=1,keyctl=1`, installs Docker and `boinc-client >= 8.2.13` from Berkeley's official Debian `trixie` repository, configures `global_prefs_override.xml`, and attaches to `https://boinc.usnewsmap.com/` using either `--authenticator-file <path>` or a newly created account named after `--account-name` (defaulting to `--name`). Because the BOINC server sets `<one_result_per_user_per_wu/>` with `--min_quorum 2`, each PVE container intended to validate a second replica of the same workunit should use a distinct BOINC account.

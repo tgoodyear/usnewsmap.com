@@ -65,7 +65,7 @@ The tiers are those of 13 §13.7.2 and ADR-0016, as of the licence decisions of 
 | docTR | 1.1.0, torch 2.12.1 CPU | `db_resnet50` + `parseq-multilingual` | worst-english, control, german, czech, polish | 2 |
 | Surya | surya-ocr 0.22.1 on llama.cpp server | Tiled pages | worst-english, serbian, russian, german; 2 pages each | 2 |
 
-Node 1 is VM 120 on the NUC (Intel i5-4250U, 2 cores, 4 threads). Node 2 is VM 200 on pve-big (Intel i7-7700K, 8 vCPUs, 40 GiB). Both run AlmaLinux 9.8.
+Node 1 is a VM on the NUC (Intel i5-4250U, 2 cores, 4 threads). Node 2 is a VM on the storage host (Intel i7-7700K, 8 vCPUs, 40 GiB). Both run AlmaLinux 9.8.
 
 **Scoring.** Node 1's results were copied to node 2, and `score.py` ran there on 11 October at 2:07 PM ET, in a `python:3.12-slim` container with wordfreq 3.1.1 and lxml 6.1.3 (`data/run-score.sh`), using `ocr/ja-ocr/quality.py` as of 5ced3c6. It ran again on 12 October at 7:07 AM ET with `score.py`'s fix to the "LoC, same pages" baseline and `dedup.py` (`data/run-score-r2.sh`, `data/pip-freeze.txt`). `scores.jsonl`, `alto.jsonl` and `timing.jsonl` came out byte for byte the same, and only three German baselines in `summary.json` changed. For each page, it scores LoC's text and each engine's text in the group's language:
 
@@ -295,4 +295,4 @@ The prefetch fetches full-size scans for both its sets, as posted on #368: a ful
 - `data/run-score.sh`, `data/run-score-r2.sh` and `data/pip-freeze.txt`: how the scoring ran.
 - `dedup.py`: docTR's scores without the words its tiling kept twice, in `data/doctr-dedup.jsonl` and `data/doctr-dedup.md`.
 
-The full survey directories from both nodes (sample pages, LoC's ALTO and text, engine outputs, logs and these scores) are on pve-big at `/tank/ocr-survey/2026-10-11/`, with a `SHA256SUMS` manifest computed on each node and checked against the copy.
+The full survey directories from both nodes (sample pages, LoC's ALTO and text, engine outputs, logs and these scores) are on the storage host at `/tank/ocr-survey/2026-10-11/`, with a `SHA256SUMS` manifest computed on each node and checked against the copy.

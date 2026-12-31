@@ -2,11 +2,14 @@
 """Read-only, bounded inventory for the opt-in OCR batch controller."""
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
 import stat
 import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -18,21 +21,32 @@ STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "faile
 # --max-journals should match.
 DEFAULT_MAX_JOBS = 10000
 MAX_JOBS = DEFAULT_MAX_JOBS
-MAX_JOURNALS_CEILING = 150000
+MAX_JOURNALS_CEILING = 500000
+# Journals read at a time, and journals to a read.
+READERS = 16
+READ_PART = 250
+# The journal cache (USNM_JOURNAL_CACHE in bridge.env, an absolute path; unset, every journal is
+# read each time). Safe to delete at any time. It is written again once more than one journal in
+# CACHE_REWRITE_SHARE had to be opened.
+JOURNAL_CACHE_VERSION = 1
+CACHE_SETTLE_SECS = 5
+CACHE_REWRITE_SHARE = 100
 # Entries the spool lookup may visit before the inventory fails closed (#1483). USNM_MAX_SPOOL_ENTRIES
 # in bridge.env overrides it, within 1..MAX_SPOOL_ENTRIES_CEILING (#1864).
 DEFAULT_MAX_SPOOL_ENTRIES = 100000
 MAX_SPOOL_ENTRIES_CEILING = 1000000
 # Directories the spool lookup searches: `results` and its batch directories (#2008).
 MAX_SPOOL_DIRS = 1000
-# Output-name lookups a run may make (directories times names): at 5 names for each of 10,000
-# journals, 100 directories. A larger USNM_MAX_JOURNALS raises it in step (100 directories still).
-MAX_LOOKUPS = 5000000
+# File names the lookup may list in all of those directories. Listing reads names only: 255,000 of
+# them took 0.2 s on the BOINC host, where one lstat for each name a job could have took 142 s.
+MAX_LISTED = 5000000
 # Workunits stay in the database for BOINC's delete_delay_hours (168) after they finish, so the
 # existing-workunit count runs well ahead of the journals and needs its own, larger cap (#1483).
+# The cap covers pages as well as rows: every page of a bundle that still has a job folder counts,
+# so the ceiling stays above MAX_JOURNALS_CEILING plus the finished single-page workunits.
 # USNM_MAX_EXISTING_WORKUNITS in bridge.env overrides it, within 1..MAX_EXISTING_WORKUNITS_CEILING.
 DEFAULT_MAX_EXISTING_WORKUNITS = 50000
-MAX_EXISTING_WORKUNITS_CEILING = 200000
+MAX_EXISTING_WORKUNITS_CEILING = 600000
 
 
 def max_existing_workunits(environ=None):
@@ -53,6 +67,16 @@ def max_journals(environ=None):
     if not value.isdecimal() or not 1 <= int(value) <= MAX_JOURNALS_CEILING:
         raise ValueError("invalid USNM_MAX_JOURNALS")
     return int(value)
+
+
+def journal_cache(environ=None):
+    environ = os.environ if environ is None else environ
+    value = environ.get("USNM_JOURNAL_CACHE", "").strip()
+    if not value:
+        return None
+    if not os.path.isabs(value):
+        raise ValueError("invalid USNM_JOURNAL_CACHE")
+    return value
 
 
 def max_spool_entries(environ=None):
@@ -267,8 +291,6 @@ SPOOL_FILE = re.compile(
 BUNDLE_SPOOL_FILE = re.compile(
     r"usnm_ocrb_([0-9a-f]{64})(__file_(results\.json|texts|layouts)|_error|_no_output_files)")
 BUNDLE_PREFIX = "ocrb_"
-SPOOL_SUFFIXES = ("__file_result.json", "__file_text.txt", "__file_layout.xml", "_error", "_no_output_files")
-BUNDLE_SPOOL_SUFFIXES = ("__file_results.json", "__file_texts", "__file_layouts", "_error", "_no_output_files")
 APP_NAME = r"[A-Za-z0-9_.-]{1,254}"
 APP_ROW = re.compile(rf"app\t({APP_NAME})?\t([0-9]+)")
 MAX_APPS = 100
@@ -276,18 +298,14 @@ MAX_APPS = 100
 
 def spool_candidates(results, jobs, bundles=(), limit=None):
     """The regular files under `results` named as a known job's assimilator output, with their
-    name match. The walk looks up only the paths the inventory needs (#2008): it lists `results`
-    itself, whose entries are the batch directories (the assimilator writes one directory per
-    BOINC batch, results/<batch>/, not listed here), and then for each of those directories and
-    `results` it looks up each journalled job's and bundle's output names with one lstat each.
-    The tens of thousands of other apps' results (usnm_quality's, mostly) are neither listed
-    nor statted, so the cost follows the controller's own journals and not the size of the
-    results tree (#932 made the walk a scandir, which still listed all of them). A spool
-    nested deeper than results/<batch>/ isn't looked for. Symlinks are neither followed nor
-    returned. Returns the matches and the number of entries visited: the entries of `results`
-    and the output files found. More than `limit` of them (DEFAULT_MAX_SPOOL_ENTRIES when
-    None), more than MAX_SPOOL_DIRS directories or more than MAX_LOOKUPS lookups (more with a larger
-    USNM_MAX_JOURNALS) fail closed.
+    name match. It lists the names in `results` and in its batch directories (the assimilator
+    writes one directory per BOINC batch, results/<batch>/), and looks at a file only when its
+    name is an output of a journalled job or bundle. Other apps' results (usnm_quality's, mostly)
+    are named in the listing but never statted. A spool nested deeper than results/<batch>/ isn't
+    looked for. Symlinks are neither followed nor returned. Returns the matches and the number of
+    entries counted: the entries of `results` and the output files found. More than `limit` of them
+    (DEFAULT_MAX_SPOOL_ENTRIES when None), more than MAX_SPOOL_DIRS directories or more than
+    MAX_LISTED names fail closed.
     The inventory reports the count (#1483)."""
     limit = DEFAULT_MAX_SPOOL_ENTRIES if limit is None else limit
     count = 0
@@ -301,25 +319,33 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
                 directories.append(Path(entry.path))
     if len(directories) > MAX_SPOOL_DIRS:
         raise ValueError("inventory spool limit reached; too many results directories")
-    names = [("usnm_" + job + suffix, SPOOL_FILE) for job in sorted(jobs) for suffix in SPOOL_SUFFIXES]
-    names += [("usnm_" + BUNDLE_PREFIX + bundle + suffix, BUNDLE_SPOOL_FILE)
-              for bundle in sorted(bundles) for suffix in BUNDLE_SPOOL_SUFFIXES]
-    if len(directories) * len(names) > MAX_LOOKUPS * max(1, MAX_JOBS // DEFAULT_MAX_JOBS):
-        raise ValueError("inventory spool limit reached; too many lookups")
     found = []
+    listed = 0
     for directory in directories:
-        for name, pattern in names:
+        try:
+            names = os.listdir(directory)
+        except FileNotFoundError:
+            continue  # an empty batch directory removed since `results` was listed
+        listed += len(names)
+        if listed > MAX_LISTED:
+            raise ValueError("inventory spool limit reached; too many files in the results directories")
+        for name in sorted(names):
+            match = SPOOL_FILE.fullmatch(name)
+            if match is None or match[1] not in jobs:
+                match = BUNDLE_SPOOL_FILE.fullmatch(name)
+                if match is None or match[1] not in bundles:
+                    continue
             path = directory / name
             try:
                 mode = os.lstat(path).st_mode
-            except (FileNotFoundError, NotADirectoryError):
+            except FileNotFoundError:
                 continue
             if not stat.S_ISREG(mode):
                 continue
             count += 1
             if count > limit:
                 raise ValueError("inventory spool limit reached; archive drained results")
-            found.append((path, pattern.fullmatch(name)))
+            found.append((path, match))
     return found, count
 
 
@@ -350,10 +376,96 @@ def _ids(values, message, limit=None):
         raise ValueError(message)
 
 
+def load_journal_cache(path):
+    """What the last run read from each journal, or nothing if the file is missing or not what this
+    version writes. It never says which jobs exist: read_journals lists those itself."""
+    try:
+        with open(path, encoding="utf-8") as file:
+            document = json.load(file)
+        if document["version"] != JOURNAL_CACHE_VERSION or not isinstance(document["journals"], dict):
+            return {}
+        return document["journals"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return {}
+
+
+def save_journal_cache(path, journals):
+    """Written beside `path` and renamed over it, so a reader sees a whole file. Two runs at once
+    each write their own; the last one stays. A failure costs only the next run's time."""
+    temporary = None
+    try:
+        descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".journal-cache-")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            json.dump({"version": JOURNAL_CACHE_VERSION, "journals": journals}, file, separators=(",", ":"))
+        os.replace(temporary, path)
+    except OSError as error:
+        print(f"journal cache not written: {error}", file=sys.stderr)
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def read_journals(root, cache_path=None):
+    """(job id, stage, bundle, stamp) of every journal, sorted by job id. They are read READERS at a
+    time: a journal that isn't in memory waits for the disk, and one after another 290,000 of them
+    took more than five minutes, in which no step that needs the hand-off lock alone could start.
+    With `cache_path`, a journal whose inode, size and change time are those of the last run isn't
+    opened again. Every write replaces the journal, and any write moves its change time. One
+    changed in the last CACHE_SETTLE_SECS isn't kept, so a second write within the clock's
+    resolution can't be missed."""
+    cached = {} if cache_path is None else load_journal_cache(cache_path)
+    settled = time.time_ns() - CACHE_SETTLE_SECS * 10**9
+
+    def read(paths):
+        out = []
+        for path in paths:
+            job_id = path.parent.name
+            status = os.lstat(path)
+            if not ID.fullmatch(job_id) or not stat.S_ISREG(status.st_mode) or path.parent.is_symlink() or \
+                    status.st_size > 131072:
+                raise ValueError("invalid inventory journal")
+            key = [status.st_ino, status.st_size, status.st_ctime_ns]
+            kept = cached.get(job_id)
+            if isinstance(kept, list) and len(kept) == 6 and kept[:3] == key and \
+                    isinstance(kept[3], str) and kept[3] in STAGES and \
+                    (kept[4] is None or isinstance(kept[4], str) and ID.fullmatch(kept[4])) and \
+                    (kept[5] is None or isinstance(kept[5], str)):
+                out.append(((job_id, *kept[3:]), key, False))
+                continue
+            record = json.loads(path.read_text())
+            if record["job"]["id"] != job_id or record["stage"] not in STAGES:
+                raise ValueError("invalid inventory record")
+            bundle = record.get("bundle")
+            if bundle is not None and (not isinstance(bundle, str) or not ID.fullmatch(bundle)):
+                raise ValueError("invalid inventory record bundle")
+            out.append(((job_id, record["stage"], bundle, record.get("stamp")), key, True))
+        return out
+
+    paths = sorted((root / "jobs").glob("*/record.json"))
+    if len(paths) > MAX_JOBS:
+        raise ValueError("inventory job limit reached; archive drained journals")
+    parts = [paths[at:at + READ_PART] for at in range(0, len(paths), READ_PART)]
+    pool = concurrent.futures.ThreadPoolExecutor(READERS)
+    try:
+        journals = [journal for part in pool.map(read, parts) for journal in part]
+    finally:
+        pool.shutdown(cancel_futures=True)
+    if cache_path is not None:
+        opened = sum(fresh for _, _, fresh in journals)
+        # Writing it takes about a second and 80 MB at 370,000 journals, so not for a few changes.
+        if opened > len(journals) // CACHE_REWRITE_SHARE:
+            save_journal_cache(cache_path, {values[0]: [*key, *values[1:]]
+                                            for values, key, _ in journals if key[2] < settled})
+    return [values for values, _, _ in journals]
+
+
 def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
               pending_bundles=(), existing_bundles=None, pending_by_app=None,
               existing_limit=DEFAULT_MAX_EXISTING_WORKUNITS, app_versions=None, cpus=None,
-              native_units=None, native_trusted=None, native_platforms=None, spool_limit=None):
+              native_units=None, native_trusted=None, native_platforms=None, spool_limit=None,
+              journal_cache=None):
     """pending_ids/existing_ids are single-page workunits' job ids; pending_bundles and
     existing_bundles are OCR bundle workunits' bundle ids (#1059), reported as their pages,
     which the server's journals name (record["bundle"]). pending_by_app is each app's
@@ -392,25 +504,13 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         raise ValueError("missing/unsafe inventory directories")
     jobs = {}
     members = {}
-    for path in sorted((root / "jobs").glob("*/record.json")):
-        if len(jobs) >= MAX_JOBS:
-            raise ValueError("inventory job limit reached; archive drained journals")
-        job_id = path.parent.name
-        if not ID.fullmatch(job_id) or path.is_symlink() or path.parent.is_symlink() or \
-                path.stat().st_size > 131072:
-            raise ValueError("invalid inventory journal")
-        record = json.loads(path.read_text())
-        if record["job"]["id"] != job_id or record["stage"] not in STAGES:
-            raise ValueError("invalid inventory record")
-        bundle = record.get("bundle")
+    for job_id, stage, bundle, stamp in read_journals(root, journal_cache):
         if bundle is not None:
-            if not isinstance(bundle, str) or not ID.fullmatch(bundle):
-                raise ValueError("invalid inventory record bundle")
             members.setdefault(bundle, []).append(job_id)
-        jobs[job_id] = {"stage": record["stage"], "spool": None}
+        jobs[job_id] = {"stage": stage, "spool": None}
         # When the server's checks last refused it a workunit (docs/boinc/server/job-gate.md).
-        if record["stage"] == "reserved":
-            jobs[job_id].update(refusal(root, job_id, record.get("stamp")))
+        if stage == "reserved":
+            jobs[job_id].update(refusal(root, job_id, stamp))
     # A bundle workunit counts as its pages, so the controller sees every page as it does a
     # single-page unit's.
     pending = list(pending_ids) + [j for b in pending_bundles for j in sorted(members.get(b, ()))]
@@ -509,6 +609,7 @@ def main():
     MAX_JOBS = max_journals()
     existing_limit = max_existing_workunits()
     spool_limit = max_spool_entries()
+    cache = journal_cache()
     output = subprocess.run(
         ["mysql", f"--defaults-extra-file={args.mysql_defaults_file}", "--ssl",
          "--ssl-verify-server-cert", "--ssl-ca=/usr/local/share/usnm/mysql-ca.pem",
@@ -552,7 +653,8 @@ def main():
                         pending_by_app={app[1]: int(app[2]) for app in apps if app[1]},
                         existing_limit=existing_limit, app_versions=ocr_app_versions(versioned),
                         cpus=cpus, native_units=native_units, native_trusted=native_trusted,
-                        native_platforms=native_platforms, spool_limit=spool_limit)
+                        native_platforms=native_platforms, spool_limit=spool_limit,
+                        journal_cache=cache)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # App -> its units assigned to one host with no result after their deadline (#1944).
     payload["assigned_no_result_by_app"] = stale_assigned(stale)

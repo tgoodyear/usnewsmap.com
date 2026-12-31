@@ -1,7 +1,5 @@
 {
-  "ct": "230",
   "env": "prod",
-  "host": "pve.tjg.fyi",
   "images": {
     "appver": "sha256:ca9e6193b0d3e60becb55db32ba902ae0ec565d6d25f63f0e1c5693c1fe0f3c3",
     "base": "sha256:dc49f2267d8bfec9d7fdf503260b34897b4aad7edc1a4e5a5641d8a6e5da8f17",

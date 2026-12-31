@@ -3,8 +3,9 @@
 //! they mention the query (`relevant`, #126), with snippets. With
 //! `USNM_BROWSE_PAGES` on, one title's pages without a query (#274).
 
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -14,19 +15,26 @@ use base64::Engine;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use usnm_core::ids::PageKey;
+use usnm_core::page_id::{PageId, Source};
 use usnm_core::params::{BrowseRequest, RawParams, VIA_KEY};
 use usnm_core::query::highlight_terms;
 use usnm_core::time::date_from_day;
 use usnm_search::{BrowseKey, Hit, HitSort, HitsPage, HitsQuery};
 
-use super::{cached_body, uses_fuzzy, with_timeout, Job};
+use super::{cached_body_if, uses_fuzzy, with_timeout, Job};
 use crate::error::ApiError;
 use crate::layout_index::LayoutIndex;
 use crate::refdata::{RefData, CONGRESS_PLACE, CONGRESS_PLACE_NAME};
 use crate::searchlog::{self, Admission};
-use crate::{version, AppState};
+use crate::{loc_alto, version, AppState};
 
 pub const MAX_LIMIT: usize = 50;
+
+/// Appended to the cache key of a page of hits computed with the packs of
+/// LoC's ALTO, whose items can link LoC's layouts (#1907). A replica without
+/// the packs keeps its responses under the plain key, so neither is served
+/// for the other.
+const LOC_LAYOUTS_KEY: &str = "|loc_layouts";
 /// The parameters it takes besides the search's ([`usnm_core::params::COMMON_KEYS`]).
 pub(crate) const EXTRA_KEYS: &[&str] = &["place", "cursor", "limit", "sort", VIA_KEY];
 
@@ -136,9 +144,11 @@ pub(crate) struct Item {
     snippet_source: Option<&'static str>,
     /// Which of the page's texts the whole query matches: `loc` (the page's
     /// own text, the Library of Congress's, or ours where it replaced it),
-    /// `american_stories`, and `loc_original` (the Library of Congress's
-    /// text of a page our OCR replaced it on), one or more (05 §5.5.4,
-    /// §5.5.7). Only when the version searches American Stories' text or
+    /// `long_s` (the page is found only with the long s read as `f` corrected
+    /// in that text, on some pages printed before 1810: the snippets show the
+    /// text as it was read), `american_stories`, and `loc_original` (the Library of
+    /// Congress's text of a page our OCR replaced it on), one or more (05
+    /// §5.5.4, §5.5.7). Only when the version searches American Stories' text or
     /// keeps the original text, and not on Japanese pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     matched_in: Option<Vec<&'static str>>,
@@ -216,8 +226,10 @@ fn ocr_for_hit(h: &Hit, rd: &RefData) -> Option<Ocr> {
 #[schemars(rename = "PageLinks")]
 struct Links {
     viewer: Option<String>,
-    /// The page's layout (`/v1/pages/{doc_id}/layout`), only when we have
-    /// stored ALTO for it (#2026).
+    /// The page's layout: `/v1/pages/{doc_id}/layout` when we have stored
+    /// ALTO of ours for it (#2026). In `/v1/hits` it is
+    /// `/v1/pages/{doc_id}/layout?fallback=loc` when we have none and hold
+    /// LoC's ALTO for the page (#1907). Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     layout: Option<String>,
 }
@@ -370,7 +382,8 @@ pub async fn hits(
     // changed, and before any cache, so a cached Congress response is never
     // served once the version can't search Congress pages (#229).
     rd.check_source(&req)?;
-    let key = rd.search_key("hits", &canonical, &req.query);
+    let loc = LocLayouts::of(&state);
+    let key = loc.key(rd.search_key("hits", &canonical, &req.query));
     let st = state.clone();
     let snap2 = snap.clone();
     let compute = async move {
@@ -415,17 +428,29 @@ pub async fn hits(
             None => None,
         });
         let next_cursor = offset_cursor(offset, &result, st.config.max_offset);
-        Ok::<_, ApiError>(respond(
+        // Without the lookup the links can be missing: not kept, so that the
+        // next request asks again.
+        let held = loc
+            .held(
+                &st.layout_ids,
+                &result.hits,
+                st.config.compute_cap.saturating_sub(t.elapsed()),
+            )
+            .await;
+        let keep = held.is_some();
+        let out = respond(
             rd,
             &st.layout_ids,
+            &held.unwrap_or_default(),
             place,
             title.as_deref(),
             result,
             next_cursor,
             &highlight,
-        ))
+        );
+        Ok::<_, ApiError>((out, keep))
     };
-    let (response, body) = cached_body(
+    let (response, body) = cached_body_if(
         &state,
         Job::search("hits", false, state.config.compute_cap),
         key,
@@ -555,10 +580,55 @@ fn offset_cursor(offset: usize, result: &HitsPage, max_offset: usize) -> Option<
     })
 }
 
-/// The response for a page of `result`, with `next_cursor`.
+/// The packs of LoC's ALTO, if this replica has them.
+struct LocLayouts(Option<Arc<loc_alto::LocAlto>>);
+
+impl LocLayouts {
+    fn of(state: &AppState) -> Self {
+        Self(state.loc_alto.clone())
+    }
+
+    /// `key`, marked when the packs are there.
+    fn key(&self, mut key: String) -> String {
+        if self.0.is_some() {
+            key.push_str(LOC_LAYOUTS_KEY);
+        }
+        key
+    }
+
+    /// The hits whose only layout is LoC's: pages of LoC's that `ours`
+    /// doesn't list and the packs hold with words. `left` is what remains of
+    /// the computation's time. `None` when the packs' table didn't answer.
+    async fn held(
+        &self,
+        ours: &LayoutIndex,
+        hits: &[Hit],
+        left: Duration,
+    ) -> Option<HashSet<String>> {
+        let Some(packs) = &self.0 else {
+            return Some(HashSet::new());
+        };
+        let ask = hits
+            .iter()
+            .filter(|h| h.congress.series.is_none() && !ours.has(&h.doc_id))
+            .filter(|h| {
+                h.doc_id
+                    .parse::<PageId>()
+                    .is_ok_and(|id| id.source() == Source::Loc)
+            })
+            .map(|h| h.doc_id.clone())
+            .collect();
+        loc_alto::held(packs, ask, left).await
+    }
+}
+
+/// The response for a page of `result`, with `next_cursor`. `loc` has the
+/// hits whose only layout is LoC's.
+#[allow(clippy::too_many_arguments)]
 fn respond(
     rd: &RefData,
     layouts: &LayoutIndex,
+    loc: &HashSet<String>,
     place: Option<PlaceOut>,
     title: Option<&str>,
     result: HitsPage,
@@ -578,7 +648,14 @@ fn respond(
         items: result
             .hits
             .into_iter()
-            .map(|h| Item::new(h, rd, layouts, highlight))
+            .map(|h| {
+                let mut item = Item::new(h, rd, layouts, highlight);
+                if item.links.layout.is_none() && loc.contains(&item.doc_id) {
+                    item.links.layout =
+                        Some(format!("/v1/pages/{}/layout?fallback=loc", item.doc_id));
+                }
+                item
+            })
             .collect(),
         next_cursor,
     }
@@ -649,7 +726,8 @@ async fn browse(
     known_title(rd, &title)?;
     // No query, so no American Stories mark: the list is the same whether
     // or not searches cover that text.
-    let key = format!("{serving}|hits|{canonical}");
+    let loc = LocLayouts::of(&state);
+    let key = loc.key(format!("{serving}|hits|{canonical}"));
     let st = state.clone();
     let snap2 = snap.clone();
     let compute = async move {
@@ -681,18 +759,30 @@ async fn browse(
             .last()
             .filter(|_| (result.hits.len() as u64) < result.total)
             .map(|last| BrowseCursor::encode(BrowseKey::of(last), sort));
+        // Without the lookup the links can be missing: not kept, so that the
+        // next request asks again.
+        let held = loc
+            .held(
+                &st.layout_ids,
+                &result.hits,
+                st.config.compute_cap.saturating_sub(t.elapsed()),
+            )
+            .await;
         // No words to highlight: the viewer links have no `q`.
-        Ok::<_, ApiError>(respond(
+        let keep = held.is_some();
+        let out = respond(
             rd,
             &st.layout_ids,
+            &held.unwrap_or_default(),
             None,
             Some(&title),
             result,
             next_cursor,
             "",
-        ))
+        );
+        Ok::<_, ApiError>((out, keep))
     };
-    let (response, body) = cached_body(
+    let (response, body) = cached_body_if(
         &state,
         Job::search("hits", false, state.config.compute_cap),
         key,

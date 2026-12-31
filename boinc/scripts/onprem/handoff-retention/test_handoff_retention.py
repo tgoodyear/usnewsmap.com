@@ -4,9 +4,11 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import errno
 import json
 import fcntl
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -176,6 +178,7 @@ class PruneBundles(unittest.TestCase):
             self.r.run("--delete")
         self.assertTrue((d / "pages").exists())
 
+    @mock.patch.object(hr, "ARCHIVE_MOVE_SECS", 0.05)
     def test_a_job_directory_without_its_record_stops_the_run(self):
         _, d = self.r.bundle(1)
         job = self.r.job(1)
@@ -186,6 +189,87 @@ class PruneBundles(unittest.TestCase):
         (job / "record.json").symlink_to(Path(self.tmp.name) / "missing")
         with self.assertRaises(SystemExit):
             self.r.run("--delete")
+
+    def test_a_job_archived_while_the_jobs_are_read_is_passed_over(self):
+        job = self.r.job(1, "first")
+        other = self.r.job(2, "second")
+        lstat = os.lstat
+
+        def then_archived(path, *args, **kwargs):
+            found = lstat(path, *args, **kwargs)
+            if str(path) == str(job) and job.is_dir():
+                job.rename(Path(self.tmp.name) / "archived")
+            return found
+
+        with mock.patch.object(hr.os, "lstat", then_archived):
+            held = hr.bundle_stages(str(self.r.root))
+        self.assertFalse(job.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual(held, {"second": {"submitted"}})
+
+    def test_a_job_the_archive_is_still_removing_is_passed_over(self):
+        job = self.r.job(1, "first")
+        self.r.job(2, "second")
+        (job / "record.json").unlink()
+        naps = []
+
+        def nap(secs):
+            naps.append(secs)
+            if len(naps) == 3:
+                shutil.rmtree(job)
+
+        with mock.patch.object(hr.time, "sleep", nap):
+            held = hr.bundle_stages(str(self.r.root))
+        self.assertEqual(len(naps), 3)
+        self.assertEqual(held, {"second": {"submitted"}})
+
+    def test_a_job_whose_record_is_saved_during_the_wait_is_read(self):
+        job = self.r.job(1, "first")
+        saved = (job / "record.json").read_text()
+        (job / "record.json").unlink()
+        naps = []
+
+        def nap(secs):
+            naps.append(secs)
+            if len(naps) == 2:
+                (job / "record.json").write_text(saved)
+
+        with mock.patch.object(hr.time, "sleep", nap):
+            held = hr.bundle_stages(str(self.r.root), poll=0.01)
+        self.assertEqual(naps, [0.01, 0.01])
+        self.assertEqual(held, {"first": {"submitted"}})
+
+    def test_the_wait_for_a_record_naps_well_inside_a_short_stall_limit(self):
+        job = self.r.job(1)
+        (job / "record.json").unlink()
+        naps = []
+
+        def nap(secs):
+            naps.append(secs)
+            shutil.rmtree(job)
+
+        with mock.patch.object(hr.time, "sleep", nap), FIRST_LOOK_PASSES:
+            self.r.run("--delete", "--kept-read-secs", "1", "--stall-secs", "1.6")
+        self.assertEqual(naps, [0.4])
+
+    def test_a_job_directory_that_cannot_be_looked_up_again_stops_the_run(self):
+        job = self.r.job(1, "first")
+        (job / "record.json").unlink()
+        lstat = os.lstat
+        looks = []
+
+        def then_unreadable(path, *args, **kwargs):
+            if str(path) == str(job):
+                looks.append(path)
+                if len(looks) > 1:
+                    raise OSError(errno.EIO, "Input/output error")
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "lstat", then_unreadable):
+            with self.assertRaises(SystemExit) as stopped:
+                hr.bundle_stages(str(self.r.root))
+        self.assertEqual(len(looks), 2)
+        self.assertIn("cannot be looked up", str(stopped.exception))
 
     def test_a_record_that_is_not_a_job_stops_the_run(self):
         _, d = self.r.bundle(1)

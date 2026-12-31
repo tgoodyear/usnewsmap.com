@@ -19,7 +19,7 @@ partial = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(partial)
 
 
-_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "903",
                                          "SCAN_SERVER": "http://scan.example.invalid:8380"})
 
 
@@ -36,8 +36,8 @@ class CtExecTest(unittest.TestCase):
     def test_argv_numeric_and_local(self):
         for module in (ct_exec, partial):
             with self.subTest(module=module.__name__):
-                self.assertEqual(module.ct_argv(101, ["ls", "-l"]), ["pct", "exec", "101", "--", "ls", "-l"])
-                self.assertEqual(module.ct_argv("101", []), ["pct", "exec", "101", "--"])
+                self.assertEqual(module.ct_argv(901, ["ls", "-l"]), ["pct", "exec", "901", "--", "ls", "-l"])
+                self.assertEqual(module.ct_argv("901", []), ["pct", "exec", "901", "--"])
                 self.assertEqual(module.ct_argv("local", ["ls", "-l"]), ["ls", "-l"])
                 self.assertEqual(module.ct_argv("local", []), [])
 
@@ -50,9 +50,9 @@ class CtExecTest(unittest.TestCase):
 
     def test_ctid_arg_accepts_positive_ids_and_local_only(self):
         for module in (ct_exec, partial):
-            self.assertEqual(module.ctid_arg("101"), 101)
+            self.assertEqual(module.ctid_arg("901"), 901)
             self.assertEqual(module.ctid_arg("local"), "local")
-            for bad in ("0", "-1", "", "abc", "Local", "2.5", "101; id"):
+            for bad in ("0", "-1", "", "abc", "Local", "2.5", "901; id"):
                 with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
                     module.ctid_arg(bad)
 
@@ -60,14 +60,14 @@ class CtExecTest(unittest.TestCase):
         for module in (ct_exec, partial):
             with mock.patch.dict(os.environ, {"CTID": "local"}):
                 self.assertEqual(module.default_ctid(), "local")
-            with mock.patch.dict(os.environ, {"CTID": "102"}):
-                self.assertEqual(module.default_ctid(), 102)
+            with mock.patch.dict(os.environ, {"CTID": "902"}):
+                self.assertEqual(module.default_ctid(), 902)
             with mock.patch.dict(os.environ):
                 os.environ.pop("CTID", None)
                 self.assertIsNone(module.default_ctid())
 
     def test_partial_main_accepts_local_ctid(self):
-        for value, expected in (("local", "local"), ("102", 102)):
+        for value, expected in (("local", "local"), ("902", 902)):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as folder, \
                     mock.patch.object(partial, "host_passes", return_value={}) as passes:
                 partial.main(["--campaign", "test", "--engine-image", "sha256:" + "a" * 64,
@@ -114,7 +114,7 @@ class PullScriptTest(unittest.TestCase):
                        "LOG": str(self.log), **(env or {})}
         environment.pop("CTID", None) if env is None else None
         return subprocess.run(["bash", str(HERE / "quality-results-pull.sh"), "--campaign", "test",
-                               "--server-host", "example.invalid", "--server-ct", "103", *extra],
+                               "--server-host", "example.invalid", "--server-ct", "903", *extra],
                               env=environment, capture_output=True, text=True)
 
     def calls(self):
@@ -122,13 +122,13 @@ class PullScriptTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("bash"), "needs bash")
     def test_numeric_ctid_uses_pct_exec_for_batch_side(self):
-        result = self.pull("--ctid", "102")
+        result = self.pull("--ctid", "902")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
-        self.assertIn("pct exec 102 -- install -d /var/lib/usnm-quality-feed/results/test", calls)
-        self.assertTrue(any(c.startswith("pct exec 102 -- timeout") for c in calls))
-        self.assertTrue(any(c.startswith("pct exec 102 -- find") for c in calls))
-        self.assertTrue(any(c.startswith("ssh ") and "pct exec 103 -- bash -c" in c for c in calls))
+        self.assertIn("pct exec 902 -- install -d /var/lib/usnm-quality-feed/results/test", calls)
+        self.assertTrue(any(c.startswith("pct exec 902 -- timeout") for c in calls))
+        self.assertTrue(any(c.startswith("pct exec 902 -- find") for c in calls))
+        self.assertTrue(any(c.startswith("ssh ") and "pct exec 903 -- bash -c" in c for c in calls))
 
     @unittest.skipUnless(shutil.which("bash"), "needs bash")
     def test_local_ctid_runs_directly_but_keeps_server_hop(self):
@@ -148,7 +148,7 @@ class PullScriptTest(unittest.TestCase):
                 self.assertTrue(any(c.startswith("direct timeout") for c in calls))
                 self.assertTrue(any(c.startswith("direct find") for c in calls))
                 self.assertFalse(any(c.startswith("pct ") for c in calls), calls)
-                self.assertTrue(any(c.startswith("ssh ") and "pct exec 103 -- bash -c" in c for c in calls))
+                self.assertTrue(any(c.startswith("ssh ") and "pct exec 903 -- bash -c" in c for c in calls))
 
     @unittest.skipUnless(shutil.which("bash"), "needs bash")
     def test_bad_ctid_is_rejected(self):
@@ -163,7 +163,7 @@ class PullScriptTest(unittest.TestCase):
         environment = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "LOG": str(self.log)}
         for name in ("SERVER_HOST", "SERVER_CT", "CTID"):
             environment.pop(name, None)
-        full = ["--server-host", "example.invalid", "--server-ct", "103", "--ctid", "102"]
+        full = ["--server-host", "example.invalid", "--server-ct", "903", "--ctid", "902"]
         for drop, expected in ((0, "SERVER_HOST"), (2, "SERVER_CT"), (4, "CTID")):
             with self.subTest(missing=expected):
                 args = full[:drop] + full[drop + 2:]
@@ -175,9 +175,9 @@ class PullScriptTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("bash"), "needs bash")
     def test_environment_supplies_server_and_batch_ids(self):
-        result = self.pull(env={"SERVER_HOST": "example.invalid", "SERVER_CT": "103", "CTID": "102"})
+        result = self.pull(env={"SERVER_HOST": "example.invalid", "SERVER_CT": "903", "CTID": "902"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(any(c.startswith("pct exec 102 -- find") for c in self.calls()))
+        self.assertTrue(any(c.startswith("pct exec 902 -- find") for c in self.calls()))
 
 
 if __name__ == "__main__":

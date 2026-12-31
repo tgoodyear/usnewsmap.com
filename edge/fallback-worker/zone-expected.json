@@ -3,8 +3,10 @@
     "phoenix.usnewsmap.com"
   ],
   "custom_domains": {
+    "bench.usnewsmap.com": "usnm-bench",
     "check.usnewsmap.com": "usnm-check",
     "healthcheck.usnewsmap.com": "usnm-fallback",
+    "nativeground-preview.usnewsmap.com": "native-ground-preview",
     "nativeground.usnewsmap.com": "native-ground",
     "phoenix.usnewsmap.com": "cherokee-phoenix",
     "southernblackout.usnewsmap.com": "great-southern-blackout"

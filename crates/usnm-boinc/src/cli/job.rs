@@ -95,6 +95,10 @@ pub struct ExportArgs {
     /// The re-read list's sha256, as the plan pins it (the scheduler checks the list).
     #[arg(long, requires = "reread_pages")]
     reread_list_sha256: Option<String>,
+    /// Check each scan, but leave it out of its job's directory: the jobs are submitted from the
+    /// scans themselves.
+    #[arg(long)]
+    no_page_copy: bool,
 }
 
 pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
@@ -121,6 +125,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
         column_cut,
         reread_pages,
         reread_list_sha256,
+        no_page_copy,
     } = args;
     let docs: Arc<dyn DocStore> = if let Some(endpoint) = cosmos {
         usnm_state::docs::open_endpoint(&endpoint)?
@@ -150,6 +155,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
             line_words,
             column_cut,
             reread_pages: reread_pages.zip(reread_list_sha256),
+            no_page_copy,
         },
         &State::new(docs),
         store.as_ref(),
@@ -302,8 +308,10 @@ pub struct SubmitArgs {
     root: PathBuf,
     #[arg(long)]
     project: PathBuf,
-    #[arg(long)]
-    job: String,
+    /// The job to submit. Repeat it to submit up to 100 retries (#1869), in that order and up to
+    /// the first failure, under one lease and one reading of the ledger.
+    #[arg(long, required = true)]
+    job: Vec<String>,
     /// Public HTTPS prefix serving immutable content-addressed page bytes.
     #[arg(long)]
     download_base_url: Option<String>,
@@ -347,6 +355,10 @@ pub struct SubmitArgs {
     /// instead of keeping it reserved (docs/boinc/server/job-gate.md).
     #[arg(long, conflicts_with = "target_host")]
     give_up_refused: bool,
+    /// Every `--job` is a retry, even if there is only one: a first attempt is refused. More than
+    /// one `--job` needs it.
+    #[arg(long)]
+    retry_batch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -360,7 +372,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     let SubmitArgs {
         root,
         project,
-        job,
+        job: jobs,
         download_base_url,
         download_root,
         curated_url,
@@ -373,7 +385,29 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         trust,
         native_versions,
         give_up_refused,
+        retry_batch,
     } = args;
+    let [job, more @ ..] = jobs.as_slice() else {
+        anyhow::bail!("submit needs a --job")
+    };
+    anyhow::ensure!(
+        retry_batch || more.is_empty(),
+        "more than one --job needs --retry-batch"
+    );
+    if retry_batch {
+        anyhow::ensure!(
+            jobs.len() <= 100
+                && target_host.is_none()
+                && trust.is_none()
+                && app == SubmitApp::UsnmOcr
+                && !give_up_refused,
+            "--retry-batch is for up to 100 usnm_ocr retries that go to no target host, without --give-up-refused"
+        );
+        anyhow::ensure!(
+            jobs.iter().collect::<std::collections::BTreeSet<_>>().len() == jobs.len(),
+            "a --job is given twice"
+        );
+    }
     if app == SubmitApp::UsnmOcrNative {
         anyhow::ensure!(
             app_version_num.is_none() && page_app_version_num.is_none(),
@@ -420,20 +454,24 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     };
     let sources = native
         .as_ref()
-        .map(|(state, curated)| crate::submit::RetryNative {
-            state,
-            curated: curated.as_ref(),
-        });
+        .map(|(state, curated)| crate::submit::RetryNative::new(state, curated.as_ref()));
+    if retry_batch {
+        let native = sources
+            .as_ref()
+            .context("--retry-batch needs the retry stores")?;
+        return crate::submit::submit_retries(&root, &project, &jobs, download.as_ref(), native)
+            .await;
+    }
     if let Some(trust) = &trust {
         // A retry's child (#1919) revalidates its reservation under the lease, so it takes the
         // native stores; a first attempt ignores them (the bridge passes both).
-        let is_retry = crate::load(&root, &job)?.retry.is_some();
+        let is_retry = crate::load(&root, job)?.retry.is_some();
         match (&sources, is_retry) {
             (Some(native), true) => {
                 crate::submit::submit_native_retry(
                     &root,
                     &project,
-                    &job,
+                    job,
                     download.as_ref(),
                     native,
                     target_host,
@@ -447,7 +485,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
                 crate::submit::submit_native(
                     &root,
                     &project,
-                    &job,
+                    job,
                     download.as_ref(),
                     target_host,
                     trust,
@@ -466,7 +504,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         crate::submit::submit_retry_targeted(
             &root,
             &project,
-            &job,
+            job,
             download.as_ref(),
             sources.as_ref(),
             target_host,
@@ -475,7 +513,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         .await?;
         return Ok(());
     }
-    let pinned = crate::load(&root, &job)?.job;
+    let pinned = crate::load(&root, job)?.job;
     let pin = if pinned.lines.is_some() || crate::is_psu(&pinned) {
         app_version_num
     } else {
@@ -484,7 +522,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     crate::submit::submit_placed(
         &root,
         &project,
-        &job,
+        job,
         download.as_ref(),
         sources.as_ref(),
         pin,
@@ -492,7 +530,7 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     )
     .await?;
     if give_up_refused {
-        crate::gate::give_up(&root, &project, &job)?;
+        crate::gate::give_up(&root, &project, job)?;
     }
     Ok(())
 }
@@ -865,6 +903,7 @@ pub async fn line_crops(args: LineCropsArgs) -> anyhow::Result<()> {
         dpi: 300,
         threads: args.threads.max(1),
         timeout: std::time::Duration::from_secs(3600),
+        wall_limit: None,
     })
     .await?;
     let (mut names, mut locs) = (Vec::new(), Vec::new());

@@ -11,13 +11,19 @@ use serde_json::Value;
 use crate::settings::Settings;
 use crate::status::AppCounts;
 use crate::store::{Lasting, Refusal};
+use crate::trusted::{waits_for_gold, TrustList};
 
 /// Job ids or pages in one submit, push or read step.
 pub const STEP_IDS: usize = 100;
+/// Job ids in one submit step of bundles, as bridge-job.sh takes them (`JOB_UNITS`).
+const UNIT_STEP_IDS: usize = 256;
 /// Pages in one claim or export step.
 pub const WIDE_STEP_IDS: usize = 500;
 /// Base batches in one export: together, or each on its own.
-const EXPORT_TOGETHER_BATCHES: usize = 250;
+const EXPORT_TOGETHER_BATCHES: usize = 300;
+/// Most characters the lists of one export take, as in `batch_scheduler.py`:
+/// the whole command reaches the server as one string, which Linux limits to 128 KiB.
+const EXPORT_LIST_CHARS: usize = 100_000;
 const EXPORT_BATCHES: usize = 20;
 
 /// Of each platform and plan class: the versions published, and those the feeder loads.
@@ -227,6 +233,9 @@ impl Inventory {
     }
 }
 
+/// Units of jobs, and the version of the app that they are pinned to.
+type Pinned = (Option<i64>, Vec<Vec<String>>);
+
 /// One dispatch journal, as far as a refill reads it.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Journal {
@@ -327,9 +336,24 @@ impl Journal {
             && image.strip_prefix("sha256:").is_some_and(hex64)
     }
 
-    /// Kept unpublished by a held scope.
+    /// Kept unpublished: its scope is held, or its host is held or had no gold report.
     fn kept(&self) -> bool {
         !self.over() && truthy(&self.held)
+    }
+
+    /// Kept only until its host has a gold report.
+    pub fn waits_for_gold(&self) -> bool {
+        self.kept() && self.held.as_str().is_some_and(waits_for_gold)
+    }
+
+    /// Kept for a gold report that its host has now.
+    fn trusted_now(&self, trust: &TrustList) -> bool {
+        let image = self.job.engine.image.as_deref();
+        self.waits_for_gold()
+            && self
+                .held
+                .as_str()
+                .is_some_and(|why| trust.trusts_now(why, image))
     }
 
     fn over(&self) -> bool {
@@ -814,8 +838,12 @@ impl View<'_> {
     }
 
     fn settled(&self, journal: &Journal) -> bool {
+        journal.kept() || self.finished(journal)
+    }
+
+    /// Settled for good: published, failed or archived.
+    fn finished(&self, journal: &Journal) -> bool {
         journal.over()
-            || journal.kept()
             // The tick notes every plan's archived runs.
             || self.state.archived_runs.contains_key(&journal.job.id)
             || self.state.elsewhere.contains(&journal.job.id)
@@ -926,14 +954,14 @@ impl View<'_> {
 
     /// Whether the journal is of the allocation that the tick's state has for its page. A page
     /// that only the refill worker's hand-over names so far waits for the next tick. A reviewed
-    /// retry may have another image.
+    /// retry may have any image.
     fn allocated(&self, journal: &Journal) -> bool {
         let claim = self.state.claims.get(journal.page());
         let batch = claim.and_then(|c| c.get("batch")).and_then(Value::as_str);
-        let image = self.settings.controller.image.as_str();
+        let image = journal.job.engine.image.as_deref();
         batch.is_some()
             && batch == journal.job.message.batch.as_deref()
-            && (journal.is_retry() || journal.job.engine.image.as_deref() == Some(image))
+            && (journal.is_retry() || self.settings.controller.has_image(image))
     }
 
     /// The last of a page's first jobs, when each after the first is the deadline retry of the
@@ -1011,7 +1039,14 @@ impl View<'_> {
     /// As the tick, this leaves a page alone that has another plan's journal too, and a job that
     /// is still being submitted. Where the tick would stop, because a journal is not of the
     /// page's allocation or its jobs are not one chain of retries, it leaves the page as well.
-    pub fn to_collect(&self, journals: &Journals) -> anyhow::Result<Vec<(String, String)>> {
+    ///
+    /// Unlike the tick, it takes a page again that was kept because its host had no gold report,
+    /// when `trust` lists the host now.
+    pub fn to_collect(
+        &self,
+        journals: &Journals,
+        trust: Option<&TrustList>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
         let others: BTreeSet<&str> = journals
             .values()
             .filter(|j| !self.own(j) && !self.superseded(j))
@@ -1026,7 +1061,9 @@ impl View<'_> {
         let mut found = Vec::new();
         for journal in pages.values().filter_map(|history| self.current(history)) {
             let id = &journal.job.id;
-            if self.settled(journal)
+            let kept = journal.kept() && !trust.is_some_and(|t| journal.trusted_now(t));
+            if kept
+                || self.finished(journal)
                 || !self.inventory.spooled(id)
                 || self.inventory.stage(id) == Some("submitting")
                 || self.settled_before(journal)
@@ -1147,7 +1184,8 @@ impl View<'_> {
         {
             let page = journal.page();
             let batch = claims.get(page).map(|c| c.batch.as_str());
-            if journal.job.engine.image.as_deref() != Some(&self.settings.controller.image)
+            let image = journal.job.engine.image.as_deref();
+            if !self.settings.controller.has_image(image)
                 || batch.is_some_and(|b| journal.job.message.batch.as_deref() != Some(b))
             {
                 return stop(format!(
@@ -1182,7 +1220,7 @@ impl View<'_> {
                 other.insert(journal.page());
             }
         }
-        let (counted, new) = claims
+        let mut pages: Vec<(&String, f64)> = claims
             .pages
             .iter()
             .filter(|(page, claim)| {
@@ -1191,6 +1229,12 @@ impl View<'_> {
                     && !claims.archived.contains(*page)
                     && !other.contains(page.as_str())
             })
+            .map(|(page, claim)| (page, claim.lease_until.unwrap_or(f64::INFINITY)))
+            .collect();
+        // Those whose lease ends first, so that no page waits behind newer ones until its lease ends.
+        pages.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (counted, new) = pages
+            .into_iter()
             .map(|(page, _)| page.clone())
             .partition(|page| mine.contains(page.as_str()));
         Ok(Waiting { counted, new })
@@ -1239,8 +1283,26 @@ impl View<'_> {
         Ok(jobs)
     }
 
-    /// The jobs as units: by queue and page deadline, in their order.
-    pub fn units(&self, jobs: &[&Journal]) -> anyhow::Result<Vec<Vec<String>>> {
+    /// The jobs as units, with the version that they are pinned to: by queue and page deadline, in
+    /// their order. Those of an earlier worker go with its version.
+    pub fn units(&self, jobs: &[&Journal]) -> anyhow::Result<Vec<Pinned>> {
+        let mut pins: Vec<(Option<i64>, Vec<&Journal>)> = Vec::new();
+        for job in jobs {
+            let pin = self
+                .settings
+                .controller
+                .pin(job.job.engine.image.as_deref());
+            match pins.iter_mut().find(|(p, _)| *p == pin) {
+                Some((_, of)) => of.push(job),
+                None => pins.push((pin, vec![job])),
+            }
+        }
+        pins.into_iter()
+            .map(|(pin, jobs)| Ok((pin, self.units_of(pin, &jobs)?)))
+            .collect()
+    }
+
+    fn units_of(&self, pin: Option<i64>, jobs: &[&Journal]) -> anyhow::Result<Vec<Vec<String>>> {
         let c = &self.settings.controller;
         let queue = |journal: &Journal| match journal.job.message.reason.as_deref() {
             Some("user") => "ocr-priority",
@@ -1266,7 +1328,7 @@ impl View<'_> {
         }
         // A plan that sends bundles pins its pages alone too.
         if !units.is_empty() && c.sends_bundles() {
-            let pin = c.bundle_app_version.context("no bundle_app_version")?;
+            let pin = pin.context("no bundle_app_version")?;
             self.inventory.pinned(pin)?;
         }
         if c.column_cut {
@@ -1279,16 +1341,19 @@ impl View<'_> {
     }
 }
 
-/// Units in steps of at most `STEP_IDS` jobs, none split.
+/// Units in steps of at most `UNIT_STEP_IDS` jobs, none split. At most `STEP_IDS` of a step's
+/// units are pages alone: a step left with only those goes as `JOB_IDS`, which takes no more.
 pub fn steps(units: &[Vec<String>]) -> Vec<Vec<&[String]>> {
     let mut steps: Vec<Vec<&[String]>> = Vec::new();
-    let mut ids = STEP_IDS;
+    let (mut ids, mut alone) = (0, 0);
     for unit in units {
-        if ids + unit.len() > STEP_IDS {
+        let single = usize::from(unit.len() == 1);
+        if steps.is_empty() || ids + unit.len() > UNIT_STEP_IDS || alone + single > STEP_IDS {
             steps.push(Vec::new());
-            ids = 0;
+            (ids, alone) = (0, 0);
         }
         ids += unit.len();
+        alone += single;
         steps.last_mut().expect("just pushed").push(unit);
     }
     steps
@@ -1305,11 +1370,45 @@ pub struct Ready {
     pub counted: bool,
 }
 
-/// The export steps' variables: pages in the order of their batches, so many batches a step.
+/// The export steps' variables: pages in the order of their batches, so many batches a step. A
+/// page that an export left `prepared` is exported as the job it was: with its own worker.
 pub fn exports(
     settings: &Settings,
     journals: &Journals,
     pages: &[Ready],
+) -> Vec<Vec<(&'static str, String)>> {
+    let c = &settings.controller;
+    let left: BTreeMap<&str, &str> = journals
+        .values()
+        .filter(|j| j.stage == "prepared" && !j.is_retry() && j.plan.as_deref() == Some(&c.plan))
+        .filter_map(|j| Some((j.page(), j.job.engine.image.as_deref()?)))
+        .collect();
+    let mut images: BTreeMap<&str, Vec<&Ready>> = BTreeMap::new();
+    for page in pages {
+        let image = left.get(page.page.as_str()).copied().unwrap_or(&c.image);
+        images.entry(image).or_default().push(page);
+    }
+    // The journals of the pages at hand, read out once for all the images.
+    let mut known: BTreeMap<&str, Vec<&str>> = pages
+        .iter()
+        .map(|p| (p.page.as_str(), Vec::new()))
+        .collect();
+    for (id, journal) in journals {
+        if let Some(ids) = known.get_mut(journal.page()) {
+            ids.push(id);
+        }
+    }
+    images
+        .into_iter()
+        .flat_map(|(image, pages)| exports_with(image, settings, &known, &pages))
+        .collect()
+}
+
+fn exports_with(
+    image: &str,
+    settings: &Settings,
+    known: &BTreeMap<&str, Vec<&str>>,
+    pages: &[&Ready],
 ) -> Vec<Vec<(&'static str, String)>> {
     let c = &settings.controller;
     let mut batches: BTreeMap<&str, Vec<&Ready>> = BTreeMap::new();
@@ -1322,12 +1421,46 @@ pub fn exports(
     } else {
         EXPORT_BATCHES
     };
-    let mut known: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (id, journal) in journals {
-        known.entry(journal.page()).or_default().push(id);
+    // What a page adds to the lists, with a comma an item.
+    let chars = |p: &Ready| -> usize {
+        let jobs = known.get(p.page.as_str()).into_iter().flatten();
+        p.page.len()
+            + p.scan.len()
+            + p.batch.len()
+            + 3
+            + jobs.map(|id| id.len() + p.page.len() + 2).sum::<usize>()
+    };
+    // Each batch with its size; one too large for an export goes in parts.
+    let mut parts: Vec<(usize, Vec<&Ready>)> = Vec::new();
+    for batch in batches {
+        parts.push((0, Vec::new()));
+        for page in batch {
+            let more = chars(page);
+            let (used, part) = parts.last().expect("just pushed");
+            if !part.is_empty() && used + more > EXPORT_LIST_CHARS {
+                parts.push((0, Vec::new()));
+            }
+            let (used, part) = parts.last_mut().expect("just pushed");
+            *used += more;
+            part.push(page);
+        }
     }
-    batches
-        .chunks(most)
+    let mut groups: Vec<Vec<Vec<&Ready>>> = Vec::new();
+    let mut used = 0;
+    for (more, batch) in parts {
+        match groups.last_mut() {
+            Some(group) if group.len() < most && used + more <= EXPORT_LIST_CHARS => {
+                used += more;
+                group.push(batch);
+            }
+            _ => {
+                used = more;
+                groups.push(vec![batch]);
+            }
+        }
+    }
+    groups
+        .iter()
         .map(|group| {
             let pages: Vec<&Ready> = group.iter().flatten().copied().collect();
             let join = |of: &dyn Fn(&Ready) -> String| {
@@ -1348,7 +1481,7 @@ pub fn exports(
                 ("HANDOFF_PAGES", join(&|p| p.page.clone())),
                 ("HANDOFF_PLAN", c.plan.clone()),
                 ("HANDOFF_MANIFEST", c.manifest.clone()),
-                ("ENGINE_IMAGE", c.image.clone()),
+                ("ENGINE_IMAGE", image.to_owned()),
                 ("HANDOFF_SCANS", join(&|p| p.scan.clone())),
                 ("HANDOFF_JOBS", ids.join(",")),
             ];
@@ -1706,7 +1839,7 @@ mod tests {
             );
             let found = view.lasting(&journals).found;
             assert_eq!(found.iter().any(|r| r.job == id(2)), own);
-            let spools = view.to_collect(&journals).unwrap();
+            let spools = view.to_collect(&journals, None).unwrap();
             assert_eq!(spools.iter().any(|(job, _)| *job == id(2)), own);
             let jobs = view.unsent(&journals, &claims, 0.0, None).unwrap();
             assert!(jobs.iter().all(|j| j.job.id != id(2)));
@@ -1854,7 +1987,7 @@ mod tests {
                 inventory,
                 state: &state,
             };
-            view.to_collect(&journals)
+            view.to_collect(&journals, None)
         };
         let expected = [1, 9].map(|n| (id(n), spool.to_owned()));
         assert_eq!(found(&i).unwrap(), expected);
@@ -1886,7 +2019,7 @@ mod tests {
                 inventory: &inventory(json!({"jobs": jobs})),
                 state: &State::parse(&state.to_string()).unwrap(),
             };
-            let found = view.to_collect(journals).unwrap();
+            let found = view.to_collect(journals, None).unwrap();
             found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
         };
         let of_page_1 = |n: u32, plan: &str, stage: &str, more: Value| {
@@ -1986,7 +2119,7 @@ mod tests {
                 state: &State::parse(&state.to_string()).unwrap(),
             };
             let all = journals.iter().map(|j| (j.job.id.clone(), (*j).clone()));
-            let found = view.to_collect(&all.collect()).unwrap();
+            let found = view.to_collect(&all.collect(), None).unwrap();
             found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
         };
         let of_page_1 = |n: u32, stage: &str, queued_at: &str, more: Value| {
@@ -2229,7 +2362,10 @@ mod tests {
         let jobs: Vec<&Journal> = all.iter().collect();
         assert_eq!(
             view.units(&jobs).unwrap(),
-            [vec![id(1), id(4), id(5)], vec![id(2)], vec![id(3)]]
+            [(
+                Some(7),
+                vec![vec![id(1), id(4), id(5)], vec![id(2)], vec![id(3)]]
+            )]
         );
         for versions in [
             json!({"min_version": 8, "versions": [{"platform": "l", "plan_class": "", "version_num": 7}]}),
@@ -2263,7 +2399,19 @@ mod tests {
 
         let units: Vec<Vec<String>> = (0..7).map(|n| vec![id(n); 32]).collect();
         let sizes: Vec<usize> = steps(&units).iter().map(Vec::len).collect();
-        assert_eq!(sizes, [3, 3, 1]);
+        assert_eq!(sizes, [7]);
+        let sizes = |units: &[(usize, usize)]| -> Vec<usize> {
+            let units: Vec<Vec<String>> = units
+                .iter()
+                .flat_map(|&(count, pages)| vec![vec![id(1); pages]; count])
+                .collect();
+            steps(&units).iter().map(Vec::len).collect()
+        };
+        assert_eq!(sizes(&[(9, 32)]), [8, 1]);
+        assert_eq!(sizes(&[(50, 10)]), [25, 25]);
+        // Pages alone keep the smaller step, also behind a bundle.
+        assert_eq!(sizes(&[(201, 1)]), [100, 100, 1]);
+        assert_eq!(sizes(&[(1, 32), (101, 1)]), [101, 1]);
         assert!(steps(&[]).is_empty());
     }
 
@@ -2300,6 +2448,127 @@ mod tests {
         let s = settings(&config(), "").unwrap();
         let many: Vec<Ready> = (0..45).map(|n| ready(n, &format!("dlc_b{n}"))).collect();
         assert_eq!(exports(&s, &journals, &many).len(), 3);
+    }
+
+    #[test]
+    fn a_plan_goes_on_with_the_jobs_of_its_earlier_worker() {
+        let old = config()["image"].clone();
+        let new = format!("sha256:{}", "b".repeat(64));
+        let mut config = config();
+        config["image"] = json!(new);
+        config["bundle_app_version"] = json!(8);
+        config["earlier_workers"] = json!([{"image": old, "bundle_app_version": 7}]);
+        let s = settings(&config, "").unwrap();
+        let served = |minimum: i64| {
+            json!({"ocr_app_versions": {"min_version": minimum, "versions": [
+                {"platform": "l", "plan_class": "", "version_num": 7},
+                {"platform": "l", "plan_class": "", "version_num": 8}]}})
+        };
+        let mut all: Vec<(String, Journal)> = (1..=4)
+            .map(|n| journal(n, "plan-1", "reserved", json!({})))
+            .collect();
+        for n in [1, 3] {
+            all[n].1.job.engine.image = Some(new.clone());
+        }
+        let state = json!({"plan": "plan-1", "claims": {page(1): {"batch": "dlc_a", "scan_base": "keep/x"}}});
+        let state = State::parse(&state.to_string()).unwrap();
+        let jobs: Vec<&Journal> = all.iter().map(|(_, j)| j).collect();
+        // Each job goes with its own worker's version, and only while BOINC still sends that.
+        for (minimum, sent) in [(7, true), (8, false)] {
+            let view = View {
+                settings: &s,
+                inventory: &inventory(served(minimum)),
+                state: &state,
+            };
+            let units = view.units(&jobs);
+            if !sent {
+                assert!(units.is_err());
+                continue;
+            }
+            assert_eq!(
+                units.unwrap(),
+                [
+                    (Some(7), vec![vec![id(1), id(3)]]),
+                    (Some(8), vec![vec![id(2), id(4)]])
+                ]
+            );
+        }
+        // The earlier worker's jobs are collected, those of an image the plan never had are not.
+        let done = json!({"jobs": {id(1): {"stage": "submitted", "spool": "/project/usnmocr/results/batch1"}}});
+        let view = View {
+            settings: &s,
+            inventory: &inventory(done),
+            state: &state,
+        };
+        let mut own: Journals = [all[0].clone()].into();
+        assert_eq!(view.to_collect(&own, None).unwrap().len(), 1);
+        own.get_mut(&id(1)).unwrap().job.engine.image = Some("sha256:other".into());
+        assert!(view.to_collect(&own, None).unwrap().is_empty());
+        // A page left prepared is exported again with its own worker.
+        let ready = |n: u32| Ready {
+            page: page(n),
+            batch: "dlc_a".into(),
+            scan: format!("keep/{n}.jp2"),
+            counted: n == 1,
+        };
+        let journals: Journals = [journal(1, "plan-1", "prepared", json!({}))].into();
+        let steps = exports(&s, &journals, &[ready(1), ready(2)]);
+        let asked: BTreeMap<String, String> = steps
+            .iter()
+            .map(|vars| {
+                let get = |key| vars.iter().find(|(k, _)| *k == key).unwrap().1.clone();
+                (get("HANDOFF_PAGES"), get("ENGINE_IMAGE"))
+            })
+            .collect();
+        let old = old.as_str().unwrap().to_owned();
+        assert_eq!(asked, [(page(1), old), (page(2), new)].into());
+    }
+
+    #[test]
+    fn an_exports_lists_stay_under_the_command_limit() {
+        let settings = settings(&config(), "--export-together").unwrap();
+        let pages: Vec<Ready> = (0..290)
+            .map(|n| Ready {
+                page: page(n),
+                batch: format!("dlc_{n:03}{}", "x".repeat(200)),
+                scan: format!("keep/{}", "y".repeat(200)),
+                counted: true,
+            })
+            .collect();
+        let journals: Journals = (0..290)
+            .map(|n| journal(n, "plan-1", "prepared", json!({})))
+            .collect();
+        let steps = exports(&settings, &journals, &pages);
+        assert_eq!(steps.len(), 2);
+        let mut named = 0;
+        for step in &steps {
+            let lists = [
+                "HANDOFF_PAGES",
+                "HANDOFF_SCANS",
+                "HANDOFF_BATCHES",
+                "HANDOFF_JOBS",
+                "HANDOFF_JOB_PAGES",
+            ];
+            let of = |name: &str| step.iter().find(|(n, _)| *n == name).unwrap().1.as_str();
+            assert!(lists.iter().map(|n| of(n).len()).sum::<usize>() <= EXPORT_LIST_CHARS);
+            named += of("HANDOFF_PAGES").split(',').count();
+        }
+        assert_eq!(named, 290);
+        // One batch too large for an export goes in parts.
+        let one: Vec<Ready> = pages
+            .iter()
+            .map(|p| Ready {
+                batch: pages[0].batch.clone(),
+                ..p.clone()
+            })
+            .collect();
+        let steps = exports(&settings, &journals, &one);
+        assert_eq!(steps.len(), 2);
+        assert!(steps
+            .iter()
+            .all(|s| s.iter().any(|(n, _)| *n == "HANDOFF_BATCH")));
+        let named = steps.iter().map(|s| s[0].1.split(',').count());
+        assert_eq!(named.sum::<usize>(), 290);
     }
 
     #[test]

@@ -102,7 +102,8 @@
 #                               agreeing crop-consensus-v2 pair vouched for join, #1434)
 #                               [SURYA_CAMPAIGN=... SURYA_SPOOL=...] (crop units' texts join
 #                               crops.parquet as the reader surya, #968)
-#                               [QUALITY_CURATED_URL=...] (else writes <campaign>/out)
+#                               [QUALITY_CURATED_URL=...] (uploads, and keeps the tables and their
+#                               coverage record in <campaign>/curated-out; else writes <campaign>/out)
 #   BRIDGE_STEP=quality-summary writes <campaign>/summary.md from <project>/quality
 #   BRIDGE_STEP=qwen-stage      QUALITY_CAMPAIGN=<quality campaign>
 #                               QWEN_ENGINE_IMAGE=sha256:... QWEN_ENGINE_LLAMA=sha256:...
@@ -147,6 +148,10 @@
 #                               to send it to one calibrated host; it goes in batch 1621.
 #                               A Penn State page (#1592) needs LINE_APP_VERSION too: a version
 #                               whose worker takes that site's scans.
+#                               RETRY_BATCH=1 with JOB_IDS (up to 100 retries, #1869) and
+#                               COSMOS_ENDPOINT and CURATED_URL submits them all in one process,
+#                               under one lease and one reading of the ledger, up to the first
+#                               failure. It takes no units, version, target host or GIVE_UP_REFUSED.
 #                               A controller-side retry's child (#1938) takes RETRY_TARGET_HOST=<id>,
 #                               one of the hosts its journal names; usnm-boinc checks it against
 #                               $SHARE_DIR/gold/trust.json for the child's image.
@@ -165,6 +170,10 @@
 #                               result's host id to spool/<id>/, and $SHARE_DIR/gold/trust.json
 #                               (when there) to gold/trust.json. HANDOFF_SPOOLS=<id>=<spool>[,...]
 #                               (up to 100) does a tick's results in one execution (#932).
+#                               The trust list goes up again after the last job's files (#2738); the
+#                               step fails if it can't. With BATCH_NONCE=<32 hex>, a batch whose
+#                               list went up says "trust list current <nonce>" on stderr, also when
+#                               some of its jobs failed: only then may its results be collected.
 #                               A page submitted in an OCR bundle gets its share of the bundle's
 #                               result under the single-page names, or, if it failed there, goes
 #                               back to reserved (to be submitted alone) with a spool/<id>/requeued
@@ -191,11 +200,12 @@
 #                               with BATCH_SCOPE=<plan> to scheduler/plans/<plan>/ (#1836), as
 #                               native-spot and container-spot do their reports
 #                               Before the inventory it gives a single page that ran past the
-#                               Tesseract limit one attempt (#2518): single-page-timeouts.py
+#                               Tesseract limit three tries (#2518): single-page-timeouts.py
 #                               closes the workunit to further results and lists it in
 #                               maintenance/single-page-timeouts.jsonl on the project share
 #                               (USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=0 in bridge.env skips it,
-#                               preview only prints)
+#                               preview only prints, USNM_SINGLE_PAGE_TIMEOUT_TRIES=1 or 2
+#                               gives fewer tries)
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -255,6 +265,23 @@ validate_handoff_location() {
   [[ "${HANDOFF_URL:-}" =~ ^https://[a-z0-9]{3,24}\.blob\.core\.windows\.net/boinc-handoff$ ||
     ( "${HANDOFF_URL:-}" = /handoff-state && -d /handoff-state ) ]] ||
     fail "HANDOFF_URL must name the Azure hand-off container or the mounted /handoff-state"
+}
+# The last thing a spool-out does (#2738). Each job's put-spool sends the trust list before the
+# job's files, so a hold recorded after that would not be in the list the job is collected with.
+send_trust() {
+  validate_handoff_location
+  # Only a list that is known to be missing is none: with a share or a folder that can't be read,
+  # collection would go on with the older list in the hand-off store.
+  local seen
+  # ls, not stat: its options and this message are the same on Linux and macOS.
+  if ! seen=$(LC_ALL=C ls -dL -- "$SHARE_DIR/gold/trust.json" 2>&1); then
+    # A link whose target is missing gives the same message, but a list was meant to be there.
+    [[ "$seen" == *": No such file or directory" ]] && [ ! -L "$SHARE_DIR/gold/trust.json" ] ||
+      fail "the trust list can't be read ($seen); the results must not be collected yet"
+    log "no gold/trust.json on the share; none sent"; return 0
+  fi
+  usnm-boinc handoff put-trust --to-url "$HANDOFF_URL" --trust "$SHARE_DIR/gold/trust.json" ||
+    fail "the trust list did not go up after the results; they must not be collected yet"
 }
 # A tick's jobs in one execution (#932): JOB_IDS for submit-remote, HANDOFF_SPOOLS for
 # spool-out. Each job runs this script's single-job path again, so every check is the same.
@@ -329,12 +356,37 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_IDS:-}" ]; then
   [ -z "${JOB_ID:-}" ] || fail "set JOB_ID or JOB_IDS, not both"
   [[ $JOB_IDS =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,99}$ ]] || fail "JOB_IDS is 1 to 100 comma-separated job ids"
   IFS=, read -r -a batch_ids <<< "$JOB_IDS"
+  # RETRY_BATCH=1, which only an operator sets: every job is a retry (#1869), and one process
+  # submits them all. It takes the ledger's lease and reads the ledger once, where a process a job
+  # did both each time, 12 s a job (30 Dec 2026). It stops at the first failure and names it, as
+  # the loop below does.
+  if [ -n "${RETRY_BATCH:-}" ]; then
+    [ "$RETRY_BATCH" = 1 ] || fail "RETRY_BATCH is 1 or unset"
+    [ -n "${COSMOS_ENDPOINT:-}" ] && [ -n "${CURATED_URL:-}" ] || fail "RETRY_BATCH needs COSMOS_ENDPOINT and CURATED_URL"
+    [ -z "${JOB_UNITS:-}${NATIVE_UNITS:-}${LINE_APP_VERSION:-}${LINE_TARGET_HOST:-}${BUNDLE_APP_VERSION:-}${GIVE_UP_REFUSED:-}${RETRY_TARGET_HOST:-}${NATIVE_TARGET_HOST:-}" ] ||
+      fail "RETRY_BATCH takes JOB_IDS alone, with no units, version, target host or GIVE_UP_REFUSED"
+    validate_handoff_location
+    : "${HANDOFF_DIR:?}"
+    umask 0002
+    pull_args=()
+    for id in "${batch_ids[@]}"; do pull_args+=(--job "$id"); done
+    states=$(usnm-boinc handoff pull --from-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --list --parallel "$PULL_PARALLEL" \
+      "${pull_args[@]}" ${scan_args[@]+"${scan_args[@]}"}) || fail "the pull failed; none of the jobs was submitted"
+    [ "$(grep -c . <<< "$states")" -eq "${#batch_ids[@]}" ] || fail "the pull did not report every job; none was submitted"
+    submit_args=()
+    while read -r id state; do
+      if [ "$state" = reserved ]; then submit_args+=(--job "$id"); else log "job $id is already $state on the server; nothing submitted"; fi
+    done <<< "$states"
+    [ "${#submit_args[@]}" -gt 0 ] || exit 0
+    exec usnm-boinc submit --retry-batch --root "$HANDOFF_DIR" --project "$PROJ" --cosmos "$COSMOS_ENDPOINT" --curated-url "$CURATED_URL" "${submit_args[@]}"
+  fi
   for id in "${batch_ids[@]}"; do
     log "submit-remote $id"
     JOB_ID=$id JOB_IDS="" "${BASH_SOURCE[0]}" || fail "submit-remote stopped at $id; the jobs after it were not submitted"
   done
   exit 0
 fi
+case $step in submit | submit-remote) [ -z "${RETRY_BATCH:-}" ] || fail "RETRY_BATCH needs submit-remote with JOB_IDS" ;; esac
 # Native OCR units (#1780): each job of NATIVE_UNITS goes to its one host, through the
 # single-job path, so the trust check and every other check are the same as for one job.
 if [ "$step" = submit-remote ] && [ -n "${NATIVE_UNITS:-}" ]; then
@@ -414,6 +466,7 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_UNITS:-}" ]; then
 fi
 if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   [ -z "${JOB_ID:-}" ] && [ -z "${HANDOFF_SPOOL:-}" ] || fail "set JOB_ID and HANDOFF_SPOOL, or HANDOFF_SPOOLS, not both"
+  [[ "${BATCH_NONCE:-}" =~ ^([0-9a-f]{32})?$ ]] || fail "BATCH_NONCE must be 32 hex"
   IFS=, read -r -a batch_spools <<< "$HANDOFF_SPOOLS"
   [ "${#batch_spools[@]}" -le 100 ] || fail "HANDOFF_SPOOLS holds at most 100 jobs"
   seen_jobs=""
@@ -434,7 +487,7 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   fi
   spool_one() { # <job id>=<spool>
     log "spool-out ${1%%=*}"
-    JOB_ID=${1%%=*} HANDOFF_SPOOL=${1#*=} HANDOFF_SPOOLS="" "${BASH_SOURCE[0]}"
+    JOB_ID=${1%%=*} HANDOFF_SPOOL=${1#*=} HANDOFF_SPOOLS="" SPOOL_IN_BATCH=1 "${BASH_SOURCE[0]}"
   }
   # SPOOL_PARALLEL lanes, each taking every SPOOL_PARALLEL-th job in turn. A lane prints a job
   # once it is done, so a job whose lane died counts as failed. The jobs' own output goes to
@@ -455,12 +508,16 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   for pair in "${batch_spools[@]}"; do
     [[ $'\n'$finished$'\n' != *$'\n'"${pair%%=*}"$'\n'* ]] || continue
     # A page that failed in its bundle is requeued under the state directory's lock, which
-    # put-spool doesn't wait for: two at once fail one of them. So a job that failed beside
-    # others is tried once more on its own.
+    # put-spool waits for only a short time. So a job that failed beside others is tried once
+    # more on its own.
     if [ "$SPOOL_PARALLEL" -gt 1 ] && spool_one "$pair"; then continue; fi
     log "spool-out failed for ${pair%%=*}"
     failed=$((failed + 1))
   done
+  send_trust
+  # The controller collects a batch with a failed job only when it reads this line. The nonce
+  # keeps a job's own output, which can quote a volunteer's, from passing for it.
+  [ -z "${BATCH_NONCE:-}" ] || log "trust list current $BATCH_NONCE"
   [ "$failed" -eq 0 ] || fail "spool-out failed for $failed of ${#batch_spools[@]} jobs"
   exit 0
 fi
@@ -649,7 +706,7 @@ case "$step" in
       surya_args=(--surya-root "$SHARE_DIR/surya/$SURYA_CAMPAIGN" --surya-spool "${SURYA_SPOOL:?set SURYA_SPOOL}")
     fi
     out_args=(--out-dir "$QUALITY/out")
-    [ -n "${QUALITY_CURATED_URL:-}" ] && out_args=(--curated-url "$QUALITY_CURATED_URL")
+    [ -n "${QUALITY_CURATED_URL:-}" ] && out_args=(--curated-url "$QUALITY_CURATED_URL" --out-dir "$QUALITY/curated-out")
     exec usnm-boinc quality collect --campaign "$QUALITY_CAMPAIGN" --root "$QUALITY" \
       --spool "${QUALITY_SPOOL:?set QUALITY_SPOOL}" --qwen-root "$qwen_root" --qwen-spool "$qwen_spool" \
       ${QWEN_CROP_STATES:+--qwen-crop-states "$QWEN_CROP_STATES"} \
@@ -819,6 +876,8 @@ if [ "$step" = spool-out ]; then
   fi
   usnm-boinc handoff put-spool --to-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --spool "$spool" --job "$JOB_ID" \
     ${host_args[@]+"${host_args[@]}"} ${trust_args[@]+"${trust_args[@]}"} ${failed_args[@]+"${failed_args[@]}"}
+  # A batch sends it once, after its last job.
+  [ "${SPOOL_IN_BATCH:-}" = 1 ] || send_trust
   exit 0
 fi
 # share_readable <stamp> <dir>...: makes files a step created since <stamp> readable by the
@@ -937,11 +996,12 @@ PY
       log "could not list the native trusted hosts; the inventory leaves them out"
       trusted_args=()
     }
-    # One attempt for a single page that ran past the Tesseract limit (#2518): its workunit is
+    # Three tries for a single page that runs past the Tesseract limit (#2518): then its unit is
     # closed to further results and listed in a journal, before the inventory counts the queue.
     # USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE in bridge.env: unset or 1 applies, preview only prints
-    # what it would do, 0 skips the step. Any other value is logged and skips the step. A
-    # failure here never stops the inventory.
+    # what it would do, 0 skips the step. USNM_SINGLE_PAGE_TIMEOUT_TRIES is the number of tries,
+    # 1 to 3, unset is 3. Any other value of either is logged and skips the step. A failure
+    # here never stops the inventory.
     set_aside=${USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE-1}
     case "$set_aside" in
       1) set_aside_args=(--apply) ;;
@@ -950,11 +1010,17 @@ PY
       *) log "USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE must be 1, preview or 0; the step is skipped"
          set_aside=skip ;;
     esac
+    tries=${USNM_SINGLE_PAGE_TIMEOUT_TRIES-3}
+    case "$tries" in
+      1|2|3) ;;
+      *) log "USNM_SINGLE_PAGE_TIMEOUT_TRIES must be 1, 2 or 3; the step is skipped"
+         set_aside=skip ;;
+    esac
     if [ "$set_aside" != skip ]; then
       # The step stops itself after 120 s. The outer limit is for a step that cannot.
       timeout 180 python3 "$TEMPLATES/single-page-timeouts.py" settle \
         --mysql-defaults-file "$mycnf" --database "$DB_NAME" --handoff "$HANDOFF_DIR" \
-        --deadline-secs 120 \
+        --deadline-secs 120 --tries "$tries" \
         --journal "$SHARE_DIR/maintenance/single-page-timeouts.jsonl" \
         ${set_aside_args[@]+"${set_aside_args[@]}"} >&2 ||
         log "could not set aside the timed out single pages; the inventory carries on"

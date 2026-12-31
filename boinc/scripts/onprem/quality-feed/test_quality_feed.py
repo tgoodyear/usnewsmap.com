@@ -1212,6 +1212,40 @@ class FollowChunkTest(unittest.TestCase):
         self.root = Path(folder.name)
         (self.root / "curated" / "pages").mkdir(parents=True)
 
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required for the follower")
+    def test_loc_text_is_the_newest_runs_and_only_the_listed_pages(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        base = self.root / "curated/pages/xx_test/v01"
+        for run, text in (("20260101T000000Z", "old"), ("20260201T000000Z", "new")):
+            (base / run).mkdir(parents=True)
+            pq.write_table(pa.table({"doc_id": ["a", "b", "c"], "ocr_source": ["loc"] * 3,
+                                     "text": [text, text, ""]}), base / run / "p.parquet")
+        texts = feed.Texts(str(self.root / "curated"))
+        self.assertEqual(texts.loc("xx_test", 1, {"a", "c", "z"}), ({"a": "new"}, True))
+        self.assertEqual(texts.loc("xx_other", 1, {"a"}), ({}, False))
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required for the follower")
+    def test_every_text_read_asks_parquet_for_the_listed_pages_only(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        curated = self.root / "curated"
+        table = pa.table({c: ["a", "b"] for c in ("doc_id", "ocr_engine", "ocr_source", "text", "node",
+                                                  "ocred_at", "source_part")})
+        for path in ("pages/xx_test/v01/20260101T000000Z/p.parquet", "american-stories/pages/sn1/1900-1.parquet",
+                     "ocr-local/pages/sn1/20260101T000000Z.parquet"):
+            (curated / path).parent.mkdir(parents=True)
+            pq.write_table(table, curated / path)
+        texts = feed.Texts(str(curated))
+        for name, read in (("loc", lambda: texts.loc("xx_test", 1, {"a"})[0]),
+                           ("american_stories", lambda: texts.american_stories("sn1", {1900}, {"a"})),
+                           ("ours", lambda: texts.ours("sn1", {"a"}))):
+            with self.subTest(name), mock.patch.object(pq, "read_table", wraps=pq.read_table) as spy:
+                self.assertEqual(list(read()), ["a"])
+                self.assertEqual([c.kwargs["filters"] for c in spy.call_args_list], [[("doc_id", "in", ["a"])]])
+
     @unittest.skipUnless(importlib.util.find_spec("pyarrow") and importlib.util.find_spec("PIL"),
                          "PyArrow and Pillow required for the follower")
     def test_a_part_chunk_waits_for_more_pages_until_overdue(self):
@@ -1361,6 +1395,158 @@ class FollowChunkTest(unittest.TestCase):
             self.assertTrue(texts.has_loc("xx_later", 1))
             self.assertTrue(texts.has_loc("xx_later", 1))
         self.assertEqual(looked.call_count, 1)
+
+    PAGE = "sn1_1900-01-01_ed-1_seq-1"
+
+    @staticmethod
+    def stamp(i):
+        return f"2026120{1 + i}T000000000000Z"
+
+    def ours_store(self, rows):
+        """A curated copy with one ocr-local part and one ALTO a (run, node, extra columns) row,
+        oldest first; returns its Texts."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        base = self.root / "curated/ocr-local"
+        for d in ("pages/sn1", "alto", "revoked"):
+            (base / d).mkdir(parents=True)
+        for i, (run, node, extra) in enumerate(rows):
+            at = feed.datetime.datetime(2026, 12, 1 + i, tzinfo=feed.datetime.timezone.utc)
+            pq.write_table(pa.Table.from_pylist([{
+                "doc_id": self.PAGE, "ocr_engine": "tesseract/5.5.0 psm=3 profile=eng", "ocr_source": "tesseract",
+                "text": f"text of {run}", "node": node, "ocred_at": at,
+                "source_part": f"pages/sn1_1900-01-01_ed-1.{node}.{self.stamp(i)}.parquet", **extra}]),
+                base / f"pages/sn1/{run}.parquet")
+            (base / f"alto/{self.PAGE}.{node}.{self.stamp(i)}.xml").write_text(run)
+        return feed.Texts(str(self.root / "curated"))
+
+    def revoke(self, name="a", **fields):
+        path = self.root / f"curated/ocr-local/revoked/{name}.json"
+        path.write_text(json.dumps({"reason": "bad", "reference": "#1", **fields}))
+        return path
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
+    def test_ours_is_the_newest_reading_not_withdrawn_with_its_own_alto(self):
+        listed = {"at": "2026-12-28T00:00:00Z", "source": "a list"}
+        digest = "ab" * 32
+        texts = self.ours_store([("r1", "boinc-1", {}), ("r2", "two", {"column_cut_reread": digest})])
+
+        def newest():
+            got = texts.ours("sn1", {self.PAGE}).get(self.PAGE)
+            return got and got[2]
+
+        self.assertEqual(newest(), "text of r2")
+        for fields, want in [
+            ({"node": "two"}, "r1"), ({"node": "other"}, "r2"), ({"run": "r2"}, "r1"),
+            ({"column_cut_reread": digest}, "r1"), ({"column_cut_reread": "cd" * 32}, "r2"),
+            ({"from": "2026-12-02T00:00:00Z"}, "r1"), ({"to": "2026-12-02T00:00:00Z"}, "r2"),
+            ({"from": "2026-12-02T01:00:00+01:00"}, "r1"),
+            ({"engine": "tesseract/5.5.0 eng"}, None), ({"engine": "tesseract/5.5.0 psm=3 profile=eng"}, None),
+            ({"engine": "tesseract/5.5.0"}, "r2"),
+            ({"doc_ids": [self.PAGE], **listed}, None), ({"doc_ids": ["x"], **listed}, "r2"),
+            ({"doc_hashes": [feed.doc_hash(self.PAGE)], "node": "two", **listed}, "r1"),
+            # Which computer read it isn't known here, so every BOINC reading is left out.
+            ({"hosts": [7]}, "r2"), ({"hosts": [7], "node": "two"}, "r2"),
+        ]:
+            with self.subTest(fields=fields):
+                texts._revoked.clear()
+                path = self.revoke(**fields)
+                self.assertEqual(newest(), want and f"text of {want}")
+                path.unlink()
+        # A file that lands while the feeder runs counts at the next chunk.
+        self.assertEqual(newest(), "text of r2")
+        self.revoke("b", node="two")
+        ours = texts.ours("sn1", {self.PAGE})[self.PAGE]
+        self.assertEqual(ours, ("tesseract/5.5.0 psm=3 profile=eng", "tesseract", "text of r1",
+                                f"{self.PAGE}.boinc-1.{self.stamp(0)}.xml"))
+        self.assertEqual(Path(texts.ours_alto(ours[3])).read_text(), "r1")
+        self.assertIsNone(texts.ours_alto("none.xml"))
+        self.revoke("c", hosts=[7])
+        self.assertIsNone(newest())
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
+    def test_an_alto_is_the_readings_own_not_another_by_the_same_node(self):
+        texts = self.ours_store([("r1", "one", {}), ("r2", "one", {}), ("r3", "one", {"text": ""})])
+        alto = self.root / "curated/ocr-local/alto"
+
+        def sent():
+            *_, text, name = texts.ours("sn1", {self.PAGE})[self.PAGE]
+            path = name and texts.ours_alto(name)
+            return text, path and Path(path).read_text()
+
+        self.assertEqual(sent(), ("text of r2", "r2"))
+        (alto / f"{self.PAGE}.one.{self.stamp(1)}.xml").unlink()
+        self.assertEqual(sent(), ("text of r2", None))
+        self.revoke(run="r2")
+        self.assertEqual(sent(), ("text of r1", "r1"))
+
+    def test_a_row_that_does_not_say_its_part_has_no_alto(self):
+        row = {"doc_id": self.PAGE, "node": "n.1", "source_part": "pages/sn1_1900-01-01_ed-1.n.1.20261201T000000000001Z.parquet"}
+        self.assertEqual(feed.alto_name(row), f"{self.PAGE}.n.1.20261201T000000000001Z.xml")
+        for part in (None, "", "pages/x.parquet", "pages/sn1_1900-01-01_ed-1.two.20261201T000000Z.parquet",
+                     "pages/sn1_1900-01-01_ed-1.n.1.later.parquet"):
+            with self.subTest(part=part):
+                self.assertIsNone(feed.alto_name({**row, "source_part": part}))
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
+    def test_a_page_goes_out_with_the_alto_of_the_reading_it_carries(self):
+        texts = self.ours_store([("r1", "one", {}), ("r2", "two", {})])
+        self.revoke(node="two")
+        p = {"doc_id": self.PAGE, "scan": "x.jpg"}
+        with mock.patch.object(feed, "fetch_scan", return_value=b""), \
+                mock.patch.object(feed, "page_jpeg", return_value=(b"jpg", (10, 10))):
+            ours = texts.ours("sn1", {self.PAGE})[self.PAGE]
+            *_, sent, alto = feed.prepare_page("http://scan", texts, p, "loc", None, ours)
+            self.assertEqual(sent["readers"][-1]["text"], "text of r1")
+            self.assertEqual(Path(alto).read_text(), "r1")
+            # With no reading of ours to send, no ALTO goes either.
+            self.assertIsNone(feed.prepare_page("http://scan", texts, p, "loc", None, None)[-1])
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
+    def test_a_bad_revocation_stops_the_run(self):
+        texts = self.ours_store([("r1", "one", {})])
+        pages = {"doc_ids": [self.PAGE]}
+        for fields in [
+            {}, {"node": " "}, {"node": 3}, {"nodes": ["one"]}, {"reason": "", "node": "one"},
+            {"reference": None, "node": "one"}, pages, {**pages, "at": "2026-12-28T00:00:00Z"},
+            {"doc_ids": [], "at": "2026-12-28T00:00:00Z", "source": "s"},
+            {"doc_ids": [" x"], "at": "2026-12-28T00:00:00Z", "source": "s"},
+            {"doc_hashes": ["ABC"], "at": "2026-12-28T00:00:00Z", "source": "s"},
+            {"hosts": []}, {"hosts": ["7"]}, {"hosts": [2**64]}, {"column_cut_reread": "ab"}, {"from": "2026-12-28T00:00:00"},
+            {"from": "2026-12-28T00:00:00.0000001Z"},
+            {"from": "2026-12-28T00:00Z"}, {"from": "2026-12-28"}, {"from": "20261228T000000Z"},
+            {"from": "2026-12-28T00:00:00+24:00"}, {"from": "2026-12-28T00:00:00+01:60"},
+            {"from": "2026-12-28T00:00:00+01:00:30"}, {"from": "2026-12-28T00:00:00,5Z"},
+            {"from": "soon"}, {"from": "2026-12-28T00:00:00Z", "to": "2026-12-27T00:00:00Z"},
+        ]:
+            with self.subTest(fields=fields):
+                self.revoke(**fields)
+                with self.assertRaisesRegex(feed.BadRevocation, "revoked/a.json"):
+                    texts.ours("sn1", {self.PAGE})
+        for text in ("{", '{"reason": "bad", "reference": "#1", "node": "one", "node": "two"}'):
+            with self.subTest(text=text):
+                (self.root / "curated/ocr-local/revoked/a.json").write_text(text)
+                with self.assertRaises(feed.BadRevocation):
+                    texts.ours("sn1", {self.PAGE})
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required")
+    def test_parallel_readers_load_a_revocation_once(self):
+        texts = self.ours_store([("r1", "one", {})])
+        self.revoke(node="other")
+        readers = 4
+        loads, real = [], feed.Revocation
+
+        def slow(fields):
+            loads.append(fields)
+            threading.Event().wait(0.05)  # long enough for the other readers to arrive
+            return real(fields)
+
+        slow.fields = real.fields
+        with mock.patch.object(feed, "Revocation", slow), ThreadPoolExecutor(readers) as pool:
+            got = list(pool.map(lambda _: texts.ours("sn1", {self.PAGE}), range(readers)))
+        self.assertEqual(len(loads), 1)
+        self.assertTrue(all(self.PAGE in g for g in got))
 
     def test_a_fresh_state_is_not_overdue(self):
         state = self.root / "state"

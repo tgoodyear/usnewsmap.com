@@ -210,7 +210,7 @@ pub async fn pull_with(
     scans: impl Into<Scans>,
 ) -> anyhow::Result<Pulled> {
     dir(root, id)?;
-    let _lock = Lock::take(root)?;
+    let _lock = Lock::take_for_submit(root).await?;
     pull_locked(store, root, id, &scans.into()).await
 }
 
@@ -240,7 +240,7 @@ pub async fn pull_many(
         ensure!(seen.insert(id), "job {id} is listed twice");
     }
     let scans = scans.into();
-    let _lock = Lock::take(root)?;
+    let _lock = Lock::take_for_submit(root).await?;
     let gate = Arc::new(tokio::sync::Semaphore::new(parallel));
     let mut tasks = tokio::task::JoinSet::new();
     for (at, id) in ids.iter().enumerate() {
@@ -421,7 +421,8 @@ pub enum Spooled {
 /// Server side: writes job `id`'s spool files from `spool` to `spool/<id>/`, the canonical
 /// result's host id (when known) to `spool/<id>/host_id`, and `trust` (when given) to
 /// `gold/trust.json`. The trust list goes first: the collector takes any job whose spool files
-/// are there, so a job whose trust list could not be sent must leave none. With the server's
+/// are there, so a job whose trust list could not be sent must leave none. The caller sends it
+/// again with [`put_trust`] after its last job, for a hold recorded meanwhile. With the server's
 /// hand-off `root`, a page submitted in an OCR bundle (#1059) gets its own share of the bundle's result, under the names a single-page unit's
 /// would have; or, if it failed in the bundle, it is requeued.
 pub async fn put_spool(
@@ -557,7 +558,7 @@ const TRUST_UPLOAD_WAIT: Duration = Duration::from_secs(120);
 /// opened for reading, so a list that is mounted read-only works too. It is the uploads' own,
 /// not the `.lock` file of the list's writers: they replace the list whole, and give up at
 /// once when theirs is held.
-async fn put_trust(store: &dyn ObjectStore, path: Option<&Path>) -> anyhow::Result<()> {
+pub async fn put_trust(store: &dyn ObjectStore, path: Option<&Path>) -> anyhow::Result<()> {
     let Some(path) = path else { return Ok(()) };
     let lock_path = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -702,5 +703,80 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p.ends_with("record.json")));
+    }
+
+    /// A pull that meets another process at work waits for it, and then looks for its job.
+    /// The export step in handoff-job.sh reads a Penn State page's job with this call. Once
+    /// `archive_history.py --include-penn-state` has moved the record out, `accepted/` without
+    /// `record.json` is how it knows the page was read (#1592).
+    #[tokio::test]
+    async fn get_shows_an_archived_job_by_its_accepted_result_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let store = usnm_store::open(root.to_str().unwrap()).unwrap();
+        let from = dir.path().join("job");
+        for name in [
+            "record.json",
+            "page",
+            "accepted/text.txt",
+            "accepted/result.json",
+        ] {
+            let path = from.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let prefix = "dispatch/jobs/a";
+        put(store.as_ref(), &from, prefix).await.unwrap();
+        let before = dir.path().join("before");
+        assert_eq!(get(store.as_ref(), prefix, &before).await.unwrap(), 4);
+        assert!(before.join("record.json").is_file());
+        for name in ["record.json", "page"] {
+            std::fs::remove_file(root.join(prefix).join(name)).unwrap();
+        }
+        let after = dir.path().join("after");
+        assert_eq!(get(store.as_ref(), prefix, &after).await.unwrap(), 2);
+        assert!(after.join("accepted/result.json").is_file());
+        assert!(!after.join("record.json").exists());
+        // A job that was never exported leaves nothing.
+        let never = dir.path().join("never");
+        let n = get(store.as_ref(), "dispatch/jobs/b", &never)
+            .await
+            .unwrap();
+        assert_eq!((n, never.exists()), (0, false));
+    }
+
+    #[tokio::test]
+    async fn a_pull_waits_for_the_state_directory() {
+        let id = "a".repeat(64);
+        let empty = || Puts {
+            fails: "",
+            done: Mutex::default(),
+        };
+        for many in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let owner = Lock::take(dir.path()).unwrap();
+            let other = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(owner);
+            });
+            let error = if many {
+                pull_many(
+                    Arc::new(empty()),
+                    dir.path(),
+                    std::slice::from_ref(&id),
+                    Scans::default(),
+                    1,
+                )
+                .await
+                .unwrap_err()
+            } else {
+                pull(&empty(), dir.path(), &id).await.unwrap_err()
+            };
+            other.join().unwrap();
+            assert!(
+                !format!("{error:#}").contains("owns this state"),
+                "{error:#}"
+            );
+        }
     }
 }

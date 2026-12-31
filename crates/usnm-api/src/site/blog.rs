@@ -1,7 +1,8 @@
 //! The blog's pages: `/blog`, and `/blog/<slug>` for each post in
 //! `web/src/blog/posts.json`, the list the web app renders from
 //! (`web/src/blog/posts.ts`). A post's text is in the app; here are only its
-//! path, title and description, for the status code and the page's head.
+//! path, title, description and link preview image, for the status code and the
+//! page's head.
 
 use std::sync::LazyLock;
 
@@ -12,15 +13,31 @@ const POSTS_JSON: &str = include_str!("../../../../web/src/blog/posts.json");
 /// One entry of the posts file. Unknown fields are an error, so this
 /// module's tests fail on an entry the web app's `Post` wouldn't have.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Post {
     /// The day it was published, `YYYY-MM-DD`. The web app shows it; here only
     /// the tests read it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) date: String,
     pub(super) description: String,
+    /// The heading on the page, where it is longer than `title`. Only the web
+    /// app shows it; the page's head has `title`.
+    #[serde(default)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) headline: Option<String>,
+    /// Describes the post's own link preview image, where it has one
+    /// (`image_path`). A post without it has the site's.
+    #[serde(default)]
+    pub(super) image_alt: Option<String>,
     pub(super) slug: String,
     pub(super) title: String,
+}
+
+impl Post {
+    /// The path of the image `image_alt` describes, a file in `web/public`.
+    pub(super) fn image_path(&self) -> String {
+        format!("/blog-images/{}.png", self.slug)
+    }
 }
 
 #[derive(Deserialize)]
@@ -90,6 +107,23 @@ mod tests {
                 "{}",
                 post.title
             );
+            if let Some(headline) = &post.headline {
+                assert!(
+                    headline.chars().count() > post.title.chars().count(),
+                    "{headline}"
+                );
+            }
+            // The preview image is there, at the size `index.html` states.
+            let image = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../web/public")
+                .join(&post.image_path()[1..]);
+            assert_eq!(post.image_alt.is_some(), image.exists(), "{}", post.slug);
+            if let Some(alt) = &post.image_alt {
+                assert!(!alt.trim().is_empty(), "{}", post.slug);
+                let png = std::fs::read(&image).unwrap();
+                assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "{}", post.slug);
+                assert_eq!(&png[16..24], [0, 0, 4, 176, 0, 0, 2, 118], "{}", post.slug);
+            }
             assert!(
                 (110..=160).contains(&post.description.chars().count()),
                 "{}",

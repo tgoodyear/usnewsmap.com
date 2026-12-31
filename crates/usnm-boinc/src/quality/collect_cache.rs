@@ -15,7 +15,7 @@ use std::{
 };
 use usnm_ocr_contract::{quality::Job, qwen};
 
-const FORMAT: &[u8] = b"quality-row-part-v4";
+const FORMAT: &[u8] = b"quality-row-part-v5";
 /// The digest index in the digest directory, and the format it is written in.
 const DIGESTS_FILE: &str = "index-v2.json";
 const DIGESTS_FORMAT: &str = "quality-input-digests-v2";

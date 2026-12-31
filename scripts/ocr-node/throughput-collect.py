@@ -96,7 +96,7 @@ KNOWN_FAILURES = ("batch journal inventory failed", "claimed a page already in t
 MAX_REASON = 46
 SHIP_LINE = re.compile(r"quality-ship: (c[0-9]{5}): (.*)")
 ENV_LINE = re.compile(r"([A-Z_]+)=([0-9]+)")
-# Aggregates only. The session is read-only, each statement is cut off after five seconds, and
+# Aggregates only. The session is read-only, each statement is cut off after 20 seconds, and
 # the row limit holds even if the grouping were wrong. Scans ind_res_st, some 30,000 rows while
 # db_purge keeps 30 days.
 PHP = r"""
@@ -115,11 +115,11 @@ $apps = [];
 $found = $db->do_query("SELECT id, name FROM app WHERE name IN ('usnm_ocr','usnm_quality','usnm_qwen')");
 while ($row = $found->fetch_row()) $apps[(int)$row[0]] = $row[1];
 $ids = implode(',', array_keys($apps));
-$results = $read("SELECT /*+ MAX_EXECUTION_TIME(5000) */ appid, FLOOR(received_time/3600)*3600,
+$results = $read("SELECT /*+ MAX_EXECUTION_TIME(20000) */ appid, FLOOR(received_time/3600)*3600,
     outcome = 1, validate_state, COUNT(*), SUM(name LIKE 'usnm\\_ocrb\\_%')
   FROM result WHERE server_state = 5 AND received_time >= $from AND appid IN ($ids)
   GROUP BY 1, 2, 3, 4 LIMIT 20000");
-$units = $read("SELECT /*+ MAX_EXECUTION_TIME(5000) */ c.appid, FLOOR(c.received_time/3600)*3600,
+$units = $read("SELECT /*+ MAX_EXECUTION_TIME(20000) */ c.appid, FLOOR(c.received_time/3600)*3600,
     COUNT(DISTINCT c.id), ROUND(SUM(r.elapsed_time))
   FROM result c JOIN workunit w ON w.id = c.workunitid AND w.canonical_resultid = c.id
   JOIN result r ON r.workunitid = c.workunitid AND r.received_time > 0
@@ -207,6 +207,18 @@ class Window:
                        for name, values in sorted(self.series.items())},
             "limits": limits,
         }
+
+
+def failure(error):
+    """The first line a failed command wrote, for the journal. Not the trace under it, which can
+    hold a call's arguments."""
+    said = error.stderr or ""
+    if isinstance(said, bytes):  # a time-out keeps what was read so far undecoded
+        said = said.decode(errors="replace")
+    lines = said.strip().splitlines()
+    how = (f"ran past {error.timeout} s" if isinstance(error, subprocess.TimeoutExpired)
+           else f"ended with status {error.returncode}")
+    return f"{error.cmd[0]} {how}: {lines[0][:300] if lines else 'no message'}"
 
 
 def run(command, stdin=None):
@@ -667,4 +679,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        sys.exit(failure(error))

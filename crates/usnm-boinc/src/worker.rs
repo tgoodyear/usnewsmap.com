@@ -84,13 +84,11 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     )?;
     atomic(&work.join("fraction_done"), b"1.0\n")?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for name in ["text.txt", "layout.xml", "result.json", "fraction_done"] {
-            let path = work.join(name);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-                .with_context(|| format!("chmod 644 on {}", path.display()))?;
-        }
+    for name in ["text.txt", "layout.xml", "result.json", "fraction_done"] {
+        let path = work.join(name);
+        std::fs::File::open(&path)
+            .and_then(|f| crate::slot_readable(&f))
+            .with_context(|| format!("make {} readable by the BOINC client", path.display()))?;
     }
     Ok(())
 }
@@ -133,6 +131,7 @@ async fn tesseract_at(
         dpi: spec.dpi.into(),
         threads: 1,
         timeout: read_timeout(spec.timeout_secs),
+        wall_limit: read_wall_limit(),
     })
     .await?
     .with_column_cut(spec.column_cut))
@@ -155,15 +154,29 @@ pub(crate) const CPU_DEADLINE_ENV: &str = "USNM_TESSERACT_CPU_SECS";
 /// A native task's reads by the clock: long enough for any suspension BOINC allows a task.
 const NATIVE_WALL_TIMEOUT: Duration = Duration::from_secs(30 * 24 * 3600);
 
-/// The clock's deadline on one page. Under the native worker the engine has a CPU limit
-/// instead, which doesn't run while BOINC has the task suspended; this clock would. A gold unit
-/// keeps its deadline: it starts again after a suspension, and its validator bounds crop times.
+/// The container worker's outer limit on one page by the clock, suspensions included: a unit's
+/// BOINC deadline (`delay_bound`), after which its result is late anyway.
+const CONTAINER_WALL_LIMIT: Duration = Duration::from_secs(72 * 3600);
+
+/// The limit on one page. In the container it is the time the worker runs: BOINC pauses the whole
+/// container, and [`read_wall_limit`] bounds the page by the clock. Under the native worker the
+/// engine has a CPU limit instead, which doesn't run during a suspension either. A gold unit
+/// keeps its limit by the clock: it starts again after a suspension, and its validator bounds
+/// crop times.
 fn read_timeout(secs: u32) -> Duration {
     if std::env::var_os(CPU_DEADLINE_ENV).is_some() {
         NATIVE_WALL_TIMEOUT
     } else {
         Duration::from_secs(secs.into())
     }
+}
+
+/// The limit on one page by the clock, for the container worker. The native worker isn't paused
+/// with its engine in one container, and its limit by the clock is `NATIVE_WALL_TIMEOUT`.
+fn read_wall_limit() -> Option<Duration> {
+    std::env::var_os(CPU_DEADLINE_ENV)
+        .is_none()
+        .then_some(CONTAINER_WALL_LIMIT)
 }
 
 /// The installed engine is the job's version and routes its language to its profile: a line

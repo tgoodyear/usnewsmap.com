@@ -1,7 +1,9 @@
 //! CPU NDLOCR-Lite behind `usnm-ocr-engine/1`. The unmodified upstream CLI
 //! loads the models per page, just as `ocr/ja-ocr/jaocr.py` does.
 mod alto;
+mod page_time;
 pub use alto::{ndlocr_to_alto, Geometry};
+pub use page_time::PageTime;
 
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -19,6 +21,8 @@ use usnm_ocr_contract::engine::{
 pub const COMMIT: &str = "636d1cfeb1331f89f4048f416e49e23a09a714b5";
 pub const MODELS_LOCK: &str = include_str!("../../../../ocr/engines/ndlocr-lite/models.lock");
 pub const PROFILE: &str = "default";
+/// The start of the name of each scratch directory. A killed worker leaves its own behind.
+pub const SCRATCH_PREFIX: &str = "ndlocr-";
 
 /// Aggregate identity of the model files (not the lock's comments or URLs).
 pub fn models_digest() -> String {
@@ -159,10 +163,10 @@ fn read_bounded(path: &Path, max: u64) -> anyhow::Result<Vec<u8>> {
 }
 
 impl Ndlocr {
-    /// Runs one image with a deadline; kills/reaps its entire process group.
+    /// Runs one image within `time`; kills/reaps its entire process group when that is up.
     /// Scratch is always under the caller's writable job directory, not /in.
-    pub fn ocr(&self, image: &Path, deadline: Instant) -> Result<Output, ReadError> {
-        self.run(image, deadline).map_err(|e| {
+    pub fn ocr(&self, image: &Path, time: &mut PageTime) -> Result<Output, ReadError> {
+        self.run(image, time).map_err(|e| {
             e.downcast_ref::<ReadError>()
                 .cloned()
                 .unwrap_or_else(|| ReadError::Failed {
@@ -172,11 +176,11 @@ impl Ndlocr {
                 })
         })
     }
-    fn run(&self, image: &Path, deadline: Instant) -> anyhow::Result<Output> {
-        ensure!(Instant::now() < deadline, ReadError::Timeout);
+    fn run(&self, image: &Path, time: &mut PageTime) -> anyhow::Result<Output> {
+        ensure!(!time.is_up(), ReadError::Timeout);
         let scratch = self.scratch.canonicalize()?;
         let dir = tempfile::Builder::new()
-            .prefix("ndlocr-")
+            .prefix(SCRATCH_PREFIX)
             .tempdir_in(scratch)?;
         let image = image.canonicalize()?;
         // BOINC's logical filename is extensionless; upstream filters by suffix.
@@ -197,7 +201,8 @@ impl Ndlocr {
             .into());
         };
         let source = dir.path().join(format!("page.{ext}"));
-        std::fs::copy(image, &source)?;
+        // Not `fs::copy`: it also sets the mode, which a Windows folder under WSL refuses.
+        std::io::copy(&mut File::open(image)?, &mut File::create_new(&source)?)?;
         let output = dir.path().join("output");
         std::fs::create_dir(&output)?;
         let log = OpenOptions::new()
@@ -220,9 +225,9 @@ impl Ndlocr {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        ensure!(Instant::now() < deadline, ReadError::Timeout);
+        ensure!(!time.is_up(), ReadError::Timeout);
         let mut child = cmd.spawn().context("starting NDLOCR-Lite")?;
-        let status = wait_for_exit(&mut child, deadline)?;
+        let status = wait_for_exit(&mut child, time)?;
         if !status.success() {
             // A bounded tail, never page text, is enough to diagnose a broken image.
             use std::io::{Seek, SeekFrom};
@@ -253,14 +258,14 @@ impl Ndlocr {
                     .context("NDLOCR-Lite produced no text")?,
             )?),
         };
-        ensure!(Instant::now() < deadline, ReadError::Timeout);
+        ensure!(!time.is_up(), ReadError::Timeout);
         Ok(result)
     }
 }
 
 fn wait_for_exit(
     child: &mut std::process::Child,
-    deadline: Instant,
+    time: &mut PageTime,
 ) -> anyhow::Result<std::process::ExitStatus> {
     let stop = |child: &mut std::process::Child| {
         #[cfg(unix)]
@@ -272,15 +277,13 @@ fn wait_for_exit(
     };
     loop {
         let status = child.try_wait();
-        if Instant::now() >= deadline {
+        if time.is_up() {
             stop(child);
             return Err(ReadError::Timeout.into());
         }
         match status {
             Ok(Some(s)) => return Ok(s),
-            Ok(None) => std::thread::sleep(
-                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
-            ),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => {
                 stop(child);
                 return Err(e.into());
@@ -309,7 +312,8 @@ impl Reader for ContractReader {
             python: self.python.clone(),
             scratch: self.root.map(&req.out),
         };
-        let result = engine.ocr(image, deadline)?;
+        let mut time = PageTime::until(deadline);
+        let result = engine.ocr(image, &mut time)?;
         let alto = ndlocr_to_alto(
             &result.xml,
             Geometry {
@@ -326,7 +330,7 @@ impl Reader for ContractReader {
             message: e.to_string(),
             restart: false,
         })?;
-        if Instant::now() >= deadline {
+        if time.is_up() {
             return Err(ReadError::Timeout);
         }
         Ok(Reading::Alto {
@@ -349,7 +353,7 @@ mod tests {
     #[test]
     fn completed_child_observed_after_deadline_is_timeout() {
         use std::os::unix::process::CommandExt;
-        let deadline = std::time::Instant::now();
+        let mut time = super::PageTime::until(std::time::Instant::now());
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "exit 0"])
             .process_group(0)
@@ -357,7 +361,7 @@ mod tests {
             .unwrap();
         // A completed status is available before the next poll, but late.
         assert!(child.wait().unwrap().success());
-        let error = super::wait_for_exit(&mut child, deadline).unwrap_err();
+        let error = super::wait_for_exit(&mut child, &mut time).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<crate::ReadError>(),
             Some(crate::ReadError::Timeout)

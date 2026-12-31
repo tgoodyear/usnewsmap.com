@@ -210,7 +210,7 @@ else
     *) die "unsupported --platform" ;;
   esac
   case "$PLAN_CLASS:$PLATFORM" in
-    :* | mt:* | apple_gpu_8b:arm64-apple-darwin | nvidia_cuda_8b:x86_64-pc-linux-gnu | nvidia_cuda_8b:aarch64-unknown-linux-gnu | nvidia_cuda_8b:windows_x86_64 | nvidia_cuda_2b:x86_64-pc-linux-gnu | nvidia_cuda_2b:aarch64-unknown-linux-gnu | nvidia_cuda_2b:windows_x86_64 | intel_vulkan_8b:x86_64-pc-linux-gnu | intel_vulkan_8b:windows_x86_64 | nvidia_vulkan_8b:x86_64-pc-linux-gnu | nvidia_vulkan_8b:windows_x86_64 | nvidia_vulkan_6gb_8b:x86_64-pc-linux-gnu | nvidia_vulkan_6gb_8b:windows_x86_64 | nvidia_vulkan_2b:x86_64-pc-linux-gnu | amd_vulkan_8b:x86_64-pc-linux-gnu | amd_vulkan_8b:windows_x86_64 | mt_x08:* | apple_gpu_x08:arm64-apple-darwin | nvidia_vulkan_x08:x86_64-pc-linux-gnu | nvidia_vulkan_x08:windows_x86_64 | intel_vulkan_x08:x86_64-pc-linux-gnu | intel_vulkan_x08:windows_x86_64 | amd_vulkan_x08:x86_64-pc-linux-gnu | amd_vulkan_x08:windows_x86_64) ;;
+    :* | mt:* | apple_gpu_8b:arm64-apple-darwin | nvidia_cuda_8b:x86_64-pc-linux-gnu | nvidia_cuda_8b:aarch64-unknown-linux-gnu | nvidia_cuda_8b:windows_x86_64 | nvidia_cuda_2b:x86_64-pc-linux-gnu | nvidia_cuda_2b:aarch64-unknown-linux-gnu | nvidia_cuda_2b:windows_x86_64 | intel_vulkan_8b:x86_64-pc-linux-gnu | intel_vulkan_8b:windows_x86_64 | nvidia_vulkan_8b:x86_64-pc-linux-gnu | nvidia_vulkan_8b:windows_x86_64 | nvidia_vulkan_6gb_8b:x86_64-pc-linux-gnu | nvidia_vulkan_6gb_8b:windows_x86_64 | nvidia_vulkan_2b:x86_64-pc-linux-gnu | amd_vulkan_8b:x86_64-pc-linux-gnu | amd_vulkan_8b:windows_x86_64 | mt_x08:x86_64-pc-linux-gnu | mt_x08:windows_x86_64 | mt_x08:arm64-apple-darwin | mt_x08:x86_64-apple-darwin | apple_gpu_x08:arm64-apple-darwin | nvidia_vulkan_x08:x86_64-pc-linux-gnu | nvidia_vulkan_x08:windows_x86_64 | intel_vulkan_x08:x86_64-pc-linux-gnu | intel_vulkan_x08:windows_x86_64 | amd_vulkan_x08:x86_64-pc-linux-gnu | amd_vulkan_x08:windows_x86_64) ;;
     *) die "native --plan-class $PLAN_CLASS is not supported on $PLATFORM" ;;
   esac
   for spec in "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}"; do
@@ -291,25 +291,26 @@ case "$KIND:$APP" in
   container:usnm_ocr | container:usnm_gold)
     $HOLD || $OUTRANK_PINNED || die "$APP $VERSION outranks the older $APP versions of $PLATFORM: units pinned to them stop being sent (#1687). Give --hold to publish it deprecated and release it with the plan rotation (docs/boinc/apps/app-release.md, \"Held versions\"), or --outrank-pinned to publish it live" ;;
   # Native Qwen may go out held (#1672): a class with general admission sends a new version at once.
-  native:usnm_qwen) ! $OUTRANK_PINNED || die "--outrank-pinned is for usnm_ocr and usnm_gold container versions" ;;
-  *) if $HOLD || $OUTRANK_PINNED; then die "--hold is for usnm_ocr and usnm_gold container versions and native usnm_qwen versions; --outrank-pinned only for the former"; fi ;;
+  # Native OCR may too, for the platform test (docs/boinc/apps/version-checkout.md).
+  native:usnm_qwen | native:usnm_ocr_native) ! $OUTRANK_PINNED || die "--outrank-pinned is for usnm_ocr and usnm_gold container versions" ;;
+  *) if $HOLD || $OUTRANK_PINNED; then die "--hold is for usnm_ocr and usnm_gold container versions and native usnm_qwen and usnm_ocr_native versions; --outrank-pinned only for the former"; fi ;;
 esac
 if [ -n "$ONPREM_MANIFEST$ARTIFACT_RECEIPT" ]; then
   [ "$SERVER_MODE" = onprem ] && $PREPARE_ONLY && [ -f "$ONPREM_MANIFEST" ] && [ -n "$ARTIFACT_RECEIPT" ] ||
     die "--onprem-manifest and --artifact-receipt require on-prem --prepare-only"
   git ls-files --error-unmatch "$ONPREM_MANIFEST" >/dev/null || die "on-prem manifest must be tracked and reviewed"
-  SERVER_IMAGE=$(python3 - "$ONPREM_MANIFEST" "$ENV_NAME" "$ONPREM_HOST" "$ONPREM_CT" "$APP" "$VERSION" "$PLATFORM" "$PLAN_CLASS" "$KIND" "$WORKER_IMAGE" "$BINARY" "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}" <<'PY'
+  SERVER_IMAGE=$(python3 - "$ONPREM_MANIFEST" "$ENV_NAME" "$APP" "$VERSION" "$PLATFORM" "$PLAN_CLASS" "$KIND" "$WORKER_IMAGE" "$BINARY" "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}" <<'PY'
 import hashlib, json, pathlib, sys
 sys.path.insert(0, "boinc/scripts")
 from onprem_artifacts import validate
 value = validate(json.load(open(sys.argv[1])))
-env, host, ct, app, version, platform, plan, kind, worker, binary = sys.argv[2:12]
-assert (value["env"], value["host"], value["ct"]) == (env, host, ct)
+env, app, version, platform, plan, kind, worker, binary = sys.argv[2:10]
+assert value["env"] == env
 assert value["release"] == dict(app=app, version=version, platform=platform, plan_class=plan, kind=kind)
 assert kind == "native" or value["images"]["worker"] == worker
 assert kind != "native" or hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest() == value["worker"]["sha256"]
 if kind == "native":
-    extras = dict(spec.split("=", 1) for spec in sys.argv[12:])
+    extras = dict(spec.split("=", 1) for spec in sys.argv[10:])
     assert set(extras) == set(value["worker"]["extra_files"])
     for logical, path in extras.items():
         assert hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() == value["worker"]["extra_files"][logical]["sha256"]

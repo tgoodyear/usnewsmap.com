@@ -47,7 +47,8 @@ class IngestEnv(unittest.TestCase):
         shutil.copy(os.path.join(ROOT, "infra", "env", "schema.json"), env_dir)
         with open(os.path.join(env_dir, ENV + ".json"), "w") as f:
             # The canonical format env_settings.py checks: sorted keys, two-space indents.
-            f.write(json.dumps({"USNM_OCR_BULK_WINDOW": "1000", "USNM_OCR_SEED_PLAN": "plan-1"},
+            f.write(json.dumps({"USNM_OCR_BULK_VISIBLE_TARGET": "50000",
+                                "USNM_OCR_BULK_WINDOW": "1000", "USNM_OCR_SEED_PLAN": "plan-1"},
                                indent=2, sort_keys=True) + "\n")
         self.env = {"PATH": bin_dir + os.pathsep + os.environ["PATH"], "HOME": self.tmp,
                     "TMPDIR": self.tmp, "USNM_SETTINGS_HOME": os.path.dirname(self.settings),
@@ -102,6 +103,7 @@ class IngestEnv(unittest.TestCase):
         self.assertEqual(got["USNM_OCR_REQUESTS_URL"], "https://lakeexample.blob.core.windows.net/ocr-requests")
         self.assertEqual(got["USNM_OCR_SEED_PLAN"], "plan-1")
         self.assertEqual(got["USNM_OCR_BULK_WINDOW"], "1000")
+        self.assertEqual(got["USNM_OCR_BULK_VISIBLE_TARGET"], "50000")
 
     def test_local_form_reads_no_exchange_output(self):
         self.stack(STACK)
@@ -111,6 +113,11 @@ class IngestEnv(unittest.TestCase):
         self.assertEqual(got["USNM_OCR_SEED_PLAN"], "plan-1")
         for value in got.values():
             self.assertNotIn("exchangeexample", value)
+
+    def test_the_page_table_is_written_only_when_asked_for(self):
+        self.assertNotIn("USNM_PAGE_TABLE_WRITE", self.written(*LOCAL))
+        self.assertEqual(self.written(*LOCAL, "--page-table")["USNM_PAGE_TABLE_WRITE"], "1")
+        self.assertIn("--page-table", self.refused("--page-table"))
 
     def test_reference_directory_in_either_form(self):
         self.assertEqual(self.written("--reference", "/srv/lake/reference")["USNM_REFERENCE_URL"],

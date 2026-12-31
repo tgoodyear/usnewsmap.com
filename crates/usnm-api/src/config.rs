@@ -173,12 +173,15 @@ pub struct Config {
     pub alto_url: Option<String>,
     /// The LoC ALTO packs (`USNM_LOC_ALTO_DIR`, #1907): the directory
     /// `usnm-ocr-worker loc-alto-pack` wrote (its `--out`), on a local or
-    /// mounted filesystem, holding `packs/` and `index/`. Each index version
-    /// is served with the label named after it, `index/<index_version>.idx`,
-    /// and with no LoC ALTO when there is no such label. Unset, `source=loc`
-    /// answers 422 and a page whose text in the release is LoC's is a 404,
-    /// as before the packs.
+    /// mounted filesystem, holding `packs/`. Served only with
+    /// `page_text_db`, which says where in them each page is. Without the
+    /// two, `source=loc` answers 422 and a page whose text in the release is
+    /// LoC's is a 404, as before the packs.
     pub loc_alto_dir: Option<PathBuf>,
+    /// The database of the pages in the packs (`USNM_PAGE_TEXT_DB`, #1907):
+    /// a `postgres://` location for a role that may read it
+    /// ([`usnm_store::page_text::PgPageTable`]).
+    pub page_text_db: Option<String>,
     /// How often the Quickwit searcher's cache, thread pool and runtime
     /// metrics are read and reported (`crate::searcher_metrics`); zero turns
     /// it off. Quickwit backend only.
@@ -356,6 +359,7 @@ impl Config {
             word_feedback_url: var("USNM_WORD_FEEDBACK_URL"),
             alto_url: var("USNM_ALTO_URL"),
             loc_alto_dir: var("USNM_LOC_ALTO_DIR").map(PathBuf::from),
+            page_text_db: var("USNM_PAGE_TEXT_DB"),
             searcher_metrics_interval: Duration::from_secs(num("USNM_SEARCHER_METRICS_SECS", 60)?),
             american_stories_search: flag("USNM_AMERICAN_STORIES_SEARCH", true)?,
             congress_search: flag("USNM_CONGRESS_SEARCH", true)?,
@@ -434,6 +438,7 @@ mod tests {
         assert!(c.word_feedback_url.is_none());
         assert!(c.alto_url.is_none());
         assert!(c.loc_alto_dir.is_none());
+        assert!(c.page_text_db.is_none());
         assert_eq!(c.compute_cap, Duration::from_secs(120));
         assert_eq!(c.compute_concurrency, 2);
         assert_eq!(c.search_queue, 16);

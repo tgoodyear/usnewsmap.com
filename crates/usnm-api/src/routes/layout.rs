@@ -11,9 +11,9 @@
 //! The ALTO is at `curated/ocr-local/alto/<doc_id>.<node>.<stamp>.xml`
 //! (12 §12.5 Step 8), one create-only blob per import, so a page re-read
 //! has several. One listing by the name stem `<doc_id>.` finds them (a
-//! single request, with no read of the directory), and the newest stamp is
-//! the one served. Everything after the listing is keyed on that blob's
-//! path, which never changes content, so the parsed body is cached by path
+//! single request, with no read of the directory), and the newest stamp that
+//! isn't withdrawn (`crate::revoked`) is the one served. Everything after the
+//! listing is keyed on that blob's path, which never changes content, so the parsed body is cached by path
 //! and the served version (the engine comes from it), and the ETag is the
 //! node, stamp and version.
 
@@ -39,15 +39,15 @@ use usnm_store::ObjectStore;
 
 use super::page_text::SOURCE_HEADER;
 use crate::error::ApiError;
-use crate::loc_alto::LocPage;
+use crate::loc_alto::{LocAlto, LocPage};
 use crate::AppState;
 
 /// The query key the route takes.
 pub(crate) const KEYS: &[&str] = &["fallback"];
 
-/// The largest ALTO file read. A newspaper page's is about 1 to 3 MB; the
-/// ingest's own check allows 32 MiB.
-pub(super) const MAX_ALTO_BYTES: usize = 16 * 1024 * 1024;
+/// The largest ALTO file served. A newspaper page's is about 1 to 3 MB; the
+/// ingest's own check allows 32 MiB, and so does `crate::revoked`.
+pub(crate) const MAX_ALTO_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most words a response holds. A dense page has some 30,000 to 50,000.
 pub(super) const MAX_WORDS: usize = 150_000;
@@ -94,7 +94,7 @@ impl Builds {
         }
     }
 
-    pub(super) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    pub(crate) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
         match tokio::time::timeout(self.wait, self.permits.clone().acquire_owned()).await {
             Ok(Ok(permit)) => Ok(permit),
             _ => Err(ApiError::Busy),
@@ -105,7 +105,7 @@ impl Builds {
 /// `work`'s result, from a task of its own that keeps `permit` until `work`
 /// ends: blocking reads and parses go on after the request that asked for
 /// them has gone, and stay counted while they do.
-pub(super) async fn holding<T: Send + 'static>(
+pub(crate) async fn holding<T: Send + 'static>(
     permit: tokio::sync::OwnedSemaphorePermit,
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -131,7 +131,7 @@ struct LayoutResponse {
     engine: Option<String>,
     /// Whose ALTO the layout is from: `ours`; `merged` for a stored file
     /// that is LoC's page with some lines read again by us (the file
-    /// doesn't say which lines); or `loc` for LoC's, which is given only
+    /// has no mark on those lines); or `loc` for LoC's, which is given only
     /// when `fallback=loc` asked for it and we hold no stored ALTO for the
     /// page.
     source: &'static str,
@@ -223,13 +223,15 @@ fn node_and_stamp<'a>(path: &'a str, doc_id: &str) -> Option<(&'a str, &'a str)>
     (!node.is_empty() && !stamp.is_empty()).then_some((node, stamp))
 }
 
-/// The newest ALTO among `paths`: the greatest stamp (they are UTC times of
-/// one width, so they order as text), then the greatest node.
-fn newest<'a>(paths: &'a [String], doc_id: &str) -> Option<(&'a str, &'a str, &'a str)> {
-    paths
+/// The page's ALTO among `paths`, newest first: the greatest stamp (they are
+/// UTC times of one width, so they order as text), then the greatest node.
+fn newest_first<'a>(paths: &'a [String], doc_id: &str) -> Vec<(&'a str, &'a str, &'a str)> {
+    let mut found: Vec<_> = paths
         .iter()
         .filter_map(|p| node_and_stamp(p, doc_id).map(|(n, s)| (p.as_str(), n, s)))
-        .max_by(|a, b| (a.2.len(), a.2, a.1).cmp(&(b.2.len(), b.2, b.1)))
+        .collect();
+    found.sort_by(|a, b| (b.2.len(), b.2, b.1).cmp(&(a.2.len(), a.2, a.1)));
+    found
 }
 
 /// The ALTO among `paths` that `read` names.
@@ -245,7 +247,7 @@ fn named<'a>(
 }
 
 /// A file read at most `max` bytes: `None` if it isn't there.
-pub(super) async fn read_capped(
+pub(crate) async fn read_capped(
     store: &dyn ObjectStore,
     path: &str,
     max: usize,
@@ -307,20 +309,32 @@ pub(super) struct Stored {
     pub path: String,
     pub node: String,
     pub stamp: String,
+    /// Whether it is the newest of them, withdrawn ones included.
+    pub newest: bool,
 }
 
-/// Finds the stored ALTO `read` names (`usnm_state::ocr_local::read_hash`)
-/// of the page `raw` names, or the newest with no `read`. A malformed id is
-/// a 400; an id of another source, a page without that ALTO and a replica
+/// Which of a page's stored ALTO files is wanted.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Pick {
+    /// The one the release's text came from (`usnm_state::ocr_local::read_hash`).
+    Named(NonZeroU64),
+    /// The newest, for a release that doesn't say which it took.
+    Newest,
+    /// The newest that isn't withdrawn (`crate::revoked`).
+    NewestKept,
+}
+
+/// Finds `pick` among the stored ALTO of the page `raw` names. A malformed id
+/// is a 400; an id of another source, a page without that ALTO and a replica
 /// with no curated store are `not_found`'s 404.
 pub(super) async fn stored(
     state: &AppState,
     raw: &str,
-    read: Option<NonZeroU64>,
+    pick: Pick,
     not_found: impl Fn(&PageId) -> ApiError,
 ) -> Result<Stored, ApiError> {
     let id = page_id(raw)?;
-    match stored_of(state, &id, read).await? {
+    match stored_of(state, &id, pick).await? {
         Some(found) => Ok(found),
         None => Err(not_found(&id)),
     }
@@ -332,14 +346,9 @@ fn page_id(raw: &str) -> Result<PageId, ApiError> {
         .map_err(|e: usnm_core::page_id::PageIdError| ApiError::BadRequest(e.to_string()))
 }
 
-/// The stored ALTO of ours for `id` that `read` names, or the newest with no
-/// `read`: `None` for an id of another source, a page without that ALTO and a
-/// replica with no curated store.
-async fn stored_of(
-    state: &AppState,
-    id: &PageId,
-    read: Option<NonZeroU64>,
-) -> Result<Option<Stored>, ApiError> {
+/// `pick` among our stored ALTO for `id`: `None` for an id of another source,
+/// a page without that ALTO and a replica with no curated store.
+async fn stored_of(state: &AppState, id: &PageId, pick: Pick) -> Result<Option<Stored>, ApiError> {
     // Only LoC pages have stored ALTO under their bare id.
     if id.source() != Source::Loc {
         return Ok(None);
@@ -353,13 +362,30 @@ async fn stored_of(
         .list_stem(&stem)
         .await
         .map_err(|e| ApiError::Backend(e.to_string()))?;
-    let found = match read {
-        Some(read) => named(&paths, &doc_id, read),
-        None => newest(&paths, &doc_id),
+    let found = match pick {
+        Pick::Named(read) => named(&paths, &doc_id, read),
+        Pick::Newest => newest_first(&paths, &doc_id).into_iter().next(),
+        Pick::NewestKept => {
+            let mut kept = None;
+            for (path, node, stamp) in newest_first(&paths, &doc_id) {
+                let gone = state
+                    .revoked
+                    .withdrawn(&store, &state.layouts, &doc_id, path, node, stamp)
+                    .await?;
+                if !gone {
+                    kept = Some((path, node, stamp));
+                    break;
+                }
+            }
+            kept
+        }
     };
     let Some((path, node, stamp)) = found else {
         return Ok(None);
     };
+    let newest = newest_first(&paths, &doc_id)
+        .first()
+        .is_some_and(|(p, ..)| *p == path);
     let (path, node, stamp) = (path.to_owned(), node.to_owned(), stamp.to_owned());
     Ok(Some(Stored {
         id: id.clone(),
@@ -368,6 +394,7 @@ async fn stored_of(
         path,
         node,
         stamp,
+        newest,
     }))
 }
 
@@ -393,16 +420,12 @@ pub async fn layout(
         }
     };
     let id = page_id(&raw)?;
-    let Some(found) = stored_of(&state, &id, None).await? else {
-        // One snapshot for the fallback: the index of LoC's ALTO is the one
-        // its version is served with, and the `ETag` names that version.
-        let snap = state.snapshot.load_full();
-        return match (fallback, snap.loc_alto.get()) {
-            (true, Some(index)) => loc_layout(&state, &snap, &index, id, &request_headers).await,
+    let Some(found) = stored_of(&state, &id, Pick::NewestKept).await? else {
+        return match (fallback, &state.loc_alto) {
+            (true, Some(packs)) => loc_layout(&state, packs, id, &request_headers).await,
             (true, None) => Err(ApiError::NotFound(format!(
                 "no layout for page `{id}`: we hold no stored ALTO of ours for it, and this \
-                 replica holds no copy of LoC's ALTO for the release `{}`",
-                snap.refdata.version()
+                 replica holds no copy of LoC's ALTO"
             ))),
             (false, _) => Err(ApiError::NotFound(format!("no layout for page `{id}`"))),
         };
@@ -502,7 +525,8 @@ const MERGED: &str = "merged";
 const LOC: &str = "loc";
 
 /// A stored file's label: `merged` for a line merge, which is LoC's page
-/// with some lines of ours and doesn't say which, and `ours` otherwise.
+/// with some lines of ours, and `ours` otherwise. The layout doesn't label
+/// lines; `/words` does (`usnm_alto::line_merge_lines`).
 fn stored_label(xml: &[u8]) -> &'static str {
     if usnm_alto::is_line_merge(xml) {
         MERGED
@@ -582,8 +606,7 @@ fn json(body: &Arc<Vec<u8>>) -> Response {
 /// file that can't be read as words are each a 404 that says which.
 async fn loc_layout(
     state: &Arc<AppState>,
-    snap: &crate::Snapshot,
-    index: &Arc<usnm_store::pack::PackIndex>,
+    packs: &LocAlto,
     id: PageId,
     request_headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -596,16 +619,17 @@ async fn loc_layout(
     if id.source() != Source::Loc {
         return Err(none(&id));
     }
-    let Some(page) = LocPage::find(index, id.local()).await? else {
+    let Some(page) = LocPage::find(packs, id.local()).await? else {
         return Err(none(&id));
     };
+    let snap = state.snapshot.load_full();
     let version = snap.refdata.version();
     let etag = format!("\"loc.{}.{version}\"", page.place());
     // The page as well as the place: an entry found by its hash can be
     // another page's, which only the read tells.
     let key = format!("layout|{version}|loc|{id}|{}", page.place());
     let doc = id.to_string();
-    let pack = page.pack();
+    let pack = Some(page.pack().to_owned());
     let render: Render = {
         let doc = doc.clone();
         Box::new(move |xml: &[u8]| build_loc(xml, doc, pack))
@@ -640,7 +664,7 @@ pub(super) enum Fetch {
         path: String,
     },
     /// LoC's, in the packs (#1907).
-    Loc(crate::loc_alto::LocPage),
+    Loc(LocPage),
 }
 
 impl From<Stored> for Fetch {
@@ -947,10 +971,12 @@ mod tests {
             "a_1896-01-02_ed-1_seq-3.node1.20261102T000000Z",
             "a_1896-01-02_ed-1_seq-30.node1.20270101T000000Z",
         ]);
-        let (path, node, stamp) = newest(&ps, "a_1896-01-02_ed-1_seq-3").unwrap();
+        let found = newest_first(&ps, "a_1896-01-02_ed-1_seq-3");
+        assert_eq!(found.len(), 2);
+        let (path, node, stamp) = found[0];
         assert_eq!((node, stamp), ("node1", "20261102T000000Z"));
         assert!(path.ends_with("node1.20261102T000000Z.xml"));
-        assert!(newest(&ps, "a_1896-01-02_ed-1_seq-4").is_none());
+        assert!(newest_first(&ps, "a_1896-01-02_ed-1_seq-4").is_empty());
     }
 
     #[test]

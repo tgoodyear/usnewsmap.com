@@ -214,7 +214,7 @@ class ControllerTests(unittest.TestCase):
             self.assertIn("LOCK_GENERATION=4", by_step[name], name)
             self.assertTrue(by_step[name][:3] == ["ssh", "root@boinc.example", "--"], name)
         self.assertIn("HANDOFF_URL=/handoff-state", by_step["spool-out"])
-        self.assertIn("HANDOFF_SPOOL=/project/results/x/y", by_step["spool-out"])
+        self.assertIn("HANDOFF_SPOOLS=" + "a" * 64 + "=/project/results/x/y", by_step["spool-out"])
         self.assertFalse(any("az" == argv[0] for argv in calls))
 
     def test_spool_out_is_unfenced_without_the_lock(self):

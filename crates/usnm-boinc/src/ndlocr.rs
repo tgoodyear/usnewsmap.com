@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use usnm_core::ids::PageKey;
 use usnm_ocr_adapter::ndlocr::{self, Geometry, COMMIT, PROFILE};
@@ -35,6 +35,8 @@ pub(crate) mod limits {
     pub const RSC_FPOPS_BOUND: &str = "1e14";
     pub const RSC_DISK_BOUND: &str = "1073741824";
     pub const DELAY_BOUND: &str = "259200";
+    /// `DELAY_BOUND` as a number, for the worker: a page unfinished after it is late anyway.
+    pub const DELAY_BOUND_SECS: u64 = 259_200;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +346,7 @@ pub async fn work(dir: &Path) -> anyhow::Result<()> {
             std::fs::remove_file(p)?;
         }
     }
+    remove_scratch(dir)?;
     let scan = read(&dir.join("page"), boinc::MAX_SCAN)?;
     ensure!(
         scan.len() as u64 == job.scan.bytes && sha256(&scan) == job.scan.sha256,
@@ -363,14 +366,18 @@ pub async fn work(dir: &Path) -> anyhow::Result<()> {
                 .any(|p| p.id == job.route.profile && p.languages.iter().any(|l| l == "jpn")),
         "installed engine route differs"
     );
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(job.engine.timeout_secs.into());
+    // The time the page runs: BOINC pauses the whole container, and a page that was only paused
+    // must not fail (#2796).
+    let mut time = ndlocr::PageTime::running(
+        Duration::from_secs(job.engine.timeout_secs.into()),
+        Duration::from_secs(limits::DELAY_BOUND_SECS),
+    );
     let runner = ndlocr::Ndlocr {
         root,
         python: "python3".into(),
         scratch: dir.to_owned(),
     };
-    let output = runner.ocr(&dir.join("page"), deadline)?;
+    let output = runner.ocr(&dir.join("page"), &mut time)?;
     let now = chrono::Utc::now();
     let alto = ndlocr::ndlocr_to_alto(
         &output.xml,
@@ -383,12 +390,12 @@ pub async fn work(dir: &Path) -> anyhow::Result<()> {
         job.page.parse::<PageKey>()?.seq,
         &now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
     )?;
-    ensure!(Instant::now() < deadline, "conversion exceeded deadline");
+    ensure!(!time.is_up(), "conversion exceeded deadline");
     let result = ResultManifest {
         job,
         text_sha256: sha256(output.text.as_bytes()),
         alto_sha256: sha256(&alto),
-        elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        elapsed_ms: time.used().as_millis().try_into().unwrap_or(u64::MAX),
         completed_at: now.to_rfc3339(),
     };
     check_bytes(&result, output.text.as_bytes(), &alto)?;
@@ -400,10 +407,23 @@ pub async fn work(dir: &Path) -> anyhow::Result<()> {
     )?;
     atomic(&dir.join("fraction_done"), b"1.0\n")?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for name in OUTPUTS.into_iter().chain(["fraction_done"]) {
-            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644))?;
+    for name in OUTPUTS.into_iter().chain(["fraction_done"]) {
+        crate::slot_readable(&std::fs::File::open(dir.join(name))?)?;
+    }
+    Ok(())
+}
+
+/// Removes the engine's scratch of an earlier run in this slot. A run whose container was killed,
+/// which is how some computers suspend a task, leaves a copy of the scan each time.
+fn remove_scratch(dir: &Path) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(ndlocr::SCRATCH_PREFIX));
+        if ours && entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
         }
     }
     Ok(())

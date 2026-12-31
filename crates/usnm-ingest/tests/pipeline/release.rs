@@ -307,6 +307,7 @@ async fn a_backend_switch_forces_a_full_release() {
         congress_manual: false,
         partition_decade: false,
         single_text_field: false,
+        long_s_search: false,
         page_language: false,
         split_docs: None,
     };
@@ -354,6 +355,7 @@ async fn a_release_that_loses_the_writer_lock_does_not_publish() {
         congress_manual: false,
         partition_decade: false,
         single_text_field: false,
+        long_s_search: false,
         page_language: false,
         split_docs: None,
     };
@@ -503,6 +505,7 @@ async fn a_failed_release_records_when_it_failed() {
         congress_manual: false,
         partition_decade: false,
         single_text_field: false,
+        long_s_search: false,
         page_language: false,
         split_docs: None,
     };

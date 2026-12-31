@@ -17,6 +17,13 @@
 //! `ocr-sync` imported over the last week (its `imported` outcomes), never below
 //! [`MIN_AUTO_WINDOW`]; `refill_below` 0 is half the window.
 //!
+//! **Visible target.** A page claimed for a job keeps its message, hidden, until its result
+//! comes back, so the message count can be large while nothing is left to claim. With
+//! `visible_target` a run instead tops the queue up to that many messages a claim could take
+//! now, and `window` still limits the pages outstanding. A visible message counts whatever
+//! its language. The queue has to tell visible messages apart (PostgreSQL does); on one
+//! that can't, the run fails.
+//!
 //! **Order.** (batch, lccn) units ranked by summed max(0, damage_rate −
 //! 0.1) over their pages in the languages asked for (ISO 639-3, by default
 //! the Tesseract pilot's [`PILOT_LANGUAGES`]), from Step 6's tables for the
@@ -167,6 +174,9 @@ pub struct Options {
     pub window: u64,
     /// Top up only below this many messages on `ocr-bulk`; 0: half the window.
     pub refill_below: u64,
+    /// Top `ocr-bulk` up to this many messages a claim could take now, in place of the
+    /// `refill_below` check; 0: off.
+    pub visible_target: u64,
     /// One group and a small budget (Step 11).
     pub pilot: bool,
     /// Skip pages whose American Stories text scores under `min_damage`.
@@ -245,6 +255,7 @@ impl Default for Options {
             max_pages: None,
             window: 0,
             refill_below: 0,
+            visible_target: 0,
             pilot: false,
             skip_american_stories: false,
             dry_run: false,
@@ -974,6 +985,9 @@ pub struct SeedReport {
     pub refill_below: u64,
     /// `ocr-bulk`'s approximate message count, hidden ones included.
     pub queue_depth: u64,
+    /// With a visible target: the messages a claim could take now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_visible: Option<u64>,
     /// `queue_depth` less `settled_hidden` and `other_languages`: the depth the refill check
     /// and the window use (#1613, #2438).
     #[serde(default)]
@@ -1652,7 +1666,20 @@ pub(super) async fn seed(
         .saturating_sub(report.settled_hidden)
         .saturating_sub(report.other_languages)
         .saturating_sub(report.withdrawn_queued);
-    report.refill = report.queue_ready < report.refill_below;
+    if opts.visible_target > 0 {
+        report.queue_visible = Some(
+            stores
+                .queue
+                .visible_count(BULK)
+                .await
+                .context("the seeder needs ocr-bulk's visible message count")?
+                .context("this queue can't count visible messages; leave the visible target off")?,
+        );
+    }
+    report.refill = match report.queue_visible {
+        Some(visible) => visible < opts.visible_target,
+        None => report.queue_ready < report.refill_below,
+    };
     if !report.refill && !opts.dry_run {
         tracing::info!(
             plan = opts.plan,
@@ -1663,16 +1690,24 @@ pub(super) async fn seed(
             other_languages = report.other_languages,
             withdrawn_queued = report.withdrawn_queued,
             queue_ready = report.queue_ready,
+            queue_visible = report.queue_visible,
+            visible_target = opts.visible_target,
             refill_below = report.refill_below,
             "ocr-bulk is full enough; nothing seeded"
         );
         return Ok(report);
     }
-    let outstanding = report.in_flight.max(report.queue_ready);
-    let mut free = report
-        .window
-        .saturating_sub(outstanding)
-        .min(MAX_PAGES as u64);
+    let mut free = match report.queue_visible {
+        // The depth counts the hidden messages of claimed pages, which `in_flight` has too.
+        Some(visible) => report
+            .window
+            .saturating_sub(report.in_flight)
+            .min(opts.visible_target.saturating_sub(visible)),
+        None => report
+            .window
+            .saturating_sub(report.in_flight.max(report.queue_ready)),
+    }
+    .min(MAX_PAGES as u64);
     let mut out: Vec<(Queued, OcrMessage)> = Vec::new();
     let attempt = |doc_id: &str| {
         ledger

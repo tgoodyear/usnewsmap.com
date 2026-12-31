@@ -2,7 +2,10 @@
 //! this module's functions. `main.rs` only names the group.
 use anyhow::Context;
 use clap::Subcommand;
+use futures::StreamExt;
 use std::{path::PathBuf, sync::Arc};
+use usnm_ocr_local::page_mirror;
+use usnm_ocr_local::page_table::{Asked, ClaimChange};
 use usnm_state::{
     docs::{DocStore, FileDocs},
     state::State,
@@ -14,6 +17,12 @@ use usnm_state::{
 /// percentile, docs/boinc/server/host-locking-design.md), so the wait leaves room for it. A pull
 /// that gives up took nothing, and the next tick claims again.
 const PULL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long `claim retire-settled` waits for the `ocr-sync` lock. Its hand-off step holds the
+/// hand-off lock alone, so every other step on the BOINC host waits with it. A run that gives up
+/// changed nothing and says `sync_lock_busy` in its summary; the controller waits with no
+/// hand-off lock held and asks again.
+const RETIRE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The summary `claim pull` writes for the controller.
 fn pull_summary(
@@ -163,6 +172,9 @@ pub enum ClaimCommands {
         /// The newer claim's message_sha256, as the dry run prints it: record the retry.
         #[arg(long)]
         confirm_message_sha256: Option<String>,
+        /// The queues' location, only for the page table when `USNM_PAGE_TABLE_WRITE` is on.
+        #[arg(long, env = "QUEUE_URL")]
+        queue_url: Option<String>,
     },
     /// Hand-off job: extend held claims' leases to --lease-hours from now and save each claim
     /// with its new receipt (#2146), so a page a plan still holds doesn't come back to the queue
@@ -174,7 +186,7 @@ pub enum ClaimCommands {
         queue_url: String,
         /// A held claim, as `<doc id>:<message sha256>[:<claimed_at>]`: the sha256 of the message
         /// claimed and, when known, the claim's `claimed_at`, as `claim pull`'s summary gives
-        /// them. A claim file that is another claim is left alone. Repeat for more, up to 100.
+        /// them. A claim file that is another claim is left alone. Repeat for more, up to 500.
         #[arg(
             long = "claim",
             value_name = "DOC_ID:MESSAGE_SHA256[:CLAIMED_AT]",
@@ -257,7 +269,120 @@ pub enum ClaimCommands {
     },
 }
 
+/// The longest a step waits to read again, for the page table, the claims it ended.
+const CLAIM_FILES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How many of them it reads at once.
+const CLAIM_FILE_READS: usize = 16;
+
+/// What a claim command changed, for the page table.
+#[derive(Default)]
+struct Touched {
+    /// The text and `claimed_at` of the messages it claimed.
+    claimed: Vec<(String, String)>,
+    /// The pages whose claims it tried to end; the claim file says how each one ended.
+    ended: Vec<String>,
+    deadline: Option<Asked>,
+}
+
+/// How the page table takes a claim's end. A claim that is still held, ran out or finished
+/// changes no row here: the ledger decides those.
+fn ended_as(ended: Option<&str>) -> Option<ClaimChange> {
+    match ended? {
+        "released" => Some(ClaimChange::Released),
+        "dead_lettered" | "dead_letter_lease_lost" => Some(ClaimChange::DeadLettered),
+        _ => None,
+    }
+}
+
+/// How the claim file of a page says its claim ended.
+async fn ended(
+    handoff: &dyn usnm_store::ObjectStore,
+    doc_id: &str,
+) -> Option<(ClaimChange, Asked)> {
+    match super::load(handoff, doc_id).await {
+        Ok(claim) => {
+            let claim = claim?;
+            let change = ended_as(claim.ended.as_deref())?;
+            Some((change, Asked::claimed(&claim.text, &claim.claimed_at)?))
+        }
+        Err(e) => {
+            eprintln!("page table: the claim for {doc_id} can't be read: {e:#}");
+            None
+        }
+    }
+}
+
+/// The table changes for what a command did, from the claim files it left. Files not read
+/// within `wait` are left out.
+async fn table_changes(
+    handoff: Option<&dyn usnm_store::ObjectStore>,
+    touched: Touched,
+    wait: std::time::Duration,
+) -> Vec<(ClaimChange, Vec<Asked>)> {
+    let claimed = touched
+        .claimed
+        .iter()
+        .filter_map(|(text, at)| Asked::claimed(text, at));
+    let mut changes = vec![(ClaimChange::Claimed, claimed.collect::<Vec<_>>())];
+    let (mut released, mut dead) = (Vec::new(), Vec::new());
+    if let Some(handoff) = handoff {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut unread = touched.ended.len();
+        let mut reads = futures::stream::iter(&touched.ended)
+            .map(|doc_id| ended(handoff, doc_id))
+            .buffer_unordered(CLAIM_FILE_READS);
+        while let Ok(Some(read)) = tokio::time::timeout_at(deadline, reads.next()).await {
+            unread -= 1;
+            match read {
+                Some((ClaimChange::Released, asked)) => released.push(asked),
+                Some((_, asked)) => dead.push(asked),
+                None => {}
+            }
+        }
+        if unread > 0 {
+            eprintln!("page table: {unread} claim files took too long and are left out");
+        }
+    }
+    changes.push((ClaimChange::Released, released));
+    changes.push((ClaimChange::DeadLettered, dead));
+    changes.push((
+        ClaimChange::DeadlineRetry,
+        touched.deadline.into_iter().collect(),
+    ));
+    changes.retain(|(_, pages)| !pages.is_empty());
+    changes
+}
+
+/// Run a claim command, then tell the page table what it changed when
+/// `USNM_PAGE_TABLE_WRITE` is on. The table never changes the command's result.
 pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
+    let (queue_url, handoff_url) = match &command {
+        ClaimCommands::Pull { queue_url, .. } => (Some(queue_url.clone()), None),
+        ClaimCommands::Release {
+            queue_url,
+            handoff_url,
+            ..
+        }
+        | ClaimCommands::DeadLetter {
+            queue_url,
+            handoff_url,
+            ..
+        } => (Some(queue_url.clone()), Some(handoff_url.clone())),
+        ClaimCommands::DeadlineRetry { queue_url, .. } => (queue_url.clone(), None),
+        _ => (None, None),
+    };
+    let table = page_mirror::target_from_env(queue_url.as_deref());
+    let mut touched = Touched::default();
+    let result = run_command(command, &mut touched).await;
+    if let Some(table) = table {
+        let handoff = handoff_url.and_then(|url| usnm_store::open(&url).ok());
+        let changes = table_changes(handoff.as_deref(), touched, CLAIM_FILES_WAIT).await;
+        page_mirror::claims(table, &changes).await;
+    }
+    result
+}
+
+async fn run_command(command: ClaimCommands, touched: &mut Touched) -> anyhow::Result<()> {
     use crate::claim as x;
     match command {
         ClaimCommands::Pull {
@@ -353,6 +478,12 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
             }
             .await;
             let unlocked = lock.release(&state).await;
+            touched.claimed.extend(
+                report
+                    .claims
+                    .iter()
+                    .map(|c| (c.text.clone(), c.claimed_at.clone())),
+            );
             let mut claims = Vec::new();
             for claim in &report.claims {
                 let m = claim.message()?;
@@ -425,6 +556,7 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                 let record = failed_record(handoff.as_ref(), &job).await?;
                 let curated = usnm_store::open(&curated_url.context("--curated-url required")?)?;
                 let ledger = usnm_ocr_local::ledger::load(curated.as_ref()).await?;
+                touched.ended.push(record.job.message.key()?.doc_id());
                 let s = x::dead_letter_superseding(
                     handoff.as_ref(),
                     queue.as_ref(),
@@ -467,6 +599,7 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let mut lost = 0;
             for (doc_id, message_sha256) in source_truncated {
+                touched.ended.push(doc_id.to_owned());
                 let done = x::dead_letter_source_truncated(
                     handoff.as_ref(),
                     queue.as_ref(),
@@ -496,6 +629,7 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                         .unwrap_or("BOINC workunit failed for good"),
                     record.engine_failure.as_ref(),
                 );
+                touched.ended.push(doc_id.clone());
                 let done = x::dead_letter(
                     handoff.as_ref(),
                     queue.as_ref(),
@@ -520,6 +654,7 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
             supersedes_failed_job: job,
             timeout_secs,
             confirm_message_sha256,
+            queue_url: _,
         } => {
             if let Some(sha) = &confirm_message_sha256 {
                 anyhow::ensure!(
@@ -552,6 +687,13 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                     .as_deref()
                     .unwrap_or("BOINC workunit failed for good")
             );
+            if r.recorded.is_some() {
+                touched.deadline = Some(Asked::deadline(
+                    &r.doc_id,
+                    &r.message_sha256,
+                    r.timeout_secs,
+                ));
+            }
             match r.recorded {
                 None => println!(
                     "dry run: nothing changed; to retry this message with a {} s page deadline, give --confirm-message-sha256 {}",
@@ -579,7 +721,11 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                 (1..=64).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric()),
                 "--nonce is 1 to 64 letters or digits"
             );
-            anyhow::ensure!(claims.len() <= 100, "renew at most 100 claims a run");
+            anyhow::ensure!(
+                claims.len() <= x::RENEW_CLAIMS,
+                "renew at most {} claims a run",
+                x::RENEW_CLAIMS
+            );
             // All checked before any lease moves.
             let claims = claims
                 .iter()
@@ -666,7 +812,27 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                     )?)?)
                 };
                 let state = State::new(docs);
-                let lock = usnm_ocr_local::boinc::Held::take(&state).await?;
+                let Some(lock) =
+                    usnm_ocr_local::boinc::Held::take_within(&state, RETIRE_LOCK_WAIT).await?
+                else {
+                    let body = serde_json::json!({
+                        "schema_version": 1,
+                        "nonce": nonce,
+                        "confirm": confirm,
+                        "sync_lock_busy": true,
+                        "counts": {},
+                        "settled": [],
+                        "refused": [],
+                        "rereads": [],
+                        "settled_claims": [],
+                    });
+                    crate::atomic(&summary, &serde_json::to_vec_pretty(&body)?)?;
+                    eprintln!(
+                        "retired nothing: another run still held the ocr-sync lock after {} s",
+                        RETIRE_LOCK_WAIT.as_secs()
+                    );
+                    return Ok(());
+                };
                 Some((state, lock))
             };
             let body = async {
@@ -716,6 +882,7 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
             let handoff = usnm_store::open(&handoff_url)?;
             let queue = usnm_store::queue::open(&queue_url)?;
             for (doc_id, held) in pages {
+                touched.ended.push(doc_id.to_owned());
                 let released = x::release(handoff.as_ref(), queue.as_ref(), doc_id, held).await?;
                 println!("{doc_id} {}", released.word());
             }
@@ -802,7 +969,8 @@ async fn failed_record(
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_renew_claim, parse_reread, parse_retire_claim, run, ClaimCommands, PULL_LOCK_WAIT,
+        parse_renew_claim, parse_reread, parse_retire_claim, run, table_changes, Asked,
+        ClaimChange, ClaimCommands, Touched, CLAIM_FILES_WAIT, PULL_LOCK_WAIT, RETIRE_LOCK_WAIT,
     };
     use std::sync::Arc;
     use usnm_state::{docs::FileDocs, state::State};
@@ -860,6 +1028,126 @@ mod tests {
         assert_eq!(body["claims"], serde_json::json!([]));
         // The message is still there, and not hidden, for the next pull.
         assert_eq!(queue.peek("ocr-bulk", 32).await.unwrap(), ["a message"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retire_that_finds_the_sync_lock_held_changes_nothing_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let url = |name: &str| {
+            std::fs::create_dir_all(path(name)).unwrap();
+            path(name).to_str().unwrap().to_string()
+        };
+        let state = State::new(Arc::new(FileDocs::open(path("state.json")).unwrap()));
+        state
+            .lock(
+                usnm_ocr_local::LOCK,
+                "ocr-sync-run",
+                chrono::Duration::minutes(15),
+            )
+            .await
+            .unwrap();
+        let queue_url = url("queue");
+        let queue = usnm_store::queue::open(&queue_url).unwrap();
+        queue.send("ocr-bulk", "a message").await.unwrap();
+        let (sha, job) = ("a".repeat(64), "b".repeat(64));
+        let started = tokio::time::Instant::now();
+        run(ClaimCommands::RetireSettled {
+            handoff_url: url("handoff"),
+            curated_url: url("curated"),
+            claims: vec![],
+            confirm: true,
+            rereads: vec![],
+            settled: vec![format!(
+                "sn83045462_1890-05-03_ed-1_seq-7:{sha}:2026-12-30T01:00:00Z:{job}"
+            )],
+            queue_url: Some(queue_url),
+            summary: path("retire-settled.json"),
+            nonce: "abcdefgh12".into(),
+            state_file: Some(path("state.json")),
+            cosmos: None,
+        })
+        .await
+        .unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= RETIRE_LOCK_WAIT, "{waited:?}");
+        assert!(waited < RETIRE_LOCK_WAIT * 3 / 2, "{waited:?}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path("retire-settled.json")).unwrap()).unwrap();
+        assert_eq!(body["sync_lock_busy"], true);
+        assert_eq!(body["nonce"], "abcdefgh12");
+        assert_eq!(body["settled_claims"], serde_json::json!([]));
+        assert_eq!(std::fs::read_dir(path("handoff")).unwrap().count(), 0);
+        assert_eq!(queue.peek("ocr-bulk", 32).await.unwrap(), ["a message"]);
+    }
+
+    /// Only the claim file says how a claim ended, whatever the step was asked to do.
+    #[tokio::test]
+    async fn the_page_table_takes_each_claim_as_its_file_says_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
+        let doc = |n: usize| format!("sn83045462_1890-05-03_ed-1_seq-{n}");
+        let text = |n: usize| {
+            serde_json::json!({
+                "v": 1, "page": format!("sn83045462/1890-05-03/ed-1/seq-{n}"),
+                "batch": "dlc_a", "language": "eng", "reason": "bulk",
+                "queued_at": "2026-12-29T00:00:00.000000Z"
+            })
+            .to_string()
+        };
+        assert!(Asked::of(&text(1)).is_some());
+        let ends = [
+            Some("released"),
+            Some("dead_lettered"),
+            Some("dead_letter_lease_lost"),
+            Some("lease_lost"),
+            Some("finished"),
+            None,
+        ];
+        for (n, ended) in ends.iter().enumerate() {
+            let mut claim = serde_json::json!({
+                "v": 1, "queue": "ocr-bulk", "message_id": "1", "pop_receipt": "r",
+                "dequeue_count": 1, "text": text(n + 1),
+                "claimed_at": "2026-12-29T00:00:00Z", "lease_until": "2027-01-02T00:00:00Z",
+                "ledger": {"batch_version": 1, "reason": "bulk", "language": "eng", "plan": "p",
+                           "attempt": 1, "request_day": null, "queued_at": "2026-12-29T00:00:00.000000Z"},
+            });
+            if let Some(ended) = ended {
+                claim["ended"] = (*ended).into();
+            }
+            handoff
+                .put(
+                    &format!("claims/{}.json", doc(n + 1)),
+                    claim.to_string().into_bytes(),
+                    "application/json",
+                )
+                .await
+                .unwrap();
+        }
+        let claimed_at = "2026-12-29T00:00:00Z";
+        let asked = |n| Asked::claimed(&text(n), claimed_at).unwrap();
+        let touched = Touched {
+            claimed: [text(9), "not a message".into()]
+                .map(|text| (text, claimed_at.into()))
+                .into(),
+            // The last one has no claim file.
+            ended: (1..=7).map(doc).collect(),
+            deadline: None,
+        };
+        let mut changes = table_changes(Some(handoff.as_ref()), touched, CLAIM_FILES_WAIT).await;
+        // The files are read at once, so they come in any order.
+        changes[2].1.sort_by_key(|a| *a != asked(2));
+        assert_eq!(
+            changes,
+            [
+                (ClaimChange::Claimed, vec![asked(9)]),
+                (ClaimChange::Released, vec![asked(1)]),
+                (ClaimChange::DeadLettered, vec![asked(2), asked(3)]),
+            ]
+        );
+        assert!(table_changes(None, Touched::default(), CLAIM_FILES_WAIT)
+            .await
+            .is_empty());
     }
 
     #[test]

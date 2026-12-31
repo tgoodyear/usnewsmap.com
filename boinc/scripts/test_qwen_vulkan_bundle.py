@@ -8,6 +8,8 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
+import zipfile
 
 from boinc.scripts import qwen_vulkan_bundle as bundle
 
@@ -693,6 +695,96 @@ class MacBundle(unittest.TestCase):
         (self.artifact / "GIT_COMMIT").write_text("b" * 40)
         with self.assertRaisesRegex(ValueError, "GIT_COMMIT"):
             self.build(archive, lock, out="y")
+
+
+class CpuBundle(unittest.TestCase):
+    """build-cpu (#1776): mt_x08 on four platforms, each from its pinned archive and its native CI artifact."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-cpu-bundle-")
+        self.addCleanup(self.folder.cleanup)
+        self.dir = Path(self.folder.name)
+
+    def inputs(self, platform, skip=()):
+        """(archive, artifact) for the platform, with a llama.lock that pins the archive."""
+        asset, suffix, binary, required = bundle.CPU_LAYOUTS[platform]
+        crt = set(WindowsBundle.CRT) if platform == bundle.WIN_PLATFORM else set()
+        names = required - crt - {"llama.lock", "weights.lock", "libgomp.so.1", "libgomp.LICENSE", "llama.LICENSE"}
+        path = self.dir / f"llama-b12084-bin-{asset}{suffix}"
+        if suffix == ".zip":
+            with zipfile.ZipFile(path, "w") as packed:
+                for name in sorted(names - set(skip)) + ["ggml-vulkan.dll", "llama-cli.exe"]:
+                    packed.writestr(name, name.encode() * 3)
+        else:
+            with tarfile.open(path, "w:gz") as packed:
+                for name in sorted(names - set(skip)) + ["LICENSE", "llama-cli"]:
+                    add(packed, f"llama-b12084/{name}", name.encode() * 3)
+        artifact = self.dir / f"artifact-{platform}"
+        artifact.mkdir(exist_ok=True)
+        for name in {binary, *crt}:
+            (artifact / name).write_bytes(name.encode() * 2)
+        (artifact / "weights.lock").write_text('{"build": "time"}\n')
+        (artifact / "llama.lock").write_text(json.dumps({
+            "repository": "ggml-org/llama.cpp", "tag": "b12084",
+            "assets": {asset: {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}}}))
+        (artifact / "SHA256SUMS").write_text("".join(
+            f"{hashlib.sha256((artifact / n).read_bytes()).hexdigest()}  {n}\n"
+            for n in sorted({binary, *crt, "llama.lock", "weights.lock"})))
+        (artifact / "GIT_COMMIT").write_text(COMMIT + "\n")
+        return path, artifact
+
+    def build(self, platform, archive, artifact, out="out", deb=None, **kwargs):
+        if platform == bundle.PLATFORM and deb is None:
+            deb = self.dir / "gomp.deb"
+            kwargs.setdefault("libgomp_lock", self.dir / "gomp.lock")
+        return bundle.build_cpu(archive, artifact, COMMIT, self.dir / out, "mt_x08", platform, deb, **kwargs)
+
+    def test_each_platform_gets_a_cpu_runtime_and_no_gpu_library(self):
+        for platform, (asset, _, binary, required) in bundle.CPU_LAYOUTS.items():
+            with self.subTest(platform), unittest.mock.patch.object(
+                    bundle, "libgomp_from_deb", return_value=(b"gomp", "notice", {})):
+                archive, artifact = self.inputs(platform)
+                release = self.build(platform, archive, artifact, platform)
+                out = self.dir / platform
+                extras = set(release["worker"]["extra_files"])
+                self.assertLessEqual(required, extras)
+                self.assertFalse([n for n in extras if "vulkan" in n or "cuda" in n or n.startswith("llama-cli")])
+                self.assertEqual(any("metal" in n for n in extras), platform == "arm64-apple-darwin")
+                self.assertEqual(release["release"], {"app": "usnm_qwen", "kind": "native", "platform": platform,
+                                                      "plan_class": "mt_x08"})
+                self.assertEqual((out / "extra/weights.lock").read_bytes(), (artifact / "weights.lock").read_bytes())
+                bundle.verify(out)
+                self.assertEqual(bundle.release_args(out)[1], str(out.resolve() / binary))
+                self.build(platform, archive, artifact, f"{platform}-again")
+                self.assertEqual((out / "SHA256SUMS").read_text(),
+                                 (self.dir / f"{platform}-again/SHA256SUMS").read_text())
+
+    def test_refuses_wrong_inputs(self):
+        mac = bundle.MAC_X64_PLATFORM
+        archive, artifact = self.inputs(mac, skip={"libggml-cpu.0.dylib"})
+        with self.assertRaisesRegex(ValueError, "lacks libggml-cpu.0.dylib"):
+            self.build(mac, archive, artifact, "no-cpu")
+        archive, artifact = self.inputs(mac)
+        with self.assertRaisesRegex(ValueError, "--libgomp-deb is required"):
+            self.build(mac, archive, artifact, deb=self.dir / "gomp.deb")
+        with self.assertRaisesRegex(ValueError, "no CPU usnm_qwen bundle for aarch64-unknown-linux-gnu"):
+            self.build("aarch64-unknown-linux-gnu", archive, artifact)
+        with self.assertRaisesRegex(ValueError, "not a CPU usnm_qwen plan class"):
+            bundle.build_cpu(archive, artifact, COMMIT, self.dir / "out", "apple_gpu_x08", mac)
+        with self.assertRaisesRegex(ValueError, "--libgomp-deb is required"):
+            bundle.build_cpu(archive, artifact, COMMIT, self.dir / "out", "mt_x08", bundle.PLATFORM)
+        with self.assertRaisesRegex(ValueError, "GIT_COMMIT"):
+            bundle.build_cpu(archive, artifact, "f" * 40, self.dir / "out", "mt_x08", mac)
+        archive.write_bytes(archive.read_bytes() + b"x")
+        with self.assertRaisesRegex(ValueError, "not the llama.lock-pinned"):
+            self.build(mac, archive, artifact)
+        self.assertFalse((self.dir / "out").exists())
+
+    def test_the_windows_dlls_must_match_the_artifacts_sums(self):
+        archive, artifact = self.inputs(bundle.WIN_PLATFORM)
+        (artifact / "msvcp140.dll").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "msvcp140.dll is missing from .* or does not match"):
+            self.build(bundle.WIN_PLATFORM, archive, artifact)
 
 
 if __name__ == "__main__":

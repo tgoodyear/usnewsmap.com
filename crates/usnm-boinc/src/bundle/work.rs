@@ -24,14 +24,7 @@ const OUTPUTS: [&str; 4] = [RESULTS_FILE, TEXTS_FILE, LAYOUTS_FILE, FRACTION_FIL
 /// Writes `fraction_done` readable by the BOINC wrapper (0644) from the moment it appears: the
 /// container's user need not be the host's BOINC user.
 fn progress(work: &Path, fraction: &str) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        Some(std::fs::Permissions::from_mode(0o644))
-    };
-    #[cfg(not(unix))]
-    let mode = None;
-    crate::atomic_with_permissions(&work.join(FRACTION_FILE), fraction.as_bytes(), mode)
+    crate::atomic_in_slot(&work.join(FRACTION_FILE), fraction.as_bytes())
 }
 
 pub fn load(work: &Path) -> anyhow::Result<Bundle> {
@@ -327,11 +320,8 @@ fn assemble(work: &Path, bundle: &Bundle, cp: Checkpoint) -> anyhow::Result<()> 
     )?;
     progress(work, "1.0\n")?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for name in OUTPUTS {
-            std::fs::set_permissions(work.join(name), std::fs::Permissions::from_mode(0o644))?;
-        }
+    for name in OUTPUTS {
+        crate::slot_readable(&std::fs::File::open(work.join(name))?)?;
     }
     Ok(())
 }

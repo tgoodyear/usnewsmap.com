@@ -75,7 +75,7 @@
 #                         gives claimed pages back to their queue, for the nodes (a scan that
 #                         wasn't on the scan server after all). An entry that names its claim
 #                         leaves another claim of the page alone (#2667)
-#   HANDOFF_STEP=renew    HANDOFF_RENEW=<doc_id>:<message sha256>[:<claimed_at>][,...] (up to 100)
+#   HANDOFF_STEP=renew    HANDOFF_RENEW=<doc_id>:<message sha256>[:<claimed_at>][,...] (up to 500)
 #                         CLAIM_LEASE_HOURS=<1 to 168> RENEW_NONCE=<8 to 64 letters or digits>
 #                         extends held claims' leases to CLAIM_LEASE_HOURS from now and saves each
 #                         claim with its new receipt (usnm-boinc claim renew, #2146); writes
@@ -804,6 +804,8 @@ case "${HANDOFF_STEP:-}" in
     stamp="$work/stamp"
     touch "$stamp"
     sleep 1
+    # Its scans stay out of the jobs' directories: they would be deleted again just below.
+    if [ "$scans_dir" = "$local_scans" ] && ! $psu; then batch_args+=(--no-page-copy); fi
     rc=0
     usnm-boinc export --manifest "$work/manifests/$HANDOFF_MANIFEST" --pages "$work/pages.txt" \
       "${batch_args[@]}" --scans "$work/scans" --root "$root" --plan "$HANDOFF_PLAN" \
@@ -825,7 +827,9 @@ case "${HANDOFF_STEP:-}" in
       # times. Its first records may be submitted already, so they are never written over.
       # Other settings (a page deadline, an engine image) build another id for the same page,
       # so each page's job is also written down, under psu-pages/<plan>/<page>.
-      again=()
+      # A job whose record was archived (archive_history.py --include-penn-state) left its result in
+      # accepted/: that page has been read, and its job may be gone from BOINC's database too.
+      again=() read_already=()
       IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
       for d in ${touched[@]+"${touched[@]}"}; do
         id=${d#jobs/}
@@ -846,8 +850,15 @@ case "${HANDOFF_STEP:-}" in
         printf '%s\n' "$id" > "$work/owned/$doc/job"
         usnm-boinc handoff get --from-url "$HANDOFF_URL" --prefix "dispatch/jobs/$id" \
           --to "$work/earlier/$id" || fail "looking for an earlier record of job $id failed; nothing was written back"
-        [ ! -f "$work/earlier/$id/record.json" ] || again+=("$id")
+        if [ -f "$work/earlier/$id/record.json" ]; then
+          again+=("$id")
+        elif [ -d "$work/earlier/$id/accepted" ]; then
+          read_already+=("$id")
+        fi
       done
+      if [ "${#read_already[@]}" -gt 0 ]; then
+        fail "read already and the record archived, so nothing was written back: $(IFS=,; echo "${read_already[*]}"); leave these pages out, or read them again in a new plan with a different HANDOFF_TIMEOUT_SECS (the same settings give the same job id)"
+      fi
       if [ "${#again[@]}" -gt 0 ]; then
         fail "exported already, so nothing was written back; to go on, add HANDOFF_JOBS=$(IFS=,; echo "${again[*]}")"
       fi
@@ -931,7 +942,7 @@ case "${HANDOFF_STEP:-}" in
     [[ $hours =~ ^[0-9]+$ ]] && [ "$hours" -ge 1 ] && [ "$hours" -le 168 ] || fail "CLAIM_LEASE_HOURS is 1 to 168"
     [ -n "${HANDOFF_RENEW:-}" ] || fail "HANDOFF_RENEW names the claims to renew"
     IFS=, read -r -a renew_claims <<< "$HANDOFF_RENEW"
-    [ "${#renew_claims[@]}" -le 100 ] || fail "HANDOFF_RENEW is at most 100 claims"
+    [ "${#renew_claims[@]}" -le 500 ] || fail "HANDOFF_RENEW is at most 500 claims"
     renew_args=()
     for c in "${renew_claims[@]}"; do
       [[ $c =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}(:[0-9TZ:.+-]{10,40})?$ ]] ||
@@ -1083,21 +1094,11 @@ case "${HANDOFF_STEP:-}" in
         retry_args+=(--journal-dir /retry-journal)
       fi
       [ "${RETRY_DRY_RUN:-}" != 1 ] || retry_args+=(--dry-run)
-      IFS=, read -r -a retry_jobs <<< "$RETRY_JOBS"
-      ok=0 refused=0
-      for id in "${retry_jobs[@]}"; do
-        if child=$(usnm-boinc controller-retry --handoff-url "$HANDOFF_URL" --curated-url "$CURATED_URL" \
-          --reference-url "$REFERENCE_URL" --out-url "$OUT_URL" --cosmos "$COSMOS_ENDPOINT" \
-          --job "$id" "${retry_args[@]}"); then
-          ok=$((ok + 1))
-          if [ "${RETRY_DRY_RUN:-}" = 1 ]; then echo "checked $id"; else echo "retried $id $child"; fi
-        else
-          refused=$((refused + 1))
-          echo "refused $id"
-        fi
-      done
-      echo "exact-identity: ${#retry_jobs[@]} jobs, $ok $([ "${RETRY_DRY_RUN:-}" = 1 ] && echo checked || echo retried), $refused refused"
-      [ "$refused" = 0 ] || fail "$refused of ${#retry_jobs[@]} exact-identity jobs refused; see above"
+      # One process for the whole list: reading the ledger is nearly all of a job's time, and the
+      # jobs share it. It prints a line per job and the count, and fails if any was refused.
+      usnm-boinc controller-retry --handoff-url "$HANDOFF_URL" --curated-url "$CURATED_URL" \
+        --reference-url "$REFERENCE_URL" --out-url "$OUT_URL" --cosmos "$COSMOS_ENDPOINT" \
+        --jobs "$RETRY_JOBS" "${retry_args[@]}"
       exit 0
     fi
     [ -z "${RETRY_JOBS:-}" ] || fail "RETRY_JOBS is for RETRY_REASON=exact-identity"

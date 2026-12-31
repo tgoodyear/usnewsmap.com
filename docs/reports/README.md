@@ -13,6 +13,7 @@ One directory per report, named `<year>-<month>-<topic>`. A report is `report.md
 | [2026-10-ocr-engine-survey](2026-10-ocr-engine-survey/)                 | The OCR engine survey behind [ocr-gold-set.md](../ocr/gold-set.md)                                                                                         |
 | [2026-10-surya-volunteer](2026-10-surya-volunteer/)                     | Surya 2 on BOINC volunteers                                                                                                                                |
 | [2026-11-cherokee](2026-11-cherokee/)                                   | Cherokee: searchable volume, OCR accuracy proxies, models tried, and a plan                                                                                |
+| [2026-11-fraktur-training](2026-11-fraktur-training/) | Tesseract trained further on German black-letter newspapers, tested on 18 titles it had never seen (#2127) |
 | [2026-11-gain-measures](2026-11-gain-measures/)                         | Which gain measure tracks real CER: damage rate against qe-v1 `lm_oov`                                                                                     |
 | [2026-11-gpu-studies](2026-11-gpu-studies/)                             | GPU OCR studies and their reproduction notes                                                                                                               |
 | [2026-11-layout-and-ocr-evidence](2026-11-layout-and-ocr-evidence/)     | Layout and OCR-evidence studies of 22–27 November: decisions, corrections, methods caveats and open items (#2103, #2107, #2122, #2167, #1922, #968, #1915) |
@@ -21,6 +22,7 @@ One directory per report, named `<year>-<month>-<topic>`. A report is `report.md
 | [2026-11-tesseract-5-5-4](2026-11-tesseract-5-5-4/)                     | Tesseract 5.5.4 beside 5.5.0: output comparison, CPU time and the three patches (#1835)                                                                    |
 | [2026-12-alto-position](2026-12-alto-position/)                         | Word positions: our ALTO against LoC's on a seeded sample, and the `en-as` gold pages (#1438)                                                              |
 | [2026-12-frontier-readers](2026-12-frontier-readers/) | Claude models through the API as readers of crops and whole pages, and as check-site voters: protocol and results |
+| [2026-12-tesseract-repeat](2026-12-tesseract-repeat/) | Tesseract run twice on the same 900 newspaper regions: both runs gave the same text, boxes and confidences |
 
 ## Data
 

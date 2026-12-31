@@ -2,6 +2,7 @@
 //! this bridge reserves native work and publishes through ocr-out/ocr-sync.
 use anyhow::{bail, ensure, Context};
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -56,6 +57,7 @@ pub mod pairlog;
 pub mod psu;
 pub mod quality;
 pub mod qwen;
+pub mod readings;
 pub mod recall;
 pub mod reject;
 pub mod retry;
@@ -190,18 +192,62 @@ pub(crate) fn public_dirs(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Makes a worker's file in its BOINC slot readable by the host client (0644), or keeps the mode
+/// it has if the system refuses the change and the file already grants that. In a container under
+/// WSL the slot is a Windows folder whose files show a fixed owner and mode 0777, so a container
+/// without `CAP_FOWNER` may not change them, and has no need to. Files the server publishes must
+/// get exactly their mode: use [`atomic_with_permissions`] for those.
+#[cfg(unix)]
+pub(crate) fn slot_readable(file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let set = file.set_permissions(std::fs::Permissions::from_mode(0o644));
+    accept_refusal(file, set)
+}
+
+/// Turns a refused change to 0644 into success if the file already grants all of it. Any other
+/// result is returned as it is.
+#[cfg(unix)]
+fn accept_refusal(file: &File, set: std::io::Result<()>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if matches!(&set, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        && file.metadata()?.permissions().mode() & 0o644 == 0o644
+    {
+        return Ok(());
+    }
+    set
+}
+
+/// Writes a worker's file in its BOINC slot, readable by the host client (see [`slot_readable`])
+/// from the moment it appears.
+pub(crate) fn atomic_in_slot(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    return atomic_prepared(path, bytes, slot_readable);
+    #[cfg(not(unix))]
+    atomic(path, bytes)
+}
+
+/// Writes a file that has exactly `permissions` from the moment it appears.
 pub(crate) fn atomic_with_permissions(
     path: &Path,
     bytes: &[u8],
     permissions: Option<std::fs::Permissions>,
 ) -> anyhow::Result<()> {
+    atomic_prepared(path, bytes, |f| {
+        permissions.map_or(Ok(()), |p| f.set_permissions(p))
+    })
+}
+
+/// Writes a temporary file, applies `prepare` to it, then gives it its final name.
+fn atomic_prepared(
+    path: &Path,
+    bytes: &[u8],
+    prepare: impl FnOnce(&File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
     let parent = path.parent().context("no parent directory")?;
     std::fs::create_dir_all(parent)?;
     let mut f = tempfile::NamedTempFile::new_in(parent)?;
     f.write_all(bytes)?;
-    if let Some(permissions) = permissions {
-        f.as_file().set_permissions(permissions)?;
-    }
+    prepare(f.as_file())?;
     f.as_file().sync_all()?;
     f.persist(path).map_err(|e| e.error)?;
     // Windows can't open a directory as a file, so its entry isn't synced there.
@@ -224,15 +270,57 @@ impl Lock {
             .write(true)
             .open(root.join(".lock"))?;
         f.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
-                anyhow::anyhow!("another BOINC bridge process owns this state directory")
-            }
+            std::fs::TryLockError::WouldBlock => anyhow::Error::new(LockHeld),
             std::fs::TryLockError::Error(error) => anyhow::Error::from(error)
                 .context("another BOINC bridge process owns this state directory"),
         })?;
         Ok(Self { _file: f })
     }
+
+    /// [`Lock::take`] for a short change that may meet another process at work: asks again until
+    /// `wait` is over, then fails as `take` does. Blocks the thread while it waits.
+    pub fn take_within(root: &Path, wait: std::time::Duration) -> anyhow::Result<Self> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match Self::take(root) {
+                Err(error) if error.is::<LockHeld>() && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                taken => return taken,
+            }
+        }
+    }
+
+    /// [`Lock::take_within`] for the steps of a submit, which have [`SUBMIT_WAIT`]. Gives the
+    /// thread back while it waits, so a holder in the same task can finish and let go.
+    pub(crate) async fn take_for_submit(root: &Path) -> anyhow::Result<Self> {
+        let deadline = tokio::time::Instant::now() + SUBMIT_WAIT;
+        loop {
+            match Self::take(root) {
+                Err(error) if error.is::<LockHeld>() && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                taken => return taken,
+            }
+        }
+    }
 }
+
+/// How long a submit waits for a state directory that another process is changing. The others
+/// hold it for one page's or one step's bundles, seconds each, and a submit that gives up leaves
+/// all its remaining units for the next round, half an hour later.
+pub(crate) const SUBMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Another process holds a state directory's lock.
+#[derive(Debug)]
+struct LockHeld;
+impl std::fmt::Display for LockHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another BOINC bridge process owns this state directory")
+    }
+}
+impl std::error::Error for LockHeld {}
+
 impl Drop for Lock {
     fn drop(&mut self) {
         // A concurrent fork can retain this open file description until exec.
@@ -325,6 +413,23 @@ mod lock_tests {
         assert!(Lock::take(dir.path()).is_err());
         drop(next);
         assert!(Lock::take(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn a_patient_taker_gets_the_lock_once_it_is_free_and_gives_up_when_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Lock::take(dir.path()).unwrap();
+        let error = Lock::take_within(dir.path(), std::time::Duration::from_millis(150))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("owns this state directory"));
+        let root = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            Lock::take_within(&root, std::time::Duration::from_secs(30)).is_ok()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(owner);
+        assert!(waiter.join().unwrap());
     }
 }
 
@@ -704,7 +809,8 @@ pub fn is_psu(job: &Job) -> bool {
     is_psu_batch(&job.message.batch)
 }
 
-fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch::Sidecar)> {
+/// Where a page's full-resolution cached scan is, in either set.
+fn cached_path(scans: &Path, row: &ManifestRow) -> Option<(PathBuf, ScanFormat)> {
     for set in ["keep", "buffer"] {
         for format in [ScanFormat::Jp2, ScanFormat::Jpeg] {
             let path = prefetch::page_path(
@@ -717,25 +823,90 @@ fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch:
                 ImageSize::Full,
                 format,
             );
-            if !path.exists() {
-                continue;
+            if path.exists() {
+                return Some((path, format));
             }
-            let bytes = read(&path, boinc::MAX_SCAN)?;
-            let side: prefetch::Sidecar =
-                serde_json::from_slice(&read(&prefetch::sidecar_path(&path), 64 * 1024)?)?;
-            ensure!(
-                side.doc_id == row.doc_id
-                    && side.batch == row.batch
-                    && side.batch_version == row.batch_version
-                    && side.resolution == "full"
-                    && side.format == format.name()
-                    && prefetch::matches_sidecar(&bytes, &side),
-                "cached scan does not match its manifest/sidecar"
-            );
-            return Ok((bytes, side));
         }
     }
-    bail!("selected page has no full-resolution cached scan")
+    None
+}
+
+fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch::Sidecar)> {
+    let (path, format) =
+        cached_path(scans, row).context("selected page has no full-resolution cached scan")?;
+    let bytes = read(&path, boinc::MAX_SCAN)?;
+    let side: prefetch::Sidecar =
+        serde_json::from_slice(&read(&prefetch::sidecar_path(&path), 64 * 1024)?)?;
+    ensure!(
+        side.doc_id == row.doc_id
+            && side.batch == row.batch
+            && side.batch_version == row.batch_version
+            && side.resolution == "full"
+            && side.format == format.name()
+            && prefetch::matches_sidecar(&bytes, &side),
+        "cached scan does not match its manifest/sidecar"
+    );
+    Ok((bytes, side))
+}
+/// Most scans an export reads and checks side by side.
+const SCANS_TOGETHER: usize = 8;
+/// Most bytes of scans it holds at once, unless one scan alone is larger: the cloud hand-off
+/// job has 1 GiB of memory in all, and a scan can be [`boinc::MAX_SCAN`].
+const SCAN_BYTES_TOGETHER: u64 = 256 * 1024 * 1024;
+
+/// How many of the first `sizes` go in one group: up to [`SCANS_TOGETHER`] scans and
+/// [`SCAN_BYTES_TOGETHER`] bytes, and always at least one.
+fn scans_in_group(sizes: impl Iterator<Item = u64>) -> usize {
+    let mut bytes = 0u64;
+    sizes
+        .take(SCANS_TOGETHER)
+        .take_while(|size| {
+            bytes = bytes.saturating_add(*size);
+            bytes <= SCAN_BYTES_TOGETHER
+        })
+        .count()
+        .max(1)
+}
+
+/// The next group of pages to read together, taken off the front of `rest`. A scan that isn't
+/// there counts as empty: [`cached`] reports it.
+fn next_scans<'a>(
+    scans: &Path,
+    rest: &mut &'a [(String, ManifestRow)],
+) -> Option<&'a [(String, ManifestRow)]> {
+    if rest.is_empty() {
+        return None;
+    }
+    let sizes = rest.iter().map(|(_, row)| {
+        cached_path(scans, row)
+            .and_then(|(path, _)| std::fs::metadata(path).ok())
+            .map_or(0, |found| found.len())
+    });
+    let (group, after) = rest.split_at(scans_in_group(sizes));
+    *rest = after;
+    Some(group)
+}
+
+/// What [`cached`] gives for each page's row, in order, one thread a page: the checksums take
+/// most of an export's time.
+fn cached_together(
+    scans: &Path,
+    pages: &[(String, ManifestRow)],
+) -> Vec<anyhow::Result<(Vec<u8>, prefetch::Sidecar)>> {
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = pages
+            .iter()
+            .map(|(_, row)| scope.spawn(move || cached(scans, row)))
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|_| bail!("reading a scan panicked"))
+            })
+            .collect()
+    })
 }
 /// The rows `export` builds queue-fed jobs from: one per selected page, from its claim file,
 /// with the claims by doc id. The scan is then found and checked against its sidecar (doc id,
@@ -885,6 +1056,11 @@ pub struct ExportOptions {
     /// none of the selected pages is listed. A queue-fed page's reservation must carry the
     /// mark this gives it, and without it no reservation may be marked.
     pub reread_pages: Option<(PathBuf, String)>,
+    /// Leave each new job's scan out of its directory. Every scan is still read and checked
+    /// against its sidecar. For a caller that submits from the scans themselves and would
+    /// delete the copies at once. A later export of a waiting job without this flag doesn't add
+    /// the copy, as it never has where the caller deleted it.
+    pub no_page_copy: bool,
 }
 /// The page keys of `ExportOptions::reread_pages` (#2122): one canonical page key a line, none
 /// twice, each one among `selected`, and a sha256 of 64 lowercase hex digits. The file may be
@@ -1001,6 +1177,11 @@ pub async fn export(
             && opts.line_read.is_none()
             && !opts.column_cut),
         "a Penn State batch is exported as whole pages of an explicit cohort"
+    );
+    // Its jobs carry no scan.json to find the scan by again.
+    ensure!(
+        !(psu && opts.no_page_copy),
+        "a Penn State batch is exported with its page copies"
     );
     if let Some(language) = &opts.line_read {
         ensure!(
@@ -1187,7 +1368,16 @@ pub async fn export(
     let mut records = Vec::new();
     // The jobs this export journals itself: nothing has left this host for them yet.
     let mut built = BTreeSet::new();
-    for (page, row) in chosen {
+    let chosen: Vec<_> = chosen.into_iter().collect();
+    let mut rest = chosen.as_slice();
+    let groups = std::iter::from_fn(|| next_scans(&opts.scans, &mut rest));
+    let with_scans = groups.flat_map(|pages| {
+        pages
+            .iter()
+            .cloned()
+            .zip(cached_together(&opts.scans, pages))
+    });
+    for ((page, row), found) in with_scans {
         let listed = reread
             .as_ref()
             .and_then(|(pages, sha256)| pages.contains(&page).then(|| sha256.clone()));
@@ -1216,7 +1406,7 @@ pub async fn export(
             "a Penn State page is read whole, but this plan has a column-cut job of {page}: \
              export it in a plan of its own"
         );
-        let (scan, side) = cached(&opts.scans, &row)?;
+        let (scan, side) = found?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
         let title_lccn = usnm_core::page_id::ghn_wire_lccn(&row.lccn).unwrap_or(&row.lccn);
         // A Penn State page's title may not be published: its manifest row names the language.
@@ -1495,7 +1685,9 @@ pub async fn export(
                     &serde_json::to_vec_pretty(record)?,
                 )?;
             }
-            atomic(&job_dir.join("page"), &scan)?;
+            if !opts.no_page_copy {
+                atomic(&job_dir.join("page"), &scan)?;
+            }
             atomic(
                 &job_dir.join("request.json"),
                 &serde_json::to_vec_pretty(&job)?,
@@ -1725,6 +1917,9 @@ pub struct CollectLedger {
 /// How many rounds of one [`CollectLedger`] may list at once.
 const OVERLAP: usize = 2;
 
+/// How many ledger files a round reads and decodes at a time.
+const LEDGER_READS: usize = 8;
+
 /// The rounds of a [`CollectLedger`]. A round takes the next number when it begins, before it
 /// lists, so a round numbered above `begun` at some moment began its listing after it.
 #[derive(Default)]
@@ -1918,10 +2113,13 @@ impl CollectLedger {
         round.listed = true;
         let new = self.tracked().unseen(listed);
         let clean = new.is_empty();
-        // Each file is merged as soon as it is read, under a short lock, so the decoded rows of
-        // the whole history are never held at once.
-        for listed in new {
-            let file = ledger::read_file(curated, listed, cache.as_deref()).await?;
+        // A few files are read and decoded at once, and each is merged in the order listed, under a
+        // short lock, so the decoded rows of the whole history are never held at once. One by one,
+        // a group's first load took most of its collect.
+        let mut files = futures::stream::iter(new)
+            .map(|listed| ledger::read_file(curated, listed, cache.as_deref()))
+            .buffered(LEDGER_READS);
+        while let Some(file) = files.try_next().await? {
             self.tracked().merge(file);
         }
         round.clean = Some(clean);
@@ -3482,9 +3680,23 @@ mod collect_ledger_tests {
                 _ = &mut cancelled => panic!("the read is stuck"),
                 () = reading.notified() => {}
             }
+            // The files are read side by side, so the stuck read can start before the first
+            // file is merged.
+            while ledgers
+                .tracked()
+                .ledger
+                .for_page("b")
+                .outstanding("b")
+                .is_none()
+            {
+                tokio::select! {
+                    _ = &mut cancelled => panic!("the read is stuck"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
         })
         .await
-        .expect("the round read");
+        .expect("the round merged its first file");
         assert_eq!(
             ledgers.tracked().ledger.for_page("b").outstanding("b"),
             Some(&b)
@@ -3540,5 +3752,59 @@ mod ledger_row_score_tests {
             let back: super::LedgerRow = serde_json::from_value(value).unwrap();
             assert_eq!(back.message_score.map(f64::to_bits), Some(score.to_bits()));
         }
+    }
+}
+
+#[cfg(test)]
+mod scan_group_tests {
+    use super::{scans_in_group, SCANS_TOGETHER, SCAN_BYTES_TOGETHER};
+
+    #[test]
+    fn a_group_of_scans_is_bounded_by_count_and_by_bytes() {
+        let of = |sizes: &[u64]| scans_in_group(sizes.iter().copied());
+        assert_eq!(of(&[1; 20]), SCANS_TOGETHER);
+        assert_eq!(of(&[1; 3]), 3);
+        let half = SCAN_BYTES_TOGETHER / 2;
+        assert_eq!(of(&[half, half, 1]), 2);
+        assert_eq!(of(&[half, half + 1, 1]), 1);
+        // One larger than the bound still goes, alone.
+        assert_eq!(of(&[SCAN_BYTES_TOGETHER + 1, 1]), 1);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod slot_mode_tests {
+    use super::{accept_refusal, atomic_in_slot};
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_refused_change_passes_only_if_the_file_already_grants_it() {
+        let file = tempfile::tempfile().unwrap();
+        let after = |has: u32, refusal: ErrorKind| {
+            file.set_permissions(std::fs::Permissions::from_mode(has))
+                .unwrap();
+            accept_refusal(&file, Err(Error::from(refusal)))
+        };
+        // 0777 is what a Windows folder shows under WSL.
+        after(0o777, ErrorKind::PermissionDenied).unwrap();
+        after(0o644, ErrorKind::PermissionDenied).unwrap();
+        for short in [0o600, 0o640] {
+            let e = after(short, ErrorKind::PermissionDenied).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        }
+        // Any other failure stands, whatever the mode.
+        let e = after(0o777, ErrorKind::ReadOnlyFilesystem).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ReadOnlyFilesystem);
+    }
+
+    #[test]
+    fn a_slot_file_is_readable_by_the_client() {
+        let slot = tempfile::tempdir().unwrap();
+        let path = slot.path().join("fraction_done");
+        atomic_in_slot(&path, b"0.5\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"0.5\n");
+        let has = path.metadata().unwrap().permissions().mode();
+        assert_eq!(has & 0o7777, 0o644);
     }
 }

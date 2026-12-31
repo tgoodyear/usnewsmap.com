@@ -733,14 +733,27 @@ class BuildInputs(unittest.TestCase):
         for path, image in [
             ("boinc/apps/Containerfile", "boinc_worker"),
             ("boinc/scripts/smoke-worker.py", "boinc_worker"),
+            ("boinc/apps/job.toml", "boinc_worker"),
             ("boinc/apps/qwen/Containerfile", "boinc_qwen"),
             ("boinc/scripts/qwen_disk.py", "boinc_qwen"),
             ("ocr/engines/ndlocr-lite/Containerfile", "boinc_ndlocr"),
             ("ocr/ja-ocr/jaocr.py", "boinc_ndlocr"),
+            ("boinc/scripts/check_ndlocr_image.py", "boinc_ndlocr"),
+            ("boinc/apps/ndlocr-lite/job.toml", "boinc_ndlocr"),
         ]:
             with self.subTest(path=path):
                 on = self.select(path)
                 self.assertEqual(on & (BOINC_IMAGES | DASHBOARD | {"ocr_worker"}), {image}, on)
+        # Both check their image under the volunteers' wrapper.
+        for path in ["boinc/scripts/check-ocr-image.sh", "boinc/scripts/check_ocr_image.py",
+                     "boinc/scripts/patch-wrapper-suspend.py",
+                     "boinc/scripts/patch-wrapper-start-retry.py"]:
+            with self.subTest(path=path):
+                on = self.select(path)
+                self.assertEqual(on & (BOINC_IMAGES | DASHBOARD | {"ocr_worker"}),
+                                 {"boinc_worker", "boinc_ndlocr"}, on)
+        # The contrib images job runs the wrapper's own tests; a pull request's worker build doesn't.
+        self.assertFalse(self.select("boinc/scripts/check-wrapper-suspend.sh") & BOINC_IMAGES)
 
     def test_scripts_grouped_by_purpose_still_select_their_jobs(self):
         # The loose scripts moved under scripts/azure, boinc, data, dev and ops; the paths in
@@ -938,13 +951,21 @@ class BuildInputs(unittest.TestCase):
         self.assertIn("rust", self.select("boinc/scripts/batch_scheduler.py", event="pull_request"))
         self.assertNotIn("rust", self.select("boinc/scripts/archive_history.py", event="pull_request"))
 
+    def test_index_html_runs_the_api_tests(self):
+        # #2762 shortened index.html's description past what usnm-api's tests allow, and they
+        # were skipped.
+        self.assertIn("rust", self.select("web/index.html", event="pull_request"))
+        self.assertNotIn("rust", self.select("web/src/App.tsx", event="pull_request"))
+
     def test_the_queue_job_runs_for_its_crates_and_schemas_only(self):
         for path in ["scripts/onprem/queue/setup.sql", "scripts/onprem/queue/ci-fixture.sh",
                      "scripts/onprem/quality/load.py", "crates/usnm-store/src/lib.rs",
                      "crates/usnm-state/src/lib.rs", "rust-toolchain.toml",
                      "scripts/onprem/fetch/setup.sql", "crates/usnm-ocr-worker/src/fetcher/pg.rs",
+                     "scripts/onprem/page-text/setup.sql",
                      "scripts/onprem/queue/controller.sql", "scripts/onprem/queue/refill.sql",
-                     "crates/usnm-controller/src/db.rs"]:
+                     "crates/usnm-controller/src/db.rs", "crates/usnm-ocr-local/src/page_table.rs",
+                     "crates/usnm-ocr-local/src/page_mirror.rs", "crates/usnm-ocr-local/src/ledger.rs"]:
             with self.subTest(path=path):
                 self.assertIn("queue", self.select(path, event="pull_request"))
         # The queue's scripts are no crate's input, so they don't run the Rust job.
@@ -1097,6 +1118,15 @@ class BuildInputs(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn("edge", self.select(path))
         self.assertEqual(self.select("edge/validator-container/README.md"), {"markdown"})
+
+    def test_the_open_reading_test_runs_in_the_edge_job(self):
+        # Its unit tests and its local walk-through run in the edge job; its README is documentation.
+        for path in ["edge/bench/worker.mjs", "edge/bench/score.test.mjs", "edge/bench/public/run.py",
+                     "edge/bench/schema.sql", "edge/bench/dev/flow.mjs", "edge/bench/deploy.sh"]:
+            with self.subTest(path=path):
+                self.assertIn("edge", self.select(path))
+                self.assertNotIn("check", self.select(path))
+        self.assertEqual(self.select("edge/bench/README.md"), {"markdown"})
 
     def test_the_check_site_runs_its_own_job_and_not_the_fallback_workers(self):
         # #1620: check.usnewsmap.com's Worker, page, language configurations, scripts and tools.

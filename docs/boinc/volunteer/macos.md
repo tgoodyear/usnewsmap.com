@@ -6,8 +6,8 @@ project in BOINC Manager, and run one helper script that checks the Mac and
 sets sensible limits. Nothing else to install: no Docker, Podman or virtual
 machine.
 
-**Availability:** this is a limited pilot. Work goes out in small batches, so a
-joined Mac can sit idle for a while. That is normal.
+**Availability:** anyone can join. Work sometimes runs short, so a joined Mac can
+sit idle for a while. That is normal.
 
 ## 1. What you need
 
@@ -68,8 +68,12 @@ If the Mac is already attached, do not remove and re-add the project.
    every BOINC project on this Mac; if you run others, review them in
    Manager's **Options → Computing preferences** afterwards. The helper then
    asks the project for work. It runs as your normal user; if it reports a
-   permission error on the BOINC Data folder, run the same command with
-   `sudo`.
+   permission error, run the same command with `sudo`. On a Mac with Podman it
+   usually needs `sudo`, because the files it adds must belong to BOINC's own user.
+
+   On a Mac with Podman, it also limits how many container tasks run at once, so
+   that they fit in BOINC's virtual machine
+   ([details](README.md#container-task-limits)).
 
 ## 4. Check that it works
 
@@ -91,7 +95,8 @@ line the Mac gets CPU work only.
 Check `projects/boinc.usnewsmap.com/app_config.xml` in BOINC's existing data
 directory. A `project_max_concurrent` of `1` applies to **all** project apps:
 one Qwen task can indefinitely prevent CPU quality work from starting.
-The helper does not create or remove this project-specific limit.
+The helper does not create or remove this limit. On a Mac with Podman it sets
+only a `max_concurrent` for each container app, which leaves the other apps alone.
 
 If you intend to allow one Qwen task alongside one quality task, back up the
 file first. An otherwise empty configuration can use:
@@ -123,7 +128,15 @@ reading configuration again, not by resetting the project.
 
 This only concerns a Mac with Podman, which runs the container apps. The virtual
 machine those tasks share has probably run out of memory.
-[Raise its memory](README.md#raise-the-vms-memory) or run fewer tasks at once.
+Limit the tasks to what the machine can hold:
+
+1. In Manager, select the project and click **No new tasks**. Wait until its
+   container tasks finish. A task that BOINC only pauses keeps its memory in the
+   virtual machine, so a limit set earlier does not free any.
+2. [Run the helper](#3-run-the-helper) with `--apply`.
+3. Click **Allow new tasks**.
+
+To run more tasks at once, [raise the machine's memory](README.md#raise-the-vms-memory).
 
 ## 5. Pause, stop or leave
 

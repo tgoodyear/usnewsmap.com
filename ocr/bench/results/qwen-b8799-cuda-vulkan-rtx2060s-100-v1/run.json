@@ -11,7 +11,7 @@
     "gpu": "NVIDIA GeForce RTX 2060 SUPER",
     "physical_vram_mib": 8192,
     "driver": "610.57.04",
-    "location": "pve-big CT214 usnm-rtx-compute"
+    "location": "GPU container on the storage host"
   },
   "models": [
     {
@@ -83,7 +83,7 @@
     "prompt_version": 1
   },
   "inference": {
-    "execution": "native inside CT214 with two CPU threads; no new cgroup constraints or GPU/runtime settings",
+    "execution": "native inside the GPU container with two CPU threads; no new cgroup constraints or GPU/runtime settings",
     "order": "CUDA, interrupted/discarded Vulkan, 15-minute shared-task yield, fresh full Vulkan",
     "caches": "No shared or private shader/filesystem cache was cleared. No cold-disk or cold-shader-cache claim.",
     "source_build_excluded_from_inference_timings": true,

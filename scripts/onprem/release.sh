@@ -6,8 +6,8 @@
 #   scripts/onprem/release.sh --run-dir DIR --step mirror
 #   scripts/onprem/release.sh --run-dir DIR --step curate [--list PATH_OR_URL] [--dry-run]
 #   scripts/onprem/release.sh --run-dir DIR --step seed [--sample 1pct]
-#   scripts/onprem/release.sh --run-dir DIR --step release [--split-docs N] (--expect-revoked N | --no-db-holds)
-#   scripts/onprem/release.sh --run-dir DIR --step finish --index-version V [--split-docs N] (--expect-revoked N | --no-db-holds)
+#   scripts/onprem/release.sh --run-dir DIR --step release [--split-docs N] [--long-s-search] (--expect-revoked N | --no-db-holds)
+#   scripts/onprem/release.sh --run-dir DIR --step finish --index-version V [--split-docs N] [--long-s-search] (--expect-revoked N | --no-db-holds)
 #   scripts/onprem/release.sh --run-dir DIR --step publish (--dry-run | --cosmos-endpoint URL) --app-url URL --spare-url URL
 #   scripts/onprem/release.sh --run-dir DIR --step restore [--dry-run]
 #   scripts/onprem/release.sh --run-dir DIR --step ready --app-url URL --index-version V
@@ -75,13 +75,18 @@
 #          rows, and --expect-revoked N stops it before publishing if fewer than N
 #          pages came out revoked (ocr_local.json kept.revoked). Give N, or
 #          --no-db-holds on purpose to run without the holds; the two conflict.
+#          --long-s-search (off by default) also makes early English pages
+#          findable by words whose long s our OCR read as f (05 §5.5.7,
+#          #2400). It builds text_layout 4, so the serving API must know that
+#          layout before the version is published.
 # finish   finishes the release of version V in DIR when it stopped after its
 #          main index passed the exact count (its merge wait ran out):
 #          usnm-ingest release-finish with the release's settings, checked
 #          against DIR/release.log. Its merge wait is
 #          USNM_FINISH_MERGE_TIMEOUT_SECS (default 86400). Give it the
 #          release's Kafka settings (USNM_WRITER_KAFKA and its partitions)
-#          and --split-docs, and log it to another file than release.log. Give it
+#          and --split-docs, and --long-s-search if the release had it, and
+#          log it to another file than release.log. Give it
 #          the release's --expect-revoked or --no-db-holds too.
 #          Give it the release's --expect-revoked or --no-db-holds as well.
 # publish  copies the staged version into the index account and the lake
@@ -139,8 +144,8 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,138s/^# \{0,1\}//p' "$0" >&2; exit 2; }
-EXPECT_REVOKED="" NO_DB_HOLDS=false
+usage() { sed -n '2,143s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+EXPECT_REVOKED="" NO_DB_HOLDS=false LONG_S=()
 RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" SPARE_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -155,6 +160,7 @@ while [ $# -gt 0 ]; do
     --cosmos-endpoint) COSMOS_ENDPOINT=${2:-}; shift 2 ;;
     --expect-revoked) EXPECT_REVOKED=${2:-}; shift 2 ;;
     --no-db-holds) NO_DB_HOLDS=true; shift ;;
+    --long-s-search) LONG_S=(--long-s-search); shift ;;
     --dry-run) DRY_RUN=true; shift ;;
     --delete) DELETE=true; shift ;;
     -h|--help) usage ;;
@@ -373,6 +379,7 @@ esac
 SETTINGS=(--full --stage-index-storage
   --american-stories --ja-latin --ocr-local
   --partition-decade --single-text-field --page-language --split-docs "$SPLIT_DOCS"
+  ${LONG_S[@]+"${LONG_S[@]}"}
   ${HOLDS[@]+"${HOLDS[@]}"}
   --quickwit-bin "$QUICKWIT"
   --quickwit-metastore "file://$RUN/qw" --quickwit-index-root "file://$RUN/qw")

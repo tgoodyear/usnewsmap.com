@@ -12,7 +12,9 @@
 //!   gate's result and the page's agreeing share;
 //! - `vlm_page_cost.jsonl`: one row per result and page, for `quality.vlm_page_cost`: GPU
 //!   seconds for every returned result, a second replica, a third and an invalid one included;
-//! - `summary.json`.
+//! - `summary.json`;
+//! - `qwen-coverage.json`, last: which spool files this publication accounts for (#2407,
+//!   [`crate::quality::qwen_coverage`]).
 //!
 //! Nothing here writes `ocr-local`, `ocr-out` or the search index, and the held root may not be
 //! under a directory with one of those names. A page is acceptable ([`PageRow::accepted`]) when
@@ -24,6 +26,7 @@ use super::consensus::{self, Record, MAX_RECORD};
 use super::page_assemble::{self, Facts, Inputs, RegionIn};
 use super::page_mode::{BundleProvenance, PageProvenance, PROVENANCE_FILE};
 use super::{units, validate, JOB_FILE};
+use crate::quality::qwen_coverage;
 use crate::{atomic, read};
 use anyhow::{ensure, Context};
 use serde::Serialize;
@@ -509,6 +512,11 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         Err(e) => return Err(e).context("reading the staging root"),
     };
     unit_dirs.sort();
+    // The spool as it is before any result is read: what the coverage record can claim (#2407).
+    let mut coverage = qwen_coverage::list_page_mode(&opts.root, &opts.spool)?;
+    // The unit whose text the held page has. A page two units read is written twice, and only
+    // the last one's text is in the held root.
+    let mut held_from: BTreeMap<String, String> = BTreeMap::new();
     // The checked results are listed once, not for each unit.
     let seen = opts.seen.as_deref().map(Seen::scan).transpose()?;
     let mut summary = Summary::default();
@@ -538,13 +546,8 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
             }
             _ => Vec::new(),
         };
-        let rows = cost_rows(
-            &staged,
-            &job,
-            &results,
-            canonical_index(&results, canon.as_ref()),
-            &agreeing_shas,
-        );
+        let canonical_at = canonical_index(&results, canon.as_ref());
+        let rows = cost_rows(&staged, &job, &results, canonical_at, &agreeing_shas);
         summary.cost_rows += rows.len();
         costs.extend(rows);
         let Some(canon) = canon else {
@@ -560,6 +563,14 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
             continue;
         };
         if canon.result.outcome != Outcome::Ok {
+            // No text of an unfinished result is held, the regions it did read included. Its
+            // canonical result's cost rows are what this publication keeps of it: one for each
+            // staged page, and only when `--seen` has that result.
+            if canonical_at.is_some() {
+                for p in &staged {
+                    coverage.joined_from(&job.workunit(), p.doc_id);
+                }
+            }
             summary.unfinished += 1;
             summary.units_invalid += 1;
             summary.pages_invalid += staged.len();
@@ -575,7 +586,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         };
         let tag = engine_tag(&job.engine, &opts.weights_lock)?.to_string();
         let pair = states.results.clone();
-        let canonical_name = canonical_index(&results, Some(&canon)).map(|i| results[i].0.clone());
+        let canonical_name = canonical_at.map(|i| results[i].0.clone());
         let refused_before = summary.refused;
         for p in &staged {
             match hold_page(
@@ -592,10 +603,13 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
                 Ok(row) => {
                     summary.held += 1;
                     summary.accepted += usize::from(row.accepted);
+                    held_from.insert(p.doc_id.to_owned(), job.workunit());
                     pages.push(row);
                 }
                 Err(e) => {
                     eprintln!("{}: not held: {e:#}", p.doc_id);
+                    // A page an earlier unit held may have been written over in part.
+                    held_from.remove(p.doc_id);
                     summary.refused += 1;
                 }
             }
@@ -604,11 +618,31 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     }
     pages.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
     costs.sort_by(|a, b| (&a.doc_id, &a.result_name).cmp(&(&b.doc_id, &b.result_name)));
-    atomic(&opts.held.join(OCR_OUTPUTS_FILE), &jsonl(&pages)?)?;
-    atomic(&opts.held.join(COST_FILE), &jsonl(&costs)?)?;
+    for (doc, workunit) in &held_from {
+        coverage.joined_from(workunit, doc);
+    }
+    let mut tables = BTreeMap::new();
+    for (name, bytes) in [
+        (OCR_OUTPUTS_FILE, jsonl(&pages)?),
+        (COST_FILE, jsonl(&costs)?),
+    ] {
+        atomic(&opts.held.join(name), &bytes)?;
+        tables.insert(name.to_owned(), sha256(&bytes));
+    }
     atomic(
         &opts.held.join(SUMMARY_FILE),
         &serde_json::to_vec_pretty(&summary)?,
+    )?;
+    // After the tables it describes and with their digests, as `quality collect` writes it: a
+    // run that stops before this leaves a record that does not match its tables. The campaign
+    // is the staging root's name.
+    let campaign = std::fs::canonicalize(&opts.root)
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    atomic(
+        &opts.held.join(qwen_coverage::FILE),
+        &serde_json::to_vec(&coverage.record(&campaign, tables))?,
     )?;
     Ok(summary)
 }
@@ -685,12 +719,16 @@ fn hold_page(
     })?;
     let page_dir = opts.held.join(p.doc_id);
     std::fs::create_dir_all(&page_dir)?;
-    // A page directory that is a symlink out of the held root is not written through.
+    // A page directory that is a symlink is not written through, wherever it leads. Out of the
+    // held root it could reach a published tree. Into it, two pages would share a directory, and
+    // the coverage record would count a page the other one's text had replaced. `opts.held` is
+    // resolved, so a real directory resolves to its own path.
     let resolved = std::fs::canonicalize(&page_dir)?;
     ensure!(
-        resolved.starts_with(&opts.held) && !is_held_path(&resolved),
-        "{}: the page directory resolves outside the held root",
-        p.doc_id
+        resolved == page_dir,
+        "{}: the page directory resolves to {}",
+        p.doc_id,
+        resolved.display()
     );
     atomic(&page_dir.join(ALTO_OUT), assembled.alto.as_bytes())?;
     atomic(
@@ -746,8 +784,10 @@ mod tests {
     use crate::qwen::page_mode::{Params, Stats};
     use crate::qwen::validate::{compare_with, load, BundleVerdict, Compare, Rule};
     use usnm_ocr_contract::{
-        quality::Input,
-        qwen::{Crop, Model, PageMode, Reading, Region, PROMPT_VERSION_XIAOMI, VERSION},
+        quality::{BundleSlice, Input},
+        qwen::{
+            BundlePage, Crop, Model, PageMode, Reading, Region, PROMPT_VERSION_XIAOMI, VERSION,
+        },
     };
 
     const DOC: &str = "sn1_1900-01-01_ed-1_seq-1";
@@ -939,17 +979,11 @@ mod tests {
         job: Job,
     }
 
-    fn world(a: &[(&str, &str)], b: &[(&str, &str)]) -> World {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let job = job();
-        let unit = units(&root.join("stage")).join(DOC);
-        std::fs::create_dir_all(&unit).unwrap();
-        std::fs::write(unit.join(JOB_FILE), serde_json::to_vec(&job).unwrap()).unwrap();
-        let prov = PageProvenance {
+    fn provenance(doc: &str) -> PageProvenance {
+        PageProvenance {
             schema: 1,
             campaign: "x08-eng-pilot".into(),
-            doc_id: DOC.into(),
+            doc_id: doc.into(),
             quality_sha256: sha256(b"q"),
             loc_alto_sha256: sha256(ALTO.as_bytes()),
             page_sha256: sha256(b"jpg"),
@@ -960,15 +994,38 @@ mod tests {
             est_fast_secs: 400,
             deadline_secs: 3600,
             stratum: None,
-        };
-        std::fs::write(
-            unit.join(PROVENANCE_FILE),
-            serde_json::to_vec(&prov).unwrap(),
+        }
+    }
+
+    fn world(a: &[(&str, &str)], b: &[(&str, &str)]) -> World {
+        world_of(
+            job(),
+            &serde_json::to_vec(&provenance(DOC)).unwrap(),
+            &[DOC],
+            a,
+            b,
         )
-        .unwrap();
-        let q = root.join("quality").join("pages").join(DOC);
-        std::fs::create_dir_all(&q).unwrap();
-        std::fs::write(q.join(crate::quality::ALTO_FILE), ALTO).unwrap();
+    }
+
+    /// One staged unit for `job` over `docs`, with results `a` and `b` from two hosts.
+    fn world_of(
+        job: Job,
+        prov: &[u8],
+        docs: &[&str],
+        a: &[(&str, &str)],
+        b: &[(&str, &str)],
+    ) -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let unit = units(&root.join("stage")).join(DOC);
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::write(unit.join(JOB_FILE), serde_json::to_vec(&job).unwrap()).unwrap();
+        std::fs::write(unit.join(PROVENANCE_FILE), prov).unwrap();
+        for doc in docs {
+            let q = root.join("quality").join("pages").join(doc);
+            std::fs::create_dir_all(&q).unwrap();
+            std::fs::write(q.join(crate::quality::ALTO_FILE), ALTO).unwrap();
+        }
         // Two hosts' results, compared under page-blocks-v1.
         let res = root.join("res");
         std::fs::create_dir_all(&res).unwrap();
@@ -1180,6 +1237,359 @@ mod tests {
         let mut unseen = w.opts.clone();
         unseen.seen = None;
         assert_eq!(run(&unseen).unwrap().cost_rows, 0);
+    }
+
+    fn coverage(opts: &Options) -> qwen_coverage::Record {
+        serde_json::from_slice(&std::fs::read(opts.held.join(qwen_coverage::FILE)).unwrap())
+            .unwrap()
+    }
+
+    /// The state, joined pages and `accounted` of the record's only unit.
+    fn only(opts: &Options) -> (qwen_coverage::State, usize, bool) {
+        let record = coverage(opts);
+        assert_eq!(record.units.len(), 1);
+        let u = &record.units[0];
+        (u.state, u.pages_joined, u.accounted)
+    }
+
+    #[test]
+    fn the_coverage_record_accounts_only_for_what_this_run_kept() {
+        use qwen_coverage::State;
+        let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
+        let w = world(&all, &all);
+        run(&w.opts).unwrap();
+        let record = coverage(&w.opts);
+        assert_eq!(record.campaign, "stage");
+        assert_eq!(
+            record.qwen_root,
+            std::fs::canonicalize(&w.opts.root)
+                .unwrap()
+                .display()
+                .to_string()
+        );
+        assert_eq!((record.counts.staged, record.counts.files), (1, 3));
+        assert_eq!(only(&w.opts), (State::Result, 1, true));
+        assert_eq!(record.tables.len(), 2);
+        for name in [OCR_OUTPUTS_FILE, COST_FILE] {
+            let bytes = std::fs::read(w.opts.held.join(name)).unwrap();
+            assert_eq!(record.tables[name], sha256(&bytes));
+        }
+
+        // Judged by no pair: a later compare may still judge it, so nothing is claimed.
+        let mut unjudged = w.opts.clone();
+        unjudged.crop_states = w.opts.held.join("empty-states");
+        std::fs::create_dir_all(&unjudged.crop_states).unwrap();
+        run(&unjudged).unwrap();
+        assert_eq!(only(&unjudged), (State::Result, 0, false));
+
+        // One output so far, then a unit BOINC gave up.
+        let early = Options {
+            spool: w.opts.held.join("early-spool"),
+            ..w.opts.clone()
+        };
+        std::fs::create_dir_all(&early.spool).unwrap();
+        let wu = w.job.workunit();
+        let diag = early
+            .spool
+            .join(format!("{wu}__file_{}", super::super::DIAG_FILE));
+        std::fs::write(&diag, "diag").unwrap();
+        run(&early).unwrap();
+        assert_eq!(only(&early), (State::Partial, 0, false));
+        std::fs::remove_file(&diag).unwrap();
+        std::fs::write(early.spool.join(format!("{wu}_error")), "").unwrap();
+        run(&early).unwrap();
+        assert_eq!(only(&early), (State::GaveUp, 0, true));
+
+        // A page refused: LoC's ALTO changed since staging.
+        let alto = w.opts.quality_root.join("pages").join(DOC);
+        std::fs::write(
+            alto.join(crate::quality::ALTO_FILE),
+            ALTO.replace("shlp", "ship"),
+        )
+        .unwrap();
+        assert_eq!(run(&w.opts).unwrap().refused, 1);
+        assert_eq!(only(&w.opts), (State::Result, 0, false));
+    }
+
+    const DOC2: &str = "sn1_1900-01-01_ed-1_seq-2";
+
+    /// A two-page bundle: [`job`]'s regions on `DOC` and again on `DOC2`.
+    fn bundle_world() -> World {
+        let one = job();
+        let mut j = one.clone();
+        j.crops.clear();
+        let regions = &mut j.page_mode.as_mut().unwrap().regions;
+        regions.clear();
+        for (at, doc) in [DOC, DOC2].into_iter().enumerate() {
+            j.pages.push(BundlePage {
+                crops: one.crops.clone(),
+                doc_id: doc.into(),
+                group: one.group.clone(),
+                input: BundleSlice::of(3 * at as u64, b"jpg", &one.input.source),
+                language: one.language.clone(),
+            });
+            j.crops.extend(one.crops.iter().map(|c| Crop {
+                id: format!("{doc}:{}", c.id),
+                ..c.clone()
+            }));
+            let own = &one.page_mode.as_ref().unwrap().regions;
+            regions.extend(own.iter().map(|r| Region {
+                id: format!("{doc}:{}", r.id),
+                ..r.clone()
+            }));
+        }
+        j.input.bytes = 6;
+        j.input.sha256 = sha256(b"jpgjpg");
+        j.id = j.identity().unwrap();
+        j.validate().unwrap();
+        let prov = BundleProvenance {
+            schema: 1,
+            campaign: "x08-eng-pilot".into(),
+            est_fast_secs: 800,
+            min_unit_secs: 0,
+            pages: vec![provenance(DOC), provenance(DOC2)],
+        };
+        let ids: Vec<String> = j.crops.iter().map(|c| c.id.clone()).collect();
+        let texts: Vec<(&str, &str)> = ids
+            .iter()
+            .map(String::as_str)
+            .zip([R1, R2, R1, R1, R2, R1])
+            .collect();
+        let prov = serde_json::to_vec(&prov).unwrap();
+        world_of(j, &prov, &[DOC, DOC2], &texts, &texts)
+    }
+
+    /// The accounting of the record's only unit, and the pages with a canonical cost row.
+    fn accounting(opts: &Options) -> (usize, usize, bool, Vec<String>) {
+        let record = coverage(opts);
+        assert_eq!(record.units.len(), 1);
+        let u = &record.units[0];
+        let costs = std::fs::read_to_string(opts.held.join(COST_FILE)).unwrap();
+        let canonical = costs
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|c| c["canonical"] == true)
+            .map(|c| c["doc_id"].as_str().unwrap().to_owned())
+            .collect();
+        (u.pages, u.pages_joined, u.accounted, canonical)
+    }
+
+    /// Copies the checked copy of `w`'s first result to another result name, as a later
+    /// execution that returned the same bytes leaves it.
+    fn duplicate(w: &World, n: u32) {
+        let seen = w.opts.seen.as_ref().unwrap();
+        let wu = w.job.workunit();
+        let to = seen.join(format!("{wu}_{n}"));
+        std::fs::create_dir_all(&to).unwrap();
+        for f in [super::super::READINGS_FILE, super::super::RESULT_FILE] {
+            std::fs::copy(seen.join(format!("{wu}_0")).join(f), to.join(f)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_partly_held_bundle_is_not_accounted_for() {
+        let both = vec![DOC.to_owned(), DOC2.to_owned()];
+        let w = bundle_world();
+        assert_eq!(run(&w.opts).unwrap().held, 2);
+        assert_eq!(accounting(&w.opts), (2, 2, true, both.clone()));
+        // One page refused: LoC's ALTO changed since staging. Both pages still have a canonical
+        // cost row, which accounts for no page of a result that finished.
+        let alto = w.opts.quality_root.join("pages").join(DOC2);
+        std::fs::write(
+            alto.join(crate::quality::ALTO_FILE),
+            ALTO.replace("shlp", "ship"),
+        )
+        .unwrap();
+        for later in [false, true] {
+            if later {
+                duplicate(&w, 2);
+            }
+            let s = run(&w.opts).unwrap();
+            assert_eq!((s.held, s.refused), (1, 1));
+            assert_eq!(accounting(&w.opts), (2, 1, false, both.clone()));
+        }
+    }
+
+    /// A page directory that is a link to another page's: the second page is refused, so it never
+    /// replaces the first one's text while the record counts both.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_directory_linked_to_another_is_refused_and_not_accounted_for() {
+        let w = bundle_world();
+        let first = w.opts.held.join(DOC);
+        std::fs::create_dir_all(&first).unwrap();
+        std::os::unix::fs::symlink(&first, w.opts.held.join(DOC2)).unwrap();
+        let s = run(&w.opts).unwrap();
+        assert_eq!((s.held, s.refused), (1, 1));
+        let (_, joined, accounted, _) = accounting(&w.opts);
+        assert_eq!((joined, accounted), (1, false));
+        let blocks = std::fs::read_to_string(first.join(BLOCKS_OUT)).unwrap();
+        assert!(blocks.contains(DOC) && !blocks.contains(DOC2), "{blocks}");
+    }
+
+    #[test]
+    fn an_unfinished_bundle_is_accounted_for_page_by_page_and_once() {
+        let both = vec![DOC.to_owned(), DOC2.to_owned()];
+        let w = bundle_world();
+        // The deadline passed after the first page's regions.
+        let wu = w.job.workunit();
+        let path = |f: &str| w.opts.spool.join(format!("{wu}__file_{f}"));
+        let mut readings: Readings =
+            serde_json::from_slice(&std::fs::read(path(super::super::READINGS_FILE)).unwrap())
+                .unwrap();
+        readings.outcome = Outcome::Timeout;
+        readings.readings.truncate(3);
+        spool_unfinished(&w, &readings);
+        let s = run(&w.opts).unwrap();
+        assert_eq!((s.unfinished, s.held, s.cost_rows), (1, 0, 4));
+        assert_eq!(accounting(&w.opts), (2, 2, true, both.clone()));
+        // The same bytes again under a later result name: more cost rows, the same accounting.
+        duplicate(&w, 2);
+        assert_eq!(run(&w.opts).unwrap().cost_rows, 6);
+        assert_eq!(accounting(&w.opts), (2, 2, true, both));
+        // The other host's rows are not the canonical result's, so they account for nothing.
+        for n in [0, 2] {
+            std::fs::remove_dir_all(w.opts.seen.as_ref().unwrap().join(format!("{wu}_{n}")))
+                .unwrap();
+        }
+        assert_eq!(run(&w.opts).unwrap().cost_rows, 2);
+        assert_eq!(accounting(&w.opts), (2, 0, false, vec![]));
+    }
+
+    /// Makes `readings`, of a result that did not finish, the canonical result of `w`'s unit:
+    /// in the spool, and as its first checked result.
+    fn spool_unfinished(w: &World, readings: &Readings) {
+        let wu = w.job.workunit();
+        let spooled = |f: &str| w.opts.spool.join(format!("{wu}__file_{f}"));
+        let rb = serde_json::to_vec(readings).unwrap();
+        let mut manifest: ResultManifest =
+            serde_json::from_slice(&std::fs::read(spooled(super::super::RESULT_FILE)).unwrap())
+                .unwrap();
+        manifest.outcome = readings.outcome;
+        manifest.device = readings.device.clone();
+        manifest.model = readings.model.clone();
+        manifest.read = readings.readings.len() as u32;
+        manifest.readings_bytes = rb.len() as u64;
+        manifest.readings_sha256 = sha256(&rb);
+        let mb = serde_json::to_vec(&manifest).unwrap();
+        let seen = w.opts.seen.clone().unwrap().join(format!("{wu}_0"));
+        for (name, bytes) in [
+            (super::super::READINGS_FILE, &rb),
+            (super::super::RESULT_FILE, &mb),
+        ] {
+            std::fs::write(spooled(name), bytes).unwrap();
+            std::fs::write(seen.join(name), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_result_that_did_not_finish_is_accounted_for_by_its_cost_row() {
+        use qwen_coverage::State;
+        let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
+        let w = world(&all, &all);
+        let wu = w.job.workunit();
+        // The canonical result, in the spool and among the checked ones, found no GPU.
+        let readings = Readings {
+            refused: Vec::new(),
+            v: VERSION,
+            job_id: w.job.id.clone(),
+            device: "none".into(),
+            diag: Default::default(),
+            model: None,
+            outcome: Outcome::NoGpu,
+            prompt_version: PROMPT_VERSION_XIAOMI,
+            readings: Vec::new(),
+        };
+        spool_unfinished(&w, &readings);
+        let seen = w.opts.seen.clone().unwrap().join(format!("{wu}_0"));
+        assert_eq!(run(&w.opts).unwrap().unfinished, 1);
+        assert_eq!(only(&w.opts), (State::Result, 1, true));
+        // Without its checked copy no row names it, and with no `--seen` there is no row at all.
+        std::fs::remove_dir_all(&seen).unwrap();
+        assert_eq!(run(&w.opts).unwrap().unfinished, 1);
+        assert_eq!(only(&w.opts), (State::Result, 0, false));
+        let mut unseen = w.opts.clone();
+        unseen.seen = None;
+        run(&unseen).unwrap();
+        assert_eq!(only(&unseen), (State::Result, 0, false));
+    }
+
+    #[test]
+    fn a_unit_whose_held_page_another_unit_wrote_over_is_not_accounted_for() {
+        let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
+        let w = world(&all, &all);
+        // The same page staged again under other limits: another job, with its own result and
+        // pair record. Its directory sorts after the first, so its text is what stays held.
+        let mut again = w.job.clone();
+        again.gpu_timeout_secs += 1;
+        again.id = again.identity().unwrap();
+        let first = units(&w.opts.root).join(DOC);
+        let second = units(&w.opts.root).join(format!("{DOC}-again"));
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join(JOB_FILE), serde_json::to_vec(&again).unwrap()).unwrap();
+        std::fs::copy(first.join(PROVENANCE_FILE), second.join(PROVENANCE_FILE)).unwrap();
+        let res = w.opts.held.with_file_name("res");
+        let pair: Vec<_> = (0..2)
+            .map(|n| {
+                write_result(
+                    &res,
+                    &format!("{}_{n}", again.workunit()),
+                    &again,
+                    &all,
+                    "4",
+                )
+            })
+            .collect();
+        let _ = compare_with(
+            &pair[0],
+            &pair[1],
+            Compare {
+                min_dice: 0.5,
+                rule: Rule::PageBlocksV1,
+                bundle_verdict: BundleVerdict::Unit,
+                log: None,
+                pages: None,
+                crop_states: Some(&w.opts.crop_states),
+                guard_job: None,
+            },
+        );
+        for (src, out) in pair[0].iter().zip(super::super::outputs()) {
+            std::fs::copy(
+                src,
+                w.opts
+                    .spool
+                    .join(format!("{}__file_{out}", again.workunit())),
+            )
+            .unwrap();
+        }
+        assert_eq!(run(&w.opts).unwrap().held, 2);
+        let accounted: BTreeMap<String, bool> = coverage(&w.opts)
+            .units
+            .into_iter()
+            .map(|u| (u.workunit, u.accounted))
+            .collect();
+        assert_eq!(
+            accounted,
+            BTreeMap::from([(w.job.workunit(), false), (again.workunit(), true)])
+        );
+    }
+
+    #[test]
+    fn a_unit_this_collector_does_not_read_is_staged_and_not_listed() {
+        let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
+        let w = world(&all, &all);
+        let mut other = w.job.clone();
+        other.page_mode = None;
+        other.id = other.identity().unwrap();
+        let unit = units(&w.opts.root).join("crops");
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::write(unit.join(JOB_FILE), serde_json::to_vec(&other).unwrap()).unwrap();
+        let marker = format!("{}_error", other.workunit());
+        std::fs::write(w.opts.spool.join(marker), "").unwrap();
+        run(&w.opts).unwrap();
+        let record = coverage(&w.opts);
+        assert_eq!((record.counts.staged, record.units.len()), (2, 1));
+        assert_eq!(record.units[0].workunit, w.job.workunit());
     }
 
     #[test]

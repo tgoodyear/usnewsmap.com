@@ -36,13 +36,16 @@
 #                   [--max-pause-mins N] [--bridge-lock-wait-mins N]
 #                   [--skip-if-busy] [--skip-if-idle] [--alongside] [--short-pause] [--copy-beside-bridge]
 #                   [--yield-backlog N --yield-journals-under N]
+#                   [--gold-wait-hours N [--gold-wait-pages N] [--gold-wait-journals-under N]]
+#
+# --pages is 1 to 20000; above 5000 it needs --alongside and --wait-mins 120 or more.
 #
 # --alongside (default off) pauses the controller only while a batch is dispatched. The bridge step
 # was about two thirds of a batch's time (0.6 of 0.9 s a page, 29 Nov 2026), all of it with the
 # main plan's timer stopped, so the archive's pages per hour and the refill's came out of the same
 # hour. With the flag, once a batch has its dispatch receipt the run lets the tick lock and the
 # archive lock go (with the gap file, as --gap-mins does), starts the controller, and bridges the
-# batch while it ticks. The BOINC host's step then takes its locks for up to about a minute at a time
+# batch while it ticks. The BOINC host's step then takes its locks for up to about 90 seconds at a time
 # (ARCHIVE_SLICE_SECS), so ticks' own host steps run between two slices. A batch left unbridged by
 # an earlier run is bridged first, before anything is paused. The next batch pauses the controller
 # again only once the tick started after the last pause has ended, so at least one tick runs between
@@ -97,6 +100,19 @@
 # during the bridge step, when neither the hand-off nor a finished batch shows such a job, and could
 # export its page again under the same id. Run it by itself, with the controller paused. Install the archive tool and the
 # batch_scheduler.py beside it that know the flag, on the controller host, before setting it.
+#
+# --include-penn-state (#1592; default off) also archives the Penn State pages whose checked result is
+# kept, whichever plan exported them. Their accepted/ files stay in the hand-off. Install the bridge
+# image whose export knows such a page, and the archive tool on both hosts, before setting it.
+#
+# --gold-wait-hours N (default 0, off) leaves a held page whose BOINC host only lacked a gold report on
+# the hand-off for N hours. Once the host has a report its page can be published from there; an archived
+# page needs an operator's restore first. At most --gold-wait-pages of them stay (default 20000), the
+# newest, and older ones are archived as before. They count as journals: keep the number well below
+# what --yield-journals-under leaves free under --journal-low-mark. With --gold-wait-journals-under N
+# (default 0, off) none of them stays while the hand-off has N journals or more, so they can't stop the
+# refill: set it below --journal-low-mark. With --short-pause, a run whose pre-copy finds no page to take
+# ends without pausing the controller. Install the archive tool that knows the flags before setting them.
 #
 # --bridge-lock-wait-mins N (#2118; default 0, off; 1 to 30) moves the wait for the BOINC host's
 # bridge step locks out of the pause. The bridge step takes the host's step lock, which a Qwen
@@ -233,15 +249,18 @@ TOOL=$HERE/archive_history.py
 CONFIG=/etc/usnm/boinc-priority-controller.json
 STATE_DIR=/var/lib/usnm-priority-controller
 ARCHIVE=/srv/usnm-archive
+# The largest batch the serial bridge step takes, and the least --wait-mins for a larger one.
+SERIAL_PAGES=5000 BIG_BATCH_WAIT_MINS=120
 PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
 SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false SHORT_PAUSE=false COPY_BESIDE=false
 YIELD_BACKLOG=0 YIELD_JOURNALS=0
-INCLUDE_FAILED=false FAILED_MIN_AGE=168
+INCLUDE_FAILED=false FAILED_MIN_AGE=168 INCLUDE_PENN_STATE=false
+GOLD_WAIT_HOURS=0 GOLD_WAIT_PAGES=20000 GOLD_WAIT_JOURNALS=0
 # How old the state file's counts may be, in seconds, to hold a batch back.
 YIELD_STATE_SECS=10800
 # --alongside: how long the BOINC host's bridge step holds its locks at a time.
-SLICE_SECS=60
+SLICE_SECS=90
 # The most a wait outside the pause for the BOINC host's bridge step locks may take, in minutes
 # (--bridge-lock-wait-mins): the archive tool's own default for the bridge step.
 HOST_LOCK_WAIT_MAX_MINS=30
@@ -263,7 +282,11 @@ while [ $# -gt 0 ]; do
     --pages) [ $# -ge 2 ] || usage; PAGES=$2; shift 2 ;;
     --min-age-hours) [ $# -ge 2 ] || usage; MIN_AGE=$2; shift 2 ;;
     --include-failed) INCLUDE_FAILED=true; shift ;;
+    --include-penn-state) INCLUDE_PENN_STATE=true; shift ;;
     --failed-min-age-hours) [ $# -ge 2 ] || usage; FAILED_MIN_AGE=$2; shift 2 ;;
+    --gold-wait-hours) [ $# -ge 2 ] || usage; GOLD_WAIT_HOURS=$2; shift 2 ;;
+    --gold-wait-pages) [ $# -ge 2 ] || usage; GOLD_WAIT_PAGES=$2; shift 2 ;;
+    --gold-wait-journals-under) [ $# -ge 2 ] || usage; GOLD_WAIT_JOURNALS=$2; shift 2 ;;
     --max-batches) [ $# -ge 2 ] || usage; MAX_BATCHES=$2; shift 2 ;;
     --wait-mins) [ $# -ge 2 ] || usage; WAIT_MINS=$2; shift 2 ;;
     --tool) [ $# -ge 2 ] || usage; TOOL=$2; shift 2 ;;
@@ -318,10 +341,19 @@ refresh_checks() {
   for dir in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do CHECKS+=(--check-state-dir "$dir"); done
 }
 refresh_checks
-for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS" "$FAILED_MIN_AGE"; do
-  [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins, --bridge-lock-wait-mins and --failed-min-age-hours are numbers"
+for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS" "$FAILED_MIN_AGE" "$GOLD_WAIT_HOURS" "$GOLD_WAIT_PAGES"; do
+  [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins, --bridge-lock-wait-mins, --failed-min-age-hours, --gold-wait-hours and --gold-wait-pages are numbers"
 done
-# What every dispatch call gets besides --include-held, dry runs included.
+# What every dispatch call gets, dry runs and pre-copies included.
+[[ $GOLD_WAIT_JOURNALS =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "--gold-wait-journals-under is a number"
+HELD_ARGS=(--include-held) GOLD_WAIT=false
+if $INCLUDE_PENN_STATE; then HELD_ARGS+=(--include-penn-state); fi
+if [ "$((10#$GOLD_WAIT_HOURS))" -gt 0 ]; then
+  GOLD_WAIT=true
+  HELD_ARGS+=(--gold-wait-hours "$GOLD_WAIT_HOURS" --gold-wait-pages "$GOLD_WAIT_PAGES"
+    --gold-wait-journals-under "$GOLD_WAIT_JOURNALS")
+fi
+# What every dispatch call but the pre-copy gets besides (the two don't go together).
 FAILED_ARGS=()
 if $INCLUDE_FAILED; then FAILED_ARGS=(--include-failed --failed-min-age-hours "$FAILED_MIN_AGE"); fi
 for n in "$YIELD_BACKLOG" "$YIELD_JOURNALS"; do
@@ -349,6 +381,10 @@ import handoff_ssh
 sys.exit(not handoff_ssh.detect(sys.argv[2])[0])
 ' "$HERE" "$CONFIG" || die "--alongside needs the on-prem hand-off: --ssh-reads and --local-lock in the flags file beside $CONFIG"
 [ "$MAX_BATCHES" -ge 1 ] && [ "$WAIT_MINS" -ge 1 ] || die "--max-batches and --wait-mins are at least 1"
+# Without --alongside the bridge step moves one page at a time (about 0.6 s each), with the controller
+# paused: more than 5,000 pages would run past the step's 60 minutes.
+[ "$PAGES" -le "$SERIAL_PAGES" ] || { $ALONGSIDE && [ "$WAIT_MINS" -ge "$BIG_BATCH_WAIT_MINS" ]; } ||
+  die "--pages above $SERIAL_PAGES needs --alongside and --wait-mins $BIG_BATCH_WAIT_MINS or more"
 [ -f "$TOOL" ] || die "no $TOOL"
 [ -d "$ARCHIVE/batches" ] || die "no $ARCHIVE/batches: the archive's own dataset isn't mounted"
 
@@ -472,7 +508,7 @@ if $SKIP_IF_IDLE; then
   if $idle; then
     [ -n "$QUEUED_MARKER" ] || mark_queued
     IDLE_OUT=$(mktemp)
-    timeout "$IDLE_CHECK_SECS" python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
+    timeout "$IDLE_CHECK_SECS" python3 "$TOOL" dispatch "${HELD_ARGS[@]}" --min-age-hours "$MIN_AGE" --pages "$PAGES" \
       ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
       ${CHECKS[@]+"${CHECKS[@]}"} > "$IDLE_OUT" &
     LOCK_WAITER=$!
@@ -580,6 +616,18 @@ if [ "$BRIDGE_LOCK_WAIT_MINS" -ne 0 ] && [ "$(systemctl is-active "$UNIT.timer" 
 fi
 exec 9> "$LOCK"
 take_lock 9
+# A batch keeps the size it was planned with: a run that finishes one above 5,000 pages needs the same
+# options as the run that began it, whatever its own --pages says. Under the archive lock, so none is added now.
+if ! $ALONGSIDE || [ "$WAIT_MINS" -lt "$BIG_BATCH_WAIT_MINS" ]; then
+  for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do
+    [ -f "$dir/manifest.json" ] && [ ! -f "$dir/receipts/bridge.json" ] || continue
+    unfinished_pages=$(python3 -c 'import json, sys
+print(len(json.load(open(sys.argv[1])).get("pages") or []))' "$dir/manifest.json") ||
+      die "cannot read the manifest of batch $(basename "$dir")"
+    [ "$unfinished_pages" -le "$SERIAL_PAGES" ] ||
+      die "batch $(basename "$dir") has $unfinished_pages pages and is not finished: it needs --alongside and --wait-mins $BIG_BATCH_WAIT_MINS or more"
+  done
+fi
 unmark_queued
 trap - TERM INT
 rm -f "$GAP_FILE"
@@ -972,7 +1020,21 @@ open_batch() {
 # is left of the run's time after a batch's expected share and PRE_COPY_RESERVE: the 60 s that
 # dispatch_tool gives a stopped tool before it is killed, and some for starting and ending it.
 PRE_COPY_RESERVE=75
+# --gold-wait-hours: whether the last pre-copy found no page to take, with the journals and the state
+# in agreement. A pause would find none either. Without that agreement the dispatch runs and reports it.
+NOTHING_TO_TAKE=false
+nothing_to_take() {
+  python3 -c '
+import json, sys
+lines = [l for l in open(sys.argv[1]) if l.startswith("{")]
+d = json.loads(lines[-1]) if lines else {}
+check = d.get("outstanding_pages") if isinstance(d.get("outstanding_pages"), dict) else {}
+sys.exit(type(d.get("pages")) is not int or d["pages"] != 0
+         or check.get("unchanged") is not True or check.get("error", "") is not None)
+' "$1"
+}
 pre_copy() {
+  NOTHING_TO_TAKE=false
   $SHORT_PAUSE || return 0
   ! open_batch || return 0
   local allowed left to status=0 started
@@ -985,9 +1047,10 @@ pre_copy() {
   fi
   [ "$allowed" -gt 0 ] || return 0
   to=$(mktemp) || { echo "warning: no temporary file for the pre-copy; the batch copies everything itself" >&2; return 0; }
-  dispatch_tool "$allowed" "$to" --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
+  dispatch_tool "$allowed" "$to" "${HELD_ARGS[@]}" --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
     ${CHECKS[@]+"${CHECKS[@]}"} --pre-copy || status=$?
   cat "$to"
+  if $GOLD_WAIT && [ "$status" -eq 0 ] && nothing_to_take "$to"; then NOTHING_TO_TAKE=true; fi
   rm -f "$to"
   [ "$status" -eq 0 ] ||
     echo "warning: the pre-copy failed (status $status, $((SECONDS - started)) s); the batch copies what is missing itself" >&2
@@ -1119,6 +1182,7 @@ for i in $(seq 1 "$MAX_BATCHES"); do
         if over_budget; then BUDGET_ENDED=true; break; fi
         if operator_paused; then OPERATOR_PAUSED=true; break; fi
         if yields_to_collect; then YIELDED=true; break; fi
+        ! $NOTHING_TO_TAKE || break
       fi
       pause_controller
       if over_budget; then BUDGET_ENDED=true; break; fi
@@ -1150,6 +1214,7 @@ for i in $(seq 1 "$MAX_BATCHES"); do
         if over_budget; then BUDGET_ENDED=true; break; fi
         if operator_paused; then OPERATOR_PAUSED=true; break; fi
         if yields_to_collect; then YIELDED=true; break; fi
+        ! $NOTHING_TO_TAKE || break
       fi
       pause_controller
       if over_budget; then BUDGET_ENDED=true; break; fi
@@ -1170,7 +1235,7 @@ for i in $(seq 1 "$MAX_BATCHES"); do
   mode=(--apply --confirm-controller-paused)
   ! $SHORT_PAUSE || mode+=(--short-pause)
   status=0
-  dispatch_tool 0 "$out" --include-held --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
+  dispatch_tool 0 "$out" "${HELD_ARGS[@]}" --min-age-hours "$MIN_AGE" --pages "$BATCH_PAGES" \
     ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} ${CHECKS[@]+"${CHECKS[@]}"} "${mode[@]}" || status=$?
   [ "$status" -eq 0 ] || { cat "$out"; die "the dispatch step failed; it resumes when run again"; }
   cat "$out"
@@ -1229,7 +1294,7 @@ let_locks_go
 if $ALONGSIDE && [ -n "$PAUSE_START" ]; then
   start_controller || die "the controller did not start before the closing dry run"
 fi
-python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
+python3 "$TOOL" dispatch "${HELD_ARGS[@]}" --min-age-hours "$MIN_AGE" --pages "$PAGES" \
   ${FAILED_ARGS[@]+"${FAILED_ARGS[@]}"} --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
   ${CHECKS[@]+"${CHECKS[@]}"} > "$out" &
 child=$!
@@ -1249,6 +1314,7 @@ batches = sys.argv[3].split()
 summary = {"event": "boinc_held_archive", "batches": batches, "pages": int(sys.argv[4]),
            "held": int(sys.argv[5]), "journals": d.get("journals"), "journal_cap": d.get("journal_cap"),
            "eligible_left": (d.get("pages") or {}).get("eligible"),
+           "held_for_a_gold_report": ((d.get("pages") or {}).get("skipped") or {}).get("held_for_a_gold_report"),
            "state": {k: len(state.get(k) or {}) for k in ("claims", "selected", "held_since", "archived_held")}}
 if not lines:
     summary["closing_dry_run"] = "failed"

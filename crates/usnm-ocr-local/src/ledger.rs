@@ -811,6 +811,32 @@ pub struct Listed {
     queued: bool,
 }
 
+impl Listed {
+    #[cfg(test)]
+    pub(crate) fn new(path: &str) -> Self {
+        Self {
+            path: path.into(),
+            queued: !path.contains("outcomes/"),
+        }
+    }
+
+    pub(crate) fn is_queued(&self) -> bool {
+        self.queued
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// By day, and in a day the queued files first, so that a request comes before its outcome.
+    /// A file's name does not give its place: some start with a time and some with a hash.
+    pub(crate) fn order(&self) -> (&str, bool, &str) {
+        let (dir, name) = self.path.rsplit_once('/').unwrap_or_default();
+        let day = dir.rsplit('/').next().unwrap_or_default();
+        (day, !self.queued, name)
+    }
+}
+
 /// One ledger file, read and decoded, for [`Tracked::merge`].
 #[derive(Debug)]
 pub struct LedgerFile {
@@ -818,10 +844,45 @@ pub struct LedgerFile {
     rows: Rows,
 }
 
+impl LedgerFile {
+    fn decode(path: String, queued: bool, bytes: Bytes) -> anyhow::Result<Self> {
+        let rows = if queued {
+            let run = path
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".parquet"))
+                .unwrap_or_default()
+                .to_owned();
+            let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
+            Rows::Queued { run, rows }
+        } else {
+            Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
+        };
+        Ok(Self { path, rows })
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+}
+
 #[derive(Debug)]
-enum Rows {
+pub(crate) enum Rows {
     Queued { run: String, rows: Vec<Queued> },
     Outcomes(Vec<Outcome>),
+}
+
+impl Rows {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Rows::Queued { rows, .. } => rows.len(),
+            Rows::Outcomes(rows) => rows.len(),
+        }
+    }
 }
 
 /// Lists the ledger's files: the queued ones, then the outcomes.
@@ -837,6 +898,24 @@ pub async fn list_files(curated: &dyn ObjectStore) -> anyhow::Result<Vec<Listed>
     Ok(listed)
 }
 
+/// Ledger files decoded at once in this process, whatever loads they belong to.
+static DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+/// Runs `decode` on a blocking thread under a permit from `limit`. A started decode outlives a
+/// cancelled load, so it holds its permit itself: a reload waits for it and never adds to it.
+async fn decode_within<T: Send + 'static>(
+    limit: &'static tokio::sync::Semaphore,
+    decode: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let permit = limit.acquire().await.context("waiting to decode")?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        decode()
+    })
+    .await
+    .context("decoding a ledger file")?
+}
+
 /// Reads and decodes one listed file, using `cache` as [`load_cached`] does.
 pub async fn read_file(
     curated: &dyn ObjectStore,
@@ -845,19 +924,9 @@ pub async fn read_file(
 ) -> anyhow::Result<LedgerFile> {
     let Listed { path, queued } = listed;
     let bytes = ledger_file(curated, &path, cache).await?;
-    let rows = if queued {
-        let run = path
-            .rsplit('/')
-            .next()
-            .and_then(|name| name.strip_suffix(".parquet"))
-            .unwrap_or_default()
-            .to_owned();
-        let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
-        Rows::Queued { run, rows }
-    } else {
-        Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
-    };
-    Ok(LedgerFile { path, rows })
+    // Decoding is most of a load's work, so files read at once are decoded at once too, each on
+    // a blocking thread, not in turn on the reader's own.
+    decode_within(&DECODES, move || LedgerFile::decode(path, queued, bytes)).await
 }
 
 /// One ledger file's bytes, from `cache` if it holds them. A partly written copy can't be read:
@@ -906,18 +975,7 @@ pub async fn write_queued(
     if rows.is_empty() {
         return Ok(None);
     }
-    let path = queued_path(at, run);
-    if !curated
-        .put_new(
-            &path,
-            encode_queued(rows)?,
-            "application/vnd.apache.parquet",
-        )
-        .await?
-    {
-        bail!("{path} already exists");
-    }
-    Ok(Some(path))
+    write_new(curated, queued_path(at, run), true, encode_queued(rows)?).await
 }
 
 /// Write outcome rows as one create-only file; `None` for no rows.
@@ -930,16 +988,35 @@ pub async fn write_outcomes(
     if rows.is_empty() {
         return Ok(None);
     }
-    let path = outcomes_path(at, run);
+    write_new(
+        curated,
+        outcomes_path(at, run),
+        false,
+        encode_outcomes(rows)?,
+    )
+    .await
+}
+
+/// Creates a ledger file and then, if this process writes to the page table too
+/// ([`crate::page_mirror`]), offers it the file as any reader would decode it. That never fails.
+async fn write_new(
+    curated: &dyn ObjectStore,
+    path: String,
+    queued: bool,
+    bytes: Vec<u8>,
+) -> anyhow::Result<Option<String>> {
+    let mirror = crate::page_mirror::installed().map(|m| (m, Bytes::from(bytes.clone())));
     if !curated
-        .put_new(
-            &path,
-            encode_outcomes(rows)?,
-            "application/vnd.apache.parquet",
-        )
+        .put_new(&path, bytes, "application/vnd.apache.parquet")
         .await?
     {
         bail!("{path} already exists");
+    }
+    if let Some((mirror, bytes)) = mirror {
+        match LedgerFile::decode(path.clone(), queued, bytes) {
+            Ok(file) => mirror.ledger_file(&file).await,
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "page table: file not applied"),
+        }
     }
     Ok(Some(path))
 }
@@ -1013,5 +1090,46 @@ mod tests {
         // An outcome read out of order does not move the latest import back.
         ledger.add_outcome(import(marked.queued_at - chrono::Duration::days(60)));
         assert!(ledger.imported_for(&marked));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_load_keeps_its_permits_until_its_decodes_end() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let (started, starts) = mpsc::channel();
+        let mut release = Vec::new();
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let started = started.clone();
+            let (go, wait) = mpsc::channel::<()>();
+            release.push(go);
+            held.push(tokio::spawn(decode_within(&LIMIT, move || {
+                started.send(())?;
+                Ok(wait.recv()?)
+            })));
+        }
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..8 {
+                starts.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        for load in held {
+            load.abort();
+            assert!(load.await.unwrap_err().is_cancelled());
+        }
+
+        let mut ninth = tokio::spawn(decode_within(&LIMIT, || Ok(9)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut ninth)
+                .await
+                .is_err(),
+            "a ninth decode started beside eight held ones"
+        );
+        release.pop().unwrap().send(()).unwrap();
+        let nine = tokio::time::timeout(Duration::from_secs(10), ninth).await;
+        assert_eq!(nine.unwrap().unwrap().unwrap(), 9);
     }
 }

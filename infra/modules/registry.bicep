@@ -10,7 +10,7 @@
 param location string
 param tags object
 param name string
-@description('The CI identity (identities.bicep), which gets AcrPush: its resource id and principal.')
+@description('The CI identity (identities.bicep), which gets AcrPush and AcrDelete: its resource id and principal.')
 param ciIdentityId string
 param ciPrincipalId string
 param pullPrincipalIds array
@@ -30,6 +30,7 @@ resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
 
 var acrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 var acrPush = '8311e382-0749-4cb8-b61a-304f252e45ec'
+var acrDelete = 'c2f4ef07-c644-48eb-af81-4b1b4947fb11'
 
 resource pulls 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
   for p in pullPrincipalIds: {
@@ -50,6 +51,17 @@ resource push 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
     principalId: ciPrincipalId
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPush)
+  }
+}
+
+// For the weekly registry-cleanup workflow. The role only deletes images.
+resource delete 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: registry
+  name: guid(registry.id, ciIdentityId, acrDelete)
+  properties: {
+    principalId: ciPrincipalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrDelete)
   }
 }
 

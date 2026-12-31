@@ -804,7 +804,7 @@ mod tests {
         let mut h = Hosts::new(Vec::new());
         h.put(
             HostStats {
-                host: "pve-big".into(),
+                host: "pve-lab".into(),
                 collected_at: now - Duration::hours(2),
                 ..HostStats::default()
             },

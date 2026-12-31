@@ -58,8 +58,15 @@ struct World {
     inventory: Value,
     /// Exported pages, by number.
     journals: BTreeSet<usize>,
+    /// What the last read of all journals gave, and how many such reads there were.
+    read: serde_json::Map<String, Value>,
+    whole_reads: usize,
+    /// The host's clock was set forward, so a read of the new journals finds none.
+    clock_jumped: bool,
     /// Jobs BOINC has, and how often each was submitted.
     submitted: BTreeMap<String, usize>,
+    /// Those of them that are done and published. BOINC still knows them.
+    finished: BTreeSet<String>,
     /// Jobs whose submit has no known end.
     submitting: BTreeSet<String>,
     no_scan: BTreeSet<usize>,
@@ -71,8 +78,9 @@ struct World {
     ran: BTreeMap<String, usize>,
     log: Vec<(String, bool)>,
     hang: Option<At>,
-    /// How long an export takes.
+    /// How long an export takes, and a claim.
     slow_export: Duration,
+    slow_claim: Duration,
     /// The status page's count, which goes away when the worker takes its lock on the host.
     page_fails: Option<Arc<StdMutex<Option<u64>>>>,
     /// The export that fails after its first pages.
@@ -101,16 +109,26 @@ struct World {
     collected: bool,
     /// Claims that end at their time limit after so many pages.
     spent: Option<usize>,
-    /// Claims that find the fetcher at work.
+    /// Claims that find the fetcher at work, after so many that don't.
     busy: usize,
+    free: usize,
+    /// What this claim took cannot be read the first time.
+    unread_claim: Option<usize>,
     /// The second claim goes on once an export runs, so it hangs if they do not overlap.
     overlap: bool,
+    /// This run of a step goes on once so many exports have begun, or fails the test.
+    beside: Option<(&'static str, usize, usize)>,
+    /// This submit tells the test, and goes on when the test says so.
+    submit_waits: Option<usize>,
+    /// Pages of all exports.
+    exported: Vec<usize>,
 }
 
 #[derive(Clone, Default)]
 struct Fake {
     world: Rc<RefCell<World>>,
     hung: Rc<tokio::sync::Notify>,
+    go_on: Rc<tokio::sync::Notify>,
 }
 
 impl Fake {
@@ -213,6 +231,11 @@ impl World {
             }
             "batch-inventory" => {
                 let jobs: Vec<&String> = self.submitted.keys().collect();
+                let pending: Vec<&String> = jobs
+                    .iter()
+                    .copied()
+                    .filter(|job| !self.finished.contains(*job))
+                    .collect();
                 let existing: Vec<&String> = jobs.iter().copied().chain(&self.failed).collect();
                 let mut stages: BTreeMap<&String, Value> = jobs
                     .iter()
@@ -241,8 +264,8 @@ impl World {
                     stages.insert(job, remote);
                 }
                 self.inventory = json!({"schema_version": 1, "nonce": var("BATCH_NONCE"),
-                    "created_at": host::now(), "pending_workunits": jobs.len(), "active_hosts": 5,
-                    "pending_ocr_workunits": jobs.len(), "pending_jobs": jobs,
+                    "created_at": host::now(), "pending_workunits": pending.len(), "active_hosts": 5,
+                    "pending_ocr_workunits": pending.len(), "pending_jobs": pending,
                     "existing_jobs": existing, "jobs": stages,
                     "ocr_app_versions": {"min_version": 0, "versions": [
                         {"platform": "l", "plan_class": "", "version_num": 7}]},
@@ -250,10 +273,18 @@ impl World {
                         "pairings": "1"}});
                 ok("")
             }
-            "read-object" if var("OBJECT").ends_with("claims.json") => ok(&self.claims),
+            "read-object" if var("OBJECT").ends_with("claims.json") => {
+                if self.unread_claim.is_some()
+                    && self.unread_claim == self.ran.get("claim").copied()
+                {
+                    self.unread_claim = None;
+                    return failed("not readable just now");
+                }
+                ok(&self.claims)
+            }
             "read-object" => ok(&self.inventory),
             "read-journals" => {
-                let all: serde_json::Map<String, Value> = self
+                let mut all: serde_json::Map<String, Value> = self
                     .journals
                     .iter()
                     .map(|n| {
@@ -261,6 +292,8 @@ impl World {
                             "prepared"
                         } else if self.collected && self.failed.contains(&id(*n)) {
                             "failed"
+                        } else if self.finished.contains(&id(*n)) {
+                            "published"
                         } else {
                             "reserved"
                         };
@@ -273,11 +306,21 @@ impl World {
                         )
                     })
                     .collect();
+                if var("CHANGED_WITHIN").is_empty() {
+                    self.whole_reads += 1;
+                    self.read = all.clone();
+                } else if self.clock_jumped {
+                    all.clear();
+                } else {
+                    // Only what was written since.
+                    all.retain(|name, journal| self.read.get(name) != Some(journal));
+                }
                 ok(json!({"journals": all}))
             }
             "claim" => {
-                let busy = self.busy > 0;
-                self.busy = self.busy.saturating_sub(1);
+                let busy = self.busy > 0 && self.free == 0;
+                self.busy -= usize::from(busy);
+                self.free = self.free.saturating_sub(1);
                 let most = if busy {
                     0
                 } else {
@@ -298,6 +341,7 @@ impl World {
                     pages.truncate(3);
                 }
                 pages.retain(|page| !self.answered.contains(page));
+                self.exported.extend(&pages);
                 for page in pages {
                     self.prepared.remove(&page);
                     self.journals.insert(page);
@@ -373,10 +417,29 @@ impl Runner for Fake {
         if step == "export" {
             tokio::time::sleep(slow).await;
         }
+        let slow = self.world.borrow().slow_claim;
+        if step == "claim" {
+            tokio::time::sleep(slow).await;
+        }
         if self.world.borrow().overlap && (step.as_str(), nth) == ("claim", 2) {
             while !self.world.borrow().ran.contains_key("export") {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+        }
+        let waits = self.world.borrow().submit_waits;
+        if step == "submit-remote" && waits == Some(nth) {
+            self.hung.notify_one();
+            self.go_on.notified().await;
+        }
+        let beside = self.world.borrow().beside;
+        if let Some((_, _, exports)) = beside.filter(|(s, n, _)| step == *s && nth == *n) {
+            let begun = async {
+                while self.world.borrow().ran.get("export").copied() < Some(exports) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let begun = tokio::time::timeout(Duration::from_secs(20), begun).await;
+            begun.expect("no export ran beside the step");
         }
         let out = if step == "push" {
             self.world.borrow().push(argv)
@@ -628,6 +691,13 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
     assert_eq!(result["refill"]["submitted"], 23);
     assert_eq!(result["refill"]["ended"], "dry");
     assert_eq!(result["shadow"], false);
+    // Each hold reads all journals once, and each export only those written since.
+    {
+        let world = bench.fake.world.borrow();
+        let count = |step: &str| world.ran[step];
+        assert_eq!(count("read-journals") - world.whole_reads, count("export"));
+        assert_eq!(world.whole_reads, count("batch-inventory"));
+    }
 
     // Every claim is handed over, and what became of it.
     let entries = bench.handover();
@@ -671,13 +741,169 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
     assert_eq!(line["open_slices"], 0);
 }
 
-/// Kills the worker before and after each step that a whole refill takes.
+/// The third slice is exported while the second is submitted. The first goes out alone, as BOINC may
+/// refuse all of it.
+#[tokio::test]
+async fn pg_controller_a_slice_is_exported_beside_a_submit() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().beside = Some(("submit-remote", 2, 3));
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    bench.all_done(1..=PAGES, "").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["submitted"], PAGES);
+    assert_eq!(result["refill"]["ended"], "dry");
+    let log = bench.fake.world.borrow().log.clone();
+    let nth = |step: &str, begins: bool, n: usize| {
+        log.iter()
+            .enumerate()
+            .filter(|(_, (s, b))| s == step && *b == begins)
+            .nth(n - 1)
+            .unwrap()
+            .0
+    };
+    assert!(nth("submit-remote", false, 1) < nth("export", true, 2));
+    assert!(nth("export", true, 3) < nth("submit-remote", false, 2));
+}
+
+/// BOINC refuses a slice while the next is exported. That one waits for the next hold, and none of
+/// its jobs is lost or sent twice.
+#[tokio::test]
+async fn pg_controller_a_slice_exported_beside_a_refused_one_goes_out_later() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().refuse = (11..=20).collect();
+    bench.step("w1").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["ended"], "jobs_refused");
+    assert_eq!(result["refill"]["submitted"], 10);
+    assert_eq!(bench.ran("export"), 3);
+    assert_eq!(bench.submitted().len(), 10);
+    bench.fake.world.borrow_mut().refuse.clear();
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done(1..=PAGES, "").await;
+}
+
+/// The fetcher has its lock beside an export. Nothing is claimed beside the submit of that slice, as
+/// BOINC refuses it.
+#[tokio::test]
+async fn pg_controller_a_busy_claim_is_tried_again_after_the_submit_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        (world.free, world.busy) = (2, 1);
+        world.refuse = (11..=20).collect();
+    }
+    bench.step("w1").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["ended"], "jobs_refused");
+    assert_eq!(bench.fake.world.borrow().busy, 0);
+    assert_eq!(bench.ran("claim"), 3);
+    assert_eq!(bench.submitted().len(), 10);
+    bench.fake.world.borrow_mut().refuse.clear();
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done(1..=PAGES, "").await;
+}
+
+/// A message that the queue has twice gives a page to one slice of the hold only.
+#[tokio::test]
+async fn pg_controller_a_page_claimed_twice_in_a_hold_is_exported_once() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(0, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    // Page 15 is on its way out as the third slice is claimed, and page 5 was submitted.
+    bench.fake.world.borrow_mut().queue = (1..=20).chain([15, 5]).chain(21..=25).collect();
+    bench.step("w1").await;
+    bench.all_done(1..=25, "").await;
+    let mut exported = bench.fake.world.borrow().exported.clone();
+    exported.sort_unstable();
+    assert_eq!(exported, (1..=25).collect::<Vec<_>>());
+}
+
+/// Another plan takes room while a slice goes out. What fits of the next slice is submitted, and the
+/// other pages, also those claimed meanwhile, keep their claims for a later hold.
+#[tokio::test]
+async fn pg_controller_a_ledger_that_fills_up_in_a_hold_loses_no_page() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "--max-global-pending 30").await else {
+        return;
+    };
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().submit_waits = Some(1);
+    let plan = format!("{}-other", bench.plan());
+    let ttl = Duration::from_secs(60);
+    crate::lease::acquire(&bench.db, &plan, "h", ttl)
+        .await
+        .unwrap();
+    let other = ledger::join(&bench.db, &plan, "o", ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    let units = ledger::Amounts::from([(ledger::Resource::Workunits, 15)]);
+    let take = async {
+        bench.fake.hung.notified().await;
+        let ticket = ledger::ticket(&bench.db).await.unwrap();
+        let room = ledger::Inventory {
+            ticket,
+            room: ledger::Amounts::from([(ledger::Resource::Workunits, 30)]),
+            plan_workunits: None,
+        };
+        let id = bench
+            .db
+            .transaction(async |t| {
+                let mut room = ledger::open_room(t, &other, &room).await?;
+                room.reserve(t, &units, "test").await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        bench.fake.go_on.notify_one();
+        id
+    };
+    let (_, reservation) = tokio::join!(bench.step("w1"), take);
+    assert_eq!(bench.result().await["refill"]["ended"], "ledger_full");
+    let sent: BTreeMap<String, usize> = (1..=15).map(|n| (id(n), 1)).collect();
+    assert_eq!(bench.submitted(), sent);
+    let claimed = bench.handover();
+    let kept = |n: usize| {
+        let mut of = claimed.iter().filter(|e| e["entry"]["page"] == page(n));
+        of.clone().count() > 0 && of.all(|e| e["entry"]["release"] != true)
+    };
+    assert!((1..=PAGES).all(kept));
+
+    bench
+        .db
+        .transaction(async |t| ledger::unused(t, &other, reservation, &units).await)
+        .await
+        .unwrap();
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done(1..=PAGES, "").await;
+}
+
+/// Kills the worker before and after each step that a whole refill takes, also where a slice is
+/// exported beside a submit.
 #[tokio::test]
 async fn pg_controller_a_worker_killed_anywhere_submits_no_job_twice() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
         return;
     };
+    bench.refill().hold_slices = 4;
     without_scans(&bench).for_each(drop);
     bench.step("w1").await;
     let ran = bench.fake.world.borrow().ran.clone();
@@ -686,7 +912,8 @@ async fn pg_controller_a_worker_killed_anywhere_submits_no_job_twice() {
         for nth in 1..=times {
             for done in [false, true] {
                 let at = (known(&step), nth, done);
-                let bench = Bench::new(PAGES, Mode::Live, "").await.unwrap();
+                let mut bench = Bench::new(PAGES, Mode::Live, "").await.unwrap();
+                bench.refill().hold_slices = 4;
                 let pages = without_scans(&bench);
                 let note = format!("{at:?}");
                 assert!(bench.killed(at).await, "{note} was not reached");
@@ -913,6 +1140,31 @@ async fn pg_controller_room_of_pages_given_back_is_used_again() {
     }
 }
 
+/// `hold_pages` lets a hold go past the tick's own `--refill-cap`.
+#[tokio::test]
+async fn pg_controller_a_hold_can_be_longer_than_a_tick() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    for (pages, holds) in [(None, vec![10, 10, 10, 10]), (Some(30), vec![30, 10])] {
+        let Some(mut bench) = Bench::new(40, Mode::Live, "--refill-cap 10").await else {
+            return;
+        };
+        bench.refill().hold_slices = 4;
+        bench.refill().hold_pages = pages;
+        bench.step("w1").await;
+        let submitted: Vec<i64> = bench
+            .one(
+                "SELECT array_agg(n ORDER BY hold) FROM (
+                     SELECT s.hold, sum(s.submitted)::int8 AS n
+                     FROM usnm_controller.refill_slices s
+                     JOIN usnm_controller.refill_holds h ON h.id = s.hold
+                     WHERE h.plan = $1 GROUP BY s.hold HAVING sum(s.submitted) > 0) x",
+            )
+            .await;
+        assert_eq!(submitted, holds, "hold_pages {pages:?}");
+        bench.all_done(1..=40, "").await;
+    }
+}
+
 #[tokio::test]
 async fn pg_controller_pages_answered_since_their_claim_are_given_back() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -942,6 +1194,43 @@ async fn pg_controller_pages_answered_since_their_claim_are_given_back() {
         bench.step("w1").await;
         assert_eq!(bench.fake.world.borrow().ran["export"], exports);
     }
+}
+
+#[tokio::test]
+async fn pg_controller_a_clock_set_forward_hides_no_job() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.fake.world.borrow_mut().clock_jumped = true;
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    bench.all_done(1..=PAGES, "").await;
+    assert_eq!(given_back(&bench), BTreeSet::new());
+    let world = bench.fake.world.borrow();
+    let count = |step: &str| world.ran[step];
+    assert_eq!(
+        world.whole_reads,
+        count("batch-inventory") + count("export")
+    );
+}
+
+/// The first read has the page's journal as prepared, and the export finishes it.
+#[tokio::test]
+async fn pg_controller_a_clock_set_forward_hides_no_finished_journal() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(0, Mode::Live, "").await else {
+        return;
+    };
+    claimed_by_the_tick(&bench, &[1]);
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.journals = [1].into();
+        world.prepared = [1].into();
+        world.clock_jumped = true;
+    }
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    bench.all_done(1..=1, "").await;
+    assert_eq!(given_back(&bench), BTreeSet::new());
 }
 
 #[tokio::test]
@@ -1574,7 +1863,7 @@ async fn pg_controller_a_claim_waits_for_the_fetcher() {
     let Some(bench) = Bench::new(5, Mode::Live, "").await else {
         return;
     };
-    bench.fake.world.borrow_mut().busy = 3;
+    bench.fake.world.borrow_mut().busy = usize::MAX;
     let lock = bench.config.plans[0]
         .refill
         .as_ref()
@@ -1593,20 +1882,37 @@ async fn pg_controller_a_claim_waits_for_the_fetcher() {
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
-        assert!(bench.ran("claim") <= 3, "the worker did not wait");
         assert!(bench.fake.world.borrow().locked.is_empty());
         let charges = ledger::open_charges(&bench.db, bench.plan()).await;
         assert_eq!(charges.unwrap().len(), 0);
+        let tries = bench.ran("claim");
+        bench.fake.world.borrow_mut().busy = 0;
         drop(turn);
+        tries
     };
     // The same job goes on.
-    let (step, ()) = tokio::join!(bench.step("w1"), tick);
+    let (step, tries) = tokio::join!(bench.step("w1"), tick);
     assert_ne!(step, Step::PutBack);
     let result = bench.result().await;
     assert_eq!(result["refill"]["submitted"], 5);
     assert_eq!(result["refill"]["ended"], "dry");
-    assert!(bench.ran("claim") >= 4);
+    assert!(bench.ran("claim") > tries);
     bench.all_done(1..=5, "").await;
+}
+
+/// A short run of the fetcher does not cost another reading of all journals.
+#[tokio::test]
+async fn pg_controller_a_hold_waits_out_a_short_run_of_the_fetcher() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(5, Mode::Live, "").await else {
+        return;
+    };
+    bench.fake.world.borrow_mut().busy = 1;
+    bench.step("w1").await;
+    bench.all_done(1..=5, "").await;
+    // The second hold finds the queue empty.
+    assert_eq!(bench.result().await["refill"]["holds"], 2);
+    assert_eq!(bench.ran("batch-inventory"), 2);
 }
 
 /// The tick keeps the lock for a whole gold run.
@@ -1635,10 +1941,9 @@ async fn pg_controller_a_tick_that_keeps_the_admission_lock_is_no_failure() {
     bench.all_done(1..=5, "").await;
 }
 
-/// An export waits for the fetcher's lock too, so pages that are ready wait without the locks.
-/// Jobs that have been exported need no such lock.
+/// Pages claimed before the fetcher took its lock still go out: only a claim needs that lock.
 #[tokio::test]
-async fn pg_controller_nothing_is_exported_under_the_fetchers_lock() {
+async fn pg_controller_claimed_pages_go_out_under_the_fetchers_lock() {
     let _one = ONE_AT_A_TIME.lock().await;
     let Some(bench) = Bench::new(3, Mode::Live, "").await else {
         return;
@@ -1646,17 +1951,270 @@ async fn pg_controller_nothing_is_exported_under_the_fetchers_lock() {
     claimed_by_the_tick(&bench, &[11, 12]);
     bench.fake.world.borrow_mut().busy = usize::MAX;
     bench.step("w1").await;
-    assert_eq!(bench.result().await["refill"]["ended"], "claims_locked");
-    assert_eq!(bench.ran("export"), 0);
-    bench.fake.world.borrow_mut().journals.insert(11);
-    bench.job().await;
-    bench.step("w1").await;
-    assert_eq!(bench.ran("export"), 0);
-    assert_eq!(bench.result().await["refill"]["submitted"], 1);
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["ended"], "claims_locked");
+    assert_eq!(result["refill"]["submitted"], 2);
     bench.fake.world.borrow_mut().busy = 0;
     bench.job().await;
     bench.step("w1").await;
     bench.all_done([1, 2, 3, 11, 12].into_iter(), "").await;
+}
+
+/// The queue may give a page again that is already part of the slice. It goes out once.
+#[tokio::test]
+async fn pg_controller_a_page_claimed_again_is_in_the_slice_once() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(3, Mode::Live, "").await else {
+        return;
+    };
+    claimed_by_the_tick(&bench, &[2, 11]);
+    bench.step("w1").await;
+    bench.all_done([1, 2, 3, 11].into_iter(), "").await;
+    assert!(bench.submitted().values().all(|times| *times == 1));
+}
+
+/// Pages claimed ahead take no room, and later holds export them.
+#[tokio::test]
+async fn pg_controller_pages_are_claimed_ahead_of_the_room() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 4";
+    let Some(mut bench) = Bench::new(30, Mode::Live, flags).await else {
+        return;
+    };
+    bench.refill().claim_ahead = 8;
+    bench.step("w1").await;
+    assert_eq!(bench.submitted().len(), 4);
+    assert_eq!(bench.fake.world.borrow().queue.len(), 30 - 4 - 8);
+    // BOINC is done with those jobs, and the fetcher is at work: two more holds' worth is there.
+    for sent in [8, 12, 12] {
+        {
+            let mut world = bench.fake.world.borrow_mut();
+            world.busy = usize::MAX;
+            world.finished = world.submitted.keys().cloned().collect();
+        }
+        bench.job().await;
+        bench.step("w1").await;
+        assert_eq!(bench.submitted().len(), sent);
+        assert!(bench.submitted().values().all(|times| *times == 1));
+    }
+}
+
+/// The third claim step ends only once the third slice is exported, from the stock.
+#[tokio::test]
+async fn pg_controller_a_slice_with_enough_pages_waits_for_no_claim() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(60, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().beside = Some(("claim", 3, 3));
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    assert!(bench.ran("claim") >= 3);
+    bench.all_done(1..=60, "").await;
+}
+
+/// The second slice waits while pages are claimed ahead. What that step took is not known, so the
+/// slice claims nothing: another step would write over its nonce.
+#[tokio::test]
+async fn pg_controller_a_claim_with_an_unknown_end_is_the_last_of_its_hold() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(60, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().hold_slices = 4;
+    bench.fake.world.borrow_mut().unread_claim = Some(2);
+    bench.step("w1").await;
+    assert_eq!(bench.ran("claim"), 2);
+    assert_eq!(bench.fake.world.borrow().unread_claim, None);
+    // The next hold finds those pages.
+    bench.refill().hold_slices = 20;
+    bench.expire().await;
+    bench.job().await;
+    bench.step("w1").await;
+    bench.all_done(1..=60, "").await;
+}
+
+/// The second step of a claim ahead ends only once the second slice, made of what the first step
+/// claimed, is exported.
+#[tokio::test]
+async fn pg_controller_a_slice_has_its_turn_after_each_claim_step() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(600, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 1000;
+    bench.refill().hold_slices = 2;
+    bench.fake.world.borrow_mut().beside = Some(("claim", 3, 2));
+    assert_eq!(bench.step("w1").await, Step::Decided(Decision::Refilled));
+    assert!(bench.ran("claim") >= 3);
+    assert!(bench.submitted().values().all(|times| *times == 1));
+}
+
+/// The third slice has pages 21 to 24 and waits for more. The step that claims those gets page 22
+/// again.
+#[tokio::test]
+async fn pg_controller_a_page_claimed_again_beside_its_slice_goes_out_once() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(0, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 14;
+    bench.refill().hold_slices = 4;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.queue = (1..=24).chain([22]).chain(25..=34).collect();
+        world.beside = Some(("claim", 3, 2));
+    }
+    bench.step("w1").await;
+    bench.all_done(1..=34, "").await;
+    let mut exported = bench.fake.world.borrow().exported.clone();
+    exported.sort_unstable();
+    assert_eq!(exported, (1..=34).collect::<Vec<_>>());
+}
+
+/// The claim ahead found the fetcher at work beside the first export. The third slice, which has no
+/// page, claims nothing until the second is submitted, and BOINC refuses that one.
+#[tokio::test]
+async fn pg_controller_a_busy_claim_ahead_is_tried_again_after_the_submit_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(PAGES, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 10;
+    bench.refill().hold_slices = 4;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        (world.free, world.busy) = (2, 1);
+        world.refuse = (11..=20).collect();
+        world.slow_export = Duration::from_millis(100);
+    }
+    bench.step("w1").await;
+    assert_eq!(bench.result().await["refill"]["ended"], "jobs_refused");
+    assert_eq!(bench.fake.world.borrow().busy, 0);
+    assert_eq!(bench.ran("claim"), 3);
+}
+
+/// With one slice to a hold, a claim never writes a page's claim file while an export reads it.
+#[tokio::test]
+async fn pg_controller_nothing_is_claimed_beside_the_export_of_a_holds_only_slice() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(60, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().hold_slices = 1;
+    bench.fake.world.borrow_mut().slow_claim = Duration::from_millis(100);
+    bench.step("w1").await;
+    let log = bench.fake.world.borrow().log.clone();
+    let mut open = BTreeSet::new();
+    for (step, begins) in log {
+        if begins {
+            open.insert(step);
+        } else {
+            open.remove(&step);
+        }
+        assert!(!(open.contains("claim") && open.contains("export")));
+    }
+    assert!(bench.ran("claim") >= 2 && bench.ran("export") >= 1);
+}
+
+/// The claim ahead found the fetcher at work, and the slice after it did not: pages are claimed
+/// ahead again.
+#[tokio::test]
+async fn pg_controller_pages_are_claimed_ahead_again_once_the_fetcher_is_done() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 20";
+    let Some(mut bench) = Bench::new(60, Mode::Live, flags).await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        (world.free, world.busy) = (1, 1);
+    }
+    bench.step("w1").await;
+    assert_eq!(bench.fake.world.borrow().busy, 0);
+    assert_eq!(bench.submitted().len(), 20);
+    assert!(bench.fake.world.borrow().queue.len() < 60 - 20);
+}
+
+/// The second slice finds five pages and then an empty queue. Only the third looks once more.
+#[tokio::test]
+async fn pg_controller_nothing_is_claimed_ahead_from_an_empty_queue() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(mut bench) = Bench::new(15, Mode::Live, "").await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.step("w1").await;
+    bench.all_done(1..=15, "").await;
+    assert_eq!(bench.ran("claim"), 4);
+}
+
+/// Each claim waits for the fetcher's lock, so a hold with pages left does not try at every slice.
+#[tokio::test]
+async fn pg_controller_a_busy_fetcher_holds_up_one_slice_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 10";
+    let Some(mut bench) = Bench::new(60, Mode::Live, flags).await else {
+        return;
+    };
+    bench.refill().claim_ahead = 20;
+    bench.refill().slice_pages = 2;
+    bench.refill().hold_slices = 20;
+    bench.step("w1").await;
+    assert_eq!(bench.submitted().len(), 10);
+    let claims = {
+        let mut world = bench.fake.world.borrow_mut();
+        world.busy = usize::MAX;
+        world.finished = world.submitted.keys().cloned().collect();
+        world.ran["claim"]
+    };
+    bench.job().await;
+    bench.step("w1").await;
+    assert_eq!(bench.submitted().len(), 20);
+    assert_eq!(bench.ran("claim"), claims + 1);
+}
+
+/// The claims beside the last claimed slice find the lock busy: the hold sends that slice and goes on.
+#[tokio::test]
+async fn pg_controller_a_hold_goes_on_after_a_busy_claim_beside_its_last_slice() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let flags = "--max-global-pending 10";
+    for busy in 1..=3 {
+        let Some(mut bench) = Bench::new(60, Mode::Live, flags).await else {
+            return;
+        };
+        bench.refill().claim_ahead = 2;
+        bench.refill().slice_pages = 2;
+        bench.refill().hold_slices = 20;
+        bench.step("w1").await;
+        assert_eq!(bench.submitted().len(), 10);
+        let before = bench.ran("batch-inventory");
+        {
+            let mut world = bench.fake.world.borrow_mut();
+            world.busy = busy;
+            world.finished = world.submitted.keys().cloned().collect();
+        }
+        bench.job().await;
+        bench.step("w1").await;
+        assert_eq!(bench.submitted().len(), 20, "{busy}");
+        assert_eq!(bench.fake.world.borrow().busy, 0);
+        // The second hold finds no room left.
+        assert_eq!(bench.ran("batch-inventory"), before + 2, "{busy}");
+    }
+}
+
+#[test]
+fn the_stock_of_claimed_pages_grows_while_slices_use_it() {
+    assert_eq!(crate::live::ahead(4000, 0, 0), 500);
+    // A full slice was drawn from 500: those, and a step more.
+    assert_eq!(crate::live::ahead(4000, 0, 500), 1000);
+    assert_eq!(crate::live::ahead(4000, 3500, 500), 500);
+    assert_eq!(crate::live::ahead(4000, 4000, 0), 0);
+    assert_eq!(crate::live::ahead(0, 0, 500), 0);
 }
 
 /// The job does not wait for good, and does not call the queues empty.

@@ -60,7 +60,7 @@ The models stay in the project directory. They're hard-linked into the slot, or 
 | --------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `--memory=1536m`, no swap         | `RLIMIT_AS` of 1536 MiB on the engine. Address space, so stricter. The client also enforces `rsc_memory_bound`.       |
 | `--cpus=1`                        | `OMP_THREAD_LIMIT=1`, one BOINC CPU, and BOINC's own priority.                                                        |
-| Page deadline by the clock        | `RLIMIT_CPU` of the job's `timeout_secs` on the engine. It stops counting while the task is suspended.                |
+| Page deadline, pauses left out    | `RLIMIT_CPU` of the job's `timeout_secs` on the engine. It stops counting while the task is suspended.                |
 | `--tmpfs=/tmp`, 512 MiB           | `TMPDIR` in the slot, `RLIMIT_FSIZE` of 512 MiB, and the client's `rsc_disk_bound`.                                   |
 | `--pids-limit=64`                 | No equivalent. `RLIMIT_NPROC` counts every process of the user, so it would break the host. The engine is one thread. |
 | `--network=none`                  | No equivalent without privileges. Neither the worker path nor the static engine has network code it uses.             |
@@ -230,7 +230,14 @@ Both builds report Tesseract 5.5.0, Leptonica 1.84.1, libjpeg-turbo 2.1.5, libpn
 
 ### Clock and CPU deadlines
 
-The two builds enforce a job's `timeout_secs` differently, and this changes which pages finish. The container measures the clock. The native engine has `RLIMIT_CPU`, because the clock keeps running while BOINC has a task suspended.
+The two builds enforce a job's `timeout_secs` differently, and this changes which pages finish. The native engine has `RLIMIT_CPU`, so its limit is CPU time. The container worker counts the time it is running. Neither counts the time BOINC has a task suspended.
+
+**The container's clock.** Up to `usnm_ocr` 1.13 the container measured the system's clock, which runs on while BOINC has the container paused. On 28 December 2026 a Mac was in use for 27 minutes, and at least four pages it had been reading failed when BOINC resumed, with `tesseract took over 1800s`. One of them had run for 193 seconds. Later versions look at the clock every second and add at most 5 seconds each time (`page_clock.rs` in `crates/usnm-ocr-worker/src/engine/`), so a pause adds 5 seconds at most. The wrapper pauses, freezes or kills the worker and Tesseract [together](images.md#stopping-work-when-boinc-is-suspended-or-quits), so time the worker didn't run is time Tesseract didn't run either.
+
+- **An outer limit.** A page also ends 72 hours after it started by the system's clock (`CONTAINER_WALL_LIMIT` in `crates/usnm-boinc/src/worker.rs`), which is a unit's BOINC deadline. Its error says `the page was unfinished after 259200s, pauses included`. It doesn't say `tesseract took over`, so [the step that sets slow pages aside](../server/batch-scheduler.md#a-single-page-that-runs-past-the-tesseract-limit-2518) leaves the page its ordinary retries.
+- **A manifest's `elapsed_ms`** still includes pauses, so it can be longer than `timeout_secs`. The validator doesn't bound it for a page.
+
+The measurements below are from before this change.
 
 Under this host's load, with the usual 1200 s deadline, the first pass of 48 pages gave:
 
@@ -243,7 +250,7 @@ Under this host's load, with the usual 1200 s deadline, the first pass of 48 pag
 
 The container failed 6 pages for taking over 1200 s on the clock. Native finished 5 of them, using 497 to 1099 CPU seconds. The sixth page needs about 1370 CPU seconds in either build, so `SIGXCPU` stopped native too. All 6 are identical at the 3600 s deadline. The 2 native reads killed in testing are left out of this table.
 
-So on a loaded host a native task gets more clock time than a container task for the same job. A native page can take far longer than `timeout_secs` by the clock if the host is busy, up to BOINC's own bounds. A page that needs more CPU than `timeout_secs` fails in both. The deadline doesn't change a page's bytes, only whether the page finishes. Gold keeps its clock deadline in both builds.
+So on a loaded host a native task gets more clock time than a container task for the same job. A native page can take far longer than `timeout_secs` by the clock if the host is busy, up to BOINC's own bounds. A page that needs more CPU than `timeout_secs` fails in both. The deadline doesn't change a page's bytes, only whether the page finishes. Gold keeps its deadline by the system's clock in both builds.
 
 ### A page that is too slow (#1919)
 

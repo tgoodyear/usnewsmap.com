@@ -92,7 +92,7 @@ mod tests {
     fn pushed_stats_must_name_their_host() {
         let body = br#"{"schema":1,"host":"pve","pools":[]}"#;
         assert_eq!(parse(body, Some("pve")).unwrap().host, "pve");
-        assert!(parse(body, Some("pve-big")).is_err());
+        assert!(parse(body, Some("pve-lab")).is_err());
         assert!(parse(br#"{"host":"../etc"}"#, None).is_err());
         assert!(parse(b"not json", None).is_err());
     }
@@ -100,11 +100,11 @@ mod tests {
     #[test]
     fn reads_a_file_by_the_host_it_names() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("pve-big.json");
-        std::fs::write(&p, br#"{"schema":1,"host":"pve-big"}"#).unwrap();
+        let p = dir.path().join("pve-lab.json");
+        std::fs::write(&p, br#"{"schema":1,"host":"pve-lab"}"#).unwrap();
         let mut h = Hosts::new(vec![p, dir.path().join("gone.json")]);
         h.poll(Utc::now());
-        assert!(h.by_name["pve-big"].stats.is_some());
+        assert!(h.by_name["pve-lab"].stats.is_some());
         assert!(h.by_name["gone"].error.is_some());
     }
 }

@@ -150,8 +150,9 @@ HANDOFF_EXPORT_VARS=" HANDOFF_PAGES HANDOFF_BATCH HANDOFF_BATCHES EXPORT_TOGETHE
 # handoff.env must set these, as the Azure job sets them (its AZURE_CLIENT_ID is Container
 # Apps' identity; the Arc identity needs none).
 HANDOFF_HOST_VARS=" HANDOFF_URL COSMOS_ENDPOINT CURATED_URL REFERENCE_URL OUT_URL QUEUE_URL IDENTITY_ENDPOINT IMDS_ENDPOINT "
-# What it may set besides: the exporter build on new records (docs/boinc/server/job-gate.md).
-HANDOFF_HOST_OPTIONAL_VARS=" USNM_RECORD_EXPORTER_BUILD "
+# What it may set besides: the exporter build on new records (docs/boinc/server/job-gate.md), and
+# the claim steps' writes to the page table (docs/boinc/server/page-table.md).
+HANDOFF_HOST_OPTIONAL_VARS=" USNM_RECORD_EXPORTER_BUILD USNM_PAGE_TABLE_WRITE "
 CONTROL_VARS='^(BASH.*|ENV|SHELLOPTS|BASHOPTS|PS[0-9]|PROMPT_COMMAND|IFS|PATH|CDPATH|GLOBIGNORE|HOME|TMPDIR|LD_.*|PYTHON.*|PERL.*|RUBY.*|NODE_.*|LANG|LC_.*|TZ|HOSTALIASES|SSL_.*|CURL_.*|HTTPS?_PROXY|NO_PROXY|ALL_PROXY|IDENTITY_.*|IMDS_.*|AZURE_.*|MYSQL.*|RCLONE_.*)$'
 
 CONF=${USNM_BOINC_CONF:-/etc/usnm-boinc}
@@ -345,7 +346,11 @@ if [ "$TARGET" = handoff ]; then
           *:MAX_JOURNALS=*)
             [[ ${v#*=} =~ ^[1-9][0-9]{0,5}$ ]] || die "MAX_JOURNALS is a count of journals"
             max_args=(--max-journals "${v#*=}") ;;
-          *) die "--step $STEP takes only OBJECT=<path> and OBJECT_OPTIONAL=1 (read-object) and MAX_JOURNALS=<n>, nothing else" ;;
+          # Only the journals written in the last <n> seconds, by this host's clock.
+          read-journals:CHANGED_WITHIN=*)
+            [[ ${v#*=} =~ ^[1-9][0-9]{0,5}$ ]] || die "CHANGED_WITHIN is a number of seconds"
+            read_args+=(--changed-within "${v#*=}") ;;
+          *) die "--step $STEP takes only OBJECT=<path> and OBJECT_OPTIONAL=1 (read-object), CHANGED_WITHIN=<secs> (read-journals) and MAX_JOURNALS=<n>, nothing else" ;;
         esac
       done
       [ -f "$READ_TOOL" ] || die "no $READ_TOOL: install handoff_read.py beside this script"

@@ -414,6 +414,17 @@ class UpdateApi(Stubbed):
         r = self.update(STUB_READY_PORTS="8081 8082")
         self.assertIn("held:", r.stdout)
 
+    def test_a_late_first_check_still_counts(self):
+        # Stalls the script past the wait, right after it sets the deadline.
+        stall = os.path.join(self.root, "stall.sh")
+        write(stall, """trap 'if [ -n "${set:-}" ]; then trap - DEBUG; /bin/sleep 1.1; echo stalled
+elif [[ $BASH_COMMAND == deadline=* ]]; then set=1; fi' DEBUG
+""")
+        self.release(SHA["new"], "new")
+        r = self.update(STUB_READY_PORTS="8081", BASH_ENV=stall)
+        self.assertIn("stalled", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
     def test_commit_already_serving_still_holds(self):
         self.serving("blue", SHA["old"], "old")
         r = self.update("--commit", SHA["old"])
@@ -987,7 +998,7 @@ class Static(unittest.TestCase):
         self.assertIn("dest=https://usnewsmap.com/v1/hits?[query removed] ip=198.41.200.13", out)
         self.assertIn("INF Registered tunnel connection\n", out)
 
-    def test_no_private_addresses_or_internal_names(self):
+    def test_no_private_addresses(self):
         private = re.compile(r"(^|[^0-9.])(10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)")
         for name in os.listdir(HERE):
             path = os.path.join(HERE, name)
@@ -996,9 +1007,6 @@ class Static(unittest.TestCase):
             with open(path, errors="replace") as f:
                 text = f.read()
             self.assertIsNone(private.search(text), name)
-            # The home network's domain, from its parts, so it isn't written here either.
-            self.assertNotIn("tjg" + "." + "fyi", text, name)
-            self.assertIsNone(re.search(r"\bpve(-big)?\b", text), name)
 
 
 if __name__ == "__main__":

@@ -580,7 +580,11 @@ impl RefData {
                 return Err(format!(
                     "current.json's text_layout {:?} isn't one this API knows (up to {})",
                     current.text_layout,
-                    TextLayout::LATEST.version()
+                    TextLayout::ALL
+                        .map(TextLayout::version)
+                        .into_iter()
+                        .max()
+                        .unwrap_or(0)
                 ))
             }
             // One field for all the texts holds the words as the version's

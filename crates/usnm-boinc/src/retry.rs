@@ -405,6 +405,18 @@ pub async fn prepare(
     curated: &dyn ObjectStore,
     reference: &dyn ObjectStore,
 ) -> anyhow::Result<String> {
+    let mut tracked = usnm_ocr_local::ledger::Tracked::default();
+    prepare_tracked(opts, state, curated, reference, &mut tracked).await
+}
+
+/// [`prepare`] with a ledger the caller keeps between jobs; the reservation refreshes it.
+pub async fn prepare_tracked(
+    opts: &Options<'_>,
+    state: &State,
+    curated: &dyn ObjectStore,
+    reference: &dyn ObjectStore,
+    tracked: &mut usnm_ocr_local::ledger::Tracked,
+) -> anyhow::Result<String> {
     let _lock = Lock::take(opts.root)?;
     let previous = load(opts.root, opts.previous_job)?;
     ensure!(
@@ -614,13 +626,14 @@ pub async fn prepare(
             crate::lines::copy_sidecars(&previous_dir, &child_dir)?;
         }
         let expected = record.queued()?;
-        usnm_ocr_local::boinc::retry(
+        usnm_ocr_local::boinc::retry_tracked(
             state,
             curated,
             &snapshot,
             &previous_row,
             &expected,
             &previous.job.message,
+            tracked,
             |next| {
                 ensure!(
                     record.stage == Stage::Prepared,
@@ -1243,10 +1256,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let native = crate::submit::RetryNative {
-            state: &state,
-            curated: curated.as_ref(),
-        };
+        let native = crate::submit::RetryNative::new(&state, curated.as_ref());
         let error = crate::submit::submit_checked(&root, &project, &id, None, Some(&native))
             .await
             .unwrap_err();
@@ -1254,6 +1264,37 @@ mod tests {
             format!("{error:#}").contains("exact outstanding reservation"),
             "{error:#}"
         );
+        // A batch refuses the replaced reservation too, and names the job. It doesn't wait for the
+        // lock or the lease it holds itself.
+        let error = crate::submit::submit_retries(
+            &root,
+            &project,
+            std::slice::from_ref(&id),
+            None,
+            &native,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exact outstanding reservation")
+                && format!("{error:#}").contains(&format!("submit stopped at {id}")),
+            "{error:#}"
+        );
+        // A first attempt in a batch is refused, alone or not, and the job after it isn't tried.
+        for ids in [
+            vec![parent.job.id.clone()],
+            vec![parent.job.id.clone(), id.clone()],
+        ] {
+            let error = crate::submit::submit_retries(&root, &project, &ids, None, &native)
+                .await
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(&format!("submit stopped at {}", parent.job.id))
+                    && error.contains("this is a first attempt"),
+                "{error}"
+            );
+        }
         assert_eq!(load(&root, &id).unwrap().stage, Stage::Reserved);
         assert!(!project.join("attempted-args").exists());
         interrupted.stage = Stage::Submitting;

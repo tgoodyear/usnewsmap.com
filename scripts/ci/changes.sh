@@ -19,7 +19,7 @@
 # edge: the Cloudflare fallback Worker (edge/fallback-worker/: JavaScript, its Wrangler config
 # and deploy script), whose job runs its node:test tests and shellchecks the script (ADR-0027, #1098),
 # the BOINC dashboard feed Worker (edge/boinc-feed/: JavaScript, fixtures and Wrangler config)
-# and the validator Container's Worker (edge/validator-container/),
+# the validator Container's Worker (edge/validator-container/) and the open reading test (edge/bench/),
 # whose node:test tests run in the same job.
 # check: check.usnewsmap.com (edge/check/: its Worker, page, language configurations, scripts and
 # task-building tools; #1620), whose job tests, lints and dry-run builds them.
@@ -215,7 +215,8 @@ files=$(grep -Ev '^\.github/' <<< "$files" || true)
 # metric the damage port is checked against (its tables, its word lists and
 # their sha256).
 rust_files='^(ocr/engines/engines\.toml$|ocr/engines/(xiaomi|claude)-languages\.toml$|ocr/engines/tesseract/models\.lock$|ocr/models/chr-phoenix/SHA256SUMS$|ocr/qe/resources\.lock\.json$|rust-toolchain\.toml$|fixtures/|ocr/contract/|infra/quickwit/|catalog/|web/src/examples\.json$|ops/index-history\.json$|ocr/ja-ocr/damage_v2\.py$|ocr/ja-ocr/wordlists/|scripts/dev/quickwit-fixtures\.sh)'
-rust="^(crates/|Cargo\.(toml|lock)$|ocr/engines/engines\.toml$|ocr/routing/)|$rust_files"
+# usnm-api's tests check web/index.html.
+rust="^(crates/|Cargo\.(toml|lock)$|ocr/engines/engines\.toml$|ocr/routing/|web/index\.html$)|$rust_files"
 # The Quickwit job (parity against a real searcher, a release into a real
 # writer) runs `cargo test -p usnm-search --test quickwit_parity` and
 # `cargo test -p usnm-ingest --test pipeline`: the files those tests load
@@ -261,10 +262,11 @@ image_ja_ocr='^(docker/Dockerfile\.ja-ocr$|\.dockerignore$|ocr/ja-ocr/|scripts/c
 rust="$rust|^boinc/images/server/bridge-job\.sh$|^boinc/scripts/batch_scheduler\.py$|^boinc/project/served-ocr-workers\.json$|^scripts/ci/(rust-test-times|released-workers)\.py$|^\.config/nextest\.toml$"
 # The queue job: usnm-store and usnm-state (by closure, below) against PostgreSQL + pgmq, with
 # the queue's schema and fixture (#967) and the OCR-quality results database's schema and
-# loader (#962), usnm-ocr-worker's fetch queue against its schema (#1413) and usnm-controller's
-# job table against its own. No crate reads these scripts, so they are not the rust job's.
+# loader (#962), usnm-ocr-worker's fetch queue and page-text table against their schemas (#1413,
+# #1907), usnm-controller's job table against its own, and usnm-ocr-local's page table. No crate
+# reads these scripts, so they are not the rust job's.
 # shellcheck disable=SC2034 # read by name through ${!part}
-queue='^(rust-toolchain\.toml$|scripts/onprem/(queue|quality|fetch)/)'
+queue='^(rust-toolchain\.toml$|scripts/onprem/(queue|quality|fetch|page-text)/|crates/usnm-ocr-local/)'
 # The profile lock and the NDLOCR-Lite pins it hashes: `routes check`'s
 # tests read them (#1481).
 rust="$rust|^ocr/engines/(profiles|ndlocr-lite/models)\.lock$"
@@ -286,9 +288,11 @@ ocr_dashboard=$ocr_dash
 # The BOINC worker images (.github/workflows/boinc-*.yml) build usnm-boinc from
 # the checkout (COPY . .), so what each one adds to the crates is its own
 # Containerfile, its smoke tests and what they download or pin. The worker and
-# NDLOCR images also build usnm-boinc's examples (narrow_examples).
+# NDLOCR images also build usnm-boinc's examples (narrow_examples). Both builds also run
+# their image under the wrapper that volunteers get (check-ocr-image.sh), so what makes that wrapper
+# and that check runs them too.
 # shellcheck disable=SC2034 # read by name through ${!part}
-boinc_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|boinc/apps/Containerfile$|boinc/scripts/smoke-worker\.py$|scripts/ci/tesseract-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
+boinc_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|boinc/apps/(Containerfile|job\.toml)$|boinc/images/(ci\.hcl|base/Containerfile)$|boinc/scripts/((smoke-worker|check_ocr_image|check_old_podman|check_wrapper_suspend|native_test_bundle|patch-wrapper-[a-z-]+)\.py|check-ocr-image\.sh)$|scripts/ci/tesseract-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
 # The Qwen image also reads its pinned apt base with scripts/ci/apt-base.sh and installs it with
 # boinc/apps/apt-ubuntu-snapshot.sh (#1683).
 # shellcheck disable=SC2034 # read by name through ${!part}
@@ -305,7 +309,7 @@ boinc_qwen_8b='^(boinc/apps/qwen/|boinc/scripts/qwen_(disk|cold_cache)\.py$)'
 # shellcheck disable=SC2034 # read by name through ${!part}
 boinc_worker_arm64='^(boinc/apps/Containerfile$|ocr/engines/tesseract/(Containerfile|base\.lock)$|scripts/ci/tesseract-base\.sh$|\.dockerignore$)'
 # shellcheck disable=SC2034 # read by name through ${!part}
-boinc_ndlocr='^(ocr/engines/ndlocr-lite/|boinc/apps/ndlocr-lite/|boinc/scripts/smoke-ndlocr(-worker)?\.py$|ocr/ja-ocr/(testdata/|alto\.py$|jaocr\.py$|undigitized\.py$)|rust-toolchain\.toml$|\.dockerignore$)'
+boinc_ndlocr='^(ocr/engines/ndlocr-lite/|boinc/apps/ndlocr-lite/|boinc/images/(ci\.hcl|base/Containerfile)$|boinc/scripts/((smoke-ndlocr(-worker)?|check_ndlocr_image|check_ocr_image|check_old_podman|check_wrapper_suspend|native_test_bundle|patch-wrapper-[a-z-]+)\.py|check-ocr-image\.sh)$|ocr/ja-ocr/(testdata/|alto\.py$|jaocr\.py$|undigitized\.py$)|rust-toolchain\.toml$|\.dockerignore$)'
 # The native apps (boinc-quality-native.yml) build usnm-quality-app and
 # usnm-qwen-app and test those and the two crates they share with the engines;
 # usnm-ocr-contract's tests read the v1 contract files. The Linux NVIDIA 2B release inputs
@@ -330,10 +334,10 @@ page_language='^(crates/usnm-core/src/page_language/|crates/usnm-core/src/lang\.
 contrib='^(boinc/|web/public/\.well-known/|fixtures/ocr-gold/(selections/|bundle-v[12]\.lock\.json$)|scripts/ocr-survey/transcription\.py$|infra/workbooks/boinc\.json$|crates/usnm-boinc/|scripts/ci/(check-boinc-server-image|registry-retry)\.sh$)'
 # shellcheck disable=SC2034 # read by name through ${!part}
 ocr_gold='^(scripts/ocr-survey/|fixtures/ocr-gold/|crates/usnm-ocr-survey/tests/golden/)'
-# The fallback Worker and the BOINC dashboard feed and mail Workers: their source, tests, fixtures, Wrangler
+# The fallback Worker, the BOINC dashboard feed and mail Workers and the open reading test: their source, tests, fixtures, Wrangler
 # configs and deploy script (their READMEs count as documentation, above).
 # shellcheck disable=SC2034 # read by name through ${!part}
-edge='^edge/(fallback-worker|boinc-feed|boinc-mail|validator-container)/'
+edge='^edge/(fallback-worker|boinc-feed|boinc-mail|validator-container|bench)/'
 # check.usnewsmap.com: everything under edge/check/ but its Markdown.
 # shellcheck disable=SC2034 # read by name through ${!part}
 check='^edge/check/'

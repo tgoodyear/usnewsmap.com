@@ -19,7 +19,8 @@ export const MAX_SCALE_X = 3;
 export interface PlacedWord {
   /** Position in reading order, across the whole page. */
   index: number;
-  id: string;
+  /** Null when the layout has no stamp (LoC's ALTO): the word can't be marked. */
+  id: string | null;
   text: string;
   /** Percent of the page's width. */
   left: number;
@@ -34,9 +35,9 @@ export interface PlacedWord {
   conf: number | null;
 }
 
-/** `{stamp}:{block}:{line}:{word}`, stable within one ALTO file (#2026). */
-export function wordId(layout: Pick<PageLayout, "stamp">, b: number, l: number, i: number): string {
-  return `${layout.stamp}:${b}:${l}:${i}`;
+/** `{stamp}:{block}:{line}:{word}`, stable within one ALTO file (#2026); null without a stamp. */
+export function wordId(layout: Pick<PageLayout, "stamp">, b: number, l: number, i: number): string | null {
+  return layout.stamp === null ? null : `${layout.stamp}:${b}:${l}:${i}`;
 }
 
 /** A rect as percentages of the page. */
@@ -89,6 +90,11 @@ export function hasWordBoxes(layout: Pick<PageLayout, "granularity">): boolean {
   return layout.granularity === "word";
 }
 
+/** True when a reader can mark a word: it has its own box and an id (LoC's words have none, #1907). */
+export function canMarkWords(layout: Pick<PageLayout, "granularity" | "stamp">): boolean {
+  return hasWordBoxes(layout) && layout.stamp !== null;
+}
+
 /**
  * Every word of the page in reading order (lines as given, words left to right), placed. When the
  * boxes are coarser than words, each line is placed once, its words joined with spaces, in the
@@ -108,7 +114,7 @@ export function placeWords(layout: PageLayout, measure: Measure = roughMeasure):
       const confs = line.words.map((w) => w.c).filter((c): c is number => typeof c === "number");
       out.push({
         index: out.length,
-        id: `${layout.stamp}:${line.b}:${line.l}`,
+        id: layout.stamp === null ? null : `${layout.stamp}:${line.b}:${line.l}`,
         text,
         ...box,
         fontCqw: font,

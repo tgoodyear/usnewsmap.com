@@ -6,7 +6,10 @@
 # with ../fetch/setup.sql applied and checked; the locations for its roles are left in
 # <workdir>/fetch-service.location, fetch-producer.location, dash-reader.location and
 # fetch-publisher.location. And the BOINC controller's job table, controller.sql, in usnm_queue;
-# its role's location is left in <workdir>/controller-service.location.
+# its role's location is left in <workdir>/controller-service.location, and the claim steps'
+# role's in boinc-claim.location. And the page-text
+# database (#1907), usnm_page_text, with ../page-text/setup.sql applied and checked; its roles'
+# locations are left in <workdir>/page-text-loader.location and page-text-reader.location.
 #
 #   ci-fixture.sh --workdir <dir> [--role ingest_producer] [--port 54329] [--name usnm-queue-ci]
 #
@@ -46,7 +49,7 @@ openssl x509 -req -in "$C/client.csr" -CA "$C/ca.pem" -CAkey "$C/ca.key" -CAcrea
   -sha256 -extfile "$C/client.ext" -out "$WORK/client/client.crt" 2> /dev/null
 cp "$C/ca.pem" "$WORK/client/ca.pem"
 chmod 600 "$WORK/client/client.key"
-for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service; do
+for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service boinc_claim page_text_loader page_text_reader; do
   d=$WORK/$r
   mkdir -p "$d"
   openssl genrsa -out "$d/client.key" 2048 2> /dev/null
@@ -61,6 +64,7 @@ cat > "$C/pg_hba.conf" <<'HBA'
 local   all          all                 trust
 hostssl usnm_queue   all       all       cert
 hostssl usnm_fetch   all       all       cert
+hostssl usnm_page_text all     all       cert
 HBA
 # The image runs as postgres, a different uid from this user: the mounted copy of this
 # throwaway key must be readable to it (the server's own copy is 600, below).
@@ -100,6 +104,9 @@ psql_admin -d usnm_queue < "$here/test_controller.sql" >&2
 psql_admin -d usnm_queue < "$here/refill.sql" > /dev/null
 psql_admin -d usnm_queue < "$here/refill.sql" > /dev/null # safe to run again
 psql_admin -d usnm_queue < "$here/test_refill.sql" >&2
+psql_admin -d usnm_queue < "$here/pages.sql" > /dev/null
+psql_admin -d usnm_queue < "$here/pages.sql" > /dev/null # safe to run again
+psql_admin -d usnm_queue < "$here/test_pages.sql" >&2
 psql_admin -c "CREATE DATABASE usnm_documents_ascii TEMPLATE template0 ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'"
 if docker exec -i "$NAME" psql -X -q -U postgres -d usnm_documents_ascii < "$here/documents.sql" >&2; then
   die "documents.sql accepted SQL_ASCII without an external ON_ERROR_STOP flag"
@@ -113,9 +120,15 @@ psql_admin -d usnm_fetch < "$here/../fetch/setup.sql" > /dev/null
 psql_admin -d usnm_fetch < "$here/../fetch/setup.sql" > /dev/null # safe to run again
 psql_admin -d usnm_fetch < "$here/../fetch/test_roles.sql" >&2
 psql_admin -d usnm_fetch < "$here/../fetch/test_inventory.sql" >&2
-for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service; do
+psql_admin -c 'CREATE DATABASE usnm_page_text'
+psql_admin -d usnm_page_text < "$here/../page-text/setup.sql" > /dev/null
+psql_admin -d usnm_page_text < "$here/../page-text/setup.sql" > /dev/null # safe to run again
+psql_admin -d usnm_page_text < "$here/../page-text/test_roles.sql" >&2
+for r in fetch_service fetch_producer dash_reader fetch_publisher controller_service boinc_claim page_text_loader page_text_reader; do
   db=usnm_fetch
   [ "$r" != controller_service ] || db=usnm_queue
+  [ "$r" != boinc_claim ] || db=usnm_queue
+  [[ $r != page_text_* ]] || db=usnm_page_text
   printf 'postgres://localhost:%s/%s?user=%s&sslcert=%s&sslkey=%s&sslrootcert=%s\n' \
     "$PORT" "$db" "$r" "$WORK/$r/client.crt" "$WORK/$r/client.key" "$WORK/$r/ca.pem" \
     > "$WORK/${r//_/-}.location"

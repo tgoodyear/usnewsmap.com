@@ -234,15 +234,15 @@ test("what's next gives the fetch queue's figures and the pages-left arithmetic 
   const v = view();
   const s = card(buildFeed(pipeline(), v, NOW), "What's next");
   const f = figures(s);
-  assert.equal(f["Pages still to fetch"].value, v.fetch.queue_summary.pages_left);
+  assert.equal(f["Pages on our download list"].value, v.fetch.queue_summary.pages_left);
   // The fixture's short queue: queued 3 quality manifests, 1 ocr, the fetching and cooling ones.
   const left = (m) => m.pages - m.fetched;
   const by = (kind) =>
     v.fetch.queue.filter((m) => ["queued", "fetching", "cooling"].includes(m.state) && m.kind === kind).reduce((n, m) => n + left(m), 0);
-  assert.equal(f["Pages still to fetch for our OCR"].value, by("ocr"));
-  assert.equal(f["Pages still to fetch for the quality checks"].value, by("quality"));
+  assert.equal(f["Pages on our download list for our OCR"].value, by("ocr"));
+  assert.equal(f["Pages on our download list for the quality checks"].value, by("quality"));
   assert.ok(by("ocr") > 0 && by("quality") > 0);
-  assert.equal(f["Days to fetch the rest at the last day's pace"].value, Math.ceil(v.fetch.queue_summary.pages_left / v.fetch.last_day.pages));
+  assert.equal(f["Days to fetch the list at the last day's pace"].value, Math.ceil(v.fetch.queue_summary.pages_left / v.fetch.last_day.pages));
   assert.equal(s.updated, Math.floor(Date.parse(v.generated_at) / 1000));
 });
 
@@ -321,7 +321,7 @@ test("a missing pipeline snapshot leaves the stage figures unknown and keeps the
     assert.equal(card(doc, "Jobs in flight").updated, undefined, "no observation time to claim");
     assert.equal(figures(card(doc, "What's been done"))["Pages searchable with our OCR"].value, null);
     assert.equal(figures(card(doc, "What's been done"))["Page scans fetched so far"].value, 500000);
-    assert.equal(figures(card(doc, "What's next"))["Pages still to fetch"].value, 610000);
+    assert.equal(figures(card(doc, "What's next"))["Pages on our download list"].value, 610000);
     assert.ok(card(doc, "Throughput").series.length === 2);
   }
 });
@@ -414,19 +414,19 @@ test("the queue's figures need a configured queue without an error", () => {
   const v = view();
   delete v.fetch.queue;
   const f = figures(card(buildFeed(pipeline(), v, NOW), "What's next"));
-  assert.equal(f["Pages still to fetch"].value, 610000, "the total does not need the list");
-  assert.equal(f["Pages still to fetch for our OCR"].value, null);
-  assert.equal(f["Pages still to fetch for the quality checks"].value, null);
+  assert.equal(f["Pages on our download list"].value, 610000, "the total does not need the list");
+  assert.equal(f["Pages on our download list for our OCR"].value, null);
+  assert.equal(f["Pages on our download list for the quality checks"].value, null);
   v.fetch.queue = [{ state: "queued", kind: "ocr", pages: "many", fetched: 0 }];
-  assert.equal(figures(card(buildFeed(pipeline(), v, NOW), "What's next"))["Pages still to fetch for our OCR"].value, null);
+  assert.equal(figures(card(buildFeed(pipeline(), v, NOW), "What's next"))["Pages on our download list for our OCR"].value, null);
 });
 
 test("no pace, no days: a last day without fetches gives no estimate", () => {
   const v = view();
   v.fetch.last_day.pages = 0;
   const f = figures(card(buildFeed(pipeline(), v, NOW), "What's next"));
-  assert.equal(f["Days to fetch the rest at the last day's pace"].value, null);
-  assert.equal(f["Pages still to fetch"].value, 610000);
+  assert.equal(f["Days to fetch the list at the last day's pace"].value, null);
+  assert.equal(f["Pages on our download list"].value, 610000);
   assert.equal(figures(card(buildFeed(pipeline(), v, NOW), "Throughput"))["Scans fetched"].value, 0, "a real 0 stays 0");
 });
 
@@ -905,6 +905,15 @@ test("other paths are 404 and other methods 405, with no upstream request", asyn
   assert.equal(calls.length, 2);
 });
 
+test("a version does not answer with a document that another version cached", async () => {
+  const { fetchImpl, calls } = upstreamStub();
+  const cache = memoryCache();
+  for (const [version, asked] of [["1", 2], ["2", 4], ["2", 4]]) {
+    assert.equal((await ask(createHandler({ fetchImpl, cache, version }))).status, 200);
+    assert.equal(calls.length, asked, version);
+  }
+});
+
 test("the default export is a module Worker with only a fetch handler", async (t) => {
   assert.deepEqual(Object.keys(worker), ["fetch"]);
   t.mock.method(globalThis, "fetch", async () => new Response("down", { status: 503 }));
@@ -913,6 +922,20 @@ test("the default export is a module Worker with only a fetch handler", async (t
   const response = await worker.fetch(new Request("https://feed.example.workers.dev/feed.json"));
   assert.equal(response.status, 502);
   assert.equal((await worker.fetch(new Request("https://feed.example.workers.dev/other"))).status, 404);
+  assert.equal(response.headers.get("x-feed-build"), null, "no tag, no header");
+  const tagged = await worker.fetch(new Request("https://feed.example.workers.dev/other"), { VERSION: { id: "1-2", tag: "abc123" } });
+  assert.equal(tagged.status, 404);
+  assert.equal(tagged.headers.get("x-feed-build"), "abc123");
+  assert.equal(tagged.headers.get("x-feed-version"), "1-2");
+  const asked = globalThis.fetch.mock.callCount();
+  const feed = () => new Request("https://feed.example.workers.dev/feed.json");
+  await worker.fetch(feed(), { VERSION: { id: "1-2" } });
+  const once = globalThis.fetch.mock.callCount();
+  assert.ok(once > asked, "a new version starts with nothing remembered");
+  await worker.fetch(feed(), { VERSION: { id: "1-2" } });
+  assert.equal(globalThis.fetch.mock.callCount(), once, "the same version remembers the failure");
+  await worker.fetch(feed(), { VERSION: { id: "1-3" } });
+  assert.ok(globalThis.fetch.mock.callCount() > once, "the next version doesn't");
   delete globalThis.caches;
 });
 
@@ -925,6 +948,7 @@ test("the Worker reads only the dashboard's two public endpoints", () => {
     "https://ocr.usnewsmap.com/api/view.json",
   ]);
   const code = source.replace(/^\s*\/\/.*$/gm, "");
-  assert.ok(!/\benv\b|\.log\(|authorization|secret/i.test(code), "no bindings, secrets or logging of bodies");
+  assert.deepEqual(code.match(/\benv\b[\w?.]*/g), ["env", "env?.VERSION"], "no binding but the version's own metadata");
+  assert.ok(!/\.log\(|authorization|secret/i.test(code), "no secrets or logging of bodies");
   assert.ok(!/console\.error\([^)]*(body|text|url)/i.test(code), "a reason is logged, never an address or a body");
 });

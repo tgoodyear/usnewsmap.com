@@ -1,0 +1,65 @@
+name: registry-cleanup
+
+# Deletes old commit builds of the API, ingest and Japanese OCR images from
+# prod's registry every week. The registry is on the Basic tier, which has no
+# retention policy, and CI adds about 2 GB a day. What stays is in
+# scripts/ci/registry-cleanup.py. A dispatched run only lists, unless it asks:
+#
+#   gh workflow run registry-cleanup --ref main                # list
+#   gh workflow run registry-cleanup --ref main -f delete=true # delete
+
+on:
+  schedule:
+    - cron: "41 7 * * 0"
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: "Delete what the list names"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Never while a spare roll moves onto an old build (this group, spare-roll's
+# and ci's roll job's), nor while ci's publish job pushes an image that may
+# share a manifest with one being deleted (the job's group below). `queue: max`
+# keeps a waiting roll or publish waiting; by default this run would cancel it.
+concurrency:
+  group: spare-roll-prod
+  queue: max
+
+jobs:
+  cleanup:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-prod
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Not the commit that triggered the run: a pin merged while it waited counts.
+          ref: main
+          persist-credentials: false
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.USNM_CI_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Clean up
+        env:
+          ACR: ${{ vars.USNM_ACR_LOGIN_SERVER }}
+          RG: ${{ vars.USNM_RESOURCE_GROUP }}
+          DELETE: ${{ github.event_name == 'schedule' || inputs.delete }}
+        run: |
+          test -n "$ACR" && test -n "$RG" || { echo "::error::prod has no registry"; exit 1; }
+          az config set extension.use_dynamic_install=yes_without_prompt
+          args=(--registry "${ACR%%.*}" --resource-group "$RG" --settings infra/env/prod.json)
+          if [ "$DELETE" = true ]; then args+=(--delete); fi
+          scripts/ci/registry-cleanup.py "${args[@]}"

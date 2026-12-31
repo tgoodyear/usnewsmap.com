@@ -699,7 +699,10 @@ pub fn merge(
         date_time: None,
         settings: vec![
             ("lines_read".into(), stats.lines.to_string()),
-            ("lines_model".into(), stats.model.to_string()),
+            (
+                usnm_alto::LINE_MERGE_MODEL_LINES.into(),
+                stats.model.to_string(),
+            ),
             (
                 "lines_fallback".into(),
                 (stats.lines - stats.model).to_string(),
@@ -1302,6 +1305,20 @@ mod tests {
         assert_eq!(usnm_alto::text(&page), merged.text);
         // The file says it is a merge, which is how the API tells it from a whole reading.
         assert!(usnm_alto::is_line_merge(merged.alto.as_bytes()));
+        // It also tells the model's lines from LoC's, which the API labels them by.
+        let ours = usnm_alto::line_merge_lines(merged.alto.as_bytes(), &page).unwrap();
+        let model: Vec<String> = page
+            .blocks
+            .iter()
+            .zip(&ours)
+            .flat_map(|(b, ours)| b.lines.iter().zip(ours))
+            .filter(|(_, ours)| **ours)
+            .map(|(l, _)| {
+                let words: Vec<&str> = l.words.iter().map(|w| w.text.as_str()).collect();
+                words.join(" ")
+            })
+            .collect();
+        assert_eq!(model, ["ᎦᏙᎯ ᎠᎴ", "ᎠᏍᎦᏯ"]);
         // Every word lies within its line, and the page claims line geometry, no finer.
         assert!(merged.alto.contains("granularity=line"), "{}", merged.alto);
         for line in page.blocks.iter().flat_map(|b| &b.lines) {

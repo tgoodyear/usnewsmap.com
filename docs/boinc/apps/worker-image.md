@@ -69,8 +69,10 @@ Volunteers pull the worker image from a public GHCR package,
 `linux/amd64` and `linux/arm64` images on matching Ubuntu runners. The Debian and
 Rust bases are pinned per architecture in that workflow; no QEMU setup is used.
 Publishing starts by hand from `main` and combines both tested images into one OCI
-index only after both builds pass. Pull requests build and test without pushing, and only
-when the worker's own recipe changes; they build arm64 only when its Containerfile, the
+index only after both builds pass. The x86-64 build also runs the image under the wrapper that
+volunteers get, with a pause and a restart
+([how](images.md#stopping-work-when-boinc-is-suspended-or-quits)). Pull requests build and test without pushing, and only
+when the worker's own recipe, that wrapper or that check changes; they build arm64 only when its Containerfile, the
 engine's Containerfile, the apt bases' lock or `scripts/ci/tesseract-base.sh`, `.dockerignore`,
 the workflow or its build action changes. A merge to
 `main` builds both architectures without publishing (#1585). To publish:

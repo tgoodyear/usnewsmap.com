@@ -1,4 +1,7 @@
 // The letter-check page. "/" lists languages; "/<lang>" shows one word at a time.
+import { boxSurface } from "./boxes.js";
+const BOXES_MAX = 60; // as in boxes.mjs: the Worker refuses a drawing with more
+
 const $ = (id) => document.getElementById(id);
 const SESSION = "usnm-check-session";
 const NAMES = "usnm-check-names"; // "1" when the visitor turned letter names on in this browser
@@ -338,6 +341,16 @@ const isCover = (t) => !!t && t.kind === "cover";
 const COVER_ANSWERS = [["a", "Yes, nothing missing"], ["b", "No, a line or more is missing"]];
 const COVER_BADCROP_HELP = "Pick Bad crop if the picture is broken, or the box cuts through the middle of lines so you can't say what is in it.";
 
+// Word box tasks (README.md, "Word boxes"): a volunteer draws a box round each word in the bright strip of a picture. Done is `a` and
+// sends the boxes; Not text, Can't tell and Bad crop work as elsewhere; Neither doesn't apply.
+const isBoxes = (t) => !!t && t.kind === "boxes";
+const drawable = (id) => { const n = (drawings.get(id) || []).length; return n >= 1 && n <= BOXES_MAX; };
+const BOXES_BADCROP_HELP = "Pick Bad crop if the bright strip cuts through letters, holds more than one line, or the picture is broken.";
+// The boxes drawn on each task, by task id, for the page's life: Back, a note or a failed load brings them back as they were.
+const drawings = new Map();
+// A task that shows two readings of a word or line to pick from: every kind but the ones above.
+const isPick = (t) => !!t && !isGutter(t) && !isCover(t) && !isBoxes(t);
+
 // A task drawn with another language's configuration than the page's (README.md, "One entry per language") asks a question the
 // page's rules don't cover, so its card carries its own: the rules under the question, and its notes for edge cases behind a fold.
 const asksOwn = () => !!cfg && cfg !== pageCfg && typeof cfg.question === "string" && !!cfg.question;
@@ -387,6 +400,29 @@ function renderCover(card, t, prev) {
     opts.appendChild(b);
   });
   card.appendChild(opts);
+}
+
+function renderBoxes(card, t, prev) {
+  const q = document.createElement("p"); q.className = "question"; q.textContent = cfg.question || ""; card.appendChild(q);
+  ownHelp(card);
+  if (t.label) { const top = document.createElement("div"); top.className = "label"; top.textContent = t.label; card.appendChild(top); }
+  if (!drawings.has(t.id)) drawings.set(t.id, []);
+  const boxes = drawings.get(t.id), live = !busy && !stale;
+  const button = (text, cls, fn) => { const b = document.createElement("button"); b.type = "button"; b.className = cls; b.textContent = text; b.addEventListener("click", fn); return b; };
+  const count = document.createElement("span"); count.className = "muted boxcount";
+  const changed = () => {
+    const over = boxes.length > BOXES_MAX;
+    count.textContent = over ? `${boxes.length} boxes; the most is ${BOXES_MAX}. Tap a box and pick Remove box.` : boxes.length === 1 ? "1 box" : `${boxes.length} boxes`;
+    done.disabled = !live || !boxes.length || over; removeB.disabled = clearB.disabled = !live || !boxes.length; addB.disabled = !live || boxes.length >= BOXES_MAX;
+  };
+  const s = boxSurface({ src: "/clips/" + t.crop, focus: t.focus, boxes, live, changed: () => changed() });
+  const addB = button("Add a box", "small", s.add), removeB = button("Remove box", "small", s.remove), clearB = button("Start over", "small", s.clear);
+  addB.id = "addbox"; count.setAttribute("role", "status");
+  const bar = document.createElement("div"); bar.className = "boxbar"; bar.append(count, addB, removeB, clearB);
+  const done = button("Done, every word has a box (1)", "opt boxdone", () => choose("a")); done.id = "opt1";
+  if (prev === "a") done.classList.add("chosen");
+  changed();
+  card.append(s.root, s.pan, bar, done);
 }
 
 function renderGutter(card, t, prev) {
@@ -609,7 +645,7 @@ function showLists(view) {
 // Outlines the letters in question in the word shown (and their equivalents), in a letter key or guide, and says so to a
 // screen reader.
 function markLetters(panel, t) {
-  const hot = t && !isGutter(t) && !isCover(t) ? disputed(t) : new Set();
+  const hot = isPick(t) ? disputed(t) : new Set();
   for (const el of panel.querySelectorAll(".kg")) {
     // a ligature's entry ("ct") is marked when any of its letters is in question
     const on = hot.has(el.dataset.g) || letters(el.dataset.g).some((l) => hot.has(l));
@@ -771,11 +807,11 @@ function render(prev) {
   // A column gutter task has only yes, no and can't tell, and Bad crop, which every task has.
   // A cover task has yes, no, can't tell, not text and Bad crop.
   noteButton(live);
-  $("neither").hidden = isGutter(task) || isCover(task);
+  $("neither").hidden = !!task && !isPick(task);
   $("notext").hidden = isGutter(task);
   // The answer given before shows on these buttons too when Back returns to a word (the readings mark theirs as they are drawn).
   for (const [id, c] of [["neither", "neither"], ["unsure", "unsure"], ["notext", "notext"], ["badcrop", "badcrop"]]) $(id).classList.toggle("chosen", prev === c);
-  if (task) $("badcrop-help").textContent = isGutter(task) ? GUTTER_BADCROP_HELP : isCover(task) ? COVER_BADCROP_HELP : BADCROP_HELP;
+  if (task) $("badcrop-help").textContent = isGutter(task) ? GUTTER_BADCROP_HELP : isCover(task) ? COVER_BADCROP_HELP : isBoxes(task) ? BOXES_BADCROP_HELP : BADCROP_HELP;
   if (!task && !loaded) {
     const d = document.createElement("div"); d.className = "done";
     if (busy || !failed) { d.textContent = "Loading the next word…"; card.appendChild(d); return; }
@@ -822,8 +858,8 @@ function render(prev) {
     d.appendChild(again); card.appendChild(d); return;
   }
   const t = task;
-  if (isGutter(t) || isCover(t)) {
-    (isGutter(t) ? renderGutter : renderCover)(card, t, prev);
+  if (!isPick(t)) {
+    (isGutter(t) ? renderGutter : isCover(t) ? renderCover : renderBoxes)(card, t, prev);
     if (noteFor === t.id) card.appendChild(noteBox(t));
     if (t.source) {
       const src = document.createElement("a"); src.href = t.source; src.target = "_blank"; src.rel = "noopener"; src.className = "label"; src.textContent = "See the whole page";
@@ -1096,12 +1132,14 @@ function moveOnFromSuggestion(id) {
 // Keyboard users keep their place: when an answer control had focus, the next word's first reading gets it.
 function keepFocus(had) {
   if (!had) return;
-  const b = $("opt1") || $("retry") || $("back");
-  if (b && !b.disabled) b.focus({ preventScroll: true });
+  // Done is off until a box is drawn: Add a box is then the first control that works.
+  const b = [$("opt1"), $("addbox"), $("retry"), $("back")].find((e) => e && !e.disabled);
+  if (b) b.focus({ preventScroll: true });
 }
 
 // The suggestion box counts too: it takes focus after Neither, so a word left from it with Enter hands focus to the next one.
-function controlFocused() { const a = document.activeElement; return !!a && (a.tagName === "BUTTON" || a.id === "suggest-text"); }
+// So does a drawn box, moved with the arrow keys and then sent with 1.
+function controlFocused() { const a = document.activeElement; return !!a && (a.tagName === "BUTTON" || a.id === "suggest-text" || a.classList.contains("wbox")); }
 
 function showProgress() {
   const n = pending.length;
@@ -1113,7 +1151,7 @@ function showProgress() {
 }
 
 // The clips a word shows, fetched ahead so the next word appears with its pictures.
-function clipKeys(t) { return !t ? [] : isGutter(t) ? [t.crop] : isCover(t) ? [t.pageview, t.block].filter(Boolean) : [t.line, t.word].filter(Boolean); }
+function clipKeys(t) { return !t ? [] : isGutter(t) || isBoxes(t) ? [t.crop] : isCover(t) ? [t.pageview, t.block].filter(Boolean) : [t.line, t.word].filter(Boolean); }
 // Pictures fetched ahead are held until they load: some mobile browsers cancel the download of an Image that is collected.
 const held = new Map();
 function preload(t) {
@@ -1264,12 +1302,13 @@ async function choose(choice) {
   if (!task || busy || fontFailed || stale) return;
   if (isGutter(task) && (choice === "neither" || choice === "notext")) return;
   if (isCover(task) && choice === "neither") return;
+  if (isBoxes(task) && (choice === "neither" || choice === "b" || (choice === "a" && !drawable(task.id)))) return;
   if (choice === "neither" && suggestFor === task.id) return;
   const had = controlFocused();
-  const body = JSON.stringify({ task: task.id, choice, display: DISPLAY, font: fontState(task), names_shown: namesState(task) });
+  const body = JSON.stringify({ task: task.id, choice, display: DISPLAY, font: fontState(task), names_shown: namesState(task), ...(isBoxes(task) && choice === "a" ? { boxes: drawings.get(task.id) } : {}) });
   const id = task.id;
   // Neither keeps the word on screen for the optional box; it joins the history when the box is sent or skipped.
-  const holds = choice === "neither" && !isGutter(task) && !isCover(task);
+  const holds = choice === "neither" && isPick(task);
   if (!holds) { history.push({ task, choice }); if (history.length > 50) history.shift(); }
   // A changed answer (Back, then another choice) replaces the one still waiting to be saved, unless it is being sent now.
   const queued = pending.findIndex((p) => p.id === id && p !== inflight);
@@ -1292,7 +1331,7 @@ function back() {
   // What was typed on the word comes back with it: a Neither answer reopens its box with the text, and a note its text (its box
   // open again if it was left unsaved).
   const k = typed.get(task.id) || {};
-  if (h.choice === "neither" && !isGutter(task) && !isCover(task)) { suggestFor = task.id; suggestOpening = {}; suggestDraft = k.suggest || ""; }
+  if (h.choice === "neither" && isPick(task)) { suggestFor = task.id; suggestOpening = {}; suggestDraft = k.suggest || ""; }
   if (k.noteOpen && k.draft) { noteDraft = k.draft; noteFor = task.id; noteOpening = {}; }
   else if (k.saved) noteDraft = k.saved;
   // A word answered before the paper was changed comes back under its own paper, picker and letter guide.

@@ -66,12 +66,15 @@ baselines and adapted models with `usnm_qwen`.
 - [Bundle input cleanup](server/bundle-input-cleanup.md): what reads the joined scan copies of OCR bundles in `download/`, and how an operator finds and deletes the ones nothing needs.
 - [Feeder-only refresh](server/feeder-refresh.md): when and how to restart only the feeder so its `--allapps` slot allocation matches the app registry, with the readbacks, retry limit and rollback (#1462).
 - [Checks before a job is sent](server/job-gate.md): the exporter build on each job, the refusal of untested kinds of job, and the recall command.
+- [The page table](server/page-table.md): one database row per page of OCR work, filled from the ledger and compared with it. Nothing reads it yet.
+- [The readings table](server/readings-table.md): one row per page of every reading attempt, failures included, made from the rows BOINC purges.
 - [The bridge steps](server/bridge-steps.md): starting a bridge step, registering the apps, two October 2026 campaign records, and running the server and maintainer on different hosts.
 - [The scan-cache hand-off](server/scan-cache-handoff.md): getting one page from the scan cache to the BOINC server, with the infrastructure, the runbook, the scan fetcher's identity and the quality wave's page JPEG cache.
 - [Allocation, recovery and acceptance](server/allocation-and-recovery.md): how a cohort is allocated, how to recover failed work, and the live acceptance exercise.
 - [Email from the BOINC site](server/email.md): how the site's email is sent, the daily summary, the logs and how to turn it on or off.
 - [The gold check](server/gold-check.md): scoring a host's engine on public ground truth, host trust for `usnm_ocr`, building the gold bundle and engine routing.
 - [Releasing an app version](apps/app-release.md): signing and publishing app versions, the feeder sizing, the native GPU windows and client acceptance.
+- [Checking a new app version before release](apps/version-checkout.md): the platforms, test pages, steps and pass criteria every new OCR version goes through.
 - [The AMD #885 release](apps/amd-885-release.md): the record of the scoped AMD Vulkan production release.
 - [The bootstrap pipeline](server/bootstrap-pipeline.md): the reviewed orchestration of the existing BOINC scripts (#551).
 - [Database TLS acceptance](server/db-tls-acceptance.md): the local BOINC database TLS checks.

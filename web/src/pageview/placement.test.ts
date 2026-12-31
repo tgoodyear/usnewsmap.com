@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PageLayout } from "../api/types";
 import {
+  canMarkWords,
   canvasMeasure,
   clampZoom,
   confidenceHue,
@@ -22,6 +23,8 @@ import {
 const layout: PageLayout = {
   doc_id: "loc:sn85055101_1917-04-03_ed-1_seq-3",
   engine: "usnm-tesseract",
+  source: "ours",
+  units: "image_px",
   stamp: "20261101T120000Z",
   node: "n1",
   width: 5000,
@@ -131,6 +134,13 @@ describe("placement helpers", () => {
     expect(scaleXFor(0.1, 10, 100)).toBe(3);
     expect(scaleXFor(0, 10, 100)).toBe(1);
     expect(scaleXFor(2, 10, 0)).toBe(1);
+  });
+
+  it("a layout with no stamp gives no ids and no marking (#1907)", () => {
+    expect(wordId({ stamp: null }, 2, 3, 4)).toBeNull();
+    expect(canMarkWords({ granularity: "word", stamp: null })).toBe(false);
+    expect(canMarkWords({ granularity: "word", stamp: "20261101" })).toBe(true);
+    expect(canMarkWords({ granularity: "line", stamp: "20261101" })).toBe(false);
   });
 
   it("wordId is stamp:block:line:word", () => {

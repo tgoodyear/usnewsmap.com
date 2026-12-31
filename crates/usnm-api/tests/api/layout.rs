@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -14,7 +14,10 @@ use usnm_store::LocalStore;
 use crate::common::{
     config, curated_dir, fixture_backend, get, header_str, layout_state, refdata, LAYOUT_DOC,
 };
-use crate::page_text::{state_with_packs, BROKEN_DOC, LOC_ONLY_DOC, NO_WORDS_DOC, PACK};
+use crate::page_text::{
+    state_with_packs, Packs, BROKEN_DOC, LOC_ALTO, LOC_ALTO_NO_WORDS, LOC_ONLY_DOC, NO_WORDS_DOC,
+    PACK,
+};
 
 const STAMP: &str = "20261101T120000Z";
 /// The fixture reference data's index version, the last part of every ETag.
@@ -31,6 +34,7 @@ async fn state_over(name: &str, files: &[(String, Vec<u8>)]) -> Arc<AppState> {
     let _ = std::fs::remove_dir_all(&dir);
     let alto = dir.join("ocr-local/alto");
     std::fs::create_dir_all(&alto).unwrap();
+    std::fs::create_dir_all(dir.join("ocr-local/revoked")).unwrap();
     for (file, bytes) in files {
         std::fs::write(alto.join(file), bytes).unwrap();
     }
@@ -38,6 +42,56 @@ async fn state_over(name: &str, files: &[(String, Vec<u8>)]) -> Arc<AppState> {
         AppState::new(config(), Arc::new(fixture_backend()), refdata().await)
             .with_alto_store(Arc::new(LocalStore::new(dir))),
     )
+}
+
+/// Withdraws `LAYOUT_DOC`'s readings by `node`, or every reading of it.
+fn withdrawal(node: Option<&str>) -> (String, Vec<u8>) {
+    let mut r = json!({"reason": "test", "reference": "#1", "doc_ids": [LAYOUT_DOC],
+        "at": "2026-12-28T00:00:00Z", "source": "test"});
+    if let Some(node) = node {
+        r["node"] = json!(node);
+    }
+    ("../revoked/1.json".into(), r.to_string().into_bytes())
+}
+
+/// A withdrawn reading gives way to the newest that isn't, and a page with none left has no
+/// layout, by this route and by `source=ours`.
+#[tokio::test]
+async fn a_withdrawn_reading_is_not_served() {
+    const LATER: &str = "20261201T120000Z";
+    let file = |node: &str, stamp: &str| {
+        let name = format!("{LAYOUT_DOC}.{node}.{stamp}.xml");
+        (name, fixture_xml())
+    };
+    let both = [file("node1", STAMP), file("node2", LATER)];
+    let ours = format!("/v1/pages/{LAYOUT_DOC}/words?source=ours");
+
+    let mut files = both.to_vec();
+    files.push(withdrawal(Some("node2")));
+    let s = state_over("withdrawn-newest", &files).await;
+    let (status, _, body) = get(&s, &uri(LAYOUT_DOC)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["node"], &body["stamp"]),
+        (&json!("node1"), &json!(STAMP))
+    );
+    let (status, _, body) = get(&s, &ours).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"]["node"], "node1");
+
+    let mut files = both.to_vec();
+    files.push(withdrawal(None));
+    let s = state_over("withdrawn-all", &files).await;
+    for path in [uri(LAYOUT_DOC), ours.clone()] {
+        let (status, _, body) = get(&s, &path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+
+    let mut files = both.to_vec();
+    files.push(("../revoked/1.json".into(), b"{".to_vec()));
+    let s = state_over("withdrawn-unreadable", &files).await;
+    let (status, _, body) = get(&s, &uri(LAYOUT_DOC)).await;
+    assert!(status.is_server_error(), "{status} {body}");
 }
 
 fn fixture_xml() -> Vec<u8> {
@@ -308,7 +362,6 @@ async fn a_new_version_gets_its_own_cache_entry_and_etag() {
         refdata: rd,
         backend: Arc::new(fixture_backend()),
         congress_dropped: false,
-        loc_alto: Default::default(),
     }));
     // The old ETag no longer matches, and the body has the engine.
     let (status, headers, bytes) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(old)).await;
@@ -598,6 +651,60 @@ async fn a_hit_links_its_layout_only_when_the_page_has_stored_alto() {
         with,
         [(doc.clone(), Some(format!("/v1/pages/{doc}/layout")))]
     );
+}
+
+#[tokio::test]
+async fn a_hit_whose_only_layout_is_locs_links_the_fallback() {
+    use usnm_store::pack::{KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
+    let plain = crate::common::state_with(None).await;
+    let ids = layout_links(&plain).await;
+    assert!(ids.len() > 3);
+    // The first page has our ALTO and LoC's, the second only LoC's, the third
+    // only a file of LoC's without words, and the others nothing.
+    let (both, only) = (ids[0].0.clone(), ids[1].0.clone());
+    let packs = Packs::of(&[
+        (&both, KIND_LOC_ALTO, LOC_ALTO),
+        (&only, KIND_LOC_ALTO, LOC_ALTO),
+        (&ids[2].0, KIND_LOC_ALTO_NO_WORDS, LOC_ALTO_NO_WORDS),
+    ]);
+    let s = state_over(
+        "loc-links",
+        &[(format!("{both}.node1.{STAMP}.xml"), fixture_xml())],
+    )
+    .await;
+    let s = Arc::new(
+        Arc::try_unwrap(s)
+            .ok()
+            .expect("nothing else holds the state")
+            .with_loc_alto(packs.loc.clone()),
+    );
+    s.layout_ids
+        .refresh(s.alto.as_deref().unwrap())
+        .await
+        .unwrap();
+    // While the table is away the search is answered with the link to our own
+    // layout alone, and that response is kept by nobody.
+    let ours = Some(format!("/v1/pages/{both}/layout"));
+    packs.table.set_down(true);
+    let links = layout_links(&s).await;
+    assert_eq!(links[0].1, ours);
+    assert!(links[1..].iter().all(|(_, l)| l.is_none()), "{links:?}");
+    let no_store = |h: &HeaderMap| header_str(h, header::CACHE_CONTROL) == "no-store";
+    let (_, headers, _) = get(&s, HITS).await;
+    assert!(no_store(&headers), "{headers:?}");
+    packs.table.set_down(false);
+
+    // So the next one has LoC's as well.
+    let (_, headers, _) = get(&s, HITS).await;
+    assert!(!no_store(&headers), "{headers:?}");
+    let links = layout_links(&s).await;
+    assert_eq!(links[0].1, ours);
+    let fallback = format!("/v1/pages/{only}/layout?fallback=loc");
+    assert_eq!(links[1].1.as_deref(), Some(fallback.as_str()));
+    assert!(links[2..].iter().all(|(_, l)| l.is_none()), "{links:?}");
+    let (status, _, body) = get(&s, &fallback).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "loc");
 }
 
 #[tokio::test]

@@ -8,9 +8,9 @@ use usnm_core::query::{Node, Term};
 use usnm_core::text::{fold, index_tokens, MAX_TOKEN_CHARS, REMOVE_LONG_BYTES, USNM_TEXT};
 use usnm_core::text_layout::TextLayout;
 
-use crate::memory::{as_analyzed, eval, term_matches, word_matches};
+use crate::memory::{as_analyzed, eval_scored, term_matches, word_matches, Scoring};
 use crate::{
-    mark_html, SnippetLength, MATCHED_IN_LOC, SNIPPETS_FROM_AMERICAN_STORIES,
+    mark_html, SnippetLength, MATCHED_IN_LOC, MATCHED_IN_LONG_S, SNIPPETS_FROM_AMERICAN_STORIES,
     SNIPPETS_FROM_LOC_ORIGINAL,
 };
 
@@ -19,6 +19,78 @@ pub const MAX_FRAGMENTS: usize = 3;
 /// Characters of context on each side of a match, about a line of print:
 /// [`SnippetLength::Standard`]'s.
 pub const CONTEXT: usize = 80;
+
+/// A page's own text, and the same words with their long-s misreads corrected
+/// where the index searches them too (#2400): `long_s` is `text` with some
+/// letters `f` made `s` and nothing else changed, so both have the same
+/// characters at the same positions but for those.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnText<'a> {
+    pub text: &'a str,
+    pub long_s: Option<&'a str>,
+    /// How the search that found the page ran. It decides which texts match
+    /// and whether the page is found without `long_s`: a NEAR search of three or more words
+    /// matches differently when the hits are sorted by relevance.
+    pub scoring: Scoring,
+}
+
+impl<'a> From<&'a str> for OwnText<'a> {
+    fn from(text: &'a str) -> Self {
+        Self {
+            text,
+            long_s: None,
+            scoring: Scoring::Off,
+        }
+    }
+}
+
+impl<'a> From<&'a String> for OwnText<'a> {
+    fn from(text: &'a String) -> Self {
+        text.as_str().into()
+    }
+}
+
+impl<'a> OwnText<'a> {
+    /// The corrected words, only on a layout that searches them.
+    fn kept_long_s(self, layout: TextLayout) -> Option<&'a str> {
+        self.long_s.filter(|_| layout.keeps_long_s())
+    }
+
+    /// The page's text with its corrected words only where the query needs
+    /// them: the texts as read, taken together as the engine takes them,
+    /// don't match without. [`page_snippets`] and [`matched_in`] both ask
+    /// here, so they always agree.
+    fn where_needed(
+        self,
+        text_as: Option<&str>,
+        text_loc: Option<&str>,
+        query: &Node,
+        layout: TextLayout,
+    ) -> Self {
+        let long_s = self.kept_long_s(layout).filter(|_| {
+            let as_read: Vec<Vec<Option<String>>> = [
+                Some(self.text),
+                text_as,
+                kept_loc_original(text_loc, layout),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|t| searched_words(t, layout))
+            .collect();
+            let as_read: Vec<&[Option<String>]> = as_read.iter().map(Vec::as_slice).collect();
+            !eval_scored(&as_analyzed(query), &as_read, self.scoring)
+        });
+        Self { long_s, ..self }
+    }
+}
+
+/// A text's words as the searched field of `layout` holds them, by position.
+fn searched_words(text: &str, layout: TextLayout) -> Vec<Option<String>> {
+    index_tokens(text, USNM_TEXT)
+        .into_iter()
+        .map(|w| w.and_then(|w| single_keeps(w, layout)))
+        .collect()
+}
 
 /// One word as the analyzer counts positions: its folded token, or `None`
 /// for an over-long OCR run the index drops but still counts as a position
@@ -31,7 +103,7 @@ struct Word {
 
 /// A word as the searched field of `layout` holds it (05 §5.5.7): on
 /// `text` and `text_as` (layout 1) `None` for 255 bytes or more as split
-/// ([`index_tokens`], #286), on `text_all` (layouts 2 and 3) also for a
+/// ([`index_tokens`], #286), on `text_all` (every later layout) also for a
 /// folded word over [`MAX_TOKEN_CHARS`].
 fn indexed(raw: &str, layout: TextLayout) -> Option<String> {
     (raw.len() < REMOVE_LONG_BYTES)
@@ -132,6 +204,11 @@ fn matches(words: &[Word], patterns: &[Pattern]) -> Vec<(usize, usize)> {
             Pattern::Phrase(_) => {}
         }
     }
+    merge(hits)
+}
+
+/// Character ranges sorted, with those that touch or overlap made one.
+fn merge(mut hits: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     hits.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (s, e) in hits {
@@ -179,12 +256,34 @@ fn word_end(chars: &[char], mut at: usize) -> usize {
 /// them, the query's analyzed again ([`as_analyzed`]), so with any analyzer
 /// version the marks land on the words the engine found (#168), and with
 /// either text layout on the words its searched field holds.
-pub fn text_snippets(text: &str, query: &Node, layout: TextLayout, context: usize) -> Vec<String> {
-    let chars: Vec<char> = text
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect();
-    let hits = matches(&words(&chars, layout), &patterns(&as_analyzed(query)));
+///
+/// A match in the words with their long-s misreads corrected ([`OwnText`],
+/// #2400) is marked at the same place in `text`, which is the text shown:
+/// a search for Madison marks the `Madifon` that was read.
+pub fn text_snippets<'a>(
+    text: impl Into<OwnText<'a>>,
+    query: &Node,
+    layout: TextLayout,
+    context: usize,
+) -> Vec<String> {
+    let own = text.into();
+    let spaced = |t: &str| -> Vec<char> {
+        t.chars()
+            .map(|c| if c.is_whitespace() { ' ' } else { c })
+            .collect()
+    };
+    let chars = spaced(own.text);
+    let patterns = patterns(&as_analyzed(query));
+    let mut hits = matches(&words(&chars, layout), &patterns);
+    if let Some(long_s) = own.kept_long_s(layout) {
+        let read = spaced(long_s);
+        // Places in one are places in the other only while both have the
+        // same number of characters, as every reading does.
+        if read.len() == chars.len() {
+            hits.extend(matches(&words(&read, layout), &patterns));
+            hits = merge(hits);
+        }
+    }
     let mut out = Vec::new();
     let mut covered = 0;
     let mut k = 0;
@@ -238,10 +337,14 @@ fn kept_loc_original(text_loc: Option<&str>, layout: TextLayout) -> Option<&str>
 /// American Stories' text (`american_stories`), that text's, from
 /// [`SNIPPETS_FROM_AMERICAN_STORIES`]; when it marks nothing in either and
 /// the layout keeps LoC's original text of the page (`text_loc`, #925),
-/// that text's, from [`SNIPPETS_FROM_LOC_ORIGINAL`]. Both backends use it,
-/// with as much context as `length` asks for.
-pub fn page_snippets(
-    text: &str,
+/// that text's, from [`SNIPPETS_FROM_LOC_ORIGINAL`]. Matches in the page's
+/// words with their long-s misreads corrected are marked in its own `text`
+/// ([`text_snippets`]), so those snippets have no other source. They are
+/// marked only where [`matched_in`] says `long_s`, so a hit never shows a
+/// corrected match without saying so. Both backends
+/// use it, with as much context as `length` asks for.
+pub fn page_snippets<'a>(
+    text: impl Into<OwnText<'a>>,
     text_as: Option<&str>,
     text_loc: Option<&str>,
     query: &Node,
@@ -250,7 +353,8 @@ pub fn page_snippets(
     length: SnippetLength,
 ) -> (Vec<String>, Option<&'static str>) {
     let context = length.context(CONTEXT);
-    let own = text_snippets(text, query, layout, context);
+    let page = text.into().where_needed(text_as, text_loc, query, layout);
+    let own = text_snippets(page, query, layout, context);
     if !own.is_empty() {
         return (own, None);
     }
@@ -282,26 +386,34 @@ pub fn page_snippets(
 /// [`SNIPPETS_FROM_LOC_ORIGINAL`] when LoC's original text of a page our OCR
 /// replaced it on does (#925). A page found only by taking a word from each
 /// of several texts (`a b` with `a` in one and `b` in the other) lists them
-/// all. Evaluated as the memory backend evaluates a query, so a page listed
-/// without `loc` is one a search of the page's own text alone doesn't find:
-/// the pages `/v1/aggregate` counts in `total.american_stories_only`, on a
-/// layout where that can be searched. Both backends use it. The texts are
-/// read as the searched field of `layout` holds them ([`indexed`]).
-pub fn matched_in(
-    text: &str,
+/// all. [`MATCHED_IN_LONG_S`], the page's own text with its long-s misreads
+/// corrected (#2400), is listed when and only when the page isn't found
+/// without the corrections: its texts as read, together, don't match. It can
+/// stand next to `loc`, as in `(lords -war) OR president` where the page's
+/// own text has `lords`, another text has `war`, and `president` is there
+/// only corrected. Evaluated as the memory backend evaluates the search that
+/// found the page ([`OwnText::scoring`]), so a page listed without `loc` is one a search of the page's own text alone
+/// doesn't find: the pages `/v1/aggregate` counts in
+/// `total.american_stories_only`, on a layout where that can be searched.
+/// Both backends use it. The texts are read as the searched field of
+/// `layout` holds them ([`indexed`]).
+pub fn matched_in<'a>(
+    text: impl Into<OwnText<'a>>,
     text_as: Option<&str>,
     text_loc: Option<&str>,
     query: &Node,
     layout: TextLayout,
 ) -> Vec<&'static str> {
+    let own = text.into().where_needed(text_as, text_loc, query, layout);
     let others = [
+        (own.kept_long_s(layout), MATCHED_IN_LONG_S),
         (text_as, SNIPPETS_FROM_AMERICAN_STORIES),
         (
             kept_loc_original(text_loc, layout),
             SNIPPETS_FROM_LOC_ORIGINAL,
         ),
     ];
-    let texts: Vec<(&'static str, &str)> = std::iter::once((MATCHED_IN_LOC, text))
+    let texts: Vec<(&'static str, &str)> = std::iter::once((MATCHED_IN_LOC, own.text))
         .chain(
             others
                 .into_iter()
@@ -312,22 +424,23 @@ pub fn matched_in(
         return vec![MATCHED_IN_LOC];
     }
     let query = as_analyzed(query);
-    let read = |t: &str| -> Vec<Option<String>> {
-        index_tokens(t, USNM_TEXT)
-            .into_iter()
-            .map(|w| w.and_then(|w| single_keeps(w, layout)))
-            .collect()
-    };
-    let matching: Vec<&'static str> = texts
-        .iter()
-        .filter(|(_, t)| eval(&query, &read(t)))
-        .map(|(source, _)| *source)
+    let texts: Vec<(&'static str, bool)> = texts
+        .into_iter()
+        .map(|(source, t)| {
+            let words = searched_words(t, layout);
+            (
+                source,
+                eval_scored(&query, &[words.as_slice()], own.scoring),
+            )
+        })
         .collect();
-    if matching.is_empty() {
-        texts.into_iter().map(|(source, _)| source).collect()
-    } else {
-        matching
-    }
+    // None alone: a word from each of several texts.
+    let none = !texts.iter().any(|(_, matches)| *matches);
+    texts
+        .into_iter()
+        .filter(|(source, matches)| none || *matches || *source == MATCHED_IN_LONG_S)
+        .map(|(source, _)| source)
+        .collect()
 }
 
 /// Characters of a page's opening excerpt when it is listed without a
@@ -957,5 +1070,163 @@ mod tests {
         assert_eq!(m("bryan", american, None), ["american_stories"]);
         // An original text with no word in common with the query.
         assert_eq!(m("Dubnaue", None, Some("")), ["loc"]);
+    }
+
+    // An early page as our OCR read it, and with its long-s misreads
+    // corrected (#2400).
+    const EARLY: &str = "Mr. Madifon,  the Prefident,\nfaid the bill was juft. Houfe of Lords";
+    const CORRECTED: &str = "Mr. Madison,  the President,\nsaid the bill was just. House of Lords";
+
+    fn early(long_s: Option<&str>) -> OwnText<'_> {
+        OwnText {
+            text: EARLY,
+            long_s,
+            scoring: Scoring::Off,
+        }
+    }
+
+    #[test]
+    fn long_s_matches_are_marked_in_the_text_as_read() {
+        let snip = |q: &str, original: Option<&str>, layout| {
+            page_snippets(
+                early(Some(CORRECTED)),
+                None,
+                original,
+                &parse(q).unwrap(),
+                true,
+                layout,
+                SnippetLength::Standard,
+            )
+        };
+        let four = TextLayout::SingleWithLongS;
+        let own = |s: &str| (vec![s.to_owned()], None);
+        // The word as read is shown, and the page's own text is the source.
+        assert_eq!(
+            snip("madison", None, four),
+            own("Mr. <mark>Madifon</mark>, the Prefident, faid the bill was juft. Houfe of Lords")
+        );
+        // A phrase whose words the engine read both ways, across a line.
+        assert_eq!(
+            snip(r#""president said the bill""#, None, four),
+            own("Mr. Madifon, the <mark>Prefident, faid the bill</mark> was juft. Houfe of Lords")
+        );
+        // The spelling as read is still found, once.
+        assert_eq!(
+            snip("president (madifon OR madison OR lords)", None, four),
+            own("Mr. <mark>Madifon</mark>, the <mark>Prefident</mark>, faid the bill was juft. Houfe of <mark>Lords</mark>")
+        );
+        // Not needed: the text as read has a match, or LoC's original does.
+        assert_eq!(
+            snip("madison OR lords", None, four),
+            own("Mr. Madifon, the Prefident, faid the bill was juft. Houfe of <mark>Lords</mark>")
+        );
+        assert_eq!(
+            snip("madison", Some("Mr. Madison"), four),
+            (
+                vec!["Mr. <mark>Madison</mark>".to_owned()],
+                Some(SNIPPETS_FROM_LOC_ORIGINAL)
+            )
+        );
+        // The layout before it never reads the corrected words.
+        assert_eq!(
+            snip("madison", Some("Mr. Madison"), TextLayout::SingleWithLoc),
+            (
+                vec!["Mr. <mark>Madison</mark>".to_owned()],
+                Some(SNIPPETS_FROM_LOC_ORIGINAL)
+            )
+        );
+        // A reading of another length has no places in this text.
+        assert!(text_snippets(
+            early(Some("Mr Madison")),
+            &parse("madison").unwrap(),
+            four,
+            CONTEXT
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn long_s_words_decide_as_the_search_that_found_the_page_ran() {
+        // LoC's text has the three words near each other as counts and hits
+        // by date match them, but not as hits by relevance do (05 §5.6).
+        let q = parse(r#""madison spoke today"~2"#).unwrap();
+        let loc = Some("Madison x x spoke x x today");
+        let layout = TextLayout::SingleWithLongS;
+        let own = |scoring| OwnText {
+            text: "Madifon spoke today",
+            long_s: Some("Madison spoke today"),
+            scoring,
+        };
+        let hit = |scoring| {
+            let (snippets, _) = page_snippets(
+                own(scoring),
+                None,
+                loc,
+                &q,
+                true,
+                layout,
+                SnippetLength::Standard,
+            );
+            let matched = matched_in(own(scoring), None, loc, &q, layout);
+            (snippets[0].contains("<mark>Madifon</mark>"), matched)
+        };
+        assert_eq!(hit(Scoring::On), (true, vec![MATCHED_IN_LONG_S]));
+        assert_eq!(hit(Scoring::Off), (false, vec![SNIPPETS_FROM_LOC_ORIGINAL]));
+    }
+
+    #[test]
+    fn matched_in_names_the_long_s_words_only_where_they_decide() {
+        let m = |q: &str, original: Option<&str>, layout| {
+            matched_in(
+                early(Some(CORRECTED)),
+                None,
+                original,
+                &parse(q).unwrap(),
+                layout,
+            )
+        };
+        let four = TextLayout::SingleWithLongS;
+        assert_eq!(m("madison", None, four), [MATCHED_IN_LONG_S]);
+        assert_eq!(m("madison lords", None, four), [MATCHED_IN_LONG_S]);
+        // Both match: the page's own text is enough.
+        assert_eq!(m("lords", None, four), [MATCHED_IN_LOC]);
+        assert_eq!(m("madifon", None, four), [MATCHED_IN_LOC]);
+        assert_eq!(
+            m("madison", Some("Madison"), four),
+            [SNIPPETS_FROM_LOC_ORIGINAL]
+        );
+        // The page's own text matches alone, but the page isn't found by it:
+        // another text has the excluded word.
+        assert_eq!(
+            m("(lords -war) OR president", Some("war"), four),
+            [MATCHED_IN_LOC, MATCHED_IN_LONG_S]
+        );
+        assert_eq!(
+            m("(lords -war) OR president", Some("peace"), four),
+            [MATCHED_IN_LOC]
+        );
+        // One word from each, and one of them only corrected: all are listed.
+        assert_eq!(
+            m("madifon madison", None, four),
+            [MATCHED_IN_LOC, MATCHED_IN_LONG_S]
+        );
+        assert_eq!(
+            m("madifon president", Some("Madison"), four),
+            [
+                MATCHED_IN_LOC,
+                MATCHED_IN_LONG_S,
+                SNIPPETS_FROM_LOC_ORIGINAL
+            ]
+        );
+        // One word from each, with no correction needed: LoC's original has
+        // the word our text has only corrected.
+        assert_eq!(
+            m("madifon madison", Some("Madison"), four),
+            [MATCHED_IN_LOC, SNIPPETS_FROM_LOC_ORIGINAL]
+        );
+        assert_eq!(
+            m("madison", None, TextLayout::SingleWithLoc),
+            [MATCHED_IN_LOC]
+        );
     }
 }

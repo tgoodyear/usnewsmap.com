@@ -83,7 +83,7 @@ blind retries or raising the frozen limit are not part of this acceptance.
 
 Retained English baseline archive SHA-256:
 `61f29d0d2c8990ef0d4fce174aa9d5bac3c008166da0a735672c8681865a7456`.
-Its CT230 server path is
+Its server path in the BOINC server container is
 `/project/iris-paired-200-e984fcca/iris-paired-baselines.tar.gz`.
 German archive:
 `1469a90029e2d4d715a7b6fe2a8406cd8f7ce89ed9167e42ad8e3b8ae2fbd363`.
@@ -93,7 +93,7 @@ German baseline image:
 
 ## The 20,000-page source stage exists
 
-The actual persistent stage is on the **pve-big hypervisor**, not inside CT211:
+The actual persistent stage is on the **storage host**, not inside the batch controller:
 `/tank/ocr/scans/experiments/iris-20000-v1`.
 It contains 20,000 distinct page IDs and 20,000 distinct image checksums,
 83,665,016,881 source bytes. Its retained completed verification records
@@ -145,7 +145,7 @@ hashes and terminal snapshot against `retrye-iris-1000-input-hashes.json`
 **before scoring**. Refuse missing, duplicate or changed evidence rather than
 silently recomputing a different comparison.
 
-On CT230's BOINC server, retain the manifests and `units/<id>/iris.json` under
+On the BOINC server, retain the manifests and `units/<id>/iris.json` under
 `/project/iris-pilot-100-f175f2c3`,
 `/project/iris-paired-200-e984fcca/iris-paired-campaign{100,200}`, and
 `/project/iris-reich-700-a379f5b0/campaign-{000,100,200,300,400,500,600}`.

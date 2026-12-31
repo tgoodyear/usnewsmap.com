@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -39,6 +40,21 @@ def collected(at, plan, pages, total=None, previous=None):
 def sync_line(message, **fields):
     return json.dumps({"timestamp": "2026-11-01T11:17:34.239078Z", "level": "INFO",
                        "fields": {"message": message, **fields}, "target": "usnm_ocr_local::sync"})
+
+
+class FailureTests(unittest.TestCase):
+    def test_the_journal_gets_the_error_and_not_the_trace(self):
+        stderr = "PHP Fatal error:  too slow\nStack trace:\n#0 connect('secret')\n"
+        failed = subprocess.CalledProcessError(255, ["podman", "exec"], stderr=stderr)
+        self.assertEqual(collector.failure(failed), "podman ended with status 255: PHP Fatal error:  too slow")
+        failed = subprocess.CalledProcessError(1, ["podman"])
+        self.assertEqual(collector.failure(failed), "podman ended with status 1: no message")
+
+    def test_a_time_out_is_one_line_too(self):
+        late = subprocess.TimeoutExpired(["podman", "exec"], 100, stderr=b"warning\nmore\n")
+        self.assertEqual(collector.failure(late), "podman ran past 100 s: warning")
+        self.assertEqual(collector.failure(subprocess.TimeoutExpired(["podman"], 100)),
+                         "podman ran past 100 s: no message")
 
 
 class BatchTests(unittest.TestCase):
@@ -537,7 +553,7 @@ class BoincTests(unittest.TestCase):
     def test_the_query_only_reads_aggregates(self):
         upper = collector.PHP.upper()
         self.assertIn("SET SESSION TRANSACTION READ ONLY", upper)
-        self.assertEqual(upper.count("MAX_EXECUTION_TIME(5000)"), 2)
+        self.assertEqual(upper.count("MAX_EXECUTION_TIME(20000)"), 2)
         self.assertEqual(upper.count("LIMIT 20000"), 2)
         for word in ("INSERT ", "UPDATE ", "DELETE ", "DROP ", "XML_DOC", "STDERR_OUT"):
             self.assertNotIn(word, upper)

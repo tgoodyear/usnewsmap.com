@@ -59,7 +59,7 @@ class Pipeline(unittest.TestCase):
         env.pop("SERVER_HOST", None)
         env.pop("SERVER_CT", None)
         if settings:
-            env.update(SERVER_HOST="env.example.invalid", SERVER_CT="103")
+            env.update(SERVER_HOST="env.example.invalid", SERVER_CT="903")
         r = subprocess.run(
             ["bash", str(PIPELINE), "--state", str(self.state), *args],
             env=env, capture_output=True, text=True,
@@ -136,14 +136,14 @@ class Pipeline(unittest.TestCase):
         self.run_pipeline(BEFORE)
         calls = self.calls()
         self.assertTrue(calls)
-        self.assertTrue(all("env.example.invalid" in c and "pct exec 103 --" in c for c in calls), calls)
+        self.assertTrue(all("env.example.invalid" in c and "pct exec 903 --" in c for c in calls), calls)
 
     def test_flags_win_over_the_environment(self):
-        self.run_pipeline(BEFORE, "--ssh-host", "flag.example.invalid", "--ct", "104")
+        self.run_pipeline(BEFORE, "--ssh-host", "flag.example.invalid", "--ct", "904")
         calls = self.calls()
         self.assertTrue(calls)
-        self.assertTrue(all("flag.example.invalid" in c and "pct exec 104 --" in c for c in calls), calls)
-        self.assertFalse(any("env.example.invalid" in c or "pct exec 103" in c for c in calls), calls)
+        self.assertTrue(all("flag.example.invalid" in c and "pct exec 904 --" in c for c in calls), calls)
+        self.assertFalse(any("env.example.invalid" in c or "pct exec 903" in c for c in calls), calls)
 
     def test_without_a_host_or_container_it_names_both_and_does_nothing(self):
         for args, missing in (((), "SERVER_HOST"), (("--ssh-host", "flag.example.invalid"), "SERVER_CT")):

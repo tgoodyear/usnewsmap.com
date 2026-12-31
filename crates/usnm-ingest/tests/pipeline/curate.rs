@@ -84,6 +84,7 @@ async fn failed_and_leased_batches_are_retried_not_lost() {
         congress_manual: false,
         partition_decade: false,
         single_text_field: false,
+        long_s_search: false,
         page_language: false,
         split_docs: None,
     };
@@ -235,6 +236,7 @@ async fn an_unfinished_titles_sync_holds_back_a_full_release_only() {
         congress_manual: false,
         partition_decade: false,
         single_text_field: false,
+        long_s_search: false,
         page_language: false,
         split_docs: None,
     };

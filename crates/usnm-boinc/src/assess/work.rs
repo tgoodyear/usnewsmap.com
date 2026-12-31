@@ -57,6 +57,7 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
         dpi: job.engine.dpi.into(),
         threads: 1,
         timeout: Duration::from_secs(job.engine.timeout_secs.into()),
+        wall_limit: None,
     })
     .await?;
     ensure!(
@@ -102,11 +103,8 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     )?;
     atomic(&work.join("fraction_done"), b"1.0\n")?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for name in OUTPUTS {
-            std::fs::set_permissions(work.join(name), std::fs::Permissions::from_mode(0o644))?;
-        }
+    for name in OUTPUTS {
+        crate::slot_readable(&std::fs::File::open(work.join(name))?)?;
     }
     Ok(())
 }

@@ -287,6 +287,37 @@ pub async fn retry<F>(
 where
     F: FnOnce(&ledger::Queued) -> anyhow::Result<()>,
 {
+    let mut tracked = ledger::Tracked::default();
+    retry_tracked(
+        state,
+        curated,
+        snapshot,
+        previous,
+        next,
+        parent_message,
+        &mut tracked,
+        prepare,
+    )
+    .await
+}
+
+/// [`retry`] with a ledger the caller keeps between pages. It is refreshed here, under the lease,
+/// so the reservation is checked against every row [`retry`] would see, and only the files
+/// written since the caller's last refresh are read.
+#[allow(clippy::too_many_arguments)]
+pub async fn retry_tracked<F>(
+    state: &State,
+    curated: &dyn ObjectStore,
+    snapshot: &Snapshot,
+    previous: &ledger::Queued,
+    next: &ledger::Queued,
+    parent_message: &usnm_ocr_contract::message::OcrMessage,
+    tracked: &mut ledger::Tracked,
+    prepare: F,
+) -> anyhow::Result<ledger::Queued>
+where
+    F: FnOnce(&ledger::Queued) -> anyhow::Result<()>,
+{
     let node = next
         .retry_run
         .as_deref()
@@ -313,7 +344,8 @@ where
             snapshot.titles.contains_key(&key.lccn) && !snapshot.is_japanese(&key.lccn),
             "retry title is unavailable or uses the Japanese OCR pipeline"
         );
-        let ledger = ledger::load(curated).await?;
+        tracked.refresh(curated).await?;
+        let ledger = &tracked.ledger;
         // A marked re-read's older reading is not its settlement (#2122).
         anyhow::ensure!(!ledger.imported_for(previous), "page was already imported");
         if ledger.queued.get(&next.doc_id) == Some(next) {
@@ -381,6 +413,64 @@ impl SubmissionLease {
     }
 }
 
+/// The native lease and the ledger as it was read under it, for submitting several deliberate
+/// retries in a row. Queued rows and imports are written only under this lease, so the ledger
+/// stays true for as long as [`SubmissionLease::check`] passes. [`with_held_retries`] only lends
+/// it, so it can't be used after the lease is given back.
+pub struct HeldRetries {
+    lease: SubmissionLease,
+    ledger: ledger::Ledger,
+}
+
+impl HeldRetries {
+    /// Runs `operation`, one retry's external submission, if `expected` is still the exact
+    /// outstanding reservation. The lease is checked before and after it.
+    pub async fn submit<T, F: std::future::Future<Output = anyhow::Result<T>>>(
+        &self,
+        expected: &ledger::Queued,
+        operation: impl FnOnce(SubmissionLease) -> F,
+    ) -> anyhow::Result<T> {
+        anyhow::ensure!(
+            expected.retry_run.is_some(),
+            "not a deliberate retry reservation"
+        );
+        anyhow::ensure!(
+            !self.ledger.imported_for(expected)
+                && self.ledger.outstanding(&expected.doc_id) == Some(expected),
+            "retry submission no longer owns the exact outstanding reservation"
+        );
+        self.lease.check()?;
+        let output = operation(self.lease.clone()).await?;
+        self.lease.check()?;
+        Ok(output)
+    }
+}
+
+/// Take the native lease and read the ledger once, for `operation` to submit any number of
+/// deliberate retries with [`HeldRetries::submit`].
+pub async fn with_held_retries<T>(
+    state: &State,
+    curated: &dyn ObjectStore,
+    operation: impl AsyncFnOnce(&HeldRetries) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let owner = usnm_state::owner_id();
+    let lease = SubmissionLease(Arc::new(take_waiting(state, &owner).await?));
+    let result = async {
+        let ledger = ledger::load(curated).await?;
+        operation(&HeldRetries {
+            lease: lease.clone(),
+            ledger,
+        })
+        .await
+    }
+    .await;
+    drop(lease);
+    let unlocked = state.unlock(LOCK, &owner).await;
+    let output = result?;
+    unlocked?;
+    Ok(output)
+}
+
 /// Hold the native lease across a deliberate retry's external submission.
 pub async fn with_retry_reservation<T, F: std::future::Future<Output = anyhow::Result<T>>>(
     state: &State,
@@ -392,26 +482,10 @@ pub async fn with_retry_reservation<T, F: std::future::Future<Output = anyhow::R
         expected.retry_run.is_some(),
         "not a deliberate retry reservation"
     );
-    let owner = usnm_state::owner_id();
-    let lease = SubmissionLease(Arc::new(take_waiting(state, &owner).await?));
-    let result = async {
-        let ledger = ledger::load(curated).await?;
-        anyhow::ensure!(
-            !ledger.imported_for(expected)
-                && ledger.outstanding(&expected.doc_id) == Some(expected),
-            "retry submission no longer owns the exact outstanding reservation"
-        );
-        lease.check()?;
-        let output = operation(lease.clone()).await?;
-        lease.check()?;
-        Ok(output)
-    }
-    .await;
-    drop(lease);
-    let unlocked = state.unlock(LOCK, &owner).await;
-    let output = result?;
-    unlocked?;
-    Ok(output)
+    with_held_retries(state, curated, async |held| {
+        held.submit(expected, operation).await
+    })
+    .await
 }
 
 /// Check that every page's ledger row is still the outstanding one a queue

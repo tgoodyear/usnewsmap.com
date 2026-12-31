@@ -34,7 +34,7 @@ class CheckWindowsWrapper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             wrapper = root / "docker_wrapper_windows_x86_64.exe"
-            wrapper.write_bytes(pe32_plus_header() + module.PATCH_MARK)
+            wrapper.write_bytes(pe32_plus_header() + b"".join(module.PATCH_MARKS.values()))
             digest = hashlib.sha256(wrapper.read_bytes()).hexdigest()
             pin = root / "BOINC_COMMIT"
             repo = Path(__file__).resolve().parents[2]
@@ -46,10 +46,13 @@ class CheckWindowsWrapper(unittest.TestCase):
                 )
             )
             module.check(wrapper, "windows_x86_64", digest, pin)
+            self.assertEqual(set(module.PATCH_MARKS), {"patch-wrapper-temporary-exit.py", "patch-wrapper-suspend.py",
+                                                       "patch-wrapper-cpu-limit.py", "patch-wrapper-start-retry.py"})
             stock = root / "stock"
-            stock.write_bytes(wrapper.read_bytes().replace(module.PATCH_MARK, b""))
-            with self.assertRaisesRegex(ValueError, "without boinc/scripts/patch-wrapper-temporary-exit.py"):
-                module.check(stock, "windows_x86_64", hashlib.sha256(stock.read_bytes()).hexdigest(), pin)
+            for patch, mark in module.PATCH_MARKS.items():
+                stock.write_bytes(wrapper.read_bytes().replace(mark, b""))
+                with self.subTest(patch), self.assertRaisesRegex(ValueError, f"without boinc/scripts/{patch}"):
+                    module.check(stock, "windows_x86_64", hashlib.sha256(stock.read_bytes()).hexdigest(), pin)
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 module.check(wrapper, "windows_x86_64", "0" * 64, pin)
             pin.write_text("0" * 40)

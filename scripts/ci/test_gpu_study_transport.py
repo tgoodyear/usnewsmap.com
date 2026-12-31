@@ -178,7 +178,7 @@ class GPUStudyTransportTests(unittest.TestCase):
         env = self.env.copy()
         env.update(
             GPU_STUDY_ROOT=str(study_root),
-            MOCK_CT="123",
+            MOCK_CT="923",
             MOCK_OUT=str(out),
             MOCK_SCRATCH=str(scratch),
             MOCK_SCRATCH_ROOT=str(scratch_root),
@@ -187,7 +187,7 @@ class GPUStudyTransportTests(unittest.TestCase):
             TAR_TRACE=str(case / "tar-trace"),
         )
         args = (
-            "--ct", "123", "--name", name, "--image", "synthetic-image",
+            "--ct", "923", "--name", name, "--image", "synthetic-image",
             "--push-dir", str(push), "--job", str(job), "--out", str(out),
         )
         return script, args, scratch, out, case, env
@@ -196,7 +196,7 @@ class GPUStudyTransportTests(unittest.TestCase):
         self.assertTrue(scratch.is_dir(), "scratch was removed after a failed transfer")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(str(scratch), result.stderr)
-        self.assertIn("123", result.stderr)
+        self.assertIn("923", result.stderr)
         self.assertIn("tmpfs", result.stderr)
         self.assertEqual((scratch / "out/result.txt").read_bytes(), RESULT)
         self.assertFalse(any(cmd[:2] == ["rm", "-rf"] for cmd in self.events(case / "pct-trace")))
@@ -233,7 +233,7 @@ class GPUStudyTransportTests(unittest.TestCase):
         self.assertEqual(len(deletions), 1)
         self.assertEqual(deletions[0][-1], str(scratch))
         ledger = Path(env["GPU_STUDY_ROOT"]) / "local-gpu.csv"
-        self.assertIn("synthetic-run,123,", ledger.read_text(encoding="utf-8"))
+        self.assertIn("synthetic-run,923,", ledger.read_text(encoding="utf-8"))
 
     def test_failed_job_is_recorded_after_successful_transfer(self):
         script, args, scratch, out, _, env = self.local_fixture("failed-job")

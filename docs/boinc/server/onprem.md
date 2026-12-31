@@ -171,6 +171,9 @@ repeat automatically. A crash after `server.env` replacement can be reconciled b
 runtime retry, which restarts and reads back the already-reviewed pin. There is no
 automatic rollback, key unlock or destructive recovery. Do not delete state to evade
 an ambiguous publication or acceptance reservation.
+Finish or drop a run that was started before release manifests stopped naming their
+`host` and `ct` with the checkout it was started from: the two formats don't mix, and
+each refuses the other's manifest.
 Native binary/auxiliary inputs are rehashed after copying into private staging;
 only those verified copies are transferred for signing and appver construction.
 
@@ -238,6 +241,10 @@ instead. When the curated store is the local one (`/lake-state/curated`), the
 step mounts it read-only for `submit` and `submit-remote`; without the mount the
 ledger reads as empty and the submission stops with `retry submission no longer
 owns the exact outstanding reservation`, before any workunit is created.
+`RETRY_BATCH=1` with `JOB_IDS` and the two stores submits up to 100 reserved children in one
+process, and takes no units, version, target-host or `GIVE_UP_REFUSED` setting. It takes the lease and reads the
+ledger once for all of them, checks each job's worker, refuses a first attempt, and stops at the
+first failure.
 Submission holds the native lease while revalidating the exact outstanding
 child, verifying the signed worker, and crossing the write-ahead/create-work
 boundary. A replaced or settled child is refused without submission.
@@ -324,7 +331,7 @@ usnm-boinc-step --env prod --target handoff --step retry --wait-mins 15 \
   [--var EXPECTED_HANDOFF_URL=<the host's handoff location>] [--var RETRY_DRY_RUN=1]
 ```
 
-**The pinned version** is checked on the server (`verify_retry_worker` in `boinc/scripts/acceptance_server.py`). `RETRY_APP_VERSION` must be the only active `usnm_ocr` version number in the job's plan class (`docker`, or `docker_lines` for a line job). That version may have one active row per platform (Linux, Apple silicon and Intel macOS builds of one release). Every row must carry the same signed worker digest, and that digest must be `RETRY_IMAGE`. The check refuses two active version numbers, rows of one version that name different workers, and a `RETRY_IMAGE` that is not the signed worker.
+**The pinned version** is checked on the server (`verify_retry_worker` in `boinc/scripts/acceptance_server.py`). `RETRY_APP_VERSION` must be an active `usnm_ocr` version number in the job's plan class (`docker`, or `docker_lines` for a line job). Other active version numbers don't matter, because the job is pinned to this one. That version may have one active row per platform (Linux, Apple silicon and Intel macOS builds of one release). Every row must carry the same signed worker digest, and that digest must be `RETRY_IMAGE`. The check refuses a version number that isn't active in that plan class or is also active in another one, rows of one version that name different workers, and a `RETRY_IMAGE` that is not the signed worker.
 
 The same code runs as `usnm-boinc controller-retry` (named flags: `--job`, `--nonce`, `--image`,
 `--app-version-num`, `--reason`, `--reviewed-reason`, `--timeout-secs`, `--target-host`,
@@ -530,7 +537,9 @@ operator's cancel, or no output files) is still in the hand-off spool and gives 
 it has no output anywhere (as for any retry from here); and, for a first attempt, its claim ended
 `dead_lettered`. No wu-terminal proof or nonce is read, and the reason takes no deadline or target
 hosts: the child keeps the parent's settings. A repeat for a job already retried checks again that
-it is exact-only and that its child was made for this reason. The step prints `checked`,
+it is exact-only and that its child was made for this reason. One process
+(`controller-retry --jobs`) takes the whole list and reads the ledger once, then only what was
+written since, for each job and again before each reservation. The step prints `checked`,
 `retried` or `refused` with each id (and the child's id), then a count line, and fails if any was
 refused. A dry run reserves nothing.
 

@@ -409,8 +409,17 @@ python3 boinc/scripts/qwen_vulkan_bundle.py verify --bundle target/qwen-mac \
   --same-runtime-as boinc/infra/boinc/releases/prod-onprem-usnm_qwen-1.20-apple_gpu_8b-arm64-apple-darwin.json
 ```
 
-These native-only classes admit stable BOINC 8.2.11+ (the 6 GB and 2B profiles 8.2.9) and
-do not require a container runtime. The ordinary OCR `docker` class also admits stable 8.2.11 when
+For `mt_x08`, the CPU class, `build-cpu` assembles a bundle for x86-64 Linux, Windows and both
+Macs from the `llama.lock`-pinned archives: `ubuntu-x64`, `win-vulkan-x64` without
+`ggml-vulkan.dll` (the rest of that archive is the CPU build), `macos-arm64` and `macos-x64`.
+`boinc-quality-native.yml` builds each on its own platform, starts its `llama-server --version`
+and uploads it as `boinc-native-qwen-mt_x08-PLATFORM`. There is no ARM Linux bundle: the
+upstream `ubuntu-arm64` build needs glibc 2.38, which few of our ARM computers have. The x86-64
+Linux build needs glibc 2.34 and OpenSSL 3, and the Mac builds macOS 13.3.
+
+These native-only classes do not require a container runtime. The NVIDIA and AMD Vulkan 8B and
+x08 classes admit stable BOINC 8.2.4+, the NVIDIA Vulkan 6 GB and 2B profiles 8.2.9+, and the other
+native classes 8.2.11+. The ordinary OCR `docker` class also admits stable 8.2.11 when
 its platform runtime is available; do not require a development Mac client for it.
 Native CUDA classes require a CUDA 12.4-capable NVIDIA driver (the pinned runtime
 includes CUDA libraries; no toolkit, WSL or Podman), 3 GB and 7 GB of detected GPU
@@ -752,6 +761,9 @@ A job's engine may set `column_cut` (`usnm-boinc export --column-cut`, or a plan
 
 ### Held versions
 
+Before any OCR version comes off hold, it goes through the platform test in
+[Checking a new app version before release](version-checkout.md).
+
 A new app version outranks the older ones of its platform and plan class. BOINC's feeder
 (stock `sched_shmem.cpp`) loads, of an app's versions not deprecated in the database, every
 one at or above the app's `min_version` when that is set, and otherwise only the highest. A
@@ -773,7 +785,9 @@ So `usnm_ocr` and `usnm_gold` releases take one of two flags:
   first, and verification refuses a row it finds live.
 - `--outrank-pinned` publishes it live, for an app with no pinned work.
 
-Native `usnm_qwen` versions may take `--hold` too (#1672). A class with general admission (on
+Native `usnm_qwen` (#1672) and `usnm_ocr_native` versions may take `--hold` too, but don't have to.
+
+For `usnm_qwen`, a class with general admission (on
 Linux, `nvidia_vulkan_8b`, `amd_vulkan_8b` and `intel_vulkan_8b`) sends a new version at once,
 so a version for a platform no real client has run yet, such as `nvidia_vulkan_8b` on
 `windows_x86_64`, goes out held and is released with `app-version-hold.php` once a client has
@@ -855,6 +869,32 @@ with it yet. After `app-version-hold.php --action release --apply`, any Linux ho
 finds eligible can get the version. Have a test host with glibc older than 2.36 attached, such as
 Ubuntu 22.04 (2.35), and check there that a job downloads, runs, suspends and resumes, uploads and
 validates. If any check fails, hold the version again at once.
+
+That version was `usnm_ocr` 1.14 (114), released for Linux and both Mac platforms on 30 December 2026.
+Versions 1.12 and 1.13 were published on hold and stay on hold for good. Version 1.12 failed on a
+computer with Podman 3.4.4, which doesn't know `podman build --retry`. Since 1.13 the wrapper builds
+without that option when Podman refuses it (#2761). It also starts the container without the CPU limit
+when Podman refuses the limit (#2753), the other failure seen with Podman 3.4.4. Version 1.14 added the
+suspend and quit fix (#2805), the page limit (#2764) and the build retry (#2769).
+
+**The next version is `usnm_ocr` 1.15** (115), on worker `a5a396d1`. It also goes out with `--hold`.
+The 1.14 wrapper can't start a container where rootless Podman uses runc and has no cgroup to put it
+in. The 1.15 wrapper starts it there without the limits that runc refuses (#2835), and tries a task
+again later when its container can't be started (#2858). The worker also runs in a slot whose file modes
+can't be changed (#2842).
+
+Version 1.15 is the first container version of `usnm_ocr` for `windows_x86_64`. No task has run with it
+on Windows yet, so that platform stays on hold until one has. Three things come before the release of
+1.15:
+
+- the BOINC server runs an image built from a commit that binds this worker in
+  `gold-engine-platforms.json`,
+- the app's `min_version` is set to the version the live plan pins, so its unsent work still goes out,
+- a gold campaign is ready for the new worker image, because `collect` holds a host's results until
+  that host passes gold on it.
+
+[Rotating a plan onto a new worker version](ocr-bundles.md#rotating-a-plan-onto-a-new-worker-version)
+has the steps.
 
 For `usnm_gold` the script also reads `gold-engine-platforms.json` from the running
 `usnm-boinc-server` container. Without a binding for the worker on `--platform` it refuses,
@@ -1205,9 +1245,17 @@ maintainer publishes and signs from the merged commit.
 
    The script checks out exactly the BOINC commit pinned by the server Containerfile,
    applies `boinc/scripts/patch-mac-wrapper.py` to fix the `Run_Podman` `--format` pipe
-   quoting bug in `samples/docker_wrapper/docker_wrapper.cpp` (`get_container_state`)
-   and `boinc/scripts/patch-wrapper-temporary-exit.py` so a task short of memory can be
+   quoting bug in `samples/docker_wrapper/docker_wrapper.cpp` (`get_container_state`),
+   `boinc/scripts/patch-wrapper-temporary-exit.py` so a task short of memory can be
    retried later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)),
+   `boinc/scripts/patch-wrapper-suspend.py` so a suspend stops the work where a container
+   can't be paused ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)),
+   `boinc/scripts/patch-wrapper-cpu-limit.py` so the wrapper reports why Podman failed
+   and starts a container without the limits Podman refuses
+   ([#2748](https://github.com/tgoodyear/usnewsmap.com/issues/2748)), and
+   `boinc/scripts/patch-wrapper-build-retry.py` so it can build with an older Podman
+   and doesn't fail a task over a build that worked or could work
+   ([#2675](https://github.com/tgoodyear/usnewsmap.com/issues/2675)). It then
    builds both Mach-O executables and records checksums. The artifact is a BOINC
    code-signing candidate, not an Apple-notarized installer. The checksum file and the
    source-pin file check integrity and consistency; use artifacts from a trusted, reviewed
@@ -1244,12 +1292,23 @@ maintainer publishes and signs from the merged commit.
 
 ### Linux ARM and Windows wrappers
 
-The repository has no build for the `aarch64-unknown-linux-gnu` and `windows_x86_64`
-wrappers. Build them from the BOINC commit pinned by the server Containerfile, after
-patching the source with `python3 boinc/scripts/patch-wrapper-temporary-exit.py --source
-samples/docker_wrapper/docker_wrapper.cpp`. The release script refuses a wrapper without
-that patch on every platform, because a stock one can lose a task that asks to be retried
-later ([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)).
+The `boinc-windows-wrapper` workflow builds `docker_wrapper_windows_x86_64.exe` with
+`boinc/scripts/build-windows-wrapper.ps1 -Out DIR`, from the BOINC commit that the server
+Containerfile pins and with the four patches below. Its artifact also holds `SHA256SUMS` and
+`BOINC_COMMIT`. The workflow checks the platform, the patches and the source pin, and that the
+program loads only Windows' own DLLs. It doesn't start a container: test each new build by hand on
+Windows with WSL, including suspend, resume, quit and reopen, before publishing it.
+
+The repository has no build for the `aarch64-unknown-linux-gnu` wrapper. Build it from the same
+BOINC commit, after patching the source with `python3 boinc/scripts/patch-wrapper-temporary-exit.py
+--source samples/docker_wrapper/docker_wrapper.cpp` and then the same command with
+`patch-wrapper-cpu-limit.py`, `patch-wrapper-build-retry.py`, `patch-wrapper-suspend.py` and
+`patch-wrapper-start-retry.py`, in that order.
+
+The release script refuses a wrapper without any of these patches except `patch-wrapper-build-retry.py`
+on every platform. A stock one can lose a task that asks to be retried later
+([#2732](https://github.com/tgoodyear/usnewsmap.com/issues/2732)), and lets a container run on after
+a suspend where it can't be paused ([#2796](https://github.com/tgoodyear/usnewsmap.com/issues/2796)).
 
 ### Mac test findings
 

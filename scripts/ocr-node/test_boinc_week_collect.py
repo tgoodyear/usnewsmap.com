@@ -2,6 +2,7 @@ from datetime import datetime
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import unittest
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,21 @@ APPS = {str(OCR): "usnm_ocr", str(QWEN): "usnm_qwen", "9": "Not An App"}
 
 def rows(**parts):
     return {"active": [], "apps": APPS, "completed": [], "entered": [], "left": [], **parts}
+
+
+class FailureTests(unittest.TestCase):
+    def test_the_journal_gets_the_error_and_not_the_trace(self):
+        stderr = "PHP Fatal error:  too slow\nStack trace:\n#0 connect('secret')\n"
+        failed = subprocess.CalledProcessError(255, ["podman", "exec"], stderr=stderr)
+        self.assertEqual(collector.failure(failed), "podman ended with status 255: PHP Fatal error:  too slow")
+        failed = subprocess.CalledProcessError(1, ["podman"])
+        self.assertEqual(collector.failure(failed), "podman ended with status 1: no message")
+
+    def test_a_time_out_is_one_line_too(self):
+        late = subprocess.TimeoutExpired(["podman", "exec"], 100, stderr=b"warning\nmore\n")
+        self.assertEqual(collector.failure(late), "podman ran past 100 s: warning")
+        self.assertEqual(collector.failure(subprocess.TimeoutExpired(["podman"], 100)),
+                         "podman ran past 100 s: no message")
 
 
 class EdgesTests(unittest.TestCase):

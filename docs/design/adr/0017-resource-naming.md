@@ -280,7 +280,7 @@ Phase 1 runs before the node worker is installed. Once the worker runs, the node
 1. PR #304, before it merges: `usnm-ocr-dcr-{env}` and `usnm-ocr-node-volume-alert-{env}`. One DCR name settles the #304 and design doc 12 disagreement.
 2. Design doc 12: `usnm-ocr-log-{env}`, `usnm-ocr-appi-{env}`, `usnm-ocr-dcr-{env}`, `usnm-ocrs-caj-{env}`. When the node component is built, Bicep declares `usnm-ocr-failures-alert-{env}`.
 3. **Not done; see the exception above (12 November 2026).** Exchange account: `stusnmoffapzy` would have become `usnmocrstprodffapzy` in one provision, `provision.sh --allow-rename=stusnmoffapzy`. The template recreates the queues, container, group and ingest grants, the `snet-cae` firewall rule and the public-network exemption by resource ID. Then re-run the node configuration with `--exchange-account usnmocrstprodffapzy`.
-4. Node 1 becomes `usnm-ocr-node1-arcs-prod`: `offboard.sh`, `qm set 120 --name`, `hostnamectl set-hostname`, the `tjg.fyi` DNS record, `onboard.sh --name`. The new Arc identity joins the group. `onboard.sh` validates `--name`.
+4. Node 1 becomes `usnm-ocr-node1-arcs-prod`: `offboard.sh`, `qm set <vmid> --name`, `hostnamectl set-hostname`, the internal DNS record, `onboard.sh --name`. The new Arc identity joins the group. `onboard.sh` validates `--name`.
 5. In place: the Entra group (`usnm-ocr-nodes-grp-prod`), the custom role `roleName`s, and the `displayName` of `usnm-audit-data-public-network` so that it says deny.
 6. Removals, each in its own small PR:
    - `stusnmtffapzy` (tiles): done, October 2026. Removed with its CORS, exemption, diagnostics and `TILES_URL` output, then `provision.sh --allow-rename=stusnmtffapzy`.

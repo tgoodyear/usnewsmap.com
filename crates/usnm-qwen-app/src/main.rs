@@ -33,8 +33,8 @@ mod verified;
 use crate::locks::resolve_model;
 use crate::{
     boinc::{
-        boinc_info, postpone_probe_timeout, runtime_info, start_boinc_control, PROBE_POSTPONE_SECS,
-        TEMPORARY_EXIT_FILE,
+        boinc_info, postpone_driver_missing, postpone_probe_timeout, runtime_info,
+        start_boinc_control, DRIVER_POSTPONE_SECS, PROBE_POSTPONE_SECS, TEMPORARY_EXIT_FILE,
     },
     checkpoint::{QwenCheckpoint, CHECKPOINT_FILE},
     gpu::{detect_gpu, gpu_used_mib, vulkan_refusal, GpuState},
@@ -254,6 +254,28 @@ pub fn run_slot_with(
             None => diag.section(
                 "gpu",
                 "device probe timed out on every allowed attempt",
+                256,
+            ),
+        }
+    }
+
+    if gpu.driver_missing {
+        match postpone_driver_missing(work)? {
+            Some(attempt) => {
+                diag.section(
+                    "boinc control",
+                    &format!(
+                        "assigned NVIDIA GPU not listed by Vulkan; postponed {DRIVER_POSTPONE_SECS} s \
+                         (attempt {attempt}), exiting without boinc_finish_called"
+                    ),
+                    256,
+                );
+                write_atomic(&diag_out, &diag.finish())?;
+                return Ok(());
+            }
+            None => diag.section(
+                "gpu",
+                "assigned NVIDIA GPU not listed by Vulkan on every allowed attempt",
                 256,
             ),
         }
@@ -1288,6 +1310,50 @@ mod tests {
                 &std::fs::read(slot.join(DIAG_FILE)).unwrap(),
             )
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_nvidia_vulkan_device_postpones_the_task_before_it_fails() {
+        postpones_then_ends_no_gpu(0, "AMD Ryzen 7 (RADV RAPHAEL_MENDOCINO)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_second_nvidia_device_postpones_while_the_first_is_listed() {
+        postpones_then_ends_no_gpu(1, "NVIDIA GeForce RTX 3060");
+    }
+
+    #[cfg(unix)]
+    fn postpones_then_ends_no_gpu(assigned: u32, listed: &str) {
+        use crate::boinc::MAX_DRIVER_POSTPONES;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = tmp.path();
+        write_qwen_unit(slot);
+        std::fs::write(
+            slot.join("init_data.xml"),
+            format!("<app_init_data><plan_class>nvidia_vulkan_8b</plan_class><gpu_type>NVIDIA</gpu_type><gpu_device_num>{assigned}</gpu_device_num></app_init_data>"),
+        )
+        .unwrap();
+        usnm_test_support::write_executable(
+            slot.join("llama-server"),
+            format!("#!/bin/sh\necho '  Vulkan0: {listed} (24169 MiB, 24128 MiB free)'\n"),
+        )
+        .unwrap();
+        for attempt in 1..=MAX_DRIVER_POSTPONES {
+            run_slot_with(slot, None, None).unwrap();
+            let request = std::fs::read_to_string(slot.join(TEMPORARY_EXIT_FILE)).unwrap();
+            assert!(request.starts_with("7200\nNVIDIA Vulkan driver not available"));
+            assert!(request.contains(&format!("{attempt}/3")));
+            assert!(!slot.join(FINISH_FILE).exists());
+            assert!(!slot.join(RESULT_FILE).exists());
+        }
+        run_slot_with(slot, None, None).unwrap();
+        assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+        let result: ResultManifest =
+            serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+        assert_eq!(result.outcome, Outcome::NoGpu);
     }
 
     #[test]

@@ -161,6 +161,21 @@ describe("Hit", () => {
     expect(screen.queryByText(/^American Stories OCR/)).toBeNull();
   });
 
+  it("marks a page found by a word whose long s our OCR read as f, and shows the text as read", () => {
+    render(
+      <ul>
+        <Hit h={{ ...page, matched_in: ["long_s"], snippets: ["Mr. <mark>Madifon</mark> of"] }} synthetic={false} />
+      </ul>,
+    );
+    const badge = screen.getByText("Long s");
+    expect(badge.closest(".hit__meta")).not.toBeNull();
+    // A disclosure, not a hover title: it opens by keyboard and touch.
+    expect(badge.tagName).toBe("SUMMARY");
+    expect(badge.closest("details")?.querySelector("p")?.textContent).toMatch(/^Our OCR may have read a long s/);
+    expect(screen.getByText("Madifon").tagName).toBe("MARK");
+    expect(document.querySelectorAll(".badge")).toHaveLength(1);
+  });
+
   it("adds no Library of Congress badge when our text matched, alone or with the original", () => {
     for (const matched_in of [["loc"], ["loc", "loc_original"], ["loc", "american_stories", "loc_original"]] as const) {
       render(

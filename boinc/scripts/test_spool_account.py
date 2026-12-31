@@ -98,13 +98,13 @@ class SpoolAccount(unittest.TestCase):
         return [f"{self.roots[name][0]}={self.roots[name][1]}" if table else str(self.roots[name][0])
                 for name in names or self.roots]
 
-    def run_tool(self, campaigns=None):
+    def run_tool(self, campaigns=None, extra=()):
         argv = ["--spool", str(self.spool)]
         for campaign in self.campaigns() if campaigns is None else campaigns:
             argv += ["--campaign", campaign]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = tool.main(argv)
+            code = tool.main([*argv, *extra])
         lines = [json.loads(line) for line in (out.getvalue() + err.getvalue()).splitlines()]
         self.assertEqual(len(lines), 1, lines)
         return code, lines[0]
@@ -252,6 +252,62 @@ class SpoolAccount(unittest.TestCase):
         _, report = self.run_tool()
         self.assertIn("is not the record of the crops.parquet beside it", report["blockers"][0])
 
+    def page_mode(self, name, units):
+        """A page-mode campaign: `qwen page-collect` publishes two row files, not Parquet tables."""
+        root, table = self.root(name, units)
+        held = self.base / "held" / name
+        held.mkdir(parents=True)
+        tables = {"ocr_outputs.jsonl": b'{"doc_id":"page"}\n', "vlm_page_cost.jsonl": b""}
+        for file, content in tables.items():
+            (held / file).write_bytes(content)
+        self.roots[name] = (root, held / "ocr_outputs.jsonl")
+        return root, held, {file: hashlib.sha256(content).hexdigest() for file, content in tables.items()}
+
+    def test_a_page_collect_record_covers_its_files(self):
+        root, held, tables = self.page_mode("pages", [1, 2])
+        self.result(1)
+        self.gave_up(2)
+        self.cover(tables=tables)
+        _, report = self.run_tool()
+        self.assertEqual(report["blockers"], [])
+        self.assertEqual(self.coverage(report, "pages")["covered"], 4)
+        # Rows written after the record, in either file, and the wrong file as the table.
+        record = held / "qwen-coverage.json"
+        for file in tables:
+            kept = (held / file).read_bytes()
+            (held / file).write_bytes(b"later rows\n")
+            _, report = self.run_tool()
+            self.assertEqual(report["blockers"],
+                             [f"{root}: {record} is not the record of the {file} beside it, so it covers nothing"])
+            (held / file).write_bytes(kept)
+        _, report = self.run_tool([f"{root}={held / 'vlm_page_cost.jsonl'}"])
+        self.assertEqual(report["blockers"], [f"{root}: {record} is the record of ocr_outputs.jsonl, "
+                                              "not of vlm_page_cost.jsonl, so it covers nothing"])
+        self.cover(tables={"vlm_page_cost.jsonl": tables["vlm_page_cost.jsonl"]})
+        _, report = self.run_tool()
+        self.assertIn("it names no pages.parquet and no ocr_outputs.jsonl", report["blockers"][0])
+
+    def test_an_empty_table_of_another_name_is_refused(self):
+        # Only give-ups: both row files are empty, so they have the same digest and only the
+        # name tells them apart.
+        root, held, _ = self.page_mode("pages", [1])
+        self.gave_up(1)
+        main, cost = held / "ocr_outputs.jsonl", held / "vlm_page_cost.jsonl"
+        main.write_bytes(b"")
+        self.assertEqual(main.read_bytes(), cost.read_bytes())
+        empty = hashlib.sha256(b"").hexdigest()
+        self.cover(tables={main.name: empty, cost.name: empty})
+        _, report = self.run_tool()
+        self.assertEqual((report["blockers"], self.coverage(report, "pages")["covered"]), ([], 1))
+        refused = [f"{root}: {held / 'qwen-coverage.json'} is the record of ocr_outputs.jsonl, "
+                   "not of vlm_page_cost.jsonl, so it covers nothing"]
+        wrong = [f"{root}={cost}"]
+        self.assertEqual(self.run_tool(wrong)[1]["blockers"], refused)
+        main.write_bytes(b"later rows\n")
+        self.assertEqual(self.run_tool(wrong)[1]["blockers"], refused)
+        main.unlink()
+        self.assertEqual(self.run_tool(wrong)[1]["blockers"], refused)
+
     def test_a_record_of_another_root_or_spool_covers_nothing(self):
         self.quiet_spool()
         root, table = self.roots["first"]
@@ -264,6 +320,38 @@ class SpoolAccount(unittest.TestCase):
         _, report = self.run_tool()
         self.assertEqual(self.coverage(report, "first")["not_listed"]["count"], 6)
         self.assertEqual(report["blockers"], [f"{root}: 6 of its 6 files are not covered by {record}"])
+
+    def test_a_record_written_in_a_container_is_read_with_its_paths_mapped(self):
+        self.quiet_spool()
+        for name in ("first", "second"):
+            self.cover(name, qwen_root=f"/project/qwen/{name}", spools=["/project/results/8"])
+        _, report = self.run_tool()
+        self.assertEqual(len(report["blockers"]), 2)
+        self.assertIn("is the record of /project/qwen/first, not of", report["blockers"][0])
+        code, report = self.run_tool(extra=["--recorded-path", f"/project={self.base}"])
+        self.assertEqual((code, report["blockers"]), (0, []))
+        self.assertEqual(self.coverage(report, "first")["covered"], 6)
+        # This host may reach the tree through a symlink.
+        link = self.base / "link"
+        link.symlink_to(self.base)
+        self.assertEqual(self.run_tool(extra=["--recorded-path", f"/project={link}"])[1]["blockers"], [])
+        # Another directory, or one whose name only starts the same way, does not match.
+        for wrong in (f"/project={self.base / 'qwen'}", f"/proj={self.base}"):
+            self.assertEqual(len(self.run_tool(extra=["--recorded-path", wrong])[1]["blockers"]), 2, wrong)
+        # The mapped record of another root or spool still covers nothing.
+        self.cover("first", qwen_root="/project/qwen/second", spools=["/project/results/8"])
+        self.cover("second", qwen_root="/project/qwen/second", spools=["/project/results/7"])
+        report = self.run_tool(extra=["--recorded-path", f"/project={self.base}"])[1]
+        self.assertEqual(len(report["blockers"]), 2)
+
+    def test_the_longest_recorded_path_is_used(self):
+        pairs = [("/project", "/a"), ("/project/results", "/b")]
+        self.assertEqual(tool.here("/project/results/8", pairs), "/b/8")
+        self.assertEqual(tool.here("/project/qwen/x", pairs), "/a/qwen/x")
+        self.assertEqual(tool.here("/elsewhere", pairs), "/elsewhere")
+        for bad in ("/project", "project=/a", "/project=a", "/project/=/a", "="):
+            with self.assertRaises(tool.argparse.ArgumentTypeError):
+                tool.recorded_path_arg(bad)
 
     def test_a_record_this_count_cannot_read_is_a_blocker(self):
         self.quiet_spool()
@@ -338,6 +426,8 @@ class SpoolAccount(unittest.TestCase):
             self.assertRegex(module, rf"pub {field}: ", field)
         collect = (REPO / "crates/usnm-boinc/src/quality/collect.rs").read_text()
         self.assertIn(f'"{tool.PAGES_TABLE}".into()', collect)
+        page_collect = (REPO / "crates/usnm-boinc/src/qwen/page_collect.rs").read_text()
+        self.assertIn(f'pub const OCR_OUTPUTS_FILE: &str = "{tool.PAGE_MODE_TABLE}";', page_collect)
 
     def test_a_unit_with_some_outputs_and_no_give_up_file_is_a_blocker(self):
         # Collect reads a unit's outputs only when all three are there.

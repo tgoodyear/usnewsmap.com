@@ -3,7 +3,7 @@
 //!
 //! Its work is a run of *holds*. A hold takes the locks, reads the inventory and the journals once,
 //! and then brings one group of jobs after another to the hand-off store and publishes it, with the
-//! same two steps as the tick. The locks are given back between holds, so that whoever needs the
+//! same two steps as the tick, in one or more lanes side by side. The locks are given back between holds, so that whoever needs the
 //! tick lock alone gets it.
 //!
 //! The worker keeps no state. A step that was cut off left the journals of what it did not finish
@@ -14,12 +14,12 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{ensure, Context};
 
-use crate::config::{Collect, Plan};
+use crate::config::{most_lanes, Collect, Plan};
 use crate::host::{Host, Runner, RENEW};
 use crate::live::{read_handover, tick_lock, Kept, BETWEEN, LOOK, TICK_LOCK_WAIT};
-use crate::rules::{Claims, Entry, State, View, STEP_IDS};
+use crate::rules::{Claims, Entry, Journal, State, View, STEP_IDS};
 use crate::settings::Settings;
 
 /// A hold begins no further group after this, unless it has done none: a slow reading does not
@@ -74,6 +74,8 @@ pub struct Worker<'a, R> {
     after: RefCell<String>,
     /// How long the last hold read for.
     reading: Cell<Duration>,
+    /// Whether no step of an earlier worker is left in any lane.
+    drained: Cell<bool>,
 }
 
 impl<'a, R: Runner> Worker<'a, R> {
@@ -90,6 +92,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             stopping,
             after: RefCell::default(),
             reading: Cell::default(),
+            drained: Cell::default(),
         }
     }
 
@@ -196,6 +199,11 @@ impl<'a, R: Runner> Worker<'a, R> {
             &read(&self.collect.controller_config)?,
             &read(&self.collect.flags)?,
         )?;
+        // Without a wait, lanes that ask for the hand-off lock's gate at once refuse each other.
+        ensure!(
+            self.collect.lanes == 1 || settings.step_lock_wait_secs.is_some_and(|secs| secs > 0),
+            "more than one lane needs --step-lock-wait-secs above 0"
+        );
         let told = async {
             while !self.stopping.get() {
                 tokio::time::sleep(LOOK).await;
@@ -213,8 +221,15 @@ impl<'a, R: Runner> Worker<'a, R> {
         self.runner
             .keep(Some([ticks.try_clone()?, ticks.try_clone()?]));
         let _kept = Kept(self.runner);
-        let host = Host::collecting(self.runner, &settings);
+        // A worker that was cut off may have had more lanes. Taking a record over waits for the
+        // step that its last holder left, so the first hold takes every lane's.
+        let lanes = match self.drained.get() {
+            true => self.collect.lanes,
+            false => most_lanes(&self.plan.plan),
+        };
+        let host = Host::collecting(self.runner, &settings, lanes);
         host.acquire().await?;
+        self.drained.set(true);
         let work = async {
             let done = self.locked(&host, &settings).await;
             host.release().await;
@@ -260,7 +275,21 @@ impl<'a, R: Runner> Worker<'a, R> {
             inventory: &inventory,
             state: &own,
         };
-        let mut jobs = view.to_collect(&journals)?;
+        // Without the list, the results that need it wait for the next hold, and the others do not.
+        let trust = match journals.values().any(Journal::waits_for_gold) {
+            true => host.trust_list().await.unwrap_or_else(|error| {
+                tracing::warn!(
+                    plan = self.plan.plan,
+                    error = format!("{error:#}"),
+                    "no trust list: results kept for a gold report are left"
+                );
+                None
+            }),
+            false => None,
+        };
+        // Read or not, the list is part of the look that the next one waits for.
+        self.reading.set(from.elapsed());
+        let mut jobs = view.to_collect(&journals, trust.as_ref())?;
         if jobs.is_empty() {
             return Ok(Hold::Nothing("nothing_finished"));
         }
@@ -268,45 +297,29 @@ impl<'a, R: Runner> Worker<'a, R> {
         let first = next % jobs.len();
         jobs.rotate_left(first);
         let reading_secs = from.elapsed().as_secs();
-        let mut done = Collected {
-            left: jobs.len(),
-            ..Collected::default()
+        let groups: Vec<_> = jobs
+            .chunks(STEP_IDS)
+            .take(self.collect.hold_groups)
+            .collect();
+        let turn = Turn {
+            next: Cell::new(0),
+            ended: RefCell::new(vec![false; groups.len()]),
+            done: Cell::new(Collected {
+                left: jobs.len(),
+                ..Collected::default()
+            }),
         };
-        for group in jobs.chunks(STEP_IDS).take(self.collect.hold_groups) {
-            if (done.groups > 0 && from.elapsed() >= HOLD_MOST) || self.idle()?.is_some() {
-                break;
-            }
-            host.check()?;
-            // As in the tick, the jobs that did arrive are published although others did not, and
-            // a failed group does not keep the next one waiting.
-            let brought = host.spool_out(group).await;
-            host.check()?;
-            // The service's stop time and the archive's wait have room for one long step. The next
-            // hold brings the group again.
-            if self.idle()?.is_some() {
-                break;
-            }
-            let published = host.collect(group).await;
-            for (step, said) in [("spool-out", &brought), ("collect", &published)] {
-                if let Err(error) = said {
-                    tracing::warn!(
-                        plan = self.plan.plan,
-                        step,
-                        first = group[0].0,
-                        jobs = group.len(),
-                        error = format!("{error:#}"),
-                        "the step failed; its jobs are tried again"
-                    );
-                }
-            }
-            done.groups += 1;
-            done.failed += usize::from(brought.is_err() || published.is_err());
-            done.tried += group.len();
-            done.left -= group.len();
-            if let Some((last, _)) = group.last() {
-                self.after.borrow_mut().clone_from(last);
-            }
+        // Every lane ends by itself, also when another one failed: its step is not cut off.
+        let lanes = (0..self.collect.lanes).map(|lane| self.lane(lane, host, &groups, &turn, from));
+        let ended = futures::future::join_all(lanes).await;
+        // Up to the first group that did not end. A later one that did is not brought again when its
+        // jobs are published.
+        let in_a_row = turn.ended.borrow().iter().take_while(|e| **e).count();
+        if let Some((last, _)) = groups[..in_a_row].last().and_then(|g| g.last()) {
+            self.after.borrow_mut().clone_from(last);
         }
+        ended.into_iter().collect::<anyhow::Result<()>>()?;
+        let done = turn.done.get();
         tracing::info!(
             plan = self.plan.plan,
             groups = done.groups,
@@ -319,6 +332,77 @@ impl<'a, R: Runner> Worker<'a, R> {
         );
         Ok(Hold::Done(done))
     }
+
+    /// Brings and publishes one group after another that no other lane has, until none is left or
+    /// the hold is to end.
+    async fn lane(
+        &self,
+        lane: usize,
+        host: &Host<'_, R>,
+        groups: &[&[(String, String)]],
+        turn: &Turn,
+        from: Instant,
+    ) -> anyhow::Result<()> {
+        loop {
+            let n = turn.next.get();
+            let Some(group) = groups.get(n) else {
+                return Ok(());
+            };
+            // However long the reading took, every lane has a group.
+            let late = turn.done.get().groups > 0 && from.elapsed() >= HOLD_MOST;
+            if late || self.idle()?.is_some() {
+                return Ok(());
+            }
+            host.check()?;
+            turn.next.set(n + 1);
+            // As in the tick, the jobs that did arrive are published although others did not, and
+            // a failed group does not keep the next one waiting. A group whose trust list did not
+            // go up after its results is not published: a host may be held since the last list.
+            let (brought, fresh) = host.spool_out(lane, group).await;
+            host.check()?;
+            // The service's stop time and the archive's wait have room for one long step. The next
+            // hold brings the group again.
+            if self.idle()?.is_some() {
+                return Ok(());
+            }
+            let published = match fresh {
+                true => host.collect(lane, group).await,
+                false => Ok(()),
+            };
+            for (step, said) in [("spool-out", &brought), ("collect", &published)] {
+                if let Err(error) = said {
+                    tracing::warn!(
+                        plan = self.plan.plan,
+                        step,
+                        first = group[0].0,
+                        jobs = group.len(),
+                        error = format!("{error:#}"),
+                        "the step failed; its jobs are tried again"
+                    );
+                }
+            }
+            // A refused collect published nothing, so the next hold brings the group again.
+            if published.is_err() {
+                host.check()?;
+            }
+            let mut done = turn.done.get();
+            done.groups += 1;
+            done.failed += usize::from(brought.is_err() || published.is_err());
+            done.tried += group.len();
+            done.left -= group.len();
+            turn.done.set(done);
+            turn.ended.borrow_mut()[n] = true;
+        }
+    }
+}
+
+/// What the lanes of a hold share.
+struct Turn {
+    /// The group that is taken next.
+    next: Cell<usize>,
+    /// The groups that were tried to their end.
+    ended: RefCell<Vec<bool>>,
+    done: Cell<Collected>,
 }
 
 fn read(path: &Path) -> anyhow::Result<String> {
@@ -392,11 +476,33 @@ mod tests {
         journals: RefCell<BTreeMap<usize, (&'static str, &'static str)>>,
         /// Jobs whose collection fails.
         bad: BTreeSet<usize>,
+        /// Why jobs are kept unpublished.
+        kept: BTreeMap<usize, String>,
+        /// The hand-off store's trust list, or why it can't be read.
+        trust: Option<Result<Value, String>>,
+        trust_reads: Cell<usize>,
+        /// How long a read of the list takes.
+        trust_takes: Duration,
         /// Jobs whose results do not arrive.
         lost: BTreeSet<usize>,
+        /// The trust list does not go up after these jobs' results. What the step says instead.
+        stale: BTreeMap<usize, String>,
         /// Steps that ran, with their jobs.
         ran: RefCell<Vec<(String, Vec<usize>)>>,
-        locked: Cell<bool>,
+        /// The lock records that are held.
+        locked: RefCell<BTreeSet<String>>,
+        /// Every scope that brought or published results, and the most steps of these at once.
+        scopes: RefCell<BTreeSet<String>>,
+        at_once: Cell<usize>,
+        most: Cell<usize>,
+        /// How long each of these steps takes.
+        takes: Duration,
+        /// A step with this job goes on until the file is there.
+        until: RefCell<Option<(usize, PathBuf)>>,
+        /// The step and the lane whose record another holder took before it.
+        taken_over: Option<(&'static str, &'static str)>,
+        /// The lock records of each hold.
+        acquired: RefCell<Vec<String>>,
         nonce: RefCell<String>,
         /// Done at the first collect.
         at_collect: RefCell<Option<Box<dyn Fn()>>>,
@@ -416,28 +522,42 @@ mod tests {
                 .map(|w| w[1].split_once('=').unwrap())
                 .collect();
             let step = after("--step");
-            for scope in ["PLAN_SCOPE", "LOCK_PLAN"] {
-                assert!(vars.get(scope).is_none_or(|s| *s == "plan-1-collect"));
-            }
+            let scopes: BTreeSet<&str> = ["PLAN_SCOPE", "LOCK_PLAN"]
+                .iter()
+                .filter_map(|s| vars.get(s).copied())
+                .collect();
+            assert!(scopes.len() < 2);
+            let scope = scopes.first().copied().unwrap_or_default().to_owned();
             let numbers = |list: &str| -> Vec<usize> {
                 list.split(',')
                     .map(|j| usize::from_str_radix(&j[..64], 16).unwrap())
                     .collect()
             };
+            if self.taken_over == Some((step.as_str(), scope.as_str())) {
+                return Err(format!(
+                    "error: the controller lock is not this controller's; {step} not run"
+                ));
+            }
             let mut jobs = Vec::new();
             let said = match step.as_str() {
                 "lock-acquire" => {
-                    assert!(!self.locked.replace(true));
+                    assert!(self.locked.borrow_mut().insert(scope.clone()));
+                    self.acquired.borrow_mut().push(scope.clone());
                     Ok(json!({"generation": 1}))
                 }
                 "lock-release" => {
-                    assert!(self.locked.replace(false));
+                    assert!(self.locked.borrow_mut().remove(&scope));
                     Ok(json!(""))
                 }
                 "lock-renew" => Ok(json!("")),
                 "batch-inventory" => {
                     *self.nonce.borrow_mut() = vars["BATCH_NONCE"].into();
                     Ok(json!(""))
+                }
+                "read-object" if vars["OBJECT"] == crate::trusted::OBJECT => {
+                    self.trust_reads.set(self.trust_reads.get() + 1);
+                    std::thread::sleep(self.trust_takes);
+                    self.trust.clone().unwrap_or(Ok(Value::Null))
                 }
                 "read-object" => {
                     let all: Vec<String> = self.journals.borrow().keys().map(|n| id(*n)).collect();
@@ -459,7 +579,8 @@ mod tests {
                         (
                             format!("dispatch/jobs/{}/record.json", id(*n)),
                             json!({"sha256": "x",
-                                "record": {"plan": plan, "stage": stage, "job": job}}),
+                                "record": {"plan": plan, "stage": stage, "job": job,
+                                    "held": self.kept.get(n)}}),
                         )
                     };
                     let all: serde_json::Map<String, Value> =
@@ -471,8 +592,15 @@ mod tests {
                     if let Some(then) = self.at_spool_out.borrow_mut().take() {
                         then();
                     }
+                    let nonce = vars["BATCH_NONCE"];
+                    assert_eq!(nonce.len(), 32);
+                    if let Some(said) = jobs.iter().find_map(|n| self.stale.get(n)) {
+                        return Err(said.clone());
+                    }
                     match jobs.iter().any(|n| self.lost.contains(n)) {
-                        true => Err("not all arrived".into()),
+                        true => Err(format!(
+                            "usnm-boinc: trust list current {nonce}\nnot all arrived"
+                        )),
                         false => Ok(json!("")),
                     }
                 }
@@ -493,7 +621,7 @@ mod tests {
                 other => panic!("{other}"),
             };
             if !step.starts_with("lock-") && !step.starts_with("read-") {
-                assert!(self.locked.get());
+                assert!(self.locked.borrow().contains(&scope));
                 self.ran.borrow_mut().push((step, jobs));
             }
             said
@@ -509,6 +637,21 @@ mod tests {
 
     impl Runner for Fake {
         async fn run(&self, argv: &[String], _: Duration) -> anyhow::Result<Output> {
+            if argv.iter().any(|a| a == "spool-out" || a == "collect") {
+                let scope = argv.iter().find_map(|a| a.strip_prefix("PLAN_SCOPE="));
+                self.scopes.borrow_mut().insert(scope.unwrap().to_owned());
+                self.at_once.set(self.at_once.get() + 1);
+                self.most.set(self.most.get().max(self.at_once.get()));
+                tokio::time::sleep(self.takes).await;
+                let until = self.until.borrow().clone();
+                if let Some((job, file)) = until {
+                    let has = argv.iter().any(|a| a.contains(&id(job)));
+                    while has && !file.exists() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                self.at_once.set(self.at_once.get() - 1);
+            }
             Ok(match self.answer(argv) {
                 Ok(said) => Output {
                     code: Some(0),
@@ -574,6 +717,13 @@ mod tests {
             std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
         }
 
+        fn lanes(&mut self, lanes: usize, hold_groups: usize) {
+            let collect = self.plan.collect.as_mut().unwrap();
+            (collect.lanes, collect.hold_groups) = (lanes, hold_groups);
+            let flags = format!("{COLLECT_FLAGS} --step-lock-wait-secs 1200");
+            std::fs::write(self.dir.join("tick.flags"), flags).unwrap();
+        }
+
         fn worker(&self) -> Worker<'_, Fake> {
             let collect = self.plan.collect.as_ref().unwrap();
             Worker::new(&self.fake, &self.plan, collect, &self.stopping)
@@ -582,7 +732,7 @@ mod tests {
 
     impl Drop for Bench {
         fn drop(&mut self) {
-            assert!(std::thread::panicking() || !self.fake.locked.get());
+            assert!(std::thread::panicking() || self.fake.locked.borrow().is_empty());
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -612,6 +762,176 @@ mod tests {
         assert_eq!(worker.hold().await.unwrap(), nothing);
         let all: Vec<usize> = bench.fake.collected().concat();
         assert_eq!(all, (1..=249).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn lanes_share_the_groups_and_each_has_its_own_lock() {
+        let mut bench = Bench::new(1..=300);
+        bench.lanes(3, 4);
+        bench.fake.takes = Duration::from_millis(20);
+        assert_eq!(bench.worker().hold().await.unwrap(), done(3, 0, 300, 0));
+        assert_eq!(bench.fake.most.get(), 3);
+        let scopes = ["plan-1-collect", "plan-1-collect-2", "plan-1-collect-3"];
+        assert!(bench.fake.scopes.borrow().iter().eq(scopes));
+        // No job is in two groups.
+        let mut all: Vec<usize> = bench.fake.collected().concat();
+        all.sort_unstable();
+        assert_eq!(all, (1..=300).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn the_next_hold_begins_after_the_groups_that_ended_in_a_row() {
+        let mut bench = Bench::new(1..=300);
+        bench.lanes(2, 2);
+        bench.fake.bad = (1..=200).collect();
+        let worker = bench.worker();
+        assert_eq!(worker.hold().await.unwrap(), done(2, 2, 200, 100));
+        assert_eq!(worker.hold().await.unwrap(), done(2, 1, 200, 100));
+        assert!(bench.fake.collected()[2..]
+            .iter()
+            .any(|jobs| jobs[0] == 201));
+    }
+
+    #[tokio::test]
+    async fn a_pause_ends_every_lane_after_its_step() {
+        let mut bench = Bench::new(1..=300);
+        bench.lanes(2, 3);
+        bench.fake.takes = Duration::from_millis(20);
+        let paused = bench.dir.join("paused");
+        let pause = paused.clone();
+        let then = move || std::fs::write(&pause, "").unwrap();
+        *bench.fake.at_spool_out.borrow_mut() = Some(Box::new(then));
+        let worker = bench.worker();
+        assert_eq!(worker.hold().await.unwrap(), done(0, 0, 0, 300));
+        assert!(bench.fake.collected().is_empty());
+        std::fs::remove_file(paused).unwrap();
+        assert_eq!(worker.hold().await.unwrap(), done(3, 0, 300, 0));
+    }
+
+    #[tokio::test]
+    async fn a_group_that_was_cut_off_comes_first_and_a_later_published_one_not_again() {
+        let mut bench = Bench::new(1..=300);
+        bench.lanes(2, 3);
+        let paused = bench.dir.join("paused");
+        // The first group's results arrive only after the second group was published.
+        *bench.fake.until.borrow_mut() = Some((1, paused.clone()));
+        let pause = paused.clone();
+        let then = move || std::fs::write(&pause, "").unwrap();
+        *bench.fake.at_collect.borrow_mut() = Some(Box::new(then));
+        let worker = bench.worker();
+        assert_eq!(worker.hold().await.unwrap(), done(1, 0, 100, 200));
+        assert_eq!(bench.fake.collected(), [(101..=200).collect::<Vec<_>>()]);
+        std::fs::remove_file(&paused).unwrap();
+        bench.fake.until.take();
+        bench.fake.ran.take();
+        assert_eq!(worker.hold().await.unwrap(), done(2, 0, 200, 0));
+        let ran = bench.fake.ran.borrow();
+        let brought = ran.iter().filter(|(step, _)| step == "spool-out");
+        let first: Vec<usize> = brought.map(|(_, jobs)| jobs[0]).collect();
+        assert_eq!(first, [1, 201]);
+    }
+
+    #[tokio::test]
+    async fn a_lane_whose_record_is_gone_stops_the_others() {
+        let mut bench = Bench::new(1..=300);
+        bench.lanes(2, 3);
+        bench.fake.taken_over = Some(("spool-out", "plan-1-collect-2"));
+        bench.fake.takes = Duration::from_millis(20);
+        let error = bench.worker().hold().await.unwrap_err();
+        assert!(error.to_string().contains("was lost"), "{error:#}");
+        // The other lane's group may go on, and no other group begins.
+        let ran = bench.fake.ran.borrow();
+        assert!(ran
+            .iter()
+            .all(|(_, jobs)| jobs.first().is_none_or(|n| *n == 1)));
+    }
+
+    #[tokio::test]
+    async fn a_group_whose_collect_was_refused_for_its_record_is_brought_again() {
+        let mut bench = Bench::new(1..=300);
+        bench.lanes(1, 3);
+        bench.fake.taken_over = Some(("collect", "plan-1-collect"));
+        let mut worker = bench.worker();
+        let error = worker.hold().await.unwrap_err();
+        assert!(error.to_string().contains("was lost"), "{error:#}");
+        let after = std::mem::take(&mut worker.after);
+        assert_eq!(*after.borrow(), "");
+    }
+
+    #[tokio::test]
+    async fn the_first_hold_takes_every_lanes_record_and_later_ones_their_own() {
+        let bench = Bench::new(1..=200);
+        let worker = bench.worker();
+        let all = ["", "-2", "-3", "-4"].map(|n| format!("plan-1-collect{n}"));
+        worker.hold().await.unwrap();
+        assert_eq!(bench.fake.acquired.take(), all);
+        worker.hold().await.unwrap();
+        assert_eq!(bench.fake.acquired.take(), all[..1]);
+    }
+
+    #[tokio::test]
+    async fn several_lanes_need_a_wait_for_the_step_lock() {
+        let mut bench = Bench::new(1..=100);
+        bench.lanes(2, 2);
+        for flags in ["", "--step-lock-wait-secs 0"] {
+            let flags = format!("{COLLECT_FLAGS} {flags}");
+            std::fs::write(bench.dir.join("tick.flags"), flags).unwrap();
+            let error = bench.worker().hold().await.unwrap_err();
+            assert!(error.to_string().contains("--step-lock-wait-secs"));
+        }
+        assert!(bench.fake.acquired.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_result_kept_for_a_gold_report_is_collected_once_its_host_has_one() {
+        let mut bench = Bench::new(1..=5);
+        let image = config()["image"].as_str().unwrap().to_owned();
+        let waits = |host: u64| {
+            format!("host {host} has no gold report for {image} with CER <= 0.05 in scope eng/eng")
+        };
+        let hold = "scope eng/eng is held from publication: no calibration".to_owned();
+        bench.fake.kept = [(1, waits(41)), (2, waits(42)), (3, hold)].into();
+        let trust = |hosts: &[u64]| {
+            json!({"v": 1, "max_cer": 0.05, "manifest_sha256": "m", "hosts": {&image: hosts},
+                "scope": {"language": "eng", "profile": "eng", "psm": 3, "dpi": 300}})
+        };
+        // Without a list the other results are collected all the same.
+        bench.fake.trust = Some(Err("no route".into()));
+        assert_eq!(bench.worker().hold().await.unwrap(), done(1, 0, 2, 0));
+        assert_eq!(bench.fake.collected(), [[4, 5]]);
+        let nothing = Hold::Nothing("nothing_finished");
+        for none in [None, Some(Ok(trust(&[7])))] {
+            bench.fake.trust = none;
+            assert_eq!(bench.worker().hold().await.unwrap(), nothing);
+        }
+        bench.fake.trust = Some(Ok(trust(&[7, 42])));
+        assert_eq!(bench.worker().hold().await.unwrap(), done(1, 0, 1, 0));
+        assert_eq!(bench.fake.collected()[1..], [[2]]);
+        // Published, it is not tried again.
+        assert_eq!(bench.worker().hold().await.unwrap(), nothing);
+        // Nothing else waits for a gold report, so the list is not read.
+        let published = (1, ("plan-1", "published"));
+        bench.fake.journals.borrow_mut().extend([published]);
+        let reads = bench.fake.trust_reads.get();
+        assert_eq!(bench.worker().hold().await.unwrap(), nothing);
+        assert_eq!(bench.fake.trust_reads.get(), reads);
+    }
+
+    #[tokio::test]
+    async fn a_slow_trust_list_delays_the_next_look_read_or_not() {
+        let mut bench = Bench::new([1]);
+        let waits = "host 41 has no gold report for i with CER <= 0.05 in scope eng/eng";
+        bench.fake.kept = [(1, waits.to_owned())].into();
+        bench.fake.trust_takes = Duration::from_millis(300);
+        for answer in [Err("no route".to_owned()), Ok(Value::Null)] {
+            bench.fake.trust = Some(answer);
+            let worker = bench.worker();
+            let looked = worker.hold().await.unwrap();
+            assert_eq!(looked, Hold::Nothing("nothing_finished"));
+            let rest = worker.wait(Some(looked), Duration::ZERO);
+            assert!(rest >= bench.fake.trust_takes * REST);
+        }
+        assert_eq!(bench.fake.trust_reads.get(), 2);
     }
 
     #[tokio::test]
@@ -718,6 +1038,24 @@ mod tests {
         let first: Vec<usize> = steps.iter().map(|jobs| jobs[0]).collect();
         assert_eq!(first, [1, 101, 201, 1]);
         assert_eq!(worker.hold().await.unwrap(), done(1, 1, 100, 0));
+    }
+
+    #[tokio::test]
+    async fn a_group_without_a_new_trust_list_is_not_published() {
+        // The second says it with a nonce that is not this call's.
+        let forged = format!("usnm-boinc: trust list current {}", "0".repeat(32));
+        for said in ["the trust list did not go up".to_owned(), forged] {
+            let mut bench = Bench::new(1..=200);
+            bench.fake.stale = [(50, said)].into();
+            let worker = bench.worker();
+            assert_eq!(worker.hold().await.unwrap(), done(2, 1, 200, 0));
+            let firsts: Vec<usize> = bench.fake.collected().iter().map(|j| j[0]).collect();
+            assert_eq!(firsts, [101]);
+            // The next hold brings it again, with a list that does go up.
+            bench.fake.stale.clear();
+            assert_eq!(bench.worker().hold().await.unwrap(), done(1, 0, 100, 0));
+            assert_eq!(bench.fake.collected().len(), 2);
+        }
     }
 
     #[tokio::test]

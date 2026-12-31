@@ -1112,11 +1112,12 @@ class AppReleaseArgs(unittest.TestCase):
                             self.assertIn(f"native --plan-class {plan} is not supported", r.stderr)
 
     def test_native_xiaomi_classes_allow_the_platforms_of_their_qwen_classes(self):
-        # #1776: releasable later; mt_x08 on every platform, the GPU classes where their 8B class runs.
+        # #1776: releasable later; mt_x08 on every platform but ARM Linux, the GPU classes
+        # where their 8B class runs.
         platforms = ("x86_64-pc-linux-gnu", "windows_x86_64", "aarch64-unknown-linux-gnu",
                      "arm64-apple-darwin", "x86_64-apple-darwin")
         allowed = {
-            "mt_x08": set(platforms),
+            "mt_x08": set(platforms) - {"aarch64-unknown-linux-gnu"},
             "apple_gpu_x08": {"arm64-apple-darwin"},
             "nvidia_vulkan_x08": {"x86_64-pc-linux-gnu", "windows_x86_64"},
             "intel_vulkan_x08": {"x86_64-pc-linux-gnu", "windows_x86_64"},
@@ -1145,7 +1146,7 @@ class AppReleaseArgs(unittest.TestCase):
         # #961: checked with the other arguments, before the settings are read.
         r = subprocess.run(
             [APP_RELEASE_SCRIPT, "--env", "prod", "--version", "1.0", "--signing-host", "fixture.invalid",
-             "--app", "usnm_ocr", "--onprem-host", "bad host!", "--onprem-ct", "230"],
+             "--app", "usnm_ocr", "--onprem-host", "bad host!", "--onprem-ct", "930"],
             cwd=ROOT, capture_output=True, text=True)
         self.assertIn("--onprem-host must be a host name", r.stderr)
         for ct in ("23", "abc", "230; id"):
@@ -1180,7 +1181,7 @@ class AppReleaseArgs(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertNotIn("unknown keys", r.stderr)
         self.assertIn('has "server": "onprem": give --onprem-host and --onprem-ct', r.stderr)
-        r = self.run_with_settings("azure", "--onprem-host", "pve.example", "--onprem-ct", "230", "--what-if")
+        r = self.run_with_settings("azure", "--onprem-host", "pve.example", "--onprem-ct", "930", "--what-if")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('--onprem-host and --onprem-ct are for "server": "onprem"', r.stderr)
 
@@ -1235,7 +1236,7 @@ class AppReleaseArgs(unittest.TestCase):
                                 "--worker-image", img, "--hold", "--what-if"],
                                cwd=ROOT, env=env, capture_output=True, text=True)
         # A container Qwen version still can't be held; native Qwen can (#1672).
-        self.assertIn("--hold is for usnm_ocr and usnm_gold container versions and native usnm_qwen versions",
+        self.assertIn("--hold is for usnm_ocr and usnm_gold container versions and native usnm_qwen and usnm_ocr_native versions",
                       r.stderr)
 
     def test_onprem_publish_builds_on_the_host_and_skips_acr(self):
@@ -1685,7 +1686,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                     dict(HANDOFF_RENEW=f"sn1_1900-01-01_ed-1_seq-1:{'A' * 64}"),
                     dict(HANDOFF_RENEW=f"../x:{sha}"),
                     dict(HANDOFF_RENEW=f"sn1_1900-01-01_ed-1_seq-1:{sha}:$(id)"),
-                    dict(HANDOFF_RENEW=",".join([f"sn1_1900-01-01_ed-1_seq-1:{sha}"] * 101)),
+                    dict(HANDOFF_RENEW=",".join([f"sn1_1900-01-01_ed-1_seq-1:{sha}"] * 501)),
                     dict(BATCH_SCOPE="Bad_Scope")):
             r = self.handoff("renew", **{**base, **bad})
             self.assertNotEqual(r.returncode, 0, bad)
@@ -1942,34 +1943,29 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertNotEqual(self.handoff("dead-letter", QUEUE_URL=queue, **bad).returncode, 0)
 
-    def test_handoff_exact_identity_retry_checks_each_listed_job_on_its_own(self):
-        # #2600: one controller-retry per id, the dry run forwarded to each; a refusal stops none
-        # of the others but fails the step after the count line.
+    def test_handoff_exact_identity_retry_gives_one_process_the_list(self):
+        # #2600: one controller-retry for all ids, which share its ledger; the dry run is
+        # forwarded, its lines are the step's, and a refusal it reports fails the step.
         a, b, c = "a" * 64, "b" * 64, "c" * 64
-        self.stub(f'case "$*" in *"--job {b}"*) echo "refused: not exact-only" >&2; exit 1;; esac\necho "{"d" * 64}"')
+        self.stub(f'echo "checked {a}"\ncase "$*" in *"{b}"*) echo "1 of 3 refused" >&2; exit 1;; esac')
         base = {"RETRY_REASON": "exact-identity", "RETRY_IMAGE": "sha256:" + "e" * 64,
                 "RETRY_APP_VERSION": "106", "RETRY_REVIEWED": "reviewed"}
         r = self.handoff("retry", **base, RETRY_JOBS=f"{a},{c}", RETRY_DRY_RUN="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.calls()
-        self.assertEqual(len(calls), 2, calls)
-        for call, job in zip(calls, (a, c)):
-            self.assertTrue(call.startswith("controller-retry "), call)
-            self.assertIn(f"--job {job} ", call)
-            self.assertIn("--reason exact-identity", call)
-            self.assertTrue(call.endswith("--dry-run"), call)
-            self.assertNotIn("--nonce", call)
-        self.assertEqual(r.stdout.splitlines(),
-                         [f"checked {a}", f"checked {c}", "exact-identity: 2 jobs, 2 checked, 0 refused"])
+        self.assertEqual(len(calls), 1, calls)
+        self.assertTrue(calls[0].startswith("controller-retry "), calls)
+        self.assertIn(f"--jobs {a},{c} ", calls[0])
+        self.assertIn("--reason exact-identity", calls[0])
+        self.assertTrue(calls[0].endswith("--dry-run"), calls)
+        self.assertNotIn("--nonce", calls[0])
+        self.assertEqual(r.stdout.splitlines(), [f"checked {a}"])
         os.remove(self.log)
         r = self.handoff("retry", **base, RETRY_JOBS=f"{a},{b},{c}")
         self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(len(self.calls()), 1)
         self.assertNotIn("--dry-run", "".join(self.calls()))
-        self.assertEqual(r.stdout.splitlines(),
-                         [f"retried {a} {'d' * 64}", f"refused {b}", f"retried {c} {'d' * 64}",
-                          "exact-identity: 3 jobs, 2 retried, 1 refused"])
-        self.assertIn("1 of 3 exact-identity jobs refused", r.stderr)
+        self.assertIn("1 of 3 refused", r.stderr)
         # It takes only its own settings, and the other reasons don't take its list.
         for extra in ({"RETRY_JOB": a}, {"RETRY_NONCE": "f" * 32}, {"RETRY_TIMEOUT_SECS": "600"},
                       {"RETRY_TARGET_HOSTS": "9"}, {"RETRY_JOBS": "x"}, {"RETRY_JOBS": ""}):
@@ -2200,6 +2196,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         call = next(c for c in self.calls() if c.startswith("export ")).split()
         root = call[call.index("--root") + 1]
         self.assertFalse([d for d in (tank, cold, mount) if root.startswith(d)], root)
+        # Nor is any scan copied into a job's directory, from which it would be deleted at once.
+        self.assertIn("--no-page-copy", call)
         self.assertFalse([d for d in (tank, cold) if os.path.exists(os.path.join(d, "jobs"))])
         r = export(["dlc_differ"])
         self.assertEqual(r.returncode, 1)
@@ -2349,6 +2347,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                   'fi\n')
         to = 'to=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --to ] && j=$((i + 1)) && to=${!j}; done\n'
         there = '[[ "$1 $2 $*" != "handoff get "*dispatch/jobs/* ]] || { mkdir -p "$to" && echo "{}" > "$to/record.json"; }\n'
+        # Archived (archive_history.py --include-penn-state): only its result is left.
+        read = ('[[ "$1 $2 $*" != "handoff get "*dispatch/jobs/* ]] || '
+                '{ mkdir -p "$to/accepted" && echo "{}" > "$to/accepted/result.json"; }\n')
         get_file = '[ "$1 $2" != "handoff get-file" ] || { mkdir -p "$(dirname "$to")" && echo "{}" > "$to"; }\n'
         psu = dict(HANDOFF_MANIFEST=manifest, HANDOFF_PAGES="sn83031981/1900-01-01/ed-1/seq-1",
                    HANDOFF_BATCH="psu_pst_test", HANDOFF_SCANS=scan, HANDOFF_PLAN="psu-test",
@@ -2363,6 +2364,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         sent = ('from=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --from ] && j=$((i + 1)) && from=${!j}; done\n'
                 '[ "$1 $2" != "handoff put" ] || (cd "$from" && find . -type f | sort >> "$STUB_LOG")\n')
         for body, extra, code, puts in ((sent + export, {}, 0, 2), (to + there + export, {}, 1, 0),
+                                        (to + read + export, {}, 1, 0),
+                                        (to + read + owner(job) + export, {}, 1, 0),
                                         # Its page's job, written down by an export that stopped.
                                         (to + owner(job) + export, {}, 0, 2),
                                         # Another job of the page: other settings make another id.
@@ -2376,9 +2379,16 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertEqual(len([c for c in self.calls() if c.startswith("handoff put")]), puts)
                 if body == to + there + export:
                     self.assertIn("HANDOFF_JOBS=" + job, r.stderr)
+                if read in body:
+                    self.assertIn("read already and the record archived", r.stderr)
+                    self.assertIn(job, r.stderr)
+                    self.assertNotIn("HANDOFF_JOBS", r.stderr)
+                    # A new plan alone gives the same job id, which would be refused again.
+                    self.assertIn("a new plan with a different HANDOFF_TIMEOUT_SECS", r.stderr)
                 if body == sent + export:
                     calls = self.calls()
                     self.assertIn("./page", calls)
+                    self.assertFalse([c for c in calls if "--no-page-copy" in c])
                     self.assertIn("./sn83031981_1900-01-01_ed-1_seq-1/job", calls)
                 if body == to + owner("c" * 64) + export:
                     self.assertIn("has job " + "c" * 64, r.stderr)
@@ -3501,7 +3511,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         with open(os.path.join(templates, "batch-inventory.py"), "w") as f:
             f.write("import json, sys\nargs = sys.argv[1:]\n"
                     "json.dump({'nonce': args[args.index('--nonce') + 1]}, open(args[args.index('--out') + 1], 'w'))\n")
-        # #2518: the step that gives a timed out single page one attempt runs before the inventory.
+        # #2518: the step that gives a timed out single page three tries runs before the inventory.
         with open(os.path.join(templates, "single-page-timeouts.py"), "w") as f:
             f.write("import os, sys\nopen(os.environ['STUB_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
                     "sys.exit(int(os.environ.get('SET_ASIDE_EXIT', '0')))\n")
@@ -3521,7 +3531,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         # The native trusted hosts (#1780) are listed first, from the BOINC host's trust list.
         trusted = "host-trust native-trusted --trust /share/gold/trust.json"
         settle = ("settle --mysql-defaults-file /dev/null --database usnmocr --handoff " + handoff +
-                  " --deadline-secs 120 --journal /share/maintenance/single-page-timeouts.jsonl")
+                  " --deadline-secs 120 --tries 3 --journal /share/maintenance/single-page-timeouts.jsonl")
         r = run(BATCH_SCOPE="native-feed-9")
         self.assertEqual(r.returncode, 0, r.stderr)
         scoped = os.path.join(handoff, "scheduler-plans", "native-feed-9")
@@ -3560,6 +3570,19 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 with open(self.log) as f:
                     self.assertEqual(f.read().splitlines(), [trusted, put])
                 self.assertIn("must be 1, preview or 0", r.stderr)
+        # The number of tries is 1 to 3, and any other value skips the step too.
+        r = run(USNM_SINGLE_PAGE_TIMEOUT_TRIES="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(self.log) as f:
+            self.assertEqual(f.read().splitlines(),
+                             [trusted, settle.replace("--tries 3", "--tries 1") + " --apply", put])
+        for value in ("", "0", "4", "three"):
+            with self.subTest(tries=value):
+                r = run(USNM_SINGLE_PAGE_TIMEOUT_TRIES=value)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), [trusted, put])
+                self.assertIn("must be 1, 2 or 3", r.stderr)
         for bad in ("Native-9", "../x", "a/b", "-x"):
             with self.subTest(scope=bad):
                 r = run(BATCH_SCOPE=bad)
@@ -3639,6 +3662,42 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0 if expected else 1, r.stderr)
                 self.assertEqual(self.calls(), [expected] if expected else [])
+
+    def test_bridge_submits_a_batch_of_retries_in_one_process(self):
+        # #1869: JOB_IDS with RETRY_BATCH=1 goes to one submit, which holds the ledger's lease and
+        # reads the ledger once. A job past reserved is left out. Without RETRY_BATCH the run stays
+        # per job, stores or not, and a setting the batch can't honour is refused.
+        j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
+        bridge, env = self.bridge_batch_copy("none")
+        self.stub('if [ "$1 $2" = "handoff pull" ]; then [ -z "${PULL_EXIT:-}" ] || exit "$PULL_EXIT"; prev=; for a in "$@"; do '
+                  'if [ "$prev" = --job ] && [ "$a" != "${PULL_SILENT:-}" ]; then '
+                  f'case $a in {j2}) echo "$a submitted" ;; *) echo "$a ${{PULL_STATE:-reserved}}" ;; esac; fi; prev=$a; done; fi\n'
+                  '[ "$1" != submit ] || exit "${SUBMIT_EXIT:-0}"')
+        stores = {"COSMOS_ENDPOINT": "https://c.example/", "CURATED_URL": "/lake-state/curated"}
+        batch = {**env, "BRIDGE_STEP": "submit-remote", "JOB_IDS": f"{j1},{j2},{j3}", "RETRY_BATCH": "1", **stores}
+        for extra, code, submits, singles in (
+                ({}, 0, 1, 0), ({"SUBMIT_EXIT": "5"}, 5, 1, 0), ({"PULL_EXIT": "3"}, 1, 0, 0),
+                ({"PULL_SILENT": j3}, 1, 0, 0), ({"PULL_STATE": "submitted"}, 0, 0, 0),
+                ({"JOB_IDS": j1, "PULL_SILENT": j1}, 1, 0, 0), ({"RETRY_BATCH": ""}, 0, 0, 3),
+                ({"RETRY_BATCH": "yes"}, 1, 0, 0), ({"CURATED_URL": ""}, 1, 0, 0),
+                ({"BUNDLE_APP_VERSION": "114"}, 1, 0, 0), ({"GIVE_UP_REFUSED": "1"}, 1, 0, 0),
+                ({"RETRY_TARGET_HOST": "7"}, 1, 0, 0), ({"JOB_UNITS": j1}, 1, 0, 0),
+                ({"NATIVE_UNITS": f"{j1}=7"}, 1, 0, 0), ({"JOB_IDS": "", "JOB_ID": j1}, 1, 0, 0),
+                ({"BRIDGE_STEP": "submit", "JOB_IDS": "", "JOB_ID": j1}, 1, 0, 0),
+                ({"BRIDGE_STEP": "submit"}, 1, 0, 0)):
+            with self.subTest(extra=extra):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                r = subprocess.run([bridge], cwd=ROOT, env={**batch, **extra}, capture_output=True, text=True)
+                self.assertEqual(r.returncode, code, r.stderr)
+                calls = [c for c in self.calls() if c.startswith("submit ")]
+                self.assertEqual(len(calls), submits, r.stderr)
+                self.assertEqual(len([c for c in self.calls() if c.startswith("single ")]), singles)
+                if submits:
+                    # Set for one job too, so a first attempt is refused there as well.
+                    self.assertTrue(calls[0].startswith("submit --retry-batch "), calls[0])
+                    self.assertTrue(calls[0].endswith(
+                        f"--cosmos https://c.example/ --curated-url /lake-state/curated --job {j1} --job {j3}"), calls[0])
 
     def test_bridge_submit_reads_the_pairings_once_and_only_with_the_gate_set(self):
         # Checks 3 and 4 (docs/boinc/server/job-gate.md): the step reads what came back before it
@@ -3727,6 +3786,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         with open(os.path.join(secrets, "db-runtime"), "w") as f:
             f.write("pw")
         script = ('fail() { echo "error: $*" >&2; exit 1; }\nlog() { echo "$*" >&2; }\nruntime_password() { :; }\n'
+                  'send_trust() { [ ! -f "$SHARE_DIR/gold/trust.json" ] || usnm-boinc handoff put-trust; }\n'
                   'step=spool-out\n  # Reads the spool' + block + "\n")
         env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
                "STUB_WU": wu, "STUB_ROW": "1\tABCD", "PROJ": proj, "SECRETS": secrets, "DB_HOST": "db",
@@ -3839,6 +3899,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         with open(os.path.join(secrets, "db-runtime"), "w") as f:
             f.write("pw")
         script = ('fail() { echo "error: $*" >&2; exit 1; }\nlog() { echo "$*" >&2; }\nruntime_password() { :; }\n'
+                  'send_trust() { [ ! -f "$SHARE_DIR/gold/trust.json" ] || usnm-boinc handoff put-trust; }\n'
                   'step=spool-out\n  # Reads the spool' + block + "\n")
         env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
                "STUB_WU": wu, "PROJ": proj, "SECRETS": secrets, "DB_HOST": "db", "DB_RUNTIME_USER": "u",
@@ -3930,6 +3991,102 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertIn("spool-out failed for 1 of 3 jobs", r.stderr)
         self.assertEqual([c.split()[1:4] for c in self.calls() if c.startswith("single ")],
                          [["spool-out", j, spools[j]] for j in (j1, j2, j3)])
+
+    def trust_bin(self, fails=False):
+        """A share with a trust list, and a usnm-boinc that logs its arguments. Returns the PATH."""
+        gold = os.path.join(self.tmp, "share", "gold")
+        os.makedirs(gold)
+        with open(os.path.join(gold, "trust.json"), "w") as f:
+            f.write("{}")
+        bindir = os.path.join(self.tmp, f"trust-bin-{fails}")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write(f'#!/bin/bash\nprintf "%s\\n" "$*" >> "$STUB_LOG"\nexit {int(fails)}\n')
+        os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
+        return bindir + os.pathsep + self.env["PATH"]
+
+    def test_bridge_spool_out_batch_sends_the_trust_list_after_its_last_job(self):
+        # #2738: a hold recorded between a job's files and its collection has to be in the list.
+        nonce = "c" * 32
+        path = self.trust_bin()
+        body = 'printf "single %s\\n" "$SPOOL_IN_BATCH" >> "$STUB_LOG"\n[ "$JOB_ID" != "$BAD" ] || exit 4\nexit 0\n'
+        for bad, code in (("none", 0), (f"{2:064x}", 1)):
+            with self.subTest(bad=bad):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                _, r = self.spool_batch(body, 3, PATH=path, BATCH_NONCE=nonce, BAD=bad)
+                self.assertEqual(r.returncode, code, r.stderr)
+                calls = [c for c in self.calls() if not c.startswith("stub ")]
+                self.assertEqual(calls[:-1], ["single 1"] * (3 + code))
+                self.assertRegex(calls[-1], r"^handoff put-trust --to-url \S+ --trust \S+/gold/trust\.json$")
+                self.assertRegex(r.stderr, rf"(?m)^usnm-boinc: trust list current {nonce}$")
+
+    def test_bridge_spool_out_batch_fails_without_its_line_when_the_trust_list_does_not_go_up(self):
+        # The jobs' files are all there, as they are after an earlier attempt.
+        _, r = self.spool_batch("exit 0\n", 2, PATH=self.trust_bin(fails=True), BATCH_NONCE="c" * 32)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("must not be collected yet", r.stderr)
+        self.assertNotIn("trust list current", r.stderr)
+
+    def test_bridge_spool_out_of_one_job_sends_the_trust_list_after_its_results(self):
+        # #2738, with the script's own send_trust: outside a batch the job sends the list itself.
+        with open(BRIDGE_JOB_SCRIPT) as f:
+            text = f.read()
+        block = text.split('if [ "$step" = spool-out ]; then\n  # Reads the spool', 1)[1].split("\n  exit 0\nfi\n", 1)[0]
+        send = "send_trust() {" + text.split("\nsend_trust() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        bindir, share = os.path.join(self.tmp, "one-bin"), os.path.join(self.tmp, "one-share")
+        proj, secrets = os.path.join(self.tmp, "one-proj"), os.path.join(self.tmp, "one-secrets")
+        spool, trust = os.path.join(proj, "results", "batch"), os.path.join(share, "gold", "trust.json")
+        job = "a" * 64
+        for path in (bindir, os.path.dirname(trust), spool, secrets):
+            os.makedirs(path)
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/bash\nif [ "$2" = workunit ]; then echo "$STUB_WU"; exit 0; fi\n'
+                    'printf "%s\\n" "$2" >> "$STUB_LOG"\n[ "$2" != "$STUB_FAILS" ]\n')
+        with open(os.path.join(bindir, "mysql"), "w") as f:
+            f.write("#!/bin/bash\necho 41\n")
+        for name in ("usnm-boinc", "mysql"):
+            os.chmod(os.path.join(bindir, name), 0o755)
+        for path in (os.path.join(secrets, "db-runtime"), os.path.join(spool, f"usnm_{job}__file_result.json")):
+            with open(path, "w") as f:
+                f.write("x")
+        script = ('fail() { echo "error: $*" >&2; exit 1; }\nlog() { echo "$*" >&2; }\nruntime_password() { :; }\n'
+                  "validate_handoff_location() { :; }\n" + send + "step=spool-out\n  # Reads the spool" + block + "\n")
+        env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
+               "STUB_WU": "usnm_" + job, "PROJ": proj, "SECRETS": secrets, "DB_HOST": "db",
+               "DB_RUNTIME_USER": "u", "DB_NAME": "usnmocr", "HANDOFF_DIR": "/handoff",
+               "HANDOFF_URL": "/handoff-state", "SHARE_DIR": share, "JOB_ID": job, "HANDOFF_SPOOL": spool}
+        both = ["put-spool", "put-trust"]
+        for case, batched, fails, code, calls, says in (
+                ("list", "", "", 0, both, ""),
+                ("list", "1", "", 0, both[:1], ""),
+                ("list", "", "put-trust", 1, both, "the trust list did not go up after the results"),
+                ("list", "", "put-spool", 1, both[:1], ""),
+                ("none", "", "", 0, both[:1], "none sent"),
+                ("dangling", "", "", 1, both[:1], "the trust list can't be read"),
+                ("unreadable", "", "", 1, both[:1], "the trust list can't be read")):
+            with self.subTest(case=case, batched=batched, fails=fails):
+                for path in (trust, self.log):
+                    if os.path.lexists(path):
+                        os.remove(path)
+                if case == "list":
+                    with open(trust, "w") as f:
+                        f.write("{}")
+                elif case == "dangling":
+                    os.symlink(trust + ".gone", trust)
+                elif case == "unreadable":
+                    # A link to itself: ls fails, for another reason than a missing file, as root too.
+                    os.symlink(trust, trust)
+                r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True,
+                                   env={**env, "SPOOL_IN_BATCH": batched, "STUB_FAILS": fails})
+                self.assertEqual(r.returncode, code, r.stderr)
+                self.assertEqual(self.calls(), calls)
+                self.assertIn(says, r.stderr)
+
+    def test_bridge_spool_out_batch_refuses_a_bad_nonce(self):
+        _, r = self.spool_batch("echo ran\nexit 0\n", 2, BATCH_NONCE="x")
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn("BATCH_NONCE must be 32 hex", r.stderr)
 
     def spool_batch(self, body, count, **extra):
         """A spool-out batch of `count` jobs whose single-job path is the bash `body`."""
@@ -4387,6 +4544,20 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertEqual(len(collect), 1, collect)
         self.assertIn("--surya-root " + share + "/surya/pilot-1 --surya-spool /spool/s", collect[0])
 
+        # #2407: a run that uploads its tables keeps them locally too, away from `out`, so it has
+        # the coverage record the spool archive step reads.
+        before = len(self.calls())
+        r = subprocess.run(
+            [bridge_copy], cwd=ROOT,
+            env={**base, "BRIDGE_STEP": "quality-collect", "QUALITY_SPOOL": "/spool/q",
+                 "QWEN_SPOOL": "/spool/w", "QUALITY_CURATED_URL": "/curated"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        collect = [c for c in self.calls()[before:] if c.startswith("quality collect")]
+        self.assertEqual(len(collect), 1, collect)
+        self.assertIn(f"--curated-url /curated --out-dir {share}/quality/pilot-1/curated-out", collect[0])
+
         # surya-submit reads the database, so it fetches secrets first: stub that out.
         with open(bridge_copy) as src:
             text = src.read()
@@ -4481,17 +4652,17 @@ class BoincLockAndPveClient(unittest.TestCase):
 
     def test_pve_boinc_ct_what_if_and_validation(self):
         r = subprocess.run(
-            [PVE_BOINC_CT_SCRIPT, "--ctid", "101", "--name", "boinc-volunteer-2", "--what-if"],
+            [PVE_BOINC_CT_SCRIPT, "--ctid", "901", "--name", "boinc-volunteer-2", "--what-if"],
             cwd=ROOT,
             capture_output=True,
             text=True,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("pct create 101", r.stdout)
+        self.assertIn("pct create 901", r.stdout)
         self.assertIn("--features nesting=1,keyctl=1", r.stdout)
         self.assertIn("ram_max_pct=90", r.stdout)
         self.assertIn("restarts on failure", r.stdout)
-        low = subprocess.run([PVE_BOINC_CT_SCRIPT, "--ram-max-pct", "55", "--what-if"],
+        low = subprocess.run([PVE_BOINC_CT_SCRIPT, "--ctid", "901", "--ram-max-pct", "55", "--what-if"],
                              cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(low.returncode, 0, low.stderr)
         self.assertIn("ram_max_pct=55", low.stdout)
@@ -4504,8 +4675,15 @@ class BoincLockAndPveClient(unittest.TestCase):
             ["--ram-max-pct", "101", "--what-if"],
             ["--project-url", "http://insecure.example.org/", "--what-if"],
         ):
-            res = subprocess.run([PVE_BOINC_CT_SCRIPT, *bad], cwd=ROOT, capture_output=True, text=True)
+            res = subprocess.run([PVE_BOINC_CT_SCRIPT, *bad], cwd=ROOT, capture_output=True, text=True,
+                                 env={**os.environ, "CTID": "901"})
             self.assertNotEqual(res.returncode, 0, bad)
+
+        environment = {k: v for k, v in os.environ.items() if k != "CTID"}
+        missing = subprocess.run([PVE_BOINC_CT_SCRIPT, "--what-if"], cwd=ROOT, capture_output=True, text=True,
+                                 env=environment)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("give --ctid", missing.stderr)
 
 
 QUALITY_CAMPAIGN_SCRIPT = os.path.join(HERE, "boinc-quality-campaign.py")

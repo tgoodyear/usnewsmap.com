@@ -81,6 +81,12 @@ fn model_identity_is_stable_and_wrong_models_fail_startup() {
 }
 
 #[cfg(unix)]
+fn page_time(millis: u64) -> ndlocr::PageTime {
+    let limit = std::time::Duration::from_millis(millis);
+    ndlocr::PageTime::running(limit, 100 * limit)
+}
+
+#[cfg(unix)]
 fn standin(body: &str) -> (tempfile::TempDir, ndlocr::Ndlocr, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();
@@ -100,12 +106,7 @@ fn standin(body: &str) -> (tempfile::TempDir, ndlocr::Ndlocr, std::path::PathBuf
 #[test]
 fn upstream_zero_exit_without_outputs_is_not_success() {
     let (_dir, engine, image) = standin("echo 'Images are not found.'; exit 0");
-    let error = engine
-        .ocr(
-            &image,
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
-        )
-        .unwrap_err();
+    let error = engine.ocr(&image, &mut page_time(5000)).unwrap_err();
     assert!(error.to_string().contains("produced no XML"), "{error}");
 }
 
@@ -114,9 +115,7 @@ fn upstream_zero_exit_without_outputs_is_not_success() {
 fn deadline_stops_upstream_and_removes_scratch() {
     let (dir, engine, image) = standin("sleep 30 &\nwait");
     let now = std::time::Instant::now();
-    let error = engine
-        .ocr(&image, now + std::time::Duration::from_millis(75))
-        .unwrap_err();
+    let error = engine.ocr(&image, &mut page_time(75)).unwrap_err();
     assert_eq!(error, usnm_ocr_adapter::ReadError::Timeout);
     assert!(now.elapsed() < std::time::Duration::from_secs(2));
     assert!(!std::fs::read_dir(dir.path()).unwrap().any(|e| e
@@ -142,12 +141,7 @@ printf '　新聞　　記事\n\n' > "$5/page.txt"
 "#,
         std::str::from_utf8(XML).unwrap()
     ));
-    let result = engine
-        .ocr(
-            &image,
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
-        )
-        .unwrap();
+    let result = engine.ocr(&image, &mut page_time(5000)).unwrap();
     assert_eq!(result.text, "新聞 記事");
     assert!(result.xml.starts_with(b"<OCRDATASET>"));
 }
@@ -183,12 +177,7 @@ fn catalog_has_all_pinned_models_and_credits_for_the_default_profile() {
 fn decoder_errors_are_bad_input_not_engine_outages() {
     let (_dir, engine, image) =
         standin("echo 'PIL.UnidentifiedImageError: cannot identify image file' >&2; exit 1");
-    let error = engine
-        .ocr(
-            &image,
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
-        )
-        .unwrap_err();
+    let error = engine.ocr(&image, &mut page_time(5000)).unwrap_err();
     assert!(matches!(error, usnm_ocr_adapter::ReadError::BadInput(_)));
 }
 

@@ -44,7 +44,7 @@ STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "faile
 # (handoff_read.py --max-journals); the bridge's batch-inventory takes USNM_MAX_JOURNALS from
 # bridge.env, which should match.
 DEFAULT_MAX_JOBS = 10000
-MAX_JOURNALS_CEILING = 150000
+MAX_JOURNALS_CEILING = 500000
 # The smallest cap whose default soft-cap marks are valid (90% and 85% of it, low below high,
 # both at least 1): 3 gives 2 and 1.
 MIN_MAX_JOURNALS = 3
@@ -87,8 +87,8 @@ def journal_marks(high=None, low=None):
 MAX_ARCHIVED_HELD = 200000
 # The bridge reports its existing-workunit cap (batch-inventory.py, #1483); an older bridge that
 # doesn't report one keeps MAX_JOBS. The controller accepts no report above this ceiling.
-MAX_EXISTING_WORKUNITS_CEILING = 200000
-MAX_GLOBAL_PENDING = 100000
+MAX_EXISTING_WORKUNITS_CEILING = 600000
+MAX_GLOBAL_PENDING = 300000
 DEFAULT_MAX_GLOBAL_PENDING = 1000
 # The sanity bound on a counter in BOINC's server status (parse_server_status). The counters are
 # observations, not limits: a large backlog in another app (a Qwen or quality wave) is still a
@@ -150,6 +150,8 @@ def raise_transport_errors(errors):
         )))
         if hasattr(errors[0], "tried"):  # a budgeted collect's (Transport.collect_budgeted)
             combined.tried = errors[0].tried
+        if hasattr(errors[0], "uncollected"):  # jobs left for want of the trust list (collect_batch)
+            combined.uncollected = errors[0].uncollected
         raise combined
     errors[0].errors = list(errors)
     raise errors[0]
@@ -214,8 +216,10 @@ OPTIONAL_FIELDS = {
     "gold_onboarding", "pages_per_unit", "unit_pages_now", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
     "page_deadline_secs", "scan_stage", "scan_in_place", "column_cut", "column_cut_app_version",
-    "reread_list", "reread_list_sha256",
+    "reread_list", "reread_list_sha256", "earlier_workers",
 }
+# The workers a plan may have, the present one and its `earlier_workers`, at most.
+WORKERS_MAX = 8
 # A re-read list (#2122) is at most this many bytes: one page key a line.
 REREAD_LIST_MAX_BYTES = 4 << 20
 # A plan's own page deadline: the CPU seconds the engine gets for one page (the job's
@@ -568,6 +572,40 @@ def _validate_gold_onboarding(entries):
         seen.add(scope)
 
 
+def _validate_earlier_workers(config):
+    """`earlier_workers` lists the workers the plan has had, the one it began with first: each an
+    engine image and the usnm_ocr version that carries it. The plan's present worker may be among
+    them, after going back to an earlier one, and then has the version it had. Only a plan that
+    sends bundles pins its units, and a version carries one image, so no unit mixes two."""
+    workers = config["earlier_workers"]
+    require("bundle_app_version" in config
+            and any(size > 1 for size in config.get("pages_per_unit", {}).values())
+            and isinstance(workers, list) and workers,
+            "earlier_workers lists the workers of a plan that sends bundles")
+    for worker in workers:
+        require(isinstance(worker, dict) and set(worker) == {"image", "bundle_app_version"}
+                and isinstance(worker["image"], str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", worker["image"])
+                and type(worker["bundle_app_version"]) is int
+                and 1 <= worker["bundle_app_version"] <= 999999999,
+                "an earlier worker is an image and its bundle_app_version")
+    pins = {worker["image"]: worker["bundle_app_version"] for worker in workers}
+    require(len(pins) == len(workers), "earlier_workers names an image twice")
+    require(pins.get(config["image"], config["bundle_app_version"]) == config["bundle_app_version"],
+            "the plan's image is among earlier_workers with another bundle_app_version")
+    pins[config["image"]] = config["bundle_app_version"]
+    # With the present one, so that going back, which lists it too, always stays possible.
+    require(len(pins) <= WORKERS_MAX,
+            f"earlier_workers and the present worker are more than {WORKERS_MAX} workers")
+    require(len(set(pins.values())) == len(pins), "earlier_workers has two images with one bundle_app_version")
+
+
+def worker_pins(config):
+    """The images the plan's own jobs may have, each with the version its units are pinned to."""
+    pins = {worker["image"]: worker["bundle_app_version"] for worker in config.get("earlier_workers", ())}
+    return {**pins, config.get("image"): config.get("bundle_app_version")}
+
+
 def load_config(path):
     config = json.loads(path.read_text())
     if isinstance(config, dict) and config.get("app") == SURYA_APP_NAME:
@@ -698,6 +736,8 @@ def load_config(path):
     require(max(config.get("pages_per_unit", {}).values(), default=1) == 1 or
             "bundle_app_version" in config,
             "bundles need bundle_app_version, the usnm_ocr version_num whose worker reads them")
+    if "earlier_workers" in config:
+        _validate_earlier_workers(config)
     if queue:
         # BOINC is a second consumer of the work queues, beside the on-prem nodes
         # (docs/boinc/server/batch-scheduler.md#queue-fed-work). The page list is whatever it claims.
@@ -790,12 +830,16 @@ def load_reread_list(path, sha256):
 # put them instead. reread_list is where the re-read list is: its sha256 pins
 # what it holds, and reread_pages is load_config's reading of it. unit_pages_now is the size of
 # the units made from now on: units already sent keep theirs, and admission counts pages.
+# earlier_workers lets a plan change its worker: the digest keeps the worker it began with, so the
+# state, the archive's batches and the journals made before stay the plan's.
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
                "pages_per_host_max", "page_deadline_secs", "scan_stage", "scan_in_place", "retire_settled",
-               "reread_list", "reread_pages", "unit_pages_now")
+               "reread_list", "reread_pages", "unit_pages_now", "earlier_workers")
 
 
 def digest(config):
+    if config.get("earlier_workers"):
+        config = {**config, **config["earlier_workers"][0]}
     allocation = {key: value for key, value in config.items() if key not in UNALLOCATED}
     return hashlib.sha256(json.dumps(allocation, sort_keys=True).encode()).hexdigest()
 
@@ -902,6 +946,14 @@ def timed(phase):
                 return method(self, *args, **kwargs)
         return run
     return wrap
+
+
+def refill_needs_admission(config, refill_worker):
+    """Whether the tick takes the admission lock for its refill part. With a refill worker it claims,
+    exports and submits nothing, and the worker stands still while the tick holds the lock and reads
+    the inventory and journals again (about 10 minutes on 29 Dec 2026). Only spot replays still
+    need it then. Gold onboarding takes the lock for itself, earlier in the tick."""
+    return refill_worker is None or NATIVE_SPOT_KEY in config or CONTAINER_SPOT_KEY in config
 
 
 def acquire_admission(admission, transport):
@@ -1012,6 +1064,13 @@ MAX_STEP_LOCK_WAIT_SECS = 1200
 # 0 the host's own wait applies, as for every step). On 27 Dec 2026 one waited 682 s behind another
 # worker's slow spool-out, with the round's claims behind it.
 CLEANUP_LOCK_WAIT_SECS = 60
+# A renew step waits for the hand-off lock at its gate, and every later step waits behind it there.
+# On 30 Dec 2026 one waited 343 s for the collect worker's inventory to end, and the refill's claim
+# and export, which could have run beside that inventory, stood still for as long. So it gives up
+# after this and the tick leaves its renewals to the next one, except those of claims near the end
+# of their lease (renew_lock_wait). Like CLEANUP_LOCK_WAIT_SECS it only shortens
+# --step-lock-wait-secs: without that flag the wait is the host's own setting.
+RENEW_LOCK_WAIT_SECS = 150
 # Plans that tick side by side (#1836, --plan-scope): the BOINC host's steps that take the plan's
 # scope (onprem-step.sh PLAN_SCOPE). Its hand-off steps, spool-out and batch-inventory then share
 # the host's hand-off lock with other plans' and take one of the plan's own; batch-inventory, renew,
@@ -1135,8 +1194,12 @@ def unit_steps(units):
 EXPORT_BATCHES = 20
 # Most base batches one execution takes with --export-together (#2387), where one export run
 # takes them all. If that run fails the job exports each batch on its own, 3.6 s a batch
-# (8 Dec 2026), so 250 batches stay inside half the job's 30-minute timeout.
-EXPORT_TOGETHER_BATCHES = 250
+# (8 Dec 2026), so 300 batches take 18 of its 30 minutes. A 500-page slice comes
+# in up to about 280 batches, and a second step for the last few took 20 s (29 Dec 2026).
+EXPORT_TOGETHER_BATCHES = 300
+# Most characters the lists of one export execution take: the whole command reaches the server
+# as one string, which Linux limits to 128 KiB.
+EXPORT_LIST_CHARS = 100_000
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
@@ -1213,8 +1276,15 @@ SYNC_BUSY_STEP_SECONDS = 120
 # short of work and got none, so the next tick should claim again soon: on 26 Dec 2026 a sync held
 # the lock for 32 minutes, and the 30-minute collect after the claim put the next one off long past its release.
 SYNC_BUSY_COLLECT_SECONDS = 300
-# Held claims one renew step takes (#2146): each hand-off renew call is batched at STEP_IDS.
+# Held claims one renew step takes (#2146), unless --renew-batch says more. The step takes the
+# BOINC host's hand-off lock on its own, so each one waits for every step in flight and holds the
+# others up meanwhile: fewer, larger steps leave more of the lock to refill and collect.
 RENEW_BATCH = STEP_IDS
+# The most the renew step takes (handoff-job.sh and `usnm-boinc claim renew`).
+MAX_RENEW_BATCH = 500
+# Most characters one renew step's list takes. The step's settings reach podman in an env file, and
+# podman refuses a file with a line of 64 KiB or more: the step would renew nothing.
+RENEW_LIST_CHARS = 65_000
 # A tick renews as many steps as its plan's held claims need (renew_quota): a claim is due once
 # half its lease has gone, so every held claim must be renewed within that half-lease. With
 # about 115,000 claims on 36-hour leases and one step a tick, about half the leases lapsed
@@ -1249,7 +1319,10 @@ HELD_PAGES_PER_PART = 50000
 # about what the hosts returned in that time, so the queue stayed empty. A larger refill spreads
 # the fixed part over more pages. Such a tick can run past tick_trend's median and
 # controller_tick's hour; an empty queue is worse.
-MAX_TICK_PAGES = 6000
+# 10000 (29 Dec 2026): a refill turn of 6,000 pages took 15 minutes, and the next began 7 to 13 minutes
+# later: a pause, then an inventory and a read of 300,000 journals beside the other steps. 10,000 is
+# 20 slices of 500 pages, the most that one hold takes.
+MAX_TICK_PAGES = 10000
 # The journal soft cap sits 1000 journals under the default MAX_JOBS, which holds one refill of
 # this many pages. A larger refill needs the margin its own marks leave (main()).
 MARGIN_TICK_PAGES = 1000
@@ -1406,12 +1479,18 @@ class Admission:
                 self._file = None
 
 
+def renew_entry(doc_id, message, claimed_at):
+    """One claim in the list a renew step takes."""
+    return f"{doc_id}:{message}" + (f":{claimed_at}" if claimed_at else "")
+
+
 class Transport:
     def __init__(self, config, directory, *, status_url=None, status_file=None,
                  batch_submit=False, batch_spool_out=False, batch_collect=False, batch_export=False,
                  export_together=False, onprem_handoff=(), timings=None, rest_journals=False, collect_parallel=1,
                  collect_group_jobs=None, skip_truncated=False, extra_claim_languages=(), skip_claim_languages=(),
                  step_lock_wait_secs=0, local_lock=False, ssh_reads=False, plan_scope=False, refill_worker=False,
+                 renew_batch=None,
                  collect_worker=False):
         self.config = config
         # --refill-worker: this plan's journals may move while the host reads them too.
@@ -1459,6 +1538,8 @@ class Transport:
         # --step-lock-wait-secs: how long LONG_LOCK_STEPS wait for the host's step lock (0: the host's own).
         require(0 <= step_lock_wait_secs <= MAX_STEP_LOCK_WAIT_SECS, "invalid --step-lock-wait-secs")
         self.step_lock_wait_secs = step_lock_wait_secs
+        require(renew_batch is None or STEP_IDS <= renew_batch <= MAX_RENEW_BATCH, "invalid --renew-batch")
+        self.renew_batch = renew_batch
         # Languages the claim takes beside the configuration's claim_languages (--claim-language):
         # a flag, so adding one doesn't change the allocation digest. It can only widen an
         # explicit list; without claim_languages the claim takes every routable language anyway.
@@ -1609,14 +1690,21 @@ class Transport:
             seconds, used = self.timings.clock() - start, self.timings.cpu() - cpu
             self.timings.command(kind, seconds, used, passed, execution_route)
         if not passed:
-            self.retain_failure(label, returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
+            text = done.stderr.decode("utf-8", errors="replace") if isinstance(done.stderr, bytes) else done.stderr or ""
+            # Whether a spool-out with failed jobs still sent the trust list after the others.
+            trust_current = re.findall(r"^(?:.*\s)?trust list current ([0-9a-f]{32})\s*$", text, re.M)
+            try:
+                self.retain_failure(label, returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
+            except FailureReceiptError as failure:
+                failure.trust_current = trust_current
+                raise
             if step_lock_timeout(done.returncode, done.stderr):
                 raise StepLockTimeout(f"{label} failed: the BOINC host's step lock stayed held; "
                                       "nothing ran")
             failure = RuntimeError(f"{label} failed; inspect the execution privately before retrying")
             # Kept off the message, which is logged: the tick reads which jobs a collect failed on.
             # Those lines only, from all of its output: the receipt's tail can start after them.
-            text = done.stderr.decode("utf-8", errors="replace") if isinstance(done.stderr, bytes) else done.stderr or ""
+            failure.trust_current = trust_current
             failure.collect_failed_lines = "\n".join(re.findall(r"collect failed for (?:[0-9a-f]{64}\b|\d+ of \d+ jobs)", text))
             raise failure
         log_job_gate(label, done.stderr)
@@ -2438,7 +2526,7 @@ class Transport:
         return argv
 
     @timed("export")
-    def export(self, pages, job_ids=()):
+    def export(self, pages, job_ids=(), image=None):
         """Export `pages`, pushing again first any whose scan is not where this export reads it.
         Returns {page: why its JP2 is cut short at LoC} for the pages that push found cut short
         (checked as the first push is, with --skip-truncated-scans, #1457): they are not exported,
@@ -2495,16 +2583,49 @@ class Transport:
         for page in pages:
             batches.setdefault(page.get("batch") or self.config["batch"], []).append(page)
         root = len(self.config["scans_root"].rstrip("/")) + 1
-        groups = sorted(batches.items())
-        if self.batch_export and len(groups) > 1:
+        jobs_of = {}
+        if isinstance(job_ids, dict):
+            for job, page in job_ids.items():
+                jobs_of.setdefault(page, []).append(job)
+        listed = self.config.get("reread_pages", ()) if "reread_list_sha256" in self.config else ()
+
+        def chars(batch, page):
+            """What a page adds to the lists below, with a comma an item."""
+            sent = [page["page"], page["scan"][root:], batch]
+            if page["page"] in listed:
+                sent.append(page["page"])
+            if page.get("supersedes"):
+                sent.append(page["supersedes"])
+            for job in jobs_of.get(page["page"], ()):
+                sent += [job, page["page"]]
+            return sum(len(item) + 1 for item in sent)
+
+        # Each batch with its size; one too large for an execution goes in parts.
+        groups, sizes = [], []
+        for batch, group in sorted(batches.items()):
+            groups.append((batch, []))
+            sizes.append(0)
+            for page in group:
+                more = chars(batch, page)
+                if groups[-1][1] and sizes[-1] + more > EXPORT_LIST_CHARS:
+                    groups.append((batch, []))
+                    sizes.append(0)
+                groups[-1][1].append(page)
+                sizes[-1] += more
+        if self.batch_export and len(batches) > 1:
             # One execution per EXPORT_BATCHES batches: HANDOFF_BATCHES names each page's batch,
             # in HANDOFF_PAGES' order, and the job exports each batch on its own, going on past
             # one that fails (#1055). The cap keeps an execution well inside the job's timeout.
             # With export_together the job first tries one export run for them all (#2387).
             most = EXPORT_TOGETHER_BATCHES if self.export_together else EXPORT_BATCHES
-            groups = [(None, [(batch, page) for batch, group in groups[i:i + most]
-                              for page in group])
-                      for i in range(0, len(groups), most)]
+            together, count, used = [], 0, 0
+            for (batch, group), more in zip(groups, sizes):
+                if not together or count == most or used + more > EXPORT_LIST_CHARS:
+                    together.append((None, []))
+                    count, used = 0, 0
+                together[-1][1].extend((batch, page) for page in group)
+                count, used = count + 1, used + more
+            groups = together
         else:
             groups = [(batch, [(batch, page) for page in group]) for batch, group in groups]
         job_pages = job_ids if isinstance(job_ids, dict) else None
@@ -2516,7 +2637,7 @@ class Transport:
             variables = dict(
                 HANDOFF_PAGES=",".join(page["page"] for _, page in group),
                 HANDOFF_PLAN=self.config["plan"],
-                HANDOFF_MANIFEST=self.config["manifest"], ENGINE_IMAGE=self.config["image"],
+                HANDOFF_MANIFEST=self.config["manifest"], ENGINE_IMAGE=image or self.config["image"],
                 HANDOFF_SCANS=",".join(page["scan"][root:] for _, page in group),
                 HANDOFF_JOBS=",".join(ids))
             if batch is None:
@@ -2773,19 +2894,20 @@ class Transport:
             self.step("handoff", "release", HANDOFF_DOCS=",".join(group))
 
     @timed("renew")
-    def renew(self, claims):
-        """Extend the leases of held claims (#2146), at most STEP_IDS: `claims` are (doc id,
+    def renew(self, claims, lock_wait_secs=None):
+        """Extend the leases of held claims (#2146), at most `renew_batch`: `claims` are (doc id,
         message sha256, claimed_at or None). One hand-off renew step; returns its summary, which
         names the claims renewed (with their new lease_until) and those no longer held. A failed
         step raises, once its summary is read if it got that far: the claims it renewed hold new
         receipts already."""
-        require(len(claims) <= STEP_IDS, "renew takes at most STEP_IDS claims a step")
+        require(len(claims) <= (self.renew_batch or RENEW_BATCH), "too many claims for one renew step")
         nonce = uuid.uuid4().hex
-        entries = [f"{doc_id}:{message}" + (f":{claimed_at}" if claimed_at else "")
-                   for doc_id, message, claimed_at in claims]
+        entries = [renew_entry(*claim) for claim in claims]
+        require(len(",".join(entries)) <= RENEW_LIST_CHARS, "too long a list for one renew step")
         failure = None
         try:
-            self.step("handoff", "renew", HANDOFF_RENEW=",".join(entries), RENEW_NONCE=nonce,
+            self.step("handoff", "renew", _lock_wait_secs=lock_wait_secs,
+                      HANDOFF_RENEW=",".join(entries), RENEW_NONCE=nonce,
                       CLAIM_LEASE_HOURS=self.config["lease_hours"])
         except RuntimeError as error:
             failure = error
@@ -2818,7 +2940,24 @@ class Transport:
         one the step finds so (the job published, or a first attempt; the ledger's latest
         outcome for the page an import) gets already_imported and its message deleted; the
         summary's `settled_claims` lists each. `lock_wait_secs` shortens the wait for the
-        hand-off lock. A failed step raises."""
+        hand-off lock. A step that finds ocr-sync holding its lock changes nothing. With
+        `rereads`, whose newer messages stay hidden if nothing settles them, it is asked again
+        after a pause with no hand-off lock held, until those steps and pauses have taken
+        SYNC_LOCK_WAIT_SECONDS, not counting a wait for the hand-off lock (as claim does); without,
+        a later tick settles the same claims. A failed step, or a lock still held, raises."""
+        waited = 0.0  # on ocr-sync's lock, those steps included
+        while True:
+            started = time.monotonic()
+            summary = self.retire_settled_step(claims, confirm, rereads, settled, lock_wait_secs)
+            if summary.get("sync_lock_busy") is not True:
+                return summary
+            waited += min(time.monotonic() - started, SYNC_BUSY_STEP_SECONDS) + SYNC_LOCK_PAUSE_SECONDS
+            if not rereads or waited >= SYNC_LOCK_WAIT_SECONDS:
+                raise RuntimeError("retire-settled changed nothing: another run holds the ocr-sync lock")
+            time.sleep(SYNC_LOCK_PAUSE_SECONDS)
+
+    def retire_settled_step(self, claims, confirm, rereads, settled, lock_wait_secs):
+        """One step of retire_settled; returns its summary."""
         require(0 < len(claims) + len(settled) and len(claims) <= STEP_IDS,
                 "retire-settled takes 1 to STEP_IDS claims a step")
         require(len(rereads) <= STEP_IDS and (confirm or not rereads), "re-reads are settled only when confirmed")
@@ -2865,30 +3004,41 @@ class Transport:
 
     @timed("collect")
     def collect(self, job_id, spool):
-        self.step("bridge", "spool-out", JOB_ID=job_id, HANDOFF_SPOOL=spool,
-                  HANDOFF_URL=self.handoff_url)
-        self.step("handoff", "collect", JOB_ID=job_id)
+        """One job's spool-out, then its collect if that passed. A failure that tried nothing on
+        the job has it as `uncollected` (see collect_batch)."""
+        errors = []
+        if not self.spool_out_group([(job_id, spool)], errors):
+            errors[0].uncollected = [job_id]
+        if errors:
+            raise errors[0]
+        try:
+            self.step("handoff", "collect", JOB_ID=job_id)
+        except StepLockTimeout as error:
+            error.uncollected = [job_id]
+            raise
 
     @timed("submit")
-    def submit_batch(self, job_ids, units=None):
+    def submit_batch(self, job_ids, units=None, pin=None):
         """Submit these jobs: one bridge execution for all of them when batch_submit is on.
         The bridge stops at the first failure, as one execution per job would have. With
         `units` (lists of job ids, from units_of) holding a group of more than one, each group
         is one OCR bundle workunit (#1059): JOB_UNITS, one execution per unit, or one for all of
         them when batch_submit is on. Units of one page each go as JOB_IDS, one after another,
         so a page that can't be pulled doesn't hold back the ones before it. Both are pinned to
-        bundle_app_version."""
+        `pin`, by default the plan's bundle_app_version."""
         if not job_ids:
             return
+        if units:
+            pin = pin or self.config["bundle_app_version"]
         if units and any(len(unit) > 1 for unit in units):
             url = self.handoff_url
             groups = unit_steps(units) if self.batch_submit else [[unit] for unit in units]
             for group in groups:
                 self.step("bridge", "submit-remote",
                           JOB_UNITS=",".join("+".join(unit) for unit in group),
-                          BUNDLE_APP_VERSION=self.config["bundle_app_version"], HANDOFF_URL=url)
+                          BUNDLE_APP_VERSION=pin, HANDOFF_URL=url)
             return
-        pin = {"BUNDLE_APP_VERSION": self.config["bundle_app_version"]} if units else {}
+        pin = {"BUNDLE_APP_VERSION": pin} if units else {}
         if not self.batch_submit:
             for job_id in job_ids:
                 self.submit(job_id, **pin)
@@ -2911,10 +3061,14 @@ class Transport:
     def collect_batch(self, pairs, budget_seconds=None):
         """Collect these (job, spool) pairs. `budget_seconds` (both flags on) is collect_budgeted's
         time limit; it returns the pairs tried, all of them otherwise. With both flags off, exactly the per-job flow
-        (spool-out then collect, job by job, stopping at the first failure). Batched, a failed
-        spool-out doesn't stop collection: every job is still collected (one whose spool-out
-        failed then fails in its own collect), and the first failure is raised only after all
-        of them were tried, so one held page never keeps the others unpublished."""
+        (spool-out then collect, job by job, stopping at the first failure). Batched, a job
+        whose spool-out failed doesn't stop collection: every job is still collected (that one
+        then fails in its own collect), and the first failure is raised only after all of them
+        were tried, so one held page never keeps the others unpublished. But a group is collected
+        only if its spool-out sent the trust list after the group's results (#2738): with an older
+        list, a result of a host held since could be published. The failure has the jobs left out
+        for that, and those whose collect never got the host's step lock, as `uncollected`:
+        nothing was tried on them."""
         if not pairs:
             return pairs
         if budget_seconds is not None:
@@ -2931,38 +3085,51 @@ class Transport:
                     error.attempted = attempted
                     raise
             return pairs
-        url = self.handoff_url
-        errors = []
+        errors, ready, uncollected = [], [], []
         if self.batch_spool_out:
             for group in chunks(pairs):
-                self.spool_out_group(group, errors)
+                if self.spool_out_group(group, errors):
+                    ready += group
+                else:
+                    uncollected += [job_id for job_id, _ in group]
         else:
             for job_id, spool in pairs:
-                try:
-                    self.step("bridge", "spool-out", JOB_ID=job_id, HANDOFF_SPOOL=spool, HANDOFF_URL=url)
-                except RuntimeError as error:
-                    errors.append(error)
+                failures = len(errors)
+                if not self.spool_out_group([(job_id, spool)], errors):
+                    uncollected.append(job_id)
+                elif len(errors) == failures:
+                    ready.append((job_id, spool))
         if self.batch_collect:
-            for group in chunks(pairs):
-                self.collect_group(group, errors)
+            for group in chunks(ready):
+                if not self.collect_group(group, errors):
+                    uncollected += [job_id for job_id, _ in group]
         else:
-            for job_id, _ in pairs:
+            for job_id, _ in ready:
                 try:
                     self.step("handoff", "collect", JOB_ID=job_id)
                 except RuntimeError as error:
                     errors.append(error)
+                    if isinstance(error, StepLockTimeout):
+                        uncollected.append(job_id)
         if errors:
+            errors[0].uncollected = uncollected
             raise_transport_errors(errors)
         return pairs
 
     def spool_out_group(self, group, errors):
+        """Whether the group may be collected: its trust list went up after its results. The step
+        succeeds only then; one that failed says so, with this call's nonce, when only jobs did."""
+        nonce = uuid.uuid4().hex
         try:
-            self.step("bridge", "spool-out",
+            self.step("bridge", "spool-out", BATCH_NONCE=nonce,
                       HANDOFF_SPOOLS=",".join(f"{j}={s}" for j, s in group), HANDOFF_URL=self.handoff_url)
         except RuntimeError as error:
             errors.append(error)
+            return nonce in getattr(error, "trust_current", ())
+        return True
 
     def collect_group(self, group, errors):
+        """Whether the step ran: one that never got the host's step lock tried none of them."""
         parallel = {"COLLECT_PARALLEL": str(self.collect_parallel)} if self.collect_parallel > 1 else {}
         if self.collect_group_jobs is not None:
             parallel["COLLECT_GROUP_JOBS"] = str(self.collect_group_jobs)
@@ -2970,6 +3137,8 @@ class Transport:
             self.step("handoff", "collect", JOB_IDS=",".join(j for j, _ in group), **parallel)
         except RuntimeError as error:
             errors.append(error)
+            return not isinstance(error, StepLockTimeout)
+        return True
 
     def collect_budgeted(self, pairs, budget_seconds):
         """Collect group by group (spool-out, then collect), starting no new group once
@@ -2977,14 +3146,15 @@ class Transport:
         so every tick makes progress. Returns the pairs tried; a failure is raised after the last
         group, as in collect_batch, with those pairs on it as `tried`."""
         started = time.monotonic()
-        tried, errors = [], []
+        tried, errors, uncollected = [], [], []
         for group in chunks(pairs):
             if tried and time.monotonic() - started >= budget_seconds:
                 break
             tried += group
-            self.spool_out_group(group, errors)
-            self.collect_group(group, errors)
+            if not (self.spool_out_group(group, errors) and self.collect_group(group, errors)):
+                uncollected += [job_id for job_id, _ in group]
         if errors:
+            errors[0].uncollected = uncollected
             for error in errors:
                 error.tried = tried
             raise_transport_errors(errors)
@@ -3092,16 +3262,22 @@ def column_cut_version_problem(snapshot, minimum):
     return None
 
 
+def pin_of(config, record):
+    """The usnm_ocr version a job's unit is pinned to: its own worker's, else the plan's present one."""
+    return worker_pins(config).get(record["job"].get("engine", {}).get("image"),
+                                   config.get("bundle_app_version"))
+
+
 def units_of(config, records):
-    """Split the records to submit into workunits (#1059): by queue and page deadline (a bundle's
-    pages share one, #1159), in their order, into groups of at most that queue's pages_per_unit
+    """Split the records to submit into workunits (#1059): by queue, page deadline (a bundle's
+    pages share one, #1159) and pinned version, in their order, into groups of at most that queue's pages_per_unit
     (1, a page alone, by default). unit_pages_now replaces that number for units made from now on."""
     sizes = {**config.get("pages_per_unit", {}), **config.get("unit_pages_now", {})}
     groups = {}
     for record in records:
         queue = QUEUE_OF_REASON.get(record["job"]["message"].get("reason"), "ocr-bulk")
         deadline = record["job"].get("engine", {}).get("timeout_secs")
-        groups.setdefault(queue, {}).setdefault(deadline, []).append(record["job"]["id"])
+        groups.setdefault(queue, {}).setdefault((deadline, pin_of(config, record)), []).append(record["job"]["id"])
     units = []
     for queue in QUEUES:
         size = sizes.get(queue, 1)
@@ -3295,7 +3471,7 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         require(wanted.get(page) == job["message"]["batch"],
                 "plan already exists with a different allocation/image; operator migration required")
         by_page.setdefault(page, []).append(record)
-    owned = {}
+    owned, images = {}, worker_pins(config)
     for page, history in by_page.items():
         roots = [record for record in history if not record.get("retry")]
         chain = roots
@@ -3304,7 +3480,7 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         require(len(roots) == 1, "multiple jobs for one allocated page; reconcile before feeding")
         # A deadline retry's dead-lettered roots are the plan's too.
         for record in chain:
-            require(record["job"]["engine"]["image"] == config["image"],
+            require(record["job"]["engine"]["image"] in images,
                     "plan already exists with a different allocation/image; operator migration required")
         current = roots[0]
         remaining = [record for record in history if record.get("retry")]
@@ -3472,6 +3648,10 @@ def refill_worker_scan(claim, entry):
         claim["source_truncated"] = entry["source_truncated"]
     if entry.get("release"):
         claim["release"] = True
+
+
+# settled_state: a plan saves its state a few times a tick, seconds or minutes apart.
+STATE_READS = 10
 
 
 def with_refill_worker(state):
@@ -3802,6 +3982,7 @@ class QueueFeed:
             rereads = [(page, claim) for page, claim in settled if page in retired]
             done = set()
             if rereads:
+                self.persist()  # the other new claims, as this may wait for the ocr-sync lock
                 try:
                     done = self.settle_rereads(rereads, owned, now, errors)
                 except (RuntimeError, ValueError, OSError) as error:
@@ -4062,8 +4243,9 @@ class QueueFeed:
         another plan to claim. A claim is renewed when its page's journal here (`journals`: page
         -> this plan's current journal) isn't settled, or it has none yet, and more than half
         of its lease has gone; a claim recorded without its lease is due. At most renew_quota a
-        tick, those whose lease ends first, in steps of RENEW_BATCH. A failed renewal is logged and the tick goes on; a
-        claim no longer held is marked `lease_lost` and logged, and nothing is deleted."""
+        tick, those whose lease ends first, in steps of renew_batch, or fewer when
+        their list would be longer than RENEW_LIST_CHARS. A failed renewal is logged and the tick
+        goes on; a claim no longer held is marked `lease_lost` and logged, and nothing is deleted."""
         renew = getattr(self.transport, "renew", None)
         if renew is None:
             return
@@ -4088,32 +4270,55 @@ class QueueFeed:
         ordered = [page for _, page in sorted(due)[:quota]]
         # A failed step only delays its own claims (RENEW_RETRY_SECS): the later steps still run,
         # so one bad claim can't hold back the renewal of healthy ones.
-        for first in range(0, len(ordered), RENEW_BATCH):
-            self.renew_step(renew, ordered[first:first + RENEW_BATCH], now)
+        # Each step waits for the hand-off lock, so the claims that don't fit by their length are
+        # left to the next tick instead of taking a step of their own.
+        batch, first, busy = self.renew_batch(), 0, False
+        for _ in range(-(-len(ordered) // batch)):
+            count = used = 0
+            for page in ordered[first:first + batch]:
+                used += len(renew_entry(*self.renew_claim(page))) + 1
+                if used > RENEW_LIST_CHARS:
+                    break
+                count += 1
+            pages = ordered[first:first + count]
+            first += count
+            if busy and self.renew_lock_wait(pages, now) is not None:
+                continue  # the lock was held just now: these have time, so the next tick asks
+            busy = self.renew_step(renew, pages, now)
+
+    def renew_claim(self, page):
+        """The held claim of `page` as a renew step names it."""
+        claim = self.claims[page]
+        return claim["doc_id"], claim["message"], claim.get("claimed_at")
+
+    def renew_batch(self):
+        """The claims one renew step takes: --renew-batch, or RENEW_BATCH."""
+        return getattr(self.transport, "renew_batch", None) or RENEW_BATCH
 
     def renew_quota(self, now):
         """How many held claims this tick renews at most: the held claims spread over the ticks
         that fit in a quarter of the lease (renew_held must renew each within the half of its
         lease left once it is due), at least one step and with no upper cap, in whole
-        steps of RENEW_BATCH. The interval between ticks is measured from the last tick that
+        steps of renew_batch. The interval between ticks is measured from the last tick that
         renewed (`renew_tick_at` in the state), within RENEW_MIN_INTERVAL_SECS and a quarter of
         the lease; RENEW_DEFAULT_INTERVAL_SECS before there is one."""
         lease = int(self.config.get("lease_hours") or 24) * 3600
         last = self.state.get("renew_tick_at")
         interval = now - last if type(last) in (int, float) and last < now else RENEW_DEFAULT_INTERVAL_SECS
+        self.renew_interval = max(interval, RENEW_DEFAULT_INTERVAL_SECS)
         interval = min(max(interval, RENEW_MIN_INTERVAL_SECS), lease / 4)
         self.state["renew_tick_at"] = int(now)
         held = sum(1 for claim in self.claims.values()
                    if not claim.get("release") and "lease_lost" not in claim)
         ticks = max(1, int((lease / 4) // interval))
-        steps = max(1, -(-held // (ticks * RENEW_BATCH)))
+        steps = max(1, -(-held // (ticks * self.renew_batch())))
         if steps > RENEW_LONG_TICK_STEPS:
             # Not capped: a lapsed lease costs more than a long tick. Said each tick, so the
             # plan's lease_hours can be raised or its held claims cut.
             log_event({"event": "boinc_batch_renew_quota_large", "schema_version": 1,
                        "plan": self.config["plan"], "held": held, "steps": steps,
                        "interval_secs": int(interval), "lease_hours": lease // 3600})
-        return RENEW_BATCH * steps
+        return self.renew_batch() * steps
 
     @staticmethod
     def renew_retry_at(now):
@@ -4121,12 +4326,26 @@ class QueueFeed:
         step can wait for the hand-off lock longer than RENEW_RETRY_SECS after it."""
         return int(max(now, time.time())) + RENEW_RETRY_SECS
 
+    def renew_lock_wait(self, pages, now):
+        """How long the renewal of `pages` waits for the hand-off lock: RENEW_LOCK_WAIT_SECS while
+        each claim has time left for later tries: a quarter of its lease, and at least this wait,
+        RENEW_RETRY_SECS and two ticks, as far apart as the last two (renew_quota). None, the
+        step's usual wait, when one has less or its lease isn't known. Read by the clock: earlier
+        steps of the tick may have waited long."""
+        now = max(now, time.time())
+        spare = max(int(self.config.get("lease_hours") or 24) * 3600 / 4,
+                    RENEW_LOCK_WAIT_SECS + RENEW_RETRY_SECS
+                    + 2 * getattr(self, "renew_interval", RENEW_DEFAULT_INTERVAL_SECS))
+        ends = [self.claims[page].get("lease_until") for page in pages]
+        near = any(type(until) is not int or until - now < spare for until in ends)
+        return None if near else RENEW_LOCK_WAIT_SECS
+
     def renew_step(self, renew, pages, now):
-        """One renew step of at most RENEW_BATCH claims. A failure marks its claims to wait
-        RENEW_RETRY_SECS and is logged."""
+        """One renew step of at most renew_batch claims. A failure marks its claims to wait
+        RENEW_RETRY_SECS and is logged. True when the hand-off lock stayed held."""
         try:
-            summary = renew([(self.claims[page]["doc_id"], self.claims[page]["message"],
-                              self.claims[page].get("claimed_at")) for page in pages])
+            summary = renew([self.renew_claim(page) for page in pages],
+                            lock_wait_secs=self.renew_lock_wait(pages, now))
         except (RuntimeError, ValueError, OSError) as error:
             retry_at = self.renew_retry_at(now)
             for page in pages:
@@ -4134,7 +4353,7 @@ class QueueFeed:
             self.persist()
             log_event({"event": "boinc_batch_claim_renew_failed", "schema_version": 1,
                        "plan": self.config["plan"], "claims": len(pages), "error": str(error)[:500]})
-            return
+            return isinstance(error, StepLockTimeout)
         by_doc = {self.claims[page]["doc_id"]: page for page in pages}
         renewed, lost = [], []
         for entry in summary.get("renewed") or []:
@@ -4743,6 +4962,25 @@ def gold_onboarding(config, state, transport, persist, now, *, held, room, recou
     return runs, reserved
 
 
+def settled_state(directory):
+    """A plan's state.json with its refill worker's claims, read while the plan may tick (#2791). A
+    tick that saves the claims lets the worker drop them from its file, so a state read before the
+    save and a file read after it would both lack them: both are read again when state.json was
+    replaced meanwhile."""
+    path = directory / "state.json"
+
+    def version():
+        found = path.stat()
+        return found.st_ino, found.st_mtime_ns, found.st_size
+
+    for _ in range(STATE_READS):
+        before = version()
+        state = with_refill_worker(json.loads(path.read_text()))
+        if version() == before:
+            return state
+    raise RuntimeError(f"{path} was replaced during each of {STATE_READS} reads of its claims")
+
+
 def sibling_archived_held(own_dir, dirs):
     """The archived_held entries of other plans' state directories (--check-state-dir): page ->
     every entry ({"job", "message", ...}) any of them holds for it, so no plan's archive is
@@ -4772,7 +5010,7 @@ def sibling_claim_messages(own_dir, dirs):
     for directory in dirs:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        claims = with_refill_worker(json.loads((directory / "state.json").read_text())).get("claims", {})
+        claims = settled_state(directory).get("claims", {})
         require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
                 f"{directory}/state.json has no valid claims")
         for page, claim in claims.items():
@@ -4793,7 +5031,7 @@ def sibling_live_claims(own_dir, dirs):
     for directory in dirs:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        state = with_refill_worker(json.loads((directory / "state.json").read_text()))
+        state = settled_state(directory)
         claims = state.get("claims", {})
         require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
                 f"{directory}/state.json has no valid claims")
@@ -4843,7 +5081,7 @@ def sibling_claim_times(own_dir, dirs, now):
     for directory in dirs:
         directory = Path(directory).resolve()
         require(directory != own, "--check-state-dir names this plan's own state directory")
-        state = with_refill_worker(json.loads((directory / "state.json").read_text()))
+        state = settled_state(directory)
         claims = state.get("claims", {})
         require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
                 f"{directory}/state.json has no valid claims")
@@ -6591,7 +6829,7 @@ def container_spot_summary(config, state, step=None):
 
 # What the controller's workers add to a plan's name for their own locks on the BOINC host (SUFFIXES
 # in crates/usnm-controller/src/config.rs). The host takes names of up to 63 characters.
-WORKER_SCOPES = ("-refill", "-claim", "-collect")
+WORKER_SCOPES = ("-refill", "-claim", "-collect", "-collect-2", "-collect-3", "-collect-4")
 
 
 # What the collect worker does not follow (TICK_ONLY in crates/usnm-controller/src/settings.rs, and
@@ -7299,10 +7537,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # What a time budget left untried is backlog, not part of this failure.
             to_collect = getattr(error, "tried", to_collect)
             mark_collected()
-            if native and attempted is not None:
-                # A collect that stopped at its first failure never tried the jobs after it: the
-                # kept results among them go back on the list, so each still gets its one try.
-                untried = (recollect & {job_id for job_id, _ in to_collect}) - set(attempted)
+            if native:
+                # A collect that stopped at its first failure never tried the jobs after it, and
+                # none is tried whose trust list did not go up (#2738) or whose step never got the
+                # host's lock (both `uncollected`): the kept results among
+                # them go back on the list, so each still gets its one try.
+                pending = recollect & {job_id for job_id, _ in to_collect}
+                untried = pending & set(getattr(error, "uncollected", ()))
+                if attempted is not None:
+                    untried |= pending - set(attempted)
                 if untried:
                     state["native_recollect"] = sorted(untried | set(state.get("native_recollect", ())))
                     persist()
@@ -7605,7 +7848,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # this tick reads every plan's journals, claims and workunits again, so what another plan
     # claimed, exported or submitted since this tick began is counted; without it, it claims,
     # exports, submits and replays nothing this tick.
-    admitted = True
+    admitted = needs_admission = True
     admission_extra = 0
     # The global cap's view for submits and spot replays: this tick's inventory, or the fresh one
     # taken with the admission lock, with the journals read alongside it.
@@ -7613,15 +7856,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     room_other = budgeted_other
     room_inventory = snapshot
     if admission is not None:
-        admitted = acquire_admission(admission, transport)
+        needs_admission = refill_needs_admission(config, refill_worker)
+        admitted = needs_admission and acquire_admission(admission, transport)
         if admitted:
             demand, room_in_flight, room_pending, records, fresh = fresh_room()
-            # Count again under the lock (#2131): plans admitted one after another each see what
-            # the ones before them exported, so none exports past the high mark on a stale count.
-            journal_count = len(records)
-            journal_capped = journal_soft_cap(journal_count, journal_capped)
-            state["journal_soft_cap"] = journal_capped
-            state["journal_count"] = journal_count
             room_inventory = fresh
             room_workunits = room_in_flight
             # The other apps' share as the fresh inventory has it, with the total it goes with.
@@ -7629,11 +7867,20 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             owned = own(records)
             admission_extra = max(0, demand - global_pending)
             replay_reserve = queued_replays(fresh)
-            if refresh_sibling_claims is not None:
-                sibling_claims = refresh_sibling_claims()
             global_free = max(0, global_room(cohort_info, global_pending + admission_extra, room_other)
                               - replay_reserve)
             free = min(cohort_free, global_free)
+        if admitted or not needs_admission:
+            # After the journals, so a settled message of another plan's comes with its claim.
+            if refresh_sibling_claims is not None:
+                sibling_claims = refresh_sibling_claims()
+            # Count again under the lock (#2131): plans admitted one after another each see what
+            # the ones before them exported, so none exports past the high mark on a stale count.
+            # Beside a refill worker, the newest read is the one the collect step may have made.
+            journal_count = len(records)
+            journal_capped = journal_soft_cap(journal_count, journal_capped)
+            state["journal_soft_cap"] = journal_capped
+            state["journal_count"] = journal_count
     # Another plan's submit in flight (above): checked again on the admission lock's fresh
     # inventory and journals when there are, whatever the first read showed, since another
     # plan may have begun submitting since. This plan's own or an unnamed job submitting there is
@@ -7657,8 +7904,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                          sort_keys=True), file=sys.stderr, flush=True)
     allocating = admitted and not deferred
     sync_lock_busy = False
-    if feed and admitted:
-        # Every tick, so the list stays current when this one claims nothing (#1754).
+    if feed and (admitted or not needs_admission):
+        # Every tick, so the list stays current when this one claims nothing (#1754). Beside a
+        # refill worker it goes by the journals and claims this tick began with: only this plan
+        # writes its list, and what settled since goes out with the next tick.
         feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))
         feed.publish_settled()
 
@@ -7759,8 +8008,17 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                         "message": "the inventory has no ocr_app_versions (a server image from "
                                    "before #1687): units submitted without checking their pin"},
                         sort_keys=True), file=sys.stderr, flush=True)
-                problem = pinned_version_problem(snapshot, config["bundle_app_version"])
-                require(problem is None, problem or "")
+                by_pin = {}
+                for unit in units:
+                    by_pin.setdefault(pin_of(config, by_id[unit[0]]), []).append(unit)
+                for pin in by_pin:
+                    problem = pinned_version_problem(snapshot, pin)
+                    require(problem is None, problem or "")
+                if set(by_pin) != {config["bundle_app_version"]}:
+                    # Jobs of an earlier worker go out pinned to its version, not to the present one.
+                    for pin, group in by_pin.items():
+                        transport.submit_batch([job for unit in group for job in unit], group, pin=pin)
+                    return to_submit
             transport.submit_batch(to_submit, units)
         else:
             transport.submit_batch(to_submit)
@@ -7814,8 +8072,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # retry adds its own, a bundle one for all its pages), so the pages a tick exports
             # bound the journals it adds by the room left under the mark, counted under the lock.
             export = export[:min(refill, journal_room())]
-            groups = list(chunks(export, WIDE_STEP_IDS))  # an export step: WIDE_STEP_IDS pages and journals
-            for number, group in enumerate(groups, 1):
+            # A page left `prepared` is exported again as the job it was: with its own worker.
+            by_image = {}
+            for page in export:
+                left = owned.get(page["page"])
+                image = left["job"]["engine"]["image"] if left and left["stage"] == "prepared" else config["image"]
+                by_image.setdefault(image, []).append(page)
+            # An export step: WIDE_STEP_IDS pages and journals of one image.
+            groups = [(image, group) for image, pages in by_image.items() for group in chunks(pages, WIDE_STEP_IDS)]
+            for number, (image, group) in enumerate(groups, 1):
                 pages = {page["page"] for page in group}
                 # Each journal's page, so each execution reads only its own pages' journals. Not
                 # another plan's whole reading of a page on the re-read list (#2122): the plan
@@ -7826,7 +8091,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                                      and (record["plan"], record["job"]["id"]) in read_past)}
                 require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
-                truncated = transport.export(group, journals)
+                truncated = transport.export(group, journals,
+                                             **({"image": image} if image != config["image"] else {}))
                 gone = getattr(transport, "export_gone", None)
                 if gone and feed:
                     feed.settle_export_gone(gone, selected, owned)
@@ -8493,6 +8759,10 @@ def run_main(argv=None):
                         help="how long submit-remote and the gold steps wait for the BOINC host's step lock "
                              f"(0 to {MAX_STEP_LOCK_WAIT_SECS}; default 0: the host's own wait). Sent to "
                              "usnm-boinc-step as --lock-wait-secs, so install a launcher that takes it first")
+    parser.add_argument("--renew-batch", type=int, metavar="CLAIMS",
+                        help=f"held claims one renew step takes ({STEP_IDS} to {MAX_RENEW_BATCH}; default "
+                             f"{RENEW_BATCH}). Above {STEP_IDS} the BOINC host's server image must take as many "
+                             "first, or every renewal fails")
     parser.add_argument("--rest-journals", action="store_true",
                         help="list and fetch journals over the storage REST API with az's token")
     parser.add_argument("--local-lock", action="store_true",
@@ -8601,6 +8871,7 @@ def run_main(argv=None):
         require(args.collect_parallel == 1 or args.batch_collect, "--collect-parallel needs --batch-collect")
         require(args.collect_group_jobs is None or 1 <= args.collect_group_jobs <= MAX_COLLECT_GROUP_JOBS,
                 "invalid --collect-group-jobs")
+        require(args.renew_batch is None or STEP_IDS <= args.renew_batch <= MAX_RENEW_BATCH, "invalid --renew-batch")
         require(args.collect_group_jobs is None or args.batch_collect, "--collect-group-jobs needs --batch-collect")
         require(not args.export_together or (args.batch_export and config.get("source") == "queue"),
                 "--export-together needs --batch-export and a queue plan")
@@ -8718,6 +8989,7 @@ def run_main(argv=None):
                 extra_claim_languages=tuple(args.claim_language),
                 skip_claim_languages=tuple(args.skip_claim_language),
                 step_lock_wait_secs=args.step_lock_wait_secs, local_lock=args.local_lock,
+                renew_batch=args.renew_batch,
                 ssh_reads=args.ssh_reads, plan_scope=args.plan_scope,
                 refill_worker=args.refill_worker is not None,
                 collect_worker=args.collect_worker,

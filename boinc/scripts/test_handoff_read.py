@@ -9,10 +9,10 @@ import hashlib
 import io
 import json
 import shutil
-import pathlib
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -46,6 +46,80 @@ def rewrite(root, job, body):
     partial = path.with_name("record.json.tmp")
     partial.write_text(json.dumps(body))
     os.replace(partial, path)
+
+
+class SinceTests(unittest.TestCase):
+    """read-journals --changed-within. A ctime can't be set, so the tests move the start instead."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.old, self.new = "a" * 64, "b" * 64
+        journal(self.root, self.old)
+        time.sleep(0.05)
+        self.since = (self.path(self.old).stat().st_ctime + time.time()) / 2
+        journal(self.root, self.new)
+
+    def path(self, job):
+        return self.root / "dispatch/jobs" / job / "record.json"
+
+    def names(self, **kwargs):
+        out = json.loads(read.read_journals(self.root, since=self.since, **kwargs))
+        return [name.split("/")[2] for name in out["journals"]]
+
+    def test_an_older_journal_is_left_out_and_never_opened(self):
+        opened = []
+        real = read.read_journal
+        with patch.object(read, "read_journal", lambda root, name: opened.append(name) or real(root, name)):
+            self.assertEqual(self.names(), [self.new])
+        self.assertEqual(len(opened), 1)
+
+    def test_an_old_mtime_does_not_hide_a_new_write(self):
+        os.utime(self.path(self.new), (1, 1))
+        rewrite(self.root, self.old, {"job": {"id": self.old}})
+        os.utime(self.path(self.old), (1, 1))
+        self.assertEqual(self.names(), [self.old, self.new])
+
+    def test_an_older_journal_rewritten_during_the_read_is_in_it(self):
+        real, calls = read.read_journal, []
+
+        def reading(root, name):
+            if not calls:
+                rewrite(self.root, self.old, {"job": {"id": self.old}, "stage": "now"})
+            calls.append(name)
+            return real(root, name)
+
+        with patch.object(read, "read_journal", reading):
+            self.assertEqual(self.names(sleep=lambda _: None), [self.old, self.new])
+
+    def test_the_limit_counts_the_older_ones_too(self):
+        with patch.object(read, "MAX_JOBS", 1), self.assertRaisesRegex(read.ReadError, "limit"):
+            self.names()
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = read.main(["--root", str(self.root), "read-journals", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_command_counts_back_from_the_clock(self):
+        with patch.object(read.time, "time", lambda: self.since + 600):
+            for argv, jobs in ((["--changed-within", "600"], [self.new]), ([], [self.old, self.new])):
+                code, out, err = self.main(*argv)
+                self.assertEqual(code, 0, err)
+                self.assertEqual([name.split("/")[2] for name in json.loads(out)["journals"]], jobs)
+
+    def test_the_command_refuses_a_time_below_a_second(self):
+        for secs in ("0", "-1"):
+            code, out, err = self.main(f"--changed-within={secs}")
+            self.assertEqual((code, out), (1, ""), secs)
+            self.assertIn("at least 1 second", err)
+
+    def test_an_unsafe_job_directory_is_refused(self):
+        (self.root / "dispatch/jobs" / ("c" * 64)).symlink_to(self.root)
+        with self.assertRaisesRegex(read.ReadError, "unsafe job directory"):
+            self.names()
 
 
 class HelperTests(unittest.TestCase):
@@ -284,8 +358,8 @@ class HelperTests(unittest.TestCase):
         journal(self.root, JOB, {"job": {"id": JOB}, "plan": "native-feed-6"})
         real_listing, real_read, listings = read.listing, read.read_journal, []
 
-        def listing(root):
-            names = real_listing(root)
+        def listing(root, since=None):
+            names = real_listing(root, since)
             listings.append(1)
             if len(listings) == 1:
                 journal(self.root, own, {"job": {"id": own}, "plan": "native-feed-6"})
@@ -357,8 +431,8 @@ class HelperTests(unittest.TestCase):
         journal(self.root, gone)
         real, rounds = read.listing, []
 
-        def moving(root):
-            names = real(root)
+        def moving(root, since=None):
+            names = real(root, since)
             rounds.append(1)
             if len(rounds) == 1:
                 journal(self.root, late)
@@ -375,18 +449,24 @@ class HelperTests(unittest.TestCase):
         journal(self.root)
         gone = "d" * 64
         journal(self.root, gone)
-        real, calls = pathlib.Path.iterdir, []
+        real, calls = os.scandir, []
 
+        @contextlib.contextmanager
         def removing(path):
-            entries = list(real(path))
+            with real(path) as found:
+                entries = list(found)
             calls.append(1)
-            if len(calls) == 1 and path.name == "jobs":
+            if len(calls) == 1:
                 # The archive removes an emptied job directory after the listing saw it.
-                shutil.rmtree(self.root / f"dispatch/jobs/{gone}")
-            return iter(entries)
+                real_rmtree(self.root / f"dispatch/jobs/{gone}")
+            yield iter(entries)
+
+        def real_rmtree(path):
+            (path / "record.json").unlink()
+            path.rmdir()
 
         sleeps = []
-        with patch.object(pathlib.Path, "iterdir", removing):
+        with patch.object(read.os, "scandir", removing):
             out = json.loads(read.read_journals(self.root, sleep=sleeps.append))["journals"]
         self.assertEqual(sorted(out), [f"dispatch/jobs/{JOB}/record.json"])
         self.assertEqual(len(sleeps), 0)
@@ -470,11 +550,11 @@ class HelperTests(unittest.TestCase):
             read.read_journals(self.root, sleep=lambda _: self.fail("a cap is not retried"))
         real, rounds = read.listing, []
 
-        def grows(root):
+        def grows(root, since=None):
             rounds.append(1)
             if len(rounds) == 2:
                 journal(self.root, "d" * 64)
-            return real(root)
+            return real(root, since)
 
         # A journal that takes the inventory past the cap while it is read fails the round's
         # check listing at once, never a change to read again.
@@ -502,7 +582,8 @@ class HelperTests(unittest.TestCase):
 
     def test_object_limit_follows_the_journal_cap(self):
         self.assertEqual(read.object_limit(), read.MAX_OBJECT)
-        for journals, parts in ((1, 1), (10000, 1), (10001, 2), (100000, 10), (150000, 15)):
+        step, most = read.MAX_JOBS, read.MAX_JOURNALS_CEILING
+        for journals, parts in ((1, 1), (step, 1), (step + 1, 2), (10 * step, 10), (most, most // step)):
             with patch.object(read, "MAX_JOBS", journals):
                 self.assertEqual(read.object_limit(), read.MAX_OBJECT * parts)
 
@@ -615,6 +696,24 @@ class StepTests(unittest.TestCase):
         for bad in ("0", "x", "1234567", "-1"):
             done = self.step("read-journals", f"MAX_JOURNALS={bad}")
             self.assertNotEqual(done.returncode, 0, bad)
+
+    def test_read_journals_takes_only_those_changed_within_the_time_asked(self):
+        for job in ("a" * 64, "b" * 64):
+            journal(self.state, job)
+        done = self.step("read-journals", "CHANGED_WITHIN=600")
+        self.assertEqual((done.returncode, len(json.loads(done.stdout)["journals"])), (0, 2), done.stderr)
+        for bad in ("0", "x", "-1", "1234567"):
+            self.assertNotEqual(self.step("read-journals", f"CHANGED_WITHIN={bad}").returncode, 0, bad)
+        self.assertNotEqual(self.step("read-object", "OBJECT=x.json", "CHANGED_WITHIN=60").returncode, 0)
+        # The step passes the time on: SinceTests covers what the reader does with it.
+        bin_dir, asked = self.root / "bin", self.root / "asked"
+        bin_dir.mkdir()
+        (bin_dir / "python3").write_text(f'#!/usr/bin/env bash\necho "$*" > {asked}\n')
+        (bin_dir / "python3").chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}):
+            done = self.step("read-journals", "CHANGED_WITHIN=600")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(" read-journals --changed-within 600", asked.read_text())
 
 
 class ControllerTests(unittest.TestCase):

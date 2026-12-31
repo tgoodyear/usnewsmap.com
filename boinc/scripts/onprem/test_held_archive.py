@@ -73,7 +73,9 @@ if "--pre-copy" in args or "--finish" in args:
             Path(os.environ["FAKE_TIMER"]).write_text("inactive\n")  # by an operator, meanwhile
         if os.environ.get("FAKE_PRE_COPY_FAILS"):
             sys.exit(1)
-        print(json.dumps({"event": "boinc_archive_pre_copy", "copied": 5}))
+        print(json.dumps({"event": "boinc_archive_pre_copy", "copied": 5, "pages": 5 * (n > 0),
+                          **json.loads(os.environ.get("FAKE_PRE_COPY_CHECK")
+                                       or '{"outstanding_pages": {"unchanged": true, "error": null}}')}))
         sys.exit(0)
     if os.environ.get("FAKE_FINISH_FAILS"):
         sys.exit(1)
@@ -391,7 +393,7 @@ class HeldArchive(unittest.TestCase):
                          ["dispatch sees: archive lock held, gap file absent"] * 2)
         self.assertEqual([line for line in log if line.startswith("step ")],
                          [f"step -- --env prod --target archive --step bridge --var ARCHIVE_BATCH={n} "
-                          "--var ARCHIVE_SLICE_SECS=60 --wait-mins 1" for n in ("0001", "0002")])
+                          "--var ARCHIVE_SLICE_SECS=90 --wait-mins 1" for n in ("0001", "0002")])
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
         self.assertFalse((self.root / "lock.gap").exists())
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
@@ -424,6 +426,58 @@ class HeldArchive(unittest.TestCase):
         summary = self.summary(done)
         self.assertEqual((summary["batches"], summary["pages"]), (["0001", "0002"], 10))
 
+    def test_the_gold_wait_reaches_every_dispatch_call_and_is_off_by_default(self):
+        for extra, wanted in (((), "--include-held --min-age-hours 1"),
+                              (("--gold-wait-hours", "00"), "--include-held --min-age-hours 1"),
+                              (("--gold-wait-hours", "72"),
+                               "--include-held --gold-wait-hours 72 --gold-wait-pages 20000 "
+                               "--gold-wait-journals-under 0 --min-age-hours 1"),
+                              (("--gold-wait-hours", "72", "--gold-wait-pages", "50",
+                                "--gold-wait-journals-under", "270000"),
+                               "--include-held --gold-wait-hours 72 --gold-wait-pages 50 "
+                               "--gold-wait-journals-under 270000 --min-age-hours 1")):
+            with self.subTest(extra=extra):
+                (self.root / "left").write_text("5")
+                (self.root / "log").write_text("")
+                done = self.run_archive("--skip-if-idle", "--max-batches", "1", *extra)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                calls = [line for line in self.log() if line.startswith("tool dispatch") and "--finish" not in line]
+                self.assertTrue([line for line in calls if "--apply" in line])
+                self.assertTrue([line for line in calls if "--apply" not in line])
+                for line in calls:
+                    self.assertIn(wanted, line)
+        for bad in (("--gold-wait-hours", "soon"), ("--gold-wait-journals-under", "-1")):
+            self.assertNotEqual(self.run_archive(*bad).returncode, 0)
+
+    def test_a_run_with_only_pages_that_wait_for_gold_pauses_nothing(self):
+        args = ("--alongside", "--short-pause", "--max-batches", "2")
+        gold = (*args, "--gold-wait-hours", "72")
+        waiting = json.dumps({"pages": {"eligible": 0, "skipped": {"held_for_a_gold_report": 9}}})
+        (self.root / "left").write_text("0")
+        done = self.run_archive(*gold, FAKE_DRY_PAGES=waiting)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy"])
+        summary = self.summary(done)
+        self.assertEqual((summary["batches"], summary["eligible_left"], summary["held_for_a_gold_report"]), ([], 0, 9))
+        # Without the wait, after a pre-copy that failed, and when its plan did not find the journals
+        # and the state in agreement (or doesn't say), the dispatch looks for itself.
+        checks = ({"outstanding_pages": {"unchanged": False, "error": "claim is not in the ledger"}},
+                  {"outstanding_pages": {"unchanged": False, "error": None}},
+                  {"outstanding_pages": {"unchanged": True, "error": "claim is not in the ledger"}},
+                  {"outstanding_pages": {"unchanged": True}}, {"outstanding_pages": None})
+        for extra, env in ((args, {}), (gold, {"FAKE_PRE_COPY_FAILS": "1"}),
+                           *((gold, {"FAKE_PRE_COPY_CHECK": json.dumps(check)}) for check in checks)):
+            (self.root / "log").write_text("")
+            done = self.run_archive(*extra, **env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume"])
+        # The same after a batch.
+        (self.root / "left").write_text("1")
+        (self.root / "log").write_text("")
+        done = self.run_archive(*gold)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.short_order(), ["pre-copy", "pause", "apply", "resume", "finish", "bridge", "pre-copy"])
+
     def test_include_failed_reaches_every_dispatch_call_and_is_off_by_default(self):
         args = ("--skip-if-idle", "--max-batches", "1", "--pages", "7")
         for extra, wanted in (((), None), (("--include-failed",), "168"),
@@ -442,6 +496,19 @@ class HeldArchive(unittest.TestCase):
                         self.assertNotIn("failed", line)
                     else:
                         self.assertIn(f"--include-failed --failed-min-age-hours {wanted}", line)
+
+    def test_include_penn_state_reaches_every_dispatch_call_and_is_off_by_default(self):
+        for extra in ((), ("--include-penn-state",)):
+            with self.subTest(extra=extra):
+                (self.root / "left").write_text("5")
+                (self.root / "log").write_text("")
+                done = self.run_archive("--skip-if-idle", "--max-batches", "1", "--pages", "7", *extra)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                calls = [line for line in self.log() if line.startswith("tool dispatch") and "--finish" not in line]
+                self.assertTrue([line for line in calls if "--apply" in line])
+                self.assertTrue([line for line in calls if "--apply" not in line])
+                for line in calls:
+                    self.assertEqual("--include-held --include-penn-state " in line, bool(extra), line)
 
     def test_include_failed_is_refused_beside_a_running_controller_or_with_a_bad_age(self):
         (self.root / "log").write_text("")
@@ -907,6 +974,35 @@ class HeldArchive(unittest.TestCase):
                 done = self.run_archive(*args)
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(message, done.stderr)
+
+    def test_a_batch_above_5000_pages_needs_alongside_and_a_long_wait(self):
+        for args in (("--pages", "5001", "--wait-mins", "170"), ("--alongside", "--pages", "5001", "--wait-mins", "119")):
+            with self.subTest(args):
+                done = self.run_archive(*args)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("--pages above 5000 needs --alongside and --wait-mins 120", done.stderr)
+                self.assertFalse((self.root / "log").exists())
+        done = self.run_archive("--alongside", "--pages", "20000", "--wait-mins", "120")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_an_unfinished_batch_above_5000_pages_needs_the_same_options(self):
+        batch = self.root / "archive/batches/0001"
+        (batch / "receipts").mkdir(parents=True)
+        for dispatched in (False, True):
+            if dispatched:
+                (batch / "receipts/dispatch.json").write_text("{}")
+            for pages, args, refused in ((5001, (), True), (5001, ("--alongside", "--wait-mins", "119"), True),
+                                         (5001, ("--alongside", "--wait-mins", "120"), False), (5000, (), False)):
+                with self.subTest(dispatched=dispatched, pages=pages, args=args):
+                    (batch / "manifest.json").write_text(
+                        json.dumps({"pages": [{"page": str(number)} for number in range(pages)]}))
+                    (self.root / "log").write_text("")
+                    done = self.run_archive("--max-batches", "1", *args)
+                    refusal = "batch 0001 has 5001 pages and is not finished: it needs --alongside and --wait-mins 120"
+                    self.assertEqual(refusal in done.stderr, refused, done.stderr)
+                    if refused:
+                        self.assertNotEqual(done.returncode, 0)
+                        self.assertEqual(self.order(), [])
 
     def test_alongside_records_its_pause_and_not_its_bridge_step(self):
         old = Path(f"{self.root / 'lock'}.pauses.d") / ("f" * 32)

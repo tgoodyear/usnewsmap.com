@@ -81,14 +81,14 @@ Every unit of computation requested from our volunteer BOINC population must sat
    - Confirmed in BOINC client source (`client/app_control.cpp`) that native (non-wrapped) BOINC executables that exit `0` without writing `boinc_finish_called` in the slot directory are treated as unexpected exits and restarted up to ~110 times before failing with `EXIT_CHILD_FAILED (195)`. Both `usnm_quality` and `usnm_qwen` explicitly write `boinc_finish_called` before exiting `0`.
 
 ### 2.2 Infrastructure & Scheduler Remediations on `boinc.usnewsmap.com`
-During live onboarding of our Proxmox VE containers (`CT 100` and `CT 101` on `pve-big.tjg.fyi`) and macOS Apple Silicon host (`arm64-apple-darwin`), we diagnosed and fixed six production blockers:
+During live onboarding of our Proxmox VE containers (client containers A and B on the storage host) and macOS Apple Silicon host (`arm64-apple-darwin`), we diagnosed and fixed six production blockers:
 
 | # | Blocker Encountered | Root Cause | Resolution Applied |
 |---|---|---|---|
 | 1 | `provision.sh` parallel SSH race condition | Concurrent runs rotated `boinc-secrets` (`SIGNING_KEY_PEM`) and overwrote `publish_manifest.json` mid-flight | Added remote `flock` lock (`/var/tmp/usnm-boinc-provision.lock`) and local mkdir lock in `boinc/provision.sh` |
 | 2 | `Project requested delay of 86400 seconds` on clients | `<next_rpc_delay>86400</next_rpc_delay>` was set globally in `config.xml`, forcing a 24-hour client backoff after any RPC | Removed `<next_rpc_delay>` from `boinc/images/server/setup-project.sh` and live `/project/config.xml` |
-| 3 | `CT 101` reporting `p_ncpus=2` on an 8-core PVE host | Unprivileged LXC cgroup v2 `cpuset` defaulted to 2 cores (`4` cores required by `docker_mt` plan classes) | Upgraded `CT 100` and `CT 101` to `8 GiB` RAM, `128 GiB` rootfs, `6` LXC cores, and `<ncpus>5</ncpus>` in `cc_config.xml` |
-| 4 | `CT 101` `usnm_qwen` failing immediately with `unit_error` | Rootless Podman storage inside `CT 101` lacked the `usnm-boinc-qwen:1.0` image (`7.62 GB`) | Loaded `usnm-boinc-qwen:1.0` (`sha256:669e80ec...`) into `boinc`'s rootless Podman store on `CT 101` |
+| 3 | Container B reporting `p_ncpus=2` on an 8-core PVE host | Unprivileged LXC cgroup v2 `cpuset` defaulted to 2 cores (`4` cores required by `docker_mt` plan classes) | Upgraded container A and container B to `8 GiB` RAM, `128 GiB` rootfs, `6` LXC cores, and `<ncpus>5</ncpus>` in `cc_config.xml` |
+| 4 | Container B `usnm_qwen` failing immediately with `unit_error` | Rootless Podman storage inside container B lacked the `usnm-boinc-qwen:1.0` image (`7.62 GB`) | Loaded `usnm-boinc-qwen:1.0` (`sha256:669e80ec...`) into `boinc`'s rootless Podman store on container B |
 | 5 | `usnm_quality` tasks starved behind `usnm_qwen` in scheduler | BOINC's `feeder` ran without `--allapps` and with default 100-slot shared memory cache, allowing `usnm_qwen` tasks to monopolize all 100 slots | Deployed `feeder -d 2 --allapps` and `<shmem_work_items>1000</shmem_work_items>` in `setup-project.sh` and live `/project/config.xml` ([PR #580](https://github.com/tgoodyear/usnewsmap.com/pull/580), [PR #646](https://github.com/tgoodyear/usnewsmap.com/pull/646)) |
 | 6 | `quality-collect` showing `with_readings: 0` for `v1-wave2` | `qwen-submit --target container` tags workunits with `batch=12`, so `sample_assimilator` writes canonical results to `/project/usnmocr/results/12` instead of `results/0` | Passed `QWEN_SPOOL=/project/usnmocr/results/12` to `quality-collect`, joining the validated `v1-wave2` Qwen readings into `crops.parquet` |
 
@@ -105,7 +105,7 @@ Preserved raw outputs:
 | Application | Execution Targets Verified | Total Results | Validated (`ok`) | Client Errors | Canonical Workunits | Quorum Agreement | Elapsed p50 (s) | Elapsed p90 (s) | CPU p50 (s) | Peak RSS p90 (MB) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `usnm_quality` | `arm64-apple-darwin` (native), `x86_64-pc-linux-gnu` (native), `x86_64-pc-linux-gnu__docker` (container) | 217 | **125** | **0** | **61** | **100.0%** (61/61 pairs) | **11.4** (0.70s internal) | **13.7** (2.50s internal) | **1.1** | `< 256` |
-| `usnm_qwen` | `x86_64-pc-linux-gnu__docker_mt_2b` (container CPU), `arm64-apple-darwin__apple_gpu_8b` (published) | 108 | **28** | 19 (pre-image load on CT 101; 0 after fix) | **4** (5th at quorum) | **100.0%** (Dice `0.865–0.909` vs floor `0.500`) | **665.2** (12 crops, CPU) | **964.2** (12 crops, CPU) | **2962.0** | **2,539** |
+| `usnm_qwen` | `x86_64-pc-linux-gnu__docker_mt_2b` (container CPU), `arm64-apple-darwin__apple_gpu_8b` (published) | 108 | **28** | 19 (pre-image load on container B; 0 after fix) | **4** (5th at quorum) | **100.0%** (Dice `0.865–0.909` vs floor `0.500`) | **665.2** (12 crops, CPU) | **964.2** (12 crops, CPU) | **2962.0** | **2,539** |
 
 ### 3.2 Collected `usnm_quality` Campaigns (`v1-pilot-3r`, `v1-pilot-mac`, `v1-wave1`, `v1-wave2`, `v1-wave3`)
 Preserved campaign Parquet, CSV, and summary files are in [`data/campaigns/`](data/campaigns/).
@@ -141,7 +141,7 @@ Across all 43 unique pages in `v1-pilot-3r`, `v1-wave1`, and `v1-wave3` (mean di
   - `abs(skew_deg)`: Mean **`0.112°`**, max **`1.000°`**, mean `line_height_px`: **`43.1 px`**, mean `columns`: **`6.1`**.
 
 #### Joined `usnm_qwen` Crop Analysis in `v1-wave2` (`crops.parquet`)
-In [`data/campaigns/v1-wave2/crops.csv`](https://github.com/tgoodyear/usnewsmap.com/releases/download/data-report-data-20261023-48fbb2a/report-data.tar.gz), two pages completed full two-host BOINC quorum (`qwen3-vl-2b-q8` on `CT 100` and `CT 101`) and were joined by `quality-collect`:
+In [`data/campaigns/v1-wave2/crops.csv`](https://github.com/tgoodyear/usnewsmap.com/releases/download/data-report-data-20261023-48fbb2a/report-data.tar.gz), two pages completed full two-host BOINC quorum (`qwen3-vl-2b-q8` on container A and container B) and were joined by `quality-collect`:
 1. **`sn82014761_1866-08-04_ed-1_seq-4`** (an 1866 post-Civil War page with 2 existing readers: `loc` and `ours-tesseract`):
    - Without `usnm_qwen`, this page had only 2 readers (`loc` and `ours-tesseract`), so its page-level 3-cornered hat was **undetermined** (`NULL`).
    - With `usnm_qwen` (`vlm`), all 12 crops had **3 independent readers** (`loc`, `ours-tesseract`, `vlm`), yielding a determined crop-level 3-cornered hat:
@@ -277,7 +277,7 @@ Artifacts preserved in [`data/campaigns/v1-wave4/`](data/campaigns/v1-wave4) (`p
 | **Three-Cornered Hat Determined (`hat_determined`)** | `5.4%` (`2/37` unique pages) | **100.0% (`50/50` pages)** | `59.3%` (`54/91` pages) |
 | **Internal Compute Time (`total_ms` median / mean)** | `657 ms` / `877 ms` | **`1,717 ms` / `3,431 ms`** (`native`: `1,055 ms` med / `1,892 ms` mean; `docker`: `1,979 ms` med / `4,224 ms` mean) | `1,055 ms` med |
 
-**Operational Lesson on Multi-App Host Scheduling:** During `v1-wave4`, `90/100` replica tasks (`50` on macOS `arm64-apple-darwin` + `40` on Linux `CT 101`) drained in `11.5 minutes`. The remaining `10` replica tasks had been prefetched at `14:06:05Z` by `CT 100` behind its active 2-hour `usnm_qwen` task (`<max_concurrent>1</max_concurrent>`) and completed in **`28 seconds`** once `usnm_qwen` yielded a slot. On volunteer hosts attached to both apps, `app_config.xml` should cap `usnm_qwen` (`mt`) at `N - 1` CPUs or keep `project_max_concurrent` above `usnm_qwen`'s `max_concurrent` so sub-second `usnm_quality` tasks never head-of-line block behind multi-minute VLM tasks.
+**Operational Lesson on Multi-App Host Scheduling:** During `v1-wave4`, `90/100` replica tasks (`50` on macOS `arm64-apple-darwin` + `40` on Linux container B) drained in `11.5 minutes`. The remaining `10` replica tasks had been prefetched at `14:06:05Z` by container A behind its active 2-hour `usnm_qwen` task (`<max_concurrent>1</max_concurrent>`) and completed in **`28 seconds`** once `usnm_qwen` yielded a slot. On volunteer hosts attached to both apps, `app_config.xml` should cap `usnm_qwen` (`mt`) at `N - 1` CPUs or keep `project_max_concurrent` above `usnm_qwen`'s `max_concurrent` so sub-second `usnm_quality` tasks never head-of-line block behind multi-minute VLM tasks.
 
 ### 6.2 Multi-Reader & Multi-Language OCR Findings (`v1-wave4`, 50 Pages / 259 Reader Evaluations)
 
@@ -365,11 +365,11 @@ All 4 active volunteer nodes attached to `boinc.usnewsmap.com` picked up and exe
 
 | Host / Node | Platform / Plan Class | CPU / RAM Allocation | Observed `v1-wave5` Throughput |
 |---|---|---|---|
-| **`pve-big.tjg.fyi` `CT 100` (`boinc-test`)** | `x86_64-pc-linux-gnu (docker)` | 12 vCPUs / 8 GiB RAM (`10` `usnm_quality` + `1` `usnm_qwen` via `app_config.xml`) | `~2.0 tasks/sec` (`~120 tasks/min`) |
-| **`pve-big.tjg.fyi` `CT 101` (`boinc-volunteer-2`)** | `x86_64-pc-linux-gnu (docker)` | 12 vCPUs / 8 GiB RAM (`10` `usnm_quality` + `1` `usnm_qwen` via `app_config.xml`) | `~2.0 tasks/sec` (`~120 tasks/min`) |
-| **`pve-laptop.tjg.fyi` `CT 110` (`boinc-laptop`)** | `x86_64-pc-linux-gnu (docker)` | 6 vCPUs / 10 GiB RAM | Continuous 4–6 concurrent `usnm_quality` tasks |
+| **Client container A** | `x86_64-pc-linux-gnu (docker)` | 12 vCPUs / 8 GiB RAM (`10` `usnm_quality` + `1` `usnm_qwen` via `app_config.xml`) | `~2.0 tasks/sec` (`~120 tasks/min`) |
+| **Client container B** | `x86_64-pc-linux-gnu (docker)` | 12 vCPUs / 8 GiB RAM (`10` `usnm_quality` + `1` `usnm_qwen` via `app_config.xml`) | `~2.0 tasks/sec` (`~120 tasks/min`) |
+| **Laptop client container** | `x86_64-pc-linux-gnu (docker)` | 6 vCPUs / 10 GiB RAM | Continuous 4–6 concurrent `usnm_quality` tasks |
 | **`usnm-ocr-node4-arcs-prod` (`Host 8`)** | `x86_64-pc-linux-gnu (docker)` | 4 vCPUs / 16 GiB RAM | Continuous `usnm_quality` & `usnm_gold` execution |
-| **`macOS` (`Apple-Computer.tjg.fyi`)** | `arm64-apple-darwin (native)` | Apple M1 8-core / 8 GiB RAM | **`~0.9–1.1s/page`** native execution |
+| **`macOS`** | `arm64-apple-darwin (native)` | Apple M1 8-core / 8 GiB RAM | **`~0.9–1.1s/page`** native execution |
 
 All 5 online hosts (`Host 1`, `Host 2`, `Host 6`, `Host 8`, `Host 9`) actively pulled and returned validated `v1-wave5` results (`~6,400+` of `10,000` replica tasks completed and `~3,100+` workunits assimilated into `/project/usnmocr/results/0` as of `18:05 UTC`, with `0` `v1-wave5` task errors).
 
@@ -390,8 +390,8 @@ Executing a 5,000-workunit campaign surfaced seven operational lessons that have
    - *Finding:* Fast tasks caused hosts to hit `daily_result_quota = 200` (`max_jobs_per_day` in `host_app_version`) within minutes and wait `31` seconds (`min_sendwork_interval = 30`) with only `4` tasks/CPU (`max_wus_in_progress = 4`).
    - *Fix:* Updated `boinc/project/config.xml.template` to `min_sendwork_interval = 2`, `max_wus_in_progress = 32`, `daily_result_quota = 50000`, and `max_wus_to_send = 64`.
 5. **Multi-Host Account Contention Under `feeder --allapps` (`125` Slots/App):**
-   - *Finding:* `feeder -d 2 --allapps` divides `<shmem_work_items>1000</shmem_work_items>` across all 8 registered apps (`125` shared-memory slots per app). When multiple volunteer hosts (`Host 1` macOS, `Host 8` `usnm-ocr-node4`, `Host 9` `boinc-laptop`) shared the same BOINC user ID (`USER#2`) while `<one_result_per_user_per_wu/>` was active, all 125 `usnm_quality` shared-memory slots filled with `_1` replicas whose `_0` replica had been completed by another `USER#2` host, stalling all `USER#2` hosts until another user (`USER#3` or `USER#5`) drained those slots.
-   - *Fix:* Ensure each multi-node fleet host uses a distinct BOINC account (as `pve-onboard.sh --account-name <host>` does for `CT 100` and `CT 101`) or rely on BOINC's per-host workunit exclusion (`hostid_0 != hostid_1`) when multiple trusted hosts run under one operator account.
+   - *Finding:* `feeder -d 2 --allapps` divides `<shmem_work_items>1000</shmem_work_items>` across all 8 registered apps (`125` shared-memory slots per app). When multiple volunteer hosts (`Host 1` macOS, `Host 8` `usnm-ocr-node4`, `Host 9` laptop client container) shared the same BOINC user ID (`USER#2`) while `<one_result_per_user_per_wu/>` was active, all 125 `usnm_quality` shared-memory slots filled with `_1` replicas whose `_0` replica had been completed by another `USER#2` host, stalling all `USER#2` hosts until another user (`USER#3` or `USER#5`) drained those slots.
+   - *Fix:* Ensure each multi-node fleet host uses a distinct BOINC account (as `pve-onboard.sh --account-name <host>` does for container A and container B) or rely on BOINC's per-host workunit exclusion (`hostid_0 != hostid_1`) when multiple trusted hosts run under one operator account.
 6. **BOINC `server_status.php` 1-Hour Cache TTL (`STATUS_PAGE_TTL = 3600`):**
    - *Finding:* Stock BOINC caches `html/cache/f2/server_status.php_job_status` for `3600` seconds (`STATUS_PAGE_TTL`), causing `server_status.php` (and `?xml=1`) to display stale counts for up to an hour after submission.
    - *Fix:* `entrypoint.sh` now sets `STATUS_PAGE_TTL` to `60` seconds in `html/project/cache_parameters.inc`, `bridge-job.sh` purges `html/cache/f2/server_status.php_job_status` immediately after `quality-submit` and `qwen-submit`, and operators can query `https://boinc.usnewsmap.com/server_status.php?counts=1` at any time for uncached real-time DB counts.

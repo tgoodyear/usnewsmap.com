@@ -170,6 +170,7 @@ impl Fixture {
             line_words: false,
             column_cut: false,
             reread_pages: None,
+            no_page_copy: false,
         };
         Self {
             tmp,
@@ -1711,6 +1712,75 @@ async fn an_export_of_500_pages_from_one_batch_reserves_them_all() {
 }
 
 #[tokio::test]
+async fn an_export_without_page_copies_builds_the_same_jobs_and_still_checks_each_scan() {
+    // More pages than are read side by side, each with its own scan.
+    let fx = Fixture::new("eng").await;
+    fx.cohort(20, 0);
+    let options = ExportOptions {
+        no_page_copy: true,
+        ..fx.options.clone()
+    };
+    let export = |options: ExportOptions| {
+        let fx = &fx;
+        async move {
+            usnm_boinc::export(
+                &options,
+                &fx.state,
+                fx.stores.curated.as_ref(),
+                fx.stores.reference.as_ref(),
+            )
+            .await
+        }
+    };
+    let rows = prefetch::decode(bytes::Bytes::from(
+        std::fs::read(&fx.options.manifest).unwrap(),
+    ))
+    .unwrap();
+    let scan_of =
+        |row: &ManifestRow| scan_path(&fx.options.scans, row, ImageSize::Full, ScanFormat::Jpeg);
+    for row in &rows {
+        let path = scan_of(row);
+        let mut scan = std::fs::read(&path).unwrap();
+        scan.push(u8::try_from(row.seq).unwrap());
+        let mut side: Sidecar =
+            serde_json::from_slice(&std::fs::read(sidecar_path(&path)).unwrap()).unwrap();
+        side.sha256 = boinc::sha256(&scan);
+        side.bytes = scan.len() as u64;
+        side.md5 = None;
+        std::fs::write(&path, scan).unwrap();
+        std::fs::write(sidecar_path(&path), serde_json::to_vec(&side).unwrap()).unwrap();
+    }
+    // One changed scan, past the first group read together, stops the export.
+    let path = scan_of(rows.last().unwrap());
+    let scan = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"changed cached bytes").unwrap();
+    let refused = export(options.clone()).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("does not match"),
+        "{refused:#}"
+    );
+    std::fs::write(&path, scan).unwrap();
+
+    let ids = export(options.clone()).await.unwrap();
+    assert_eq!(ids.len(), 20);
+    for id in &ids {
+        let record = usnm_boinc::load(&options.root, id).unwrap();
+        assert_eq!(record.stage, Stage::Reserved);
+        assert_eq!(&record.job.identity().unwrap(), id);
+        // Each job has its own page's scan, whichever thread read it.
+        let row = rows
+            .iter()
+            .find(|row| row.key().unwrap().to_string() == record.job.message.page)
+            .unwrap();
+        let bytes = std::fs::read(scan_of(row)).unwrap();
+        assert_eq!(record.job.scan.sha256, boinc::sha256(&bytes));
+        let dir = options.root.join("jobs").join(id);
+        assert!(dir.join("request.json").exists());
+        assert!(!dir.join("page").exists());
+    }
+}
+
+#[tokio::test]
 async fn cohort_filters_unrelated_pages_and_reads_snapshot_and_ledger_once() {
     let fx = Fixture::new("eng").await;
     fx.cohort(3, 1000);
@@ -2382,7 +2452,20 @@ async fn untrusted_host_is_held_back_until_it_passes_gold() {
         usnm_boinc::trust::Collected::Held(reason) => reason,
         other => panic!("{other:?}"),
     };
-    assert!(reason.contains("host 42 has no gold report"));
+    // The collect worker reads this text (`waits` in crates/usnm-controller/src/trusted.rs).
+    let image = &usnm_boinc::load(&fx.options.root, &id)
+        .unwrap()
+        .job
+        .engine
+        .image;
+    let rest = reason.strip_prefix(&format!(
+        "host 42 has no gold report for {image} with CER <= "
+    ));
+    let (cer, scope) = rest.unwrap().split_once(" in scope ").unwrap();
+    assert!(
+        cer.parse::<f64>().is_ok() && scope.split('/').count() == 2,
+        "{reason}"
+    );
     let q = quarantine_dir(&fx.options.root, &id);
     assert!(q.join("reason.json").exists() && q.join("result.json").exists());
     let kept = usnm_boinc::load(&fx.options.root, &id).unwrap();
@@ -3228,6 +3311,19 @@ async fn remote_handoff_round_trip_through_the_container() {
     assert_eq!(sent.unwrap(), handoff::Spooled::Files(3));
     let there = container.get("gold/trust.json").await.unwrap().unwrap();
     assert_eq!(serde_json::from_slice::<Trust>(&there).unwrap(), held);
+    // A hold recorded after the job's files went up is in the list sent after them (#2738).
+    let mut later = held.clone();
+    later
+        .hosts
+        .get_mut(&record.job.engine.image)
+        .unwrap()
+        .insert(44);
+    usnm_boinc::atomic(&trust_path, &serde_json::to_vec_pretty(&later).unwrap()).unwrap();
+    handoff::put_trust(container.as_ref(), Some(&trust_path))
+        .await
+        .unwrap();
+    let there = container.get("gold/trust.json").await.unwrap().unwrap();
+    assert_eq!(serde_json::from_slice::<Trust>(&there).unwrap(), later);
     // Uploads leave nothing beside the list, which may be mounted read-only.
     assert_eq!(
         std::fs::read_dir(trust_path.parent().unwrap())
@@ -6909,6 +7005,129 @@ mod queue_feed {
         assert_eq!(handoff_claim(&f).await.ended.as_deref(), Some("released"));
     }
 
+    /// A queue whose `extend` of message "0" ends only once every other one has, and that of
+    /// message "5" fails.
+    #[derive(Debug, Default)]
+    struct SlowFirstQueue {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        ended: std::sync::Mutex<Vec<String>>,
+        others: usize,
+        rest_ended: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl usnm_store::queue::Queue for SlowFirstQueue {
+        async fn receive(
+            &self,
+            _: &str,
+            _: Duration,
+        ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
+            anyhow::bail!("only extends")
+        }
+        async fn delete(&self, _: &usnm_store::queue::Received) -> anyhow::Result<()> {
+            anyhow::bail!("only extends")
+        }
+        async fn send(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("only extends")
+        }
+        async fn approximate_count(&self, _: &str) -> anyhow::Result<u64> {
+            anyhow::bail!("only extends")
+        }
+        async fn extend(
+            &self,
+            msg: &usnm_store::queue::Received,
+            _: Duration,
+        ) -> anyhow::Result<usnm_store::queue::Received> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.now.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            if msg.id == "0" {
+                self.rest_ended.notified().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            self.now.fetch_sub(1, SeqCst);
+            let ended = {
+                let mut ended = self.ended.lock().unwrap();
+                ended.push(msg.id.clone());
+                ended.len()
+            };
+            if ended == self.others {
+                self.rest_ended.notify_one();
+            }
+            anyhow::ensure!(msg.id != "5", "connection reset");
+            let mut held = msg.clone();
+            held.pop_receipt = format!("renewed-{}", msg.id);
+            Ok(held)
+        }
+    }
+
+    /// Renewals of different pages run eight at a time. A slow one doesn't keep the later ones
+    /// from starting, a failed one doesn't stop them, and the report keeps the order asked.
+    #[tokio::test]
+    async fn claim_renew_runs_a_few_at_a_time_and_reports_in_order() {
+        let f = fed(true).await;
+        let report = pull(&f, &f.fx.tmp.path().join("many"), Duration::from_secs(60)).await;
+        let first = report.claims[0].clone();
+        let sha = usnm_ocr_contract::boinc::sha256(first.text.as_bytes());
+        let docs: Vec<String> = (0..20)
+            .map(|n| format!("sn00000001_1900-01-01_ed-1_seq-{}", n + 1))
+            .collect();
+        let load = async |doc: &str| {
+            let bytes = f.handoff.get(&claim::path(doc)).await.unwrap().unwrap();
+            claim::Claim::load(&bytes).unwrap()
+        };
+        for (n, doc) in docs.iter().enumerate() {
+            let mut one = first.clone();
+            one.message_id = n.to_string();
+            one.pop_receipt = format!("old-{n}");
+            f.handoff
+                .put(
+                    &claim::path(doc),
+                    serde_json::to_vec(&one).unwrap(),
+                    "application/json",
+                )
+                .await
+                .unwrap();
+        }
+        let queue = SlowFirstQueue {
+            others: docs.len() - 1,
+            ..Default::default()
+        };
+        let asked: Vec<_> = docs
+            .iter()
+            .map(|doc| (doc.as_str(), sha.as_str(), None))
+            .collect();
+        let renewed = tokio::time::timeout(
+            Duration::from_secs(20),
+            claim::renew_all(
+                f.handoff.as_ref(),
+                &queue,
+                &asked,
+                Duration::from_secs(3600),
+            ),
+        )
+        .await
+        .expect("the slow first renewal kept the others from starting");
+        assert_eq!(queue.ended.lock().unwrap().last().unwrap(), "0");
+        let most = queue.most.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((2..=8).contains(&most), "{most} at once");
+        let names = |of: &[serde_json::Value]| -> Vec<String> {
+            of.iter()
+                .map(|r| r["doc_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut kept = docs.clone();
+        let failed = kept.remove(5);
+        assert_eq!(names(&renewed.renewed), kept);
+        assert_eq!(names(&renewed.failed), [failed]);
+        assert!(renewed.lost.is_empty());
+        for (n, doc) in docs.iter().enumerate() {
+            let receipt = if n == 5 { "old" } else { "renewed" };
+            assert_eq!(load(doc).await.pop_receipt, format!("{receipt}-{n}"));
+        }
+    }
+
     /// #2146: a plan that holds a claim past its lease renews it, so the message stays hidden
     /// and no other plan claims the page; a claim no longer held is reported and left alone.
     #[tokio::test]
@@ -6960,6 +7179,16 @@ mod queue_feed {
         )
         .await;
         assert_eq!(again.renewed.len(), 1);
+        // The same claim twice in one run: the second takes the first's receipt, not the old one.
+        let named = (DOC, sha.as_str(), Some(first.claimed_at.as_str()));
+        let twice = claim::renew_all(
+            f.handoff.as_ref(),
+            q,
+            &[named, named],
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert_eq!((twice.renewed.len(), twice.lost.len()), (2, 0));
         let saved = handoff_claim(&f).await;
 
         // Another claim of the page, another message, no claim at all: each left as it is.
@@ -7587,6 +7816,12 @@ async fn a_penn_state_page_is_only_a_pinned_whole_page_job() {
     fx.options.column_cut = true;
     let err = fx.try_export().await.unwrap_err();
     assert!(err.to_string().contains("whole pages"), "{err:#}");
+    // Its jobs name no kept scan to read instead of the copy.
+    let mut fx = Fixture::new("eng").await;
+    fx.psu();
+    fx.options.no_page_copy = true;
+    let err = fx.try_export().await.unwrap_err();
+    assert!(err.to_string().contains("page copies"), "{err:#}");
     // A LoC batch still needs its title published.
     let mut fx = Fixture::new("eng").await;
     fx.psu();

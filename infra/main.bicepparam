@@ -124,6 +124,7 @@ param ocrSeed = {
   USNM_OCR_SEED_FROZEN: readEnvironmentVariable('USNM_OCR_SEED_FROZEN', '')
   USNM_OCR_BULK_WINDOW: readEnvironmentVariable('USNM_OCR_BULK_WINDOW', '')
   USNM_OCR_BULK_REFILL_BELOW: readEnvironmentVariable('USNM_OCR_BULK_REFILL_BELOW', '')
+  USNM_OCR_BULK_VISIBLE_TARGET: readEnvironmentVariable('USNM_OCR_BULK_VISIBLE_TARGET', '')
 }
 param jaOcrJob = bool(readEnvironmentVariable('USNM_JA_OCR_JOB', 'false'))
 param jaOcrReplicas = int(readEnvironmentVariable('USNM_JA_OCR_REPLICAS', '2'))

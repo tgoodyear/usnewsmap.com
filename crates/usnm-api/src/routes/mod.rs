@@ -49,7 +49,7 @@ use std::time::Duration;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures::FutureExt;
+use futures::{FutureExt, TryFutureExt};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -57,7 +57,7 @@ use tokio::time::Instant;
 use usnm_store::ObjectStore;
 
 use crate::error::ApiError;
-use crate::flights::{Entry, Interest, Landing, SearchSlot, Spot};
+use crate::flights::{Entry, Interest, Landing, Made, SearchSlot, Spot};
 use crate::telemetry::ServedVersion;
 use crate::version::{self, Pinning};
 use crate::{AppState, Snapshot};
@@ -106,12 +106,15 @@ impl Ctx {
 /// Cherokee type (ᎾᏍᎩ finds ᏩᏍᎩ), so the same request returns other pages
 /// (#1620).
 /// 10: hits say which pages have a stored layout (`links.layout`, #2026).
+/// 11: which texts a hit's words come from (`matched_in`) follows the scored
+/// match when hits are sorted by relevance, so a search for words near each
+/// other can name fewer texts than before (#2400).
 /// Also bump it when `usnm_core::query_language`'s rule or word lists change:
 /// they decide a search's baselines from its canonical request, so a body
 /// cached under the old rule would be wrong under the new one. The same goes
 /// for a change to which pages a canonical request finds: the cache key holds
 /// the index version, not the API's.
-pub(crate) const RESPONSE_FORMAT: u32 = 10;
+pub(crate) const RESPONSE_FORMAT: u32 = 11;
 
 /// A persistent-cache read slower than this is abandoned and the response computed.
 const PERSISTED_READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -320,7 +323,7 @@ pub(crate) struct FromCache;
 /// Where a request's body comes from.
 enum Source {
     Cached(Arc<Vec<u8>>),
-    Refreshed(Arc<Vec<u8>>),
+    Refreshed(Made),
     /// A computation; `started` when this request started it.
     Flight {
         entry: Entry,
@@ -376,6 +379,29 @@ where
     F: Future<Output = Result<T, ApiError>> + Send + 'static,
     T: Serialize + Send + 'static,
 {
+    let compute = compute.map_ok(|value| (value, true));
+    cached_body_if(state, job, key, pinning, serving, path, canonical, compute).await
+}
+
+/// [`cached_body`] of a computation that also says whether its body may be
+/// kept. One that may not goes to the requests waiting for it with
+/// `no-store`, and the next request computes it again. When it took longer
+/// than a visitor waits, requests of the next `abandon_after` get it too.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cached_body_if<F, T>(
+    state: &Arc<AppState>,
+    job: Job,
+    key: String,
+    pinning: &Pinning,
+    serving: &str,
+    path: &str,
+    canonical: &str,
+    compute: F,
+) -> Result<(Response, Option<Arc<Vec<u8>>>), ApiError>
+where
+    F: Future<Output = Result<(T, bool), ApiError>> + Send + 'static,
+    T: Serialize + Send + 'static,
+{
     let wait = (!job.warm_up).then(|| Instant::now() + visitor_wait(state));
     let persistent = state
         .responses
@@ -384,14 +410,14 @@ where
     let metrics = &state.metrics;
     let source = find_or_start(state, job, &key, persistent, compute).await?;
     let from_cache = matches!(source, Source::Cached(_));
-    let body = match source {
+    let Made { body, keep } = match source {
         Source::Cached(body) => {
             if !job.warm_up {
                 metrics.cache("memory", true);
             }
-            body
+            Made { body, keep: true }
         }
-        Source::Refreshed(body) => body,
+        Source::Refreshed(made) => made,
         Source::Flight { entry, started } => {
             if started && !job.warm_up {
                 metrics.cache("memory", false);
@@ -429,6 +455,9 @@ where
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
+    if !keep {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     resp.extensions_mut()
         .insert(ServedVersion(serving.to_owned()));
     if from_cache {
@@ -446,16 +475,18 @@ async fn find_or_start<F, T>(
     compute: F,
 ) -> Result<Source, ApiError>
 where
-    F: Future<Output = Result<T, ApiError>> + Send + 'static,
+    F: Future<Output = Result<(T, bool), ApiError>> + Send + 'static,
     T: Serialize + Send + 'static,
 {
     if job.refresh {
         // Do not join a visitor's flight: it might only be reading Blob.
         // Keep the old body available while warming the backend, and leave
         // it intact if the refresh fails or is cancelled.
-        let body = produce(state, job, &Spot::default(), persistent, compute).await?;
-        state.cache.insert(key.to_owned(), body.clone()).await;
-        return Ok(Source::Refreshed(body));
+        let made = produce(state, job, &Spot::default(), persistent, compute).await?;
+        if made.keep {
+            state.cache.insert(key.to_owned(), made.body.clone()).await;
+        }
+        return Ok(Source::Refreshed(made));
     }
     let flights = &state.flights;
     if let Some(entry) = flights.get(key) {
@@ -478,7 +509,8 @@ where
             }
             // A computation stores its body before it leaves the map, so
             // under the lock the body is either running or cached (unless
-            // it failed or has been evicted, and then it's computed again).
+            // it failed, may not be kept or has been evicted, and then it's
+            // computed again).
             if !state.cache.contains_key(key) {
                 let entry = start(state, job, key.to_owned(), persistent, compute);
                 running.insert(key.to_owned(), entry.clone());
@@ -496,8 +528,10 @@ where
 
 /// Spawn the computation for `key`. It ends once nobody has waited on it for
 /// `abandon_after` (not a warm-up's), or at the limits in [`produce`],
-/// stores a successful body in the in-process cache, and leaves the map (see
-/// [`Landing`]) after that.
+/// stores a body that may be kept in the in-process cache, and leaves the map (see
+/// [`Landing`]) after that. A body that may not be kept and that outlasted a
+/// visitor's wait stays in the map for `abandon_after` instead, for the
+/// visitor who polls for it.
 fn start<F, T>(
     state: &Arc<AppState>,
     job: Job,
@@ -506,7 +540,7 @@ fn start<F, T>(
     compute: F,
 ) -> Entry
 where
-    F: Future<Output = Result<T, ApiError>> + Send + 'static,
+    F: Future<Output = Result<(T, bool), ApiError>> + Send + 'static,
     T: Serialize + Send + 'static,
 {
     let state = state.clone();
@@ -536,17 +570,27 @@ where
         };
         let (result, outcome) = tokio::select! {
             r = work => match r {
-                Ok(body) => (Ok(body), "ok"),
+                Ok(made) => (Ok(made), "ok"),
                 Err(ApiError::Busy) => (Err(ApiError::Busy), "busy"),
                 Err(ApiError::Timeout) => (Err(ApiError::Timeout), "timeout"),
                 Err(e) => (Err(e), "error"),
             },
             () = abandoned => (Err(ApiError::Timeout), "abandoned"),
         };
-        if let Ok(body) = &result {
+        if let Ok(Made { body, keep: true }) = &result {
             state.cache.insert(landing.key.clone(), body.clone()).await;
         }
-        drop(landing);
+        // A visitor may have been told to ask again, and no cache has a body
+        // that may not be kept: hold it for them, or each poll would start
+        // the same search anew.
+        if matches!(&result, Ok(made) if !made.keep) && started.elapsed() >= visitor_wait(&state) {
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                drop(landing);
+            });
+        } else {
+            drop(landing);
+        }
         if !job.warm_up
             && job.search
             && (outcome == "busy" || started.elapsed() >= visitor_wait(&state))
@@ -591,16 +635,19 @@ async fn produce<F, T>(
     spot: &Spot,
     persistent: Option<(Arc<dyn ObjectStore>, String)>,
     compute: F,
-) -> Result<Arc<Vec<u8>>, ApiError>
+) -> Result<Made, ApiError>
 where
-    F: Future<Output = Result<T, ApiError>>,
+    F: Future<Output = Result<(T, bool), ApiError>>,
     T: Serialize,
 {
     if let Some((store, path)) = persistent.as_ref().filter(|_| !job.warm_up) {
         let found = read_persisted(store.as_ref(), path).await;
         state.metrics.cache("blob", found.is_some());
         if let Some(body) = found {
-            return Ok(Arc::new(body));
+            return Ok(Made {
+                body: Arc::new(body),
+                keep: true,
+            });
         }
     }
     let slot = async {
@@ -630,18 +677,18 @@ where
     }
     let _slot = slot?;
     let started = Instant::now();
-    let value = tokio::time::timeout(job.limit, compute)
+    let (value, keep) = tokio::time::timeout(job.limit, compute)
         .await
         .map_err(|_| ApiError::Timeout)??;
     let body = serde_json::to_vec(&value)
         .map(Arc::new)
         .map_err(|e| ApiError::Backend(e.to_string()))?;
-    if let Some((store, path)) = persistent {
+    if let Some((store, path)) = persistent.filter(|_| keep) {
         if started.elapsed() >= state.config.persist_after {
             persist(store, path, body.clone());
         }
     }
-    Ok(body)
+    Ok(Made { body, keep })
 }
 
 pub(crate) async fn with_timeout<T>(

@@ -3,7 +3,14 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { ApiError, type SearchParams } from "../api/client";
 import type { HitItem, HitSort } from "../api/types";
 import { CONGRESS_SITES, hitTitle } from "../lib/congress";
-import { AMERICAN_STORIES_BADGE, LOC_ORIGINAL_BADGE, americanStoriesNote, locOriginalNote } from "../lib/matchSource";
+import {
+  AMERICAN_STORIES_BADGE,
+  LOC_ORIGINAL_BADGE,
+  LONG_S_BADGE,
+  americanStoriesNote,
+  locOriginalNote,
+  longSNote,
+} from "../lib/matchSource";
 import { snippetSegments } from "../lib/snippet";
 import { formatDate } from "../lib/time";
 import { pageHref } from "../pageview/placement";
@@ -104,6 +111,7 @@ export function PlacePanel({
 export function Hit({ h, synthetic }: { h: HitItem; synthetic: boolean }) {
   const asNote = americanStoriesNote(h);
   const locNote = locOriginalNote(h);
+  const sNote = longSNote(h);
   // A Congress page opens in its series' viewer, not LoC's, and the badge's
   // note is about LoC's newspapers (#229).
   const site = h.congress ? (CONGRESS_SITES[h.congress.series] ?? "its source") : null;
@@ -140,6 +148,16 @@ export function Hit({ h, synthetic }: { h: HitItem; synthetic: boolean }) {
             </span>
           </>
         )}
+        {sNote && (
+          <>
+            {" "}
+            {/* The words shown differ from the search, so the reason opens by keyboard and touch too. */}
+            <details className="badge-note">
+              <summary className="badge badge--ocr">{LONG_S_BADGE}</summary>
+              <p>{sNote}</p>
+            </details>
+          </>
+        )}
       </div>
       {h.snippets.map((s, i) => (
         <p key={i} className="hit__snippet">
@@ -159,7 +177,7 @@ export function Hit({ h, synthetic }: { h: HitItem; synthetic: boolean }) {
                   : "View page at the Library of Congress"}
             </a>
           )}
-          {/* The page view needs our stored layout, which the API says it has (#2026). */}
+          {/* The page view needs a layout, ours or LoC's, which the API says it has (#2026, #1907). */}
           {h.links.layout && (
             <>
               {h.links.viewer && " · "}

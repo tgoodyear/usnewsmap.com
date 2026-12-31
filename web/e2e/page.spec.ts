@@ -7,6 +7,9 @@ import { expect, test, type Page } from "@playwright/test";
 const DOC = "loc:sn85055101_1917-04-03_ed-1_seq-3";
 const PATH = `/page/${DOC}`;
 
+/** The route with the query the page sends: any other address reaches no mock and fails the test. */
+const LAYOUT_ROUTE = "**/v1/pages/*/layout?fallback=loc";
+
 const SCAN = `data:image/svg+xml,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" width="500" height="700"><rect width="500" height="700" fill="#e8dcc0"/></svg>',
 )}`;
@@ -18,6 +21,8 @@ function layout(full: string | null = SCAN, granularity = "word", engine: string
   return {
     doc_id: DOC,
     engine,
+    source: "ours",
+    units: "image_px",
     stamp: "20261101T120000Z",
     node: "n1",
     width: 5000,
@@ -60,7 +65,7 @@ async function mockTiles(page: Page, ok = true): Promise<string[]> {
 /** The layout route, and the scan's tiles unless the test has already set them up. */
 async function mockLayout(page: Page, body: unknown, status = 200, tiles = true) {
   if (tiles) await mockTiles(page);
-  await page.route("**/v1/pages/**/layout", (route) =>
+  await page.route(LAYOUT_ROUTE, (route) =>
     route.fulfill({
       status,
       contentType: status === 200 ? "application/json" : "application/problem+json",
@@ -457,6 +462,26 @@ test("a page with null image and null engine still renders, with no scan modes",
   expect(errors).toEqual([]);
 });
 
+test("the Library of Congress's layout is drawn and named, and its words take no marks", async ({ page }) => {
+  const sent = await mockFeedback(page);
+  await mockLayout(page, {
+    ...layout(null, "word", null),
+    source: "loc",
+    units: "alto_inch1200",
+    pack: "example.pack",
+    stamp: null,
+    node: null,
+  });
+  await page.goto(PATH);
+  await expect(wordButtons(page)).toHaveCount(9);
+  await expect(page.locator(".pv-hint")).toContainText("9 words from the Library of Congress's OCR of the scan.");
+  await expect(page.getByLabel("Scan", { exact: true })).toHaveCount(0);
+  await wordButtons(page).first().click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(sent).toEqual([]);
+  await expectAccessible(page);
+});
+
 test("line-level boxes draw one span per line and turn word marking off", async ({ page }) => {
   await mockLayout(page, layout(SCAN, "line"));
   await page.goto(PATH);
@@ -482,7 +507,7 @@ test("a page with no layout yet says so and links to loc.gov", async ({ page }) 
 
 test("a failing API shows an error with a way to try again", async ({ page }) => {
   let calls = 0;
-  await page.route("**/v1/pages/**/layout", (route) => {
+  await page.route(LAYOUT_ROUTE, (route) => {
     calls++;
     return calls <= 3
       ? route.fulfill({ status: 500, contentType: "application/problem+json", body: '{"title":"Broken","status":500}' })

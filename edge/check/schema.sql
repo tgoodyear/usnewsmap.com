@@ -65,3 +65,13 @@ CREATE TABLE IF NOT EXISTS notes (
   at INTEGER NOT NULL,
   PRIMARY KEY (task_id, contributor)
 );
+
+-- The boxes a volunteer drew for a word box task (README.md, "Word boxes"). migrations/0009-box-answers.sql has the same table;
+-- the Worker also creates it if missing.
+CREATE TABLE IF NOT EXISTS box_answers (
+  task_id TEXT NOT NULL,
+  contributor TEXT NOT NULL,      -- the same session id as answers.contributor; the answer itself is choice 'a' there
+  boxes TEXT NOT NULL,            -- JSON: [[x0, y0, x1, y1], ...], fractions of the picture, rounded to 5 decimals, in reading order; a box the page shrank to its ink has four more, its edges as drawn
+  at INTEGER NOT NULL,            -- unix milliseconds, equal to answers.at
+  PRIMARY KEY (task_id, contributor)
+);

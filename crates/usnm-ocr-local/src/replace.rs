@@ -382,6 +382,8 @@ pub struct Loaded {
 /// left out of every release from then on. Each selector given must match
 /// (at least one is required); a page whose rows are all withdrawn keeps
 /// LoC's text. Published indexes keep our text until the next full rebuild.
+/// `usnm-api`'s `revoked` module reads the same files, with its own copy of
+/// these fields and checks: change them together.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Revocation {

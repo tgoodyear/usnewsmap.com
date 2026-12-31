@@ -59,6 +59,8 @@ pub fn page_doc(
         SideTexts {
             american_stories: text_as,
             loc_original: fixed.is_some().then_some(loc),
+            // Our own OCR only, never LoC's text (#2400).
+            long_s: None,
         },
         format,
     )
@@ -76,6 +78,10 @@ pub struct SideTexts<'a> {
     /// a word the index keeps; layouts 1 and 2 write their documents as
     /// they always did, whatever this holds.
     pub loc_original: Option<&'a str>,
+    /// `text` with its long-s misreads corrected (`crate::long_s`):
+    /// `text_long_s`, #2400. Only a layout that keeps it
+    /// ([`TextLayout::keeps_long_s`]) writes it.
+    pub long_s: Option<&'a str>,
 }
 
 /// A main-index document for page `k` of `batch` with `text` as its text:
@@ -128,18 +134,27 @@ pub fn main_doc(
         }
         // The same, and LoC's original text of a page our OCR replaced it
         // on as a third text after another gap, stored in `text_loc` (#925).
-        TextLayout::SingleWithLoc => {
+        // Layout 4 has the page's own words with their long-s misreads
+        // corrected last of all, stored in `text_long_s` (#2400).
+        TextLayout::SingleWithLoc | TextLayout::SingleWithLongS => {
             let original = side
                 .loc_original
                 .filter(|t| usnm_core::text_layout::has_words(t, format.analyzer));
+            let long_s = side.long_s.filter(|_| format.text.keeps_long_s());
             let (words, pairs) = usnm_core::text_layout::index_texts(
-                std::iter::once(text).chain(text_as).chain(original),
+                std::iter::once(text)
+                    .chain(text_as)
+                    .chain(original)
+                    .chain(long_s),
                 format.analyzer,
             );
             doc[usnm_core::text_layout::FIELD] = words.into();
             doc[usnm_core::text_layout::PAIRS_FIELD] = pairs.into();
             if let Some(t) = original {
                 doc[usnm_core::text_layout::LOC_FIELD] = t.into();
+            }
+            if let Some(t) = long_s {
+                doc[usnm_core::text_layout::LONG_S_FIELD] = t.into();
             }
         }
     }
@@ -230,6 +245,50 @@ mod tests {
         let words = doc[usnm_core::text_layout::FIELD].as_str().unwrap();
         for w in ["ꮎꮝꭹ", "ꭶꮩꭿ", "ꮹꮝꭹ", "ꭶꭺꭿ"] {
             assert!(words.split(' ').any(|t| t == w), "{w} in {words}");
+        }
+    }
+
+    /// The long-s words go last in the searched field and in their own
+    /// stored one, in layout 4 alone; `text` stays as read (#2400).
+    #[test]
+    fn long_s_words_are_searched_last_and_only_in_layout_4() {
+        use usnm_core::text_layout::{FIELD, GAP_POSITIONS, LOC_FIELD, LONG_S_FIELD};
+        let key = row("1801-03-06", "x").key;
+        let doc = |layout| {
+            main_doc(
+                &key,
+                "batch_a",
+                "Prefident Madifon spoke",
+                &title(),
+                &place(),
+                SideTexts {
+                    american_stories: Some("Mr. Madison"),
+                    loc_original: Some("Pre dent"),
+                    long_s: Some("President Madison spoke"),
+                },
+                format(layout),
+            )
+        };
+        let four = doc(TextLayout::SingleWithLongS);
+        let gap = vec!["_"; GAP_POSITIONS].join(" ");
+        assert_eq!(
+            four[FIELD].as_str().unwrap(),
+            format!(
+                "prefident madifon spoke {gap} mr madison {gap} pre dent {gap} \
+                 president madison spoke"
+            )
+        );
+        assert_eq!(four["text"], "Prefident Madifon spoke");
+        assert_eq!(four[LOC_FIELD], "Pre dent");
+        assert_eq!(four[LONG_S_FIELD], "President Madison spoke");
+        for layout in [
+            TextLayout::Separate,
+            TextLayout::Single,
+            TextLayout::SingleWithLoc,
+        ] {
+            let d = doc(layout);
+            assert!(d.get(LONG_S_FIELD).is_none(), "{layout:?}");
+            assert!(!d.to_string().contains("president"), "{layout:?}");
         }
     }
 

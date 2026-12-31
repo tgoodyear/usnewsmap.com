@@ -179,7 +179,13 @@ To roll back by hand, deploy an earlier commit:
 usnm-serving-update --registry crusnmprodffapzy --commit <sha>
 ```
 
-The image must be attested for that commit, and it must read the version being served: from a commit before #2639 the API can't load a version whose `ocr_local_pages.bin` is in format 2, the new color doesn't get ready and the old one stays. This creates `/etc/usnm-serving/hold`, also when the commit serves already, and the timer leaves the API alone while the file exists. Delete it to follow `main` again. To apply a changed `api.env` without downtime, run `usnm-serving-update --registry crusnmprodffapzy --redeploy`.
+The image must be attested for that commit, and it must read the version being served: from a commit before #2639 the API can't load a version whose `ocr_local_pages.bin` is in format 2, the new color doesn't get ready and the old one stays. This creates `/etc/usnm-serving/hold`, also when the commit serves already, and the timer leaves the API alone while the file exists. Delete it to follow `main` again. The weekly `registry-cleanup` deletes builds over a week old that aren't among the 10 newest, so lock the build while you hold it, and set both back to `true` afterwards:
+
+```bash
+az acr repository update --name crusnmprodffapzy --image usnewsmap-api:<sha> --delete-enabled false --write-enabled false
+```
+
+To apply a changed `api.env` without downtime, run `usnm-serving-update --registry crusnmprodffapzy --redeploy`.
 
 ## Logs
 

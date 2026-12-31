@@ -435,7 +435,7 @@ The book result doesn't establish which reader is best on newspapers. A human-tr
 
 # Study 9: Xiaomi-OCR-0 (3 November 2026)
 
-**Bottom line.** Xiaomi-OCR-0, a 0.8B reader, is the best we have tested: 4.0% CER on the 612 crops against Tesseract's 9.0%, level with guarded Qwen 8B, with fewer inventions, at about $0.02 per 1,000 pages of reading time on a rented 3090. It needs a current llama.cpp on BOINC (b8799's Vulkan build drops one-line crops), crops rather than whole pages, and word boxes from another reader, which the aligner below supplies. Study 11 didn't confirm it on held-out pages.
+**Bottom line.** Xiaomi-OCR-0, a 0.8B reader, is the best we have tested: 4.0% CER on the 612 crops against Tesseract's 9.0%, level with guarded Qwen 8B, with fewer inventions, at about $0.13 per 1,000 full pages of reading time on a rented 3090. It needs a current llama.cpp on BOINC (b8799's Vulkan build drops one-line crops), crops rather than whole pages, and word boxes from another reader, which the aligner below supplies. Study 11 didn't confirm it on held-out pages.
 
 ## Crop accuracy
 
@@ -483,6 +483,34 @@ In the runtime BOINC ships (llama.cpp b8799, Q8_0 GGUF, the app's flags, one cro
 ## Cost
 
 On a $0.20-an-hour rented 3090 with vLLM, 676 crops took 23 s: about 8,800 pages an hour at Study 4's 12 crops a page, or $0.02 per 1,000 pages of reading time. Whole pages run at about 1,075 an hour ($0.19 per 1,000). Study 4's Qwen 8B figure, $3.40 per 1,000 pages, includes boot and idle time, so the bases differ, but the gap is about 150 times on crops. Six rentals cost $0.26 in all.
+
+Full pages hold far more than 12 crops, so that rate doesn't carry over to them. The next section times them.
+
+## Full pages, many crops at once (29 December 2026)
+
+200 full English newspaper pages, cut into 9,729 crops beforehand, took 481 s on a rented RTX 3090: about 1,500 pages an hour, or $0.13 per 1,000 pages at $0.20 an hour. At that rate one card would need about 15,900 hours, 1.8 years, for the 23.8 million pages in the index, and the rent would be about $3,200. That is reading time only. It leaves out finding and cutting the crops, start-up, and copying scans. This run measured speed and completeness, not accuracy.
+
+The plan was fixed before any page was read, and is now in the [protocol](protocol.md#amendment-29-december-2026-study-9-full-pages-at-speed). It weighted the pages by decade to match the index, split them into two halves of 100, and used the vLLM setup above: FP16, up to 48 crops at once, and at most 2,048 tokens a crop.
+
+| | Half A | Half B | Both |
+| --- | ---: | ---: | ---: |
+| Pages | 100 | 100 | 200 |
+| Crops | 4,937 | 4,792 | 9,729 |
+| Seconds | 246.9 | 234.4 | 481.3 |
+| Pages an hour | 1,458 | 1,536 | 1,496 |
+| Crops a second | 20.0 | 20.4 | 20.2 |
+| Output tokens a second | 2,520 | 2,297 | 2,411 |
+| Characters read a page | 23,491 | 20,948 | 22,219 |
+| Crops with no answer | 3 | 2 | 5 |
+| Crops cut off at 2,048 tokens | 13 | 9 | 22 |
+| Crops whose text ends in a repeat | 25 | 19 | 44 |
+| Crops empty where another reader found text | 1 | 0 | 1 |
+
+- The server refused the five crops with no answer. Each is a sliver 11 to 19 pixels wide and more than 340 times as tall, most likely a column rule. The other reader found text in one of them.
+- A crop counts as ending in a repeat when the same 1 to 50 characters come at least four times in a row in its last 200. Rows of dots in a printed table count too: 26 of the 44 repeat letters or digits.
+- Reading one crop at a time, the same card took 69.5 s for three of the pages, about 155 pages an hour. Sending many at once was 9.6 times as fast.
+- Start-up took 27 s to fetch the weights and 183 s to start the server. The rental cost $0.06 in all, and an earlier start that failed cost another $0.06. Neither is in [Spend](#spend).
+- `data/s9/full-pages/` has one row for each crop (`crops.csv`), the counts and times of each run (`runs.json`) and the two rentals (`rentals.csv`). It names no pages, because 193 of the 200 are also in a benchmark whose test pages aren't public, and it holds no text.
 
 ## Validation across cards
 
@@ -740,12 +768,12 @@ From Study 5 on, jobs that fit in 12 GB ran on RTX 3060s at $0.058 to $0.078 an 
 
 # Data
 
-The study data isn't kept in the repository. The 178 files that were in `data/` (13.8 MB of scores, readings by crop and page, run logs, ledgers and the frozen sample lists) are in the release [`data-report-2026-11-gpu-studies-20261106-0183479`](https://github.com/tgoodyear/usnewsmap.com/releases/tag/data-report-2026-11-gpu-studies-20261106-0183479), with the source-rights notice. Paths in this report such as `data/s3/compare.jsonl` are paths inside it.
+The study data isn't kept in the repository. The 181 files that were in `data/` (14.2 MB of scores, readings by crop and page, run logs, ledgers and the frozen sample lists) are in the release [`data-report-2026-11-gpu-studies-20261229-a3e9362`](https://github.com/tgoodyear/usnewsmap.com/releases/tag/data-report-2026-11-gpu-studies-20261229-a3e9362), with the source-rights notice. Paths in this report such as `data/s3/compare.jsonl` are paths inside it.
 
 | Asset | SHA-256 |
 | --- | --- |
-| `report-2026-11-gpu-studies.tar.gz` | `7c347ebce155158515a9a4256e25fc6e00351a455f648bc81e4713ce6e132884` |
-| `report-2026-11-gpu-studies.members.txt` | `db557e385ca550bdf8ae645291c2ce18e4774906564608684d86e90ad33ee84b` |
+| `report-2026-11-gpu-studies.tar.gz` | `33e747591019eb11eadf2b800a006b9568858e7798f4149fd52c969fa5ffffaf` |
+| `report-2026-11-gpu-studies.members.txt` | `8574858f8a336c46d9347d4e65ed72b3e591ceaa9ffd044d9d0fd8f71ac363d5` |
 
 To restore `data/`, run this from the repository root. It checks the tarball against the digest in `ops/data-assets.json` before extracting.
 

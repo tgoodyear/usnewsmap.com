@@ -9,6 +9,11 @@ such pages back, exactly as they were, for `collect` to publish once the hold is
 With --include-failed, a page whose job failed for good and was dead-lettered is archived too
 (#2725), so that its records leave the BOINC server and stop blocking a new job for the page.
 
+With --include-penn-state, a Penn State page (#1592) whose checked result waits in the job's
+`accepted/` directory is archived too, whichever plan exported it. Those `accepted/` files are the
+only copy of the reading, so they stay in the hand-off as they are, and the manifest lists them as
+`kept_blobs`. `restore-penn-state` puts the rest back beside them.
+
 The controller, the bridge and the BOINC database each cap their history at 10,000 jobs
 (docs/boinc/server/batch-scheduler.md#archive-drained-history-1483). This tool moves the oldest
 fully published pages' history out of every store, one batch at a time, into a retained
@@ -43,6 +48,10 @@ Three steps, each on the host that holds its stores, in this order for every bat
   restore-held  On the controller host. Uploads an archived batch's held pages' hand-off blobs
             again, then puts their controller state back (the bridge and database steps need
             no undoing: `collect` reads only the hand-off container).
+
+  restore-penn-state  On the controller host. Uploads an archived batch's Penn State records and
+            their other hand-off blobs again, after checking that the `accepted/` files that
+            stayed are the ones the batch left. No controller state is involved.
 
   reconcile  On the controller host. Gives back a draining plan's stranded claimed pages (#1685):
             dead-lettered pages, claims without a journal and exported jobs that never reached
@@ -108,13 +117,28 @@ LEASE_BLOB = "scheduler/controller.lock"
 JOB_ROOTS = ("dispatch/jobs/", "dispatch/quarantine/", "spool/")
 JOB_BLOB = re.compile(r"(?:dispatch/jobs|dispatch/quarantine|spool)/([0-9a-f]{64})/[^/].*")
 RECORD_BLOB = re.compile(r"dispatch/jobs/([0-9a-f]{64})/record\.json")
+# What import (crates/usnm-boinc/src/lib.rs) says of a Penn State result it has checked and kept
+# (#1592), and the files it kept, the last written last.
+PENN_STATE_BATCH = "psu_"
+PENN_STATE_RESULT = ("text.txt", "layout.xml", "result.json")
+# The limits of ResultManifest::matches (crates/usnm-ocr-contract/src/boinc.rs), for result_matches.
+MAX_RESULT_TEXT = 512 << 10
+MAX_RESULT_LAYOUT = 32 << 20
+RFC3339 = re.compile(r"(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(?:\.\d+)?(?:[Zz]|[+-]([01]\d|2[0-3]):[0-5]\d)", re.ASCII)
+# Once one Penn State page's result was refused, how many pages past the batch are read with those
+# that take the refused ones' places, so that many bad ones in a row don't cost a round trip each.
+PENN_STATE_AHEAD = 100
 RETRIES_ROOT = "dispatch/retries/"
 RETRY_BLOB = re.compile(r"dispatch/retries/([0-9a-f]{64})(\.intent)?\.json")
 REQUESTS = 16
 DEFAULT_PAGES = 1000
-MAX_PAGES = 5000
+MAX_PAGES = 20000
 DEFAULT_MIN_AGE_HOURS = 24
 DEFAULT_FAILED_MIN_AGE_HOURS = 168  # a week in which a failed job can still be retried
+DEFAULT_GOLD_WAIT_PAGES = 20000
+# Why usnm-boinc kept a result whose host had no gold report yet (Trust::refuse_job in
+# crates/usnm-boinc/src/trust/gate.rs). Such a page needs no operator once its host has one.
+WAITS_FOR_GOLD = re.compile(r"host \d+ has no gold report for \S+ with CER <= \S+ in scope [^/\s]+/\S+")
 MAX_RECORD_BYTES = 131072
 STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "failed"}
 # The bridge's copy of a job stays `submitted` once its result is spooled out; `published` is
@@ -141,6 +165,13 @@ LOCK_RETRY_SECS = 5
 # (<lock>.gate) first. A taker at the gate looks again after this many seconds.
 HANDOFF_LOCK = "usnm-boinc-handoff.lock"
 GATE_RETRY_SECS = 0.5
+# While the gate is held no shared step can start. A holder of the hand-off lock can run for
+# minutes, so a waiting taker keeps the gate for this long, then leaves it open for a time. Long
+# steps that start in every open spell would starve it, so after GATE_PATIENCE_SECS, or half its
+# wait if that is shorter, it keeps the gate until it has the lock.
+GATE_HOLD_SECS = 60
+GATE_OPEN_SECS = 60
+GATE_PATIENCE_SECS = 600
 # How long a sliced bridge step (--slice-secs) lets the locks go before each slice, and the
 # longest slice: the host's other steps wait a few minutes at most for them. The gap is not shorter
 # because the step holds the gate while it waits for the hand-off lock. With a very short one it is
@@ -148,11 +179,12 @@ GATE_RETRY_SECS = 0.5
 # other. It is not longer because every slice pays for it: at 60 seconds the gaps were the largest
 # part of a 5,000-page batch's bridge step (28 December 2026).
 DEFAULT_SLICE_GAP_SECS = 20
-MAX_SLICE_SECS = 60
+MAX_SLICE_SECS = 90
 # In the directory of the batches: one bridge step at a time, held for the whole step.
 BRIDGE_RUN_LOCK = ".bridge.lock"
-# Files hashed, copied or moved at a time, each with its own fsyncs.
-FILE_WORKERS = 8
+# Files hashed, copied or moved at a time, each with its own fsyncs. They mostly wait for the disk's
+# journal, and files synced side by side share a commit: 8 moved about 4 jobs a second (29 Dec 2026).
+FILE_WORKERS = 32
 # The dispatch step's jobs copied and then deleted together (job_groups).
 GROUP_BLOBS = 6000
 GROUP_BYTES = 256 << 20
@@ -190,7 +222,7 @@ KEPT_READ_SECS = 60
 KEPT_TOTAL_SECS = 900
 # Pages compared with their kept copies at a time, each by a child of its own. One at a time was
 # most of a bridge step: every other worker waited for it, slice after slice.
-KEPT_READERS = 4
+KEPT_READERS = 12
 # The same limit in a sliced bridge step, or half a slice if that is less. A slice starts no read
 # with less time than this left, so a long limit would leave the end of every slice unused.
 SLICED_READ_SECS = 15
@@ -391,7 +423,10 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
 
     With `gated`, the hand-off lock is taken before the others, as onprem-step.sh takes it: its gate
     first, kept while this waits for the hand-off lock itself, so that no new shared step gets in
-    ahead. Until it has both, a try touches no other lock. The gate is let go when another lock is
+    ahead. A step that already holds the lock can last for minutes, so at first the gate is kept for
+    GATE_HOLD_SECS, then left open for GATE_OPEN_SECS, in turn; after GATE_PATIENCE_SECS it is queued
+    for if it isn't free, and kept.
+    Until it has both, a try touches no other lock. The gate is let go when another lock is
     the one held, and once every lock is taken. That other lock is then queued for with nothing else
     held: steps that take it one after another, each queued before the last lets go, leave no moment
     in which a try now and then would find it free. The next try starts with it in hand. No order can
@@ -406,6 +441,7 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
         paths = sorted(paths, key=lambda path: path.name != HANDOFF_LOCK)
     started = time.monotonic()
     deadline = started + wait_secs
+    patient_until = started + min(GATE_PATIENCE_SECS, wait_secs / 2)
     waited_before = False
     first_busy = {}
     gate = None  # (path, handle, when it was taken) while held
@@ -485,7 +521,20 @@ def flocked(paths, existing=(), wait_secs=0, step="archive", plan="", gated=Fals
                     ready = (busy, handle, now)
                     lock_event("acquired", busy, now - first_busy.pop(busy), step, plan)
                 continue
-            time.sleep(min(GATE_RETRY_SECS if at_gate else LOCK_RETRY_SECS, max(0.0, deadline - time.monotonic())))
+            now = time.monotonic()
+            if gated and gate is None and busy.name == HANDOFF_LOCK + ".gate" and now >= patient_until:
+                # Queued for too: a try now and then could go on missing it while shared steps queue.
+                handle = queued_lock(busy, deadline - now)
+                if handle is not None:
+                    now = time.monotonic()
+                    gate = (busy, handle, now)
+                    lock_event("acquired", busy, now - first_busy.pop(busy), step, plan)
+                continue
+            pause = GATE_RETRY_SECS if at_gate else LOCK_RETRY_SECS
+            if gate and now < patient_until and now - gate[2] >= GATE_HOLD_SECS:
+                open_gate()
+                pause = min(GATE_OPEN_SECS, patient_until - now)
+            time.sleep(min(pause, max(0.0, deadline - time.monotonic())))
     finally:
         open_gate()
 
@@ -690,6 +739,11 @@ def open_container(args, config_path, config):
 def workers_for(container):
     """How many requests to have in flight: the container's own limit, if it has one."""
     return getattr(container, "parallel", REQUESTS)
+
+
+# BatchGuard.look: journals to a call, and calls at a time where the locks are not held.
+LOOK_PART = 2000
+LOOK_WORKERS = 8
 
 
 def in_parallel(function, items, workers=REQUESTS, on_stop=lambda: None):
@@ -918,9 +972,39 @@ def failed_for_good(state, page, chain, requested, retries):
     return None
 
 
+def accepted_root(job):
+    """Where import keeps a job's checked result."""
+    return f"dispatch/jobs/{job}/accepted/"
+
+
+def penn_state_result(record):
+    """Whether the journal is of a Penn State page whose checked result import kept (#1592): held,
+    with exactly what import writes for this page of this batch (crates/usnm-boinc/src/lib.rs)."""
+    batch, page = record["job"]["message"].get("batch"), record["job"]["message"]["page"]
+    return (str(batch).startswith(PENN_STATE_BATCH) and record["stage"] not in ("published", "failed")
+            and record.get("held") == f"Penn State page {page.replace('/', '_')} of {batch} is not ingested yet (#1592)")
+
+
+def take_checked(candidates, pages, check):
+    """The first `pages` candidates with every Penn State page among them checked, as (chosen, left,
+    wrong): check(pages) gives the jobs whose results are not good, and the next candidates take
+    their places. `left` is the candidates without those. With fewer than `pages` chosen, every
+    Penn State page was checked, so no refused one is counted in `left`."""
+    good, wrong, ahead = set(), set(), 0
+    while True:
+        left = [page for page in candidates if wrong.isdisjoint(page["jobs"])]
+        if all(page["jobs"][0] in good for page in left[:pages] if page.get("penn_state")):
+            return left[:pages], left, wrong
+        ask = [page for page in left[:pages + ahead] if page.get("penn_state") and page["jobs"][0] not in good]
+        wrong |= check(ask)
+        good |= {page["jobs"][0] for page in ask} - wrong
+        ahead = PENN_STATE_AHEAD
+
+
 def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_held=False,
-           include_failed=False, failed_min_age_hours=DEFAULT_FAILED_MIN_AGE_HOURS,
-           others=frozenset(), passed=frozenset(), retries=(frozenset(), {})):
+           include_penn_state=False, include_failed=False, failed_min_age_hours=DEFAULT_FAILED_MIN_AGE_HOURS,
+           gold_wait_hours=0, gold_wait_pages=DEFAULT_GOLD_WAIT_PAGES,
+           others=frozenset(), passed=frozenset(), retries=(frozenset(), {}), check=lambda pages: set()):
     """The oldest fully published pages, up to `pages`, as (chosen, summary). A page qualifies
     when every journal it has forms one retry chain that ends `published`, the last write of
     that journal is at least min_age_hours old, and the controller's state agrees: a page of
@@ -929,7 +1013,14 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     scope kept from publication (#835): a page of this plan, claimed with a message, whose
     kept result is in the container. With include_failed, a chain of this plan may also end in
     a job that failed for good and was dead-lettered, at least failed_min_age_hours ago
-    (#2725, failed_for_good, with `retries` from list_retries). A page that a checked plan has claimed or selected
+    (#2725, failed_for_good, with `retries` from list_retries). With include_penn_state, another
+    plan's Penn State page with a kept result qualifies too (#1592). No controller has a claim of
+    it, and a plan of LoC pages reads past it even where the two share a page key
+    (batch_scheduler.of_another_source), so claims and selections don't matter for it. `check` reads
+    such pages' results and gives the jobs to leave out (take_checked). With gold_wait_hours, a held
+    page whose host only lacked a gold report stays for that long, where it can still be
+    published without a restore: at most the gold_wait_pages newest of them, those younger than
+    min_age_hours included, so a host that never gets a report can't fill the hand-off. A page that a checked plan has claimed or selected
     (`others`, from --check-state-dir) stays, whichever plan's journals it has: once they are
     gone, that plan would export it again under the same deterministic job id, whose workunit
     row still exists, and every tick would refuse with an SQL/journal mismatch (#1713). A page
@@ -946,7 +1037,7 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     by_page = {}
     for record in records:
         by_page.setdefault((record["plan"], record["job"]["message"]["page"]), []).append(record)
-    skipped, candidates = {}, []
+    skipped, candidates, waiting, too_recent = {}, [], [], 0
 
     def skip(reason):
         skipped[reason] = skipped.get(reason, 0) + 1
@@ -957,12 +1048,17 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
             skip("unresolved_retry_lineage")
             continue
         current = chain[-1]
-        held = current["stage"] not in ("published", "failed") and bool(current.get("held"))
+        penn = include_penn_state and plan != config["plan"] and penn_state_result(current)
+        if penn and (len(chain) > 1 or any(accepted_root(current["job"]["id"]) + name not in blobs
+                                           for name in PENN_STATE_RESULT)):
+            skip("penn_state_without_accepted_result" if len(chain) == 1 else "penn_state_retry")
+            continue
+        held = not penn and current["stage"] not in ("published", "failed") and bool(current.get("held"))
         if held and not include_held:
             skip("held_from_publication")
             continue
         failed = include_failed and current["stage"] == "failed"
-        if current["stage"] != "published" and not held and not failed:
+        if current["stage"] != "published" and not held and not failed and not penn:
             skip(f"current_journal_{current['stage']}")
             continue
         if held and plan != config["plan"]:
@@ -982,19 +1078,22 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
         if failed and (reason := failed_for_good(state, page, chain, requested, retries)):
             skip(reason)
             continue
+        for_gold = held and WAITS_FOR_GOLD.fullmatch(str(current["held"])) is not None
         blob = blobs[f"dispatch/jobs/{current['job']['id']}/record.json"]
         published_at = modified_at(blob)
         if published_at is None or now - published_at < (failed_min_age_hours if failed else min_age_hours) * 3600:
-            skip("held_too_recently" if held else "failed_too_recently" if failed else "published_too_recently")
+            skip("held_too_recently" if held else "failed_too_recently" if failed else
+                 "penn_state_too_recently" if penn else "published_too_recently")
+            too_recent += for_gold  # Stays anyway, and takes its place in gold_wait_pages.
             continue
         if page in passed:
             # In an ownership conflict this plan's tick passes over (#1685): left for reconcile.
             skip("ownership_conflict")
             continue
-        if page in others:
+        if page in others and not penn:
             skip("claimed_by_another_plan")
             continue
-        if page in pending:
+        if page in pending and not penn:
             skip("waits_for_the_next_tick")
             continue
         if plan == config["plan"]:
@@ -1006,24 +1105,87 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
             if not isinstance(claim, dict) or claim.get("batch") != current["job"]["message"].get("batch"):
                 skip("not_claimed_for_its_batch")
                 continue
-        elif page in claims or page in selected or page in configured:
+        elif not penn and (page in claims or page in selected or page in configured):
             skip("allocated_to_current_plan")
             continue
-        candidates.append({"plan": plan, "page": page, "published_at": int(published_at),
-                           "stamp": str(current.get("stamp", "")),
-                           "jobs": [record["job"]["id"] for record in chain],
-                           **({"held": True,
-                               "column_cut": current["job"].get("engine", {}).get("column_cut") is True}
-                              if held else {"failed": True} if failed else {})})
-    candidates.sort(key=lambda page: (page["published_at"], page["stamp"], page["plan"], page["page"]))
-    chosen = candidates[:pages]
+        waits = for_gold and now - published_at < gold_wait_hours * 3600
+        (waiting if waits else candidates).append({
+            "plan": plan, "page": page, "published_at": int(published_at),
+            "stamp": str(current.get("stamp", "")), "jobs": [record["job"]["id"] for record in chain],
+            **({"held": True, "column_cut": current["job"].get("engine", {}).get("column_cut") is True}
+               if held else {"failed": True} if failed else {"penn_state": True} if penn else {})})
+
+    def age(page):
+        return page["published_at"], page["stamp"], page["plan"], page["page"]
+
+    waiting.sort(key=age, reverse=True)
+    room = max(0, gold_wait_pages - too_recent)
+    candidates.extend(waiting[room:])
+    if waiting[:room]:
+        skipped["held_for_a_gold_report"] = len(waiting[:room])
+    candidates.sort(key=age)
+    chosen, candidates, wrong = take_checked(candidates, pages, check)
+    if wrong:
+        skipped["penn_state_result_not_as_checked"] = len(wrong)
     summary = {"eligible": len(candidates), "skipped": dict(sorted(skipped.items())),
                "eligible_this_plan": sum(1 for page in candidates if page["plan"] == config["plan"]),
                "eligible_held": sum(1 for page in candidates if page.get("held")),
                "eligible_failed": sum(1 for page in candidates if page.get("failed")),
+               **({"eligible_penn_state": sum(1 for page in candidates if page.get("penn_state"))}
+                  if include_penn_state else {}),
                "published": sum(1 for history in by_page.values()
                                 if (chain := lineage(history)) and chain[-1]["stage"] == "published")}
     return chosen, summary
+
+
+def result_matches(data, job, text, layout):
+    """Whether result.json's bytes are the result of `job` (a journal's) with these outputs, by the
+    rules of ResultManifest::matches (crates/usnm-ocr-contract/src/boinc.rs), which import used."""
+    def same(value):
+        # As JSON, where true is not 1. The engine's defaults may be left out.
+        engine = {"kind": "tesseract", "column_cut": False, **value["engine"]}
+        return json.dumps({**value, "engine": engine}, sort_keys=True)
+
+    try:
+        said = json.loads(data)
+        elapsed, completed = said.pop("elapsed_ms"), RFC3339.fullmatch(said.pop("completed_at"))
+        time.strptime(" ".join(completed.group(1, 2)), "%Y-%m-%d %H:%M:%S")
+        lines = job.get("lines")
+        words = text.decode()
+        return (type(elapsed) is int and 0 <= elapsed < 1 << 64
+                and len(text) <= MAX_RESULT_TEXT and len(layout) <= MAX_RESULT_LAYOUT
+                and same(said) == same({"v": job["v"], "job_id": job["id"], "scan_sha256": job["scan"]["sha256"],
+                                        "engine": job["engine"], "text_sha256": sha256_bytes(text),
+                                        "alto_sha256": sha256_bytes(layout)})
+                and (lines is None or words.endswith("\n") and "\r" not in words
+                     and words.count("\n") == len(lines["lines"])))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def kept_results(container, pages, blobs, records):
+    """Reads the `accepted/` files of these Penn State pages: for each job whose files are the one
+    result import checked, the files, which stay in the hand-off, each with its sha256. A job that
+    is not in the answer stays whole: its record says more about it than its files do."""
+    names = {page["jobs"][0]: [] for page in pages}
+    for name, blob in sorted(blobs.items()):
+        if blob["job"] in names and name.startswith(accepted_root(blob["job"])):
+            names[blob["job"]].append(name)
+    jobs = {record["job"]["id"]: record["job"] for record in records if record["job"]["id"] in names}
+    kept = {}
+    for group in job_groups(list(names.values()), blobs):
+        got = fetch_blobs(container, [(name, blobs[name]["size"]) for files in group for name in files],
+                          workers_for(container))
+        for files in group:
+            for name in files:
+                require(got[name][1] == blobs[name]["etag"],
+                        f"{name} changed while it was read; nothing was changed")
+            job = blobs[files[0]]["job"]
+            text, layout, result = (got[accepted_root(job) + name][0] for name in PENN_STATE_RESULT)
+            if result_matches(result, jobs[job], text, layout):
+                kept[job] = [{**{key: blobs[name][key] for key in ("name", "etag", "size", "md5")},
+                              "sha256": sha256_bytes(got[name][0])} for name in files]
+    return kept
 
 
 def state_entries(config, state, chosen, now):
@@ -1133,6 +1295,7 @@ def other_plans_pages(scheduler, args):
 def plan_batch(scheduler, config, state, container, now, args, moving=False):
     include_held = getattr(args, "include_held", False)
     include_failed = getattr(args, "include_failed", False)
+    include_penn_state = getattr(args, "include_penn_state", False)
     # A live refill worker doesn't know a job the archive holds failed: it would export the page
     # under the same job id, and stop until the next tick.
     require(not include_failed or not state.get("refill_worker_file"),
@@ -1140,6 +1303,10 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
     retries = {"retries": list_retries(container)} if include_failed else {}  # before the journals
     blobs = list_job_blobs(container)
     records = read_records(container, blobs, moving)
+    journals = sum(1 for name in blobs if RECORD_BLOB.fullmatch(name))
+    # Room for new journals comes before a page that only waits for a gold report.
+    crowded = 0 < args.gold_wait_journals_under <= journals
+    gold_wait_hours = 0 if crowded else args.gold_wait_hours
     stages = {}
     for record in records:
         stages[record["stage"]] = stages.get(record["stage"], 0) + 1
@@ -1157,21 +1324,35 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
         check["before"] = sorted(outstanding(scheduler, config, state, records, conflicts_before))
     except ValueError as error:
         check["error"] = str(error)
+    results = {}  # of the Penn State pages checked
+
+    def check_results(asked):
+        found = kept_results(container, asked, blobs, records)
+        results.update(found)
+        wrong = {page["jobs"][0] for page in asked} - set(found)
+        if wrong:
+            progress(f"warning: the accepted/ files of {len(wrong)} Penn State jobs are not the result their "
+                     f"record is for (first: {min(wrong)}); they stay, look at them")
+        return wrong
+
     chosen, pages = choose(config, state, records, blobs, now, pages=args.pages,
                            min_age_hours=args.min_age_hours, include_held=include_held,
-                           include_failed=include_failed,
+                           include_penn_state=include_penn_state, include_failed=include_failed,
                            failed_min_age_hours=args.failed_min_age_hours if include_failed else 0,
+                           gold_wait_hours=gold_wait_hours, gold_wait_pages=args.gold_wait_pages,
                            others=other_plans_pages(scheduler, args), passed=frozenset(conflicts_before),
-                           **retries)
+                           check=check_results, **retries)
+    kept = [blob for page in chosen if page.get("penn_state") for blob in results[page["jobs"][0]]]
     jobs = sorted(job for page in chosen for job in page["jobs"])
     require(len(set(jobs)) == len(jobs), "a job belongs to two pages; reconcile the journals first")
     entries = state_entries(config, state, chosen, now)
     already = sorted(set(entries.get(ARCHIVED_HELD, {})) & set(state.get(ARCHIVED_HELD, {})))
     require(not already, f"{len(already)} held pages are claimed again and already archived "
                          f"(first: {already[:1]}); reconcile by hand")
-    chosen_jobs = set(jobs)
+    chosen_jobs, kept_names = set(jobs), {blob["name"] for blob in kept}
     batch_blobs = sorted(({key: blob[key] for key in ("name", "etag", "size", "md5")}
-                          for blob in blobs.values() if blob["job"] in chosen_jobs), key=lambda blob: blob["name"])
+                          for blob in blobs.values()
+                          if blob["job"] in chosen_jobs and blob["name"] not in kept_names), key=lambda blob: blob["name"])
     after_state = without(state, entries)
     require(len(after_state.get(ARCHIVED_HELD, {})) <= getattr(scheduler, "MAX_ARCHIVED_HELD", 0),
             "the controller's archived_held cap would be passed (or its batch_scheduler.py predates "
@@ -1188,14 +1369,16 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
             check["error"] = str(error)
     passed_over = disputed(conflicts_before)
     this_plan_pages = entries["published"] + entries.get("held", 0) + entries.get("failed", 0)
-    journals = sum(1 for name in blobs if RECORD_BLOB.fullmatch(name))
     manifest = {
         "schema_version": SCHEMA_VERSION, "kind": "usnm-boinc-archive-batch",
         "created_at": int(now), "account": config["account"], "plan": config["plan"],
         "config_sha256": scheduler.digest(config), "min_age_hours": args.min_age_hours,
         **({"failed_min_age_hours": args.failed_min_age_hours} if include_failed else {}),
+        **({"gold_wait_hours": gold_wait_hours, "gold_wait_pages": args.gold_wait_pages}
+           if gold_wait_hours else {}),
         "include_held": include_held, "include_failed": include_failed,
         "pages": chosen, "jobs": jobs, "blobs": batch_blobs, "state": entries,
+        **({"include_penn_state": True, "kept_blobs": kept} if include_penn_state else {}),
         "before": {"journals": journals, "blobs": len(blobs),
                    "state_sha256": sha256_bytes((args.state_dir / "state.json").read_bytes()),
                    **{f"state_{key}": value for key, value in state_counts(state).items()}},
@@ -1208,6 +1391,8 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
                   "this_plan_pages": this_plan_pages,
                   "held_pages": entries.get("held", 0), "failed_pages": entries.get("failed", 0),
                   "other_plan_pages": len(chosen) - this_plan_pages,
+                  **({"penn_state_pages": sum(1 for page in chosen if page.get("penn_state")),
+                      "kept_blobs": len(kept)} if include_penn_state else {}),
                   "oldest_published_at": chosen[0]["published_at"] if chosen else None,
                   "newest_published_at": chosen[-1]["published_at"] if chosen else None,
                   "state_entries": {key: len(entries[key]) for key in STATE_KEYS}},
@@ -1490,7 +1675,7 @@ def pre_copy(args, scheduler, config, container, archive):
         for attempt in range(1, PRE_COPY_PLANS + 1):
             try:
                 state = scheduler.with_refill_worker(read_json(args.state_dir / "state.json"))
-                manifest, _ = plan_batch(scheduler, config, state, container, time.time(), args, moving=True)
+                manifest, summary = plan_batch(scheduler, config, state, container, time.time(), args, moving=True)
                 break
             except (RuntimeError, ValueError, KeyError) as error:
                 if attempt == PRE_COPY_PLANS:
@@ -1556,15 +1741,26 @@ def pre_copy(args, scheduler, config, container, archive):
             in_parallel(write_index, sorted({JOB_BLOB.fullmatch(name)[1] for name in new}), FILE_WORKERS)
     emit({**result, "pages": len(manifest["pages"]), "jobs": len(manifest["jobs"]), "blobs": len(blobs),
           "bytes": size, "copied": copied, "reused": len(there), "not_staged": len(blobs) - len(staged),
-          "stale_removed": removed, "seconds": round(time.monotonic() - started, 1)})
+          "stale_removed": removed, "outstanding_pages": summary["outstanding_pages"],
+          "seconds": round(time.monotonic() - started, 1)})
     return 0
+
+
+def left_in_handoff(manifest, listed):
+    """The batch's blobs in `listed` that should be gone: all of its jobs' but the `accepted/` files
+    of its Penn State pages (#1592), which must all be there as they were planned."""
+    jobs, kept = set(manifest["jobs"]), {blob["name"]: blob for blob in manifest.get("kept_blobs", ())}
+    for name, blob in kept.items():
+        require(name in listed and listed[name]["etag"] == blob["etag"],
+                f"{name} is gone or changed, and it is the page's only reading; stop and reconcile")
+    return sorted(name for name, blob in listed.items() if blob["job"] in jobs and name not in kept)
 
 
 def verify_handoff(manifest, listed, batch):
     """The whole-batch check before the receipt: no blob of the batch's jobs is left in the hand-off
-    (`listed`), and the archive holds each planned blob, unchanged since it was copied."""
-    jobs = set(manifest["jobs"])
-    left = sorted(name for name, blob in listed.items() if blob["job"] in jobs)
+    (`listed`) but those that stay (left_in_handoff), and the archive holds each planned blob, unchanged
+    since it was copied."""
+    left = left_in_handoff(manifest, listed)
     require(not left, f"{len(left)} of the batch's blobs are still in the container")
     entries = archived_entries(batch / "handoff")
     require({entry["path"]: entry["size"] for entry in entries}
@@ -1588,12 +1784,13 @@ def handoff_step(manifest, container, batch, live=None, staging=None, resumed=Fa
     deleted, how many of the copies came from the staging, and how many blobs there were to delete.
 
     `live` is the listing the plan was just made from, under the same lock; without it the store is
-    listed again. With `staging`, a pre-copy's copies are moved in first where they are the
+    listed again. So it is for a batch with `kept_blobs`: they must be there before anything is
+    deleted, and no ETag of a delete says so. With `staging`, a pre-copy's copies are moved in first where they are the
     planned blobs."""
     planned = {blob["name"]: blob for blob in manifest["blobs"]}
-    jobs = set(manifest["jobs"])
-    if live is None:
-        live = {name: blob for name, blob in list_job_blobs(container).items() if blob["job"] in jobs}
+    if live is None or manifest.get("kept_blobs"):
+        listed = list_job_blobs(container)
+        live = {name: listed[name] for name in left_in_handoff(manifest, listed)}
     unexpected = sorted(set(live) - set(planned))
     require(not unexpected, f"{len(unexpected)} blobs appeared under the batch's jobs since it was planned "
                             f"(first: {unexpected[:1]}); stop and reconcile")
@@ -1779,7 +1976,8 @@ def dispatch(args):
         if planned:
             manifest = batch_manifest(batch, scheduler, config)
             # Another plan may have claimed a batch page since it was planned (#1713).
-            claimed = sorted({page["page"] for page in manifest["pages"]} & other_plans_pages(scheduler, args))
+            claimed = sorted({page["page"] for page in manifest["pages"] if not page.get("penn_state")}
+                             & other_plans_pages(scheduler, args))
             require(not claimed, f"{len(claimed)} of batch {batch.name}'s pages are claimed or selected by a "
                                  f"checked plan since it was planned (first: {claimed[0] if claimed else ''}); "
                                  "reconcile before resuming")
@@ -1835,10 +2033,10 @@ def dispatch(args):
                 except (Refused, OSError) as error:
                     progress(f"warning: {error}; every blob is copied now")
                 moved = handoff_step(manifest, container, batch, live, staging, planned)
-            if moved["deleted_now"] != moved["live"]:
-                # Something else removed a blob meanwhile: look before the controller goes on.
-                left = sorted(name for name, blob in list_job_blobs(container).items()
-                              if blob["job"] in set(manifest["jobs"]))
+            if moved["deleted_now"] != moved["live"] or manifest.get("kept_blobs"):
+                # Something else removed a blob meanwhile, or the batch leaves pages' only readings
+                # in the hand-off: look before the controller goes on.
+                left = left_in_handoff(manifest, list_job_blobs(container))
                 require(not left, f"{len(left)} of the batch's blobs are still in the container")
             drained = {"schema_version": SCHEMA_VERSION, "step": "dispatch", "batch": batch.name,
                        "manifest_sha256": manifest_sha, "drained_at": int(time.time()),
@@ -1880,6 +2078,11 @@ def restore_plan(manifest, batch, state, wanted):
                 f"{name} is not archived_held for this batch's job; stop and reconcile")
         require(name not in state.get("claims", {}), f"{name} is claimed again; stop and reconcile")
         pages.append(page)
+    return pages, done, archived_blobs(manifest, batch, pages)
+
+
+def archived_blobs(manifest, batch, pages):
+    """The blobs to put back for `pages`, by job, their archived copies checked."""
     blobs = {}
     jobs = {job for page in pages for job in page["jobs"]}
     for blob in manifest["blobs"]:
@@ -1890,8 +2093,8 @@ def restore_plan(manifest, batch, state, wanted):
                     f"the archived copy of {blob['name']} is missing or no longer matches its sha256")
             blobs.setdefault(job, []).append(blob)
     require(all(f"dispatch/jobs/{page['jobs'][-1]}/record.json" in {b["name"] for b in blobs.get(page["jobs"][-1], [])}
-                for page in pages), "the batch's archive lacks a held page's journal")
-    return pages, done, blobs
+                for page in pages), "the batch's archive lacks a page's journal")
+    return blobs
 
 
 def restored_copy(container, batch, blob, there):
@@ -1918,7 +2121,34 @@ def restore_room(scheduler, state, pages, blobs, live):
             "fits": claims <= scheduler.MAX_JOBS and journals <= scheduler.MAX_JOBS}
 
 
-def restore_held(args):
+def put_back(container, batch, blobs, live):
+    """Uploads each job's archived blobs that aren't in the hand-off, its journal last, then checks
+    every one there. Returns how many it wrote and the hand-off's listing afterwards."""
+    def restore_job(items):
+        written = 0
+        # The journal goes last, so the controller sees the job only once all of it is back.
+        for blob in sorted(items, key=lambda blob: (bool(RECORD_BLOB.fullmatch(blob["name"])), blob["name"])):
+            there = live.get(blob["name"])
+            if there is None:
+                written += container.upload(blob["name"], (batch / "handoff" / blob["name"]).read_bytes(),
+                                            blob.get("md5"))
+            else:
+                require(restored_copy(container, batch, blob, there),
+                        f"{blob['name']} is in the container but isn't the archived copy; stop and reconcile")
+        return written
+
+    written = sum(in_parallel(restore_job, list(blobs.values()), workers_for(container)))
+    live = list_job_blobs(container)
+    for items in blobs.values():
+        for blob in items:
+            require(restored_copy(container, batch, blob, live.get(blob["name"])),
+                    f"{blob['name']} did not come back as archived; nothing in the state changed")
+    return written, live
+
+
+def open_restore(args):
+    """What a restore starts from, with the batch checked: (scheduler, config, state_path, batch,
+    manifest, entries, container, units, lease)."""
     scheduler = load_scheduler()
     config = scheduler.load_config(args.config)
     args.state_dir = args.state_dir.resolve()
@@ -1940,7 +2170,13 @@ def restore_held(args):
     container = open_container(args, args.config, config)
     units = {"timer": unit_state(f"{args.controller_unit}.timer"),
              "service": unit_state(f"{args.controller_unit}.service")}
-    lease = container.lease_state(LEASE_BLOB)
+    return (scheduler, config, state_path, batch, manifest, entries, container, units,
+            container.lease_state(LEASE_BLOB))
+
+
+def restore_held(args):
+    scheduler, config, state_path, batch, manifest, entries, container, units, lease = open_restore(args)
+    state = scheduler.with_refill_worker(read_json(state_path))
     pages, done, blobs = restore_plan(manifest, batch, state, args.page)
     summary = {"batch": batch.name, "pages": len(pages), "already_restored": len(done),
                "blobs": sum(len(items) for items in blobs.values()),
@@ -1961,26 +2197,7 @@ def restore_held(args):
         require(room["fits"], f"restoring would leave {room['claims_after']} claims and {room['journals_after']} "
                               f"journals, past the controller's cap of {scheduler.MAX_JOBS}: restore fewer pages "
                               "with --page, or archive drained history first")
-
-        def restore_job(items):
-            written = 0
-            # The journal goes last, so the controller sees the job only once all of it is back.
-            for blob in sorted(items, key=lambda blob: (bool(RECORD_BLOB.fullmatch(blob["name"])), blob["name"])):
-                there = live.get(blob["name"])
-                if there is None:
-                    written += container.upload(blob["name"], (batch / "handoff" / blob["name"]).read_bytes(),
-                                                blob.get("md5"))
-                else:
-                    require(restored_copy(container, batch, blob, there),
-                            f"{blob['name']} is in the container but isn't the archived copy; stop and reconcile")
-            return written
-
-        written = sum(in_parallel(restore_job, list(blobs.values()), workers_for(container)))
-        live = list_job_blobs(container)
-        for items in blobs.values():
-            for blob in items:
-                require(restored_copy(container, batch, blob, live.get(blob["name"])),
-                        f"{blob['name']} did not come back as archived; nothing in the state changed")
+        written, live = put_back(container, batch, blobs, live)
         # Then the state: the claim comes back with its journal already there (a claim without
         # one would be exported again), and the archived_held entry goes.
         after = json.loads(json.dumps(state))
@@ -2005,6 +2222,76 @@ def restore_held(args):
         }
         write_json(batch / "receipts" / f"restore-held-{result['finished_at']}.json", result)
     emit({"event": "boinc_archive_restore_held", "apply": True,
+          **{key: value for key, value in result.items() if key != "restored_pages"},
+          "restored": len(result["restored_pages"])})
+    return 0
+
+
+def penn_state_plan(manifest, batch, container, live, wanted):
+    """The batch's Penn State pages to restore (all, or those in `wanted`) and their blobs, refused
+    unless the results the batch left in the hand-off are still there, byte for byte (#1592)."""
+    pages = [page for page in manifest["pages"] if page.get("penn_state")]
+    require(pages, f"batch {batch.name} archived no Penn State page")
+    if wanted:
+        unknown = sorted(set(wanted) - {page["page"] for page in pages})
+        require(not unknown, f"{len(unknown)} pages are not Penn State pages of batch {batch.name} "
+                             f"(first: {unknown[:1]})")
+        pages = [page for page in pages if page["page"] in wanted]
+    jobs = {page["jobs"][0] for page in pages}
+    kept = [blob for blob in manifest["kept_blobs"] if JOB_BLOB.fullmatch(blob["name"])[1] in jobs]
+    planned = {blob["name"] for blob in kept}
+    changed = [blob["name"] for blob in kept if live.get(blob["name"], {}).get("size") != blob["size"]]
+    changed += [name for name, blob in live.items()
+                if blob["job"] in jobs and name.startswith(accepted_root(blob["job"])) and name not in planned]
+    # Moved to another disk, a file has another ETag and the same bytes.
+    moved = [] if changed else [blob for blob in kept if live[blob["name"]]["etag"] != blob["etag"]]
+    for group in job_groups([[blob["name"]] for blob in moved], live):
+        got = fetch_blobs(container, [(name, live[name]["size"]) for names in group for name in names],
+                          workers_for(container))
+        changed += [blob["name"] for blob in moved
+                    if blob["name"] in got and sha256_bytes(got[blob["name"]][0]) != blob["sha256"]]
+    require(not changed, f"{len(changed)} accepted/ files are not as the batch left them (first: {changed[:1]}); "
+                         "stop and reconcile")
+    return pages, archived_blobs(manifest, batch, pages)
+
+
+def restore_penn_state(args):
+    """Puts a batch's Penn State records back beside their results. No plan has a claim of such a
+    page, so no controller state changes: the lock only keeps the hand-off and the cap still."""
+    scheduler, config, state_path, batch, manifest, _, container, units, lease = open_restore(args)
+
+    def plan():
+        live = list_job_blobs(container)
+        pages, blobs = penn_state_plan(manifest, batch, container, live, args.page)
+        room = restore_room(scheduler, {}, [], blobs, live)
+        return pages, blobs, live, {"journals_after": room["journals_after"], "fits": room["fits"]}
+
+    pages, blobs, live, room = plan()
+    summary = {"batch": batch.name, "pages": len(pages), "blobs": sum(len(items) for items in blobs.values()),
+               "bytes": sum(blob["size"] for items in blobs.values() for blob in items),
+               "already_there": sum(1 for items in blobs.values() for blob in items if blob["name"] in live), **room}
+    if not args.apply:
+        emit({"event": "boinc_archive_restore_penn_state", "schema_version": SCHEMA_VERSION, "apply": False,
+              "controller": {**units, "lease": lease}, **summary})
+        return 0
+    require_apply(args, units)
+    require(lease in FREE_LEASE_STATES, f"the controller lease is {lease}: a tick may be running")
+    lock = args.state_dir / "controller.lock"
+    with flocked([lock], existing=[lock], step="restore-penn-state", plan=config["plan"]), \
+            leased(container, LEASE_BLOB):
+        pages, blobs, live, room = plan()
+        require(room["fits"], f"restoring would leave {room['journals_after']} journals, past the controller's cap "
+                              f"of {scheduler.MAX_JOBS}: restore fewer pages with --page, or archive drained "
+                              "history first")
+        written, live = put_back(container, batch, blobs, live)
+        result = {
+            "schema_version": SCHEMA_VERSION, "step": "restore-penn-state", "batch": batch.name, "complete": True,
+            "finished_at": int(time.time()), "manifest_sha256": sha256_file(batch / "manifest.json"),
+            "restored_pages": sorted(page["page"] for page in pages), "blobs_written": written,
+            "journals": sum(1 for name in live if RECORD_BLOB.fullmatch(name)),
+        }
+        write_json(batch / "receipts" / f"restore-penn-state-{result['finished_at']}.json", result)
+    emit({"event": "boinc_archive_restore_penn_state", "apply": True,
           **{key: value for key, value in result.items() if key != "restored_pages"},
           "restored": len(result["restored_pages"])})
     return 0
@@ -2213,7 +2500,7 @@ def apart_from(records, pages):
     return [record for record in records if record["job"]["message"]["page"] not in pages]
 
 
-def first_attempts(plans, target, chosen, records, bridge):
+def first_attempts(scheduler, plans, target, chosen, records, bridge):
     """Each given-back page's first attempt, for whoever requests the page again (#2339). A first
     attempt's job id leaves out the plan and the queue time, so a plan with the same engine
     (image and page deadline among it) builds that id again for the same page, batch version
@@ -2236,7 +2523,8 @@ def first_attempts(plans, target, chosen, records, bridge):
         out.append({"page": item["page"], "root": job["id"], "image": engine.get("image"),
                     "timeout_secs": engine.get("timeout_secs"), "bridge_journal": job["id"] in bridge,
                     "same_image": sorted(plan.name for plan in plans
-                                         if plan is not target and plan.config.get("image") == engine.get("image"))})
+                                         if plan is not target
+                                         and engine.get("image") in scheduler.worker_pins(plan.config))})
     return out
 
 
@@ -2326,7 +2614,7 @@ def plan_reconcile(scheduler, target, plans, container, bridge, args):
         summary["left_refusing"] = {
             "count": len(left), "pages": left[:RECONCILE_LISTED],
             "owned_records": ownership(scheduler, plans, apart_from(remaining, left), after_states)}
-        summary["first_attempts"] = first_attempts(plans, target, chosen, records, bridge)[:RECONCILE_LISTED]
+        summary["first_attempts"] = first_attempts(scheduler, plans, target, chosen, records, bridge)[:RECONCILE_LISTED]
     if args.confirm_collision_only:
         # All or nothing: a named page the kind filter or the finders left out is refused too,
         # not silently dropped while the others are applied.
@@ -2709,16 +2997,16 @@ def is_output_of(name, jobs, bundles):
     return bool(match) and match[1] in bundles
 
 
-def first_object(directory):
+def first_object(directory, but=frozenset()):
     """The first object below a job's directory in the hand-off, or None. As the store's own listing
     (handoff_archive.py) sees it, which the dispatch step found empty: an empty directory a delete
-    left, or a writer's temporary file (a leading dot), is none."""
+    left, or a writer's temporary file (a leading dot), is none. Nor is a path in `but`."""
     if not present(directory):
         return None
     if directory.is_symlink() or not directory.is_dir():
         return directory
     return next((path for path, _ in walk(directory)
-                 if not any(part.startswith(".") for part in path.relative_to(directory).parts)
+                 if path not in but and not any(part.startswith(".") for part in path.relative_to(directory).parts)
                  and (path.is_symlink() or not path.is_dir())), None)
 
 
@@ -2746,24 +3034,42 @@ class BatchGuard:
         self.seen, self.marks = {}, {}
         self.roots = None  # root_ids(), from before the plan was made or a resume's first check
         self.gone = set()  # jobs of the batch with no journal in place any more
+        # The accepted/ files the dispatch step left where they are (#1592).
+        self.kept = {blob["name"] for blob in manifest.get("kept_blobs", ())}
 
     def note(self, job, mark, record):
         self.seen[job] = (mark, bundle_refs(record))
 
-    def look(self):
-        """Reads the journals of the jobs outside the batch that are new or changed."""
-        now = {}
+    def look(self, workers=1):
+        """Reads the journals of the jobs outside the batch that are new or changed, `workers` at a time."""
+        def read(jobs):
+            now = {}
+            for job in jobs:
+                path = self.jobs_root / job / "record.json"
+                try:
+                    mark = mark_of(path)
+                    known = self.seen.get(job)
+                    now[job] = known if known and known[0] == mark else (mark, bundle_refs(server_record(path)))
+                except (FileNotFoundError, NotADirectoryError):
+                    pass  # no journal there (or, without the locks, no more)
+            return now
+
         with os.scandir(self.jobs_root) as found:
             others = [entry.name for entry in found if entry.name not in self.jobs]
-        for job in others:
-            path = self.jobs_root / job / "record.json"
-            try:
-                mark = mark_of(path)
-                known = self.seen.get(job)
-                now[job] = known if known and known[0] == mark else (mark, bundle_refs(server_record(path)))
-            except (FileNotFoundError, NotADirectoryError):
-                pass  # no journal there (or, without the locks, no more)
-        self.seen = now
+        parts = [others[at:at + LOOK_PART] for at in range(0, len(others), LOOK_PART)]
+        found = in_parallel(read, parts, workers) if workers > 1 else map(read, parts)
+        self.seen = {job: known for part in found for job, known in part.items()}
+
+    def look_ahead(self, plan):
+        """Before the locks are taken: looks at what check() will look at, so that check() finds it in
+        memory and is short. With a few hundred thousand journals and a cold cache it takes minutes,
+        in which nothing else on the host could take the locks. Nothing is concluded from it but what
+        look() keeps, whose marks check() compares again. So nothing that goes wrong here ends the
+        step, whatever it is: check() meets it again and says what to do."""
+        for step in (lambda: self.look(LOOK_WORKERS), lambda: self.as_planned(plan),
+                     lambda: self.unplanned_outputs(plan, "")):
+            with contextlib.suppress(Exception):
+                step()
 
     def check(self, plan, said="since the batch was planned; stop and reconcile"):
         """Refuses, with the bridge's locks held, unless all of this is so. The hand-off lock is
@@ -2774,7 +3080,7 @@ class BatchGuard:
           results and the hand-off's directories are the ones the plan was made with, before and after the rest was looked at (roots_in_place), and dispatch/jobs/ is not
           empty while journals of other jobs are left: in a root that has gone nothing is found,
           which is no proof.
-        - The hand-off has no object of any job of the batch. An export writes record.json first;
+        - The hand-off has no object of any job of the batch, but for the results it kept. An export writes record.json first;
           restore-held writes it last, one object at a time with the lock let go between them.
         - No journal outside the batch uses a bundle the plan took for drained.
         - No journal that was gone is back.
@@ -2782,9 +3088,10 @@ class BatchGuard:
           (unplanned_outputs)."""
         self.roots_in_place(plan, said)
         if self.root is not None:
+            kept = {self.root / name for name in self.kept}
             for job in sorted(self.jobs):
                 for root in JOB_ROOTS:
-                    found = first_object(self.root / root / job)
+                    found = first_object(self.root / root / job, kept)
                     require(found is None, f"job {job} has been exported again, or is being restored, since the "
                                            f"batch was dispatched ({found} is there); stop and reconcile")
         self.look()
@@ -2919,6 +3226,7 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
         require(not present(jobs_root / job), f"{jobs_root / job} has no record.json; stop and reconcile")
         absent.append(job)
     drained = bundles - live_bundles
+    known = bundles | live_bundles  # once: made again for each output, it took minutes
     spool, unowned, entries = [], [], 0
     for path, is_file in walk(results, vanishing=unlocked):
         entries += 1
@@ -2929,7 +3237,7 @@ def bridge_plan(manifest, handoff_dir, results, guard=None, unlocked=False):
             spool.append({"path": str(path.relative_to(results)), "size": path.stat().st_size,
                           "sha256": sha256_file(path)})
         elif (SPOOL_FILE.fullmatch(path.name) or BUNDLE_SPOOL_FILE.fullmatch(path.name)) \
-                and not is_output_of(path.name, guard.seen, bundles | live_bundles):
+                and not is_output_of(path.name, guard.seen, known):
             unowned.append(path)
     # A job given up has the server's marker for its only output. Any other means it had a workunit,
     # and the marker of another reservation says nothing of this one.
@@ -3070,14 +3378,16 @@ class Turn:
         return self.left() > 0 or not (self.reads or self.finished)
 
 
-def in_slices(hold, check, function, items, slice_secs, gap_secs):
+def in_slices(hold, check, function, items, slice_secs, gap_secs, look_ahead=lambda: None, reserve_secs=0):
     """function(item, turn) on every item, FILE_WORKERS at a time, holding `hold()` (the bridge's
     locks) for about slice_secs at a stretch, with gap_secs before each one, the first too (the
-    caller has just let the locks go), in which a waiting step takes them. Each stretch starts with
-    check(), whose time counts. No item starts after the stretch's time is up, except the first of a
-    stretch, and none is split between two: one under way is finished. A function that returns False
-    has left its item untouched for the next stretch, and ends this one. The first failure ends it
-    all, after the items under way have ended, with the locks let go."""
+    caller has just let the locks go), in which a waiting step takes them. look_ahead() runs in the
+    gap, and can make it longer. Each stretch starts with check(), whose time counts, but the items
+    get at least half of slice_secs after it, so that a slow check doesn't leave one item to a
+    stretch, and reserve_secs more, the time an item wants left before it starts a read. No item starts after the stretch's time is up, except the first of a stretch, and none
+    is split between two: one under way is finished. A function that returns False has left its item
+    untouched for the next stretch, and ends this one. The first failure ends it all, after the
+    items under way have ended, with the locks let go."""
     waiting, guard = collections.deque(items), threading.Lock()
 
     def work(turn):
@@ -3100,10 +3410,13 @@ def in_slices(hold, check, function, items, slice_secs, gap_secs):
                     turn.finished += 1
 
     while waiting:
-        time.sleep(gap_secs)
+        until = time.monotonic() + gap_secs
+        look_ahead()
+        time.sleep(max(0, until - time.monotonic()))
         with hold():
             turn = Turn(slice_secs)
             check()
+            turn.deadline = max(turn.deadline, time.monotonic() + slice_secs / 2 + reserve_secs)
             in_parallel(work, [turn] * FILE_WORKERS, FILE_WORKERS, on_stop=lambda: setattr(turn, "ended", True))
 
 
@@ -3613,6 +3926,8 @@ def bridge(args):
             batch.mkdir(parents=True, exist_ok=True, mode=0o700)
             require(shutil.disk_usage(batch).free > need * 1.1 + (64 << 20),
                     "not enough free space in --batch-dir for the batch")
+            if sliced:
+                guard.look_ahead(plan)
             with hold() if sliced else contextlib.nullcontext():
                 confirm_plan(plan, guard)
                 write_json(plan_path, plan)
@@ -3681,6 +3996,9 @@ def bridge(args):
             def check():
                 guard.check(plan)
 
+            def look_ahead():
+                guard.look_ahead(plan)
+
             def check_and_adopt():
                 # The root first, so that a refusal below doesn't lose it for the next run.
                 if dispatch_root and adopt_root(plan, dispatch_root):
@@ -3699,15 +4017,17 @@ def bridge(args):
                 if sliced:
                     if resumed:
                         # Most of the reading, before the locks.
-                        guard.look()
+                        look_ahead()
                         if "marks" not in plan:
                             read_in_place(plan, guard, read)
                         with hold():
                             check_and_adopt()
                     # Every job and output, whether or not it seems to be in place now: that is asked
                     # under the locks.
-                    in_slices(hold, check, archive_job, plan["jobs"], args.slice_secs, args.slice_gap_secs)
-                    in_slices(hold, check, archive_spool, plan["spool"], args.slice_secs, args.slice_gap_secs)
+                    in_slices(hold, check, archive_job, plan["jobs"], args.slice_secs, args.slice_gap_secs,
+                              look_ahead, read_secs if roots else 0)
+                    in_slices(hold, check, archive_spool, plan["spool"], args.slice_secs, args.slice_gap_secs,
+                              look_ahead)
                 else:
                     # The locks were let go since the plan was made. A new one was just confirmed.
                     if resumed:
@@ -3750,7 +4070,7 @@ def bridge(args):
             # The receipt says the batch is drained, so it is written under the locks, after a last
             # check: a sliced run let them go while it read the archive.
             if sliced:
-                in_slices(hold, check, finish, [None], args.slice_secs, args.slice_gap_secs)
+                in_slices(hold, check, finish, [None], args.slice_secs, args.slice_gap_secs, look_ahead)
             else:
                 check()
                 finish()
@@ -4090,9 +4410,21 @@ def main(argv=None):
     one.add_argument("--include-held", action="store_true",
                      help="also archive pages a held trust scope kept from publication (#835); "
                           "restore-held puts them back")
+    one.add_argument("--gold-wait-hours", type=int, default=0,
+                     help="with --include-held: leave a page whose host only lacked a gold report for "
+                          "this long, so it can be published without a restore (default: 0, off)")
+    one.add_argument("--gold-wait-pages", type=int, default=DEFAULT_GOLD_WAIT_PAGES,
+                     help="with --gold-wait-hours: leave at most this many such pages, the newest "
+                          f"(default: {DEFAULT_GOLD_WAIT_PAGES})")
+    one.add_argument("--gold-wait-journals-under", type=int, default=0,
+                     help="with --gold-wait-hours: leave such pages only while the hand-off has fewer "
+                          "journals than this (default: 0, whatever their number)")
     one.add_argument("--include-failed", action="store_true",
                      help="also archive this plan's pages whose job failed for good and was dead-lettered "
                           "(#2725). A retry of such a job is no longer possible afterwards")
+    one.add_argument("--include-penn-state", action="store_true",
+                     help="also archive any plan's Penn State pages whose checked result is kept (#1592); the "
+                          "result stays in the hand-off, and restore-penn-state puts the rest back")
     one.add_argument("--failed-min-age-hours", type=int, default=DEFAULT_FAILED_MIN_AGE_HOURS,
                      help="with --include-failed: only jobs that failed at least this long ago "
                           f"(default: {DEFAULT_FAILED_MIN_AGE_HOURS})")
@@ -4163,16 +4495,20 @@ def main(argv=None):
                        help="with --apply on a batch whose receipt is complete: check the rows it "
                             "recorded as deferred again, and archive and delete those now finished")
     common(three)
-    four = steps.add_parser("restore-held", help="an archived batch's held pages, back for publishing (controller host)")
-    four.add_argument("--config", type=Path, required=True, help="the controller's config")
-    four.add_argument("--state-dir", type=Path, required=True, help="the controller's state directory")
-    four.add_argument("--archive-dir", type=Path, required=True, help="where batches are archived")
-    four.add_argument("--batch", required=True, help="the batch number, such as 0011")
-    four.add_argument("--page", action="append", help="restore only this held page (repeatable; default: all)")
-    four.add_argument("--controller-unit", default=UNIT,
-                      help="the controller's systemd service and timer name, without the suffix")
-    handoff_options(four)
-    common(four)
+    for step, what, one_page in (
+            ("restore-held", "held pages, back for publishing", "held page"),
+            ("restore-penn-state", "Penn State records, back beside their results", "Penn State page")):
+        four = steps.add_parser(step, help=f"an archived batch's {what} (controller host)")
+        four.add_argument("--config", type=Path, required=True, help="the controller's config")
+        four.add_argument("--state-dir", type=Path, required=True, help="the controller's state directory")
+        four.add_argument("--archive-dir", type=Path, required=True, help="where batches are archived")
+        four.add_argument("--batch", required=True, help="the batch number, such as 0011")
+        four.add_argument("--page", action="append",
+                          help=f"restore only this {one_page} (repeatable; default: all)")
+        four.add_argument("--controller-unit", default=UNIT,
+                          help="the controller's systemd service and timer name, without the suffix")
+        handoff_options(four)
+        common(four)
     five = steps.add_parser("reconcile", help="a draining plan's stranded claimed pages, given back (controller host)")
     five.add_argument("--config", type=Path, required=True, help="the draining plan's config")
     five.add_argument("--state-dir", type=Path, required=True, help="the draining plan's state directory")
@@ -4232,9 +4568,15 @@ def main(argv=None):
         parser.error("--min-age-hours is 0 or more")
     if args.step == "dispatch" and args.failed_min_age_hours < 0:
         parser.error("--failed-min-age-hours is 0 or more")
+    if args.step == "dispatch" and min(args.gold_wait_hours, args.gold_wait_pages,
+                                           args.gold_wait_journals_under) < 0:
+        parser.error("--gold-wait-hours, --gold-wait-pages and --gold-wait-journals-under are 0 or more")
+    if args.step == "dispatch" and args.gold_wait_hours and not args.include_held:
+        parser.error("--gold-wait-hours goes with --include-held")
     try:
         return {"dispatch": dispatch, "bridge": bridge, "bridge-locks": bridge_locks, "db": db,
-                "restore-held": restore_held, "reconcile": reconcile}[args.step](args)
+                "restore-held": restore_held, "restore-penn-state": restore_penn_state,
+                "reconcile": reconcile}[args.step](args)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
         message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
         emit({"event": "boinc_archive_failure", "schema_version": SCHEMA_VERSION, "step": args.step,

@@ -269,6 +269,12 @@ replaced it.
   120 s later, with the driver libraries now in the page cache. A counter in the slot allows
   three such postponements, after which the timeout ends `no_gpu`. The deadline and device
   matching are unchanged.
+- **NVIDIA GPU missing from Vulkan.** On some computers BOINC assigns an NVIDIA GPU that the
+  listing doesn't show, and every task there used to fail within a second. The app now postpones
+  the task the same way, up to three times and two hours apart, with a message in BOINC Manager
+  that restarting the computer may help. After that it ends `no_gpu`. `diag.txt` keeps what
+  `nvidia-smi` says, the version of the loaded kernel module, and whether the Vulkan driver file
+  exists.
 - **Dropped connections.** On Computer 9 `llama-server` now and then hangs up on a request
   ("chat completion failed: HTTP status code", or "malformed HTTP response"), with no
   out-of-memory report, at about 0.3% of crops. The app treats an empty or garbled status line,

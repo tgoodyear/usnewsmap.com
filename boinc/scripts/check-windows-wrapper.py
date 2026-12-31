@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Verify a Windows docker_wrapper artifact's checksum, upstream source pin, PE32+ x86_64 header and
-temporary exit patch."""
+temporary exit, suspend and CPU limit patches."""
 from __future__ import annotations
 
 import argparse
@@ -14,9 +14,16 @@ CPU = {
     "windows_x86_64": IMAGE_FILE_MACHINE_AMD64,
 }
 MACHINE = CPU
-# The name of the file only a wrapper with patch-wrapper-temporary-exit.py writes. A stock one gets a
-# task that asked for a retry aborted or finished without outputs (#2732).
-PATCH_MARK = b"usnm_wrapper_stopped"
+# Text that only a wrapper built with each of these patches contains. A stock one gets a task that
+# asked for a retry aborted or finished without outputs (#2732), and lets a container run on after
+# the volunteer has suspended BOINC (#2796). Without the CPU limit patch, tasks fail where Podman
+# can't limit a container (#2748), and without the start retry patch, where it is too busy to start one.
+PATCH_MARKS = {
+    "patch-wrapper-temporary-exit.py": b"the app asked for a temporary exit",
+    "patch-wrapper-suspend.py": b"can't stop the container; trying again",
+    "patch-wrapper-start-retry.py": b"the container can\'t be started now; trying again",
+    "patch-wrapper-cpu-limit.py": b"no CPU, memory or process limit is possible here",
+}
 
 
 def machine(data: bytes) -> int:
@@ -46,8 +53,9 @@ def check(wrapper: Path, platform: str, digest: str, source_pin: Path) -> None:
         raise ValueError("wrapper SHA-256 mismatch")
     if CPU[platform] not in architectures(data):
         raise ValueError("wrapper lacks the selected Windows architecture")
-    if PATCH_MARK not in data:
-        raise ValueError("wrapper was built without boinc/scripts/patch-wrapper-temporary-exit.py")
+    for patch, mark in PATCH_MARKS.items():
+        if mark not in data:
+            raise ValueError(f"wrapper was built without boinc/scripts/{patch}")
     root = Path(__file__).resolve().parents[2]
     pinned = [
         line.removeprefix("ARG BOINC_COMMIT=")

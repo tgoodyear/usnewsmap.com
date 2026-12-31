@@ -1,4 +1,4 @@
-"""Pick the pages for the JP2 vs JPEG run from what pve-big already holds (#296, #368).
+"""Pick the pages for the JP2 vs JPEG run from what the storage host already holds (#296, #368).
 
 English and the other languages come from the scan fetcher's earlier
 stratified sample (scans/sample/, full-size IIIF JPEGs); German comes from the

@@ -54,6 +54,25 @@ jobs:
         env:
           ENGINE_IMAGE: ${{ steps.engine.outputs.image }}
         run: python3 boinc/scripts/smoke-ndlocr-worker.py --image "$IMAGE:ndlocr-lite-worker-$GITHUB_SHA" --engine-image "$ENGINE_IMAGE" --work "$GITHUB_WORKSPACE/ndlocr-worker-smoke"
+      # The image under the wrapper that volunteers get, on a real Podman, before any push (#2796).
+      # A failed bake is tried once more, as in .github/actions/boinc-worker-build.
+      - id: wrapper
+        continue-on-error: true
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
+        with:
+          source: .
+          files: boinc/images/ci.hcl
+          targets: wrapper
+      - if: steps.wrapper.outcome == 'failure'
+        run: sleep 60
+      - if: steps.wrapper.outcome == 'failure'
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
+        with:
+          source: .
+          files: boinc/images/ci.hcl
+          targets: wrapper
+      - name: Suspend, resume and stop the worker under the volunteers' wrapper
+        run: boinc/scripts/check-ocr-image.sh --app usnm_ndlocr --image "$IMAGE:ndlocr-lite-worker-$GITHUB_SHA" --wrapper boinc-wrapper/docker_wrapper
       - name: Publish reviewed engine
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         env:

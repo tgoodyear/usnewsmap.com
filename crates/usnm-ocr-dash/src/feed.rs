@@ -15,10 +15,10 @@ const CHECKS: [&str; 7] = [
     "controller_tick",
     "collection",
 ];
-/// Opt-in checks (#1462, #1698, #1715, #1898, #2118, #2508, #2052, and the BOINC database's backups and replica): each appears
+/// Opt-in checks (#1462, #1698, #1715, #1898, #2118, #2508, #2052, #2796, and the BOINC database's backups and replica): each appears
 /// at most once, and no other code is accepted. Deploy a dashboard that knows a code before an
 /// evaluator config turns it on.
-const OPTIONAL_CHECKS: [&str; 14] = [
+const OPTIONAL_CHECKS: [&str; 15] = [
     "feeder_allocation",
     "general_admission",
     "controller_cap",
@@ -33,6 +33,7 @@ const OPTIONAL_CHECKS: [&str; 14] = [
     "main_timer_stopped",
     "server_root_disk",
     "archive_timer_stopped",
+    "wrapper_stops",
 ];
 const MAX_BYTES: u64 = 65536;
 /// feed_collect's own-client limit: a shortage check can't exclude more hosts than that.
@@ -143,6 +144,11 @@ pub struct Check {
     /// fires under.
     pub free_gb: Option<f64>,
     pub threshold_gb: Option<f64>,
+    /// wrapper_stops (#2796): tasks whose container couldn't be stopped, on how many computers,
+    /// and the app versions, such as "usnm_ocr 114".
+    pub results: Option<u64>,
+    pub hosts: Option<u64>,
+    pub versions: Option<Vec<String>>,
     /// The source an unknown check waits on, such as "source:server".
     pub cause: Option<String>,
     /// cpu_shortage and gpu_shortage (#1698): own hosts left out because their running tasks
@@ -484,6 +490,27 @@ mod tests {
         let stopped = view.checks.last().unwrap();
         assert_eq!(stopped.reason.as_deref(), Some("archive_timer_stopped"));
         assert_eq!(stopped.seconds, Some(22200.0));
+        value["checks"].as_array_mut().unwrap().push(check);
+        assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
+    }
+
+    #[test]
+    fn the_wrapper_stops_check_is_accepted_once() {
+        let now = Utc::now();
+        let mut value = document(now.timestamp());
+        let check = json!({
+            "code": "wrapper_stops", "state": "firing", "duration_s": 0, "threshold_s": 0,
+            "reason": "container_not_stopped", "seconds": 600, "results": 3, "hosts": 2,
+            "versions": ["usnm_ocr 114"]
+        });
+        value["checks"].as_array_mut().unwrap().push(check.clone());
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        let stops = view.checks.last().unwrap();
+        assert_eq!((stops.results, stops.hosts), (Some(3), Some(2)));
+        assert_eq!(
+            stops.versions.as_deref(),
+            Some(&["usnm_ocr 114".to_string()][..])
+        );
         value["checks"].as_array_mut().unwrap().push(check);
         assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
     }

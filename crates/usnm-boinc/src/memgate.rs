@@ -67,7 +67,11 @@ pub const ASSEMBLY: &str = "assembly";
 /// Left by our `docker_wrapper` when it killed the container itself, because it couldn't get the
 /// container's status (`boinc/scripts/patch-wrapper-temporary-exit.py`).
 const WRAPPER_STOPPED_FILE: &str = "usnm_wrapper_stopped";
-/// What such a stop is counted under: towards [`MAX_KILLS`], and not against a page.
+/// Left by our `docker_wrapper` when it killed the container because BOINC suspended or quit and
+/// nothing else stopped the work (`boinc/scripts/patch-wrapper-suspend.py`). It counts nowhere: a
+/// volunteer may suspend as often as they like.
+const WRAPPER_SUSPENDED_FILE: &str = "usnm_wrapper_suspended";
+/// What a [`WRAPPER_STOPPED_FILE`] stop is counted under: towards [`MAX_KILLS`], and not against a page.
 const WRAPPER: &str = "wrapper";
 /// How often a read looks whether its request is still in the slot.
 const REQUEST_CHECK: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 5000 });
@@ -289,17 +293,9 @@ fn check_headroom(
 /// Asks the client to end this run of the task and start it again in `secs` seconds.
 fn temporary_exit(work: &Path, secs: u32, reason: &str) -> anyhow::Result<()> {
     // Readable by the host client, which may run as another user than the container.
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        Some(fs::Permissions::from_mode(0o644))
-    };
-    #[cfg(not(unix))]
-    let mode = None;
-    crate::atomic_with_permissions(
+    crate::atomic_in_slot(
         &work.join(TEMPORARY_EXIT_FILE),
         format!("{secs}\n{reason}\n").as_bytes(),
-        mode,
     )
     .context("writing the temporary exit")
 }
@@ -469,10 +465,13 @@ impl Memory {
         let mut kills = Kills::load(&self.work);
         let boot = boot_id(&self.sources);
         let stopped = fs::remove_file(self.work.join(WRAPPER_STOPPED_FILE)).is_ok();
+        let suspended = fs::remove_file(self.work.join(WRAPPER_SUSPENDED_FILE)).is_ok();
         if let Some(last) = kills.reading.take() {
             let then = kills.boot.take();
             if then.is_some() && boot.is_some() && then != boot {
                 eprintln!("usnm memory check: the machine restarted while reading page {last}");
+            } else if suspended {
+                eprintln!("usnm memory check: the last run was stopped for BOINC, at page {last}");
             } else if stopped {
                 kills.add(WRAPPER);
                 eprintln!("usnm memory check: the wrapper stopped the last run, at page {last}");
@@ -1058,6 +1057,25 @@ pub(crate) mod tests {
         let kills = Kills::load(work.path());
         assert_eq!((kills.of("p1"), kills.total()), (0, MAX_PAGE_KILLS + 1));
         assert!(!work.path().join(WRAPPER_STOPPED_FILE).exists());
+    }
+
+    /// It also does when BOINC is suspended and it can't pause or freeze it: that counts nowhere.
+    #[tokio::test]
+    async fn a_run_stopped_for_a_suspend_is_not_counted() {
+        let work = tempfile::tempdir().unwrap();
+        let memory = Memory::unreadable(work.path());
+        for _ in 0..=MAX_KILLS {
+            let stopped = memory.read("p1", std::future::pending::<anyhow::Result<()>>());
+            assert!(tokio::time::timeout(Duration::from_millis(20), stopped)
+                .await
+                .is_err());
+            fs::write(work.path().join(WRAPPER_SUSPENDED_FILE), "").unwrap();
+        }
+        let read = async { anyhow::Ok(()) };
+        assert!(memory.read("p1", read).await.unwrap().unwrap().is_ok());
+        let kills = Kills::load(work.path());
+        assert_eq!((kills.of("p1"), kills.total()), (0, 0));
+        assert!(!work.path().join(WRAPPER_SUSPENDED_FILE).exists());
     }
 
     /// Loading a bundle that is killed too often goes on without a request: it fails no page.

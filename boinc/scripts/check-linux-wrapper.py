@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Verify a Linux docker_wrapper's architecture, the glibc it needs and the temporary exit patch,
-plus, for a separately built artifact, its checksum and upstream source pin.
+"""Verify a Linux docker_wrapper's architecture, the glibc it needs, the temporary exit, suspend and
+CPU limit patches, plus, for a separately built artifact, its checksum and upstream source pin.
 
 --server-built checks the wrapper the server image was built with: the image digest already pins its
 bytes and its source, so there's no separate checksum or pin to compare."""
@@ -19,9 +19,16 @@ CPU = {
 MACHINE = CPU
 # The oldest glibc a volunteer's computer may have: Debian 11 and Ubuntu 20.04.
 OLDEST_GLIBC = (2, 31)
-# The name of the file only a wrapper with patch-wrapper-temporary-exit.py writes. A stock one gets a
-# task that asked for a retry aborted or finished without outputs (#2732).
-PATCH_MARK = b"usnm_wrapper_stopped"
+# Text that only a wrapper built with each of these patches contains. A stock one gets a task that
+# asked for a retry aborted or finished without outputs (#2732), and lets a container run on after
+# the volunteer has suspended BOINC (#2796). Without the CPU limit patch, tasks fail where Podman
+# can't limit a container (#2748), and without the start retry patch, where it is too busy to start one.
+PATCH_MARKS = {
+    "patch-wrapper-temporary-exit.py": b"the app asked for a temporary exit",
+    "patch-wrapper-suspend.py": b"can't stop the container; trying again",
+    "patch-wrapper-start-retry.py": b"the container can\'t be started now; trying again",
+    "patch-wrapper-cpu-limit.py": b"no CPU, memory or process limit is possible here",
+}
 PT_LOAD, PT_DYNAMIC = 1, 2
 DT_NULL, DT_STRTAB, DT_VERNEED, DT_VERNEEDNUM = 0, 5, 0x6FFFFFFE, 0x6FFFFFFF
 
@@ -110,8 +117,9 @@ def check_binary(data: bytes, platform: str) -> None:
     if CPU[platform] not in architectures(data):
         raise ValueError("wrapper lacks the selected Linux architecture")
     check_glibc(data)
-    if PATCH_MARK not in data:
-        raise ValueError("wrapper was built without boinc/scripts/patch-wrapper-temporary-exit.py")
+    for patch, mark in PATCH_MARKS.items():
+        if mark not in data:
+            raise ValueError(f"wrapper was built without boinc/scripts/{patch}")
 
 
 def check(wrapper: Path, platform: str, digest: str, source_pin: Path) -> None:

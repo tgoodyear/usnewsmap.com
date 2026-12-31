@@ -5,8 +5,60 @@
 //! paths, IP addresses and the seed plan's settings.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use anyhow::bail;
 
 use crate::view::View;
+
+/// The lab's own domains and host names (`--lab-names`). They come from the
+/// settings, never from this file: the repository is public.
+static LAB_NAMES: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Sets the names [`scrub`] takes out, once, before anything is served.
+pub fn set_lab_names(names: &[String]) -> anyhow::Result<()> {
+    let names: Vec<String> = names
+        .iter()
+        .map(|n| n.trim().trim_matches('.').to_ascii_lowercase())
+        .collect();
+    for n in &names {
+        let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+        // Neither end is a hyphen: `scrub` leaves the ones that end a word out of the match.
+        if n.is_empty() || !n.chars().all(ok) || n.starts_with('-') || n.ends_with('-') {
+            bail!("--lab-names: {n:?} is not a domain or host name");
+        }
+    }
+    if LAB_NAMES.set(names).is_err() {
+        bail!("the lab names are already set");
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn lab_names() -> &'static [String] {
+    LAB_NAMES.get().map_or(&[], Vec::as_slice)
+}
+
+/// The tests' lab: one domain and one bare host name.
+#[cfg(test)]
+fn lab_names() -> &'static [String] {
+    LAB_NAMES.get_or_init(|| vec!["lab.example".into(), "node-a".into()])
+}
+
+/// Whether `word` (lower case) names one of the lab's hosts: a domain in
+/// `names`, or a bare host name there that isn't part of a longer run of
+/// letters and digits (`node-a`, `node-a.lan`, `queue_node-a_failed`).
+fn names_lab_host(word: &str, names: &[String]) -> bool {
+    names.iter().any(|n| {
+        if n.contains('.') {
+            return word.contains(n.as_str());
+        }
+        word.match_indices(n.as_str()).any(|(at, _)| {
+            let edge = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric());
+            edge(word[..at].chars().next_back()) && edge(word[at + n.len()..].chars().next())
+        })
+    })
+}
 
 /// Where a path starts that the page must not show.
 const PATH_ROOTS: &[&str] = &[
@@ -39,7 +91,8 @@ fn label_for(word: &str) -> Option<&'static str> {
         .split('/')
         .next()
         .unwrap_or_default();
-    if host.contains("tjg.fyi") || host == "pve" || host.starts_with("pve-") {
+    // `pve` is Proxmox's own default host name.
+    if names_lab_host(&lower, lab_names()) || host == "pve" || host.starts_with("pve-") {
         return Some("a lab host");
     }
     if host.contains("ocr-node") {
@@ -90,7 +143,7 @@ pub fn scrub(s: &str) -> String {
             i += 1;
         }
         let word: String = chars[start..i].iter().collect();
-        // "CT 212", "VM 104", "CT212", "VM205".
+        // "CT 912", "VM 904", "CT912", "VM905".
         let numbered = |w: &str| {
             let (label, rest) = if let Some(r) = w.strip_prefix("CT") {
                 ("a container", r)
@@ -144,12 +197,10 @@ pub fn scrub(s: &str) -> String {
 }
 
 /// A failure reason. One from a series name has spaces for its hyphens, which
-/// would hide a name from [`scrub`], so it is looked at joined up too.
+/// would hide a name from [`scrub`], so what is left is looked at joined up too.
 fn scrub_reason(s: &str) -> String {
-    match label_for(&s.replace(' ', "-")) {
-        Some(label) => label.to_owned(),
-        None => scrub(s),
-    }
+    let s = scrub(s);
+    label_for(&s.replace(' ', "-")).map_or(s, str::to_owned)
 }
 
 fn scrub_opt(s: &mut Option<String>) {
@@ -392,31 +443,58 @@ mod tests {
     #[test]
     fn scrub_replaces_lab_words_and_keeps_the_rest() {
         let s = scrub(
-            "can't read /tank/ocr/scans/status-full.json on pve-big (CT 212), \
-             usnm-ocr-node3 at 192.0.2.7:8381 via ocr.tjg.fyi, http://192.0.2.8:8381/status; [2001:db8::1]:80; VM205 down",
+            "can't read /tank/ocr/scans/status-full.json on pve-lab (CT 912), \
+             usnm-ocr-node3 at 192.0.2.7:8381 via ocr.lab.example, http://192.0.2.8:8381/status; [2001:db8::1]:80; VM905 down",
         );
         for bad in [
-            "/tank", "pve", "CT 212", "node3", "192.0.2", "tjg", "2001:db8", "VM205",
+            "/tank",
+            "pve",
+            "CT 912",
+            "node3",
+            "192.0.2",
+            "lab.example",
+            "2001:db8",
+            "VM905",
         ] {
             assert!(!s.contains(bad), "{bad} in {s}");
         }
         assert!(s.starts_with("can't read a local path on a lab host (a container)"));
         assert!(s.ends_with("a VM down"), "{s}");
         for leak in [
-            "could not start VM205.",
-            "CT212.",
+            "could not start VM905.",
+            "CT912.",
             "at [::1]:8381 and [2001:db8::]:8381, or 2001:db8::7.",
             "missing /data/scans/status-full.json, tank/ocr/scans/status-full.json",
         ] {
             let s = scrub(leak);
-            for bad in ["205", "212", "::", "db8", "/data", "tank/", "status-full"] {
+            for bad in ["905", "912", "::", "db8", "/data", "tank/", "status-full"] {
                 assert!(!s.contains(bad), "{bad} in {s}");
             }
         }
-        assert_eq!(scrub("could not start VM205."), "could not start a VM.");
+        assert_eq!(scrub("could not start VM905."), "could not start a VM.");
         assert_eq!(
             scrub("at 19:24:44 runs:observed"),
             "at 19:24:44 runs:observed"
+        );
+        assert_eq!(
+            scrub("node-a, node-a.lan:80 and NODE-A-mesh; node-ab stays"),
+            "a lab host, a lab host and a lab host; node-ab stays"
+        );
+        for leak in [
+            "node-a_logs",
+            "queue_node-a_failed",
+            "_node-a",
+            "old-node-a:80",
+            "//x.example/logs/node-a/1",
+            "node-ab_node-a",
+        ] {
+            assert_eq!(scrub(leak), "a lab host", "{leak}");
+        }
+        assert_eq!(scrub("xnode-a node-a1"), "xnode-a node-a1");
+        assert_eq!(scrub_reason("queue on node a failed"), "a lab host");
+        assert_eq!(
+            scrub_reason("queue on node-a failed"),
+            "queue on a lab host failed"
         );
         let mut names = BTreeMap::new();
         assert_eq!(
@@ -426,6 +504,13 @@ mod tests {
         assert_eq!(scrub_id("usnm-ocr-node4", &mut names), "worker2");
         let keep = "https://tile.loc.gov/storage-services/x/0746.jp2: holding, v1.2.3";
         assert_eq!(scrub(keep), keep);
+    }
+
+    #[test]
+    fn lab_names_are_checked() {
+        for bad in ["", " ", "a b", "http://x", "node-a-", "node-a-.", "-a"] {
+            assert!(set_lab_names(&[bad.to_owned()]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

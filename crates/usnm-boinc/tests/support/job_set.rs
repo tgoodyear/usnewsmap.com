@@ -40,6 +40,24 @@ fn single(root: &Path, id: &str) -> (Job, Files) {
     (job, vec![("page", page), ("request.json", request)])
 }
 
+/// The files the BOINC client gives the worker for a bundle of these jobs, and its first job.
+fn bundled(root: &Path, ids: [&String; 2]) -> (Job, Files) {
+    let (mut jobs, mut scans) = (Vec::new(), Vec::new());
+    for id in ids {
+        let (job, files) = single(root, id);
+        jobs.push(job);
+        scans.extend(&files[0].1);
+    }
+    let first = jobs[0].clone();
+    let bundle = Bundle::new(jobs).unwrap();
+    bundle.validate().unwrap();
+    let files = vec![
+        (PAGES_FILE, scans),
+        (JOB_FILE, serde_json::to_vec_pretty(&bundle).unwrap()),
+    ];
+    (first, files)
+}
+
 /// A retry of job `id`, after every copy of its workunit failed.
 async fn retried(fx: &Fixture, id: &str, version: u32, image: &str) -> String {
     let root = &fx.options.root;
@@ -149,22 +167,30 @@ async fn kinds(version: u32, image: &str) -> BTreeMap<&'static str, Files> {
     assert_eq!(gate::kind(&job, false).unwrap(), "retry");
     set.insert("retry", files);
 
-    let (mut jobs, mut scans) = (Vec::new(), Vec::new());
-    for seq in [4, 5] {
-        let (job, files) = single(root, &ids[&seq]);
-        jobs.push(job);
-        scans.extend(&files[0].1);
-    }
-    assert_eq!(gate::kind(&jobs[0], true).unwrap(), "bundle");
-    let bundle = Bundle::new(jobs).unwrap();
-    bundle.validate().unwrap();
-    set.insert(
-        "bundle",
-        vec![
-            (PAGES_FILE, scans),
-            (JOB_FILE, serde_json::to_vec_pretty(&bundle).unwrap()),
-        ],
-    );
+    let (job, files) = bundled(root, [&ids[&4], &ids[&5]]);
+    assert_eq!(gate::kind(&job, true).unwrap(), "bundle");
+    set.insert("bundle", files);
+
+    // The same three kinds from a column-cut plan (#2122).
+    let mut fx = Fixture::new("eng").await;
+    fx.options.image = image.into();
+    fx.options.column_cut = true;
+    fx.cohort(4, 0);
+    let ids = export_with(&fx, &fx.options).await.unwrap();
+    let root = &fx.options.root;
+
+    let (job, files) = single(root, &ids[0]);
+    assert_eq!(gate::kind(&job, false).unwrap(), "page-column-cut");
+    set.insert("page-column-cut", files);
+
+    let child = retried(&fx, &ids[1], version, image).await;
+    let (job, files) = single(root, &child);
+    assert_eq!(gate::kind(&job, false).unwrap(), "retry-column-cut");
+    set.insert("retry-column-cut", files);
+
+    let (job, files) = bundled(root, [&ids[2], &ids[3]]);
+    assert_eq!(gate::kind(&job, true).unwrap(), "bundle-column-cut");
+    set.insert("bundle-column-cut", files);
 
     let mut fx = Fixture::new("eng").await;
     fx.options.image = image.into();

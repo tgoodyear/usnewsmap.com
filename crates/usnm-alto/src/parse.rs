@@ -43,44 +43,96 @@ impl Default for ParseOptions {
 pub const LINE_MERGE_SOFTWARE: &str = "usnm-boinc line merge";
 
 /// Whether stored ALTO says it is a line merge: its `Description` has a `postProcessingStep`
-/// whose software is [`LINE_MERGE_SOFTWARE`]. The file doesn't say which lines were read
-/// again. `xml` is taken as already checked; one that doesn't read is `false`.
+/// whose software is [`LINE_MERGE_SOFTWARE`]. `xml` is taken as already checked; one that
+/// doesn't read is `false`. [`line_merge_lines`] says which lines were read again.
 pub fn is_line_merge(xml: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(xml) else {
-        return false;
-    };
+    line_merge_settings(xml).is_some()
+}
+
+/// The `processingStepSettings` of a line merge's `postProcessingStep`, empty when it has
+/// none. `None` for a file that isn't a line merge.
+fn line_merge_settings(xml: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(xml).ok()?;
     let mut reader = quick_xml::Reader::from_str(text);
-    let (mut in_post, mut in_name) = (false, false);
-    let mut name = String::new();
+    let (mut in_post, mut in_name, mut in_settings) = (false, false, false);
+    let (mut name, mut settings) = (String::new(), String::new());
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 // The steps are in the Description, which comes first.
-                "Layout" => return false,
-                "postProcessingStep" => in_post = true,
+                "Layout" => return None,
+                "postProcessingStep" => {
+                    in_post = true;
+                    settings.clear();
+                }
+                "processingStepSettings" if in_post => in_settings = true,
                 "softwareName" if in_post => {
                     in_name = true;
                     name.clear();
                 }
                 _ => {}
             },
-            Ok(Event::Text(t)) if in_name => {
-                name.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0));
+            Ok(Event::Text(t)) if in_name || in_settings => {
+                let t = t.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                if in_name {
+                    name.push_str(&t);
+                } else {
+                    settings.push_str(&t);
+                }
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 "postProcessingStep" => in_post = false,
+                "processingStepSettings" => in_settings = false,
                 "softwareName" if in_name => {
                     if name.trim() == LINE_MERGE_SOFTWARE {
-                        return true;
+                        return Some(settings);
                     }
                     in_name = false;
                 }
                 _ => {}
             },
-            Ok(Event::Eof) | Err(_) => return false,
+            Ok(Event::Eof) | Err(_) => return None,
             Ok(_) => {}
         }
     }
+}
+
+/// The setting of a line merge's `postProcessingStep` that counts the lines whose text is
+/// the model's.
+pub const LINE_MERGE_MODEL_LINES: &str = "lines_model";
+
+/// Which lines of a line merge are ours, for each line of each of `page`'s blocks, where
+/// `page` is `xml` parsed.
+///
+/// The file has no mark on the lines, but the merge writes the ones the model read in one
+/// way: every word has its line's box and no confidence. It also counts them
+/// ([`LINE_MERGE_MODEL_LINES`]). Every line of ours has that form, so when as many lines have
+/// it as the file counts, those are ours and no other is. A line of LoC's can have it too (one
+/// word with no confidence, as wide as its line), and the count then differs: the answer is
+/// `None`, as for a file that gives no count or isn't a line merge, and never a guess.
+pub fn line_merge_lines(xml: &[u8], page: &Page) -> Option<Vec<Vec<bool>>> {
+    let settings = line_merge_settings(xml)?;
+    let count: usize = settings
+        .lines()
+        .filter_map(|l| l.trim().split_once('='))
+        .find(|(k, _)| *k == LINE_MERGE_MODEL_LINES)?
+        .1
+        .parse()
+        .ok()?;
+    let ours: Vec<Vec<bool>> = page
+        .blocks
+        .iter()
+        .map(|b| {
+            b.lines
+                .iter()
+                .map(|l| {
+                    !l.words.is_empty()
+                        && l.words.iter().all(|w| w.conf.is_none() && w.rect == l.rect)
+                })
+                .collect()
+        })
+        .collect();
+    (ours.iter().flatten().filter(|o| **o).count() == count).then_some(ours)
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -579,6 +631,46 @@ mod tests {
             doc(LINE_MERGE_SOFTWARE, "", LINE_MERGE_SOFTWARE).as_bytes()
         ));
         assert!(!is_line_merge(b"not xml <"));
+    }
+
+    #[test]
+    fn a_line_merges_lines_are_told_apart_only_when_the_count_agrees() {
+        let doc = |settings: &str, software: &str| {
+            format!(
+                r#"<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><Description><MeasurementUnit>pixel</MeasurementUnit>
+<OCRProcessing ID="OCR_0"><ocrProcessingStep><processingStepSettings>lines_model=9</processingStepSettings></ocrProcessingStep><postProcessingStep>{settings}<processingSoftware><softwareName>{software}</softwareName></processingSoftware></postProcessingStep></OCRProcessing></Description>
+<Layout><Page ID="p" WIDTH="100" HEIGHT="100"><PrintSpace><TextBlock HPOS="0" VPOS="0" WIDTH="100" HEIGHT="50">
+<TextLine HPOS="0" VPOS="0" WIDTH="100" HEIGHT="10"><String CONTENT="a" HPOS="0" VPOS="0" WIDTH="100" HEIGHT="10"/><SP/><String CONTENT="b" HPOS="0" VPOS="0" WIDTH="100" HEIGHT="10"/></TextLine>
+<TextLine HPOS="0" VPOS="10" WIDTH="100" HEIGHT="10"><String CONTENT="c" HPOS="0" VPOS="10" WIDTH="40" HEIGHT="10"/></TextLine>
+<TextLine HPOS="0" VPOS="20" WIDTH="100" HEIGHT="10"><String CONTENT="d" WC="0.5" HPOS="0" VPOS="20" WIDTH="100" HEIGHT="10"/></TextLine>
+</TextBlock></PrintSpace></Page></Layout></alto>"#
+            )
+        };
+        let lines = |settings: &str, software: &str| {
+            let xml = doc(settings, software);
+            let page = parse(xml.as_bytes(), &ParseOptions::default()).unwrap();
+            line_merge_lines(xml.as_bytes(), &page)
+        };
+        let set = |s: &str| format!("<processingStepSettings>{s}</processingStepSettings>");
+        // A word with a box of its own, and one with a confidence, are LoC's.
+        assert_eq!(
+            lines(
+                &set("lines_read=2\nlines_model=1\nlines_fallback=1"),
+                LINE_MERGE_SOFTWARE
+            ),
+            Some(vec![vec![true, false, false]])
+        );
+        // Another count, no count, no settings, and a file that isn't a merge.
+        for (settings, software) in [
+            (set("lines_model=2"), LINE_MERGE_SOFTWARE),
+            (set("lines_model=0"), LINE_MERGE_SOFTWARE),
+            (set("lines_read=1"), LINE_MERGE_SOFTWARE),
+            (set("lines_model=x"), LINE_MERGE_SOFTWARE),
+            (String::new(), LINE_MERGE_SOFTWARE),
+            (set("lines_model=1"), "deskew"),
+        ] {
+            assert_eq!(lines(&settings, software), None, "{settings} {software}");
+        }
     }
 
     #[test]

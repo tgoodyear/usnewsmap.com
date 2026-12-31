@@ -8,6 +8,7 @@ import itertools
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -33,7 +34,7 @@ def config():
     return {
         "schema_version": 1, "env": "dev", "account": "exchange123", "plan": "batch-test",
         "batch": "test_batch", "manifest": "v1/manifest.parquet", "image": "sha256:" + "a" * 64,
-        "push_command": ["ssh", "-o", "BatchMode=yes", "root@pve.example", "pct", "exec", "211",
+        "push_command": ["ssh", "-o", "BatchMode=yes", "root@pve.example", "pct", "exec", "911",
                          "--", "/opt/usnm/scripts/ocr-node/push-boinc-scan.sh"],
         "scans_root": "/tank/ocr/scans", "manifests_root": "/tank/ocr/manifests",
         "batch_size": 2, "max_pending": 4, "pages_per_host": 2,
@@ -3240,6 +3241,29 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
         self.assertNotIn("native_recollect", self.state)
 
+    def test_a_kept_result_left_for_want_of_the_trust_list_keeps_its_one_try(self):
+        # #2738: nothing was tried on these, so they are not off the list, but the tick still fails.
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        ids = sorted(self.state["native_paused"]["jobs"])
+        for combined in (False, True):
+            def collect_batch(pairs):
+                error = RuntimeError("bridge/spool-out failed")
+                error.uncollected = ids[:3]
+                batch.raise_transport_errors([error, *([batch.FailureReceiptError("no receipt")] if combined else [])])
+            self.fake.collect_batch = collect_batch
+            with self.assertRaisesRegex(RuntimeError, "spool-out failed"):
+                self.tick(resume_native=not combined)
+            self.assertEqual(self.state["native_recollect"], ids[:3])
+        del self.fake.collect_batch
+        self.fake.actions.clear()
+        self.tick()
+        self.assertEqual(sorted(a[1] for a in self.fake.actions if a[0] == "collect"), ids[:3])
+        self.assertNotIn("native_recollect", self.state)
+
     def test_a_failed_second_collect_fails_the_tick_even_beside_another_unpublished_result(self):
         # Two results kept under a hold, two more returned since. One collect step takes all four
         # and all four fail: the new ones stay unpublished, which used to let the tick end as a
@@ -6336,13 +6360,15 @@ class RenewFake(QueueFake):
     def __init__(self, waiting):
         super().__init__(waiting)
         self.renewals = []
+        self.lock_waits = []
         self.lost = {}
         self.fail = None
         # What the step reports as claimed_at for a claim sent without one (a claim recorded
         # before claimed_at existed): the claim file's own.
         self.file_claimed_at = "2026-11-24T10:00:00.000000Z"
 
-    def renew(self, claims):
+    def renew(self, claims, lock_wait_secs=None):
+        self.lock_waits.append(lock_wait_secs)
         self.actions.append(("renew", len(claims)))
         self.renewals.append(list(claims))
         if self.fail:
@@ -6814,6 +6840,76 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
     def held_due(self, count):
         self.claim([leased(n, NOW - 20 * self.HOUR, NOW + 16 * self.HOUR) for n in range(1, count + 1)])
 
+    def test_a_renewal_gives_the_lock_up_soon_unless_a_lease_is_near_its_end(self):
+        # 30 Dec 2026: a renewal waited 343 s at the gate, and the refill's steps behind it.
+        hour, short = 3600, batch.RENEW_LOCK_WAIT_SECS
+        quarter = int(self.config["lease_hours"]) * hour // 4
+        for left, wait in ((quarter + 60, short), (quarter - 60, None), (-60, None)):
+            with self.subTest(left=left):
+                self.setUp()
+                self.feed.record([leased(1, NOW + left - 4 * quarter, NOW + left)], 1, now=NOW)
+                self.feed.renew_held({}, NOW)
+                self.assertEqual(self.fake.lock_waits, [wait])
+        # One claim near its end is enough for the whole step.
+        self.setUp()
+        self.feed.record([leased(1, NOW - 3 * quarter + 60, NOW + quarter + 60),
+                          leased(2, NOW - 3 * quarter - 60, NOW + quarter - 60)], 2, now=NOW)
+        self.feed.renew_held({}, NOW)
+        self.assertEqual((len(self.fake.renewals[0]), self.fake.lock_waits), (2, [None]))
+        # The clock counts, not the tick's start: earlier steps may have waited long.
+        self.setUp()
+        self.feed.record([leased(1, NOW + 60 - 3 * quarter, NOW + quarter + 60)], 1, now=NOW)
+        with patch.object(batch.time, "time", return_value=NOW + 120):
+            self.feed.renew_held({}, NOW)
+        self.assertEqual(self.fake.lock_waits, [None])
+        # A quarter of a one-hour lease doesn't cover the retry's delay and the next ticks.
+        self.setUp()
+        self.feed.config["lease_hours"] = 1
+        self.feed.record([leased(1, NOW - 2640, NOW + 960)], 1, now=NOW)
+        self.feed.renew_held({}, NOW)
+        self.assertEqual(self.fake.lock_waits, [None])
+        # Nor does a quarter of six hours for a plan that ticks every three.
+        for since, wait in ((3 * hour, None), (1800, short)):
+            self.setUp()
+            self.feed.config["lease_hours"] = 6
+            self.feed.record([leased(1, NOW - 12000, NOW + 9600)], 1, now=NOW)
+            self.state["renew_tick_at"] = NOW - since
+            self.feed.renew_held({}, NOW)
+            self.assertEqual(self.fake.lock_waits, [wait])
+        cfg = {**self.config, "step_command": ["ssh", "boinc.example", "--"]}
+        transport = batch.Transport(cfg, Path("."), step_lock_wait_secs=1200, onprem_handoff=("claim",))
+        sent = []
+        with patch.object(transport, "run", side_effect=lambda argv, *_, **__: sent.append(argv)), \
+                patch.object(transport, "blob", side_effect=ValueError("no summary")):
+            for wait, asked in ((short, str(short)), (None, "1200")):
+                with self.assertRaises(ValueError):
+                    transport.renew([("a_b", "c" * 64, None)], lock_wait_secs=wait)
+                self.assertEqual(sent[-1][sent[-1].index("--lock-wait-secs") + 1], asked)
+
+    def test_a_tick_asks_no_further_renewals_that_can_wait_once_the_lock_stayed_held(self):
+        size, quarter = batch.RENEW_BATCH, int(self.config["lease_hours"]) * 900
+        for left, error, steps in ((quarter + 900, batch.StepLockTimeout("held"), 1),
+                                   (quarter + 900, RuntimeError("renew failed"), 3),
+                                   (quarter - 900, batch.StepLockTimeout("held"), 3)):
+            with self.subTest(left=left, error=error), \
+                    patch.object(batch, "log_event"):
+                self.setUp()
+                self.feed.record([leased(seq, NOW + left - 4 * quarter, NOW + left)
+                                  for seq in range(1, 3 * size + 1)], 3 * size, now=NOW)
+                asked = []
+
+                def renew(claims, lock_wait_secs=None):
+                    asked.append(len(claims))
+                    raise error
+
+                with patch.object(self.fake, "renew", renew), \
+                        patch.object(self.feed, "renew_quota", return_value=3 * size):
+                    self.feed.renew_held({}, NOW)
+                self.assertEqual(asked, [size] * steps)
+                # Those not asked aren't marked as failed: the next tick asks for them.
+                marked = sum("renew_retry_at" in claim for claim in self.feed.claims.values())
+                self.assertEqual(marked, size * steps)
+
     def test_a_tick_renews_enough_steps_for_all_held_claims_within_their_lease(self):
         # 13 Dec 2026: one step a tick renewed 100 of about 115,000 claims and half the leases
         # lapsed. 2,500 held on 36-hour leases, one tick an hour assumed: 9 ticks a quarter-lease,
@@ -6823,6 +6919,46 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.assertEqual([len(r) for r in self.fake.renewals], [batch.RENEW_BATCH] * 3)
         self.assertTrue(all(len(r) <= batch.STEP_IDS for r in self.fake.renewals))
         self.assertEqual(self.state["renew_tick_at"], NOW)
+
+    def test_a_larger_renew_batch_makes_fewer_steps(self):
+        self.held_due(2500)
+        self.fake.renew_batch = 500
+        self.feed.renew_held({}, NOW)
+        self.assertEqual([len(r) for r in self.fake.renewals], [500])  # 9 ticks a quarter-lease cover 4,500
+        self.assertEqual(self.feed.renew_quota(NOW + 9 * self.HOUR), 5 * 500)
+
+    def test_a_renew_step_fits_the_line_podman_reads(self):
+        # Podman refuses an env file with a line of 64 KiB, which 500 of the longest claims pass.
+        self.held_due(2500)
+        self.fake.renew_batch = 500
+        for claim in self.feed.claims.values():
+            claim["claimed_at"] = "2026-11-25T01:02:03.456789+00:00"
+            claim["message"] = "a" * 100
+        self.feed.renew_held({}, NOW)
+        # One step, as the quota says: the claims that don't fit wait for the next tick.
+        [step] = self.fake.renewals
+        self.assertTrue(300 < len(step) < 500, len(step))
+        line = "HANDOFF_RENEW=" + ",".join(batch.renew_entry(*claim) for claim in step)
+        self.assertLess(len(line), 65_536)
+
+    def test_the_transport_takes_a_renew_batch_the_step_accepts(self):
+        for bad in (0, 99, 501):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                batch.Transport(self.config, Path("."), renew_batch=bad)
+        claims = [("sn00000001_1900-01-01_ed-1_seq-1", "a" * 64, "2026-11-25T01:02:03.456789Z")] * 101
+        with self.assertRaisesRegex(ValueError, "too many claims"):
+            batch.Transport(self.config, Path(".")).renew(claims)
+
+        def step(target, name, **variables):
+            sent.update(variables)
+        sent = {}
+        transport = batch.Transport(self.config, Path("."), renew_batch=500)
+        summary = lambda name: {"schema_version": 1, "nonce": sent["RENEW_NONCE"], "renewed": [], "lost": []}
+        with patch.object(transport, "step", side_effect=step), patch.object(transport, "blob", side_effect=summary):
+            transport.renew((claims * 5)[:500])
+        self.assertLessEqual(len(sent["HANDOFF_RENEW"]), batch.RENEW_LIST_CHARS)
+        with self.assertRaisesRegex(ValueError, "too long a list"):
+            transport.renew([("a" * 40, "b" * 64, "c" * 32)] * 500)
 
     def test_the_quota_follows_the_measured_tick_interval(self):
         self.held_due(2500)
@@ -6871,7 +7007,7 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.held_due(2500)
         renew = self.fake.renew
 
-        def first_fails(claims):
+        def first_fails(claims, **_):
             if not self.fake.renewals:
                 self.fake.renewals.append(list(claims))
                 raise RuntimeError("renew step failed")
@@ -6886,7 +7022,7 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         # The step waited 1,200 s for the hand-off lock after the tick's start.
         self.held_due(1)
 
-        def fails(claims):
+        def fails(claims, **_):
             raise RuntimeError("renew step failed")
         self.fake.renew = fails
         with patch.object(batch.time, "time", return_value=NOW + 1200):
@@ -7231,6 +7367,135 @@ class BundleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unit_pages_now"):
                 batch.load_config(path)
 
+    def rotated(self, **extra):
+        """A bundling plan that began with the worker `record` has, 106, and now has 114."""
+        before = dict(queue_config(), pages_per_unit={"ocr-bulk": 2}, bundle_app_version=106,
+                      batch_size=4, max_pending=12, pages_per_host=12)
+        old = {"image": before["image"], "bundle_app_version": 106}
+        return before, {**before, "image": "sha256:" + "b" * 64, "bundle_app_version": 114,
+                        "earlier_workers": [old], **extra}
+
+    def test_a_changed_worker_keeps_the_plans_digest(self):
+        before, after = self.rotated()
+        new = {"image": after["image"], "bundle_app_version": 114}
+        old = after["earlier_workers"][0]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+
+            def load(value):
+                path.write_text(json.dumps({k: v for k, v in value.items() if k != "pages"}))
+                return batch.load_config(path)
+
+            digest = batch.digest(load(before))
+            back = {**before, "earlier_workers": [old, new]}
+            for config in (after, back):
+                self.assertEqual(batch.digest(load(config)), digest)
+                self.assertEqual(batch.worker_pins(config), {old["image"]: 106, new["image"]: 114})
+            # The same change without the list is another plan.
+            self.assertNotEqual(batch.digest(load({**before, **new})), digest)
+
+            def many(count):
+                return [{"image": f"sha256:{n:064x}", "bundle_app_version": n} for n in range(1, count + 1)]
+
+            # Eight workers with the present one, so that the list for going back holds them all.
+            load({**after, "earlier_workers": many(7)})
+            for bad in ([], {}, [old, old], [{"image": old["image"]}], [{**old, "bundle_app_version": True}],
+                        [{**old, "image": "x"}], [{**new, "bundle_app_version": 113}], [{**old, "more": 1}], None,
+                        [{**old, "bundle_app_version": 114}], [{**old, "bundle_app_version": 1000000000}],
+                        [old, {"image": "sha256:" + "c" * 64, "bundle_app_version": 106}],
+                        many(8)):
+                with self.assertRaisesRegex(ValueError, "earlier_workers|earlier worker"):
+                    load({**after, "earlier_workers": bad})
+            unpinned = {k: v for k, v in after.items() if k not in ("bundle_app_version", "pages_per_unit")}
+            alone = {k: v for k, v in after.items() if k != "pages_per_unit"}
+            for bad in (unpinned, alone, {**after, "pages_per_unit": {"ocr-bulk": 1}}):
+                with self.assertRaisesRegex(ValueError, "earlier_workers"):
+                    load(bad)
+
+    def test_a_plan_with_a_new_worker_goes_on_with_the_earlier_ones_jobs(self):
+        _, cfg = self.rotated()
+        served = [{"platform": "x86_64-pc-linux-gnu", "plan_class": "docker", "version_num": n}
+                  for n in (106, 114)]
+
+        class Rotating(QueueFake):
+            minimum = 106
+            plan_image = cfg["image"]
+
+            def __init__(self, waiting):
+                super().__init__(waiting)
+                self.sent, self.exported = [], []
+
+            def inventory(self):
+                return {**super().inventory(),
+                        "ocr_app_versions": {"min_version": self.minimum, "versions": served}}
+
+            def export(self, pages, job_ids=(), image=None):
+                self.exported.append((image, sorted(page["page"][-1] for page in pages)))
+                before = len(self.rows)
+                super().export(pages, job_ids)
+                for row in self.rows:
+                    if row["stage"] == "prepared" and row["job"]["message"]["page"] in {p["page"] for p in pages}:
+                        row["stage"] = "reserved"
+                for row in self.rows[before:]:
+                    row["job"]["engine"]["image"] = image or self.plan_image
+
+            def submit_batch(self, job_ids, units=None, pin=None):
+                images = {row["job"]["engine"]["image"] for row in self.rows if row["job"]["id"] in job_ids}
+                self.sent.append((pin, len(job_ids), images))
+                for job_id in job_ids:
+                    self.submit(job_id)
+
+        old, new = cfg["earlier_workers"][0]["image"], cfg["image"]
+
+        def start(minimum=106):
+            fake = Rotating([message(n) for n in range(1, 9)])
+            fake.assertions = []
+            fake.plan_image = old
+            state = {}
+            before = {k: v for k, v in cfg.items() if k != "earlier_workers"}
+            before.update(image=old, bundle_app_version=106)
+            fake.submit_batch = lambda *a, **k: None  # Reserved, and never sent.
+            with patch.object(Rotating, "inventory", QueueFake.inventory), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                batch.tick(before, state, fake, lambda: None, NOW)
+            del fake.submit_batch
+            fake.plan_image = new
+            fake.rows[0]["stage"] = "prepared"
+            fake.minimum, fake.exported = minimum, []
+            return fake, state
+
+        fake, state = start()
+        self.assertEqual(len(fake.rows), 4)
+        for _ in range(3):
+            batch.tick(cfg, state, fake, lambda: None, NOW)
+        self.assertEqual({pin for pin, _, images in fake.sent if images == {old}}, {106})
+        self.assertEqual(sum(n for _, n, images in fake.sent if images == {old}), 4)
+        self.assertEqual({pin for pin, _, images in fake.sent if images == {new}} - {None}, set())
+        self.assertGreater(sum(n for _, n, images in fake.sent if images == {new}), 0)
+        self.assertNotIn({old, new}, [images for _, _, images in fake.sent])
+        self.assertIn((old, ["1"]), fake.exported)
+        # Once BOINC no longer sends the earlier version, nothing of it is submitted.
+        fake, state = start(minimum=114)
+        with self.assertRaisesRegex(ValueError, "106 is below usnm_ocr's min_version 114"):
+            batch.tick(cfg, state, fake, lambda: None, NOW)
+        self.assertEqual(fake.sent, [])
+        # An image the plan never had is still another allocation.
+        fake, state = start()
+        fake.rows[1]["job"]["engine"]["image"] = "sha256:" + "c" * 64
+        with self.assertRaisesRegex(ValueError, "migration"):
+            batch.tick(cfg, state, fake, lambda: None, NOW)
+
+    def test_a_submission_is_pinned_to_the_version_it_is_given(self):
+        _, cfg = self.rotated()
+        a, b, c = self.ids(3)
+        for units in ([[a, b], [c]], [[a], [b], [c]]):
+            for pin, expected in ((None, 114), (106, 106)):
+                t = batch.Transport(cfg, Path("."), batch_submit=True)
+                sent = []
+                with patch.object(t, "step", side_effect=lambda tg, n, **v: sent.append(v)):
+                    t.submit_batch([a, b, c], units, pin=pin)
+                self.assertEqual({v["BUNDLE_APP_VERSION"] for v in sent}, {expected})
+
     def test_units_split_by_queue_into_groups_of_at_most_the_size(self):
         records = self.records(["bulk", "user", "bulk", "bulk", "user", "bulk"])
         ids = [r["job"]["id"] for r in records]
@@ -7457,9 +7722,9 @@ class BatchedStepsTests(unittest.TestCase):
                          [("bridge", "submit-remote", self.J1), ("bridge", "submit-remote", self.J2)])
         sent = self.steps(t, lambda: t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)]))
         # Off: the per-job flow, spool-out then collect for each job in turn.
-        self.assertEqual([(x[0], x[1], x[2]["JOB_ID"]) for x in sent], [
-            ("bridge", "spool-out", self.J1), ("handoff", "collect", self.J1),
-            ("bridge", "spool-out", self.J2), ("handoff", "collect", self.J2)])
+        self.assertEqual([(x[0], x[1], x[2].get("JOB_ID") or x[2]["HANDOFF_SPOOLS"]) for x in sent], [
+            ("bridge", "spool-out", f"{self.J1}={self.S1}"), ("handoff", "collect", self.J1),
+            ("bridge", "spool-out", f"{self.J2}={self.S2}"), ("handoff", "collect", self.J2)])
 
     def test_off_a_failure_says_which_jobs_it_got_to(self):
         t = batch.Transport(queue_config(), Path("."))
@@ -7477,17 +7742,23 @@ class BatchedStepsTests(unittest.TestCase):
         sent = []
 
         def step(target, name, **v):
-            sent.append((target, name, v.get("JOB_ID")))
-            if (name, v.get("JOB_ID")) == ("spool-out", self.J1):
+            sent.append((target, name, v.get("JOB_ID") or v["HANDOFF_SPOOLS"]))
+            if (name, v.get("JOB_ID") or v["HANDOFF_SPOOLS"]) == ("spool-out", f"{self.J1}={self.S1}"):
                 raise RuntimeError("bridge/spool-out failed")
 
         with patch.object(t, "step", side_effect=step), self.assertRaises(RuntimeError):
             t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)])
-        self.assertEqual(sent, [("bridge", "spool-out", self.J1)])
+        self.assertEqual(sent, [("bridge", "spool-out", f"{self.J1}={self.S1}")])
+
+    @staticmethod
+    def spool_out_failure(nonce=None):
+        error = RuntimeError("bridge/spool-out failed")
+        error.trust_current = [nonce] if nonce else []
+        return error
 
     def test_batched_spool_out_failure_still_collects_every_job_then_fails(self):
         # A failed batch spool-out (B's) must not keep A unpublished: collection runs for all,
-        # and the spool-out error is raised afterwards.
+        # and the spool-out error is raised afterwards. The step says the trust list went up.
         for collect_flag in (True, False):
             with self.subTest(batch_collect=collect_flag):
                 t = batch.Transport(queue_config(), Path("."), batch_spool_out=True,
@@ -7497,7 +7768,8 @@ class BatchedStepsTests(unittest.TestCase):
                 def step(target, name, **v):
                     sent.append((target, name, v.get("JOB_ID") or v.get("JOB_IDS")))
                     if name == "spool-out":
-                        raise RuntimeError("bridge/spool-out failed")
+                        self.assertRegex(v["BATCH_NONCE"], r"\A[0-9a-f]{32}\Z")
+                        raise self.spool_out_failure(v["BATCH_NONCE"])
 
                 with patch.object(t, "step", side_effect=step), \
                         self.assertRaisesRegex(RuntimeError, "spool-out"):
@@ -7507,6 +7779,77 @@ class BatchedStepsTests(unittest.TestCase):
                     self.assertEqual(collects, [("handoff", "collect", f"{self.J1},{self.J2}")])
                 else:
                     self.assertEqual(collects, [("handoff", "collect", self.J1), ("handoff", "collect", self.J2)])
+
+    def test_without_a_new_trust_list_nothing_of_the_group_is_collected(self):
+        # #2738: a complete result of an earlier attempt could be there, and the list from before a hold.
+        for nonce in (None, "0" * 32):
+            for flags in ({"batch_collect": True}, {}):
+                with self.subTest(nonce=nonce, **flags):
+                    t = batch.Transport(queue_config(), Path("."), batch_spool_out=True, **flags)
+                    sent = []
+
+                    def step(target, name, **v):
+                        sent.append((name, v.get("HANDOFF_SPOOLS") or v.get("JOB_ID") or v.get("JOB_IDS")))
+                        if name == "spool-out" and self.J1 in v["HANDOFF_SPOOLS"]:
+                            raise self.spool_out_failure(nonce)
+
+                    with patch.object(batch, "STEP_IDS", 1), patch.object(t, "step", side_effect=step), \
+                            self.assertRaisesRegex(RuntimeError, "spool-out"):
+                        t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)])
+                    self.assertEqual([x for x in sent if x[0] == "collect"], [("collect", self.J2)])
+
+    def test_a_job_whose_own_spool_out_failed_is_left_out_of_a_batched_collect(self):
+        t = batch.Transport(queue_config(), Path("."), batch_collect=True)
+        sent = []
+
+        def step(target, name, **v):
+            sent.append((name, v.get("HANDOFF_SPOOLS") or v.get("JOB_IDS")))
+            if sent[-1] == ("spool-out", f"{self.J1}={self.S1}"):
+                raise RuntimeError("bridge/spool-out failed")
+
+        with patch.object(t, "step", side_effect=step), self.assertRaisesRegex(RuntimeError, "spool-out"):
+            t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)])
+        self.assertEqual([x for x in sent if x[0] == "collect"], [("collect", self.J2)])
+
+    def test_a_failed_collect_names_the_jobs_nothing_was_tried_on(self):
+        # The tick gives a kept native result among them its one try later (#2738).
+        def said(nonce):
+            return self.spool_out_failure(nonce)
+
+        both = {"batch_spool_out": True, "batch_collect": True}
+        cases = (("spool-out", lambda v: said(None), True),  # whatever the reason: no line, no try
+                 ("spool-out", lambda v: said("0" * 32), True),
+                 ("spool-out", lambda v: batch.StepLockTimeout("spool-out: nothing ran"), True),
+                 ("spool-out", lambda v: said(v["BATCH_NONCE"]), False),  # the job's own failure
+                 ("collect", lambda v: batch.StepLockTimeout("collect: nothing ran"), True),
+                 ("collect", lambda v: RuntimeError("collect failed"), False))
+        for flags, budget in (({}, None), ({"batch_collect": True}, None), ({"batch_spool_out": True}, None),
+                              (both, None), (both, 100)):
+            for number, (failing, failure, left) in enumerate(cases):
+                with self.subTest(case=number, budget=budget, **flags):
+                    t = batch.Transport(queue_config(), Path("."), **flags)
+
+                    def step(target, name, **v):
+                        if name == failing and self.J1 in (v.get("HANDOFF_SPOOLS") or v.get("JOB_IDS") or v["JOB_ID"]):
+                            raise failure(v)
+
+                    with patch.object(batch, "STEP_IDS", 1), patch.object(t, "step", side_effect=step), \
+                            self.assertRaisesRegex(RuntimeError, failing) as raised:
+                        t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)], budget_seconds=budget)
+                    self.assertEqual(list(getattr(raised.exception, "uncollected", [])), [self.J1] if left else [])
+
+    def test_a_failed_step_says_which_trust_list_went_up(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        t = batch.Transport(queue_config(), Path(state.name))
+        nonce = "ab" * 16
+        for line, expected in ((f"usnm-boinc: trust list current {nonce}", [nonce]),
+                               (f"trust list current {nonce}", [nonce]),
+                               (f"trust list current {nonce}0", []), ("the trust list did not go up", [])):
+            with self.subTest(line=line), self.assertRaises(RuntimeError) as raised:
+                t.run(["sh", "-c", 'printf "%s\\nspool-out failed for 1 of 3 jobs\\n" "$1" >&2; exit 1', "sh", line],
+                      "bridge/spool-out")
+            self.assertEqual(raised.exception.trust_current, expected)
 
     def test_per_job_collect_goes_on_past_a_failure_when_spool_out_is_batched(self):
         t = batch.Transport(queue_config(), Path("."), batch_spool_out=True)
@@ -7566,7 +7909,8 @@ class BatchedStepsTests(unittest.TestCase):
         self.assertEqual(collect(10, 1), (group, pairs[:1], None))
         # A failed group doesn't stop the next one, and the failure says which pairs were tried.
         sent, tried, error = collect(10, 30, fail=(1,))
-        self.assertEqual((sent, tried, str(error)), (group * 2, pairs[:2], "spool-out failed"))
+        # Its trust list did not go up, so it is not collected.
+        self.assertEqual((sent, tried, str(error)), (["spool-out"] + group, pairs[:2], "spool-out failed"))
         for flags in ({}, {"batch_spool_out": True}, {"batch_collect": True}):
             with self.assertRaisesRegex(ValueError, "--collect-budget-secs needs"):
                 batch.Transport(queue_config(), Path("."), **flags).collect_batch(pairs, budget_seconds=5)
@@ -7634,6 +7978,7 @@ class BatchedStepsTests(unittest.TestCase):
             for bad, message in ((["--batch-collect", "--collect-parallel", "9"], "invalid --collect-parallel"),
                                  (["--collect-parallel", "2"], "needs --batch-collect"),
                                  (["--batch-collect", "--collect-group-jobs", "101"], "invalid --collect-group-jobs"),
+                                 (["--renew-batch", "501"], "invalid --renew-batch"),
                                  (["--collect-group-jobs", "50"], "--collect-group-jobs needs --batch-collect")):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
@@ -7699,7 +8044,7 @@ class BatchedStepsTests(unittest.TestCase):
             t.export(pages[:1], [])
         self.assertEqual(step.call_args.kwargs["HANDOFF_BATCH"], "dlc_bbb")
 
-    def test_export_together_sends_one_run_for_up_to_250_batches(self):
+    def test_export_together_sends_one_run_for_up_to_300_batches(self):
         # #2387: one export run for an execution's batches, so far more batches go in each.
         def page(i):
             return {"page": f"sn1/1890-05-03/ed-1/seq-{i}", "batch": f"dlc_b{i:03d}",
@@ -7715,6 +8060,27 @@ class BatchedStepsTests(unittest.TestCase):
         first, last = (c.kwargs for c in step.call_args_list)
         self.assertEqual((first["EXPORT_TOGETHER"], first["HANDOFF_CLAIMS"]), ("1", "1"))
         self.assertEqual((last["EXPORT_TOGETHER"], last["HANDOFF_BATCHES"]), ("1", many[-1]["batch"]))
+        # Long names and a re-export's job ids split a group before the command gets too long.
+        long = [dict(page(i), batch=f"dlc_b{i:03d}" + "x" * 200) for i in range(290)]
+        with patch.object(t, "step") as step:
+            t.export(long, {f"{i:064x}": p["page"] for i, p in enumerate(long)})
+        self.assertGreater(step.call_count, 1)
+        lists = ("HANDOFF_PAGES", "HANDOFF_SCANS", "HANDOFF_BATCHES", "HANDOFF_JOBS", "HANDOFF_JOB_PAGES")
+        for call in step.call_args_list:
+            self.assertLessEqual(sum(len(call.kwargs[name]) for name in lists), batch.EXPORT_LIST_CHARS)
+        self.assertEqual([p for c in step.call_args_list for p in c.kwargs["HANDOFF_PAGES"].split(",")],
+                         [p["page"] for p in long])
+        # One batch too large for an execution goes in parts.
+        one = [dict(p, batch=long[0]["batch"]) for p in long]
+        with patch.object(t, "step") as step:
+            t.export(one, {f"{i:064x}": p["page"] for i, p in enumerate(one)})
+        self.assertGreater(step.call_count, 1)
+        for call in step.call_args_list:
+            self.assertEqual(call.kwargs["HANDOFF_BATCH"], long[0]["batch"])
+            self.assertLessEqual(sum(len(call.kwargs[name]) for name in ("HANDOFF_PAGES", "HANDOFF_SCANS", "HANDOFF_JOBS")),
+                                 batch.EXPORT_LIST_CHARS)
+        self.assertEqual([p for c in step.call_args_list for p in c.kwargs["HANDOFF_PAGES"].split(",")],
+                         [p["page"] for p in one])
         # A tick whose pages share one batch still goes as HANDOFF_BATCH, with nothing to take together.
         with patch.object(t, "step") as step:
             t.export(many[:1], [])
@@ -8149,6 +8515,12 @@ class TimingsTests(unittest.TestCase):
         self.assertEqual(receipt["stdout_tail"], "out\ufffd")
         self.assertEqual(receipt["stderr_tail"], "err\ufffd")
 
+    @staticmethod
+    def failed_output(argv):
+        """Of a step that failed for some jobs only: a spool-out says its trust list went up."""
+        nonce = re.search(r"BATCH_NONCE=([0-9a-f]{32})", " ".join(argv))
+        return "private-output" + (f"\nusnm-boinc: trust list current {nonce[1]}\n" if nonce else "")
+
     def test_batch_keeps_collecting_and_reports_later_receipt_write_failure(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         t = batch.Transport(queue_config(), directory, batch_spool_out=True)
@@ -8156,7 +8528,7 @@ class TimingsTests(unittest.TestCase):
 
         def run(argv, **kwargs):
             calls.append(argv)
-            return subprocess.CompletedProcess(argv, 1, "", "private-output")
+            return subprocess.CompletedProcess(argv, 1, "", self.failed_output(argv))
 
         replace = batch.os.replace
         replacements = []
@@ -8194,7 +8566,6 @@ class TimingsTests(unittest.TestCase):
     def test_receipt_cleanup_failure_still_allows_remaining_batch_collection(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         t = batch.Transport(queue_config(), directory, batch_spool_out=True)
-        failed = subprocess.CompletedProcess([], 1, "", "private-output")
         unlink = Path.unlink
         leftover = []
 
@@ -8202,7 +8573,10 @@ class TimingsTests(unittest.TestCase):
             leftover.append(path)
             raise OSError("private-path")
 
-        with patch.object(batch.subprocess, "run", return_value=failed) as run, \
+        def fail(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 1, "", self.failed_output(argv))
+
+        with patch.object(batch.subprocess, "run", side_effect=fail) as run, \
                 patch.object(batch.os, "replace", side_effect=OSError("private-path")), \
                 patch.object(Path, "unlink", refuse_cleanup), \
                 self.assertRaises(batch.FailureReceiptError) as caught:
@@ -8588,6 +8962,60 @@ class QueueTransportTests(unittest.TestCase):
         events = [json.loads(line)["sync_lock_busy"] for line in err.getvalue().splitlines()
                   if '"boinc_batch_claim_step"' in line]
         return claims, steps, pauses, events
+
+    def retire_past_sync_lock(self, busy_steps, step_seconds=100, **asked):
+        """retire_settled(**asked) where the steps numbered in busy_steps (from 1) find ocr-sync's
+        lock held: its summary, or the error it raised; the steps' nonces; and the pauses."""
+        nonces, pauses, clock = [], [], [0.0]
+
+        def step(target, name, **variables):
+            nonces.append(variables["RETIRE_NONCE"])
+            clock[0] += step_seconds
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            clock[0] += seconds
+
+        def blob(name):
+            return {"schema_version": 1, "nonce": nonces[-1], "confirm": True, "settled": [], "refused": [],
+                    **({"sync_lock_busy": True} if len(nonces) in busy_steps else {})}
+
+        with patch.object(self.transport, "step", side_effect=step), \
+                patch.object(self.transport, "blob", side_effect=blob), \
+                patch.object(batch.time, "sleep", side_effect=sleep), \
+                patch.object(batch.time, "monotonic", side_effect=lambda: clock[0]):
+            try:
+                result = self.transport.retire_settled(confirm=True, **asked)
+            except RuntimeError as error:
+                result = error
+        return result, nonces, pauses
+
+    def test_rereads_wait_for_the_sync_lock_between_steps(self):
+        asked = {"claims": [("doc", "a" * 64, "b" * 64)], "rereads": [("doc", "c" * 64, "at", "b" * 64)]}
+        summary, nonces, pauses = self.retire_past_sync_lock({1, 2}, **asked)
+        self.assertNotIn("sync_lock_busy", summary)
+        self.assertEqual(len(set(nonces)), 3)
+        self.assertEqual(pauses, [batch.SYNC_LOCK_PAUSE_SECONDS] * 2)
+        # A lock that stays held ends in an error, as a failed step does.
+        error, nonces, pauses = self.retire_past_sync_lock(range(1, 1000), **asked)
+        self.assertRegex(str(error), "holds the ocr-sync lock")
+        self.assertLess(len(pauses) * (100 + batch.SYNC_LOCK_PAUSE_SECONDS), batch.SYNC_LOCK_WAIT_SECONDS)
+
+    def test_a_hand_off_lock_wait_is_not_counted_against_a_reread(self):
+        # 900 s for the hand-off lock, then 30 s of the sync: asked again, not failed.
+        asked = {"claims": [("doc", "a" * 64, "b" * 64)], "rereads": [("doc", "c" * 64, "at", "b" * 64)]}
+        summary, nonces, pauses = self.retire_past_sync_lock({1}, step_seconds=930, **asked)
+        self.assertNotIn("sync_lock_busy", summary)
+        self.assertEqual((len(nonces), pauses), (2, [batch.SYNC_LOCK_PAUSE_SECONDS]))
+        # Long waits for both locks at every step still end.
+        error, nonces, pauses = self.retire_past_sync_lock(range(1, 1000), step_seconds=930, **asked)
+        self.assertRegex(str(error), "holds the ocr-sync lock")
+
+    def test_settled_claims_do_not_wait_for_the_sync_lock(self):
+        error, nonces, pauses = self.retire_past_sync_lock(
+            {1}, claims=[], settled=[("doc", "a" * 64, "at", "b" * 64)])
+        self.assertRegex(str(error), "holds the ocr-sync lock")
+        self.assertEqual((len(nonces), pauses), (1, []))
 
     def test_a_claim_step_that_found_the_sync_lock_held_is_asked_again(self):
         claims, steps, pauses, events = self.claim_past_sync_lock({1, 2}, batch.WIDE_STEP_IDS * 2)
@@ -9478,11 +9906,13 @@ class QueueTransportTests(unittest.TestCase):
                                                  "--refill-cap", bad]), 1)
                 self.assertIn("--refill-cap", err.getvalue())
             # A refill above MARGIN_TICK_PAGES needs as many journals above the high mark: the default
-            # marks leave 1000 of 10,000, --max-journals 150000 leaves 15,000, and a high mark can take
+            # marks leave a tenth of the cap, which is enough at the ceiling, and a high mark can take
             # them away again.
             over = str(batch.MARGIN_TICK_PAGES + 1)
-            for flags, code in (([], 1), (["--max-journals", "150000"], 0),
-                                (["--max-journals", "150000", "--journal-high-mark", "149500"], 1)):
+            most = batch.MAX_JOURNALS_CEILING
+            for flags, code in (([], 1), (["--max-journals", str(most)], 0),
+                                (["--max-journals", str(most), "--journal-high-mark",
+                                  str(most - batch.MARGIN_TICK_PAGES)], 1)):
                 out, err = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main(["--config", f.name, "--state-dir", state,
@@ -9707,7 +10137,7 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
         self.assertEqual(len(qfake.jobs), 2)
 
     def test_a_backlog_in_another_app_past_the_global_cap_is_backpressure_not_a_failure(self):
-        # #1698: status counters were bounded by MAX_GLOBAL_PENDING (100,000), so a larger
+        # #1698: status counters were bounded by MAX_GLOBAL_PENDING (then 100,000), so a larger
         # backlog in another app failed every OCR tick with "out-of-range BOINC status".
         big = batch.MAX_GLOBAL_PENDING + 50_000
         self.fake.other = big
@@ -9979,7 +10409,8 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
                      "--global-hard-cap needs --other-app-budget"),
                     (["--max-global-pending", "800", "--other-app-budget", "500", "--global-hard-cap", "4095"],
                      f"--global-hard-cap is {batch.FEEDER_SHMEM_SLOTS} to {batch.MAX_GLOBAL_PENDING}"),
-                    (["--max-global-pending", "9000", "--other-app-budget", "4500", "--global-hard-cap", "100001"],
+                    (["--max-global-pending", "9000", "--other-app-budget", "4500", "--global-hard-cap",
+                      str(batch.MAX_GLOBAL_PENDING + 1)],
                      f"--global-hard-cap is {batch.FEEDER_SHMEM_SLOTS} to {batch.MAX_GLOBAL_PENDING}"),
                     (["--max-global-pending", "9000", "--other-app-budget", "4500"],
                      "invalid other_app_budget"),
@@ -10787,7 +11218,7 @@ class StepChunkingTests(unittest.TestCase):
         def step(target, name, **v):
             sent.append(name)
             if name == "spool-out" and not sent.count("spool-out") - 1:
-                raise RuntimeError("bridge/spool-out failed")
+                raise BatchedStepsTests.spool_out_failure(v["BATCH_NONCE"])
 
         with patch.object(t, "step", side_effect=step), self.assertRaisesRegex(RuntimeError, "spool-out"):
             t.collect_batch(pairs)
@@ -11695,6 +12126,42 @@ class RefillWorkerTests(unittest.TestCase):
             self.tick()
         self.assertFalse(self.state.get("claims"))
 
+    def test_a_claim_handed_over_while_it_is_read_is_seen(self):
+        self.tick()
+        page = self.worker_job(1)
+        path = self.directory / "state.json"
+        path.write_text(json.dumps(self.state))
+        sha, own = message(1)["message_sha256"], self.directory / "own"
+        real, reads = batch.with_refill_worker, []
+
+        def hand_over(state):
+            # The plan's tick saves the claim, and the worker drops it, between the two reads.
+            reads.append(state)
+            if len(reads) == 1:
+                saved = path.with_name("state.new")
+                saved.write_text(json.dumps({**self.state, "claims": {page: {"message": sha}},
+                                             "refill_worker_file": None}))
+                saved.replace(path)
+                return {**state, "claims": {}}
+            return real(state)
+
+        with mock.patch.object(batch, "with_refill_worker", hand_over):
+            self.assertEqual(batch.sibling_claim_messages(own, [self.directory]), {page: {sha}})
+        self.assertEqual(len(reads), 2)
+
+    def test_a_state_replaced_at_every_read_is_refused(self):
+        path = self.directory / "state.json"
+        path.write_text("{}")
+
+        def replace(state):
+            saved = path.with_name("state.new")
+            saved.write_text("{}")
+            saved.replace(path)
+            return state
+
+        with mock.patch.object(batch, "with_refill_worker", replace), self.assertRaises(RuntimeError):
+            batch.sibling_claim_messages(self.directory / "own", [self.directory])
+
     def test_other_plans_and_the_archive_see_the_claims_at_once(self):
         self.tick()
         page = self.worker_job(1)
@@ -11725,6 +12192,70 @@ class RefillWorkerTests(unittest.TestCase):
         self.assertNotIn("lease_lost", claim)
         self.assertTrue(claim["scan"])
         self.assertTrue(self.state["claims"][page]["lease_lost"])
+
+    def test_the_tick_leaves_the_admission_lock_to_the_worker(self):
+        class Lock(self.Admitted):
+            taken = 0
+
+            def acquire(self):
+                self.taken += 1
+                return True
+
+        lock, published, reads = Lock(), [], []
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: reads.append(1) or inventory()
+        self.fake.publish_held = published.append
+
+        def tick(**options):
+            published.clear()
+            reads.clear()
+            return batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=lock, **options)
+
+        self.write()
+        event = tick(refill_worker=self.file)
+        self.assertFalse(event["admission"]["held"])
+        self.assertEqual((lock.taken, len(published), len(reads)), (0, 1, 1))
+        # Without the worker it refills for itself, under the lock and on a second read.
+        self.fake.waiting = []
+        event = tick()
+        self.assertTrue(event["admission"]["held"])
+        self.assertEqual((lock.taken, len(reads)), (1, 2))
+        self.assertTrue(published)
+
+    def test_the_tick_counts_the_journals_the_collect_read(self):
+        self.worker_job(1)
+        self.fake.jobs[f"{1:064x}"].update(stage="submitted", spool="/project/usnmocr/results/batch1")
+        self.write()
+        records, reads = self.fake.records, []
+
+        def read():
+            reads.append(1)
+            if len(reads) == 2:
+                self.worker_job(2)  # the worker exports a page during the collect
+            return records()
+
+        self.fake.records = read
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=self.Admitted(),
+                           refill_worker=self.file, journal_high=2, journal_low=1)
+        self.assertFalse(event["admission"]["held"])
+        self.assertEqual((event["journals"], self.state["journal_count"]), (2, 2))
+        self.assertTrue(self.state["journal_soft_cap"])
+
+    def test_the_tick_reads_the_other_plans_claims_after_the_journals(self):
+        self.write()
+        records, order = self.fake.records, []
+        self.fake.records = lambda: order.append("journals") or records()
+        batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=self.Admitted(),
+                   refill_worker=self.file, refresh_sibling_claims=lambda: order.append("claims") or {})
+        self.assertEqual(order[-1], "claims")
+        self.assertIn("journals", order)
+
+    def test_when_the_refill_part_needs_the_admission_lock(self):
+        needs = batch.refill_needs_admission
+        self.assertFalse(needs({}, self.file))
+        self.assertTrue(needs({}, None))
+        self.assertTrue(needs({batch.NATIVE_SPOT_KEY: {}}, self.file))
+        self.assertTrue(needs({batch.CONTAINER_SPOT_KEY: {}}, self.file))
 
     def test_where_it_is_refused(self):
         with self.assertRaisesRegex(ValueError, "refill.worker"):

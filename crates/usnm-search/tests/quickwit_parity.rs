@@ -746,7 +746,9 @@ async fn ocr_spellings_count_what_a_term_set_does() {
     let mut matched = 0;
     for (name, set) in searched_sets() {
         let fields: &[&str] = match (set.text_layout(), set.american_stories()) {
-            (TextLayout::Single | TextLayout::SingleWithLoc, _) => &[usnm_core::text_layout::FIELD],
+            (TextLayout::Single | TextLayout::SingleWithLoc | TextLayout::SingleWithLongS, _) => {
+                &[usnm_core::text_layout::FIELD]
+            }
             (TextLayout::Separate, true) => &["text", "text_as"],
             (TextLayout::Separate, false) => &["text"],
         };

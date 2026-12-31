@@ -235,10 +235,14 @@ jobs:
           location=$(scripts/onprem/queue/ci-fixture.sh --workdir "$RUNNER_TEMP/queue")
           echo "USNM_TEST_PGMQ=$location" >> "$GITHUB_ENV"
           echo "USNM_TEST_DOCUMENTS=$location" >> "$GITHUB_ENV"
+          echo "USNM_TEST_PAGES=$location" >> "$GITHUB_ENV"
+          echo "USNM_TEST_PAGES_CLAIM=$(cat "$RUNNER_TEMP/queue/boinc-claim.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_DB=$(cat "$RUNNER_TEMP/queue/fetch-service.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_PRODUCER=$(cat "$RUNNER_TEMP/queue/fetch-producer.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_PUBLISHER=$(cat "$RUNNER_TEMP/queue/fetch-publisher.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_CONTROLLER=$(cat "$RUNNER_TEMP/queue/controller-service.location")" >> "$GITHUB_ENV"
+          echo "USNM_TEST_PAGE_TEXT_DB=$(cat "$RUNNER_TEMP/queue/page-text-loader.location")" >> "$GITHUB_ENV"
+          echo "USNM_TEST_PAGE_TEXT_READER=$(cat "$RUNNER_TEMP/queue/page-text-reader.location")" >> "$GITHUB_ENV"
       - name: usnm-store's live queue test
         env:
           USNM_TEST_PGMQ_REQUIRED: '1'
@@ -253,10 +257,20 @@ jobs:
         env:
           USNM_TEST_FETCH_DB_REQUIRED: '1'
         run: cargo test -p usnm-ocr-worker --locked pg_fetch
+      - name: The page-text table (#1907) with live PostgreSQL
+        env:
+          USNM_TEST_PAGE_TEXT_DB_REQUIRED: '1'
+        run: |
+          cargo test -p usnm-ocr-worker --locked pg_page_text
+          cargo test -p usnm-store --locked pg_page_text
       - name: The BOINC controller's job table with live PostgreSQL
         env:
           USNM_TEST_CONTROLLER_REQUIRED: '1'
         run: cargo test -p usnm-controller --locked pg_controller
+      - name: The page table with live PostgreSQL
+        env:
+          USNM_TEST_PAGES_REQUIRED: '1'
+        run: cargo test -p usnm-ocr-local --locked pg_pages
       # The OCR-quality results database (#962) on the same image: schema, roles, the
       # loader's upserts and the ranking queries.
       - name: usnm_quality schema and roles
@@ -329,7 +343,7 @@ jobs:
         run: python3 -m unittest -v boinc/scripts/test_feed_status.py boinc/scripts/test_feed_collect.py
       - name: The native OCR cross-build check flags what it should
         working-directory: .
-        run: python3 -m unittest -v boinc/scripts/test_native_crossbuild_check.py boinc/scripts/test_ocr_stored_form.py
+        run: python3 -m unittest -v boinc/scripts/test_native_crossbuild_check.py boinc/scripts/test_ocr_stored_form.py boinc/scripts/test_compare_ocr_version.py
       - name: The Arc token path sends its key only to a loopback endpoint
         run: python3 -m unittest -v images/server/test_lib_kv_token.py
       - name: The site's sendmail hands mail to the Worker and logs every failure
@@ -502,7 +516,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.contrib == 'true'
     # GitHub-hosted: Docker: BuildKit image builds.
-    timeout-minutes: 45
+    # The wrapper check alone takes up to 20 minutes, and a new base image as long again.
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -544,6 +559,14 @@ jobs:
         run: scripts/ci/check-boinc-server-image.sh --image usnm-boinc-server:check
       - name: Record the image id
         run: docker image inspect usnm-boinc-server:check --format 'server image id {{.Id}}'
+      # A volunteer who suspends BOINC must get the CPU back (#2796). The runner's own Podman runs a
+      # container under the wrapper that volunteers get, in the three ways a computer can stop it.
+      # With runc, a container in the packaged BOINC service starts only without limits (#2748).
+      - name: The wrapper stops a container's work when BOINC is suspended or stopped
+        timeout-minutes: 30
+        run: |
+          shellcheck -S warning boinc/scripts/check-wrapper-suspend.sh
+          boinc/scripts/check-wrapper-suspend.sh --expect all --image usnm-boinc-server:check
       - name: The actual server installs and restarts a full private TLS-required project
         timeout-minutes: 15
         run: |
@@ -583,9 +606,10 @@ jobs:
   # The fallback Worker in front of the tunnel (ADR-0027, #1098): its node:test tests, which
   # run offline on Node's own test runner, native Cache API/HTMLRewriter integration with
   # pinned Wrangler, and shellcheck of its deploy script. No package.json or npm cache. The BOINC
-  # dashboard feed Worker (edge/boinc-feed) has only its node:test tests, run here by path, and so
-  # do the BOINC mail Worker (edge/boinc-mail) and the validator Container's Worker
-  # (edge/validator-container).
+  # dashboard feed Worker (edge/boinc-feed) has its node:test tests and shellcheck of its deploy
+  # script; boinc-feed-deploy.yml deploys it after main's ci. The BOINC mail Worker (edge/boinc-mail) and the
+  # validator Container's Worker (edge/validator-container) have only node:test tests. The open
+  # reading test (edge/bench) has unit tests, then a walk through the whole site run locally.
   edge:
     name: edge (fallback worker tests)
     needs: changes
@@ -600,13 +624,15 @@ jobs:
         with:
           node-version: 24
       - run: node --test edge/fallback-worker/*.test.mjs
-      - run: node --test edge/boinc-feed/worker.test.mjs
+      - run: node --test edge/boinc-feed/worker.test.mjs edge/boinc-feed/deploy.test.mjs
       - run: node --test edge/boinc-mail/worker.test.mjs
       - run: node --test edge/validator-container/route.test.mjs
+      - run: node --test edge/bench/score.test.mjs
+      - run: edge/bench/dev/test.sh
       - run: npx --yes --package=wrangler@4.154.0 --call 'node edge/fallback-worker/native-integration.mjs'
         env:
           WRANGLER_SEND_METRICS: "false"
-      - run: shellcheck -x -S warning edge/fallback-worker/deploy.sh edge/fallback-worker/drift.sh
+      - run: shellcheck -x -S warning edge/fallback-worker/deploy.sh edge/fallback-worker/drift.sh edge/boinc-feed/deploy.sh edge/bench/deploy.sh edge/bench/admin.sh edge/bench/dev/test.sh
 
   # check.usnewsmap.com (edge/check, #1620): the Worker's and page layout's node:test tests
   # (layout.test.mjs needs Chrome, which GitHub's runner has and the on-prem ones have as Debian's
@@ -1122,8 +1148,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci/ocr-worker-release.sh --dist dist
 
-  # Every change, documentation included: no private (RFC 1918) address
-  # may be committed anywhere, and the Rust version is the one in rust-toolchain.toml
+  # Every change, documentation included: no private (RFC 1918) address, container or VM
+  # number, or private host name may be committed anywhere, and the Rust version is the one in rust-toolchain.toml
   # (scripts/ci/check-rust-toolchain.py; a change to one workflow must not skip it).
   # Docker Hub base images are pulled from their GHCR copies (scripts/ci/base-images.sh).
   private-addresses:
@@ -1134,7 +1160,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The names to look for are a repository secret, since this file is public. A fork's pull
+      # request has none, and the check then says it didn't look for names.
       - run: scripts/ci/no-private-addresses.sh
+        env:
+          USNM_PRIVATE_NAMES: ${{ secrets.USNM_PRIVATE_NAMES }}
       - name: Rust toolchain pin agrees across workflows and images
         run: scripts/ci/check-rust-toolchain.py
       - name: Base images come from the GHCR copies, not mirror.gcr.io

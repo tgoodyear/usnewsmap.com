@@ -75,8 +75,8 @@ if [ ${#CHECK_DIRS[@]} -eq 0 ]; then
 fi
 CHECKS=()
 for dir in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do CHECKS+=(--check-state-dir "$dir"); done
-if ! [[ $PAGES =~ ^[0-9]{1,4}$ && $MIN_AGE =~ ^[0-9]{1,5}$ ]]; then die "--pages and --min-age-hours are numbers"; fi
-if [ "$PAGES" -lt 1 ] || [ "$PAGES" -gt 5000 ]; then die "--pages is 1 to 5000"; fi
+if ! [[ $PAGES =~ ^[0-9]{1,5}$ && $MIN_AGE =~ ^[0-9]{1,5}$ ]]; then die "--pages and --min-age-hours are numbers"; fi
+if [ "$PAGES" -lt 1 ] || [ "$PAGES" -gt 20000 ]; then die "--pages is 1 to 20000"; fi
 [ -f "$TOOL" ] || die "no $TOOL"
 [ -d "$ARCHIVE/batches" ] || die "no $ARCHIVE/batches: the archive's own dataset isn't mounted"
 if ! $ROOT_DEVICE_OK && [ "$(stat -c %d "$ARCHIVE")" = "$(stat -c %d /)" ]; then

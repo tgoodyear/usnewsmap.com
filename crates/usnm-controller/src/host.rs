@@ -14,12 +14,14 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context};
+use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::rules::{self, hex64, stop, Inventory, Journals};
 use crate::settings::Settings;
 use crate::store::Refusal;
+use crate::trusted::{self, TrustList};
 
 /// The lock record's length, and how long before its end no step may start any more.
 const LOCK_TTL: Duration = Duration::from_secs(300);
@@ -28,6 +30,8 @@ const DISPATCH_MARGIN: Duration = Duration::from_secs(150);
 pub const RENEW: Duration = Duration::from_secs(30);
 const HANDOFF_URL: &str = "/handoff-state";
 const DEFAULT_MAX_JOURNALS: i64 = 10_000;
+/// Seconds that a read of the journals may take, with its start.
+const JOURNALS_LIMIT: u64 = 600;
 
 #[derive(Clone, Debug, Default)]
 pub struct Output {
@@ -165,14 +169,19 @@ pub fn tail(text: &str) -> &str {
     text[from..].trim()
 }
 
+/// The host refused the step because the lock record was no longer this worker's.
+fn fenced_off(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
+}
+
 /// Nothing of the step ran: it did not get a lock, or the record was no longer this worker's.
 fn nothing_ran(stderr: &str) -> bool {
     stderr.contains("error: another bridge step still holds the lock after ")
         || stderr.contains("error: another bridge step is running on this host")
         || stderr.contains(NO_GIVE_UP)
-        || stderr
-            .lines()
-            .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
+        || fenced_off(stderr)
 }
 
 /// What an older `onprem-step.sh` says of the variable, before it runs anything.
@@ -188,6 +197,21 @@ impl std::fmt::Display for NoGiveUp {
 }
 
 impl std::error::Error for NoGiveUp {}
+
+/// A step that ended with a failure, and what it said.
+#[derive(Debug)]
+struct Failed {
+    step: String,
+    stderr: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed", self.step)
+    }
+}
+
+impl std::error::Error for Failed {}
 
 /// What a submit step said of its jobs, above all of those that got no workunit.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -309,9 +333,12 @@ pub struct Host<'a, R> {
     pub runner: &'a R,
     settings: &'a Settings,
     main: Record,
-    /// The refill worker's second one, for its claim step.
-    claim: Option<Record>,
+    /// The refill worker's for its claim step, or the collect worker's for its other lanes.
+    others: Vec<Record>,
 }
+
+/// The collect worker's lock scopes: a lane's steps have the one of its number.
+const LANES: [&str; 4] = ["collect", "collect-2", "collect-3", "collect-4"];
 
 type Vars<'v> = &'v [(&'v str, String)];
 
@@ -321,22 +348,28 @@ impl<'a, R: Runner> Host<'a, R> {
             runner,
             settings,
             main: Record::new("refill"),
-            claim: Some(Record::new("claim")),
+            others: vec![Record::new("claim")],
         }
     }
 
-    /// The collect worker's.
-    pub fn collecting(runner: &'a R, settings: &'a Settings) -> Self {
+    /// The collect worker's, with a lock record for each of its lanes.
+    pub fn collecting(runner: &'a R, settings: &'a Settings, lanes: usize) -> Self {
         Self {
             runner,
             settings,
-            main: Record::new("collect"),
-            claim: None,
+            main: Record::new(LANES[0]),
+            others: LANES[1..lanes].iter().map(|s| Record::new(s)).collect(),
         }
     }
 
     fn records(&self) -> impl Iterator<Item = &Record> {
-        std::iter::once(&self.main).chain(&self.claim)
+        std::iter::once(&self.main).chain(&self.others)
+    }
+
+    fn record(&self, suffix: &str) -> anyhow::Result<&Record> {
+        self.records()
+            .find(|record| record.suffix == suffix)
+            .with_context(|| format!("no lock record {suffix}"))
     }
 
     fn scope(&self, record: &Record) -> String {
@@ -376,7 +409,7 @@ impl<'a, R: Runner> Host<'a, R> {
             }
         }
         let (mut mins, mut secs) = match step {
-            "read-journals" => (10, 600),
+            "read-journals" => (10, JOURNALS_LIMIT),
             _ if locking || reading => (2, 120),
             _ => (30, 2100),
         };
@@ -451,6 +484,10 @@ impl<'a, R: Runner> Host<'a, R> {
             record.open.set(record.open.get() - u32::from(fenced));
         }
         if done.code != Some(0) {
+            // Not only this step: no other one may start under the worker's locks.
+            if fenced && fenced_off(&done.stderr) {
+                record.lost.set(true);
+            }
             tracing::warn!(
                 step = format!("{target}/{step}"),
                 code = done.code,
@@ -460,20 +497,20 @@ impl<'a, R: Runner> Host<'a, R> {
             if done.stderr.contains(NO_GIVE_UP) {
                 bail!(NoGiveUp);
             }
-            anyhow::bail!("{target}/{step} failed");
+            bail!(Failed {
+                step: format!("{target}/{step}"),
+                stderr: done.stderr,
+            });
         }
         Ok(done.stdout)
     }
 
     /// Takes every lock record, or none.
     pub async fn acquire(&self) -> anyhow::Result<()> {
-        let (main, claim) = tokio::join!(self.take(&self.main), async {
-            match &self.claim {
-                Some(claim) => self.take(claim).await,
-                None => Ok(()),
-            }
-        });
-        let taken = main.and(claim);
+        let taken: anyhow::Result<()> = join_all(self.records().map(|r| self.take(r)))
+            .await
+            .into_iter()
+            .collect();
         if taken.is_err() {
             self.release().await;
         }
@@ -513,11 +550,7 @@ impl<'a, R: Runner> Host<'a, R> {
     /// Renews the lock records there are. A renewal that only failed is tried again at the next
     /// beat, until the record is too old to start a step.
     pub async fn renew(&self) {
-        tokio::join!(self.renewed(&self.main), async {
-            if let Some(claim) = &self.claim {
-                self.renewed(claim).await;
-            }
-        });
+        join_all(self.records().map(|r| self.renewed(r))).await;
     }
 
     async fn renewed(&self, record: &Record) {
@@ -553,11 +586,7 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Gives the records back. One that is not given back ends by itself.
     pub async fn release(&self) {
-        tokio::join!(self.give(&self.main), async {
-            if let Some(claim) = &self.claim {
-                self.give(claim).await;
-            }
-        });
+        join_all(self.records().map(|r| self.give(r))).await;
     }
 
     async fn give(&self, record: &Record) {
@@ -587,6 +616,19 @@ impl<'a, R: Runner> Host<'a, R> {
             .await
     }
 
+    /// The trust list that the collect step uses. None when nothing was handed off yet.
+    pub async fn trust_list(&self) -> anyhow::Result<Option<TrustList>> {
+        let vars = [
+            ("OBJECT", trusted::OBJECT.into()),
+            ("OBJECT_OPTIONAL", "1".into()),
+        ];
+        let text = self.step("handoff", "read-object", &vars).await?;
+        match text.trim() {
+            "null" => Ok(None),
+            list => TrustList::parse(list).map(Some),
+        }
+    }
+
     pub async fn inventory(&self) -> anyhow::Result<Inventory> {
         let nonce = nonce()?;
         self.step(
@@ -608,6 +650,13 @@ impl<'a, R: Runner> Host<'a, R> {
         rules::journals(&self.step("handoff", "read-journals", &[]).await?)
     }
 
+    /// The journals written in the last `past`, by the BOINC host's clock. If that clock was set
+    /// forward meanwhile, some can be missing: only [`Host::journals`] shows that a job has none.
+    pub async fn journals_within(&self, past: Duration) -> anyhow::Result<Journals> {
+        let vars = [("CHANGED_WITHIN", changed_within(past).to_string())];
+        rules::journals(&self.step("handoff", "read-journals", &vars).await?)
+    }
+
     /// Takes up to `count` pages from the queues. After a failure, [`Host::claimed`] may still
     /// find what it took.
     pub async fn claim(&self, nonce: &str, count: usize) -> anyhow::Result<()> {
@@ -622,7 +671,7 @@ impl<'a, R: Runner> Host<'a, R> {
         if let Some(languages) = &self.settings.languages {
             vars.push(("CLAIM_LANGUAGES", languages.join(",")));
         }
-        let record = self.claim.as_ref().context("not a refill worker")?;
+        let record = self.record("claim")?;
         self.step_of(record, "handoff", "claim", &vars)
             .await
             .map(drop)
@@ -651,8 +700,7 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Submits the units of one step. The jobs that the host's checks refused are returned: they
     /// have no workunit, and may be submitted again.
-    pub async fn submit(&self, units: &[&[String]]) -> anyhow::Result<NotSent> {
-        let pin = self.settings.controller.bundle_app_version;
+    pub async fn submit(&self, pin: Option<i64>, units: &[&[String]]) -> anyhow::Result<NotSent> {
         let vars = if units.iter().any(|unit| unit.len() > 1) {
             let pin = pin.context("no bundle_app_version")?;
             vec![
@@ -667,7 +715,7 @@ impl<'a, R: Runner> Host<'a, R> {
                 ("BUNDLE_APP_VERSION", pin.to_string()),
             ]
         } else {
-            self.alone(&units.concat())
+            self.alone(pin, &units.concat())
         };
         let said = self.step("bridge", "submit-remote", &vars).await?;
         Ok(NotSent::parse(&said))
@@ -675,8 +723,12 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Submits each of these jobs alone, and has the host settle those as failed that its checks
     /// refuse again for a lasting reason. None when the host can't yet: then nothing ran.
-    pub async fn submit_or_give_up(&self, jobs: &[String]) -> anyhow::Result<Option<NotSent>> {
-        let mut vars = self.alone(jobs);
+    pub async fn submit_or_give_up(
+        &self,
+        pin: Option<i64>,
+        jobs: &[String],
+    ) -> anyhow::Result<Option<NotSent>> {
+        let mut vars = self.alone(pin, jobs);
         vars.push(("GIVE_UP_REFUSED", "1".into()));
         match self.step("bridge", "submit-remote", &vars).await {
             Ok(said) => Ok(Some(NotSent::parse(&said))),
@@ -686,24 +738,46 @@ impl<'a, R: Runner> Host<'a, R> {
     }
 
     /// Pages alone of a plan that sends bundles are pinned to the bundles' version too.
-    fn alone(&self, jobs: &[String]) -> Vec<(&'static str, String)> {
+    fn alone(&self, pin: Option<i64>, jobs: &[String]) -> Vec<(&'static str, String)> {
         let c = &self.settings.controller;
         let mut vars = vec![("JOB_IDS", jobs.join(","))];
-        if let Some(pin) = c.bundle_app_version.filter(|_| c.sends_bundles()) {
+        if let Some(pin) = pin.filter(|_| c.sends_bundles()) {
             vars.push(("BUNDLE_APP_VERSION", pin.to_string()));
         }
         vars
     }
 
-    /// Copies these jobs' results (job, spool) from the BOINC host to the hand-off store.
-    pub async fn spool_out(&self, jobs: &[(String, String)]) -> anyhow::Result<()> {
+    /// Copies these jobs' results (job, spool) from the BOINC host to the hand-off store. Also
+    /// whether they may be collected: only when the trust list went up after them (#2738). The
+    /// step succeeds only then. One that failed says so, with this call's nonce, when only jobs did.
+    pub async fn spool_out(
+        &self,
+        lane: usize,
+        jobs: &[(String, String)],
+    ) -> (anyhow::Result<()>, bool) {
+        let (record, nonce) = match self.record(LANES[lane]).and_then(|r| Ok((r, nonce()?))) {
+            Ok(both) => both,
+            Err(error) => return (Err(error), false),
+        };
+        let current = format!("trust list current {nonce}");
         let spools: Vec<_> = jobs.iter().map(|(id, at)| format!("{id}={at}")).collect();
-        let vars = [("HANDOFF_SPOOLS", spools.join(","))];
-        self.step("bridge", "spool-out", &vars).await.map(drop)
+        let vars = [("HANDOFF_SPOOLS", spools.join(",")), ("BATCH_NONCE", nonce)];
+        let done = self
+            .step_of(record, "bridge", "spool-out", &vars)
+            .await
+            .map(drop);
+        let fresh = match &done {
+            Ok(()) => true,
+            Err(error) => error
+                .downcast_ref::<Failed>()
+                .is_some_and(|f| f.stderr.lines().any(|l| l.trim_end().ends_with(&current))),
+        };
+        (done, fresh)
     }
 
     /// Imports and publishes these jobs' results, and writes their journals last.
-    pub async fn collect(&self, jobs: &[(String, String)]) -> anyhow::Result<()> {
+    pub async fn collect(&self, lane: usize, jobs: &[(String, String)]) -> anyhow::Result<()> {
+        let record = self.record(LANES[lane])?;
         let ids: Vec<_> = jobs.iter().map(|(id, _)| id.as_str()).collect();
         let mut vars = vec![("JOB_IDS", ids.join(","))];
         if self.settings.collect_parallel > 1 {
@@ -715,14 +789,31 @@ impl<'a, R: Runner> Host<'a, R> {
         if let Some(together) = self.settings.collect_group_jobs {
             vars.push(("COLLECT_GROUP_JOBS", together.to_string()));
         }
-        self.step("handoff", "collect", &vars).await.map(drop)
+        self.step_of(record, "handoff", "collect", &vars)
+            .await
+            .map(drop)
     }
+}
+
+/// `CHANGED_WITHIN` for what was written in the last `past`. The time that the step takes to start
+/// is added, which its own limit bounds.
+fn changed_within(past: Duration) -> u64 {
+    past.as_secs() + 1 + JOURNALS_LIMIT
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::tests::{config, settings};
+
+    #[test]
+    fn a_read_of_new_journals_reaches_back_past_the_steps_own_start() {
+        let secs = |ms| changed_within(Duration::from_millis(ms));
+        assert_eq!(secs(0), 601);
+        assert_eq!(secs(1), 601);
+        assert_eq!(secs(1_999), 602);
+        assert_eq!(secs(3_000_000), 3_601);
+    }
 
     fn words(argv: &[String], key: &str) -> Vec<String> {
         argv.iter()
@@ -805,7 +896,7 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
             assert_eq!(ours.as_secs(), limit, "{step}");
             assert_eq!(sorted(argv), sorted(expected), "{step}");
         }
-        let (claim, _) = host.argv(host.claim.as_ref().unwrap(), "handoff", "claim", &[]);
+        let (claim, _) = host.argv(host.record("claim").unwrap(), "handoff", "claim", &[]);
         assert_eq!(words(&claim, "PLAN_SCOPE"), ["plan-1-claim"]);
         assert_eq!(words(&claim, "LOCK_PLAN"), ["plan-1-claim"]);
     }
@@ -876,7 +967,11 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
         for lost in [false, true] {
             let host = Host::new(&runner, &s);
             assert!(host.check().is_ok());
-            host.claim.as_ref().unwrap().lost.set(lost);
+            host.record("claim").unwrap().lost.set(lost);
+            assert_eq!(host.check().is_err(), lost);
+            let host = Host::collecting(&runner, &s, 3);
+            assert!(host.check().is_ok());
+            host.record("collect-3").unwrap().lost.set(lost);
             assert_eq!(host.check().is_err(), lost);
         }
     }

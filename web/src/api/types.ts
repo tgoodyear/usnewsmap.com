@@ -53,10 +53,10 @@ export interface Meta {
   /**
    * The main indexes' text fields (#285, #925): 1, a searched field per
    * text; 2, one field for both texts; 3, one field that also holds the
-   * Library of Congress's text of the pages our OCR replaced it on. Absent
-   * from older APIs.
+   * Library of Congress's text of the pages our OCR replaced it on; 4, layout
+   * 3 with the long-s words of early pages (#2400). Absent from older APIs.
    */
-  text_layout?: 1 | 2 | 3;
+  text_layout?: 1 | 2 | 3 | 4;
   /**
    * The Congress pages (#229), searched with `source=congress`: their series
    * and the one place they all sit at for now. Null or absent when the
@@ -255,8 +255,9 @@ export interface HitItem {
    * Which of the page's texts the whole query matches (#218, #925): the
    * page's own, American Stories', the Library of Congress's original text
    * of a page our OCR replaced it on, or several (also a page found with a
-   * word from each). Only when the version searches American Stories' text
-   * or keeps the original text.
+   * word from each). `long_s` is there when the page is found only
+   * with the long-s misreads in its own text corrected (#2400). Only when the
+   * version searches American Stories' text or keeps the original text.
    */
   matched_in?: MatchedText[];
   /**
@@ -265,7 +266,7 @@ export interface HitItem {
    * viewer, and it has no `ocr`.
    */
   congress?: HitCongress;
-  /** `layout` is present only when we have the page's stored layout (#2026). */
+  /** `layout` is present only when the page view has a layout to show: ours (#2026) or LoC's (#1907). */
   links: { viewer: string | null; layout?: string };
 }
 
@@ -290,9 +291,10 @@ export interface HitCongress {
 /**
  * A page's text: `loc`, the text the page is searched by (LoC's OCR, or ours
  * where it replaced LoC's), American Stories' (Dell et al. 2023), or
- * `loc_original`, LoC's OCR of a page where ours replaced it.
+ * `loc_original`, LoC's OCR of a page where ours replaced it. `long_s` is the
+ * first of them with the f's our OCR read for a long s put right (#2400).
  */
-export type MatchedText = "loc" | "american_stories" | "loc_original";
+export type MatchedText = "loc" | "long_s" | "american_stories" | "loc_original";
 
 export interface HitsResponse {
   index_version: string;
@@ -698,7 +700,7 @@ export interface DaysResponse {
   places: { id: string; days: number[]; hits: number[] }[];
 }
 
-/** A box on the page's scan, in pixels of the scan: `[x, y, width, height]`. */
+/** A box on the page, in the layout's `units`: `[x, y, width, height]`. */
 export type LayoutRect = [number, number, number, number];
 
 /** One word of `GET /v1/pages/{doc_id}/layout` (#2026). */
@@ -719,20 +721,35 @@ export interface LayoutLine {
   words: LayoutWord[];
 }
 
-/** A page redrawn from its stored ALTO. Coordinates are pixels of `width` by `height`. */
+/**
+ * A page redrawn from one ALTO file: ours, or the Library of Congress's where we have none.
+ * Every coordinate is in `units`, the same as `width` and `height`.
+ */
 export interface PageLayout {
   doc_id: string;
   /** Who read the page, as `/v1/hits` names it; null when the served index version has no text for it. */
   engine: string | null;
-  /** The ALTO file's stamp. A word's id is `{stamp}:{b}:{l}:{i}`, naming that word in this file only. */
-  stamp: string;
-  /** The OCR node that wrote the file. */
-  node: string;
+  /**
+   * Whose ALTO this is: `ours`; `merged`, LoC's page with some lines read again by us; or `loc`,
+   * LoC's own, given only when asked for with `fallback=loc` and we have stored none (#1907).
+   */
+  source: "ours" | "merged" | "loc";
+  /**
+   * The ALTO file's stamp. A word's id is `{stamp}:{b}:{l}:{i}`, naming that word in this file only.
+   * Null for LoC's ALTO, whose words have no id and take no marks.
+   */
+  stamp: string | null;
+  /** The OCR node that wrote the file; null for LoC's ALTO. */
+  node: string | null;
+  /** For LoC's ALTO, the pack file it came from. */
+  pack?: string;
+  /** Scan pixels for our ALTO; for LoC's, the unit its file is in, unconverted. */
+  units: "image_px" | "alto_inch1200" | "alto_mm10" | "alto_pixel";
   width: number;
   height: number;
   /** The finest level with real boxes. Below `word`, a word's rect is its line's. */
   granularity: LayoutGranularity;
-  /** The scan at LoC, from the stored ALTO's own record of the image read; null when it names none. */
+  /** The scan at LoC, from the stored ALTO's own record of the image read; null when it names none, and for LoC's ALTO. */
   image: { iiif_base: string; full: string } | null;
   lines: LayoutLine[];
 }

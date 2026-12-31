@@ -872,6 +872,14 @@ impl Server {
         if let Some(n) = image_min_tokens {
             cmd.args(["--image-min-tokens", &n.to_string()]);
         }
+        if !gpu.use_gpu {
+            // Every crop is a new image, so nothing kept from earlier prompts is used again, and
+            // the server's cache of them is up to 8 GiB of the host's memory by default.
+            cmd.args(["--cache-ram", "0", "--ctx-checkpoints", "0"]);
+            // The macOS runtime always carries Metal, and -ngl 0 alone leaves the image projector
+            // on it: a CPU class must not use a GPU it wasn't assigned.
+            cmd.args(["--device", "none", "--no-mmproj-offload"]);
+        }
         if gpu.cpu_projector {
             cmd.arg("--no-mmproj-offload");
         }
@@ -1359,20 +1367,26 @@ mod completion_tests {
         )
         .unwrap();
         let control = BoincControl::start(work);
-        // (partial offload, CPU projector): full offload; the NVIDIA 6 GB profile; Intel 8B, whose
-        // layers all stay on the GPU while the projector runs on the CPU.
-        for (partial, cpu_projector) in [(false, false), (true, true), (false, true)] {
+        // (GPU, partial offload, CPU projector): full offload; the NVIDIA 6 GB profile; Intel 8B,
+        // whose layers all stay on the GPU while the projector runs on the CPU; no GPU at all.
+        for (use_gpu, partial, cpu_projector) in [
+            (true, false, false),
+            (true, true, true),
+            (true, false, true),
+            (false, false, false),
+        ] {
             let gpu = GpuState {
                 cuda_device: None,
-                vulkan_device: Some(3),
+                vulkan_device: use_gpu.then_some(3),
                 free_mb: Some(5600),
                 used_before_mb: None,
-                use_gpu: true,
+                use_gpu,
                 partial_offload: partial,
                 cpu_projector,
                 nvidia_2b: false,
                 device_label: "vulkan".into(),
                 probe_timed_out: false,
+                driver_missing: false,
             };
             let result = Server::start(
                 work,
@@ -1396,6 +1410,18 @@ mod completion_tests {
             let text = std::fs::read_to_string(bin.with_extension("args")).unwrap();
             let args: Vec<_> = text.lines().collect();
             let value = |name| args[args.iter().position(|arg| *arg == name).unwrap() + 1];
+            // Only a CPU launch turns off the prompt cache, which would grow in host memory.
+            assert_eq!(args.contains(&"--cache-ram"), !use_gpu);
+            assert_eq!(args.contains(&"--ctx-checkpoints"), !use_gpu);
+            if !use_gpu {
+                assert_eq!(value("-ngl"), "0");
+                assert_eq!(value("-t"), "2");
+                assert_eq!(value("--cache-ram"), "0");
+                assert_eq!(value("--ctx-checkpoints"), "0");
+                assert_eq!(value("--device"), "none");
+                assert!(args.contains(&"--no-mmproj-offload"));
+                continue;
+            }
             assert_eq!(value("-ngl"), if partial { "24" } else { "99" });
             assert_eq!(value("--ctx-size"), if partial { "4096" } else { "16384" });
             assert_eq!(value("--device"), "Vulkan3");
@@ -1432,6 +1458,7 @@ mod completion_tests {
             nvidia_2b: false,
             device_label: "cpu".into(),
             probe_timed_out: false,
+            driver_missing: false,
         };
         // The time a failed launch used is not given back to the next one, so the attempts stop
         // short of PORT_ATTEMPTS; a budget large enough for all of them allows every attempt.

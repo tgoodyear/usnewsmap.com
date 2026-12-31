@@ -59,6 +59,14 @@ pub struct Refill {
     /// Slices before the locks are given back.
     #[serde(default = "hold_slices")]
     pub hold_slices: usize,
+    /// Pages before the locks are given back, in place of the tick's `--refill-cap`, which can't
+    /// pass 10,000: a hold may be longer than one tick's refill.
+    #[serde(default)]
+    pub hold_pages: Option<usize>,
+    /// Pages to claim beyond those of the next slice, for the times when the fetcher holds its
+    /// lock and nothing can be claimed. None unless set.
+    #[serde(default)]
+    pub claim_ahead: usize,
     /// So many refusals of a job by the BOINC host's checks, each for a reason that trying again
     /// can't change, and the worker has the host settle it as failed.
     #[serde(default = "refused_tries")]
@@ -102,6 +110,9 @@ pub struct Collect {
     /// Groups of up to 100 pages before the locks are given back.
     #[serde(default = "hold_groups")]
     pub hold_groups: usize,
+    /// Groups brought and published at once, each with a lock scope of its own on the BOINC host.
+    #[serde(default = "lanes")]
+    pub lanes: usize,
     #[serde(default = "tick_lock")]
     pub tick_lock: PathBuf,
     /// Ticks run side by side while this file exists. Without it no worker collects.
@@ -133,6 +144,9 @@ fn hold_slices() -> usize {
 fn hold_groups() -> usize {
     10
 }
+fn lanes() -> usize {
+    1
+}
 fn admission_lock() -> PathBuf {
     "/run/usnm-boinc-controller-admission.lock".into()
 }
@@ -150,11 +164,18 @@ fn archive_lock() -> PathBuf {
 }
 
 /// What the workers add to a plan's name; WORKER_SCOPES in boinc/scripts/batch_scheduler.py.
-const SUFFIXES: [&str; 3] = ["-refill", "-claim", "-collect"];
+const SUFFIXES: [&str; 6] = [
+    "-refill",
+    "-claim",
+    "-collect",
+    "-collect-2",
+    "-collect-3",
+    "-collect-4",
+];
 
 /// The BOINC host's lock names are up to 63 of these characters, and the worker's own scopes
-/// are the plan's name and `suffix`: `-refill` and `-claim`, or `-collect`. A plan whose own name
-/// ends so could share a lock with another plan's worker.
+/// are the plan's name and `suffix`: `-refill` and `-claim`, or `-collect` and its further lanes'
+/// `-collect-2` to `-collect-4`. A plan whose own name ends so could share a lock with another plan's worker.
 fn scope(plan: &str, suffix: &str) -> bool {
     plan.len() + suffix.len() <= 63
         && !SUFFIXES.iter().any(|s| plan.ends_with(s))
@@ -162,6 +183,14 @@ fn scope(plan: &str, suffix: &str) -> bool {
         && plan
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The most lanes that a plan's name leaves room for.
+pub fn most_lanes(plan: &str) -> usize {
+    match scope(plan, "-collect-4") {
+        true => 4,
+        false => 1,
+    }
 }
 
 impl Refill {
@@ -175,9 +204,14 @@ impl Refill {
             "slice_pages is 1 to 500"
         );
         ensure!(
-            (1..=20).contains(&self.hold_slices),
-            "hold_slices is 1 to 20"
+            (1..=60).contains(&self.hold_slices),
+            "hold_slices is 1 to 60"
         );
+        ensure!(
+            self.hold_pages.is_none_or(|n| (2..=30_000).contains(&n)),
+            "hold_pages is 2 to 30000"
+        );
+        ensure!(self.claim_ahead <= 10_000, "claim_ahead is at most 10000");
         ensure!(
             self.slice_pages * self.hold_slices > 1,
             "a hold needs room for two pages, one of them for a refused job"
@@ -206,13 +240,14 @@ impl Refill {
 
 impl Collect {
     fn check(&self, plan: &str) -> anyhow::Result<()> {
+        ensure!((1..=4).contains(&self.lanes), "lanes is 1 to 4");
         ensure!(
-            scope(plan, "-collect"),
+            scope(plan, "-collect") && self.lanes <= most_lanes(plan),
             "the plan's name can't name a lock on the BOINC host"
         );
         ensure!(
-            (1..=50).contains(&self.hold_groups),
-            "hold_groups is 1 to 50"
+            (1..=200).contains(&self.hold_groups),
+            "hold_groups is 1 to 200"
         );
         for path in [
             &self.controller_config,
@@ -329,6 +364,10 @@ mod tests {
             ("\"flags\"", "\"slice_pages\":501,\"flags\""),
             ("\"flags\"", "\"slice_pages\":1,\"hold_slices\":1,\"flags\""),
             ("\"flags\"", "\"hold_slices\":0,\"flags\""),
+            ("\"flags\"", "\"hold_slices\":61,\"flags\""),
+            ("\"flags\"", "\"hold_pages\":1,\"flags\""),
+            ("\"flags\"", "\"hold_pages\":30001,\"flags\""),
+            ("\"flags\"", "\"claim_ahead\":10001,\"flags\""),
             ("\"flags\"", "\"refused_tries\":1,\"flags\""),
             ("\"flags\"", "\"refusals_pause\":0,\"flags\""),
             ("\"flags\"", "\"alive\":true,\"flags\""),
@@ -349,7 +388,9 @@ mod tests {
             ("\"/c.json\"", "\"c.json\""),
             ("queue-1", "Queue-1"),
             ("\"flags\"", "\"hold_groups\":0,\"flags\""),
-            ("\"flags\"", "\"hold_groups\":51,\"flags\""),
+            ("\"flags\"", "\"hold_groups\":201,\"flags\""),
+            ("\"flags\"", "\"lanes\":0,\"flags\""),
+            ("\"flags\"", "\"lanes\":5,\"flags\""),
             ("\"flags\"", "\"handover\":\"/h.json\",\"flags\""),
             ("\"flags\"", "\"archive_lock\":\"a.lock\",\"flags\""),
         ] {
@@ -362,7 +403,8 @@ mod tests {
         let more = r#""controller_config":"/c.json","flags":"/c.flags","state_dir":"/state""#;
         let refill = format!(r#""refill":{{{more},"handover":"/h/handover.json"}}"#);
         let collect = format!(r#""collect":{{{more}}}"#);
-        for (worker, longest) in [(refill, 56), (collect, 55)] {
+        let lanes = collect.replace("\"flags\"", "\"lanes\":2,\"flags\"");
+        for (worker, longest) in [(refill, 56), (collect, 55), (lanes, 53)] {
             let text = |plan: &str| {
                 format!(
                     r#"{{"server_status_url":"https://example.org/s","plans":[{{"plan":"{}",

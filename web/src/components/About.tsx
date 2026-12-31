@@ -30,7 +30,11 @@ export const About = forwardRef<HTMLDialogElement>(function About(_, ref) {
           About US News Map
         </h2>
         <p>
-          US News Map searches{" "}
+          US News Map searches historic American newspapers and maps every matching page by where and when it was
+          printed. Play the timeline to watch a word or a story move across the country.
+        </p>
+        <p>
+          We aim to include any historic American newspaper, whoever holds it. Today the pages come primarily from{" "}
           <a href="https://chroniclingamerica.loc.gov/" {...ext}>
             Chronicling America
           </a>
@@ -38,8 +42,7 @@ export const About = forwardRef<HTMLDialogElement>(function About(_, ref) {
           <a href="https://www.loc.gov/ndnp/" {...ext}>
             NEH and Library of Congress
           </a>{" "}
-          collection of digitized American newspapers, and maps every matching page by where and when it was printed.
-          Play the timeline to watch a word or a story move across the country.
+          collection.
         </p>
         <p>
           The site was launched in 2016 by the{" "}

@@ -21,7 +21,7 @@ partial = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(partial)
 
 
-_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "903",
                                          "SCAN_SERVER": "http://scan.example.invalid:8380"})
 
 
@@ -36,7 +36,7 @@ def tearDownModule():
 
 class PartialTest(unittest.TestCase):
     def setUp(self):
-        env = mock.patch.dict(os.environ, {"CTID": "101"})
+        env = mock.patch.dict(os.environ, {"CTID": "901"})
         env.start()
         self.addCleanup(env.stop)
         directory = tempfile.TemporaryDirectory()
@@ -47,7 +47,7 @@ class PartialTest(unittest.TestCase):
         self.job = "b" * 64
         self.args = types.SimpleNamespace(
             campaign=self.campaign, snapshot=self.snapshot, after="", through="", qwen_campaign=None,
-            collector=str(self.root / "collector"), server_ct=103, ctid=102,
+            collector=str(self.root / "collector"), server_ct=903, ctid=902,
             server_host="server.example", state_dir=self.root / "state",
             engine_image="sha256:" + "c" * 64, snapshot_dir=self.root / "snapshot",
         )
@@ -214,7 +214,7 @@ class PartialTest(unittest.TestCase):
             state = json.loads((self.args.state_dir / "test/cursor.json").read_bytes())
             self.assertEqual(state["after"], "bundle-a")
             self.assertEqual(state["through"], "bundle-b")
-            self.assertIn("flock -n", run.call_args_list[0].args[0][-1])
+            self.assertIn(f"flock -w {partial.STEP_LOCK_WAIT_SECONDS} -E 75", run.call_args_list[0].args[0][-1])
             self.assertIn("-E 75", run.call_args_list[0].args[0][-1])
             self.assertIn("240s", run.call_args_list[0].args[0][-1])
             for call in run.call_args_list[2:4]:
@@ -407,6 +407,20 @@ class PartialTest(unittest.TestCase):
                 self.assertIn("remote diagnostic", log.getvalue())
                 self.assertIn(phase, log.getvalue())
                 self.assertFalse((self.args.state_dir / "test/cursor.json").exists())
+
+    def test_a_pass_queues_for_the_step_lock_for_a_bounded_time(self):
+        for wait, secs in [(None, partial.STEP_LOCK_WAIT_SECONDS), (7, 7)]:
+            if wait is not None:
+                self.args.step_lock_wait_secs = wait
+            response = subprocess.CompletedProcess(["ssh"], 75, b"", b"")
+            with self.subTest(wait=wait), \
+                    mock.patch.object(partial.subprocess, "run", return_value=response) as run, \
+                    mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit):
+                    partial.host_pass(self.args)
+            self.assertIn(f"flock -w {secs} -E 75 /run/usnm-boinc-step.lock", run.call_args.args[0][-1])
+            # The wait must not eat into the time the collection itself is allowed.
+            self.assertEqual(run.call_args.kwargs["timeout"], 270 + secs)
 
     def test_step_lock_deferral_preserves_existing_cursor_and_acknowledgement(self):
         state = self.args.state_dir / "test/cursor.json"

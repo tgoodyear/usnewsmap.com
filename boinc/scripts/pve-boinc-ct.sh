@@ -3,7 +3,7 @@
 # host and attaches it as a BOINC volunteer client for https://boinc.usnewsmap.com/.
 #
 # Run on the Proxmox host as root:
-#   boinc/scripts/pve-boinc-ct.sh --ctid 101 --name boinc-volunteer-2
+#   boinc/scripts/pve-boinc-ct.sh --ctid 901 --name boinc-volunteer-2
 #
 # The container receives nesting=1,keyctl=1 so Docker works unprivileged inside
 # the LXC, installs BOINC >= 8.2.13 from Berkeley's official Debian trixie
@@ -11,7 +11,7 @@
 # using either --authenticator-file or a fresh account created via boinccmd.
 set -euo pipefail
 
-CTID=101
+CTID=${CTID:-}
 NAME=boinc-volunteer
 CORES=4
 MEMORY=8192
@@ -36,7 +36,8 @@ usage() {
 Usage: boinc/scripts/pve-boinc-ct.sh [options]
 
 Options:
-  --ctid <id>                  Container ID (default: 101)
+  --ctid <id>                  Container ID, required (or the variable CTID): one that
+                               isn't in use on the host
   --name <hostname>            Container hostname (default: boinc-volunteer)
   --cores <n>                  CPU cores (default: 4)
   --memory <mb>                RAM in MiB (default: 8192)
@@ -85,6 +86,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -n "$CTID" ] || die "give --ctid, the ID for the new container"
 [[ "$CTID" =~ ^[0-9]+$ ]] && [ "$CTID" -ge 100 ] || die "--ctid must be an integer >= 100"
 [[ "$NAME" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "--name must be a valid DNS hostname label"
 for num_var in CORES MEMORY SWAP DISK_GB MAX_NCPUS_PCT CPU_USAGE_LIMIT RAM_MAX_PCT; do

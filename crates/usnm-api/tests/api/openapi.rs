@@ -12,7 +12,9 @@ use axum::http::{header, StatusCode};
 use serde_json::{json, Value};
 use usnm_api::{app, v1_routes, AppState};
 
-use crate::american_stories::{american_stories_state, original_only_phrase, original_text_state};
+use crate::american_stories::{
+    american_stories_state, long_s_lccn, long_s_state, original_only_phrase, original_text_state,
+};
 use crate::common::{
     config, fixture_backend, get, header_str, ja_state, layout_state, refdata, LAYOUT_DOC,
 };
@@ -269,6 +271,13 @@ async fn exchanges() -> Vec<(Arc<AppState>, Vec<String>)> {
             original_text_state(usnm_core::text_layout::TextLayout::SingleWithLoc).await,
             original,
         ),
+        (
+            long_s_state().await,
+            vec![
+                "/v1/meta".to_owned(),
+                format!("/v1/hits?q=madison&lccn={}&limit=50", long_s_lccn()),
+            ],
+        ),
         (ja_state().await, owned(&japanese)),
         (congress_state().await, owned(&congress)),
         (
@@ -418,7 +427,9 @@ async fn responses_match_the_documented_schemas() {
         r#""snippet_source":"#,
         r#""snippet_source":"loc_original""#,
         r#""matched_in":["loc_original"]"#,
+        r#""matched_in":["long_s"]"#,
         r#""text_layout":3"#,
+        r#""text_layout":4"#,
         r#""american_stories_only":"#,
         r#""days":"#,
         r#""build":{"#,

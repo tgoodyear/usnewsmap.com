@@ -12,6 +12,7 @@ pub(crate) mod ocr;
 pub(crate) mod ocr_local_copy;
 pub(crate) mod oni;
 pub(crate) mod onprem;
+pub(crate) mod page_table;
 pub(crate) mod pictures;
 pub(crate) mod prune;
 pub(crate) mod release;

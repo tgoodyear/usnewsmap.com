@@ -40,7 +40,7 @@ async fn slow_responses_persist_and_survive_a_restart() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(files.len(), 1, "one entry under {{version}}/f10/");
+    assert_eq!(files.len(), 1, "one entry under {{version}}/f11/");
     let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
     assert!(
         !name.contains("fever"),
@@ -794,7 +794,6 @@ async fn site_embeds_metadata_and_summary_from_the_served_snapshot() {
         refdata: rd,
         backend: s.snapshot.load().backend.clone(),
         congress_dropped: false,
-        loc_alto: Default::default(),
     }));
     let (status, headers, html) = get_if_none_match(&s, "/", &home_tag).await;
     assert_eq!(status, StatusCode::OK);

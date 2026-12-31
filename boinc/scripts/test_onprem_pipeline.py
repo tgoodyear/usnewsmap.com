@@ -22,7 +22,7 @@ import onprem_artifacts as artifacts
 
 
 def manifest(kind="container"):
-    return dict(schema=1, env="dev", host="fixture.example", ct="230",
+    return dict(schema=1, env="dev",
                 source_commit="a" * 40,
                 release=dict(app="usnm_ocr", version="1.0", platform="x86_64-pc-linux-gnu",
                              plan_class="docker", kind=kind),
@@ -42,13 +42,13 @@ class OnpremTests(unittest.TestCase):
                            plan_class="docker", signing_host="signer.example", acceptance_config=str(self.acceptance))
         self.config_path.write_text(json.dumps(self.config))
         self.args = argparse.Namespace(state_dir=self.directory, dry_run=False, approve_retry=None,
-                                       onprem_host="fixture.example", onprem_ct="230", authorize_runtime_install=True)
+                                       onprem_host="fixture.example", onprem_ct="930", authorize_runtime_install=True)
         self.config, identity = onprem.load_onprem(self.config_path, self.args)
         self.p = onprem.OnpremPipeline(self.args, self.config, identity, Mock(return_value=""))
 
     def test_target_identity_and_binary_bytes_bound_to_resume(self):
         _, first = onprem.load_onprem(self.config_path, self.args)
-        self.args.onprem_ct = "231"
+        self.args.onprem_ct = "931"
         _, second = onprem.load_onprem(self.config_path, self.args)
         self.assertNotEqual(first, second)
         self.args.onprem_ct = "--bad"
@@ -56,7 +56,7 @@ class OnpremTests(unittest.TestCase):
             onprem.load_onprem(self.config_path, self.args)
         binary = self.directory / "binary"
         binary.write_bytes(b"native")
-        self.args.onprem_ct = "230"
+        self.args.onprem_ct = "930"
         config = {k: v for k, v in self.config.items() if k not in ("onprem_host", "onprem_ct")}
         config.update(app="usnm_quality", plan_class="", kind="native", binary=str(binary),
                       binary_sha256=hashlib.sha256(b"native").hexdigest(), binary_source="a" * 40)
@@ -107,7 +107,7 @@ class OnpremTests(unittest.TestCase):
         path.write_text(json.dumps(manifest()))
         env = dict(os.environ, ONPREM_MANIFEST=str(path), ARTIFACT_RECEIPT=str(self.directory / "signed.json"),
                    SERVER_MODE="onprem", PREPARE_ONLY="true", ENV_NAME="dev", ONPREM_HOST="fixture.example",
-                   ONPREM_CT="230", APP="usnm_ocr", VERSION="1.0", PLATFORM="x86_64-pc-linux-gnu",
+                   ONPREM_CT="930", APP="usnm_ocr", VERSION="1.0", PLATFORM="x86_64-pc-linux-gnu",
                    PLAN_CLASS="docker", KIND="container", WORKER_IMAGE=manifest()["images"]["worker"],
                    BINARY="", SERVER_IMAGE="old.azurecr.io/image@sha256:" + "f" * 64)
         shell = 'set -euo pipefail\ndie() { echo "$*" >&2; exit 1; }\ngit() { :; }\nEXTRA_FILES=()\n'

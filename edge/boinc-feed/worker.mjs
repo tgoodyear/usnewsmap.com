@@ -1,7 +1,7 @@
 // A dashboard feed for a cloud-boinc project site: GET /feed.json answers the JSON document
 // cloud-boinc's work.php shows as panels (schema 1; README.md). It is built from the two public
 // endpoints of the OCR dashboard, /api/pipeline.json and /api/view.json, and from nothing else:
-// no secrets, no bindings, and nothing is logged but a reason.
+// no secrets, no binding but its own version's metadata, and nothing is logged but a reason.
 //
 // Every figure is a value the dashboard shows, or a plain sum its own code defines, under the
 // label the dashboard uses (shortened only to fit the feed's limits). A figure the dashboard
@@ -215,21 +215,21 @@ function whatsNext(view, now) {
   const left = queueOk ? count(f.queue_summary.pages_left) : null;
   const byKind = queueOk ? leftByKind(f.queue) : null;
   const lastDay = f ? count(isObject(f.last_day) ? f.last_day.pages : null) : null;
-  card.figure("Pages still to fetch", left, {
+  card.figure("Pages on our download list", left, {
     unit: "pages",
     note: "In manifests the queue will still run (queued, fetching or cooling off).",
     at,
   });
-  card.figure("Pages still to fetch for our OCR", byKind && left !== null ? byKind.ocr : null, { unit: "pages", at });
-  card.figure("Pages still to fetch for the quality checks", byKind && left !== null ? byKind.quality : null, {
+  card.figure("Pages on our download list for our OCR", byKind && left !== null ? byKind.ocr : null, { unit: "pages", at });
+  card.figure("Pages on our download list for the quality checks", byKind && left !== null ? byKind.quality : null, {
     unit: "pages",
     at,
   });
-  // "At the last day's pace, that takes about N days": the pages left over the pages fetched
+  // "At the last day's pace, fetching the pages on the list takes about N days": the pages left over the pages fetched
   // in the last 24 hours, rounded up. Without a last day's pace there is no such sentence.
-  card.figure("Days to fetch the rest at the last day's pace", left !== null && lastDay ? Math.ceil(left / lastDay) : null, {
+  card.figure("Days to fetch the list at the last day's pace", left !== null && lastDay ? Math.ceil(left / lastDay) : null, {
     unit: "days",
-    note: "Pages still to fetch divided by pages fetched in the last 24 hours, rounded up.",
+    note: "Pages on our download list divided by pages fetched in the last 24 hours, rounded up.",
     at,
   });
   return card.done(now);
@@ -456,6 +456,7 @@ export function createHandler({
   now = () => Date.now(),
   timeoutMs = UPSTREAM_TIMEOUT_MS,
   maxBytes = UPSTREAM_MAX_BYTES,
+  version = "",
 }) {
   // The last document built in this isolate, and the build in progress, so a burst of requests
   // makes one round of upstream requests.
@@ -502,7 +503,8 @@ export function createHandler({
 
     if (fresh()) return answer(memo);
     if (failing()) return unavailable();
-    const key = new Request(`${url.origin}/feed.json`);
+    // Each version caches its own documents, so a new one never answers with what the last one built.
+    const key = new Request(`${url.origin}/feed.json${version ? `?version=${version}` : ""}`);
     const cached = await lookup(key);
     if (cached) return cached;
     // The lookup took time: another request may have built the feed, or failed to, meanwhile.
@@ -563,10 +565,21 @@ export function createHandler({
 }
 
 let handler;
+let handlerVersion;
 
 export default {
-  async fetch(request) {
-    handler ??= createHandler({ fetchImpl: fetch, cache: caches.default });
-    return handler(request);
+  // x-feed-build is the tag deploy.sh gave this version, and x-feed-version the version's own ID.
+  async fetch(request, env) {
+    const { id, tag } = env?.VERSION ?? {};
+    // An isolate can outlive a deploy that changes only the version: start again with an empty memo.
+    if (!handler || handlerVersion !== id) {
+      handler = createHandler({ fetchImpl: fetch, cache: caches.default, version: id });
+      handlerVersion = id;
+    }
+    const answered = await handler(request);
+    const response = new Response(answered.body, answered);
+    if (tag) response.headers.set("x-feed-build", tag);
+    if (id) response.headers.set("x-feed-version", id);
+    return response;
   },
 };

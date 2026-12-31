@@ -206,7 +206,7 @@ function scansOf(s: Status, id: string): ScanSource | null {
 }
 
 /**
- * `layout` is the served version's `text_layout` (`/v1/meta`): with layout 3
+ * `layout` is the served version's `text_layout` (`/v1/meta`): from layout 3
  * the text of a page we read again is searched beside the Library of
  * Congress's, not in its place.
  */
@@ -248,7 +248,7 @@ function ChroniclingAmerica({ s, layout }: { s: Status; layout: Meta["text_layou
           [
             "How it's searched",
             <>
-              {layout === 3
+              {layout === 3 || layout === 4
                 ? "Every search reads the Library of Congress's text, and on the pages we read again ourselves (below) our text too."
                 : "Every search reads the Library of Congress's text, except on the pages we read again ourselves (below), where our text is searched in its place."}{" "}
               Each result links to the page image at the Library of Congress.
@@ -305,7 +305,7 @@ function PennState({ scans, layout }: { scans: ScanSource; layout: Meta["text_la
           [
             "How it's searched",
             <>
-              {layout === 3
+              {layout === 3 || layout === 4
                 ? "Every search reads Penn State's text of these pages, and on the pages we read again ourselves (below) our text too."
                 : "Every search reads Penn State's text of these pages, except on the pages we read again ourselves (below), where our text is searched in its place."}{" "}
               Each result links to the page at Penn State.
@@ -362,7 +362,7 @@ function AmericanStories({
 }
 
 function americanStoriesSearch(as: Sources["american_stories"], layout: Meta["text_layout"]): ReactNode {
-  const oneField = layout === 2 || layout === 3;
+  const oneField = layout !== undefined && layout >= 2;
   if (as && !as.searched && !oneField) {
     return "This server has its text switched off, so searches read the Library of Congress text alone.";
   }

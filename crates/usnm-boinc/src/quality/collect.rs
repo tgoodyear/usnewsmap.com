@@ -15,6 +15,8 @@
 //!   vision-language reading, the CER against it and the Dice, and the
 //!   crop-level hat over every reader with text in the box plus the
 //!   vision-language reader.
+//!   Readings with no positions of their own (the vision-language model's and
+//!   Surya's) get LoC's word boxes where the words match ([`WordBoxes`]).
 //! - `summary.md`: the campaign in one table.
 //!
 //! A `usnm_qwen` reading joins only where the pairs that agreed on its
@@ -54,7 +56,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use usnm_alto::Page;
+use usnm_alto::{align::Source, Granularity, Page};
 use usnm_ocr_contract::{
     quality::{
         BundlePage, Job, PageResult, ResultManifest, Texts, MAX_ALTO, MAX_BUNDLE_ALTO,
@@ -101,8 +103,9 @@ pub struct Options {
     /// texts join `crops.parquet` as the reader `surya`.
     pub surya_root: Option<PathBuf>,
     pub surya_spool: Option<PathBuf>,
-    /// A local directory instead of the curated store.
+    /// A local directory for the tables, with the Qwen coverage record beside them (#2407).
     pub out_dir: Option<PathBuf>,
+    /// The curated store. With `out_dir` too, the local copy is written after the upload.
     pub curated_url: Option<String>,
     /// Content-addressed row parts; unchanged units avoid repeating page-hat computation.
     pub cache: Option<PathBuf>,
@@ -229,6 +232,80 @@ pub struct CropRow {
     /// The quality measure of `text`, with `collect --qe-dir`.
     #[serde(flatten)]
     pub qe: QeColumns,
+    #[serde(flatten)]
+    pub boxes: WordBoxes,
+}
+
+/// Boxes for the words of a reading that has none of its own, taken from LoC's words in the crop
+/// by [`usnm_alto::align`]. All null for the readers whose own ALTO has the boxes, for a reading
+/// without text, and where LoC's ALTO has no box for each word.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WordBoxes {
+    /// Always `aligned`: the boxes are another reader's, so they say nothing about how well this
+    /// reader places words.
+    #[serde(default)]
+    pub box_source: Option<String>,
+    /// The software whose boxes they are, from LoC's ALTO.
+    #[serde(default)]
+    pub box_reader: Option<String>,
+    /// The share of the reading's words that matched. No word has a box when it is under
+    /// [`usnm_alto::align::MIN_SHARE`].
+    #[serde(default)]
+    pub box_share: Option<f64>,
+    /// JSON `[[word, x0, y0, x1, y1], …]`: the word's place in `text`, counted from 0 between
+    /// white space, and its box in the pixels of `x0` to `y1`.
+    #[serde(default)]
+    pub word_boxes: Option<String>,
+}
+
+impl WordBoxes {
+    /// `reader` names the software of `loc`. None too when the texts are too long to align.
+    fn of(loc: &Page, rect: [u32; 4], reader: &str, text: &str) -> Self {
+        if loc.granularity != Granularity::Word {
+            return Self::default();
+        }
+        let lines = crops::lines_in_box(loc, rect);
+        let sources: Vec<Source> = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(line, words)| {
+                words.iter().map(move |w| Source {
+                    text: &w.text,
+                    rect: w.rect,
+                    line,
+                })
+            })
+            .collect();
+        let Ok(aligned) = usnm_alto::align::align(text, &sources) else {
+            return Self::default();
+        };
+        let boxes: Vec<[i64; 5]> = aligned
+            .words
+            .iter()
+            .map(|p| {
+                let px = |v: f64| v.round() as i64;
+                let r = p.rect;
+                [p.word as i64, px(r.x0), px(r.y0), px(r.x1), px(r.y1)]
+            })
+            .collect();
+        Self {
+            box_source: Some("aligned".into()),
+            box_reader: Some(reader.to_owned()),
+            box_share: Some(round6(aligned.share)),
+            word_boxes: Some(serde_json::json!(boxes).to_string()),
+        }
+    }
+}
+
+/// The software that read an ALTO file, as `box_reader` names it.
+pub fn box_reader(alto: &[u8]) -> String {
+    let s = crate::qwen::page_assemble::loc_software(alto);
+    [s.creator, s.name, s.version]
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The reference-free quality measure of a reader's text (`usnm_core::qe`,
@@ -283,6 +360,8 @@ pub struct CropInputs<'a> {
     pub job_id: &'a str,
     /// LoC's ALTO in page pixels.
     pub loc: &'a Page,
+    /// The software that read `loc` ([`box_reader`]).
+    pub loc_reader: &'a str,
     /// Our ALTO in page pixels, when a reader is marked `alto`.
     pub ours: Option<&'a Page>,
     pub texts: &'a Texts,
@@ -429,7 +508,9 @@ pub fn crop_rows(inputs: &CropInputs) -> Vec<CropRow> {
             region_kind: None,
             region_legibility: None,
             qe: QeColumns::default(),
+            boxes: WordBoxes::default(),
         };
+        let placed = |text: &str| WordBoxes::of(inputs.loc, crop.rect, inputs.loc_reader, text);
         let measured = |text: Option<&str>| {
             QeColumns::of(inputs.qe.zip(text).map(|(m, t)| m.report(t)).as_ref())
         };
@@ -452,6 +533,7 @@ pub fn crop_rows(inputs: &CropInputs) -> Vec<CropRow> {
             let mut row = base(VLM.into());
             row.text = Some(v.text.clone());
             row.qe = measured(Some(&v.text));
+            row.boxes = placed(&v.text);
             row.cer_vs_vlm = Some(0.0);
             row.dice_vs_vlm = Some(1.0);
             row.hat_est_cer = est(VLM);
@@ -461,6 +543,7 @@ pub fn crop_rows(inputs: &CropInputs) -> Vec<CropRow> {
             let mut row = base(SURYA.into());
             row.text = Some(c.text.clone());
             row.qe = measured(Some(&c.text));
+            row.boxes = placed(&c.text);
             if let Some(v) = vlm {
                 let p = align::pair(&c.text, &v.text);
                 row.cer_vs_vlm = Some(round6(p.cer_a));
@@ -926,6 +1009,10 @@ fn crop_parquet_with(rows: &[CropRow], meta: &[(&str, &str)]) -> anyhow::Result<
             ("vlm_reference_chars", DataType::Int64),
             ("vlm_reference_words", DataType::Int64),
             ("vlm_reading_present", DataType::Boolean),
+            ("box_source", DataType::Utf8),
+            ("box_reader", DataType::Utf8),
+            ("box_share", DataType::Float64),
+            ("word_boxes", DataType::Utf8),
         ])
         .collect();
     to_parquet_typed(rows, &types, meta)
@@ -1844,6 +1931,7 @@ pub fn collect_units(opts: &Options) -> anyhow::Result<(Collected, Progress)> {
                         doc_id: &job.doc_id,
                         job_id: &job.id,
                         loc: &loc,
+                        loc_reader: &box_reader(&alto_bytes),
                         ours: ours.as_ref(),
                         texts: &texts,
                         readers: &readers,
@@ -1955,6 +2043,7 @@ pub fn collect_units(opts: &Options) -> anyhow::Result<(Collected, Progress)> {
                             doc_id: &bp.doc_id,
                             job_id: &job.id,
                             loc: &loc,
+                            loc_reader: &box_reader(a_bytes),
                             ours: ours.as_ref(),
                             texts: &texts,
                             readers: &readers,
@@ -2110,8 +2199,8 @@ pub fn files(
 
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
     anyhow::ensure!(
-        opts.warm_only || opts.out_dir.is_some() != opts.curated_url.is_some(),
-        "one of --out-dir and --curated-url"
+        opts.warm_only || opts.out_dir.is_some() || opts.curated_url.is_some(),
+        "--out-dir, --curated-url or both"
     );
     anyhow::ensure!(
         !opts.warm_only || (opts.out_dir.is_none() && opts.curated_url.is_none()),
@@ -2122,6 +2211,7 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
         "invalid campaign name {:?}",
         opts.campaign
     );
+    ensure_apart(opts)?;
     let (mut c, progress) = collect_units(opts)?;
     let coverage = c.qwen_coverage.take();
     // One JSON line the driver and the operator read: where the time went, and whether a unit
@@ -2149,13 +2239,87 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
         None
     };
     let out = files(&opts.campaign, opts.selection.as_deref(), crop_res, &c)?;
+    publish(opts, out, coverage).await?;
+    Ok(c.summary)
+}
+
+/// Refuses an `--out-dir` that is where a local `--curated-url` puts the tables, or is inside it:
+/// the upload would change the local copy file by file, and the coverage record would land in the
+/// curated store.
+fn ensure_apart(opts: &Options) -> anyhow::Result<()> {
+    let (Some(url), Some(dir)) = (&opts.curated_url, &opts.out_dir) else {
+        return Ok(());
+    };
+    // As `usnm_store::open` tells a remote store from a local directory.
+    if ["r2://", "https://", "http://"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+    {
+        return Ok(());
+    }
+    let uploads = Path::new(url).join("audit/quality").join(&opts.campaign);
+    anyhow::ensure!(
+        !resolve(dir)?.starts_with(resolve(&uploads)?),
+        "--out-dir {} is in the directory --curated-url uploads to",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// `path` with its symlinks followed, whether or not its last directories exist yet. A symlink to
+/// something missing is refused: what it names could be made later.
+fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    match std::fs::canonicalize(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&path).is_err(),
+                "{} is a symlink to something that does not exist",
+                path.display()
+            );
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                anyhow::bail!("{} can't be resolved", path.display());
+            };
+            Ok(resolve(parent)?.join(name))
+        }
+        found => Ok(found?),
+    }
+}
+
+/// The published files to `--curated-url`, `--out-dir` or both, with the Qwen coverage record
+/// beside the local copy.
+pub(in crate::quality) async fn publish(
+    opts: &Options,
+    mut out: Vec<(String, Vec<u8>, &'static str)>,
+    coverage: Option<super::qwen_coverage::Listing>,
+) -> anyhow::Result<()> {
+    ensure_apart(opts)?;
+    // Before the local copy, so a coverage record is never beside tables that were not uploaded.
+    // The record itself is not uploaded: it holds this host's paths and is read on this host.
+    if let Some(url) = &opts.curated_url {
+        let store = usnm_store::open(url)?;
+        for (name, bytes, mime) in &mut out {
+            // Copied only when the local copy still needs the bytes, and then one file at a time.
+            let body = if opts.out_dir.is_some() {
+                bytes.clone()
+            } else {
+                std::mem::take(bytes)
+            };
+            store
+                .put(
+                    &format!("audit/quality/{}/{name}", opts.campaign),
+                    body,
+                    mime,
+                )
+                .await?;
+        }
+    }
     if let Some(dir) = &opts.out_dir {
         for (name, bytes, _) in &out {
             atomic(&dir.join(name), bytes)?;
         }
         // The Qwen coverage record, after the tables it describes and with their digests: a
-        // run that stops between the two leaves a record that does not match its tables. It
-        // holds this host's paths and is read on this host, so `--curated-url` uploads none.
+        // run that stops between the two leaves a record that does not match its tables.
         if let Some(listing) = coverage {
             let tables = out
                 .iter()
@@ -2168,19 +2332,7 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
             )?;
         }
     }
-    if let Some(url) = &opts.curated_url {
-        let store = usnm_store::open(url)?;
-        for (name, bytes, mime) in out {
-            store
-                .put(
-                    &format!("audit/quality/{}/{name}", opts.campaign),
-                    bytes,
-                    mime,
-                )
-                .await?;
-        }
-    }
-    Ok(c.summary)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2373,6 +2525,7 @@ pub(super) mod tests {
             doc_id: "p1",
             job_id: &job.id,
             loc: &loc,
+            loc_reader: "LoC OCR 1",
             ours: None,
             texts: &l.texts,
             readers: &readers,
@@ -2408,6 +2561,35 @@ pub(super) mod tests {
         let vlm_row = rows.iter().find(|r| r.reader == VLM).unwrap();
         assert_eq!(vlm_row.dice_vs_vlm, Some(1.0));
         assert_eq!(vlm_row.qe, QeColumns::default());
+        // The reading has no positions: its words get LoC's boxes, which are inside the crop's
+        // columns and named as LoC's. LoC's own row needs none.
+        assert_eq!(loc_row.boxes, WordBoxes::default());
+        for (crop, row) in crops.iter().zip(rows.iter().filter(|r| r.reader == VLM)) {
+            let b = &row.boxes;
+            assert_eq!(b.box_source.as_deref(), Some("aligned"));
+            assert_eq!(b.box_reader.as_deref(), Some("LoC OCR 1"));
+            assert!(b.box_share.is_some_and(|s| s > 0.9), "{b:?}");
+            let boxes: Vec<[i64; 5]> =
+                serde_json::from_str(b.word_boxes.as_deref().unwrap()).unwrap();
+            let theirs: Vec<_> = crops::lines_in_box(&loc, crop.rect).concat();
+            assert_eq!(
+                theirs.len(),
+                row.text.as_ref().unwrap().split_whitespace().count()
+            );
+            assert!(!boxes.is_empty());
+            for [word, x0, y0, x1, y1] in boxes {
+                let r = theirs[word as usize].rect;
+                let want = [r.x0, r.y0, r.x1, r.y1].map(|v| v.round() as i64);
+                assert_eq!([x0, y0, x1, y1], want);
+            }
+        }
+        // LoC's ALTO without a box for each word has none to give.
+        let mut coarse = loc.clone();
+        coarse.granularity = Granularity::Line;
+        assert_eq!(
+            WordBoxes::of(&coarse, crops[0].rect, "LoC OCR 1", &crops[0].loc_text),
+            WordBoxes::default()
+        );
         // With the language's measure every crop text is measured, the
         // reading too, and a reader with no text in the box is not.
         let text: String = crops.iter().map(|c| format!("{} ", c.loc_text)).collect();
@@ -2432,6 +2614,7 @@ pub(super) mod tests {
             doc_id: "p1",
             job_id: &job.id,
             loc: &loc,
+            loc_reader: "LoC OCR 1",
             ours: None,
             texts: &l.texts,
             readers: &readers,
@@ -2454,6 +2637,7 @@ pub(super) mod tests {
             doc_id: "p1",
             job_id: &job.id,
             loc: &loc,
+            loc_reader: "LoC OCR 1",
             ours: Some(&loc),
             texts: &l.texts,
             readers: &readers,
@@ -2507,6 +2691,7 @@ pub(super) mod tests {
             doc_id: "p1",
             job_id: &job.id,
             loc: &loc,
+            loc_reader: "LoC OCR 1",
             ours: None,
             texts: &l.texts,
             readers: &readers,
@@ -2525,6 +2710,7 @@ pub(super) mod tests {
             doc_id: "p1",
             job_id: &job.id,
             loc: &loc,
+            loc_reader: "LoC OCR 1",
             ours: None,
             texts: &l.texts,
             readers: &readers,
@@ -2593,6 +2779,7 @@ pub(super) mod tests {
                 doc_id: "p1",
                 job_id: &job.id,
                 loc: &loc,
+                loc_reader: "LoC OCR 1",
                 ours: None,
                 texts: &l.texts,
                 readers: &readers,

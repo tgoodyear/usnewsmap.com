@@ -17,12 +17,18 @@
 //! The result is ALTO v4 ([`usnm_alto::write_v4`]): one `Processing` step for Xiaomi-OCR-0 and
 //! one for LoC's OCR, and a `PROCESSINGREFS` on each block naming the one that made its text.
 //! The same facts go to a `blocks.json` sidecar ([`Blocks`]), so analysis never parses ALTO.
+//!
+//! The model gives no positions. In the ALTO each of its words has its line's box. The sidecar has
+//! more: the boxes of LoC's own words, for the words of the reading that [`usnm_alto::align`] can
+//! match to them ([`WordBoxes`]). They are LoC's boxes, not the model's.
+//!
 //! The page is HELD: nothing here writes `ocr-local` or `ocr-out`.
 use super::consensus::CropState;
 use super::page_mode::{letters, line_text, scan_ids};
 use anyhow::{ensure, Context};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use usnm_alto::align::{align, Source};
 use usnm_alto::{Block, BlockNote, Granularity, Line, Page, Processing, Rect, Word};
 use usnm_ocr_contract::qwen::Region;
 
@@ -31,7 +37,8 @@ pub const PROC_XIAOMI: &str = "PROC_XIAOMI";
 pub use usnm_alto::PROC_LOC;
 pub const PROC_ASSEMBLY: &str = "PROC_ASSEMBLY";
 /// `blocks.json`'s version.
-pub const BLOCKS_VERSION: u32 = 1;
+/// 2 added `box_reader` and each block's `word_boxes`.
+pub const BLOCKS_VERSION: u32 = 2;
 
 /// Why a region kept LoC's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -111,6 +118,49 @@ pub struct Inputs<'a> {
     pub notes: Vec<(String, String)>,
 }
 
+/// Boxes for a reading's words, taken from LoC's words by [`usnm_alto::align`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WordBoxes {
+    /// Always `aligned`: another reader's boxes ([`Blocks::box_reader`]), so they say nothing
+    /// about how well the model itself places words.
+    pub source: &'static str,
+    /// The share of the reading's words that matched. `boxes` is empty when it is under
+    /// [`usnm_alto::align::MIN_SHARE`].
+    pub share: f64,
+    /// `[word, x0, y0, x1, y1]`: the word's place in the block's text, counted from 0 between
+    /// white space, and its box in the page's pixels.
+    pub boxes: Vec<[i64; 5]>,
+}
+
+/// The boxes LoC's words give those of `reading`. `None` when the lines are too long to align.
+fn word_boxes(lines: &[(String, Line)], reading: &str) -> Option<WordBoxes> {
+    let sources: Vec<Source<'_>> = lines
+        .iter()
+        .enumerate()
+        .flat_map(|(line, (_, l))| {
+            l.words.iter().map(move |w| Source {
+                text: &w.text,
+                rect: w.rect,
+                line,
+            })
+        })
+        .collect();
+    let aligned = align(reading, &sources).ok()?;
+    Some(WordBoxes {
+        source: "aligned",
+        share: aligned.share,
+        boxes: aligned
+            .words
+            .iter()
+            .map(|p| {
+                let px = |v: f64| v.round() as i64;
+                let r = p.rect;
+                [p.word as i64, px(r.x0), px(r.y0), px(r.x1), px(r.y1)]
+            })
+            .collect(),
+    })
+}
+
 /// One block of the assembled page, as `blocks.json` lists it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BlockEntry {
@@ -128,6 +178,8 @@ pub struct BlockEntry {
     pub fit: Option<Fit>,
     pub loc_chars: usize,
     pub xiaomi_chars: Option<usize>,
+    /// For `source = xiaomi`, when LoC's ALTO has a box for each word.
+    pub word_boxes: Option<WordBoxes>,
 }
 
 /// `blocks.json`.
@@ -143,6 +195,8 @@ pub struct Blocks {
     /// and by LoC characters: the page's agreeing share, which acceptance reads.
     pub agree_share_regions: Option<f64>,
     pub agree_share_chars: Option<f64>,
+    /// The software that made the boxes in `word_boxes`: LoC's OCR, as its ALTO names it.
+    pub box_reader: String,
     pub blocks: Vec<BlockEntry>,
 }
 
@@ -264,7 +318,8 @@ fn union_rect(lines: &[(String, Line)]) -> Option<Rect> {
     Rect::union_all(lines.iter().map(|(_, l)| &l.rect))
 }
 
-fn loc_software(alto: &[u8]) -> usnm_alto::Software {
+/// The software an ALTO file names as its reader, LoC's OCR when it names none.
+pub(crate) fn loc_software(alto: &[u8]) -> usnm_alto::Software {
     use quick_xml::{events::Event, Reader};
     let mut sw = usnm_alto::Software::default();
     let Ok(text) = std::str::from_utf8(alto) else {
@@ -439,6 +494,7 @@ pub fn assemble(inputs: &Inputs<'_>) -> anyhow::Result<Assembled> {
                 fit: None,
                 loc_chars,
                 xiaomi_chars: None,
+                word_boxes: None,
             };
             let mut out_lines: Vec<Line> = seg_lines.iter().map(|(_, l)| l.clone()).collect();
             if let Segment::Region(r) = seg {
@@ -453,6 +509,9 @@ pub fn assemble(inputs: &Inputs<'_>) -> anyhow::Result<Assembled> {
                         entry.kept = None;
                         entry.fit = Some(fit);
                         entry.xiaomi_chars = Some(letters(reading));
+                        if loc.granularity == Granularity::Word {
+                            entry.word_boxes = word_boxes(&seg_lines, reading);
+                        }
                         took_xiaomi = true;
                     }
                     Some(why) => entry.kept = Some(why),
@@ -487,7 +546,7 @@ pub fn assemble(inputs: &Inputs<'_>) -> anyhow::Result<Assembled> {
         granularity: loc.granularity,
         blocks,
     };
-    // A line the model read has proportional word boxes: the page's geometry is no finer than a
+    // A line the model read has its own box on every word: the page's geometry is no finer than a
     // line's.
     if took_xiaomi && page.granularity < Granularity::Line {
         page.granularity = Granularity::Line;
@@ -523,6 +582,7 @@ pub fn assemble(inputs: &Inputs<'_>) -> anyhow::Result<Assembled> {
         .sum();
     let all_chars: usize = counted.iter().map(|e| e.loc_chars).sum();
     // A reading that agreed but was empty is not agreement with text: `empty` took it back.
+    let software = loc_software(inputs.loc_alto);
     let blocks_json = Blocks {
         v: BLOCKS_VERSION,
         doc_id: inputs.doc_id.to_owned(),
@@ -532,6 +592,12 @@ pub fn assemble(inputs: &Inputs<'_>) -> anyhow::Result<Assembled> {
         loc_by_reason: loc_by_reason.clone(),
         agree_share_regions: share(agree_regions, counted.len()),
         agree_share_chars: share(agree_chars, all_chars),
+        box_reader: [&software.creator, &software.name, &software.version]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
         blocks: entries,
     };
 
@@ -571,7 +637,7 @@ pub fn assemble(inputs: &Inputs<'_>) -> anyhow::Result<Assembled> {
             step: usnm_alto::Step {
                 date_time: None,
                 settings: vec![("source".into(), "LoC ALTO".into())],
-                software: loc_software(inputs.loc_alto),
+                software,
             },
         },
         Processing {
@@ -751,6 +817,82 @@ mod tests {
         // 2 of 3 regions with text did not agree: the agreeing share is the first's share.
         assert_eq!(b.agree_share_regions.map(|s| (s * 3.0).round()), Some(1.0));
         assert!(b.agree_share_chars.unwrap() > 0.5);
+    }
+
+    #[test]
+    fn the_sidecar_has_loc_s_boxes_for_the_words_that_match() {
+        let r1 = region("r0001", "B1", &["B1L1", "B1L2", "B1L3"]);
+        let r2 = region("r0002", "B2", &["B2L1"]);
+        let r3 = region("r0003", "B3", &["B3L1"]);
+        // Other lines than LoC's, and a word LoC lacks.
+        let regions = || {
+            vec![
+                input(
+                    &r1,
+                    Some("The ship sailed\nfor old England on Tuesday"),
+                    Some(CropState::Agree),
+                ),
+                input(&r2, Some("Nothing alike here"), Some(CropState::Agree)),
+                input(&r3, Some("Coal"), Some(CropState::Disagree)),
+            ]
+        };
+        let got = run(regions());
+        assert_eq!(got.blocks.v, 2);
+        assert_eq!(got.blocks.box_reader, "iArchives ABBYY 9");
+        let boxes = got.blocks.blocks[0].word_boxes.as_ref().unwrap();
+        assert_eq!(boxes.source, "aligned");
+        assert_eq!(boxes.share, 7.0 / 8.0);
+        assert_eq!(
+            boxes.boxes,
+            [
+                [0, 0, 0, 100, 30],
+                [1, 110, 0, 210, 30],
+                [2, 220, 0, 370, 30],
+                [3, 0, 40, 100, 70],
+                [5, 110, 40, 310, 70],
+                [6, 0, 80, 100, 110],
+                [7, 110, 80, 310, 110],
+            ]
+        );
+        // The numbers count the words of the block's text as the page has them.
+        let words: Vec<&str> = got.text.split_whitespace().collect();
+        assert_eq!((words[5], words[7]), ("England", "Tuesday"));
+        // Another text gets no box, and LoC's own text needs none here.
+        let other = got.blocks.blocks[1].word_boxes.as_ref().unwrap();
+        assert_eq!((other.share, other.boxes.len()), (0.0, 0));
+        assert_eq!(got.blocks.blocks[2].word_boxes, None);
+        // The ALTO still claims no more than lines.
+        assert!(got.alto.contains("granularity=line"));
+
+        // Where LoC's words have no boxes of their own, there is nothing to give.
+        let bare = without_word_boxes(ALTO);
+        let got = assemble(&Inputs {
+            doc_id: "sn1_1900-01-01_ed-1_seq-1",
+            loc_alto: bare.as_bytes(),
+            dims: (1000, 1400),
+            file_name: "https://tile.loc.gov/x",
+            language: "eng",
+            regions: regions(),
+            facts: facts(),
+            notes: vec![],
+        })
+        .unwrap();
+        assert_eq!(got.blocks.xiaomi, 2);
+        assert!(got.blocks.blocks.iter().all(|b| b.word_boxes.is_none()));
+    }
+
+    /// The ALTO without the boxes of its words.
+    fn without_word_boxes(alto: &str) -> String {
+        alto.split("<String ")
+            .enumerate()
+            .map(|(i, part)| match (i, part.split_once(" HPOS")) {
+                (1.., Some((content, rest))) => {
+                    let end = rest.find("/>").unwrap();
+                    format!("<String {content}{}", &rest[end..])
+                }
+                _ => part.to_owned(),
+            })
+            .collect()
     }
 
     #[test]

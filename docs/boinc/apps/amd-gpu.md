@@ -74,7 +74,7 @@ readings.
   Vulkan and OpenCL available to BOINC. The driver supplies `vulkan-1.dll`; do not
   copy an arbitrary loader into the application bundle. The signed native bundle
   must include its app-local Microsoft CRT and pinned llama runtime DLLs.
-- **BOINC:** stable 8.2.11 or newer, reporting an AMD/ATI GPU and at least
+- **BOINC:** 8.2.4 or newer (8.2.11 or newer recommended), reporting an AMD/ATI GPU and at least
   7,000 MB device RAM. Keep ordinary GPU-use preferences under the volunteer's
   control; no account flag, attachment change or preference edit enables this class.
 - **Memory/disk:** the 16 GB device capacity is not a guarantee of free memory.
@@ -485,7 +485,11 @@ and loader environment as the server. Its registry loader comes from
 `libggml.so` / `ggml.dll`, while device APIs come from
 `libggml-base.so` / `ggml-base.dll`. Both libraries and the Vulkan backend must
 be included and signed in the native bundle on Linux and Windows.
-A missing helper/assignment, unverifiable
+The helper prints the device's number and, on a second line, its name if no other
+Vulkan device it sees has the same one. The app looks for that name in
+`llama-server`'s own listing: on a laptop with GPUs from two vendors, Windows can
+number them differently for each program. The name must be listed exactly once;
+without a name the numbers must agree. A missing helper/assignment, unverifiable
 identity, failed probe or insufficient free memory ends `no_gpu`; it never
 selects another adapter or falls back to CPU. Driver support for the required
 PCI properties remains a real per-task requirement, not an assumption or a

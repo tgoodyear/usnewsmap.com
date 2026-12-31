@@ -591,6 +591,7 @@ async fn a_batch_list_that_does_not_match_its_manifest_stops_the_release() {
         congress_manual: false,
         partition_decade: false,
         single_text_field: false,
+        long_s_search: false,
         page_language: false,
         split_docs: None,
     };

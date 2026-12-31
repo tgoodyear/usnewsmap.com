@@ -825,7 +825,7 @@ mod tests {
             );
             queues.apply(
                 Err(anyhow::anyhow!(
-                    "pve-big.tjg.fyi: cannot read /etc/usnm/queue/client.key"
+                    "pve-lab.lab.example: cannot read /etc/usnm/queue/client.key"
                 )),
                 Utc::now(),
             );
@@ -849,7 +849,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("a local path"));
-        assert!(!body.contains("pve-big"));
+        assert!(!body.contains("pve-lab"));
         assert!(!body.contains("/etc/usnm"));
         let (status, html) = call_on(public_router(a.clone()), "203.0.113.9", "GET", "/", "")
             .await
@@ -1045,7 +1045,7 @@ mod tests {
                 "198.51.100.12",
                 "PUT",
                 "/api/host/pve",
-                r#"{"host":"pve-big"}"#
+                r#"{"host":"pve-lab"}"#
             )
             .await
             .0,
@@ -1082,7 +1082,7 @@ mod tests {
         format!(
             r#"{{"schema":1,"source":"ship","observed_at":"{}","first_hour":{hour},"hours":1,
                 "series":{{"quality_load_pages":[200]}},
-                "limits":{{"quality_ship":"1 chunk a run on pve-laptop"}}}}"#,
+                "limits":{{"quality_ship":"1 chunk a run on pve-lab"}}}}"#,
             Utc::now().to_rfc3339()
         )
     }
@@ -1173,7 +1173,7 @@ mod tests {
             .find(|s| s["id"] == "quality_load")
             .unwrap();
         assert_eq!(step["last_hour"], 200.0);
-        assert!(json.contains("1 chunk a run on pve-laptop"));
+        assert!(json.contains("1 chunk a run on pve-lab"));
         let (_, page) = call(a.clone(), "198.51.100.50", "GET", "/", "").await;
         assert!(page.contains("id=\"step-throughput\""));
         // On the public listener: in the view, scrubbed; no push and no part of its own.
@@ -1345,7 +1345,7 @@ mod tests {
                 "{{\"state\":\"running\",\"updated_at\":\"{at}\",\"started_at\":\"{at}\",\
                  \"manifest\":\"/tank/ocr/manifests/queue-ocr-20261025t015125/manifest.parquet\",\
                  \"out\":\"/tank/ocr/scans\",\"pid\":4242,\
-                 \"error\":\"can't write /var/lib/usnm/x on pve-big\"}}"
+                 \"error\":\"can't write /var/lib/usnm/x on pve-lab\"}}"
             ),
         )
         .unwrap();
@@ -1353,7 +1353,7 @@ mod tests {
             scans.join("failures-full.jsonl"),
             format!(
                 "{{\"doc_id\":\"sn1_1890-01-01_ed-1_seq-1\",\"kind\":\"transient\",\
-                 \"error\":\"http://192.0.2.10:8390/scan: refused (CT 212, /srv/usnm/cache)\",\"at\":\"{at}\"}}\n"
+                 \"error\":\"http://192.0.2.10:8390/scan: refused (CT 912, /srv/usnm/cache)\",\"at\":\"{at}\"}}\n"
             ),
         )
         .unwrap();
@@ -1385,7 +1385,7 @@ mod tests {
             feed_source_dir: Mutex::new(None),
             seed_plan_path: None,
             seed_plan: Mutex::new(Some(
-                [("pve-big".to_owned(), "/etc/usnm/seed.env".to_owned())].into(),
+                [("pve-lab".to_owned(), "/etc/usnm/seed.env".to_owned())].into(),
             )),
             settings: Settings {
                 next_n: 10,
@@ -1418,12 +1418,12 @@ mod tests {
             h.put(
                 HostStats {
                     schema: 1,
-                    host: "pve-big".into(),
+                    host: "pve-lab".into(),
                     collected_at: now,
                     resources: vec![
-                        guest(212, "lxc", "usnm-ocrdash", "pve-big"),
-                        guest(215, "lxc", "usnm-release", "pve-big"),
-                        guest(205, "qemu", "usnm-gpu1", "pve-big"),
+                        guest(912, "lxc", "usnm-ocrdash", "pve-lab"),
+                        guest(915, "lxc", "usnm-release", "pve-lab"),
+                        guest(905, "qemu", "usnm-gpu1", "pve-lab"),
                     ],
                     pools: vec![Pool {
                         name: "tank".into(),
@@ -1444,7 +1444,7 @@ mod tests {
                     schema: 1,
                     host: "pve".into(),
                     collected_at: now,
-                    resources: vec![guest(230, "lxc", "usnm-boinc", "pve")],
+                    resources: vec![guest(930, "lxc", "usnm-boinc", "pve")],
                     ..HostStats::default()
                 },
                 now,
@@ -1458,7 +1458,7 @@ mod tests {
                 node_id: "usnm-ocr-node3".into(),
                 started_at: now,
                 now,
-                scan_cache_url: Some("http://pve-big.tjg.fyi:8390".into()),
+                scan_cache_url: Some("http://pve-lab.lab.example:8390".into()),
                 routes: [("scan".to_owned(), "http://192.0.2.11:8390".to_owned())].into(),
                 recent: vec![Completion {
                     doc_id: "sn1_1890-01-01_ed-1_seq-1".into(),
@@ -1473,7 +1473,7 @@ mod tests {
                     dead_letters: vec![DeadLetterView {
                         message_id: "m1".into(),
                         node: "usnm-ocr-node3".into(),
-                        error: "timed out reaching ocr.tjg.fyi".into(),
+                        error: "timed out reaching ocr.lab.example".into(),
                         ..DeadLetterView::default()
                     }],
                     ..QueueStats::default()
@@ -1493,7 +1493,7 @@ mod tests {
         );
         let mut snap = pipeline::tests::fixture(now);
         snap["stages"][0]["id"] = "local_usnm-ocr-node3_completed_hour".into();
-        snap["stages"][0]["detail"] = "read /data/scans/status-full.json on pve-big".into();
+        snap["stages"][0]["detail"] = "read /data/scans/status-full.json on pve-lab".into();
         snap["issues"][0]["code"] = "usnm-ocr-node3-stale".into();
         snap["issues"][0]["detail"] =
             "tank/ocr/scans/index-full.jsonl from [2001:db8::7]:8381".into();
@@ -1508,9 +1508,9 @@ mod tests {
     fn leaks(body: &str) -> Vec<String> {
         let mut found: Vec<String> = [
             "pve",
-            "tjg.fyi",
-            "CT 2",
-            "VM 2",
+            "lab.example",
+            "CT 9",
+            "VM 9",
             "usnm-ocr-node",
             "/tank",
             "tank/",
@@ -1569,8 +1569,8 @@ mod tests {
         let (s, lan) = call(a.clone(), "198.51.100.50", "GET", "/", "").await;
         assert_eq!(s, StatusCode::OK);
         for p in [
-            "pve-big",
-            "CT 212",
+            "pve-lab",
+            "CT 912",
             "/tank",
             "portal.azure",
             "usnm-ocr-node3",

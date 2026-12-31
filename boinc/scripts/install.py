@@ -53,7 +53,8 @@ QWEN_NATIVE_MODEL_TEMPLATES = {
     "nvidia_vulkan_2b": "usnm_qwen_2b_in",
     "mt": "usnm_qwen_2b_in",
     # Xiaomi-OCR-0 (#1776): batch-108 units pinned to its GGUF and projector.
-    "mt_x08": "usnm_qwen_x08_in",
+    # The CPU class's template leaves the limits to `submit`, which sets its own.
+    "mt_x08": "usnm_qwen_x08_cpu_in",
     "apple_gpu_x08": "usnm_qwen_x08_in",
     "nvidia_vulkan_x08": "usnm_qwen_x08_in",
     "intel_vulkan_x08": "usnm_qwen_x08_in",
@@ -107,8 +108,9 @@ NATIVE_PLAN_CLASSES = {
     # The 2B model fully offloaded on 6 GB NVIDIA cards through the pinned Linux Vulkan build (#1234).
     ("usnm_qwen", "nvidia_vulkan_2b"): ("x86_64-pc-linux-gnu",),
     ("usnm_qwen", "amd_vulkan_8b"): ("x86_64-pc-linux-gnu", "windows_x86_64"),
-    # Xiaomi-OCR-0 (#1776) on the platforms of the Qwen class each mirrors; its CPU class on all five.
-    ("usnm_qwen", "mt_x08"): PLATFORMS,
+    # Xiaomi-OCR-0 (#1776) on the platforms of the Qwen class each mirrors; its CPU class on
+    # every one but ARM Linux, which has no bundle (its llama.cpp build needs glibc 2.38).
+    ("usnm_qwen", "mt_x08"): ("x86_64-pc-linux-gnu", "arm64-apple-darwin", "x86_64-apple-darwin", "windows_x86_64"),
     ("usnm_qwen", "apple_gpu_x08"): ("arm64-apple-darwin",),
     ("usnm_qwen", "nvidia_vulkan_x08"): ("x86_64-pc-linux-gnu", "windows_x86_64"),
     ("usnm_qwen", "intel_vulkan_x08"): ("x86_64-pc-linux-gnu", "windows_x86_64"),
@@ -318,6 +320,13 @@ def install(
                 # The CUDA backend and the CUDA runtime it links (#2314).
                 required_extras += ("libggml.so", "libggml-base.so", "libggml-cuda.so",
                                     "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")
+            if plan_class == "mt_x08" and platform != "windows_x86_64":
+                # The CPU backend, and on Linux the OpenMP runtime it links (#1776).
+                required_extras += (
+                    ("libggml.0.dylib", "libggml-base.0.dylib", "libggml-cpu.0.dylib", "libllama.0.dylib",
+                     "libmtmd.0.dylib") if platform.endswith("-apple-darwin")
+                    else ("libggml.so", "libggml-base.so", "libllama.so", "libmtmd.so", "libgomp.so.1")
+                    + (("libggml-cpu-x64.so",) if platform == "x86_64-pc-linux-gnu" else ()))
             if platform == "windows_x86_64":
                 required_extras += ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
                 if plan_class in ("nvidia_cuda_2b", "nvidia_cuda_8b"):
@@ -326,6 +335,9 @@ def install(
                         "ggml-cpu-x64.dll", "libomp.dll",
                         "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll",
                     )
+                if plan_class == "mt_x08":
+                    required_extras += ("ggml-base.dll", "ggml.dll", "llama.dll", "mtmd.dll", "ggml-cpu-x64.dll",
+                                        "libomp.dll")
                 if plan_class in ("intel_vulkan_8b", "nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b", "amd_vulkan_8b",
                                   "intel_vulkan_x08", "nvidia_vulkan_x08", "amd_vulkan_x08"):
                     # vulkan-1.dll, the Vulkan loader, comes with the GPU driver.

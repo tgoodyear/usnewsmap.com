@@ -106,6 +106,7 @@ not current defects, and mixing sources would break them:
   `ghn:<lccn>_<date>_ed-<n>_seq-<n>`. GHN runs Open ONI, so the local id has the LoC `doc_id`
   shape and the same rule, but it never gives a `PageKey`: a GHN page of a title LoC also holds
   is a different page until a page-level duplicate check says otherwise.
-- Gold bundle crops and the data catalog are unchanged. The inventory, the collision rules and
+- The data catalog refuses an event whose `page_id` names a source outside this list.
+- Gold bundle crops are unchanged. The inventory, the collision rules and
   the remaining cutover steps are in the
   [2026-11-04 note](../../notes/2026-11-04-page-id-wire-inventory.md) (#983).

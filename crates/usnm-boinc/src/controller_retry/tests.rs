@@ -47,6 +47,85 @@ impl ObjectStore for ByPrefix {
     }
 }
 
+/// A hand-off where another retry reserves its child, `row`, just before its intent is read.
+#[derive(Debug)]
+struct ReservedMeanwhile {
+    handoff: Arc<dyn ObjectStore>,
+    curated: Arc<dyn ObjectStore>,
+    row: ledger::Queued,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for ReservedMeanwhile {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        if path.ends_with(".intent.json") {
+            let row = std::slice::from_ref(&self.row);
+            ledger::write_queued(
+                self.curated.as_ref(),
+                row,
+                self.row.queued_at,
+                "another-retry",
+            )
+            .await
+            .unwrap();
+        }
+        self.handoff.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.handoff.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.handoff.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.handoff.list(prefix).await
+    }
+}
+
+/// A store that notes each path it reads.
+#[derive(Debug)]
+struct Reads {
+    store: Arc<dyn ObjectStore>,
+    paths: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Reads {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.paths.lock().unwrap().push(path.to_owned());
+        self.store.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.store.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.store.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.store.list(prefix).await
+    }
+}
+
 /// A page that failed for good under an old journal (no terminal fields), dead-lettered in the
 /// native ledger, with the hand-off, lake and state a controller sees.
 struct Fx {
@@ -321,23 +400,23 @@ impl Fx {
     }
 
     async fn run_with(&self, request: &Request<'_>, blob_like: bool) -> anyhow::Result<Outcome> {
-        run(
-            request,
-            &Stores {
-                handoff: self.handoff.as_ref(),
-                curated: self.curated.as_ref(),
-                reference: self.reference.as_ref(),
-                out: Out {
-                    store: if blob_like {
-                        &self.out_named
-                    } else {
-                        self.out.as_ref()
-                    },
+        run(request, &self.stores(blob_like)).await
+    }
+
+    fn stores(&self, blob_like: bool) -> Stores<'_> {
+        Stores {
+            handoff: self.handoff.as_ref(),
+            curated: self.curated.as_ref(),
+            reference: self.reference.as_ref(),
+            out: Out {
+                store: if blob_like {
+                    &self.out_named
+                } else {
+                    self.out.as_ref()
                 },
-                state: &self.state,
             },
-        )
-        .await
+            state: &self.state,
+        }
     }
 
     /// Nothing was reserved or written for the page.
@@ -1263,6 +1342,40 @@ async fn an_index_of_an_earlier_run_under_the_same_id_is_replaced() {
 }
 
 #[tokio::test]
+async fn an_intent_whose_child_is_reserved_after_the_ledger_was_read_is_kept() {
+    let fx = Fx::new().await;
+    let archive = fx.archive();
+    let at = "2026-11-13T00:00:00.000000Z";
+    let path = format!("dispatch/retries/{}.intent.json", fx.id());
+    let intent = serde_json::to_vec(&serde_json::json!({
+        "queued_at": at, "request": "0".repeat(64)
+    }))
+    .unwrap();
+    fx.handoff
+        .put(&path, intent.clone(), "application/json")
+        .await
+        .unwrap();
+    let mut row = fx.parent.queued().unwrap();
+    row.attempt += 1;
+    row.queued_at = at.parse().unwrap();
+    let handoff = ReservedMeanwhile {
+        handoff: fx.handoff.clone(),
+        curated: fx.curated.clone(),
+        row,
+    };
+    let stores = Stores {
+        handoff: &handoff,
+        ..fx.stores(true)
+    };
+    let error = format!(
+        "{:#}",
+        run(&fx.request(Some(&archive)), &stores).await.unwrap_err()
+    );
+    assert!(error.contains("other settings"), "{error}");
+    assert_eq!(fx.handoff.get(&path).await.unwrap().unwrap(), intent);
+}
+
+#[tokio::test]
 async fn an_intent_that_reserved_nothing_is_replaced() {
     let fx = Fx::new().await;
     let archive = fx.archive();
@@ -1690,6 +1803,137 @@ async fn an_exact_only_parent_gets_a_legacy_id_child_from_its_journal_and_marker
         let error = format!("{:#}", fx.run(&request).await.unwrap_err());
         assert!(error.contains("retried for another reason"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn a_list_reports_each_job_and_a_refusal_stops_none_of_the_others() {
+    let fx = exact_parent(Some(b"0x10\n")).await;
+    let stores = fx.stores(true);
+    // The first has no journal, so it is refused.
+    let jobs = ["0".repeat(64), fx.id().to_owned()];
+    let dry = Request {
+        dry_run: true,
+        ..exact_request(&fx)
+    };
+    let mut said = Vec::new();
+    let refused = run_list(&jobs, &dry, &stores, |line| said.push(line))
+        .await
+        .unwrap();
+    assert_eq!(refused, 1);
+    assert_eq!(
+        said,
+        [
+            format!("refused {}", jobs[0]),
+            format!("checked {}", jobs[1]),
+            "exact-identity: 2 jobs, 1 checked, 1 refused".to_owned(),
+        ]
+    );
+    fx.assert_untouched().await;
+
+    said.clear();
+    let request = exact_request(&fx);
+    let refused = run_list(&jobs, &request, &stores, |line| said.push(line))
+        .await
+        .unwrap();
+    assert_eq!(refused, 1);
+    let Outcome::Prepared { child, .. } = fx.run(&request).await.unwrap() else {
+        panic!("expected a prepared child");
+    };
+    assert_eq!(said[1], format!("retried {} {child}", jobs[1]));
+    assert_eq!(said[2], "exact-identity: 2 jobs, 1 retried, 1 refused");
+
+    // A dry run after it says nothing was retried.
+    said.clear();
+    run_list(&jobs[1..], &dry, &stores, |line| said.push(line))
+        .await
+        .unwrap();
+    assert_eq!(
+        said,
+        [
+            format!("checked {}", jobs[1]),
+            "exact-identity: 1 jobs, 1 checked, 0 refused".to_owned(),
+        ]
+    );
+
+    // The list is for this reason only.
+    let other = fx.request(None);
+    assert!(run_list(&jobs, &other, &stores, |_| ()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_list_reads_each_ledger_file_once() {
+    let fx = exact_parent(Some(b"0x10\n")).await;
+    let curated = Reads {
+        store: fx.curated.clone(),
+        paths: std::sync::Mutex::default(),
+    };
+    let stores = Stores {
+        curated: &curated,
+        ..fx.stores(true)
+    };
+    let dry = Request {
+        dry_run: true,
+        ..exact_request(&fx)
+    };
+    // Every check passes both times, so both get as far as the ledger.
+    let jobs = [fx.id().to_owned(), fx.id().to_owned()];
+    assert_eq!(run_list(&jobs, &dry, &stores, |_| ()).await.unwrap(), 0);
+    let mut read = curated.paths.into_inner().unwrap();
+    read.retain(|path| path.ends_with(".parquet"));
+    let files = read.iter().collect::<std::collections::BTreeSet<_>>();
+    assert!(!files.is_empty());
+    assert_eq!(files.len(), read.len(), "{read:?}");
+}
+
+#[tokio::test]
+async fn a_dry_run_sees_a_row_written_after_the_ledger_was_read() {
+    let fx = exact_parent(Some(b"0x10\n")).await;
+    let previous = fx.parent.queued().unwrap();
+    let at = Utc::now() + chrono::Duration::seconds(1);
+    let handoff = ReservedMeanwhile {
+        handoff: fx.handoff.clone(),
+        curated: fx.curated.clone(),
+        row: usnm_ocr_local::boinc::next_attempt(&previous, at, "boinc-000000000000").unwrap(),
+    };
+    let stores = Stores {
+        handoff: &handoff,
+        ..fx.stores(true)
+    };
+    let dry = Request {
+        dry_run: true,
+        ..exact_request(&fx)
+    };
+    let error = run(&dry, &stores).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("latest ledger row"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_ledger_kept_between_jobs_sees_rows_written_since() {
+    let fx = exact_parent(Some(b"0x10\n")).await;
+    let stores = fx.stores(true);
+    let dry = Request {
+        dry_run: true,
+        ..exact_request(&fx)
+    };
+    let mut tracked = Tracked::default();
+    let checked = run_tracked(&dry, &stores, &mut tracked).await.unwrap();
+    assert_eq!(checked, Outcome::Checked);
+    // Another writer queues the page again after the ledger was read.
+    let previous = fx.parent.queued().unwrap();
+    let at = Utc::now() + chrono::Duration::seconds(1);
+    let next = usnm_ocr_local::boinc::next_attempt(&previous, at, "boinc-000000000000").unwrap();
+    ledger::write_queued(fx.curated.as_ref(), &[next], at, "another-writer")
+        .await
+        .unwrap();
+    // A dry run reserves nothing, so it is the check before the reservation that sees the row.
+    let error = run_tracked(&dry, &stores, &mut tracked).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("latest ledger row"),
+        "{error:#}"
+    );
 }
 
 #[tokio::test]

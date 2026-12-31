@@ -97,6 +97,7 @@ async fn releases_into_a_quickwit_writer_node() {
             congress_manual: false,
             partition_decade: false,
             single_text_field: false,
+            long_s_search: false,
             page_language: false,
             split_docs: None,
         };

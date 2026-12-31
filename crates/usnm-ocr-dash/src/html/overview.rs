@@ -376,6 +376,18 @@ fn warming_note(v: &View, o: &mut String) {
     }
 }
 
+/// Chronicling America's pages neither fetched nor on the download list, to
+/// the nearest 0.1 million. None while the fetched count is partial, as that
+/// would overstate them, and when they round to nothing.
+fn not_listed(v: &View, left: u64) -> Option<String> {
+    if v.warming.is_some() || v.fetch.index_error.is_some() {
+        return None;
+    }
+    let rest = LOC_PAGES.saturating_sub(v.fetch.total.pages.saturating_add(left));
+    let tenths = (rest + 50_000) / 100_000;
+    (tenths > 0).then(|| format!("{}.{} million", tenths / 10, tenths % 10))
+}
+
 fn fetching(v: &View, o: &mut String) {
     open(o, "fetching", "Scans being fetched");
     let f = &v.fetch;
@@ -387,7 +399,7 @@ fn fetching(v: &View, o: &mut String) {
         &int(f.last_day.pages),
         "pages fetched in the last 24 hours",
     );
-    figure(o, &count_or(left), "pages still to fetch");
+    figure(o, &count_or(left), "pages on our download list");
     o.push_str("</div>");
     warming_note(v, o);
     o.push_str("<p>");
@@ -398,7 +410,7 @@ fn fetching(v: &View, o: &mut String) {
         ),
         "queued" => "More page scans from the Library of Congress are queued, waiting to be fetched.".to_owned(),
         "idle" if left == Some(0) => "No page scans from the Library of Congress are queued right now.".to_owned(),
-        "idle" if left.is_some() => "The page scans still to fetch from the Library of Congress are waiting to be retried after failed attempts.".to_owned(),
+        "idle" if left.is_some() => "The page scans on our download list are waiting to be retried after failed attempts.".to_owned(),
         _ => "We can't tell right now whether page scans are being fetched from the Library of Congress.".to_owned(),
     };
     o.push_str(&esc(&now));
@@ -423,7 +435,7 @@ fn fetching(v: &View, o: &mut String) {
         _ => {
             let _ = write!(
                 o,
-                " Still to fetch: {} pages for our OCR and {} for the quality checks.",
+                " On the list: {} pages for our OCR and {} for the quality checks.",
                 int(ocr),
                 int(quality)
             );
@@ -433,8 +445,14 @@ fn fetching(v: &View, o: &mut String) {
         let days = left.div_ceil(f.last_day.pages);
         let _ = write!(
             o,
-            " At the last day's pace, that takes about {} days.",
+            " At the last day's pace, fetching the pages on the list takes about {} days.",
             int(days)
+        );
+    }
+    if let Some(rest) = left.and_then(|left| not_listed(v, left)) {
+        let _ = write!(
+            o,
+            " This is not the whole collection. About {rest} more pages are not on the list."
         );
     }
     o.push_str("</p>");
@@ -815,6 +833,38 @@ mod tests {
         assert_eq!(hold(&v), Some(Hold::Indefinite));
         v.fetch.pacer = pacer(Some(serde_json::json!({"at": "x", "until_ms": 1})), 0);
         assert_eq!(hold(&v), None);
+    }
+
+    #[test]
+    fn the_download_list_is_not_taken_for_the_whole_collection() {
+        let mut v = super::super::tests::summary_view();
+        v.warming = None;
+        v.fetch.index_error = None;
+        v.fetch.queue_configured = true;
+        v.fetch.queue_error = None;
+        v.fetch.total.pages = 1_369_696;
+        v.fetch.queue_summary.pages_left = 1_722_636;
+        v.fetch.last_day.pages = 3_256;
+        let text = |v: &View| {
+            let mut o = String::new();
+            fetching(v, &mut o);
+            o
+        };
+        let o = text(&v);
+        assert!(o.contains("pages on our download list"), "{o}");
+        assert!(o.contains("fetching the pages on the list takes about 530 days."));
+        assert!(o.contains("About 20.9 million more pages are not on the list."));
+        // Partial counts would overstate the rest, so it isn't given.
+        v.fetch.index_error = Some("unreadable".to_owned());
+        assert!(!text(&v).contains("not the whole collection"));
+        v.fetch.index_error = None;
+        // Nor is it when the list's own size isn't known.
+        v.fetch.queue_error = Some("unreadable".to_owned());
+        assert!(!text(&v).contains("not the whole collection"));
+        v.fetch.queue_error = None;
+        // Or when the list covers what is left.
+        v.fetch.queue_summary.pages_left = LOC_PAGES;
+        assert!(!text(&v).contains("not the whole collection"));
     }
 
     #[test]

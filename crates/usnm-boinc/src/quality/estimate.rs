@@ -296,6 +296,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
                     doc_id: &name,
                     job_id: &job.id,
                     loc: &loc,
+                    loc_reader: &collect::box_reader(&l.alto),
                     ours: ours.as_ref(),
                     texts: &l.texts,
                     readers: &readers,
