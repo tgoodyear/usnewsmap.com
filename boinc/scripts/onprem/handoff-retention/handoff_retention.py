@@ -77,7 +77,7 @@ not write it. A --delete run holds a lock on the journal file until it ends: a s
 the same time ends with an error and nothing deleted.
 The journals are all read first; a job directory that is not a directory, or whose record.json
 is missing, unreadable or not a job record (an object with a stage), stops the run before anything is deleted. Only a job directory that has
-vanished (the archive moved it) is skipped. Without --delete it changes nothing and reports what it would free. With --delete
+vanished, or vanishes within 30 seconds (the archive moves it), is skipped. Without --delete it changes nothing and reports what it would free. With --delete
 it appends a journal line before each unlink and another after it, both fsynced, with the
 --commit the run came from. --max-bundles (default 5000) and --max-bytes (default 200 GB)
 bound a run; a file that would pass --max-bytes ends the run before it is touched. Run it as
@@ -226,12 +226,26 @@ PAGES = "pages"
 # A journal in one of these stages has had its create_work call; anything earlier is still
 # being submitted, so its bundle's inputs are not ours to drop.
 SUBMITTED = {"submitted", "published", "failed"}
+# How long the archive may take to remove a job's directory once its record is gone.
+ARCHIVE_MOVE_SECS = 30.0
+ARCHIVE_MOVE_POLL_SECS = 0.5
 
 
 def journal_line(journal, record):
     journal.write(json.dumps(record, sort_keys=True) + "\n")
     journal.flush()
     os.fsync(journal.fileno())
+
+
+def goes_away(directory, alive):
+    """Whether a job directory without a record is gone, or is gone within ARCHIVE_MOVE_SECS."""
+    until = time.monotonic() + ARCHIVE_MOVE_SECS
+    while file_look(directory) is not None:
+        if time.monotonic() >= until:
+            return False
+        alive()
+        time.sleep(ARCHIVE_MOVE_POLL_SECS)
+    return True
 
 
 def bundle_stages(root, alive=time.time):
@@ -252,10 +266,11 @@ def bundle_stages(root, alive=time.time):
             with open(path) as f:
                 record = json.load(f)
         except (OSError, ValueError) as e:
-            # The archive moves the whole directory, so a job archived since the check above
-            # has no directory either. A directory without its record is unreadable recovery
-            # state, not an archived job.
-            if isinstance(e, FileNotFoundError) and file_look(directory) is None:
+            # The archive removes a job's files one by one and then its directory, so a job
+            # being archived now has a directory without a record for a moment, and none soon
+            # after. A directory that stays without its record is unreadable recovery state,
+            # not an archived job.
+            if isinstance(e, FileNotFoundError) and goes_away(directory, alive):
                 continue
             sys.exit(f"error: {path} is unreadable ({e}); nothing deleted")
         if not isinstance(record, dict) or not isinstance(record.get("stage"), str):

@@ -8,6 +8,7 @@ import errno
 import json
 import fcntl
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -177,6 +178,7 @@ class PruneBundles(unittest.TestCase):
             self.r.run("--delete")
         self.assertTrue((d / "pages").exists())
 
+    @mock.patch.object(hr, "ARCHIVE_MOVE_SECS", 0.05)
     def test_a_job_directory_without_its_record_stops_the_run(self):
         _, d = self.r.bundle(1)
         job = self.r.job(1)
@@ -203,6 +205,22 @@ class PruneBundles(unittest.TestCase):
             held = hr.bundle_stages(str(self.r.root))
         self.assertFalse(job.exists())
         self.assertTrue(other.exists())
+        self.assertEqual(held, {"second": {"submitted"}})
+
+    def test_a_job_the_archive_is_still_removing_is_passed_over(self):
+        job = self.r.job(1, "first")
+        self.r.job(2, "second")
+        (job / "record.json").unlink()
+        naps = []
+
+        def nap(secs):
+            naps.append(secs)
+            if len(naps) == 3:
+                shutil.rmtree(job)
+
+        with mock.patch.object(hr.time, "sleep", nap):
+            held = hr.bundle_stages(str(self.r.root))
+        self.assertEqual(len(naps), 3)
         self.assertEqual(held, {"second": {"submitted"}})
 
     def test_a_job_directory_that_cannot_be_looked_up_again_stops_the_run(self):
