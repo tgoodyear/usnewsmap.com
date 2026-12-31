@@ -156,6 +156,12 @@ static int continue_processes(int root) {
     return retval;
 }
 
+static double monotonic_seconds() {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
 // Stop all the container's processes. Return 0 only if they have all stopped.
 //
 static int freeze_container() {
@@ -165,8 +171,10 @@ static int freeze_container() {
     // So all must have stopped in two complete lists in a row that are the same.
     // Stop a process only once its parent has stopped: a parent that has just started a program
     // (vfork) can't stop until the child runs it, and a stopped child never does.
+    // That takes a pass for each generation, so the limit is a time and not a number of passes.
     vector<int> tree, stopped, moving;
-    for (int i=0; i<50; i++) {
+    double deadline = monotonic_seconds() + 5;
+    do {
         moving.clear();
         if (process_tree(root, tree)) break;
         for (int pid: tree) {
@@ -203,21 +211,28 @@ static int freeze_container() {
             stopped = tree;
         } else {
             stopped.clear();
-            usleep(100000);
+            usleep(10000);
         }
-    }
+    } while (monotonic_seconds() < deadline);
     continue_processes(root);
     return -1;
 }
 
-// An earlier wrapper stopped the first process, and perhaps not all others
+// An earlier wrapper stopped at least one process. That need not be the first one, which can't
+// stop while a child that it has just started (vfork) is stopped.
 //
 static bool container_frozen() {
-    char state;
-    int ppid;
-    string name;
     int root = container_pid();
-    return root && !read_proc(root, state, ppid, name) && state == 'T';
+    if (!root) return false;
+    vector<int> tree;
+    process_tree(root, tree);
+    for (int pid: tree) {
+        char state;
+        int ppid;
+        string name;
+        if (!read_proc(pid, state, ppid, name) && state == 'T') return true;
+    }
+    return false;
 }
 
 static int thaw_container() {
@@ -561,7 +576,7 @@ REPLACEMENTS = (
      EXIT_IF_SIGNALED + '            fprintf(stderr, "start failed: %d\\n", retval);\n'),
 )
 
-INCLUDES = '#ifndef _WIN32\n#include <unistd.h>\n#endif\n#ifdef __linux__\n#include <cerrno>\n#include <csignal>\n#include <dirent.h>\n#include <utility>\n#endif\n'
+INCLUDES = '#ifndef _WIN32\n#include <unistd.h>\n#endif\n#ifdef __linux__\n#include <cerrno>\n#include <csignal>\n#include <ctime>\n#include <dirent.h>\n#include <utility>\n#endif\n'
 
 
 def patch_source(text: str) -> str:
