@@ -1019,6 +1019,18 @@ impl View<'_> {
         self.one_job(history)
     }
 
+    /// Each page's one job among the plan's own journals of it, or None when they don't name one.
+    fn named<'j>(&self, journals: &'j Journals) -> BTreeMap<&'j str, Option<&'j str>> {
+        let mut histories: BTreeMap<&str, Vec<&Journal>> = BTreeMap::new();
+        for journal in journals.values().filter(|j| self.own(j)) {
+            histories.entry(journal.page()).or_default().push(journal);
+        }
+        histories
+            .into_iter()
+            .map(|(page, history)| (page, self.one_job(&history).map(|j| j.job.id.as_str())))
+            .collect()
+    }
+
     /// The job that a page's journals name (current_journal in the tick), whatever their
     /// allocation. None when they don't name one (#1698).
     fn one_job<'j>(&self, history: &[&'j Journal]) -> Option<&'j Journal> {
@@ -1126,10 +1138,13 @@ impl View<'_> {
         let soft = global_cap - counted;
         let global_room = s.hard_cap.map_or(soft, |hard| soft.min(hard - all)) - s.gold_room();
 
-        // Results that wait for the tick to collect them.
+        // Results that wait for the tick to collect them. Those of a page whose journals don't name
+        // one job wait for an operator (#1698), so they don't hold the others back.
+        let named = self.named(journals);
         let backlog = journals
             .iter()
             .filter(|(id, j)| self.own(j) && !self.settled(j) && i.spooled(id))
+            .filter(|(_, j)| named.get(j.page()).is_some_and(Option::is_some))
             .count() as i64;
         let unsent = app.map(|counts| counts.unsent);
         let open = backlog <= s.refill_under
@@ -1265,16 +1280,7 @@ impl View<'_> {
             .filter(|j| !self.own(j))
             .map(Journal::page)
             .collect();
-        let mut histories: BTreeMap<&str, Vec<&Journal>> = BTreeMap::new();
-        for journal in journals.values().filter(|j| self.own(j)) {
-            histories.entry(journal.page()).or_default().push(journal);
-        }
-        let named = |page: &str, journal: &Journal| {
-            histories
-                .get(page)
-                .and_then(|history| self.one_job(history))
-                .is_some_and(|one| one.job.id == journal.job.id)
-        };
+        let named = self.named(journals);
         let mut jobs: Vec<&Journal> = self
             .roots(journals, claims)?
             .into_iter()
@@ -1286,7 +1292,7 @@ impl View<'_> {
                     && !self.settled_unsent(&journal.job.id)
                     && !self.settled(journal)
                     && !others.contains(page)
-                    && named(page, journal)
+                    && named.get(page) == Some(&Some(journal.job.id.as_str()))
                     && claims.get(page).is_some_and(|c| c.usable(now))
             })
             .map(|(_, journal)| journal)
@@ -1672,6 +1678,28 @@ mod tests {
             view.limits(&Journals::new(), None, true).closed,
             Some("no_active_hosts")
         );
+    }
+
+    /// The tick passes over a page whose journals name no one job, so its results wait for an
+    /// operator (#1698) and are no backlog.
+    #[test]
+    fn a_result_of_a_page_with_faulty_journals_is_no_backlog() {
+        let s = settings(&config(), "").unwrap();
+        let i = inventory(json!({"pending_workunits": 0, "existing_jobs": [id(1)],
+            "jobs": {id(1): {"stage": "submitted", "spool": "x"}}}));
+        let state = State::default();
+        let view = View {
+            settings: &s,
+            inventory: &i,
+            state: &state,
+        };
+        let mut journals: Journals = [journal(1, "plan-1", "submitted", json!({}))].into();
+        let closed = |journals: &Journals| view.limits(journals, None, false).closed;
+        assert_eq!(closed(&journals), Some("collection_backlog"));
+        let (_, mut twin) = journal(1, "plan-1", "reserved", json!({}));
+        twin.job.id = id(2);
+        journals.insert(id(2), twin);
+        assert_eq!(closed(&journals), None);
     }
 
     /// Main's own marks and caps, with gold units in flight and without.

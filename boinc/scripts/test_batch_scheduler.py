@@ -5067,6 +5067,26 @@ class QueueModeTests(unittest.TestCase):
                 self.assertNotIn(page, self.state["claims"])
                 self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[2]])
 
+    def test_another_plans_two_jobs_of_a_page_do_not_settle_this_plans_claim(self):
+        # #1698: both are published, so nothing alerts, but which one counts is an operator's to
+        # say: the claim and its message stay until then.
+        page = message(1)["page"]
+        one, two = (self.foreign(1, "published") for _ in range(2))
+        two["job"]["id"] = "e" * 64
+        for rows, settled in (([one, two], False), ([one], True)):
+            with self.subTest(settled=settled):
+                self.setUp()
+                self.fake = RetireFake([leased(1, NOW - 60, NOW + 3600)] +
+                                       [message(number) for number in range(2, 8)])
+                self.config["retire_settled"] = "confirm"
+                self.fake.rows = copy.deepcopy(rows)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    event = self.tick()
+                    self.assertEqual((event["ownership_conflicts"], event["settled_elsewhere"]), (0, 1))
+                    self.tick()
+                self.assertEqual(bool(self.fake.settled), settled)
+                self.assertEqual(page in self.state["claims"], not settled)
+
     def test_a_conflict_over_failed_or_unsettled_work_still_alerts(self):
         page = message(1)["page"]
         for stage in ("failed", "submitted"):
@@ -5486,6 +5506,33 @@ class QueueModeTests(unittest.TestCase):
             self.fake.rows.remove(twin)
             self.tick()
         self.assertIn(batch.queue_message_sha256(mine["job"]["message"]), json.dumps(listed[-1]))
+
+    def test_an_archived_reading_of_a_page_with_faulty_journals_is_not_listed_as_settled(self):
+        # The archive's word about the page's message waits for the operator too, whichever plan's
+        # archive it is.
+        page, mine, _ = self.with_two_jobs()
+        twin = self.fake.rows[-1]
+        sha = batch.queue_message_sha256(mine["job"]["message"])
+        entry = {"job": "c" * 64, "message": sha, "column_cut": False}
+        listed = []
+        self.fake.publish_held = lambda pages: listed.append(pages)
+        for own in (True, False):
+            with self.subTest(own=own):
+                self.state["archived_held"] = {page: entry} if own else {}
+                sibling = {} if own else {page: [entry]}
+
+                def tick():
+                    batch.tick(self.config, self.state, self.fake, lambda: None, NOW, sibling_archived=sibling)
+                self.fake.rows = [row for row in self.fake.rows if row is not twin] + [twin]
+                listed.clear()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    tick()
+                    self.assertTrue(listed)
+                    self.assertNotIn(sha, json.dumps(listed))
+                    # Put right by hand: listed again.
+                    self.fake.rows.remove(twin)
+                    tick()
+                self.assertIn(sha, json.dumps(listed[-1]))
 
     def test_a_deadline_retry_settles_its_page_where_its_plan_is_known(self):
         page, mine, _ = self.with_two_jobs()

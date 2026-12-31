@@ -798,9 +798,10 @@ A queue-fed tick also passes over a claimed page whose journals in its own plan 
 The page's jobs already on BOINC run on, and their results wait on the server until an operator settles which job counts. The next tick after that takes the page up again. Until then:
 
 - Its jobs on BOINC keep their place on the hosts they were chosen for, so a native host isn't given more work than its room.
-- Its queue message isn't listed as settled, so `claim pull` doesn't delete it. This holds whichever plan's journals are faulty. A deadline retry of another plan counts as a fault where that plan's state wasn't read, so its message stays in the queue too.
-- The Rust refill worker doesn't send its jobs either.
-- A spot check replay of its job that is still queued stays queued. A replay already sent is compared as usual.
+- Its queue message isn't listed as settled, so `claim pull` doesn't delete it. This holds whichever plan's journals are faulty. A deadline retry of another plan counts as a fault where that plan's state wasn't read, so its message stays in the queue too. An archived held reading of the page isn't listed either, and this plan's claim of a page isn't settled by another plan's faulty journals, even when all of them are published.
+- That holds for the list each running plan writes. The list has no way to say "not this one", so a list that a stopped plan wrote before the fault can still name the message. That plan had settled the page's work when it wrote it.
+- The Rust refill worker doesn't send its jobs either, and doesn't count their results in the collection backlog.
+- A spot check replay of its job that is still queued stays queued, and keeps no room on its host. A replay already sent is compared as usual.
 
 The tick still stops for an image or allocation other than the plan's, for more than 20 faulty pages (`JOURNAL_FAULT_PAGES`), since either points at the plan and not at a page, and for any fault in a fixed page list. The held-page archive still refuses a plan with a faulty page, so settle one before the journals near their cap.
 

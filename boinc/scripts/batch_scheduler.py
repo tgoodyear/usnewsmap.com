@@ -3571,8 +3571,9 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
                    for record in others)
         conflicts[page] = {"plans": sorted({str(record["plan"])[:64] for record in others}), "own": own,
                            "settled_elsewhere": own is None and done}
-        if own is None and done:
-            # The job whose journal settles this plan's claim of the page (settle_claims).
+        if own is None and done and not faulty_pages(others, sibling_deadline_retries):
+            # The job whose journal settles this plan's claim of the page (settle_claims). None while
+            # another plan's own journals of it don't name one job (#1698): the message stays.
             conflicts[page]["settled_by"] = min(record["job"]["id"] for record in others)
     return owned
 
@@ -3765,6 +3766,7 @@ class QueueFeed:
         # Messages whose job, in any plan, is settled for good now: published, or kept by a held
         # scope (doc id -> message sha256s). The tick sets them from the journals before it fills.
         self.settled_messages = {}
+        self.faulty = set()  # pages whose journals name no one job (faulty_pages, #1698)
 
     def restore(self):
         self.config["pages"] = [
@@ -3793,14 +3795,15 @@ class QueueFeed:
 
     def held_pages(self):
         """Doc id -> the message sha256s of this plan's and the --check-state-dir plans' archived
-        held pages: those messages, back after their lease, are settled work, not new work."""
+        held pages: those messages, back after their lease, are settled work, not new work. None of
+        a page in `faulty`, archived or not."""
         pages = {}
         entries = [(page, entry) for page, entry in self.archived_held.items()]
         entries += [(page, entry) for page, listed in self.sibling_archived.items() for entry in listed]
         for page, entry in entries:
             message = entry.get("message") if isinstance(entry, dict) else None
-            if isinstance(page, str) and PAGE_KEY.fullmatch(page) and isinstance(message, str) \
-                    and ID.fullmatch(message):
+            if isinstance(page, str) and PAGE_KEY.fullmatch(page) and page not in self.faulty \
+                    and isinstance(message, str) and ID.fullmatch(message):
                 pages.setdefault(page.replace("/", "_"), set()).add(message)
         for doc, messages in self.settled_messages.items():
             pages.setdefault(doc, set()).update(messages)
@@ -8014,16 +8017,17 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     allocating = admitted and not deferred
     sync_lock_busy = False
 
-    def settled_now():
-        return settled_messages(records, claimed_messages(state.get("claims"), sibling_claims),
-                                {**(sibling_deadline_retries or {}),
-                                 config["plan"]: state.get("deadline_retries")})
+    def settle_messages():
+        retries = {**(sibling_deadline_retries or {}), config["plan"]: state.get("deadline_retries")}
+        feed.faulty = faulty_pages(records, retries)
+        feed.settled_messages = settled_messages(
+            records, claimed_messages(state.get("claims"), sibling_claims), retries)
 
     if feed and (admitted or not needs_admission):
         # Every tick, so the list stays current when this one claims nothing (#1754). Beside a
         # refill worker it goes by the journals and claims this tick began with: only this plan
         # writes its list, and what settled since goes out with the next tick.
-        feed.settled_messages = settled_now()
+        settle_messages()
         feed.publish_settled()
 
     def last_refused(record):
@@ -8143,7 +8147,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             and not native_paused and refill_worker is None):
         if free > 0 and not journal_capped:
             if feed:
-                feed.settled_messages = settled_now()
+                settle_messages()
                 feed.fill(min(refill, free, journal_room()), selected, owned, now)
                 sync_lock_busy = getattr(transport, "sync_lock_busy", False)
                 # The fresh claims are allocated now: one another plan's journal is for is passed
@@ -8275,10 +8279,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 # Room kept for the queued spot replays to the plan's own hosts (#1780): a replay
                 # takes a unit of its peer's shared room after this submit (native_replay_room),
                 # so a refill that filled the peer first would starve it tick after tick. Each
-                # queued replay to an active host counts as a unit already out there.
-                for entry in _spot(state).get("pending", {}).values():
+                # queued replay to an active host counts as a unit already out there, but not one
+                # of a page passed over for its journals (#1698), which isn't sent.
+                passed = quarantined_jobs(conflicts)
+                for job_id, entry in _spot(state).get("pending", {}).items():
                     host = entry.get("target")
-                    if entry.get("stage") == "queued" and host in native_slots and (
+                    if job_id not in passed and entry.get("stage") == "queued" and host in native_slots and (
                             spot_active is None or host in spot_active):
                         outstanding[host] = outstanding.get(host, 0) + 1
             admits = None
