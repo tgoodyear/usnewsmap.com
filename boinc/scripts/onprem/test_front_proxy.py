@@ -107,6 +107,17 @@ class FrontProxyTests(unittest.TestCase):
                                          headers={"Range": "bytes=1000-"})
         self.assertEqual((status, body == self.data[1000:]), (206, True))
 
+    def test_a_bundle_without_a_file_goes_to_the_backend(self):
+        name = "/usnmocr_download/3a/" + "a" * 64 + "_pages"
+        self.assertEqual(self.ask("GET", name)[0], 503)
+        backend = self.backend()
+        self.assertEqual(self.ask("GET", name, headers={"Range": "bytes=5-"})[0], 200)
+        method, path, _, headers = backend.seen[-1]
+        self.assertEqual((method, path, headers["Range"]), ("GET", name, "bytes=5-"))
+        self.assertEqual(self.ask("POST", name, b"x")[0], 405)
+        self.assertEqual(self.ask("GET", name + ".md5")[0], 404)
+        self.assertEqual(len(backend.seen), 1)
+
     def test_a_download_goes_on_while_the_backend_stops(self):
         backend = Backend(self.backend_port)
         conn = HTTPConnection("127.0.0.1", self.port, timeout=30)

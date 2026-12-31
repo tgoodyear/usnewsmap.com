@@ -169,12 +169,13 @@ default.
   `.md5` file when `config.xml` has `<cache_md5_info>1`. Submit removes both afterwards.
 - **It applies to a whole bundle or not at all.** Every page must be read in place
   ([batch-scheduler.md](../server/batch-scheduler.md#reading-the-original-scans-in-place-2653)), from a
-  file that everybody may read, since Apache's user opens it. If one is not, or `cache_md5_info` is
-  off, submit writes the full file as before.
-- **Download.** `apache-project.conf.template` sends a request for an `<id>_pages` that has a recipe to
-  `usnm-boinc bundle-pages serve`. The URL, size, MD5 and bytes are the same as before, and a resumed
+  file that everybody may read, in directories that everybody may enter, since Apache's user opens
+  it. If one is not, or `cache_md5_info` is not plainly on, submit writes the full file as before.
+- **Download.** `apache-project.conf.template` sends a request for an `<id>_pages` that has a recipe
+  and no full file to `usnm-boinc bundle-pages serve`. The front proxy passes a bundle it has no file
+  of on to Apache. The URL, size, MD5 and bytes are the same as before, and a resumed
   download (`Range`) works, so no client or worker changes. Every scan is opened and its size checked
-  before the first byte goes out. A scan that is missing, or a store that does not answer, gives 503,
+  before the first byte goes out. A scan that is missing, or a store that does not answer within 10 seconds, gives 503,
   and the BOINC client tries again later. The reason is in Apache's error log on the server only.
 - **The originals must stay until the job is over.** With a download copy they were needed only up to
   submit. Do not remove or change an original while a job with a recipe is open. A batch moved to
@@ -188,10 +189,23 @@ To turn it on:
 3. Set `USNM_BUNDLE_FROM_ORIGINALS=1` in `bridge.env`. The next submit uses it. Download one new bundle
    through the public address, whole and resumed, and compare its MD5 with the recipe's.
 
-To go back, remove the setting. Recipes already made keep working. Before a return to an image without
-`bundle-pages`, run `usnm-boinc bundle-pages restore --project /project/usnmocr` in the server
-container: it writes the full file of every recipe that has none, checked against its MD5. An older
-image would answer 404 for them.
+To go back, remove the setting. Recipes already made keep working. An image without `bundle-pages`
+would answer 404 for them, so before a return to one:
+
+1. Remove the setting, stop the submissions and wait for a running one to end. Keep them stopped until
+   the older image runs. A submit that has read the setting still makes recipes.
+2. List the files that open jobs still need. Recipes stay after their job is over, and a finished job's
+   file should not come back:
+
+   ```sql
+   SELECT REGEXP_SUBSTR(w.xml_doc, '[0-9a-f]{64}_pages') FROM workunit w
+   WHERE w.name LIKE 'usnm\_ocrb\_%' AND (w.assimilate_state <> 2 OR EXISTS
+     (SELECT 1 FROM result r WHERE r.workunitid = w.id AND r.server_state <> 5));
+   ```
+
+3. Run `usnm-boinc bundle-pages restore --project /project/usnmocr --needed FILE` in the server
+   container. It writes the full file of each of these that has only a recipe, checked against its MD5.
+   Go on only at `0 failed`.
 
 ## The controller
 

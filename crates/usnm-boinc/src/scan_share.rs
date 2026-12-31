@@ -196,7 +196,10 @@ pub(crate) fn kept_scan(job: &Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>>
 
 /// `f`'s answer, or None if it takes longer than `wait`. Its thread is then left behind: a read
 /// from a dead mount cannot be cancelled, and it ends with the process.
-fn bounded<T: Send + 'static>(wait: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) fn bounded<T: Send + 'static>(
+    wait: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     let (answer, answered) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = answer.send(f());
@@ -314,13 +317,15 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
     // An original is on the kept store's mount, which may stop answering; the staging tree is not.
     let (path, wanted) = (reference.path.clone(), job.clone());
     let answer = match reference.original {
-        true => ask_kept(move || read_staged(&path, &wanted)),
-        false => Some(read_staged(&path, &wanted)),
+        true => ask_kept(move || {
+            read_staged(&path, &wanted)
+                .map(|(bytes, source)| (bytes, source, readable_by_all(&path)))
+        }),
+        false => Some(read_staged(&path, &wanted).map(|(bytes, source)| (bytes, source, false))),
     };
     let staged = match answer {
-        Some(Ok((bytes, source))) => {
+        Some(Ok((bytes, source, public_original))) => {
             // The bytes of an original are here already: publishing doesn't read the mount again.
-            let public_original = reference.original && world_readable(&source);
             return Ok(Look::Found(Input {
                 bytes,
                 path: reference.path,
@@ -341,16 +346,24 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
     })
 }
 
-fn world_readable(file: &File) -> bool {
+/// Whether every user of the host may read `path`: the file itself, and each directory on the way
+/// to it, also behind links.
+fn readable_by_all(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.metadata()
-            .is_ok_and(|m| m.permissions().mode() & 0o004 != 0)
+        let may = |path: &Path, bit: u32| {
+            std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & bit != 0)
+        };
+        let way = |path: &Path| path.ancestors().skip(1).all(|dir| may(dir, 0o001));
+        path.is_absolute()
+            && may(path, 0o004)
+            && way(path)
+            && path.canonicalize().is_ok_and(|real| way(&real))
     }
     #[cfg(not(unix))]
     {
-        let _ = file;
+        let _ = path;
         false
     }
 }

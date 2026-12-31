@@ -14,11 +14,12 @@ Alias /@PROJECT@ "@PROJ@/html/user"
 ScriptAlias /@PROJECT@_cgi "@PROJ@/cgi-bin"
 # A bundle's scans, joined from the kept originals (docs/boinc/apps/ocr-bundles.md). Submit
 # leaves a recipe in bundle-scans/ in place of the file; a request for a file that has one goes
-# to the script. The recipes name server paths and are in no directory that is served.
+# to the script, unless the full file is there after all (a retried or restored bundle). The recipes name server paths and are in no directory that is served.
 <IfModule !rewrite_module>
     LoadModule rewrite_module /usr/lib/apache2/modules/mod_rewrite.so
 </IfModule>
 RewriteEngine on
+RewriteCond "@PROJ@/download/$1" !-s
 RewriteCond "@PROJ@/bundle-scans/$1.json" -f
 RewriteRule "^/@PROJECT@_download/([0-9a-f]{1,4}/[0-9a-f]{64}_pages)$" "/@PROJECT@_bundle_pages/$1" [PT]
 ScriptAlias /@PROJECT@_bundle_pages "/usr/local/lib/usnm-boinc/cgi/bundle-pages"

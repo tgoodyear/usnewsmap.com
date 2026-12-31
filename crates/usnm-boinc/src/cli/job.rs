@@ -619,11 +619,15 @@ pub enum BundlePagesCommands {
         #[arg(long)]
         project: PathBuf,
     },
-    /// Write the full download file of every bundle that has only a recipe, before going back to
+    /// Write the full download file of the bundles that have only a recipe, before going back to
     /// a server image that does not know recipes.
     Restore {
         #[arg(long)]
         project: PathBuf,
+        /// The files that open jobs still need, one name (`<id>_pages`) a line. The query for it
+        /// is in docs/boinc/apps/ocr-bundles.md.
+        #[arg(long)]
+        needed: PathBuf,
     },
 }
 
@@ -642,8 +646,12 @@ pub fn bundle_pages(command: BundlePagesCommands) -> anyhow::Result<()> {
             let mut out = std::io::BufWriter::with_capacity(256 << 10, std::io::stdout().lock());
             serve(&project, &request, &mut out)
         }
-        BundlePagesCommands::Restore { project } => {
-            let (written, failed) = restore(&project)?;
+        BundlePagesCommands::Restore { project, needed } => {
+            let needed = std::fs::read_to_string(&needed)?
+                .lines()
+                .map(|line| line.trim().to_owned())
+                .collect();
+            let (written, failed) = restore(&project, &needed)?;
             println!("{written} written, {failed} failed");
             anyhow::ensure!(failed == 0, "{failed} bundles could not be restored");
             Ok(())

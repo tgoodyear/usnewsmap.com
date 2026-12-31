@@ -24,6 +24,21 @@ http://:{$FRONT_PORT:8081} {
 		root * {$FRONT_DOWNLOAD_DIR:/srv/usnm-boinc/project/usnmocr/download}
 		@write not method GET HEAD
 		error @write 405
+		# A bundle whose scans are joined on download has no file here: Apache has its recipe
+		# (docs/boinc/apps/ocr-bundles.md, "Bundles from the originals").
+		@joined {
+			method GET HEAD
+			path_regexp ^/[0-9a-f]{1,4}/[0-9a-f]{64}_pages$
+			not file
+		}
+		handle @joined {
+			rewrite * /usnmocr_download{uri}
+			reverse_proxy {$FRONT_BACKEND:127.0.0.1:80} {
+				transport http {
+					dial_timeout 3s
+				}
+			}
+		}
 		file_server {
 			index off
 		}

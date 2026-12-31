@@ -15,9 +15,11 @@ use anyhow::{bail, ensure, Context};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 use usnm_ocr_contract::boinc;
 
@@ -43,17 +45,39 @@ pub struct Scan {
 }
 
 /// Whether stock `create_work` takes an input's size and MD5 from the `.md5` file beside it. If
-/// it did not, it would read the empty file that stands in for the scans.
+/// it did not, it would read the empty file that stands in for the scans. Anything but one plain
+/// setting that is on counts as off: the bundle then gets its full file.
 pub(super) fn reads_md5_files(project: &Path) -> bool {
-    std::fs::read_to_string(project.join("config.xml")).is_ok_and(|config| {
-        config.split("<cache_md5_info").skip(1).any(|rest| {
-            let rest = rest.trim_start();
-            rest.starts_with("/>")
-                || rest
-                    .strip_prefix('>')
-                    .is_some_and(|value| value.trim_start().starts_with('1'))
-        })
-    })
+    std::fs::read_to_string(project.join("config.xml"))
+        .is_ok_and(|config| md5_setting(&config).unwrap_or(false))
+}
+
+/// `<cache_md5_info>` in `config`, or None if the file is not well formed or has it twice.
+fn md5_setting(config: &str) -> Option<bool> {
+    use quick_xml::{events::Event, Reader};
+    const NAME: &str = "cache_md5_info";
+    let mut reader = Reader::from_str(config);
+    let (mut inside, mut found, mut text) = (false, 0, String::new());
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) if e.name().as_ref() == NAME => {
+                found += 1;
+                inside = true;
+            }
+            Event::Empty(e) if e.name().as_ref() == NAME => {
+                found += 1;
+                text.push('1');
+            }
+            Event::End(e) if e.name().as_ref() == NAME => inside = false,
+            Event::Text(t) if inside => {
+                text.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0));
+            }
+            Event::Eof => break,
+            _ if inside => return None,
+            _ => {}
+        }
+    }
+    (found == 1 && !inside).then(|| text.trim() == "1")
 }
 
 /// `file`, a path in the project's download tree, relative to that tree.
@@ -116,11 +140,14 @@ fn load(project: &Path, name: &Path) -> anyhow::Result<Option<Recipe>> {
 }
 
 /// The files that stand in for a bundle's `pages` while `create_work` runs. Dropping it removes
-/// them: the recipe answers from then on.
+/// them: the recipe answers from then on. A full file that a restore has put there since stays.
 pub(super) struct StandIn(PathBuf);
 
 impl Drop for StandIn {
     fn drop(&mut self) {
+        if std::fs::metadata(&self.0).is_ok_and(|m| m.len() > 0) {
+            return;
+        }
         for path in [md5_file(&self.0), self.0.clone()] {
             if let Err(e) = std::fs::remove_file(&path) {
                 eprintln!("cannot remove {}: {e}", path.display());
@@ -257,6 +284,9 @@ pub struct Request<'a> {
     pub range: Option<&'a str>,
 }
 
+/// How long one request waits for the kept store to open its scans.
+const OPEN_WAIT: Duration = Duration::from_secs(10);
+
 /// Answers `request` on `out`. Every scan is opened before the first header goes out, so one that
 /// is missing gives 503, on which a BOINC client tries again later, and never wrong bytes.
 pub fn serve(project: &Path, request: &Request, out: &mut impl Write) -> anyhow::Result<()> {
@@ -270,7 +300,13 @@ pub fn serve(project: &Path, request: &Request, out: &mut impl Write) -> anyhow:
         return refuse(out, "404 Not Found", "");
     }
     let opened = load(project, name).and_then(|recipe| match recipe {
-        Some(recipe) => Ok(Some((open(&recipe)?, recipe.bytes))),
+        Some(recipe) => {
+            let size = recipe.bytes;
+            // A mount that stops answering must not keep the web server's workers.
+            let scans = crate::scan_share::bounded(OPEN_WAIT, move || open(&recipe))
+                .context("the kept store did not answer")??;
+            Ok(Some((scans, size)))
+        }
         None => Ok(None),
     });
     let (scans, size) = match opened {
@@ -315,11 +351,16 @@ fn refuse(out: &mut impl Write, status: &str, headers: &str) -> anyhow::Result<(
     Ok(out.flush()?)
 }
 
-/// Writes the full download file of every recipe that has none, checked against its MD5, for a
-/// return to a server image that does not know recipes. Returns the files written and the ones
-/// that failed.
-pub fn restore(project: &Path) -> anyhow::Result<(usize, usize)> {
+/// Writes the full download file of each recipe in `needed` that has none, checked against its
+/// MD5, for a return to a server image that does not know recipes. `needed` holds file names,
+/// `<id>_pages`: recipes outlive their jobs, and a finished job's file is not wanted back.
+/// Returns the files written and the ones that failed; a needed name without a recipe is neither.
+pub fn restore(project: &Path, needed: &BTreeSet<String>) -> anyhow::Result<(usize, usize)> {
     let project = project.canonicalize()?;
+    // No bundle was ever made from its originals.
+    if !project.join(RECIPES).try_exists()? {
+        return Ok((0, 0));
+    }
     let (mut written, mut failed) = (0, 0);
     let mut dirs = vec![project.join(RECIPES)];
     while let Some(dir) = dirs.pop() {
@@ -332,6 +373,10 @@ pub fn restore(project: &Path) -> anyhow::Result<(usize, usize)> {
             let name = path.strip_prefix(project.join(RECIPES))?.with_extension("");
             // A temporary file of a submit that is running.
             if checked(&name).is_err() {
+                continue;
+            }
+            let file = name.file_name().and_then(|f| f.to_str());
+            if !file.is_some_and(|f| needed.contains(f)) {
                 continue;
             }
             match restore_one(&project, &name) {
@@ -479,14 +524,24 @@ mod tests {
     #[test]
     fn restore_writes_the_full_files_back() {
         let (_tmp, project, file) = project();
-        assert_eq!(restore(&project).unwrap(), (1, 0));
+        let needed = BTreeSet::from([format!("{ID}_pages")]);
+        // A finished job's file stays away.
+        assert_eq!(restore(&project, &BTreeSet::new()).unwrap(), (0, 0));
+        assert!(!file.exists());
+        assert_eq!(restore(&project, &needed).unwrap(), (1, 0));
         assert_eq!(std::fs::read(&file).unwrap(), b"abcdefghij");
-        assert_eq!(restore(&project).unwrap(), (0, 0));
+        assert_eq!(restore(&project, &needed).unwrap(), (0, 0));
+        // A submit that ends after the restore leaves the full file.
+        drop(StandIn(file.clone()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"abcdefghij");
         std::fs::remove_file(&file).unwrap();
         // The same size, other bytes.
         std::fs::write(project.join("0.jp2"), "abcX").unwrap();
-        assert_eq!(restore(&project).unwrap(), (0, 1));
+        assert_eq!(restore(&project, &needed).unwrap(), (0, 1));
         assert!(!file.exists());
+        // No recipes at all: nothing to do.
+        std::fs::remove_dir_all(project.join(RECIPES)).unwrap();
+        assert_eq!(restore(&project, &needed).unwrap(), (0, 0));
     }
 
     #[test]
@@ -498,6 +553,25 @@ mod tests {
             ("<cache_md5_info/>", true),
             ("<cache_md5_info> 0 </cache_md5_info>", false),
             ("<config></config>", false),
+            (
+                "<config><!-- <cache_md5_info>1</cache_md5_info> --></config>",
+                false,
+            ),
+            (
+                "<!-- <cache_md5_info/> --><cache_md5_info>0</cache_md5_info>",
+                false,
+            ),
+            (
+                "<!-- off: 0 --><config>\n<cache_md5_info>\n1\n</cache_md5_info></config>",
+                true,
+            ),
+            (
+                "<cache_md5_info>1</cache_md5_info><cache_md5_info>0</cache_md5_info>",
+                false,
+            ),
+            ("<cache_md5_info>1<b/></cache_md5_info>", false),
+            ("<cache_md5_info>1", false),
+            ("<cache_md5_information>1</cache_md5_information>", false),
         ] {
             std::fs::write(tmp.path().join("config.xml"), config).unwrap();
             assert_eq!(reads_md5_files(tmp.path()), reads, "{config}");

@@ -360,6 +360,9 @@ class StatsExport(unittest.TestCase):
         rule = re.search(r'^RewriteRule "([^"]+)" "([^"]+)" \[PT\]$', conf, re.M)
         condition = re.search(r'^RewriteCond "([^"]+)" -f$', conf, re.M)
         self.assertEqual(condition.group(1), "@PROJ@/bundle-scans/$1.json")
+        # A full file that is there wins, as after a retry or a restore.
+        full = conf.index('\nRewriteCond "@PROJ@/download/$1" !-s\nRewriteCond ')
+        self.assertLess(full, condition.start())
         self.assertLess(condition.end(), rule.start())
         name = "3f/" + "a" * 64 + "_pages"
         for path, hit in ((name, True), (name + ".md5", False), (name[:-1], False), ("a/../" + name, False),

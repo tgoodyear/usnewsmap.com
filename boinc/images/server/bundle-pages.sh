@@ -6,4 +6,6 @@ if [ ! -x /usr/local/bin/usnm-boinc ]; then
   printf 'Status: 503 Service Unavailable\r\nContent-Type: text/plain\r\n\r\nnot available\n'
   exit 0
 fi
+# One request, one thread: the default is a thread for each CPU.
+export TOKIO_WORKER_THREADS=1
 exec /usr/local/bin/usnm-boinc bundle-pages serve --project "$USNM_PROJECT"
