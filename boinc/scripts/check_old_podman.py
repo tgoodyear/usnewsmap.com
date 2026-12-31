@@ -11,6 +11,8 @@ The files are the ones the released version and the workunit name.
 --pause    suspends the task for 30 s once its container is up, and checks the container is paused.
 --restart  tells the wrapper to quit once a page is done, and starts it again.
 
+The wrapper also finishes with 0 when a page of the bundle failed, so each page's outcome is checked.
+
 Run it as a user with a lingering systemd session (`loginctl enable-linger USER`), and not under
 sudo: without that session Podman has no cgroup to pause. Exit status 0 when the wrapper finished
 with 0 and every check passed. Then compare the outputs in EMPTY_DIR/slots/0 with the baseline
@@ -106,6 +108,22 @@ def container():
     return podman("ps", "--all", "--filter", "name=check_0", "--format", "{{.Names}}|{{.Status}}")
 
 
+def unread(folder, bundle):
+    """The pages of `bundle` without one good reading in the finished task's results, each with why."""
+    wanted = [page["job"]["id"] for page in json.loads(bundle.read_text())["pages"]]
+    if not wanted:
+        return ["the bundle has no page"]
+    try:
+        pages = json.loads((folder / "results.json").read_text())["pages"]
+        found = [page["job_id"] for page in pages]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return [f"results.json: {error!r}"]
+    failed = [f"page {str(page['job_id'])[:12]}: {page.get('error') or page.get('outcome')}"
+              for page in pages if page.get("outcome") != "ok"]
+    failed += [f"page {job[:12]}: {found.count(job)} results" for job in wanted if found.count(job) != 1]
+    return failed + [f"page {str(job)[:12]}: not in the bundle" for job in found if job not in wanted]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("wrapper", "dockerfile", "job-toml", "pages", "bundle", "work"):
@@ -174,6 +192,9 @@ def exercise(a, task, check):
     finish = task.dir / "boinc_finish_called"
     code = finish.read_text().split()[0] if finish.exists() else "none"
     check(code == "0", f"the wrapper finished with {code}")
+    if code == "0":
+        failed = unread(task.dir, a.bundle)
+        check(not failed, "; ".join(["every page was read", *failed]))
     check(not container(), "the container was removed")
 
 
