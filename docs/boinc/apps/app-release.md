@@ -398,8 +398,10 @@ On `windows_x86_64`, `build-windows-cuda` assembles `build-windows`'s layout fro
 `cudart64_12.dll`, `cublas64_12.dll` and `cublasLt64_12.dll` from the pinned
 `win-cuda-12.4-runtime-x64` zip, recorded as `cuda_runtime`. The locks, `usnm_qwen` and the
 Microsoft runtime come from the Windows native CI artifact. The bundle is about 1.2 GB. The
-approval rule and the closed class above apply here too, and no Windows CUDA bundle has run on an
-NVIDIA card yet:
+approval rule and the closed class above apply here too. A bundle ran twice on Windows with an RTX
+2060 SUPER on 31 December 2026, outside the BOINC client. Each run read 25 of 25 crops, with 3 of
+7,187 characters different from the Windows Vulkan bundle's readings, at a peak of 7,035 MiB of GPU
+memory. No task has gone through a BOINC client on Windows with it yet:
 
 ```sh
 python3 boinc/scripts/qwen_vulkan_bundle.py build-windows-cuda \
