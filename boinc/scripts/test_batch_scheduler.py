@@ -5371,12 +5371,109 @@ class QueueModeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "migration"):
                 self.tick()
         mine["job"]["engine"]["image"] = own["job"]["engine"]["image"]
+        # Two jobs of its own are the page's fault, not the plan's (#1698): still passed over, but
+        # as a fault of its journals, which another plan's journal must not hide.
         twin = copy.deepcopy(mine)
         twin["job"]["id"] = "e" * 64
         self.fake.rows.append(twin)
         with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(ValueError, "multiple jobs"):
-                self.tick()
+            event = self.tick()
+        self.assertEqual((event["ownership_conflicts"], event["journal_faults"]), (1, 1))
+        self.assertEqual([alert["code"] for alert in event["alerts"]
+                          if alert["code"] in ("ownership_conflict", "journal_fault")], ["journal_fault"])
+
+    def with_two_jobs(self):
+        """A first tick's plan, with a second first job in page 1's journals; returns that page,
+        its first job and page 2's."""
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.tick()
+        page = message(1)["page"]
+        mine = next(row for row in self.fake.rows if row["job"]["message"]["page"] == page)
+        other = next(row for row in self.fake.rows if row["job"]["message"]["page"] == message(2)["page"])
+        twin = copy.deepcopy(mine)
+        twin["job"]["id"], twin["stage"] = "e" * 64, "reserved"
+        self.fake.rows.append(twin)
+        self.fake.actions.clear()
+        return page, mine, other
+
+    def test_a_page_with_two_jobs_does_not_stop_the_plan(self):
+        # #1698: one page's broken journals failed every tick of the plan, its collection included.
+        page, mine, other = self.with_two_jobs()
+        for row in (mine, other):
+            self.fake.jobs[row["job"]["id"]]["spool"] = "/project/usnmocr/results/batch1"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            event = self.tick()
+        # The other page is collected. This one is not collected, exported again or submitted.
+        self.assertEqual([a for a in self.fake.actions if a[0] == "collect"], [("collect", other["job"]["id"])])
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[2]])
+        self.assertNotIn(("submit", "e" * 64), self.fake.actions)
+        self.assertIn(page, self.state["claims"])
+        self.assertEqual((event["ownership_conflicts"], event["journal_faults"]), (1, 1))
+        self.assertIn({"code": "journal_fault", "pages": 1, "first": [
+            {"page": page, "fault": "multiple jobs for one allocated page; reconcile before feeding"}]},
+            event["alerts"])
+        logged = [json.loads(line) for line in err.getvalue().splitlines()
+                  if '"boinc_batch_journal_fault"' in line]
+        self.assertEqual([entry["jobs"] for entry in logged[0]["pages"]],
+                         [sorted([mine["job"]["id"], "e" * 64])])
+        self.assertEqual(len(logged), 1)
+        # Put right by hand: the next tick collects it.
+        self.fake.rows = [row for row in self.fake.rows if row["job"]["id"] != "e" * 64]
+        self.fake.actions.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick()
+        self.assertEqual((event["ownership_conflicts"], event["journal_faults"]), (0, 0))
+        self.assertIn(("collect", mine["job"]["id"]), self.fake.actions)
+
+    def test_a_lost_lease_does_not_hide_a_fault_of_the_journals(self):
+        # stand_down passes a page without a journal over for good and without an alert.
+        page, _, _ = self.with_two_jobs()
+        self.state["claims"][page]["lease_lost"] = {"at": NOW, "why": "not_held"}
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick()
+        self.assertEqual((event["journal_faults"], event["stood_down"]), (1, 0))
+
+    def test_a_published_job_of_a_page_with_two_still_counts_once(self):
+        page, mine, _ = self.with_two_jobs()
+        mine["stage"] = "published"
+        self.fake.jobs[mine["job"]["id"]]["spool"] = None
+        self.fake.assimilated.add(mine["job"]["id"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick()
+        self.assertEqual((event["journal_faults"], event["published"]), (1, 1))
+
+    def test_what_a_quarantine_of_journals_takes(self):
+        page, mine, other = self.with_two_jobs()
+        found = {}
+        owned = batch.owned_records(self.config, self.fake.rows, None, found, quarantine=True)
+        self.assertEqual(list(owned), [other["job"]["message"]["page"]])
+        self.assertEqual(sorted(row["job"]["id"] for row in batch.pause_journals(owned, found)),
+                         sorted(row["job"]["id"] for row in self.fake.rows))
+        # Without it (archive_history.py, a fixed page list), it is refused as before.
+        with self.assertRaisesRegex(ValueError, "multiple jobs"):
+            batch.owned_records(self.config, self.fake.rows, None, {})
+        # An abandoned or settled journal of another plan neither takes the page over nor settles it.
+        rows = self.fake.rows + [self.foreign(1, "published")]
+        found, taken = {}, {}
+        batch.owned_records(self.config, rows, None, found, lambda record: True, taken, quarantine=True)
+        self.assertEqual(taken, {})
+        self.assertEqual((found[page]["plans"], found[page]["settled_elsewhere"]), (["queue-feed-10"], False))
+        # A branching retry is the page's fault too.
+        child = copy.deepcopy(mine)
+        child["job"]["id"], child["retry"] = "d" * 64, {"previous_job": mine["job"]["id"]}
+        found = {}
+        batch.owned_records(self.config, [mine, other, child], None, found, quarantine=True)
+        self.assertIn("retry lineage", found[page]["fault"])
+        # Another image is the plan's, even beside a page's own fault.
+        self.fake.rows[-1]["job"]["engine"]["image"] = "sha256:" + "b" * 64
+        with self.assertRaisesRegex(ValueError, "migration"):
+            batch.owned_records(self.config, self.fake.rows, None, {}, quarantine=True)
+        self.fake.rows[-1]["job"]["engine"]["image"] = mine["job"]["engine"]["image"]
+        # More pages than the limit are no fault of single pages.
+        with patch.object(batch, "JOURNAL_FAULT_PAGES", 0), \
+                self.assertRaisesRegex(ValueError, "1 pages of the plan have faulty journals"):
+            batch.owned_records(self.config, self.fake.rows, None, {}, quarantine=True)
 
     def test_other_work_in_line_shrinks_the_claim(self):
         self.fake.other = 3

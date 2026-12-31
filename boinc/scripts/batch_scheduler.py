@@ -3420,8 +3420,17 @@ def reread_past_jobs(config, records, deadline_retries=None):
     return past
 
 
+# Pages a tick passes over for a fault in their own journals (#1698), at most. More than this
+# is no fault of single pages: the tick refuses the plan's journals, as it does without `quarantine`.
+JOURNAL_FAULT_PAGES = 20
+
+
+class JournalFault(ValueError):
+    """One page's own journals don't name one current job (#1698)."""
+
+
 def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None,
-                  sibling_deadline_retries=None):
+                  sibling_deadline_retries=None, quarantine=False):
     """Each allocated page's current journal: its one root, or its last reviewed retry
     (#1328). `deadline_retries` (the controller's state of that name, #1417) lets a page's
     dead-lettered root give way to the root an operator's deadline retry exported.
@@ -3444,7 +3453,15 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
     it read without the cut and settled, each judged by its retry lineage's current job
     (`reread_past_jobs`, which follows other plans' deadline retries by
     `sibling_deadline_retries`, plan -> that plan's `deadline_retries`): neither a conflict nor
-    settled elsewhere."""
+    settled elsewhere.
+
+    With `quarantine` (a queue-fed tick, #1698; needs `conflicts`), a page whose own journals
+    don't name one current job (two roots, a branching or invalid retry lineage) is left out of
+    the result as a conflict is, whatever other plans' journals say of it: `conflicts[page]` then
+    has the `fault` and all its own journals (`journals`), with no `own` one. An image or
+    allocation other than the plan's still refuses every journal, as do more than
+    JOURNAL_FAULT_PAGES such pages: that is the plan's fault, not a page's."""
+    require(not quarantine or conflicts is not None, "a quarantine of pages needs `conflicts`")
     # Each allocated page's base batch: one for the whole cohort, or the claimed page's own.
     wanted = {page["page"]: page.get("batch") or config["batch"] for page in config["pages"]}
     read_past = reread_past_jobs(config, records, sibling_deadline_retries)
@@ -3471,27 +3488,30 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         require(wanted.get(page) == job["message"]["batch"],
                 "plan already exists with a different allocation/image; operator migration required")
         by_page.setdefault(page, []).append(record)
-    owned, images = {}, worker_pins(config)
-    for page, history in by_page.items():
+    owned, images, faults = {}, worker_pins(config), {}
+
+    def one_job(found, message):
+        if not found:
+            raise JournalFault(message)
+
+    def current_job(page, history):
         roots = [record for record in history if not record.get("retry")]
         chain = roots
         if len(roots) > 1 and deadline_retries:
             roots = deadline_retried(page, roots, deadline_retries)
-        require(len(roots) == 1, "multiple jobs for one allocated page; reconcile before feeding")
+        one_job(len(roots) == 1, "multiple jobs for one allocated page; reconcile before feeding")
         # A deadline retry's dead-lettered roots are the plan's too.
-        for record in chain:
-            require(record["job"]["engine"]["image"] in images,
-                    "plan already exists with a different allocation/image; operator migration required")
+        check_images(chain)
         current = roots[0]
         remaining = [record for record in history if record.get("retry")]
         while remaining:
             children = [record for record in remaining
                         if record["retry"].get("previous_job") == current["job"]["id"]]
-            require(len(children) == 1 and current["stage"] == "failed",
+            one_job(len(children) == 1 and current["stage"] == "failed",
                     "invalid or branching reviewed retry lineage")
             child = children[0]
             job, parent = child["job"], current["job"]
-            require(job.get("v") == 2 and job.get("retry_of") == parent["id"]
+            one_job(job.get("v") == 2 and job.get("retry_of") == parent["id"]
                     and type(job.get("attempt")) is int
                     and job["attempt"] == parent.get("attempt", 0) + 1
                     and child["retry"].get("previous_attempt") == parent.get("attempt", 0)
@@ -3504,7 +3524,29 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
                     "invalid reviewed retry lineage")
             remaining.remove(child)
             current = child
-        owned[page] = current
+        return current
+
+    def check_images(roots):
+        for record in roots:
+            require(record["job"]["engine"]["image"] in images,
+                    "plan already exists with a different allocation/image; operator migration required")
+
+    for page, history in by_page.items():
+        try:
+            owned[page] = current_job(page, history)
+        except JournalFault as error:
+            if not quarantine:
+                raise
+            check_images(record for record in history if not record.get("retry"))
+            faults[page] = str(error)
+    if len(faults) > JOURNAL_FAULT_PAGES:
+        first = min(faults)
+        raise JournalFault(f"{len(faults)} pages of the plan have faulty journals, more than the "
+                           f"{JOURNAL_FAULT_PAGES} a tick passes over; the first is {first}: {faults[first]}")
+    for page, fault in faults.items():
+        conflicts[page] = {"plans": sorted({str(record["plan"])[:64] for record in foreign_records.pop(page, ())}),
+                           "own": None, "settled_elsewhere": False, "fault": fault,
+                           "journals": by_page[page]}
     for page, others in foreign_records.items():
         # Superseded only when every other plan's journal of the page is an abandoned
         # reservation: one live, submitted or published journal elsewhere keeps the conflict.
@@ -3598,6 +3640,8 @@ def stand_down(owned, conflicts, state, server_jobs):
             record = conflicts[page]["own"]
         if not isinstance(claim, dict) or "lease_lost" not in claim:
             continue
+        if conflicts.get(page, {}).get("fault"):
+            continue  # its journals are for an operator (#1698): it stays passed over, with its alert
         if record is None:
             # No journal of its own yet: a lost claim gets no new work either.
             entry = conflicts.get(page)
@@ -5173,8 +5217,17 @@ NATIVE_COLLECT_PAUSE = ("collect left a native result unpublished", "a native re
 def pause_journals(owned, conflicts):
     """This plan's own journals the native pause counts (#2326): `owned`, plus the own journal of
     each page passed over for another plan's journal (`conflicts`, #1685), which a tick never
-    collects, so a result held in one keeps the pause until it is settled."""
-    return {**{page: entry["own"] for page, entry in conflicts.items() if entry["own"] is not None}, **owned}
+    collects, so a result held in one keeps the pause until it is settled. Of a page passed over
+    for its own journals (#1698), each counts."""
+    return (list(owned.values()) + [entry["own"] for entry in conflicts.values() if entry["own"] is not None]
+            + [record for entry in conflicts.values() for record in entry.get("journals", ())])
+
+
+def published_passed_over(conflicts):
+    """How many passed-over pages (#1685, #1698) this plan has a published journal of."""
+    return sum(any(record["stage"] == "published"
+                   for record in ([entry["own"]] if entry["own"] else entry.get("journals", ())))
+               for entry in conflicts.values())
 
 
 def native_pause_from_collect(paused):
@@ -6974,7 +7027,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         fresh_jobs = fresh.get("jobs") if isinstance(fresh.get("jobs"), dict) else server
         fresh_owned = owned_records(config, fresh_records, state.get("deadline_retries"), passed,
                                     abandoned_reservation(state, fresh_jobs, sibling_live, config.get("image")) if feed else None,
-                                    sibling_deadline_retries=sibling_deadline_retries)
+                                    sibling_deadline_retries=sibling_deadline_retries, quarantine=bool(feed))
         stand_down(fresh_owned, passed, state, fresh_jobs)
         in_flight = max(fresh["pending_workunits"], ocr_workunit_counts(fresh, fresh_pending)[0])
         uncollected, missing = retained_backlog(config, fresh_records, fresh_owned, selected, fresh_pending,
@@ -7154,7 +7207,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         taken = {}
         owned = owned_records(config, records, state.get("deadline_retries"), found,
                               abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None, taken,
-                              sibling_deadline_retries)
+                              sibling_deadline_retries, quarantine=bool(feed))
         down = stand_down(owned, found, state, server)
         conflicts.clear()
         conflicts.update(found or {})
@@ -7189,8 +7242,18 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 pass
         fresh = sorted(page for page in set(conflicts) - reported
                        if not conflicts[page]["settled_elsewhere"])
+        reported.update(fresh)
+        faulty = [page for page in fresh if conflicts[page].get("fault")]
+        if faulty:
+            log_event({
+                "event": "boinc_batch_journal_fault", "schema_version": 1, "plan": config["plan"],
+                "pages": [{"page": page, "fault": conflicts[page]["fault"], "other_plans": conflicts[page]["plans"],
+                           "jobs": sorted(record["job"]["id"] for record in conflicts[page]["journals"])[:10]}
+                          for page in faulty],
+                "message": "passed over: this plan's own journals of these pages don't name one current "
+                           "job; reconcile them by hand (#1698)"})
+        fresh = [page for page in fresh if page not in faulty]
         if fresh:
-            reported.update(fresh)
             try:
                 print(json.dumps({
                     "event": "boinc_batch_ownership_conflict", "schema_version": 1, "plan": config["plan"],
@@ -7445,11 +7508,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             conflicting = {} if feed else None
             mine = owned_records(config, found, state.get("deadline_retries"), conflicting,
                                  abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None,
-                                 sibling_deadline_retries=sibling_deadline_retries)
+                                 sibling_deadline_retries=sibling_deadline_retries, quarantine=bool(feed))
             stand_down(mine, conflicting, state, server)
-            total = sum(record["stage"] == "published" for record in mine.values()) + sum(
-                bool(conflict["own"]) and conflict["own"]["stage"] == "published"
-                for conflict in (conflicting or {}).values())
+            total = sum(record["stage"] == "published" for record in mine.values()) + published_passed_over(
+                conflicting or {})
             try:
                 print(json.dumps({"event": "boinc_batch_collected", "schema_version": 1,
                                   "at": int(now), "plan": config["plan"], "pages": pages,
@@ -7599,11 +7661,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         collected = {job_id for job_id, _ in to_collect}
         # A page passed over for another plan's journal (#1685) is not in `owned`, but its own
         # journal still holds a result: it counts here, or the pause could clear on it (#2326).
-        unsettled = {record["job"]["id"] for record in pause_journals(owned, conflicts).values()
+        unsettled = {record["job"]["id"] for record in pause_journals(owned, conflicts)
                      if not settled(record)}
         unpublished = sorted(unsettled & (collected | set(state.get("native_unpublished", []))))
         state["native_unpublished"] = unpublished
-        kept = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts).values()
+        kept = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts)
                       if kept_by_policy(record))
         if collect_error is not None and not collected & set(unpublished):
             raise collect_error
@@ -7674,7 +7736,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if not count:
                 records = read_records()
                 owned = own(records)
-            still = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts).values()
+            still = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts)
                            if kept_by_policy(record)
                            or (not settled(record) and record["job"]["id"] in state["native_unpublished"]))
             if not still:
@@ -8424,10 +8486,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # A page whose work another plan has published or keeps under a held scope is passed over
     # without an alert: nothing is wrong (its returning queue message was claimed again).
     disputed = sorted(page for page, entry in conflicts.items() if not entry["settled_elsewhere"])
-    if disputed:
-        alerts.append({"code": "ownership_conflict", "pages": len(disputed),
+    faulty = [page for page in disputed if conflicts[page].get("fault")]
+    between_plans = [page for page in disputed if page not in faulty]
+    if between_plans:
+        alerts.append({"code": "ownership_conflict", "pages": len(between_plans),
                        "first": [{"page": page, "other_plans": conflicts[page]["plans"]}
-                                 for page in disputed[:5]]})
+                                 for page in between_plans[:5]]})
+    if faulty:
+        alerts.append({"code": "journal_fault", "pages": len(faulty),
+                       "first": [{"page": page, "fault": conflicts[page]["fault"]} for page in faulty[:5]]})
     lasting = lasting_claim_conflicts(state, now, int(config.get("lease_hours") or 24))
     if lasting:
         alerts.append({"code": "claim_conflict", "pages": lasting})
@@ -8455,8 +8522,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
 
     # A passed-over page's own published journal still counts, or newly_published would count
     # it twice once the conflict is reconciled.
-    published = sum(record["stage"] == "published" for record in owned.values()) + sum(
-        bool(conflict["own"]) and conflict["own"]["stage"] == "published" for conflict in conflicts.values())
+    published = sum(record["stage"] == "published" for record in owned.values()) + published_passed_over(conflicts)
     previous = state.get("published", 0)
     started = state.setdefault("started_at", now)
     state["published"] = published
@@ -8474,6 +8540,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "scope_held_elsewhere": len(elsewhere_held),
         "ownership_conflicts": len(disputed) + lasting,
         "claim_conflicts": lasting,
+        # Part of ownership_conflicts, which the monitor reads: pages passed over for a fault in
+        # this plan's own journals of them (#1698).
+        "journal_faults": len(faulty),
         "settled_elsewhere": len(conflicts) - len(disputed),
         "superseded_reservations": len(superseded),
         "stood_down": sum(1 for entry in conflicts.values() if entry.get("stood_down")),
