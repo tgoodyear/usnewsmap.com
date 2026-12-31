@@ -417,8 +417,9 @@ and uploads it as `boinc-native-qwen-mt_x08-PLATFORM`. There is no ARM Linux bun
 upstream `ubuntu-arm64` build needs glibc 2.38, which few of our ARM computers have. The x86-64
 Linux build needs glibc 2.34 and OpenSSL 3, and the Mac builds macOS 13.3.
 
-These native-only classes admit stable BOINC 8.2.11+ (the 6 GB and 2B profiles 8.2.9) and
-do not require a container runtime. The ordinary OCR `docker` class also admits stable 8.2.11 when
+These native-only classes do not require a container runtime. The NVIDIA and AMD Vulkan 8B and
+x08 classes admit stable BOINC 8.2.4+, the NVIDIA Vulkan 6 GB and 2B profiles 8.2.9+, and the other
+native classes 8.2.11+. The ordinary OCR `docker` class also admits stable 8.2.11 when
 its platform runtime is available; do not require a development Mac client for it.
 Native CUDA classes require a CUDA 12.4-capable NVIDIA driver (the pinned runtime
 includes CUDA libraries; no toolkit, WSL or Podman), 3 GB and 7 GB of detected GPU

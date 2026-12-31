@@ -195,7 +195,9 @@
         <gpu_type>nvidia</gpu_type>
         <cuda/>
         <!-- CUDA detects/assigns the NVIDIA device; execution uses bundled Vulkan. -->
-        <min_core_client_version>80211</min_core_client_version>
+        <!-- Native app, no container. Clients 8.2.4 to 8.2.9 return valid results from our other native
+             apps; no usnm_qwen GPU task has been checked below 8.2.9 (docs/boinc/verified-facts.md). -->
+        <min_core_client_version>80204</min_core_client_version>
         <min_gpu_ram_mb>7000</min_gpu_ram_mb>
         <gpu_ram_used_mb>6500</gpu_ram_used_mb>
         <min_batch>8</min_batch>
@@ -253,7 +255,7 @@
         <max_wu_id>1</max_wu_id>
         <gpu_type>ati</gpu_type>
         <opencl/>
-        <min_core_client_version>80211</min_core_client_version>
+        <min_core_client_version>80204</min_core_client_version>
         <!-- An integrated GPU reports shared system RAM as GPU RAM (a Ryzen 7800X3D's 2-CU Radeon
              reports 12 GB), so the RAM floor admits it. Peak FLOPS keeps the 8B model on
              discrete cards: about 0.6 TFLOPS for that iGPU, 20 to 30 for an RX 9070 XT or 7900 XTX. -->
@@ -340,7 +342,7 @@
         <gpu_type>nvidia</gpu_type>
         <cuda/>
         <!-- CUDA detects/assigns the NVIDIA device; execution uses bundled Vulkan. -->
-        <min_core_client_version>80211</min_core_client_version>
+        <min_core_client_version>80204</min_core_client_version>
         <min_gpu_ram_mb>2000</min_gpu_ram_mb>
         <gpu_ram_used_mb>2000</gpu_ram_used_mb>
         <min_batch>108</min_batch>
@@ -366,7 +368,7 @@
         <max_wu_id>1</max_wu_id>
         <gpu_type>ati</gpu_type>
         <opencl/>
-        <min_core_client_version>80211</min_core_client_version>
+        <min_core_client_version>80204</min_core_client_version>
         <!-- The same peak-FLOPS floor as amd_vulkan_8b keeps integrated Radeons, which report
              shared system RAM as GPU RAM, off this class until they are measured. -->
         <min_gpu_peak_flops>1.5e12</min_gpu_peak_flops>

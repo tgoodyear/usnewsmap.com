@@ -64,10 +64,13 @@ Two gaps are left. A wrapper that is itself killed can't stop anything: its cont
 
 `boinc/scripts/check_wrapper_suspend.py` tests a built wrapper with a real Podman. It looks at the container's processes after a suspend, a quit, a lost client, a signal and an abort, also while Podman fails for a time or a new wrapper takes over, and fails if any of them uses the CPU. The `contrib-images` job in `ci.yml` runs it on the server image's wrapper, once for each of the three ways, and with `runc` as well as `crun`. For the third, a stand-in for `podman` hides the container's process IDs, as when Podman is a client of another machine.
 
-`boinc/scripts/check-ocr-image.sh` runs the real OCR image under that wrapper: it reads eight drawn pages, is suspended while Tesseract works, and is quit and started again after a page. While it is stopped, no process may use the CPU. The text and layout must be byte for byte those of a run that nothing stopped. The [worker build](worker-image.md#publish-the-worker-image) runs it on every x86-64 image, before anything is pushed. To run it and the wrapper's own tests on a published version, also one on hold, or on another public image:
+`boinc/scripts/check-ocr-image.sh` runs the real OCR image under that wrapper: it reads eight drawn pages, is suspended while Tesseract works, and is quit and started again after a page. While it is stopped, no process may use the CPU. The text and layout must be byte for byte those of a run that nothing stopped. The [worker build](worker-image.md#publish-the-worker-image) runs it on every x86-64 image, before anything is pushed. With `--app usnm_ndlocr` it does this for the [Japanese image](ndlocr-lite.md), whose build runs it too. That task is one page: it stays suspended for longer than the page may take and must go on afterwards, and it is then quit and started again.
+
+To run the check and the wrapper's own tests on a published version, also one on hold, or on another public image:
 
 ```sh
 gh workflow run boinc-image-check.yml --ref main -f version=1.14
+gh workflow run boinc-image-check.yml --ref main -f app=usnm_ndlocr -f version=1.1
 gh workflow run boinc-image-check.yml --ref main -f image=ghcr.io/tgoodyear/usnm-boinc-worker@sha256:FULL_DIGEST
 ```
 

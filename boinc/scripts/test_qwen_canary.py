@@ -54,7 +54,8 @@ class PlanPolicyRefresh(unittest.TestCase):
         for name in ("intel_vulkan_8b", "nvidia_vulkan_8b"):
             self.assertEqual(nodes[name].findtext("min_wu_id"), "16899")
             self.assertEqual(nodes[name].findtext("max_wu_id"), "16908")
-            self.assertEqual(nodes[name].findtext("min_core_client_version"), "80211")
+            self.assertEqual(nodes[name].findtext("min_core_client_version"),
+                             {"intel_vulkan_8b": "80211", "nvidia_vulkan_8b": "80204"}[name])
             self.assertEqual(nodes[name].findtext("min_gpu_ram_mb"), "7000")
             self.assertEqual(nodes[name].findtext("min_batch"), "8")
         self.assertEqual(nodes["docker_nvidia_cuda_8b"].findtext("min_wu_id"), "2")

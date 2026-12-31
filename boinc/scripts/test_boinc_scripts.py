@@ -1112,11 +1112,12 @@ class AppReleaseArgs(unittest.TestCase):
                             self.assertIn(f"native --plan-class {plan} is not supported", r.stderr)
 
     def test_native_xiaomi_classes_allow_the_platforms_of_their_qwen_classes(self):
-        # #1776: releasable later; mt_x08 on every platform, the GPU classes where their 8B class runs.
+        # #1776: releasable later; mt_x08 on every platform but ARM Linux, the GPU classes
+        # where their 8B class runs.
         platforms = ("x86_64-pc-linux-gnu", "windows_x86_64", "aarch64-unknown-linux-gnu",
                      "arm64-apple-darwin", "x86_64-apple-darwin")
         allowed = {
-            "mt_x08": set(platforms),
+            "mt_x08": set(platforms) - {"aarch64-unknown-linux-gnu"},
             "apple_gpu_x08": {"arm64-apple-darwin"},
             "nvidia_vulkan_x08": {"x86_64-pc-linux-gnu", "windows_x86_64"},
             "intel_vulkan_x08": {"x86_64-pc-linux-gnu", "windows_x86_64"},

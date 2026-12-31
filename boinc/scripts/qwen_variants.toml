@@ -9,7 +9,7 @@
 # Adding a build starts with a row here; the test then names every list still to update.
 #
 # plan_class  BOINC plan class.
-# platform    BOINC platform, or "*" for the CPU classes, which the publisher takes on any platform.
+# platform    BOINC platform, or "*" for mt, which the publisher takes on any platform.
 # backend     llama.cpp backend the app runs: cpu | cuda | rocm | metal | vulkan.
 # vendor      GPU vendor BOINC detects: none | nvidia | amd | intel | apple.
 # model       Model the class runs (install.py QWEN_NATIVE_MODEL_TEMPLATES): 8b and 2b are Qwen3-VL;
@@ -175,12 +175,39 @@ bundler = "build-windows"
 
 [[variant]]
 plan_class = "mt_x08"
-platform = "*"
+platform = "x86_64-pc-linux-gnu"
 backend = "cpu"
 vendor = "none"
 model = "x08"
-# One archive a platform: Linux x86-64, Windows, and both Macs.
-runtime = ["ubuntu-x64", "win-vulkan-x64", "macos-arm64", "macos-x64"]
+runtime = ["ubuntu-x64"]
+bundler = "build-cpu"
+
+[[variant]]
+plan_class = "mt_x08"
+platform = "windows_x86_64"
+backend = "cpu"
+vendor = "none"
+model = "x08"
+# Without ggml-vulkan.dll. No ARM Linux row: upstream's build needs glibc 2.38.
+runtime = ["win-vulkan-x64"]
+bundler = "build-cpu"
+
+[[variant]]
+plan_class = "mt_x08"
+platform = "arm64-apple-darwin"
+backend = "cpu"
+vendor = "none"
+model = "x08"
+runtime = ["macos-arm64"]
+bundler = "build-cpu"
+
+[[variant]]
+plan_class = "mt_x08"
+platform = "x86_64-apple-darwin"
+backend = "cpu"
+vendor = "none"
+model = "x08"
+runtime = ["macos-x64"]
 bundler = "build-cpu"
 
 [[variant]]
