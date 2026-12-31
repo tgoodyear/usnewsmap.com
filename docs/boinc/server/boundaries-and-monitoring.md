@@ -112,6 +112,33 @@ The 7-day p50 is 62 s and the p90 552 s, but both mostly describe the days befor
 
 **Rotation window (#1687).** A planned plan rotation onto a new app version stops the controller and leaves the queue empty for a while. `feed_status.py --rotation-start --state-dir DIR --minutes N --reason TEXT` (N at most 240) writes `rotation.json` in the evaluator's state directory. Until it ends, `cpu_shortage`, `usnm_ocr_no_work` and, when it is on, `main_timer_stopped` stay pending (the check carries `rotation_until`) and fire at its end if still true, and a missing controller tick doesn't count towards `collection`. The controller's checks stay unknown but carry `excused`, and the alert sends no row for them, even while another source's outage fires `collection`. Every other check, and a controller tick that fails, fires as usual. `--rotation-end --state-dir DIR` closes it early; an expired or malformed file is ignored. The order a rotation follows is in [boinc-ocr-bundles.md](../apps/ocr-bundles.md#rotating-a-plan-onto-a-new-worker-version).
 
+**Maintenance window (#1698).** The rotation window excuses only a stopped controller and an empty queue. For other planned work, such as a rollout of the monitor itself, open a maintenance window that names the alerts to hold:
+
+```sh
+sudo -u usnm-feed-monitor python3 /opt/usnm-feed-monitor/feed_status.py --maintenance-start \
+  --state-dir /var/lib/usnm-boinc-feed-health --minutes 30 --reason "feed source rollout" \
+  --check monitor
+```
+
+`--check` is given once per name and takes:
+
+- a check's code, such as `gpu_shortage` or `plan_tick:<id>`
+- `source:<name>` (`server`, `controller`, `backlog`, `clients` or `dbbackup`), which holds the unknown checks that wait on that source
+- `collection`, for a reset or an error that belongs to no source or check
+- `monitor`, a group of every `source:<name>` and `collection`
+
+An unknown name is refused. `--minutes` is at most 240, the rotation window's limit. The command writes `maintenance.json` beside `rotation.json`, so both windows can be open at once. A second `--maintenance-start` replaces the first window. `--maintenance-end --state-dir DIR` closes it early.
+
+During the window:
+
+- A held check that would fire stays `pending`. A held unknown check stays `unknown` with `excused`, which the alert rule already skips. Both carry `maintenance_until`, and the health line lists the window under `maintenance` (reason, end and names). `healthy` stays false.
+- Everything the window doesn't name alerts as usual. `source:<name>` holds no measured condition: with `monitor` open, a failing controller tick still fires. A source that is down outside the window waits its own 180-second `collection` hold, and a check that waits on two down sources names the one the window doesn't hold.
+- Naming every check of a source doesn't hold the source: it alerts as `collection`.
+
+Timers keep running, so a check still over its hold and a source still down fire on the first evaluation after the window ends. A missing, damaged or expired file is no window. An evaluator from before this option ignores the file, so it alerts as usual.
+
+Two alerts are outside its reach. The alert rule reads the last 20 minutes, so open the window before the work: it doesn't take back a line that already fired. `collector_heartbeat` fires when the evaluator writes no line for five minutes, and a stopped evaluator can't hold it.
+
 **Held-page archive runs (#835).** Every held-page archive unit on the controller host, the main plan's `usnm-boinc-held-archive.service` and each native plan's, holds the tick lock while it dispatches and bridges a batch: the main plan's tick waits, the drain plans skip (`held_archive_running`), and the main plan's own archive also stops `usnm-boinc-priority-controller@main.timer` for each batch. Those are the plans that make `usnm_ocr` workunits, so on 20 and 21 Nov 2026 `usnm_ocr_no_work` fired during or after nearly every run (each run stopped main 2 to 4 times, for 10 to 36 minutes, and the newest workunit came 1 to 2.6 hours apart, with a backlog of about 233,000). With `--archive-runs`, the controller source adds `archive_runs`: each archive unit's latest run as `[started_at, ended_at]` (`ended_at` null while it runs), found as the `--maintenance-unit` units and every loaded `usnm-boinc-held-archive*.service` or hand-run `usnm-held-archive-*.service`; no unit name leaves the host. A run that paused nothing is left out (#2131): one that is only waiting for another archive's locks or reading its `--skip-if-idle` dry run, and one that ended with nothing to archive. `held-archive.sh` names those runs' systemd invocations in `/run/usnm-boinc-held-archive.lock.queued.d` and `/run/usnm-boinc-held-archive.lock.no-pause.d`. A run with `--alongside` bridges its batches while the controller ticks, so it writes the start and end of each of its pauses to `/run/usnm-boinc-held-archive.lock.pauses.d`, and `archive_runs` gives those pauses instead of the whole run, each with the third item `"pause"` (at most 16 entries in all: every one still open, then those that ended last). If the record can't be written, the run removes it and counts as one whole pause. An overdue tick's `paused_by` goes by the same record: such a run counts only during a pause and for 15 minutes after it, and a run that paused nothing doesn't count. The evaluator keeps the runs it has seen in its state, since systemd shows only a unit's latest, and a run it saw running that is no longer reported running counts as ended when it was last seen. The runs are read before the tick and travel even when the controller source reports `no_recent_controller_tick` (an archive pauses the controller, so that is likely while one runs): the tick stays unknown with that reason, and only `archive_runs` rides along in the facts. `usnm_ocr_no_work` then stays pending, carrying `archive_until`, while a run lasts and for one hold (an hour) after it ends, and fires as usual:
 
 - when the check was already due before the run began (the newest workunit was an hour old at its start): a stall the archive didn't make;
