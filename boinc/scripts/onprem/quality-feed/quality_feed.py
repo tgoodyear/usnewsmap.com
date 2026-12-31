@@ -54,6 +54,7 @@ import re
 import shutil
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -69,6 +70,8 @@ DOC_RE = re.compile(r"^(?P<lccn>[a-z0-9]+)_(?P<date>\d{4}-\d{2}-\d{2})_ed-(?P<ed
 CAMPAIGN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 USER_AGENT = "usnewsmap-quality-feed/1 (+https://usnewsmap.com)"
 MAX_TEXT_BYTES = 500_000
+# How many batches' or titles' texts a chunk reads at once.
+TEXT_READERS = 8
 # How many scans jp2-check reads at once.
 JP2_CHECK_WORKERS = 8
 
@@ -387,6 +390,7 @@ class Texts:
     def __init__(self, curated):
         self.curated = curated
         self._revoked = {}
+        self._revoked_lock = threading.Lock()  # `ours` runs in several threads
         self._has_loc = set()
 
     def _loc_files(self, batch, bv):
@@ -404,9 +408,10 @@ class Texts:
 
         # Every run directory of the batch, oldest first, so the newest run's text wins.
         files = sorted(self._loc_files(batch, bv))
+        wanted = [("doc_id", "in", sorted(docs))]
         got = {}
         for fp in files:
-            for x in pq.read_table(fp, columns=["doc_id", "ocr_source", "text"]).to_pylist():
+            for x in pq.read_table(fp, columns=["doc_id", "ocr_source", "text"], filters=wanted).to_pylist():
                 if x["doc_id"] in docs and x["text"]:
                     got[x["doc_id"]] = x["text"]
         return got, bool(files)
@@ -414,10 +419,11 @@ class Texts:
     def american_stories(self, lccn, years, docs):
         import pyarrow.parquet as pq
 
+        wanted = [("doc_id", "in", sorted(docs))]
         got = {}
         for y in sorted(years):
             for fp in sorted(glob.glob(os.path.join(self.curated, "american-stories/pages", lccn, f"{y}-*.parquet"))):
-                for x in pq.read_table(fp, columns=["doc_id", "text"]).to_pylist():
+                for x in pq.read_table(fp, columns=["doc_id", "text"], filters=wanted).to_pylist():
                     if x["doc_id"] in docs and x["text"]:
                         got[x["doc_id"]] = x["text"]
         return got
@@ -430,14 +436,15 @@ class Texts:
             names = sorted(n for n in os.listdir(base) if n.endswith(".json"))
         except FileNotFoundError:
             names = []
-        for name in names:
-            if name not in self._revoked:
-                try:
-                    with open(os.path.join(base, name), encoding="utf-8") as f:
-                        self._revoked[name] = Revocation(json.load(f, object_pairs_hook=Revocation.fields))
-                except ValueError as e:  # JSON and UTF-8 errors are ValueErrors too
-                    raise BadRevocation(f"ocr-local/revoked/{name} {e}") from e
-        return [self._revoked[name] for name in names]
+        with self._revoked_lock:
+            for name in names:
+                if name not in self._revoked:
+                    try:
+                        with open(os.path.join(base, name), encoding="utf-8") as f:
+                            self._revoked[name] = Revocation(json.load(f, object_pairs_hook=Revocation.fields))
+                    except ValueError as e:  # JSON and UTF-8 errors are ValueErrors too
+                        raise BadRevocation(f"ocr-local/revoked/{name} {e}") from e
+            return [self._revoked[name] for name in names]
 
     def ours(self, lccn, docs):
         """doc_id -> (engine, source, text, name of its ALTO or None): each
@@ -445,6 +452,7 @@ class Texts:
         import pyarrow.parquet as pq
 
         revoked = self.revocations()
+        wanted = [("doc_id", "in", sorted(docs))]
         got = {}
         files = sorted(glob.glob(os.path.join(self.curated, "ocr-local/pages", lccn, "*.parquet")))
         for fp in files:  # names start with the run time, so the newest wins
@@ -452,7 +460,7 @@ class Texts:
             columns = ["doc_id", "ocr_engine", "ocr_source", "text", "node", "ocred_at", "source_part"]
             if "column_cut_reread" in pq.read_schema(fp).names:  # only files with marked rows have it
                 columns.append("column_cut_reread")
-            for x in pq.read_table(fp, columns=columns).to_pylist():
+            for x in pq.read_table(fp, columns=columns, filters=wanted).to_pylist():
                 if x["doc_id"] in docs and x["text"] and not any(r.matches(x, run) for r in revoked):
                     got[x["doc_id"]] = (x["ocr_engine"] or "", x["ocr_source"] or "", x["text"], alto_name(x))
         return got
@@ -732,14 +740,20 @@ def fill_chunk(a, texts, chunk, size, short_ok, camp_dir, state, seq, done_path,
     docs = {p["doc_id"] for p in chunk}
     loc, as_map, ours = {}, {}, {}
     complete = True
-    for (batch, bv) in sorted({(p["batch"], p["batch_version"]) for p in chunk}):
-        got, any_files = texts.loc(batch, bv, docs)
-        loc.update(got)
-        complete = complete and any_files
-    for lccn in sorted({p["lccn"] for p in chunk}):
-        years = {p["date"][:4] for p in chunk if p["lccn"] == lccn}
-        as_map.update(texts.american_stories(lccn, years, docs))
-        ours.update(texts.ours(lccn, docs))
+    batches = sorted({(p["batch"], p["batch_version"]) for p in chunk})
+    years = {}
+    for p in chunk:
+        years.setdefault(p["lccn"], set()).add(p["date"][:4])
+    # Several at once: a worst-first list spreads a chunk over many batches and titles, and
+    # nearly all of that time is waiting for the network disk.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=TEXT_READERS) as ex:
+        for got, any_files in ex.map(lambda b: texts.loc(*b, docs), batches):
+            loc.update(got)
+            complete = complete and any_files
+        for got in ex.map(lambda t: texts.american_stories(t, years[t], docs), sorted(years)):
+            as_map.update(got)
+        for got in ex.map(lambda t: texts.ours(t, docs), sorted(years)):
+            ours.update(got)
     skipped, terminal, truncated = [], [], {}
     prepared = {}
     usable, at = [], []
