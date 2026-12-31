@@ -5,10 +5,12 @@
 // workunit at a time like the other independent classes and never generally. `--plan-class x08`
 // (#1867) opens all five together over the workunits of named Xiaomi-OCR-0 roots: the #968
 // benchmark roots at once, the production roots only with --production, which stays off until
-// the benchmark replicate is scored. Any other batch-108 workunit inside the range refuses it.
+// the benchmark replicate is scored. Any other study's root (`*-x08`) needs --study: its readings
+// are for a comparison only. Any other batch-108 workunit inside the range refuses it.
 const NATIVE_XIAOMI_CLASSES = ["mt_x08", "apple_gpu_x08", "nvidia_vulkan_x08", "intel_vulkan_x08", "amd_vulkan_x08"];
 const X08_BENCHMARK_ROOT = '/^bench-968-x08-[a-z0-9][a-z0-9-]{0,30}$/D';
 const X08_PRODUCTION_ROOT = '/^x08-[a-z0-9][a-z0-9-]{0,36}$/D';
+const X08_STUDY_ROOT = '/^(?!bench-|x08-)[a-z0-9][a-z0-9-]{0,40}-x08$/D';
 const X08_DISK_BOUND = 12884901888;
 const NATIVE_QWEN_CLASSES = ["nvidia_cuda_2b", "nvidia_cuda_8b", "intel_vulkan_8b", "nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b", "nvidia_vulkan_2b", "amd_vulkan_8b", ...NATIVE_XIAOMI_CLASSES];
 const INDEPENDENT_QWEN_CLASSES = ["amd_vulkan_8b", "nvidia_vulkan_6gb_8b", "nvidia_vulkan_2b", ...NATIVE_XIAOMI_CLASSES];
@@ -453,8 +455,8 @@ function native_qwen_fresh_pair_lock($db) {
 }
 
 // The workunit names of the submitted units of `$roots` under `$share/qwen`, each to its root.
-// A production root needs `$production`; a root that is neither kind is refused.
-function native_qwen_x08_jobs($share, $roots, $production) {
+// A production root needs `$production` and a study root `$study`; any other name is refused.
+function native_qwen_x08_jobs($share, $roots, $production, $study) {
     if (!$roots) throw new RuntimeException("--plan-class x08 needs at least one --root");
     $names = [];
     foreach ($roots as $root) {
@@ -462,8 +464,10 @@ function native_qwen_x08_jobs($share, $roots, $production) {
             if (!$production) {
                 throw new RuntimeException("Production root $root needs --production, which stays off until the benchmark replicate is scored");
             }
+        } elseif (preg_match(X08_STUDY_ROOT, $root)) {
+            if (!$study) throw new RuntimeException("Study root $root needs --study");
         } elseif (!preg_match(X08_BENCHMARK_ROOT, $root)) {
-            throw new RuntimeException("$root is not a Xiaomi-OCR-0 benchmark (bench-968-x08-*) or production (x08-*) root");
+            throw new RuntimeException("$root is not a Xiaomi-OCR-0 benchmark (bench-968-x08-*), study (*-x08) or production (x08-*) root");
         }
         $dir = "$share/qwen/$root";
         if (is_link($dir) || !is_dir("$dir/units")) throw new RuntimeException("Missing root $dir");
@@ -656,14 +660,15 @@ function native_qwen_x08_main($options, $project, $db_project) {
     $stop = array_key_exists("stop", $options);
     $roots = (array)($options["root"] ?? []);
     $production = array_key_exists("production", $options);
+    $study = array_key_exists("study", $options);
     $expected_sha256 = $options["expected-policy-sha256"] ?? null;
     foreach (["workunit", "workunit-end", "keep-general", "general", "ordinary-canary", "tiebreaker",
               "fresh-pair", "admit-until"] as $flag) {
         if (array_key_exists($flag, $options)) throw new RuntimeException("--plan-class x08 takes --root, not --$flag");
     }
-    if (($stop && ($roots || $production)) || (!$stop && !$roots)
+    if (($stop && ($roots || $production || $study)) || (!$stop && !$roots)
         || ($expected_sha256 !== null && !preg_match('/^[a-f0-9]{64}$/D', $expected_sha256))) {
-        throw new RuntimeException("usage: --project PATH [--db-project PATH] --plan-class x08 (--stop | --root NAME [--root NAME ...] [--production]) [--expected-policy-sha256 SHA256] [--apply]");
+        throw new RuntimeException("usage: --project PATH [--db-project PATH] --plan-class x08 (--stop | --root NAME [--root NAME ...] [--production] [--study]) [--expected-policy-sha256 SHA256] [--apply]");
     }
     if ($stop) {
         return native_qwen_cohort_write($project, "x08", 0, array_key_exists("apply", $options), 0,
@@ -671,14 +676,14 @@ function native_qwen_x08_main($options, $project, $db_project) {
     }
     // Roots live beside the live project; --db-project is only the database connection.
     $share = dirname($project);
-    $names = native_qwen_x08_jobs($share, $roots, $production);
+    $names = native_qwen_x08_jobs($share, $roots, $production, $study);
     chdir("$db_project/html/inc");
     require_once("boinc_db.inc");
     $app = BoincApp::lookup("name='usnm_qwen'");
     if (!$app) throw new RuntimeException("Qwen app missing");
-    $revalidate = function() use ($app, $names, &$range, $share, $roots, $production) {
+    $revalidate = function() use ($app, $names, &$range, $share, $roots, $production, $study) {
         // A unit submitted since the preview would be left out of the range: rerun instead.
-        if (native_qwen_x08_jobs($share, $roots, $production) !== $names) {
+        if (native_qwen_x08_jobs($share, $roots, $production, $study) !== $names) {
             throw new RuntimeException("The named roots' submitted units changed; preview again");
         }
         $owned = [];
@@ -702,11 +707,11 @@ function native_qwen_x08_main($options, $project, $db_project) {
         false, false, false, $expected_sha256, $revalidate, null, false,
         $apply ? fn() => native_qwen_fresh_pair_lock(BoincDb::get()) : null);
     return $proof + ["roots" => array_values(array_unique(array_values($names))), "workunits" => count($names),
-        "production" => $production];
+        "production" => $production, "study" => $study];
 }
 
 function native_qwen_cohort_main() {
-    $options = getopt("", ["project:", "db-project:", "plan-class:", "workunit:", "workunit-end:", "stop", "keep-general", "general", "ordinary-canary", "tiebreaker", "apply", "fresh-pair", "expected-policy-sha256:", "admit-until:", "root:", "production"]);
+    $options = getopt("", ["project:", "db-project:", "plan-class:", "workunit:", "workunit-end:", "stop", "keep-general", "general", "ordinary-canary", "tiebreaker", "apply", "fresh-pair", "expected-policy-sha256:", "admit-until:", "root:", "production", "study"]);
     $project = isset($options["project"]) ? realpath($options["project"]) : false;
     $db_project = isset($options["db-project"]) ? realpath($options["db-project"]) : $project;
     $plan_class = $options["plan-class"] ?? "nvidia_cuda_2b";
@@ -717,8 +722,8 @@ function native_qwen_cohort_main() {
         echo json_encode(native_qwen_x08_main($options, $project, $db_project), JSON_PRETTY_PRINT)."\n";
         return;
     }
-    if (isset($options["root"]) || array_key_exists("production", $options)) {
-        throw new RuntimeException("--root and --production are for --plan-class x08 only");
+    if (isset($options["root"]) || array_key_exists("production", $options) || array_key_exists("study", $options)) {
+        throw new RuntimeException("--root, --production and --study are for --plan-class x08 only");
     }
     $stop = array_key_exists("stop", $options);
     $keep_general = array_key_exists("keep-general", $options);
