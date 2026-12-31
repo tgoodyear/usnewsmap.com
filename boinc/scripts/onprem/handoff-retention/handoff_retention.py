@@ -255,7 +255,7 @@ def bundle_stages(root, alive=time.time):
             # The archive moves the whole directory, so a job archived since the check above
             # has no directory either. A directory without its record is unreadable recovery
             # state, not an archived job.
-            if isinstance(e, FileNotFoundError) and not os.path.lexists(directory):
+            if isinstance(e, FileNotFoundError) and file_look(directory) is None:
                 continue
             sys.exit(f"error: {path} is unreadable ({e}); nothing deleted")
         if not isinstance(record, dict) or not isinstance(record.get("stage"), str):

@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import errno
 import json
 import fcntl
 import os
@@ -203,6 +204,25 @@ class PruneBundles(unittest.TestCase):
         self.assertFalse(job.exists())
         self.assertTrue(other.exists())
         self.assertEqual(held, {"second": {"submitted"}})
+
+    def test_a_job_directory_that_cannot_be_looked_up_again_stops_the_run(self):
+        job = self.r.job(1, "first")
+        (job / "record.json").unlink()
+        lstat = os.lstat
+        looks = []
+
+        def then_unreadable(path, *args, **kwargs):
+            if str(path) == str(job):
+                looks.append(path)
+                if len(looks) > 1:
+                    raise OSError(errno.EIO, "Input/output error")
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "lstat", then_unreadable):
+            with self.assertRaises(SystemExit) as stopped:
+                hr.bundle_stages(str(self.r.root))
+        self.assertEqual(len(looks), 2)
+        self.assertIn("cannot be looked up", str(stopped.exception))
 
     def test_a_record_that_is_not_a_job_stops_the_run(self):
         _, d = self.r.bundle(1)
