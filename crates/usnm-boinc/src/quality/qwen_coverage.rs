@@ -560,6 +560,7 @@ mod tests {
         let tables = |text: &str| {
             ["pages.parquet", "crops.parquet"]
                 .map(|name| (name.to_owned(), text.as_bytes().to_vec(), "x/y"))
+                .to_vec()
         };
         let (first, second) = (listing(), listing());
         let (third, fourth) = (listing(), listing());
@@ -569,12 +570,15 @@ mod tests {
         opts.curated_url = Some(store.to_str().unwrap().to_owned());
 
         let out = opts.out_dir.take().unwrap();
-        publish(&opts, &tables("one"), first).await.unwrap();
-        assert!(uploaded.join("pages.parquet").is_file());
+        publish(&opts, tables("one"), first).await.unwrap();
+        assert_eq!(
+            std::fs::read(uploaded.join("pages.parquet")).unwrap(),
+            b"one"
+        );
         assert!(!uploaded.join(FILE).exists() && !out.join(FILE).exists());
 
         opts.out_dir = Some(out.clone());
-        publish(&opts, &tables("two"), second).await.unwrap();
+        publish(&opts, tables("two"), second).await.unwrap();
         assert!(!uploaded.join(FILE).exists());
         let record = published(&opts);
         assert!(unit(&record, &page).accounted);
@@ -588,11 +592,11 @@ mod tests {
         // directory that had none gets none.
         std::fs::remove_dir_all(&uploaded).unwrap();
         std::fs::write(&uploaded, b"not a directory").unwrap();
-        assert!(publish(&opts, &tables("three"), third).await.is_err());
+        assert!(publish(&opts, tables("three"), third).await.is_err());
         assert_eq!(std::fs::read(out.join("pages.parquet")).unwrap(), b"two");
         assert_eq!(published(&opts), record);
         opts.out_dir = Some(dir.path().join("fresh"));
-        assert!(publish(&opts, &tables("three"), fourth).await.is_err());
+        assert!(publish(&opts, tables("three"), fourth).await.is_err());
         assert!(!dir.path().join("fresh").exists());
     }
 

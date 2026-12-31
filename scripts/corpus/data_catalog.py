@@ -33,6 +33,8 @@ QUERY_SECONDS = 2
 REFRESH_SECONDS = 60
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,255}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
+# The page sources of ADR-0026, as in `Source::ALL` of crates/usnm-core/src/page_id.rs.
+PAGE_SOURCES = ("loc", "serialset", "unt", "lcg", "sample", "ghn")
 STAGES = ("queued", "allocated", "outcome", "accepted", "imported", "indexed")
 DECISIONS = ("accepted", "rejected", "revoked", "unchanged_baseline")
 PAGE_STATE_OPT = {
@@ -491,8 +493,9 @@ def validate_event(event):
         require(event["page_id"] is None, "BOINC result count page_id must be null")
     else:
         token(event["page_id"])
-        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}:.+", event["page_id"]),
-                "page_id must be source-qualified, e.g. loc:sn..._seq-1")
+        source, colon, local = event["page_id"].partition(":")
+        require(colon and local, "page_id must be source-qualified, e.g. loc:sn..._seq-1")
+        require(source in PAGE_SOURCES, "page_id must name a source of ADR-0026: " + ", ".join(PAGE_SOURCES))
     observed = timestamp(event["observed_at"])
     kind, p = event["kind"], event["payload"]
     if kind == "stage":

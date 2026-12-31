@@ -177,6 +177,16 @@ class InstallTest(unittest.TestCase):
         self.assertNotEqual(self.run_it(roots=[link]).returncode, 0)
         self.assertFalse(self.installed())
 
+    def test_refuses_the_directories_that_protect_home_hides(self):
+        self.assertIn("\nProtectHome=yes\n", (HERE / "usnm-fetch@.service").read_text())
+        for root in ("/home", "/home/someone/scans", "/root", "/root/scans", "/run/user", "/run/user/1000/scans"):
+            result = self.run_it("--dry-run", roots=[Path(root)])
+            self.assertNotEqual(result.returncode, 0, root)
+            self.assertIn("which the service can't see", result.stderr)
+        # Only a whole directory name counts, so these get as far as not being there.
+        for root in ("/homestead/missing", "/rooted/missing", "/data/home/missing"):
+            self.assertIn("is not a directory", self.run_it("--dry-run", roots=[Path(root)]).stderr)
+
     def test_a_root_the_service_user_cannot_write_stops_before_the_binary_is_linked(self):
         result = self.run_it(STUB_UNWRITABLE=str(self.dest))
         self.assertNotEqual(result.returncode, 0)

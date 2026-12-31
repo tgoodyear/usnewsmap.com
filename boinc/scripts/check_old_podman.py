@@ -36,13 +36,15 @@ def podman(*args):
 
 
 class Task:
-    def __init__(self, a, version):
+    def __init__(self, a, version, app="usnm_ocr", inputs=None):
+        """`inputs`: the workunit's files by their names in the slot, for another app than the default."""
+        inputs = inputs or {"pages": a.pages, "ocr_bundle.json": a.bundle}
         self.dir = a.work.resolve() / "slots/0"
         project = a.work.resolve() / "projects/check"
         self.dir.mkdir(parents=True)
         project.mkdir(parents=True)
-        for src, name in ((a.wrapper, "docker_wrapper"), (a.dockerfile, "Dockerfile"), (a.job_toml, "job.toml"),
-                          (a.pages, "pages"), (a.bundle, "ocr_bundle.json")):
+        files = {"docker_wrapper": a.wrapper, "Dockerfile": a.dockerfile, "job.toml": a.job_toml, **inputs}
+        for name, src in files.items():
             shutil.copy(src, self.dir / name)
         (self.dir / "docker_wrapper").chmod(0o755)
         (self.dir / "init_data.xml").write_text(f"""<app_init_data>
@@ -50,7 +52,7 @@ class Task:
 <minor_version>2</minor_version>
 <release>0</release>
 <app_version>1</app_version>
-<app_name>usnm_ocr</app_name>
+<app_name>{app}</app_name>
 <project_dir>{project}</project_dir>
 <boinc_dir>{a.work.resolve()}</boinc_dir>
 <wu_name>check</wu_name>

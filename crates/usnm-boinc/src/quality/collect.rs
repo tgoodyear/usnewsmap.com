@@ -2238,7 +2238,7 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
         None
     };
     let out = files(&opts.campaign, opts.selection.as_deref(), crop_res, &c)?;
-    publish(opts, &out, coverage).await?;
+    publish(opts, out, coverage).await?;
     Ok(c.summary)
 }
 
@@ -2246,25 +2246,31 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
 /// beside the local copy.
 pub(in crate::quality) async fn publish(
     opts: &Options,
-    out: &[(String, Vec<u8>, &'static str)],
+    mut out: Vec<(String, Vec<u8>, &'static str)>,
     coverage: Option<super::qwen_coverage::Listing>,
 ) -> anyhow::Result<()> {
     // Before the local copy, so a coverage record is never beside tables that were not uploaded.
     // The record itself is not uploaded: it holds this host's paths and is read on this host.
     if let Some(url) = &opts.curated_url {
         let store = usnm_store::open(url)?;
-        for (name, bytes, mime) in out {
+        for (name, bytes, mime) in &mut out {
+            // Copied only when the local copy still needs the bytes, and then one file at a time.
+            let body = if opts.out_dir.is_some() {
+                bytes.clone()
+            } else {
+                std::mem::take(bytes)
+            };
             store
                 .put(
                     &format!("audit/quality/{}/{name}", opts.campaign),
-                    bytes.clone(),
+                    body,
                     mime,
                 )
                 .await?;
         }
     }
     if let Some(dir) = &opts.out_dir {
-        for (name, bytes, _) in out {
+        for (name, bytes, _) in &out {
             atomic(&dir.join(name), bytes)?;
         }
         // The Qwen coverage record, after the tables it describes and with their digests: a

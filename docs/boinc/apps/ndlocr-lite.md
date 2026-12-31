@@ -454,14 +454,17 @@ complete and are not queued again.
 and a three-day return window. The estimate comes from the measured **48–66
 CPU-s/full page** with a roughly 3× FLOPS margin at an assumed 5 GFLOPS/core;
 4 GiB leaves roughly 2.7× the observed 1.46 GiB RSS. These are scheduling
-estimates, not measured host FLOPS. The default engine deadline is 600 seconds,
-including model loading, and the container has a 4 GiB memory cap with no swap.
+estimates, not measured host FLOPS. A page may run for 600 seconds by default,
+including model loading. Time in which BOINC has the task paused doesn't count
+(#2796), but a page not finished three days after it started ends anyway. The
+container has a 4 GiB memory cap with no swap.
 
 After merge:
 
 1. Dispatch `boinc-ndlocr-lite` on main. It builds the pinned engine, checks
    Python parity, builds the BOINC worker on that verified local image, and runs
-   a real Japanese BOINC unit plus validator offline before publishing both.
+   a real Japanese BOINC unit plus validator offline. It then suspends, resumes and
+   stops the worker [under the volunteers' wrapper](images.md), and publishes both.
 2. Deploy the rebuilt server and bridge images, register `usnm_ndlocr` with
    `xadd`, and restart daemons so its script validator and batch assimilator
    run. Install the input/output templates when publishing the app version.

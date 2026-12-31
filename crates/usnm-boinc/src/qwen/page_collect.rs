@@ -719,12 +719,16 @@ fn hold_page(
     })?;
     let page_dir = opts.held.join(p.doc_id);
     std::fs::create_dir_all(&page_dir)?;
-    // A page directory that is a symlink out of the held root is not written through.
+    // A page directory that is a symlink is not written through, wherever it leads. Out of the
+    // held root it could reach a published tree. Into it, two pages would share a directory, and
+    // the coverage record would count a page the other one's text had replaced. `opts.held` is
+    // resolved, so a real directory resolves to its own path.
     let resolved = std::fs::canonicalize(&page_dir)?;
     ensure!(
-        resolved.starts_with(&opts.held) && !is_held_path(&resolved),
-        "{}: the page directory resolves outside the held root",
-        p.doc_id
+        resolved == page_dir,
+        "{}: the page directory resolves to {}",
+        p.doc_id,
+        resolved.display()
     );
     atomic(&page_dir.join(ALTO_OUT), assembled.alto.as_bytes())?;
     atomic(
@@ -1404,6 +1408,23 @@ mod tests {
             assert_eq!((s.held, s.refused), (1, 1));
             assert_eq!(accounting(&w.opts), (2, 1, false, both.clone()));
         }
+    }
+
+    /// A page directory that is a link to another page's: the second page is refused, so it never
+    /// replaces the first one's text while the record counts both.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_directory_linked_to_another_is_refused_and_not_accounted_for() {
+        let w = bundle_world();
+        let first = w.opts.held.join(DOC);
+        std::fs::create_dir_all(&first).unwrap();
+        std::os::unix::fs::symlink(&first, w.opts.held.join(DOC2)).unwrap();
+        let s = run(&w.opts).unwrap();
+        assert_eq!((s.held, s.refused), (1, 1));
+        let (_, joined, accounted, _) = accounting(&w.opts);
+        assert_eq!((joined, accounted), (1, false));
+        let blocks = std::fs::read_to_string(first.join(BLOCKS_OUT)).unwrap();
+        assert!(blocks.contains(DOC) && !blocks.contains(DOC2), "{blocks}");
     }
 
     #[test]

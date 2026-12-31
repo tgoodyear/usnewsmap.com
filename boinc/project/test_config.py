@@ -196,8 +196,10 @@ class DaemonConfig(unittest.TestCase):
         self.assertEqual(config.findtext("./config/next_rpc_delay"), "3600")
         plans = {p.findtext("name"): p for p in ET.parse(root / "plan_class_spec.xml").findall("plan_class")}
         for name in ("mt", "apple_gpu_8b", "nvidia_cuda_2b", "nvidia_cuda_8b",
-                     "intel_vulkan_8b", "nvidia_vulkan_8b", "amd_vulkan_8b"):
+                     "intel_vulkan_8b"):
             self.assertEqual(plans[name].findtext("min_core_client_version"), "80211")
+        for name in ("nvidia_vulkan_8b", "amd_vulkan_8b", "nvidia_vulkan_x08", "amd_vulkan_x08"):
+            self.assertEqual(plans[name].findtext("min_core_client_version"), "80204")
         for name in ("nvidia_vulkan_6gb_8b", "nvidia_vulkan_2b"):
             self.assertEqual(plans[name].findtext("min_core_client_version"), "80209")
         for name in ("docker_intel_vulkan", "intel_vulkan_8b", "nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b",

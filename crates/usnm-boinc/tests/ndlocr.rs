@@ -251,6 +251,23 @@ async fn worker_rejects_wrong_scan_before_running_engine() {
     assert!(!dir.path().join("result.json").exists());
 }
 
+#[tokio::test]
+async fn worker_removes_the_scratch_of_a_killed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("ndlocr-Ab12Cd");
+    std::fs::create_dir_all(left.join("output")).unwrap();
+    std::fs::write(left.join("page.jpg"), b"scan").unwrap();
+    atomic(
+        &dir.path().join(ndlocr::JOB_FILE),
+        &serde_json::to_vec(&job("missing")).unwrap(),
+    )
+    .unwrap();
+    atomic(&dir.path().join("page"), b"tampered").unwrap();
+    usnm_boinc::worker::run(dir.path()).await.unwrap_err();
+    assert!(!left.exists());
+    assert!(dir.path().join(ndlocr::JOB_FILE).exists() && dir.path().join("page").exists());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn submission_stages_public_inputs_and_never_blindly_retries() {

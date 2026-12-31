@@ -74,7 +74,7 @@ readings.
   Vulkan and OpenCL available to BOINC. The driver supplies `vulkan-1.dll`; do not
   copy an arbitrary loader into the application bundle. The signed native bundle
   must include its app-local Microsoft CRT and pinned llama runtime DLLs.
-- **BOINC:** stable 8.2.11 or newer, reporting an AMD/ATI GPU and at least
+- **BOINC:** 8.2.4 or newer (8.2.11 or newer recommended), reporting an AMD/ATI GPU and at least
   7,000 MB device RAM. Keep ordinary GPU-use preferences under the volunteer's
   control; no account flag, attachment change or preference edit enables this class.
 - **Memory/disk:** the 16 GB device capacity is not a guarantee of free memory.

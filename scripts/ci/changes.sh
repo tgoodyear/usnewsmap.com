@@ -288,9 +288,9 @@ ocr_dashboard=$ocr_dash
 # The BOINC worker images (.github/workflows/boinc-*.yml) build usnm-boinc from
 # the checkout (COPY . .), so what each one adds to the crates is its own
 # Containerfile, its smoke tests and what they download or pin. The worker and
-# NDLOCR images also build usnm-boinc's examples (narrow_examples). The worker's build also runs
-# its image under the wrapper that volunteers get (check-ocr-image.sh), so what makes that wrapper
-# and that check runs it too.
+# NDLOCR images also build usnm-boinc's examples (narrow_examples). Both builds also run
+# their image under the wrapper that volunteers get (check-ocr-image.sh), so what makes that wrapper
+# and that check runs them too.
 # shellcheck disable=SC2034 # read by name through ${!part}
 boinc_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|boinc/apps/(Containerfile|job\.toml)$|boinc/images/(ci\.hcl|base/Containerfile)$|boinc/scripts/((smoke-worker|check_ocr_image|check_old_podman|check_wrapper_suspend|native_test_bundle|patch-wrapper-[a-z-]+)\.py|check-ocr-image\.sh)$|scripts/ci/tesseract-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
 # The Qwen image also reads its pinned apt base with scripts/ci/apt-base.sh and installs it with
@@ -309,7 +309,7 @@ boinc_qwen_8b='^(boinc/apps/qwen/|boinc/scripts/qwen_(disk|cold_cache)\.py$)'
 # shellcheck disable=SC2034 # read by name through ${!part}
 boinc_worker_arm64='^(boinc/apps/Containerfile$|ocr/engines/tesseract/(Containerfile|base\.lock)$|scripts/ci/tesseract-base\.sh$|\.dockerignore$)'
 # shellcheck disable=SC2034 # read by name through ${!part}
-boinc_ndlocr='^(ocr/engines/ndlocr-lite/|boinc/apps/ndlocr-lite/|boinc/scripts/smoke-ndlocr(-worker)?\.py$|ocr/ja-ocr/(testdata/|alto\.py$|jaocr\.py$|undigitized\.py$)|rust-toolchain\.toml$|\.dockerignore$)'
+boinc_ndlocr='^(ocr/engines/ndlocr-lite/|boinc/apps/ndlocr-lite/|boinc/images/(ci\.hcl|base/Containerfile)$|boinc/scripts/((smoke-ndlocr(-worker)?|check_ndlocr_image|check_ocr_image|check_old_podman|check_wrapper_suspend|native_test_bundle|patch-wrapper-[a-z-]+)\.py|check-ocr-image\.sh)$|ocr/ja-ocr/(testdata/|alto\.py$|jaocr\.py$|undigitized\.py$)|rust-toolchain\.toml$|\.dockerignore$)'
 # The native apps (boinc-quality-native.yml) build usnm-quality-app and
 # usnm-qwen-app and test those and the two crates they share with the engines;
 # usnm-ocr-contract's tests read the v1 contract files. The Linux NVIDIA 2B release inputs

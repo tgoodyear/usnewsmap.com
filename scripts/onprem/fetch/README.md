@@ -209,7 +209,8 @@ pass gives a finished download its name by hard link, and systemd mounts each
 writable path apart, so the installer takes one root and refuses a part
 directory outside it or on another filesystem. Jobs for different places go
 in directories under the root. It refuses while a pass is running, refuses a
-root the service user can't write, and starts and enables nothing. It writes
+root the service user can't write or one under `/home`, `/root` or `/run/user`,
+which `ProtectHome=yes` hides from the service, and starts and enables nothing. It writes
 `/etc/usnm/fetch.env` and `/etc/usnm/fetch-alerts.env` once, with the
 directories filled in and the rest as comments, and never overwrites them. The
 operator then:
