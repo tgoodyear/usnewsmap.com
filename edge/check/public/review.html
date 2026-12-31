@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Review settled words</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="review">
+<main>
+  <header>
+    <h1>Review settled words</h1>
+    <span class="progress" id="progress"></span>
+  </header>
+  <form id="signin" method="post">
+    <label for="reviewer">Your name</label>
+    <input id="reviewer" name="username" autocomplete="username" maxlength="40" required>
+    <label for="token">Admin token</label>
+    <input id="token" name="password" type="password" autocomplete="current-password" required>
+    <button class="small" type="submit">Open</button>
+  </form>
+  <section id="report" hidden></section>
+  <section id="work" hidden>
+    <details class="card-guidance" open>
+      <summary>The rules volunteers had</summary>
+      <p class="how" id="intro"></p>
+      <p class="how" id="rules">The box marks one word in a line. Pick a reading only if every one of its letters matches the print. Highlighted letters show where the two readings differ, but check the rest too. If neither matches, pick Neither matches, then type what the print says or copy in the closer reading and fix it. If you can't make out the letters, pick Can't tell. If the box holds no letters (a picture or a smudge), pick Not text. You only need to match letter shapes, not know the language. Add a note to tell us anything else.</p>
+      <ul class="how guidance" id="guidance" hidden></ul>
+      <p class="how" id="badcrop-help">Pick Bad crop if the box shows more than one line, cuts off the word, or marks the wrong thing.</p>
+    </details>
+    <div class="card" id="card"></div>
+    <div class="row" id="marks"></div>
+    <div class="row">
+      <button class="small" id="back" type="button">Back</button>
+      <button class="small" id="stop" type="button">Stop and see the report</button>
+    </div>
+  </section>
+  <div class="status" id="status" role="status"></div>
+</main>
+<script src="/review.js" type="module"></script>
+</body>
+</html>
