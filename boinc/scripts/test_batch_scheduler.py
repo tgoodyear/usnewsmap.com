@@ -4211,6 +4211,123 @@ class QueueModeTests(unittest.TestCase):
         batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
         self.assertEqual(len([a for a in self.fake.actions if a[0] == "dead-letter"]), 1)
 
+    def fail_dead_letters(self, broken):
+        """Every dead-letter step that holds a job of `broken` fails, after settling nothing."""
+        original = self.fake.dead_letter
+
+        def dead_letter(doc_ids):
+            original(doc_ids)
+            if set(doc_ids) & broken:
+                raise RuntimeError("handoff/dead-letter failed; inspect the execution privately before retrying")
+
+        self.fake.dead_letter = dead_letter
+
+    def letters(self, since=0):
+        return [a[1] for a in self.fake.actions[since:] if a[0] == "dead-letter"]
+
+    def two_failed_pages(self):
+        self.tick()
+        for job in self.fake.jobs.values():
+            job["spool"] = "/project/usnmocr/results/batch1"
+        self.fake.terminal = True
+        with self.assertRaisesRegex(ValueError, "terminal BOINC failure"):
+            self.tick()
+        self.fake.terminal = False
+        failed = sorted(row["job"]["id"] for row in self.fake.rows if row["stage"] == "failed")
+        self.assertEqual(len(failed), 2)
+        return failed
+
+    def test_one_job_whose_dead_letter_fails_does_not_stop_the_others_or_the_tick(self):
+        bad, good = self.two_failed_pages()
+        broken = {bad}
+        self.fail_dead_letters(broken)
+        before = len(self.fake.actions)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        # The step is split until the job is found. The other is settled and the feed goes on.
+        self.assertEqual(self.letters(before), [[bad, good], [bad], [good]])
+        after = [a[0] for a in self.fake.actions[before:]]
+        self.assertIn("claim", after)
+        self.assertIn("export", after)
+        # The archive reads `dead_lettered` as proof that the queue message ended.
+        self.assertEqual(self.state["dead_lettered"], {good: int(NOW)})
+        self.assertEqual(self.state["dead_letter_failures"],
+                         {bad: {"first": int(NOW), "tries": 1, "retry_at": int(NOW) + batch.DEAD_LETTER_RETRY_SECS}})
+        self.assertEqual(event["dead_letters_failed"], 1)
+        alert, = [a for a in event["alerts"] if a["code"] == "dead_letter_failed"]
+        self.assertEqual((alert["pages"], alert["first"][0]["job"]), (1, bad))
+        logged, = [json.loads(line) for line in err.getvalue().splitlines() if "boinc_batch_dead_letter_failed" in line]
+        self.assertEqual((logged["job"], logged["tries"]), (bad, 1))
+
+        # Before its time it is left alone, and still reported. After it, the wait doubles.
+        before = len(self.fake.actions)
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW + 60, dead_letter_failed=True)
+        self.assertEqual((self.letters(before), event["dead_letters_failed"]), ([], 1))
+        later = NOW + batch.DEAD_LETTER_RETRY_SECS
+        with contextlib.redirect_stderr(io.StringIO()):
+            batch.tick(self.config, self.state, self.fake, lambda: None, later, dead_letter_failed=True)
+        self.assertEqual(self.letters(before), [[bad]])
+        self.assertEqual(self.state["dead_letter_failures"][bad],
+                         {"first": int(NOW), "tries": 2, "retry_at": int(later) + 2 * batch.DEAD_LETTER_RETRY_SECS})
+
+        # Once the step works for it, it is settled and nothing is left to report.
+        broken.clear()
+        event = batch.tick(self.config, self.state, self.fake, lambda: None,
+                           later + 2 * batch.DEAD_LETTER_RETRY_SECS, dead_letter_failed=True)
+        self.assertEqual((set(self.state["dead_lettered"]), self.state["dead_letter_failures"]), ({bad, good}, {}))
+        self.assertEqual(event["dead_letters_failed"], 0)
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "dead_letter_failed"])
+
+    def test_the_wait_for_a_failing_dead_letter_has_a_maximum(self):
+        bad, _ = self.two_failed_pages()
+        self.fail_dead_letters({bad})
+        self.state["dead_letter_failures"] = {bad: {"first": 1, "tries": 5000, "retry_at": 1}}
+        with contextlib.redirect_stderr(io.StringIO()):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        self.assertEqual(self.state["dead_letter_failures"][bad]["retry_at"],
+                         int(NOW) + batch.DEAD_LETTER_RETRY_MAX_SECS)
+
+    def test_a_tick_stops_trying_dead_letters_after_its_limit_of_failed_steps(self):
+        failed = self.two_failed_pages()
+        self.fail_dead_letters(set(failed))
+        before = len(self.fake.actions)
+        with patch.object(batch, "DEAD_LETTER_FAILED_STEPS", 2), contextlib.redirect_stderr(io.StringIO()):
+            event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        self.assertEqual(self.letters(before), [failed, failed[:1]])
+        # The one the tick didn't get to is reported too, and is tried by the next tick.
+        self.assertEqual(event["dead_letters_failed"], 2)
+        self.assertEqual(set(self.state["dead_letter_failures"]), {failed[0]})
+        self.assertEqual(self.state["dead_lettered"], {})
+
+    def test_a_dead_letter_step_that_never_ran_still_stops_the_tick(self):
+        # Neither error is about a job: the step lock stayed held, or the evidence was not kept.
+        self.two_failed_pages()
+        for error in (batch.StepLockTimeout("lock held"), batch.FailureReceiptError("no receipt")):
+            with self.subTest(type(error).__name__), \
+                    patch.object(self.fake, "dead_letter", side_effect=error), \
+                    self.assertRaises(type(error)):
+                batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+            self.assertFalse(self.state.get("dead_lettered"))
+            self.assertFalse(self.state.get("dead_letter_failures"))
+
+    def test_a_run_with_a_failed_dead_letter_reports_its_tick_and_ends_as_failed(self):
+        self.fake.lock = lambda: contextlib.nullcontext()
+        event = {"event": "boinc_batch_tick", "dead_letters_failed": 1}
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(batch, "load_config", return_value=self.config), \
+                    patch.object(batch, "digest", return_value="x"), \
+                    patch.object(batch, "Transport", return_value=self.fake), \
+                    patch.object(batch, "tick", return_value=event), \
+                    patch.object(batch.time, "time", return_value=NOW), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(batch.main(["--config", "c.json", "--state-dir", directory,
+                                             "--apply", "--dead-letter-failed"]), 1)
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["dead_letters_failed"], 1)
+        self.assertIn("handoff/dead-letter failed for 1 page", err.getvalue())
+
     def test_a_terminal_only_collect_may_also_hold_or_pass_over_requeued_jobs(self):
         # One collect step takes a tick's jobs together. Beside the page that failed for good it
         # can keep a job under a held scope (#835) and end at a requeued page's marker (#1059):

@@ -1300,6 +1300,12 @@ RENEW_LONG_TICK_STEPS = 200
 # A claim whose renewal failed waits this long before it is tried again (#2146), so claims that
 # keep failing can't take every tick's batch and leave the others to run out.
 RENEW_RETRY_SECS = 900
+# A failed job whose dead letter failed on its own waits this long before the next try, twice as
+# long after each further failure, up to the maximum. A tick stops looking for the job at fault
+# after DEAD_LETTER_FAILED_STEPS failed steps: finding one among STEP_IDS takes 8.
+DEAD_LETTER_RETRY_SECS = 900
+DEAD_LETTER_RETRY_MAX_SECS = 6 * 3600
+DEAD_LETTER_FAILED_STEPS = 16
 # Each plan's list of pages whose held result is settled (archived_held, its own and the
 # --check-state-dir plans'), each with its job's message sha256, as <prefix><plan>.<NNNN>.json: the claim
 # step reads every plan's list and deletes such a message when it comes back instead of claiming
@@ -7256,10 +7262,17 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                  and server.get(record["job"]["id"], {}).get("spool")
                  and record["job"]["id"] not in native_spot_kept_out(config, state)}
 
+    dead_letter_steps = {"failed": 0}  # over the whole tick, which settles more than once
+
     def settle_failed(owned):
         """A page whose BOINC workunit failed for good stops the tick, naming it, unless
         --dead-letter-failed sends it to ocr-deadletter (#1154): released, it would come back as
-        the same job and workunit. A dead-lettered job is recorded and passed over after."""
+        the same job and workunit. A dead-lettered job is recorded and passed over after.
+
+        A job whose dead letter fails doesn't stop the others or the rest of the tick (#1698): a
+        failed step is split until the job is found, which is then kept in `dead_letter_failures`
+        and tried again later. It never goes in `dead_lettered`, which the archive reads as proof
+        that its queue message ended. The run still ends as failed (main), so it stays in sight."""
         letters = state.setdefault("dead_lettered", {})
         failed = {page: record for page, record in owned.items()
                   if record["stage"] == "failed" and record["job"]["id"] not in letters}
@@ -7269,12 +7282,37 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         require(dead_letter_failed and feed is not None,
                 f"terminal BOINC failure: {names}; dead-letter it with --dead-letter-failed "
                 "(#1154) or reconcile it by hand")
-        jobs = sorted(record["job"]["id"] for record in failed.values())
-        for group in chunks(jobs):  # the step takes STEP_IDS job ids at most
-            transport.dead_letter(group)
-        for record in failed.values():
-            letters[record["job"]["id"]] = int(now)
-        persist()
+        stuck = state.setdefault("dead_letter_failures", {})
+        jobs = {record["job"]["id"] for record in failed.values()}
+        # The step takes STEP_IDS job ids at most. Jobs that failed before go one by one, last.
+        groups = chunks(sorted(jobs - set(stuck)))
+        groups += [[job] for job in sorted(jobs & set(stuck), key=lambda job: (stuck[job]["retry_at"], job))
+                   if stuck[job]["retry_at"] <= now]
+        while groups and dead_letter_steps["failed"] < DEAD_LETTER_FAILED_STEPS:
+            group = groups.pop(0)
+            try:
+                transport.dead_letter(group)
+            except (StepLockTimeout, FailureReceiptError):
+                raise  # nothing ran, or the controller's own disk failed: no job is at fault
+            except RuntimeError as error:
+                dead_letter_steps["failed"] += 1
+                if len(group) > 1:
+                    # A job settled before the failure is answered as already dead-lettered.
+                    middle = len(group) // 2
+                    groups[:0] = [group[:middle], group[middle:]]
+                    continue
+                entry = stuck.setdefault(group[0], {"first": int(now), "tries": 0})
+                entry["tries"] += 1
+                entry["retry_at"] = int(now) + min(DEAD_LETTER_RETRY_SECS * 2 ** min(entry["tries"] - 1, 10),
+                                                   DEAD_LETTER_RETRY_MAX_SECS)
+                log_event({"event": "boinc_batch_dead_letter_failed", "schema_version": 1,
+                           "plan": config["plan"], "job": group[0], "tries": entry["tries"],
+                           "retry_at": entry["retry_at"], "error": str(error)[:500]})
+            else:
+                for job in group:
+                    letters[job] = int(now)
+                    stuck.pop(job, None)
+            persist()
 
     settle_failed(owned)
     if feed:
@@ -8431,6 +8469,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     lasting = lasting_claim_conflicts(state, now, int(config.get("lease_hours") or 24))
     if lasting:
         alerts.append({"code": "claim_conflict", "pages": lasting})
+    # Failed for good and not dead-lettered: the step failed for the job, or the tick had no tries left.
+    unlettered = sorted((record["job"]["id"], page) for page, record in owned.items()
+                        if record["stage"] == "failed" and record["job"]["id"] not in state.get("dead_lettered", {}))
+    if unlettered:
+        alerts.append({"code": "dead_letter_failed", "pages": len(unlettered),
+                       "first": [{"page": page, "job": job_id} for job_id, page in unlettered[:5]]})
     if native_paused:
         alerts.append({"code": "native_paused", "app": NATIVE_APP_NAME, **native_paused,
                        "message": "native OCR paused; inspect the held results, then --resume-native"})
@@ -8474,6 +8518,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "scope_held_elsewhere": len(elsewhere_held),
         "ownership_conflicts": len(disputed) + lasting,
         "claim_conflicts": lasting,
+        "dead_letters_failed": len(unlettered),
         "settled_elsewhere": len(conflicts) - len(disputed),
         "superseded_reservations": len(superseded),
         "stood_down": sum(1 for entry in conflicts.values() if entry.get("stood_down")),
@@ -9070,6 +9115,11 @@ def run_main(argv=None):
             event["timings"] = timings.summary()
             print(json.dumps(event, sort_keys=True), flush=True)
             acknowledge_native_pause_clear(state, event, lambda: save(path, state))
+            if event.get("dead_letters_failed"):
+                # The tick did its work, and its line is out. The run still ends as failed, as it
+                # did when such a job stopped the tick, so the monitor's failed-run check sees it.
+                raise RuntimeError(f"handoff/dead-letter failed for {event['dead_letters_failed']} pages whose "
+                                   "workunit failed for good; the rest of the tick ran")
         return 0
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, Terminated) as error:
         # No command output, credentials, page contents or exception chains in telemetry.
