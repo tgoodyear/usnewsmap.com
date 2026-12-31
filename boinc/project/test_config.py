@@ -355,6 +355,26 @@ class StatsExport(unittest.TestCase):
         paths = [path for path, _ in aliases]
         self.assertLess(paths.index("/@PROJECT@/stats"), paths.index("/@PROJECT@"))
 
+    def test_only_a_bundle_with_a_recipe_goes_to_the_script(self):
+        conf = (self.ROOT.parent / "images/server/apache-project.conf.template").read_text()
+        rule = re.search(r'^RewriteRule "([^"]+)" "([^"]+)" \[PT\]$', conf, re.M)
+        condition = re.search(r'^RewriteCond "([^"]+)" -f$', conf, re.M)
+        self.assertEqual(condition.group(1), "@PROJ@/bundle-scans/$1.json")
+        self.assertLess(condition.end(), rule.start())
+        name = "3f/" + "a" * 64 + "_pages"
+        for path, hit in ((name, True), (name + ".md5", False), (name[:-1], False), ("a/../" + name, False),
+                          ("3f/" + "a" * 64 + "_page", False)):
+            self.assertEqual(bool(re.search(rule.group(1), "/@PROJECT@_download/" + path)), hit, path)
+        script = re.search(r'^ScriptAlias (/@PROJECT@_bundle_pages) "([^"]+)"$', conf, re.M)
+        self.assertEqual(rule.group(2), script.group(1) + "/$1")
+        # The image has the script where the alias looks, and it runs the bridge image's program.
+        image = (self.ROOT.parent / "images/server/Containerfile").read_text()
+        self.assertIn(f"COPY boinc/images/server/bundle-pages.sh {script.group(2)}\n", image)
+        self.assertTrue(os.access(self.ROOT.parent / "images/server/bundle-pages.sh", os.X_OK))
+        # The recipes name server paths: no alias serves their directory.
+        self.assertFalse([d for d in re.findall(r'^(?:Script)?Alias \S+ "([^"]+)"$', conf, re.M)
+                          if "@PROJ@/bundle-scans".startswith(d)])
+
 
 class NoScanDeletion(unittest.TestCase):
     """Scans in download/ are never deleted (2026-11-08)."""

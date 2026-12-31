@@ -5,10 +5,13 @@
 //!
 //! - [`submit`] (server) stages one unit for 2 to 32 reserved pages and marks each page's
 //!   server record with the bundle's id;
+//! - [`original`] (server) can leave the scans where they are and join them as they are
+//!   downloaded;
 //! - [`work`] (worker container) reads the pages one by one, checkpointing after each;
 //! - [`spool`] (server, `spool-out`) turns the bundle's assimilated result back into each
 //!   page's standard spool files, or puts a page that failed back to `reserved`, to be
 //!   submitted alone.
+pub mod original;
 pub mod spool;
 pub mod submit;
 pub mod work;

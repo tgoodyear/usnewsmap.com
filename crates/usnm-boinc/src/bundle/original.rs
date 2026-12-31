@@ -1,0 +1,506 @@
+//! Bundles whose scans are joined at download time (docs/boinc/apps/ocr-bundles.md,
+//! "Bundles from the originals").
+//!
+//! A bundle's `pages` input is its scans end to end, so the file in the download tree is a second
+//! copy of scans the kept store already holds. For a bundle whose pages all read their original
+//! in place, submit can instead write a recipe, `<project>/bundle-scans/<fan-out>/<id>_pages.json`:
+//! the originals in order, with their sizes. The web server hands a request for a file that has a
+//! recipe to `usnm-boinc bundle-pages serve`, which sends the originals one after another. The
+//! name, size, checksum and bytes a worker sees are the same.
+//!
+//! The recipes name paths on the server, so they are outside every directory the web server
+//! serves. Nobody but submit writes them.
+use crate::{atomic_download, open_regular, read};
+use anyhow::{bail, ensure, Context};
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Component, Path, PathBuf},
+};
+use usnm_ocr_contract::boinc;
+
+/// The project's directory of recipes.
+pub const RECIPES: &str = "bundle-scans";
+const MAX_RECIPE: usize = 1 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recipe {
+    pub v: u32,
+    pub bytes: u64,
+    pub md5: String,
+    pub scans: Vec<Scan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scan {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// Whether stock `create_work` takes an input's size and MD5 from the `.md5` file beside it. If
+/// it did not, it would read the empty file that stands in for the scans.
+pub(super) fn reads_md5_files(project: &Path) -> bool {
+    std::fs::read_to_string(project.join("config.xml")).is_ok_and(|config| {
+        config.split("<cache_md5_info").skip(1).any(|rest| {
+            let rest = rest.trim_start();
+            rest.starts_with("/>")
+                || rest
+                    .strip_prefix('>')
+                    .is_some_and(|value| value.trim_start().starts_with('1'))
+        })
+    })
+}
+
+/// `file`, a path in the project's download tree, relative to that tree.
+fn name_in(project: &Path, file: &Path) -> anyhow::Result<PathBuf> {
+    let name = file
+        .strip_prefix(project.join("download"))
+        .with_context(|| format!("{} is not in the download tree", file.display()))?;
+    checked(name)?;
+    Ok(name.to_owned())
+}
+
+/// `[<fan-out>/]<64 hex>_pages`, and nothing else.
+fn checked(name: &Path) -> anyhow::Result<()> {
+    let parts: Vec<&str> = name
+        .components()
+        .map(|c| match c {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .context("not a bundle's file")?;
+    let (fan, file) = match parts[..] {
+        [file] => ("0", file),
+        [fan, file] => (fan, file),
+        _ => bail!("not a bundle's file"),
+    };
+    ensure!(
+        (1..=4).contains(&fan.len())
+            && fan.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && file.strip_suffix("_pages").is_some_and(boinc::is_sha256),
+        "not a bundle's file"
+    );
+    Ok(())
+}
+
+fn recipe_path(project: &Path, name: &Path) -> anyhow::Result<PathBuf> {
+    checked(name)?;
+    let mut path = project.join(RECIPES).join(name).into_os_string();
+    path.push(".json");
+    Ok(path.into())
+}
+
+fn load(project: &Path, name: &Path) -> anyhow::Result<Option<Recipe>> {
+    let path = recipe_path(project, name)?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let recipe: Recipe = serde_json::from_slice(&read(&path, MAX_RECIPE)?)?;
+    ensure!(recipe.v == 1, "a later version of recipe");
+    ensure!(
+        !recipe.scans.is_empty()
+            && recipe
+                .scans
+                .iter()
+                .try_fold(0u64, |n, s| n.checked_add(s.bytes))
+                == Some(recipe.bytes),
+        "the recipe's sizes do not add up"
+    );
+    Ok(Some(recipe))
+}
+
+/// The files that stand in for a bundle's `pages` while `create_work` runs. Dropping it removes
+/// them: the recipe answers from then on.
+pub(super) struct StandIn(PathBuf);
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        for path in [md5_file(&self.0), self.0.clone()] {
+            if let Err(e) = std::fs::remove_file(&path) {
+                eprintln!("cannot remove {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+fn md5_file(file: &Path) -> PathBuf {
+    let mut path = file.as_os_str().to_owned();
+    path.push(".md5");
+    path.into()
+}
+
+/// Publishes the bundle file `file` as a recipe of `scans`, whose joined bytes are `bytes`.
+pub(super) fn publish(
+    project: &Path,
+    file: &Path,
+    scans: Vec<Scan>,
+    bytes: &[u8],
+) -> anyhow::Result<StandIn> {
+    let recipe = Recipe {
+        v: 1,
+        bytes: bytes.len() as u64,
+        md5: Md5::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        scans,
+    };
+    let path = recipe_path(project, &name_in(project, file)?)?;
+    atomic_download(&path, &serde_json::to_vec_pretty(&recipe)?)?;
+    // create_work needs the name to exist, and a .md5 file no older than it.
+    atomic_download(file, b"")?;
+    let stand_in = StandIn(file.to_owned());
+    let line = format!("{} {}\n", recipe.md5, recipe.bytes);
+    atomic_download(&md5_file(file), line.as_bytes())?;
+    Ok(stand_in)
+}
+
+/// Every scan of `recipe`, opened, with the size it had when the bundle was made.
+fn open(recipe: &Recipe) -> anyhow::Result<Vec<(File, u64)>> {
+    recipe
+        .scans
+        .iter()
+        .map(|scan| {
+            ensure!(
+                scan.path.is_absolute()
+                    && !scan.path.components().any(|c| c == Component::ParentDir)
+                    && scan
+                        .path
+                        .extension()
+                        .is_some_and(|e| e == "jp2" || e == "jpg"),
+                "{} is not a scan's path",
+                scan.path.display()
+            );
+            let file = open_regular(&scan.path)
+                .with_context(|| format!("opening {}", scan.path.display()))?;
+            ensure!(
+                file.metadata()?.len() == scan.bytes,
+                "{} is not the size it had",
+                scan.path.display()
+            );
+            Ok((file, scan.bytes))
+        })
+        .collect()
+}
+
+/// Sends `length` bytes of the joined scans from `start` on.
+fn send(
+    scans: Vec<(File, u64)>,
+    mut start: u64,
+    mut length: u64,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    for (mut file, bytes) in scans {
+        if length == 0 {
+            break;
+        }
+        if start >= bytes {
+            start -= bytes;
+            continue;
+        }
+        file.seek(SeekFrom::Start(start))?;
+        let wanted = length.min(bytes - start);
+        let sent = std::io::copy(&mut file.take(wanted), out)?;
+        // Too few bytes: stop, so that the client sees a short file and not a wrong one.
+        ensure!(sent == wanted, "a scan ended early");
+        length -= wanted;
+        start = 0;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// What a `Range` header asks of a file of `size` bytes.
+#[derive(Debug, PartialEq, Eq)]
+enum Part {
+    /// No range, or one that may be answered with the whole file.
+    Whole,
+    /// First and last byte.
+    From(u64, u64),
+    Beyond,
+}
+
+fn part(range: Option<&str>, size: u64) -> Part {
+    let Some((first, last)) = range
+        .and_then(|r| r.trim().strip_prefix("bytes="))
+        .and_then(|r| r.split_once('-'))
+    else {
+        return Part::Whole;
+    };
+    let number = |s: &str| match s.bytes().all(|b| b.is_ascii_digit()) {
+        true => s.parse::<u64>().ok(),
+        false => None,
+    };
+    match (number(first), last.is_empty(), number(last)) {
+        (Some(first), true, _) if first < size => Part::From(first, size - 1),
+        (Some(first), false, Some(last)) if first <= last && first < size => {
+            Part::From(first, last.min(size - 1))
+        }
+        (Some(first), true, _) if first >= size => Part::Beyond,
+        (Some(first), false, Some(last)) if first <= last => Part::Beyond,
+        // The last n bytes, several ranges, or no range at all: the whole file is a right answer.
+        _ => Part::Whole,
+    }
+}
+
+/// One CGI request, as the web server describes it.
+pub struct Request<'a> {
+    pub method: &'a str,
+    /// `PATH_INFO`: `/<fan-out>/<id>_pages`.
+    pub path: &'a str,
+    pub range: Option<&'a str>,
+}
+
+/// Answers `request` on `out`. Every scan is opened before the first header goes out, so one that
+/// is missing gives 503, on which a BOINC client tries again later, and never wrong bytes.
+pub fn serve(project: &Path, request: &Request, out: &mut impl Write) -> anyhow::Result<()> {
+    let head = match request.method {
+        "GET" => false,
+        "HEAD" => true,
+        _ => return refuse(out, "405 Method Not Allowed", "Allow: GET, HEAD\r\n"),
+    };
+    let name = Path::new(request.path.trim_start_matches('/'));
+    if checked(name).is_err() {
+        return refuse(out, "404 Not Found", "");
+    }
+    let opened = load(project, name).and_then(|recipe| match recipe {
+        Some(recipe) => Ok(Some((open(&recipe)?, recipe.bytes))),
+        None => Ok(None),
+    });
+    let (scans, size) = match opened {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return refuse(out, "404 Not Found", ""),
+        Err(e) => {
+            // The web server's error log: the reason, which names a path, stays on the server.
+            eprintln!("bundle-pages {}: {e:#}", request.path);
+            return refuse(out, "503 Service Unavailable", "Retry-After: 600\r\n");
+        }
+    };
+    let (status, start, length, range) = match part(request.range, size) {
+        Part::Whole => ("200 OK", 0, size, String::new()),
+        Part::From(first, last) => (
+            "206 Partial Content",
+            first,
+            last - first + 1,
+            format!("Content-Range: bytes {first}-{last}/{size}\r\n"),
+        ),
+        Part::Beyond => {
+            let range = format!("Content-Range: bytes */{size}\r\n");
+            return refuse(out, "416 Range Not Satisfiable", &range);
+        }
+    };
+    write!(
+        out,
+        "Status: {status}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n\
+         Content-Length: {length}\r\n{range}\r\n"
+    )?;
+    if head {
+        out.flush()?;
+        return Ok(());
+    }
+    send(scans, start, length, out)
+}
+
+fn refuse(out: &mut impl Write, status: &str, headers: &str) -> anyhow::Result<()> {
+    write!(
+        out,
+        "Status: {status}\r\nContent-Type: text/plain\r\n{headers}\r\n{status}\n"
+    )?;
+    Ok(out.flush()?)
+}
+
+/// Writes the full download file of every recipe that has none, checked against its MD5, for a
+/// return to a server image that does not know recipes. Returns the files written and the ones
+/// that failed.
+pub fn restore(project: &Path) -> anyhow::Result<(usize, usize)> {
+    let project = project.canonicalize()?;
+    let (mut written, mut failed) = (0, 0);
+    let mut dirs = vec![project.join(RECIPES)];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let name = path.strip_prefix(project.join(RECIPES))?.with_extension("");
+            // A temporary file of a submit that is running.
+            if checked(&name).is_err() {
+                continue;
+            }
+            match restore_one(&project, &name) {
+                Ok(true) => written += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("{}: {e:#}", name.display());
+                    failed += 1;
+                }
+            }
+        }
+    }
+    Ok((written, failed))
+}
+
+fn restore_one(project: &Path, name: &Path) -> anyhow::Result<bool> {
+    let file = project.join("download").join(name);
+    let recipe = load(project, name)?.context("the recipe is gone")?;
+    if std::fs::metadata(&file).is_ok_and(|m| m.len() == recipe.bytes) {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    send(open(&recipe)?, 0, recipe.bytes, &mut bytes)?;
+    let md5: String = Md5::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    ensure!(
+        md5 == recipe.md5,
+        "a scan is not the one the bundle was made from"
+    );
+    atomic_download(&file, &bytes)?;
+    Ok(true)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    const ID: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn project() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().canonicalize().unwrap();
+        let scans = ["abcd", "", "efghij"].iter().enumerate().map(|(i, text)| {
+            let path = project.join(format!("{i}.jp2"));
+            std::fs::write(&path, text).unwrap();
+            Scan {
+                path,
+                bytes: text.len() as u64,
+                sha256: boinc::sha256(text.as_bytes()),
+            }
+        });
+        let file = project.join(format!("download/1f/{ID}_pages"));
+        let scans = scans.collect();
+        let stand_in = publish(&project, &file, scans, b"abcdefghij").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"");
+        assert_eq!(
+            std::fs::read_to_string(md5_file(&file)).unwrap(),
+            "a925576942e94b2ef57a066101b48876 10\n"
+        );
+        drop(stand_in);
+        assert!(!file.exists() && !md5_file(&file).exists());
+        (tmp, project, file)
+    }
+
+    fn ask(project: &Path, method: &str, path: &str, range: Option<&str>) -> (String, String) {
+        let mut out = Vec::new();
+        let request = Request {
+            method,
+            path,
+            range,
+        };
+        serve(project, &request, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        (head.to_owned(), body.to_owned())
+    }
+
+    #[test]
+    fn the_scans_are_sent_as_one_file() {
+        let (_tmp, project, _) = project();
+        let path = format!("/1f/{ID}_pages");
+        let (head, body) = ask(&project, "GET", &path, None);
+        assert!(head.starts_with("Status: 200 ") && head.contains("Content-Length: 10"));
+        assert_eq!(body, "abcdefghij");
+        assert_eq!(ask(&project, "HEAD", &path, None), (head, String::new()));
+        // Every place a download can go on from, across the joins.
+        for start in 0..10 {
+            for end in start..12 {
+                let (head, body) = ask(
+                    &project,
+                    "GET",
+                    &path,
+                    Some(&format!("bytes={start}-{end}")),
+                );
+                let last = end.min(9);
+                assert!(head.starts_with("Status: 206 "));
+                assert!(head.contains(&format!("Content-Range: bytes {start}-{last}/10")));
+                assert_eq!(body, "abcdefghij"[start..=last]);
+            }
+            let (_, body) = ask(&project, "GET", &path, Some(&format!("bytes={start}-")));
+            assert_eq!(body, "abcdefghij"[start..]);
+        }
+        let (head, _) = ask(&project, "GET", &path, Some("bytes=10-"));
+        assert!(head.starts_with("Status: 416 ") && head.contains("bytes */10"));
+        for whole in [
+            "bytes=-3",
+            "bytes=1-2,4-5",
+            "bytes=5-2",
+            "lines=1-2",
+            "bytes=+1-",
+        ] {
+            assert_eq!(ask(&project, "GET", &path, Some(whole)).1, "abcdefghij");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_sent_whole_is_not_started() {
+        let (_tmp, project, _) = project();
+        let path = format!("/1f/{ID}_pages");
+        for other in [
+            format!("/2f/{ID}_pages"),
+            format!("/../bundle-scans/1f/{ID}_pages"),
+            format!("/1f/{ID}_pages.json"),
+            "/".into(),
+        ] {
+            assert!(ask(&project, "GET", &other, None)
+                .0
+                .starts_with("Status: 404 "));
+        }
+        assert!(ask(&project, "POST", &path, None)
+            .0
+            .starts_with("Status: 405 "));
+        std::fs::write(project.join("2.jp2"), "changed size").unwrap();
+        let (head, body) = ask(&project, "GET", &path, None);
+        assert!(head.starts_with("Status: 503 "));
+        assert!(!body.contains("jp2"));
+        std::fs::remove_file(project.join("2.jp2")).unwrap();
+        assert!(ask(&project, "GET", &path, None)
+            .0
+            .starts_with("Status: 503 "));
+    }
+
+    #[test]
+    fn restore_writes_the_full_files_back() {
+        let (_tmp, project, file) = project();
+        assert_eq!(restore(&project).unwrap(), (1, 0));
+        assert_eq!(std::fs::read(&file).unwrap(), b"abcdefghij");
+        assert_eq!(restore(&project).unwrap(), (0, 0));
+        std::fs::remove_file(&file).unwrap();
+        // The same size, other bytes.
+        std::fs::write(project.join("0.jp2"), "abcX").unwrap();
+        assert_eq!(restore(&project).unwrap(), (0, 1));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn create_work_has_to_read_md5_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!reads_md5_files(tmp.path()));
+        for (config, reads) in [
+            ("<cache_md5_info>1</cache_md5_info>", true),
+            ("<cache_md5_info/>", true),
+            ("<cache_md5_info> 0 </cache_md5_info>", false),
+            ("<config></config>", false),
+        ] {
+            std::fs::write(tmp.path().join("config.xml"), config).unwrap();
+            assert_eq!(reads_md5_files(tmp.path()), reads, "{config}");
+        }
+    }
+}

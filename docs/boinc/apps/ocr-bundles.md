@@ -154,6 +154,45 @@ line that has the class. The server keeps it in the note it writes for the page.
 - **Validation.** `sample_trivial_validator` and `batch_collect_assimilator` are unchanged.
   Per-page validation is the hand-off `collect`'s, as before.
 
+## Bundles from the originals
+
+A bundle's `pages` input is its scans end to end. As a file in the download tree it is a second copy
+of scans the kept store already holds, and these copies are most of what the job file area stores.
+With `USNM_BUNDLE_FROM_ORIGINALS=1` in the host's `bridge.env`, submit passes
+`--bundle-from-originals` and the web server joins the scans on each download instead. It is off by
+default.
+
+- **Submit** still reads every scan and checks its size and SHA-256. Then it writes a recipe,
+  `<project>/bundle-scans/<fan-out>/<id>_pages.json`: the originals in order, their sizes, and the
+  size and MD5 of the whole. While `create_work` runs, an empty `<id>_pages` and its `.md5` file
+  stand in the download tree, because stock `create_work` takes an input's size and MD5 from the
+  `.md5` file when `config.xml` has `<cache_md5_info>1`. Submit removes both afterwards.
+- **It applies to a whole bundle or not at all.** Every page must be read in place
+  ([batch-scheduler.md](../server/batch-scheduler.md#reading-the-original-scans-in-place-2653)), from a
+  file that everybody may read, since Apache's user opens it. If one is not, or `cache_md5_info` is
+  off, submit writes the full file as before.
+- **Download.** `apache-project.conf.template` sends a request for an `<id>_pages` that has a recipe to
+  `usnm-boinc bundle-pages serve`. The URL, size, MD5 and bytes are the same as before, and a resumed
+  download (`Range`) works, so no client or worker changes. Every scan is opened and its size checked
+  before the first byte goes out. A scan that is missing, or a store that does not answer, gives 503,
+  and the BOINC client tries again later. The reason is in Apache's error log on the server only.
+- **The originals must stay until the job is over.** With a download copy they were needed only up to
+  submit. Do not remove or change an original while a job with a recipe is open. A batch moved to
+  another pool must leave a link under its old name.
+
+To turn it on:
+
+1. Run a server image that has `bundle-pages`, with the new `usnm-boinc-server.service`.
+2. In `server.env` set `KEPT_SCANS_MOUNTS` to `-v PATH:PATH:ro` for each directory of `kept-scans`, and
+   restart the server. The paths in the container must be the ones on the host.
+3. Set `USNM_BUNDLE_FROM_ORIGINALS=1` in `bridge.env`. The next submit uses it. Download one new bundle
+   through the public address, whole and resumed, and compare its MD5 with the recipe's.
+
+To go back, remove the setting. Recipes already made keep working. Before a return to an image without
+`bundle-pages`, run `usnm-boinc bundle-pages restore --project /project/usnmocr` in the server
+container: it writes the full file of every recipe that has none, checked against its MD5. An older
+image would answer 404 for them.
+
 ## The controller
 
 Two optional fields in the controller config:

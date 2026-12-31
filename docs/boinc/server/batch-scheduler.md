@@ -497,7 +497,7 @@ With `scan_stage` every queued page is first copied into the staging tree. That 
 
 **Why the scan is still there.** Nothing deletes a cached scan: the fetcher's cap stops new downloads and evicts nothing ([crates/usnm-ocr-worker/README.md](../../../crates/usnm-ocr-worker/README.md)). Moving a batch to another pool has to leave a link under the old name that leads to a complete copy, as it must for shared jobs today. A cached file can be replaced under its name in one case: the fetcher finds that its size is not the listed one and fetches it again. A job made from the old bytes is then refused by the size and SHA-256 check and stays reserved; no page is lost and nothing wrong is sent. Pages of Penn State batches (`psu_`), whose files can change under the same name, are always staged. If eviction from `buffer/` ever comes back, remove `scan_in_place` first.
 
-After submit the download file is a file of its own, and the original is needed only where a job without a `page` needs it today: a host retry, the controller's retry and the spot-check replays, which read the kept store. A page that goes back to the queue is claimed and pushed again from the start.
+With `USNM_BUNDLE_FROM_ORIGINALS=1` a bundle has no download file, and its originals must stay until its jobs are over ([ocr-bundles.md](../apps/ocr-bundles.md#bundles-from-the-originals)). Otherwise, after submit the download file is a file of its own, and the original is needed only where a job without a `page` needs it today: a host retry, the controller's retry and the spot-check replays, which read the kept store. A page that goes back to the queue is claimed and pushed again from the start.
 
 To turn it on, in this order:
 

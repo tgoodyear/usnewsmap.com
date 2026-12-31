@@ -2,6 +2,7 @@
 //! states as a single page. Every member goes to `submitting` together, with the bundle's id
 //! on its server record, before stock `create_work` runs; an uncertain submission is reconciled
 //! for the whole bundle (`crate::submit::reconcile`).
+use super::original;
 use crate::{atomic, atomic_download, dir, load, read, save, Lock, Stage};
 use anyhow::{ensure, Context};
 use std::collections::BTreeMap;
@@ -355,6 +356,28 @@ pub async fn submit_units(
         units,
         app_version,
         parallel,
+        false,
+        Lock::take_for_submit,
+    )
+    .await
+}
+
+/// [`submit_units`], with the bundles' scans left in the kept store where they can be
+/// ([`original`]).
+pub async fn submit_units_from_originals(
+    root: &Path,
+    project: &Path,
+    units: &[Vec<String>],
+    app_version: Option<u32>,
+    parallel: usize,
+) -> anyhow::Result<Units> {
+    submit_units_with(
+        root,
+        project,
+        units,
+        app_version,
+        parallel,
+        true,
         Lock::take_for_submit,
     )
     .await
@@ -368,6 +391,7 @@ pub(crate) async fn submit_units_with(
     units: &[Vec<String>],
     app_version: Option<u32>,
     parallel: usize,
+    from_originals: bool,
     bundles_lock: impl AsyncFn(&Path) -> anyhow::Result<Lock>,
 ) -> anyhow::Result<Units> {
     ensure!(
@@ -456,7 +480,9 @@ pub(crate) async fn submit_units_with(
             let (root, project, stop) = (root.to_path_buf(), project.to_path_buf(), stop.clone());
             let app_version = plan.app_version;
             tasks.spawn(async move {
-                let made = submit_bundle_locked(&root, &project, &group, app_version).await;
+                let made =
+                    submit_bundle_locked(&root, &project, &group, app_version, from_originals)
+                        .await;
                 if made.is_err() {
                     stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -540,18 +566,22 @@ fn named(error: anyhow::Error, at: usize, units: &[Vec<String>]) -> anyhow::Erro
     ))
 }
 
-/// Creates one bundle of reserved pages `ids`, for a caller that holds the root's lock.
+/// Creates one bundle of reserved pages `ids`, for a caller that holds the root's lock. With
+/// `from_originals` its scans are not written to the download tree when the web server can join
+/// them from the originals ([`original`]).
 pub(super) async fn submit_bundle_locked(
     root: &Path,
     project: &Path,
     ids: &[String],
     app_version: u32,
+    from_originals: bool,
 ) -> anyhow::Result<String> {
     let project = project.canonicalize()?;
     let mut records = Vec::with_capacity(ids.len());
     let mut jobs: Vec<Job> = Vec::with_capacity(ids.len());
     let mut scans = Vec::new();
     let mut all_shared = true;
+    let mut originals = Vec::with_capacity(ids.len());
     for id in ids {
         let record = load(root, id)?;
         ensure!(
@@ -573,6 +603,11 @@ pub(super) async fn submit_bundle_locked(
             crate::scan_share::note("submit: read into a bundle".into(), job.scan.bytes);
         }
         all_shared &= scan.shared();
+        originals.extend(scan.public_original().map(|path| original::Scan {
+            path: path.to_owned(),
+            bytes: job.scan.bytes,
+            sha256: job.scan.sha256.clone(),
+        }));
         scans.extend(scan.bytes);
         jobs.push(job);
         records.push(record);
@@ -590,7 +625,10 @@ pub(super) async fn submit_bundle_locked(
         record.bundle = Some(bundle.id.clone());
         save(root, record)?;
     }
+    let from_originals =
+        from_originals && originals.len() == ids.len() && original::reads_md5_files(&project);
     let result = async {
+        let mut stand_in = None;
         for (logical, bytes) in [(PAGES_FILE, &scans), (JOB_FILE, &bundle_json)] {
             let physical = super::physical(&bundle.id, logical);
             let output = Command::new(project.join("bin/dir_hier_path"))
@@ -607,14 +645,24 @@ pub(super) async fn submit_bundle_locked(
             } else {
                 project.join(path)
             };
-            atomic_download(&path, bytes)?;
+            if from_originals && logical == PAGES_FILE {
+                let scans = std::mem::take(&mut originals);
+                stand_in = Some(original::publish(&project, &path, scans, bytes)?);
+                crate::scan_share::note(
+                    "submit: bundle joined from its originals on download".into(),
+                    bytes.len() as u64,
+                );
+            } else {
+                atomic_download(&path, bytes)?;
+            }
         }
         let status = Command::new(project.join("bin/create_work"))
             .current_dir(&project)
             .args(create_work_args(&bundle, app_version))
             .status()
-            .await?;
-        ensure!(status.success(), "create_work failed");
+            .await;
+        drop(stand_in);
+        ensure!(status?.success(), "create_work failed");
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -894,6 +942,80 @@ pub(crate) mod tests {
         assert_eq!(seen[0].0.len(), 2);
         assert_eq!(seen[0].1.len(), 1);
         assert_eq!(seen[0], seen[1]);
+    }
+
+    /// With --bundle-from-originals the bundle's scans stay where they are: create_work sees their
+    /// size and MD5, the download tree keeps no copy, and the web server's answer is the file
+    /// that would have been there. One page that isn't read in place, or a create_work that
+    /// would read the file itself, and the file is written as before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_bundle_of_originals_leaves_no_second_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let full: Vec<u8> = [1, 2].iter().flat_map(|n| scan(*n)).collect();
+        for (cached, readable, copied) in [
+            (true, true, false),
+            (false, true, true),
+            (true, false, true),
+        ] {
+            let (s, ids) = Server::new(&[1, 2]);
+            let base = s.root.parent().unwrap().to_owned();
+            for (id, n) in ids.iter().zip([1, 2]) {
+                let job = load(&s.root, id).unwrap().job;
+                let paths = crate::scan_share::staged_paths(&base.join("kept"), &job).unwrap();
+                atomic(&paths[0], &scan(n)).unwrap();
+                let mode = if readable || n == 1 { 0o644 } else { 0o640 };
+                std::fs::set_permissions(&paths[0], std::fs::Permissions::from_mode(mode)).unwrap();
+                let scans = crate::scan_share::Scans {
+                    staged: None,
+                    kept: vec![base.join("kept")],
+                    share: true,
+                };
+                let d = dir(&s.root, id).unwrap();
+                std::fs::remove_file(d.join("page")).unwrap();
+                assert!(crate::scan_share::refer(&d, &job, &scans).unwrap());
+            }
+            let config = format!("<cache_md5_info>{}</cache_md5_info>", u8::from(cached));
+            std::fs::write(s.project.join("config.xml"), config).unwrap();
+            executable(
+                &s.project.join("bin/create_work"),
+                "#!/bin/sh\nwc -c download/*_pages >seen\ncat download/*_pages.md5 >>seen\n:\n",
+            );
+            let units = [ids.clone()];
+            let done = submit_units_from_originals(&s.root, &s.project, &units, Some(106), 1)
+                .await
+                .unwrap();
+            assert!(done.error.is_none(), "{:?}", done.error);
+            let name = super::super::physical(&done.units[0].bundles[0], PAGES_FILE);
+            let file = s.project.join("download").join(&name);
+            let seen = std::fs::read_to_string(s.project.join("seen")).unwrap();
+            assert_eq!(file.exists(), copied);
+            if copied {
+                assert_eq!(std::fs::read(&file).unwrap(), full);
+                assert!(!s.project.join(original::RECIPES).exists());
+                continue;
+            }
+            let md5: String = <md5::Md5 as md5::Digest>::digest(&full)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert!(seen.starts_with("0 ") && seen.ends_with(&format!("{md5} {}\n", full.len())));
+            assert_eq!(
+                std::fs::read_dir(s.project.join("download"))
+                    .unwrap()
+                    .count(),
+                1,
+                "only the manifest is left"
+            );
+            let mut out = Vec::new();
+            let request = original::Request {
+                method: "GET",
+                path: &format!("/{name}"),
+                range: None,
+            };
+            original::serve(&s.project, &request, &mut out).unwrap();
+            assert!(out.ends_with(&full) && out.starts_with(b"Status: 200 "));
+        }
     }
 
     /// A shared scan with no copy left stops the page before BOINC hears of it.
@@ -1275,7 +1397,7 @@ pub(crate) mod tests {
         }
         let (s, ids) = Server::new(&[1, 2, 3, 4]);
         let units = vec![ids[0..1].to_vec(), ids[1..3].to_vec(), ids[3..4].to_vec()];
-        let done = submit_units_with(&s.root, &s.project, &units, Some(106), 2, refused)
+        let done = submit_units_with(&s.root, &s.project, &units, Some(106), 2, false, refused)
             .await
             .unwrap();
         assert_eq!(done.units[0].alone, vec![ids[0].clone()]);
@@ -1293,7 +1415,7 @@ pub(crate) mod tests {
         // Single pages only: nothing asks for the lock, so its refusal is never met.
         let (s, ids) = Server::new(&[1, 2]);
         let units = vec![ids[0..1].to_vec(), ids[1..2].to_vec()];
-        let done = submit_units_with(&s.root, &s.project, &units, None, 1, refused)
+        let done = submit_units_with(&s.root, &s.project, &units, None, 1, false, refused)
             .await
             .unwrap();
         assert!(done.error.is_none());
@@ -1327,9 +1449,17 @@ pub(crate) mod tests {
         }
         let (s, ids) = Server::new(&[1, 2]);
         let unit = std::slice::from_ref(&ids);
-        let done = submit_units_with(&s.root, &s.project, unit, Some(106), 1, given_up_first)
-            .await
-            .unwrap();
+        let done = submit_units_with(
+            &s.root,
+            &s.project,
+            unit,
+            Some(106),
+            1,
+            false,
+            given_up_first,
+        )
+        .await
+        .unwrap();
         assert!(done.error.is_none() && done.units[0].bundles.is_empty());
         assert!(s.calls().is_empty());
         for id in &ids {

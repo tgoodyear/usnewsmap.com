@@ -222,6 +222,9 @@ pub(crate) struct Input {
     source: Option<File>,
     /// The job folder holds no copy.
     shared: bool,
+    /// `path` is an original in the kept store that every user of the host may read, the web
+    /// server among them.
+    public_original: bool,
 }
 
 /// The scan of the job in `dir`: its own `page` if it has one, else the file `scan.json` names.
@@ -265,6 +268,7 @@ fn open_from(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Input> 
                 path: page,
                 source: None,
                 shared: false,
+                public_original: false,
             })
         }
         Look::Lost(mut reference, why) => {
@@ -300,6 +304,7 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
             path: page,
             source: None,
             shared: false,
+            public_original: false,
         }));
     };
     ensure!(
@@ -315,11 +320,13 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
     let staged = match answer {
         Some(Ok((bytes, source))) => {
             // The bytes of an original are here already: publishing doesn't read the mount again.
+            let public_original = reference.original && world_readable(&source);
             return Ok(Look::Found(Input {
                 bytes,
                 path: reference.path,
                 source: (!reference.original).then_some(source),
                 shared: true,
+                public_original,
             }));
         }
         Some(Err(e)) => e,
@@ -332,6 +339,20 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
             Look::Lost(reference, why)
         }
     })
+}
+
+fn world_readable(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o004 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        false
+    }
 }
 
 fn is_scan(bytes: &[u8], job: &Job) -> bool {
@@ -355,6 +376,11 @@ impl Input {
     /// True when the job folder holds no copy of the scan.
     pub(crate) fn shared(&self) -> bool {
         self.shared
+    }
+
+    /// The original the bytes were read from, when the web server can read it in place too.
+    pub(crate) fn public_original(&self) -> Option<&Path> {
+        self.public_original.then_some(&*self.path)
     }
 
     /// Publishes the scan as the download file `path`: the same bytes, mode and name whichever
