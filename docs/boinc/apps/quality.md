@@ -391,7 +391,7 @@ To stop, `systemctl disable --now usnm-qwen-sibling-priority.timer`. Raised resu
 - `local-unit`: a unit from local files (`--page`, `--alto`, `--texts`, `--places`, `--function-words`, `--dir`, `--engine-image`, `--crop-seed` 522, `--k-crops` 12) for `usnm-boinc work --dir <dir>`.
 - `check`: `--init_script` (`--files <result.json> <confusions.json> <diag.txt>`, optional `--keep <dir>`).
 - `compare`: `--compare_script` (`--files <r1...> --files2 <r2...>`, optional `--log <pairs.jsonl>`).
-- `collect`: joins canonical `usnm_quality` (`--root`, `--spool`), `usnm_qwen` (`--qwen-root`, `--qwen-spool`, `--qwen-crop-states`, `--qwen-pages`) and optional `usnm_surya` crop results (`--surya-root`, `--surya-spool`; reader `surya`, #968) for `--campaign`. With a Qwen reading it recomputes the crop-level hat (`legibility.basis` `crop-hat+qwen`). Writes `pages.parquet`, `crops.parquet`, `summary.md` to `--out-dir` or `--curated-url` under `audit/quality/<campaign>/`. With `--out-dir` and a Qwen root it also writes `qwen-coverage.json` ([The Qwen coverage record](#the-qwen-coverage-record-2407)). A bundle's page sizes come from its `dims.json` when it has one, so its `page.jpg` can be pruned after collection ([Unit copies](#unit-copies-1743)).
+- `collect`: joins canonical `usnm_quality` (`--root`, `--spool`), `usnm_qwen` (`--qwen-root`, `--qwen-spool`, `--qwen-crop-states`, `--qwen-pages`) and optional `usnm_surya` crop results (`--surya-root`, `--surya-spool`; reader `surya`, #968) for `--campaign`. With a Qwen reading it recomputes the crop-level hat (`legibility.basis` `crop-hat+qwen`). Writes `pages.parquet`, `crops.parquet`, `summary.md` to `--out-dir`, to `--curated-url` under `audit/quality/<campaign>/`, or to both (the upload first). With `--out-dir` and a Qwen root it also writes `qwen-coverage.json` ([The Qwen coverage record](#the-qwen-coverage-record-2407)). A bundle's page sizes come from its `dims.json` when it has one, so its `page.jpg` can be pruned after collection ([Unit copies](#unit-copies-1743)).
   - `--qwen-crop-states`: only vouched crops join; others keep rows without the reading, with `vlm_crop_state` `strict-v1`, `agree`, `looped`, `no_text` or `unjudged`. Records are part of the row-cache keys.
   - **Word boxes in `crops.parquet`:** the vision-language and Surya readings have no positions of their own, so each of their rows gets LoC's word boxes where the words match (`usnm_alto::align`). `word_boxes` is JSON, `[[word, x0, y0, x1, y1], …]`: the word's place in `text`, counted from 0 between white space, and its box in the same pixels as the crop's. `box_share` is the share of words matched (under 0.4 no word gets a box), `box_reader` the software whose boxes they are, and `box_source` is always `aligned`: they are borrowed, so never score the reader's own word placement on them. The columns are null in other readers' rows, where LoC's ALTO has no box for each word, and in older exports.
   - `--qwen-pages` (#1435, `/project/usnmocr/qwen/pages`): a bundle with no canonical result joins each page `page-ledger` calls `accepted` (`vlm_crop_state` `page-strict-v1`), using the first agreeing record by file name and the side whose result name sorts first, which must have finished and name its device (the two names must differ). The bundle's other pages keep rows without a reading. A canonical result, once present, wins. Only bundles' cache keys change.
@@ -512,7 +512,7 @@ A quality campaign lives under `$SHARE_DIR/quality/<QUALITY_CAMPAIGN>` and a Qwe
    boinc/scripts/start-boinc-bridge.sh --env prod --step qwen-summary --var QWEN_CAMPAIGN=v1-probe
    ```
 
-6. **Collect (`BRIDGE_STEP=quality-collect`).** Joins assimilated `usnm_quality` (`QUALITY_SPOOL`), optional `usnm_qwen` (`QWEN_CAMPAIGN`, `QWEN_SPOOL`) and optional `usnm_surya` crop (`SURYA_CAMPAIGN`, `SURYA_SPOOL`, #968) results into `<campaign>/out/{pages.parquet,crops.parquet,summary.md}`, with `qwen-coverage.json` beside them when the campaign has a Qwen root, or uploads the three to `QUALITY_CURATED_URL` under `audit/quality/<QUALITY_CAMPAIGN>/`:
+6. **Collect (`BRIDGE_STEP=quality-collect`).** Joins assimilated `usnm_quality` (`QUALITY_SPOOL`), optional `usnm_qwen` (`QWEN_CAMPAIGN`, `QWEN_SPOOL`) and optional `usnm_surya` crop (`SURYA_CAMPAIGN`, `SURYA_SPOOL`, #968) results into `<campaign>/out/{pages.parquet,crops.parquet,summary.md}`, with `qwen-coverage.json` beside them when the campaign has a Qwen root. With `QUALITY_CURATED_URL` it uploads the three there under `audit/quality/<QUALITY_CAMPAIGN>/` and writes the same files, with the coverage record, to `<campaign>/curated-out/` instead of `out/`:
 
    ```sh
    boinc/scripts/start-boinc-bridge.sh --env prod --step quality-collect \
@@ -677,13 +677,16 @@ Before relying on digest reuse on a new filesystem, test on that mount (its vers
 
 The assimilator writes each `usnm_qwen` result into its batch directory under `results/` and nothing removes it: three files for a unit with a result (`<workunit>__file_readings.json`, `__file_result.json`, `__file_diag.txt`), or one empty `<workunit>_error` or `<workunit>_no_output_files` when BOINC gave the unit up. `boinc/scripts/spool_account.py` reads one batch directory against the campaign roots that stage its units. It reads only, needs only Python and runs on the BOINC host. Since #2008 the batch inventory looks spool files up by job name, so these files don't count toward `USNM_MAX_SPOOL_ENTRIES`.
 
-Name every root whose units ran in the batch, each with the `pages.parquet` its collect last wrote. The count reads the coverage record, `qwen-coverage.json`, beside that table ([The Qwen coverage record](#the-qwen-coverage-record-2407)):
+Name every root whose units ran in the batch, each with the `pages.parquet` its collect last wrote. For a page-mode campaign that is the `ocr_outputs.jsonl` in the held root of its `qwen page-collect`. The count reads the coverage record, `qwen-coverage.json`, beside that table ([The Qwen coverage record](#the-qwen-coverage-record-2407)):
 
 ```
-python3 boinc/scripts/spool_account.py --spool /project/usnmocr/results/8 \
-    --campaign /project/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
-    --campaign ...
+python3 boinc/scripts/spool_account.py --spool <project>/usnmocr/results/8 \
+    --campaign <project>/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
+    --campaign ... \
+    --recorded-path /project=<project>
 ```
+
+`<project>` is the project directory as the host running the count has it. Collect runs in a container that has the same directory at `/project`, and its record holds the paths it saw there. `--recorded-path /project=<project>` says that the two are one directory, for the campaign root and the spool alike. Without it a record from the container names another root and is a blocker. Leave it out where collect ran under the same paths as the count. It can be given more than once, and the longest directory that holds a recorded path is used.
 
 It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`, `partial`, and `partial_without_give_up` with a sample of names), the files of no staged unit (`unstaged`), the entries that are not `usnm_qwen` spool files (`unrecognised`), and for each campaign its staged units, its files, its newest file and its `coverage`: the record read, when that collect listed the spool (`listed_at`), how many of the campaign's files the record covers (`covered`), and the files it does not cover, by reason with a sample of names (`not_listed`, `changed_since`, `unit_not_accounted`).
 
@@ -691,8 +694,8 @@ It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`,
 
 "Collect accounts for a file" is read from the campaign's coverage record (#2407). A file is covered when all of these hold:
 
-- The record is the one of the tables beside it: the SHA-256 of `pages.parquet` and of each other table it names is the record's. A record beside other tables covers nothing.
-- The record's `qwen_root` is the root given, and the unit's spool in the record is the directory counted.
+- The record is the one of the tables beside it: the SHA-256 of `pages.parquet` (or `ocr_outputs.jsonl`) and of each other table it names is the record's. A record beside other tables covers nothing.
+- The record's `qwen_root` is the root given, and the unit's spool in the record is the directory counted, both after `--recorded-path`.
 - The record lists the file with the size and modification time it has now. A file it does not list arrived after the listing (`not_listed`), and one with another size or time changed after it (`changed_since`).
 - The record says the file's unit is accounted for (`unit_not_accounted` otherwise).
 
@@ -701,7 +704,7 @@ A campaign with files in the spool and no record, a record the count can't read,
 An empty `blockers` list does not make a spool ready to archive. Limits that remain:
 
 - The count holds no lock. A collect or a new result between the count and a later step is not seen. The archive step lists the spool again under its own lock.
-- Only a `quality collect` run that publishes to `--out-dir` writes a record. A campaign collected only by `qwen page-collect` or with `--curated-url` has none and stays blocked.
+- `quality collect` writes a record only with `--out-dir`. A run with `--curated-url` alone writes none, and a campaign collected only that way stays blocked.
 - No record exists for a campaign until a collector with the record has published for it.
 - Collect reads a unit's three outputs only when all three are there. A unit with one or two of them and no give-up file is read as having no result (`partial_without_give_up`), and the record never accounts for it.
 
@@ -712,9 +715,10 @@ An empty `blockers` list does not make a spool ready to archive. Limits that rem
 `boinc/scripts/spool_archive.py` moves one batch directory's files into `--archive-dir`, never part of it. It is a dry run unless `--apply` is given, and `--apply` needs `--expect-files` with the file count of the dry run:
 
 ```
-python3 boinc/scripts/spool_archive.py --spool /project/usnmocr/results/8 \
-    --campaign /project/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
-    --campaign ... --feed-campaign <name> [--feed-campaign ...] \
+python3 boinc/scripts/spool_archive.py --spool <project>/usnmocr/results/8 \
+    --campaign <project>/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
+    --campaign ... --recorded-path /project=<project> \
+    --feed-campaign <name> [--feed-campaign ...] \
     --archive-dir <archive>/8 [--expect-files N --apply]
 ```
 
@@ -730,7 +734,7 @@ It runs the count above and is refused while `blockers` is not empty. On top of 
 
 A run stopped half way is resumed with the same arguments. The intent names the files, and a resume is refused while a root of the plan has a `HOLD` file.
 
-What it cannot see, and the operator checks before `--apply`: that the BOINC database holds no unsent or in-progress workunit of the batch, and that every collect that reads the batch directory is stopped. Collect stays stopped until `<archive-dir>/receipt.json` exists, and is then pointed at `<archive-dir>/files`. The feed list given is taken as it is, so the operator also checks that it is the one the feed runs with. A campaign must not go back on the scheduled feed after its spool is archived. A campaign collected only by `qwen page-collect` or with `--curated-url` has no record, so its spool cannot be archived yet.
+What it cannot see, and the operator checks before `--apply`: that the BOINC database holds no unsent or in-progress workunit of the batch, and that every collect that reads the batch directory is stopped. Collect stays stopped until `<archive-dir>/receipt.json` exists, and is then pointed at `<archive-dir>/files`. The feed list given is taken as it is, so the operator also checks that it is the one the feed runs with. A campaign must not go back on the scheduled feed after its spool is archived. A campaign collected only with `--curated-url` has no record, so its spool cannot be archived yet.
 
 ### The Qwen coverage record (#2407)
 
@@ -738,7 +742,7 @@ A `collect` run that publishes to `--out-dir` for a campaign with a Qwen root wr
 
 - `schema` (1), `campaign`, `qwen_root` and `spools` (the directories, resolved).
 - `listed_at` and `listed_at_unix`: when the listing began. The run read every result after that.
-- `tables`: the SHA-256 of `pages.parquet` and of `crops.parquet` as published with the record. The record is written after the tables. A record whose digests are not those of the tables beside it belongs to another publication and covers nothing.
+- `tables`: the SHA-256 of `pages.parquet` and of `crops.parquet` (for `qwen page-collect`, of `ocr_outputs.jsonl` and of `vlm_page_cost.jsonl`) as published with the record. The record is written after the tables. A record whose digests are not those of the tables beside it belongs to another publication and covers nothing.
 - `units`: one entry for each staged unit with a file in its spool, with `workunit`, `spool` (an index into `spools`), `state`, `excluded`, `pages`, `pages_joined`, `accounted` and `files` (each with `name`, `bytes` and `mtime_ns`).
 - `counts`: `staged` (every staged unit, with or without a file), `with_result`, `gave_up`, `partial`, `accounted` and `files`.
 
@@ -754,10 +758,20 @@ A result whose page has no rows yet is listed with `accounted` false. That is th
 
 A reader has to compare each spool file with the record. A file in no unit's `files`, or one whose size or modification time is not the record's, arrived or changed after the listing and is not covered. A file of a unit with `accounted` false is not covered either.
 
+**With `--curated-url`.** The record holds local paths and is read on the host that holds the spool, so it is never uploaded. A run given both `--curated-url` and `--out-dir` uploads the tables first, then writes the same bytes and the record to `--out-dir`. A failed upload leaves no new record. An `--out-dir` that is the upload's own directory in a local store, or is inside it, is refused before anything is read or written, also when it is reached through a symlink. The bridge's `quality-collect` step does this in `<campaign>/curated-out/`.
+
+**`qwen page-collect`** writes the same record into its held root on every run, after its row files. `campaign` is the name of the staging root's directory. A page-mode unit has one page or is a bundle of several. `accounted` is true in three cases:
+
+- Every page of the unit is held from this unit's result: this run wrote each page's `ours.xml`, `blocks.json` and row. When two units hold the same page, it counts only for the one whose text stays held. A bundle with some pages held and others refused has `accounted` false, so its files block the archive.
+- The canonical result did not finish, and this run wrote its cost row for every page of the unit. That needs `--seen`. Such a result can contain readings, those of the regions read before it stopped. This publication holds none of that text. It keeps only the cost rows, and the readings stay in the result's own files.
+- A unit BOINC gave up.
+
+A result that no agreeing pair judged and a refused page are listed with `accounted` false, since a later compare or a corrected staging copy can still make them collectable. A unit of the root that is not page-mode is counted in `staged` and gets no entry, so its files block the archive as `not_listed`.
+
 What the record does not do:
 
-- A `--curated-url` run writes none. The record holds local paths and is read on the host that holds the spool.
-- `qwen page-collect`, the collector of page-mode units, writes none.
+- A `--curated-url` run without `--out-dir` writes none.
+- The digests are those of the row files. The held `ours.xml` and `blocks.json` files are not in the record, so removing or editing them later does not make it invalid.
 - `spool_account.py` reads it for its count ([Counting a Qwen results spool](#counting-a-qwen-results-spool-1864)), and `spool_archive.py` moves only the files it covers ([Archiving a Qwen results spool](#archiving-a-qwen-results-spool-2407)).
 
 The listing adds one read of each Qwen job file and five `stat` calls for each staged unit to every publishing run. Its cost on a large campaign has not been measured.
@@ -1095,7 +1109,7 @@ The server side of the English pilot. The client (`page_mode` jobs) and the stag
 
 **Judging.** `qwen compare --page-rule page-blocks-v1` judges a page-mode unit (a `qwen.json` with `page_mode`) region by region with the crop-consensus v2 states (`agree`, `disagree`, `looped`, `no_text`), and a disagreeing region is not fatal. The empty-return guard comes first (over 10% of a result's regions empty fails the pair), then the pair passes when over half of the regions with text agree, by the same similarity floor and with at least 100 agreed characters. Every other unit keeps `--rule`. The flag needs `--crop-states` and takes the unit from `--job` or `--project`; the bridge's `usnm_qwen_compare` applies it when the project has a `qwen/page-mode-rule` file (empty is enough), so the rule is switched on at the server and never by a flag a unit could carry. The pair's states are written as for v2 (`rule` stays `crop-consensus-v2`, with `validator: page-blocks-v1`), so existing readers of those records are unchanged.
 
-**Assembly.** `usnm-boinc qwen page-collect` starts from LoC's own ALTO for each judged page. A region whose pair agreed takes the canonical result's text (the page is judged from the one agreeing pair with the most agreeing regions, never mixed across pairs, and the provenance names that pair's results) (its lines when the region fits LoC's, else reflowed); any other region keeps LoC's text, with the reason (`empty`, `looped`, `disagree`, `small` or `failed`). The page is written to the held root as `<doc_id>/ours.xml` (ALTO v4 with a `Processing` step for the engine and `PROCESSINGREFS` on each block that carries Xiaomi text) and `<doc_id>/blocks.json` (each region's source, state and reason). The model gives no positions, so in the ALTO each of its words has its line's box and the page declares `granularity=line`. Where LoC's ALTO has a box for each word, `blocks.json` also gives, for each region with Xiaomi text, LoC's boxes for the words that can be matched to LoC's (`word_boxes`, by `usnm_alto::align`). They are marked `aligned`, `box_reader` names the software that made them, and a word with no match has no box. They must not be used to judge how well the model places words. A page is marked accepted when its agreeing share by characters reaches `--acceptance`; unset, none is. The three rows' files, `ocr_outputs.jsonl` (reader `ours-xiaomi`, engine tag `xiaomi-ocr-0/<llama> profile=... image=... models=... route=boinc-page@r1 contract=0`), `vlm_page_cost.jsonl` and `summary.json`, are rewritten identically for the same inputs.
+**Assembly.** `usnm-boinc qwen page-collect` starts from LoC's own ALTO for each judged page. A region whose pair agreed takes the canonical result's text (the page is judged from the one agreeing pair with the most agreeing regions, never mixed across pairs, and the provenance names that pair's results) (its lines when the region fits LoC's, else reflowed); any other region keeps LoC's text, with the reason (`empty`, `looped`, `disagree`, `small` or `failed`). The page is written to the held root as `<doc_id>/ours.xml` (ALTO v4 with a `Processing` step for the engine and `PROCESSINGREFS` on each block that carries Xiaomi text) and `<doc_id>/blocks.json` (each region's source, state and reason). The model gives no positions, so in the ALTO each of its words has its line's box and the page declares `granularity=line`. Where LoC's ALTO has a box for each word, `blocks.json` also gives, for each region with Xiaomi text, LoC's boxes for the words that can be matched to LoC's (`word_boxes`, by `usnm_alto::align`). They are marked `aligned`, `box_reader` names the software that made them, and a word with no match has no box. They must not be used to judge how well the model places words. A page is marked accepted when its agreeing share by characters reaches `--acceptance`; unset, none is. The three rows' files, `ocr_outputs.jsonl` (reader `ours-xiaomi`, engine tag `xiaomi-ocr-0/<llama> profile=... image=... models=... route=boinc-page@r1 contract=0`), `vlm_page_cost.jsonl` and `summary.json`, are rewritten identically for the same inputs. `qwen-coverage.json`, written last, says which spool files they account for ([The Qwen coverage record](#the-qwen-coverage-record-2407)).
 
 **Cost.** `quality.vlm_page_cost` (`scripts/onprem/quality/vlm_page_cost.sql`, append-only) has a row for each checked result that read a page (`--seen`, whose directory names are BOINC's result names), a second replica or an invalid one too. Rows are made only once the unit is settled, with a canonical result or given up by BOINC (`_error`, `_no_output_files`: invalid, and settled for the pilot), so `validated` and `canonical` are final when the append-only table first sees them; without `--seen` there is no result identity and no cost row. Each row has its plan class, GPU, `load_ms`, `engine_ms`, the page's share of the unit's completion tokens, and `gpu_seconds = (load_ms + engine_ms) * share / 1000`. A reading discarded as over its region's budget still cost GPU time: the worker counts that generation's tokens in its own split (`gpu_ms_by_page` in the result's diagnostics), and for a result that lists a refused region the share is taken from that split, so the discarded generation's time stays on its own page. `tokens` counts the page's kept readings only. `load.py xiaomi --dir HELD` loads both files (`ours-xiaomi` is a `quality.readers` row of kind `ours`).
 

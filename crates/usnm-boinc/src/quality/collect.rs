@@ -103,8 +103,9 @@ pub struct Options {
     /// texts join `crops.parquet` as the reader `surya`.
     pub surya_root: Option<PathBuf>,
     pub surya_spool: Option<PathBuf>,
-    /// A local directory instead of the curated store.
+    /// A local directory for the tables, with the Qwen coverage record beside them (#2407).
     pub out_dir: Option<PathBuf>,
+    /// The curated store. With `out_dir` too, the local copy is written after the upload.
     pub curated_url: Option<String>,
     /// Content-addressed row parts; unchanged units avoid repeating page-hat computation.
     pub cache: Option<PathBuf>,
@@ -2198,8 +2199,8 @@ pub fn files(
 
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
     anyhow::ensure!(
-        opts.warm_only || opts.out_dir.is_some() != opts.curated_url.is_some(),
-        "one of --out-dir and --curated-url"
+        opts.warm_only || opts.out_dir.is_some() || opts.curated_url.is_some(),
+        "--out-dir, --curated-url or both"
     );
     anyhow::ensure!(
         !opts.warm_only || (opts.out_dir.is_none() && opts.curated_url.is_none()),
@@ -2210,6 +2211,7 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
         "invalid campaign name {:?}",
         opts.campaign
     );
+    ensure_apart(opts)?;
     let (mut c, progress) = collect_units(opts)?;
     let coverage = c.qwen_coverage.take();
     // One JSON line the driver and the operator read: where the time went, and whether a unit
@@ -2237,13 +2239,87 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
         None
     };
     let out = files(&opts.campaign, opts.selection.as_deref(), crop_res, &c)?;
+    publish(opts, out, coverage).await?;
+    Ok(c.summary)
+}
+
+/// Refuses an `--out-dir` that is where a local `--curated-url` puts the tables, or is inside it:
+/// the upload would change the local copy file by file, and the coverage record would land in the
+/// curated store.
+fn ensure_apart(opts: &Options) -> anyhow::Result<()> {
+    let (Some(url), Some(dir)) = (&opts.curated_url, &opts.out_dir) else {
+        return Ok(());
+    };
+    // As `usnm_store::open` tells a remote store from a local directory.
+    if ["r2://", "https://", "http://"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+    {
+        return Ok(());
+    }
+    let uploads = Path::new(url).join("audit/quality").join(&opts.campaign);
+    anyhow::ensure!(
+        !resolve(dir)?.starts_with(resolve(&uploads)?),
+        "--out-dir {} is in the directory --curated-url uploads to",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// `path` with its symlinks followed, whether or not its last directories exist yet. A symlink to
+/// something missing is refused: what it names could be made later.
+fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    match std::fs::canonicalize(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&path).is_err(),
+                "{} is a symlink to something that does not exist",
+                path.display()
+            );
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                anyhow::bail!("{} can't be resolved", path.display());
+            };
+            Ok(resolve(parent)?.join(name))
+        }
+        found => Ok(found?),
+    }
+}
+
+/// The published files to `--curated-url`, `--out-dir` or both, with the Qwen coverage record
+/// beside the local copy.
+pub(in crate::quality) async fn publish(
+    opts: &Options,
+    mut out: Vec<(String, Vec<u8>, &'static str)>,
+    coverage: Option<super::qwen_coverage::Listing>,
+) -> anyhow::Result<()> {
+    ensure_apart(opts)?;
+    // Before the local copy, so a coverage record is never beside tables that were not uploaded.
+    // The record itself is not uploaded: it holds this host's paths and is read on this host.
+    if let Some(url) = &opts.curated_url {
+        let store = usnm_store::open(url)?;
+        for (name, bytes, mime) in &mut out {
+            // Copied only when the local copy still needs the bytes, and then one file at a time.
+            let body = if opts.out_dir.is_some() {
+                bytes.clone()
+            } else {
+                std::mem::take(bytes)
+            };
+            store
+                .put(
+                    &format!("audit/quality/{}/{name}", opts.campaign),
+                    body,
+                    mime,
+                )
+                .await?;
+        }
+    }
     if let Some(dir) = &opts.out_dir {
         for (name, bytes, _) in &out {
             atomic(&dir.join(name), bytes)?;
         }
         // The Qwen coverage record, after the tables it describes and with their digests: a
-        // run that stops between the two leaves a record that does not match its tables. It
-        // holds this host's paths and is read on this host, so `--curated-url` uploads none.
+        // run that stops between the two leaves a record that does not match its tables.
         if let Some(listing) = coverage {
             let tables = out
                 .iter()
@@ -2256,19 +2332,7 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
             )?;
         }
     }
-    if let Some(url) = &opts.curated_url {
-        let store = usnm_store::open(url)?;
-        for (name, bytes, mime) in out {
-            store
-                .put(
-                    &format!("audit/quality/{}/{name}", opts.campaign),
-                    bytes,
-                    mime,
-                )
-                .await?;
-        }
-    }
-    Ok(c.summary)
+    Ok(())
 }
 
 #[cfg(test)]
