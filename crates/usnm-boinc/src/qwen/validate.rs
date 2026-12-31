@@ -1354,6 +1354,99 @@ pub(crate) mod tests {
         assert!(compare(&a, &b, 0.7, None, None).is_err());
     }
 
+    /// Rewrites `files` as a result of `plan_class` run on `device`.
+    fn as_backend(files: &[PathBuf], device: &str, plan_class: &str) {
+        let mut readings: Readings =
+            serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+        readings.device = device.into();
+        let rb = serde_json::to_vec(&readings).unwrap();
+        let mut r: ResultManifest =
+            serde_json::from_slice(&std::fs::read(&files[1]).unwrap()).unwrap();
+        r.device = device.into();
+        r.host.plan_class = Some(plan_class.into());
+        r.readings_bytes = rb.len() as u64;
+        r.readings_sha256 = sha256(&rb);
+        std::fs::write(&files[0], rb).unwrap();
+        std::fs::write(&files[1], serde_json::to_vec(&r).unwrap()).unwrap();
+    }
+
+    // The two crops of 25 that the Windows CUDA and Vulkan builds read differently on one RTX
+    // 2060 SUPER (docs/notes/2026-12-31-qwen-cuda-vulkan-validation.md): one dot more in a
+    // leader, and a word the Vulkan build broke at the line's end.
+    const PROGRAM_CUDA: &str = "The commencement exercises will\nbe held at 8 o'clock this evening in\nPauahi Hall. President Hosmer\nhas arranged the following attrac-\ntive program:\nOverture—Festival ....... Hermann\nHawaiian Orchestra.\nInvocation ...................";
+    const PROGRAM_VULKAN: &str = "The commencement exercises will\nbe held at 8 o'clock this evening in\nPauahi Hall. President Hosmer\nhas arranged the following attrac-\ntive program:\nOverture—Festival ....... Hermann\nHawaiian Orchestra.\nInvocation ..................";
+    const MINES_CUDA: &str = "present pay roll of this company shows\nover 1,0.0 men at work and more being\nadded every week.—Douglas International.\nFrom reliable resources it is learned\nthat the ore bodies in the Calumet &\nPittsburg is enlarging as work pro-\ngresses, and that if stoping was started";
+    const MINES_VULKAN: &str = "present pay roll of this company shows\nover 1,0.0 men at work and more being\nadded every week.—Douglas Interna-\ntional.\nFrom reliable resources it is learned\nthat the ore bodies in the Calumet &\nPittsburg is enlarging as work pro-\ngresses, and that if stoping was started";
+
+    /// Homogeneous redundancy is off for `usnm_qwen`, so one unit can go to a CUDA host and a
+    /// Vulkan host. No rule may refuse such a pair for its backends (#2314).
+    #[test]
+    fn a_cuda_and_a_vulkan_result_of_one_unit_validate_in_both_orders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let result = |tag: &str, texts: &[(&str, &str)], device: &str, plan_class: &str| {
+            let files = write_crops(tmp.path(), tag, texts, Some(texts.len() as u32));
+            as_backend(&files, device, plan_class);
+            check(&files, None).unwrap();
+            files
+        };
+        let cuda = result(
+            "cuda",
+            &[("c01", PROGRAM_CUDA), ("c02", MINES_CUDA)],
+            "cuda",
+            "nvidia_cuda_8b",
+        );
+        let vulkan = result(
+            "vulkan",
+            &[("c01", PROGRAM_VULKAN), ("c02", MINES_VULKAN)],
+            "vulkan",
+            "nvidia_vulkan_8b",
+        );
+        // c02 holds c01's text: a wrong reading in an otherwise good result.
+        let wrong = result(
+            "wrong",
+            &[("c01", PROGRAM_VULKAN), ("c02", PROGRAM_VULKAN)],
+            "vulkan",
+            "nvidia_vulkan_8b",
+        );
+        for rule in [Rule::StrictV1, Rule::StrictV2, Rule::CropConsensusV2] {
+            let log = tmp.path().join(format!("{rule:?}.jsonl"));
+            let states = tmp.path().join(format!("{rule:?}-states"));
+            let judge = |a: &[PathBuf], b: &[PathBuf]| {
+                compare_with(
+                    a,
+                    b,
+                    Compare {
+                        min_dice: usnm_ocr_contract::qwen::PROBE_MIN_DICE,
+                        rule,
+                        bundle_verdict: BundleVerdict::Unit,
+                        log: Some(&log),
+                        pages: None,
+                        crop_states: Some(&states),
+                        guard_job: None,
+                    },
+                )
+            };
+            for (a, b) in [(&cuda, &vulkan), (&vulkan, &cuda)] {
+                judge(a, b).unwrap_or_else(|e| panic!("{rule:?}: {e:#}"));
+                // The pair log names both backends and each crop's word-bag Dice. In c02, 94 of
+                // the two readings' 97 words match. Dots aren't words, so c01 scores 1.0.
+                let line = last_line(&log);
+                let (da, db) = (&line["a"]["device"], &line["b"]["device"]);
+                assert!(da != db, "{rule:?}: {da} and {db}");
+                assert_eq!(line["crops"][0]["dice"], 1.0);
+                let dice = line["crops"][1]["dice"].as_f64().unwrap();
+                assert!((dice - 94.0 / 97.0).abs() < 1e-9, "{rule:?}: {dice}");
+            }
+            for (a, b) in [(&cuda, &wrong), (&wrong, &cuda)] {
+                let err = judge(a, b).unwrap_err().to_string();
+                assert!(
+                    err.starts_with("c02: reading agreement 0."),
+                    "{rule:?}: {err}"
+                );
+            }
+        }
+    }
+
     /// Rewrites `files` as a Xiaomi-OCR-0 reading at request version 5 (#1776).
     fn as_xiaomi(files: &[PathBuf]) {
         let mut readings: Readings =

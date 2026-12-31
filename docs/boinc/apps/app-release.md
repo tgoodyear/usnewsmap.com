@@ -401,7 +401,9 @@ Microsoft runtime come from the Windows native CI artifact. The bundle is about 
 approval rule and the closed class above apply here too. A bundle ran twice on Windows with an RTX
 2060 SUPER on 31 December 2026, outside the BOINC client. Each run read 25 of 25 crops, with 3 of
 7,187 characters different from the Windows Vulkan bundle's readings, at a peak of 7,035 MiB of GPU
-memory. No task has gone through a BOINC client on Windows with it yet:
+memory. The project's validator accepts those CUDA and Vulkan readings as a pair
+([note](../../notes/2026-12-31-qwen-cuda-vulkan-validation.md)). No task has gone through a BOINC
+client on Windows with it yet:
 
 ```sh
 python3 boinc/scripts/qwen_vulkan_bundle.py build-windows-cuda \
