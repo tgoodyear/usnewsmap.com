@@ -7325,6 +7325,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 "(#1154) or reconcile it by hand")
         stuck = state.setdefault("dead_letter_failures", {})
         jobs = {record["job"]["id"] for record in failed.values()}
+        # Failed jobs that no step has settled or failed for yet. They stay known here if another
+        # plan's journal of the page turns up before their turn, as the page then isn't tried.
+        passed_over = {entry["own"]["job"]["id"] for entry in conflicts.values() if entry["own"] is not None}
+        waiting = state["dead_letter_deferred"] = sorted(
+            (jobs - set(stuck)) | (passed_over & set(state.get("dead_letter_deferred") or ())))
         # The step takes STEP_IDS job ids at most, or as many as the last tick had split down to
         # when it ran out of tries, so a search that takes several ticks goes on where it was.
         size = split = min(state.get("dead_letter_split") or STEP_IDS, STEP_IDS)
@@ -7345,6 +7350,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             started = time.monotonic()
             try:
                 transport.dead_letter(group)
+                if transport.lock_lost is not None:
+                    raise RuntimeError(f"controller lock lost: {transport.lock_lost}; the tick stops")
             except RuntimeError as error:
                 # Without the lock nothing may be settled or recorded, whatever the step says.
                 if transport.lock_lost is not None or not getattr(error, "step_ended", False):
@@ -7361,6 +7368,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 failed_at = int(now + (time.monotonic() - tick_started))
                 entry = stuck.setdefault(group[0], {"first": failed_at, "tries": 0})
                 entry["tries"] += 1
+                if group[0] in waiting:
+                    waiting.remove(group[0])
                 entry["retry_at"] = failed_at + min(DEAD_LETTER_RETRY_SECS * 2 ** min(entry["tries"] - 1, 10),
                                                     DEAD_LETTER_RETRY_MAX_SECS)
                 log_event({"event": "boinc_batch_dead_letter_failed", "schema_version": 1,
@@ -7370,6 +7379,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 for job in group:
                     letters[job] = int(now)
                     stuck.pop(job, None)
+                    if job in waiting:
+                        waiting.remove(job)
                 if not again:
                     split = min(split * 2, STEP_IDS)  # the search is past this group
             finally:
@@ -8540,7 +8551,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # A job known to have failed stays reported when another plan's journal of its page shows up, though
     # it is no longer tried: the page is then an operator's to reconcile.
     known = {page: entry["own"] for page, entry in conflicts.items() if entry["own"] is not None
-             and entry["own"]["job"]["id"] in state.get("dead_letter_failures", {})}
+             and entry["own"]["job"]["id"] in {*state.get("dead_letter_failures", {}),
+                                               *state.get("dead_letter_deferred", ())}}
     unlettered = sorted((record["job"]["id"], page) for page, record in {**known, **owned}.items()
                         if record["stage"] == "failed" and record["job"]["id"] not in state.get("dead_lettered", {}))
     if unlettered:

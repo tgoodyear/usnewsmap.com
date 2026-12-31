@@ -5267,6 +5267,150 @@ mod queue_feed {
         assert_eq!(send().await.unwrap(), claim::DeadLettered::Already);
     }
 
+    /// While `broken`, a queue refuses sends and a store refuses to overwrite a dead letter's receipt.
+    #[derive(Debug)]
+    struct Unreliable<T> {
+        inner: T,
+        broken: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl usnm_store::queue::Queue for Unreliable<Arc<dyn usnm_store::queue::Queue>> {
+        async fn receive(
+            &self,
+            queue: &str,
+            visibility: Duration,
+        ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
+            self.inner.receive(queue, visibility).await
+        }
+        async fn delete(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
+            self.inner.delete(msg).await
+        }
+        async fn send(&self, queue: &str, text: &str) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.broken.load(Ordering::SeqCst), "send: queue is full");
+            self.inner.send(queue, text).await
+        }
+        async fn approximate_count(&self, queue: &str) -> anyhow::Result<u64> {
+            self.inner.approximate_count(queue).await
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for Unreliable<Arc<dyn ObjectStore>> {
+        async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+            self.inner.get(path).await
+        }
+        async fn put_new(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<bool, usnm_store::StoreError> {
+            self.inner.put_new(path, body, content_type).await
+        }
+        async fn put(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<(), usnm_store::StoreError> {
+            if path.starts_with("claims/dead-letter-sent/") && self.broken.load(Ordering::SeqCst) {
+                return Err(usnm_store::StoreError::Io("receipt not written".into()));
+            }
+            self.inner.put(path, body, content_type).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+            self.inner.list(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_letter_the_queue_refused_is_sent_by_the_next_try() {
+        let f = fed(true).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        publish_claim(&f, &claims).await;
+        let q = f.fx.stores.queue.as_ref();
+        let queue = Unreliable {
+            inner: f.fx.stores.queue.clone(),
+            broken: true.into(),
+        };
+        let send =
+            || claim::dead_letter(f.handoff.as_ref(), &queue, DOC, "failed", Some(&f.message));
+        for _ in 0..2 {
+            let error = send().await.unwrap_err();
+            assert!(error.to_string().contains("queue is full"), "{error}");
+        }
+        assert_eq!(q.approximate_count(BULK).await.unwrap(), 1);
+        queue.broken.store(false, Ordering::SeqCst);
+        assert_eq!(send().await.unwrap(), claim::DeadLettered::Done);
+        let letters = q.peek(usnm_store::queue::DEADLETTER, 32).await.unwrap();
+        assert_eq!(letters.len(), 1);
+        assert_eq!(q.approximate_count(BULK).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dead_letter_that_may_have_gone_is_not_sent_again() {
+        let f = fed(true).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        publish_claim(&f, &claims).await;
+        let q = f.fx.stores.queue.as_ref();
+        let store = Unreliable {
+            inner: f.handoff.clone(),
+            broken: true.into(),
+        };
+        let queue = DeleteFails {
+            inner: f.fx.stores.queue.clone(),
+            failures: 1.into(),
+        };
+        let send = || claim::dead_letter(&store, &queue, DOC, "failed", Some(&f.message));
+        // The letter went. Neither that nor the end of its message was recorded.
+        let error = send().await.unwrap_err().to_string();
+        assert!(error.contains("connection reset"), "{error}");
+        assert!(error.contains("receipt not written"), "{error}");
+        store.broken.store(false, Ordering::SeqCst);
+        for _ in 0..2 {
+            let error = send().await.unwrap_err();
+            assert!(error.to_string().contains("may have been sent"), "{error}");
+        }
+        let letters = q.peek(usnm_store::queue::DEADLETTER, 32).await.unwrap();
+        assert_eq!(letters.len(), 1);
+        assert_eq!(q.approximate_count(BULK).await.unwrap(), 1);
+        // An operator finds the letter and says so. The next try only deletes the message.
+        let receipts = f.handoff.list("claims/dead-letter-sent").await.unwrap();
+        let [path] = &receipts[..] else {
+            panic!("{receipts:?}");
+        };
+        let receipt = String::from_utf8(f.handoff.get(path).await.unwrap().unwrap()).unwrap();
+        let settled = receipt.replace(r#""state": "sending""#, r#""state": "sent""#);
+        assert_ne!(settled, receipt);
+        f.handoff
+            .put(path, settled.into_bytes(), "application/json")
+            .await
+            .unwrap();
+        assert_eq!(send().await.unwrap(), claim::DeadLettered::Done);
+        let letters = q.peek(usnm_store::queue::DEADLETTER, 32).await.unwrap();
+        assert_eq!(letters.len(), 1);
+        assert_eq!(q.approximate_count(BULK).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dead_letter_whose_message_is_gone_needs_no_receipt() {
+        let f = fed(true).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        publish_claim(&f, &claims).await;
+        let store = Unreliable {
+            inner: f.handoff.clone(),
+            broken: true.into(),
+        };
+        let q = f.fx.stores.queue.as_ref();
+        let send = || claim::dead_letter(&store, q, DOC, "failed", Some(&f.message));
+        assert_eq!(send().await.unwrap(), claim::DeadLettered::Done);
+        assert_eq!(send().await.unwrap(), claim::DeadLettered::Already);
+        let letters = q.peek(usnm_store::queue::DEADLETTER, 32).await.unwrap();
+        assert_eq!(letters.len(), 1);
+    }
+
     #[tokio::test]
     async fn a_claimed_page_whose_jp2_loc_holds_cut_short_is_dead_lettered_by_doc_id() {
         // #1457: never exported, so there is no job to name; the dead letter says why.

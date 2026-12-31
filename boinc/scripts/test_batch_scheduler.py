@@ -4430,6 +4430,45 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(event["dead_letters_failed"], 1)
         self.assertIn("ownership_conflict", [a["code"] for a in event["alerts"]])
 
+    def test_a_failed_job_that_had_no_try_yet_stays_reported_when_another_plan_has_a_journal_of_its_page(self):
+        bad, good = self.two_failed_pages()
+        self.fail_dead_letters({bad})
+        with patch.object(batch, "DEAD_LETTER_FAILED_STEPS", 1), contextlib.redirect_stderr(io.StringIO()):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+            self.assertEqual((self.state["dead_letter_failures"], self.state["dead_letter_deferred"]),
+                             ({}, sorted([bad, good])))
+            row, = [row for row in self.fake.rows if row["job"]["id"] == good]
+            other = copy.deepcopy(row)
+            other.update(plan="plan-b", stage="submitted")
+            other["job"]["id"] = "b" * 64
+            self.fake.rows.append(other)
+            for later in (60, 120):  # the other job's own step does not forget it
+                event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW + later, dead_letter_failed=True)
+                self.assertEqual(event["dead_letters_failed"], 2)
+                self.assertEqual(self.state["dead_letter_deferred"], [good])
+            # The page is this plan's alone again, so the job is tried and is no longer kept.
+            self.fake.rows.remove(other)
+            event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW + 180, dead_letter_failed=True)
+        self.assertIn(good, self.state["dead_lettered"])
+        self.assertEqual((event["dead_letters_failed"], self.state["dead_letter_deferred"]), (1, []))
+
+    def test_a_dead_letter_that_went_while_the_lock_was_lost_is_not_recorded(self):
+        failed = self.two_failed_pages()
+        self.fail_dead_letters(set())
+        step = self.fake.dead_letter
+
+        def dead_letter(doc_ids):
+            step(doc_ids)
+            self.fake.lock_lost = "the controller lock was taken or expired"
+
+        self.fake.dead_letter = dead_letter
+        before = len(self.fake.actions)
+        with self.assertRaisesRegex(RuntimeError, "controller lock lost: the controller lock was taken"):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        self.assertEqual(self.letters(before), [failed])
+        self.assertFalse(self.state.get("dead_lettered"))
+        self.assertFalse(self.state.get("dead_letter_failures"))
+
     def test_a_dead_letter_failure_that_says_nothing_of_its_jobs_still_stops_the_tick(self):
         # The step lock stayed held, the evidence was not kept, or the outcome isn't known (the
         # controller's lock lost, ssh gone, a timeout).
