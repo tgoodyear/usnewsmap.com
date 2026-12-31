@@ -8,7 +8,7 @@
     "bridge": "crusnmprodffapzy.azurecr.io/usnm-boinc-bridge@sha256:26c0a52b47ebe1fc1e882b7d267c19949666ae9548bd2aaa80973c6df566026d",
     "server": "crusnmprodffapzy.azurecr.io/usnm-boinc-server@sha256:e00bef5e7d74e4ca024099288cc7f06d94490714bf8d44d93b44bd5f526395a6",
     "web": "crusnmprodffapzy.azurecr.io/usnm-boinc-bridge@sha256:26c0a52b47ebe1fc1e882b7d267c19949666ae9548bd2aaa80973c6df566026d",
-    "worker": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:6fd0b83bccc4d0c025d5500f120c72cb4ddea8e262894aefab81d841e42dd92e"
+    "worker": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:a5a396d1bd6abc65176328436d3a4da010d99c79590c54f40c1c4680c7f9234b"
   },
   "keyVaultHomeAccess": true,
   "location": "westus2",
