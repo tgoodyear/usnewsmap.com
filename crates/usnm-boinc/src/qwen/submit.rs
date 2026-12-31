@@ -46,6 +46,13 @@ pub enum Target {
     /// `_x08` host that does not read it, nor a region read an `_x08p` one.
     #[value(name = "native-xiaomi-page")]
     NativeXiaomiPage,
+    /// The native Xiaomi-OCR-0 worker on the CPU (#1776): the same crop jobs and model
+    /// files as [`Self::NativeXiaomi`], with templates that leave its limits to `submit`, sent to `mt_x08` alone as batch 110. A CPU and a
+    /// GPU host never read copies of one unit, and the results are kept by batch, so CPU
+    /// readings stay apart from GPU ones. A workunit is named by its job, so one job goes out
+    /// as one of the two targets: `create_work` refuses the name a second time.
+    #[value(name = "native-xiaomi-cpu")]
+    NativeXiaomiCpu,
 }
 
 /// `workunit.batch` of capped full-resolution 8B units (#2168): the 8B classes take it, all
@@ -53,10 +60,14 @@ pub enum Target {
 pub const FULL_RES_8B_BATCH: i32 = 9;
 /// The partial-offload 8B class for 6 GB cards: half-resolution (batch 8) work only.
 pub const SIX_GB_8B_PLAN: &str = "nvidia_vulkan_6gb_8b";
-/// `workunit.batch` of Xiaomi-OCR-0 units: only the `_x08` plan classes take it.
+/// `workunit.batch` of Xiaomi-OCR-0 units for GPUs: only the four `_x08` GPU classes take it.
 pub const XIAOMI_BATCH: i32 = 108;
 /// `workunit.batch` of Xiaomi-OCR-0 page-mode units: only the `_x08p` plan classes take it.
 pub const XIAOMI_PAGE_BATCH: i32 = 109;
+/// `workunit.batch` of Xiaomi-OCR-0 units for CPUs: only [`XIAOMI_CPU_PLAN`] takes it.
+pub const XIAOMI_CPU_BATCH: i32 = 110;
+/// The native CPU class for Xiaomi-OCR-0 units.
+pub const XIAOMI_CPU_PLAN: &str = "mt_x08";
 
 impl Target {
     /// The target's benchmark input template (the target's `wu_template` plus the
@@ -81,6 +92,10 @@ impl Target {
                 "templates/usnm_qwen_x08_benchmark_in",
                 include_bytes!("../../../../boinc/apps/usnm_qwen_x08_benchmark_in"),
             ),
+            Self::NativeXiaomiCpu => (
+                "templates/usnm_qwen_x08_cpu_benchmark_in",
+                include_bytes!("../../../../boinc/apps/usnm_qwen_x08_cpu_benchmark_in"),
+            ),
         }
     }
 
@@ -90,11 +105,14 @@ impl Target {
             Self::Native8b | Self::Native8bFull => "templates/usnm_qwen_8b_in",
             Self::Native2b => "templates/usnm_qwen_2b_in",
             Self::NativeXiaomi | Self::NativeXiaomiPage => "templates/usnm_qwen_x08_in",
+            // `create_work` reads the template after its options, so a limit named in both is
+            // the template's. This one names none: a CPU unit's limits are `Target::limits`.
+            Self::NativeXiaomiCpu => "templates/usnm_qwen_x08_cpu_in",
         }
     }
 
     /// Whether `job` may be sent as this target's units: a Xiaomi-OCR-0 job
-    /// only as [`Self::NativeXiaomi`], which takes nothing else, and a job
+    /// only as one of the Xiaomi targets, which take nothing else, and a job
     /// pinned to a Qwen model only by a target that carries that model.
     pub fn check_job(self, job: &Job) -> anyhow::Result<()> {
         use usnm_ocr_contract::qwen::is_xiaomi_model;
@@ -102,7 +120,9 @@ impl Target {
         let ok = match self {
             // The two batches isolate two job formats: a page-mode job only as the page
             // target (`_x08p` clients), and a crop job never as it.
-            Self::NativeXiaomi => pin == Some(super::XIAOMI_MODEL) && job.page_mode.is_none(),
+            Self::NativeXiaomi | Self::NativeXiaomiCpu => {
+                pin == Some(super::XIAOMI_MODEL) && job.page_mode.is_none()
+            }
             Self::NativeXiaomiPage => pin == Some(super::XIAOMI_MODEL) && job.page_mode.is_some(),
             _ if pin.is_some_and(is_xiaomi_model) => false,
             // The container worker encodes request version 1 only and refuses any other
@@ -143,7 +163,7 @@ impl Target {
         match self {
             Self::Container | Self::Native2b => Some("qwen3-vl-2b-q8"),
             Self::Container8b | Self::Native8b | Self::Native8bFull => Some("qwen3-vl-8b-q4km"),
-            Self::NativeXiaomi | Self::NativeXiaomiPage => None,
+            Self::NativeXiaomi | Self::NativeXiaomiPage | Self::NativeXiaomiCpu => None,
         }
     }
 
@@ -157,8 +177,10 @@ impl Target {
     ///   `intel_vulkan_8b`, `nvidia_vulkan_8b`, `amd_vulkan_8b`)
     /// - `9` ([`FULL_RES_8B_BATCH`], `Native8bFull`): the same 8B classes but
     ///   `nvidia_vulkan_6gb_8b`, which keeps `max_batch` 8
-    /// - `108` ([`XIAOMI_BATCH`], `NativeXiaomi`): the Xiaomi-OCR-0 classes (`mt_x08`,
-    ///   `apple_gpu_x08`, `nvidia_vulkan_x08`, `intel_vulkan_x08`, `amd_vulkan_x08`)
+    /// - `108` ([`XIAOMI_BATCH`], `NativeXiaomi`): the Xiaomi-OCR-0 GPU classes
+    ///   (`apple_gpu_x08`, `nvidia_vulkan_x08`, `intel_vulkan_x08`, `amd_vulkan_x08`)
+    /// - `109` ([`XIAOMI_PAGE_BATCH`], `NativeXiaomiPage`): the `_x08p` classes
+    /// - `110` ([`XIAOMI_CPU_BATCH`], `NativeXiaomiCpu`): [`XIAOMI_CPU_PLAN`]
     pub fn batch(self) -> i32 {
         match self {
             Self::Container => 12,
@@ -168,6 +190,7 @@ impl Target {
             Self::Native8bFull => FULL_RES_8B_BATCH,
             Self::NativeXiaomi => XIAOMI_BATCH,
             Self::NativeXiaomiPage => XIAOMI_PAGE_BATCH,
+            Self::NativeXiaomiCpu => XIAOMI_CPU_BATCH,
         }
     }
 
@@ -177,7 +200,7 @@ impl Target {
     /// already cached or sent (#1867).
     pub fn priority(self) -> Option<&'static str> {
         match self {
-            Self::NativeXiaomi | Self::NativeXiaomiPage => Some("-1"),
+            Self::NativeXiaomi | Self::NativeXiaomiPage | Self::NativeXiaomiCpu => Some("-1"),
             _ => None,
         }
     }
@@ -191,6 +214,7 @@ impl Target {
             Self::Native8bFull => "9",
             Self::NativeXiaomi => "108",
             Self::NativeXiaomiPage => "109",
+            Self::NativeXiaomiCpu => "110",
         }
     }
 
@@ -209,7 +233,12 @@ impl Target {
                 !plan_class.starts_with("docker")
                     && (plan_class == "mt" || plan_class.ends_with("_2b"))
             }
-            Self::NativeXiaomi => !plan_class.starts_with("docker") && plan_class.ends_with("_x08"),
+            Self::NativeXiaomi => {
+                !plan_class.starts_with("docker")
+                    && plan_class.ends_with("_x08")
+                    && plan_class != XIAOMI_CPU_PLAN
+            }
+            Self::NativeXiaomiCpu => plan_class == XIAOMI_CPU_PLAN,
             Self::NativeXiaomiPage => {
                 !plan_class.starts_with("docker") && plan_class.ends_with("_x08p")
             }
@@ -227,7 +256,7 @@ impl Target {
                 "Qwen3-VL-2B-Instruct-Q8_0.gguf",
                 "mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf",
             ],
-            Self::NativeXiaomi | Self::NativeXiaomiPage => {
+            Self::NativeXiaomi | Self::NativeXiaomiPage | Self::NativeXiaomiCpu => {
                 &[super::XIAOMI_FILE, super::XIAOMI_MMPROJ]
             }
         }
@@ -244,7 +273,9 @@ impl Target {
             Self::Container8b => ("8b", "container_cold_bytes"),
             Self::Native2b => ("2b", "native_cold_bytes"),
             Self::Native8b | Self::Native8bFull => ("8b", "native_cold_bytes"),
-            Self::NativeXiaomi | Self::NativeXiaomiPage => ("x08", "native_cold_bytes"),
+            Self::NativeXiaomi | Self::NativeXiaomiPage | Self::NativeXiaomiCpu => {
+                ("x08", "native_cold_bytes")
+            }
         };
         policy["models"][model][kind].as_u64().expect("disk bound")
     }
@@ -318,9 +349,49 @@ pub fn fpops(job: &Job) -> (String, String) {
     }
     (format!("{pages}e13"), format!("{pages}e16"))
 }
+
+/// One crop through Xiaomi-OCR-0 on the CPU, in units of 1e11 operations. 32
+/// page-size crops on 4 threads of a 3.3 GHz server core took 30 s each on average (18 s median,
+/// 204 s at most), which is this many operations at the 4e9 a second and thread that BOINC's
+/// benchmark gives such a core.
+const XIAOMI_CPU_CROP_E11: usize = 4;
+
+/// What the scheduler is told of a unit's size and time.
+struct Limits {
+    fpops_est: String,
+    fpops_bound: String,
+    memory_bound: &'static str,
+    delay_bound: &'static str,
+}
+
+impl Target {
+    fn limits(self, job: &Job) -> Limits {
+        let (fpops_est, fpops_bound) = fpops(job);
+        match self {
+            // A CPU unit's time follows its crops, and a page's crops vary; the bound stays a
+            // page's. A home computer that is on for part of the day gets a week.
+            Self::NativeXiaomiCpu => Limits {
+                fpops_est: format!("{}e11", XIAOMI_CPU_CROP_E11 * job.crops.len().max(1)),
+                fpops_bound,
+                memory_bound: XIAOMI_CPU_MEMORY_BOUND,
+                delay_bound: "604800",
+            },
+            _ => Limits {
+                fpops_est,
+                fpops_bound,
+                memory_bound: MEMORY_BOUND,
+                delay_bound: "259200",
+            },
+        }
+    }
+}
+
 /// 6 GiB: the 8B model at Q4 needs about 7 GB of GPU memory and 4 GiB of
 /// RAM; the 2B model at Q8 about 3 GiB of RAM (`boinc/apps/qwen/`).
 pub const MEMORY_BOUND: &str = "6442450944";
+/// 3 GiB for a Xiaomi-OCR-0 unit on the CPU: `llama-server` peaked at 2.6 GiB over 612
+/// crops, with its prompt cache off, and the app holds the page beside it.
+pub const XIAOMI_CPU_MEMORY_BOUND: &str = "3221225472";
 
 pub fn create_work_args(job: &Job) -> Vec<String> {
     create_work_args_for_target(job, Target::Container)
@@ -337,7 +408,7 @@ pub fn create_work_args_with_lock(
     weights_lock_text: &str,
 ) -> anyhow::Result<Vec<String>> {
     target.check_job(job)?;
-    let (fpops_est, fpops_bound) = fpops(job);
+    let limits = target.limits(job);
     let mut args: Vec<String> = [
         "--appname",
         APP,
@@ -360,15 +431,15 @@ pub fn create_work_args_with_lock(
         "--max_success_results",
         "3",
         "--rsc_fpops_est",
-        &fpops_est,
+        &limits.fpops_est,
         "--rsc_fpops_bound",
-        &fpops_bound,
+        &limits.fpops_bound,
         "--rsc_memory_bound",
-        MEMORY_BOUND,
+        limits.memory_bound,
         "--rsc_disk_bound",
         &target.disk_bound().to_string(),
         "--delay_bound",
-        "259200",
+        limits.delay_bound,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -992,6 +1063,7 @@ mod tests {
             Target::Native8b,
             Target::Native2b,
             Target::NativeXiaomi,
+            Target::NativeXiaomiCpu,
         ] {
             let (path, bytes) = target.benchmark_template();
             let text = std::str::from_utf8(bytes).unwrap();
@@ -1063,8 +1135,12 @@ mod tests {
         assert!(!Target::Native2b.is_plan_class_compatible("nvidia_cuda_8b"));
         assert!(!Target::Native2b.is_plan_class_compatible("docker_mt"));
 
+        // The CPU class and the GPU classes take different targets, so no unit is read by both.
+        assert!(Target::NativeXiaomiCpu.is_plan_class_compatible("mt_x08"));
+        assert!(!Target::NativeXiaomi.is_plan_class_compatible("mt_x08"));
+        assert!(!Target::Native2b.is_plan_class_compatible("mt_x08"));
+        assert!(!Target::NativeXiaomiCpu.is_plan_class_compatible("mt"));
         for plan in [
-            "mt_x08",
             "apple_gpu_x08",
             "nvidia_vulkan_x08",
             "intel_vulkan_x08",
@@ -1079,6 +1155,7 @@ mod tests {
                 Target::Container8b,
                 Target::Native8b,
                 Target::Native2b,
+                Target::NativeXiaomiCpu,
             ] {
                 assert!(!other.is_plan_class_compatible(plan), "{other:?} {plan}");
             }
@@ -1124,6 +1201,8 @@ mod tests {
         });
         assert!(Target::NativeXiaomiPage.check_job(&pm).is_ok());
         assert!(Target::NativeXiaomi.check_job(&pm).is_err());
+        assert!(Target::NativeXiaomiCpu.check_job(&x).is_ok());
+        assert!(Target::NativeXiaomiCpu.check_job(&pm).is_err());
 
         // A lock without Xiaomi-OCR-0's lines sends nothing.
         let qwen_only: String = EMBEDDED_WEIGHTS_LOCK
@@ -1172,6 +1251,53 @@ mod tests {
             model_physical_name("xiaomi-ocr-0-q8_0.gguf", model_sha),
             model_physical_name("mmproj-xiaomi-ocr-0-f16.gguf", mmproj_sha),
         ]));
+        // The CPU target differs only in its batch, its template and what the scheduler is told:
+        // time by crop, less memory and a longer deadline.
+        let cpu =
+            create_work_args_with_lock(&x, Target::NativeXiaomiCpu, EMBEDDED_WEIGHTS_LOCK).unwrap();
+        assert_eq!(Target::NativeXiaomiCpu.batch(), XIAOMI_CPU_BATCH);
+        assert_eq!(cpu.len(), args.len());
+        let changed: Vec<(&str, &str)> = (1..cpu.len())
+            .filter(|&i| cpu[i] != args[i])
+            .map(|i| (cpu[i - 1].as_str(), cpu[i].as_str()))
+            .collect();
+        let est = format!("{}e11", XIAOMI_CPU_CROP_E11 * x.crops.len());
+        assert_eq!(
+            changed,
+            [
+                ("--wu_template", "templates/usnm_qwen_x08_cpu_in"),
+                ("--batch", "110"),
+                ("--rsc_fpops_est", est.as_str()),
+                ("--rsc_memory_bound", XIAOMI_CPU_MEMORY_BOUND),
+                ("--delay_bound", "604800"),
+            ]
+        );
+        // `create_work` lets a template's limits replace its options, so the CPU templates are
+        // the GPU ones without them.
+        let read = |name: &str| {
+            let apps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/apps");
+            std::fs::read_to_string(apps.join(name)).unwrap()
+        };
+        let is_limit =
+            |l: &&str| l.trim().starts_with("<rsc_") || l.trim().starts_with("<delay_bound>");
+        for (gpu, cpu) in [
+            ("usnm_qwen_x08_in", "usnm_qwen_x08_cpu_in"),
+            (
+                "usnm_qwen_x08_benchmark_in",
+                "usnm_qwen_x08_cpu_benchmark_in",
+            ),
+        ] {
+            let (gpu, cpu) = (read(gpu), read(cpu));
+            assert_eq!(gpu.lines().filter(is_limit).count(), 5);
+            assert!(cpu.lines().eq(gpu.lines().filter(|l| !is_limit(l))));
+        }
+        for limit in ["fpops_est", "fpops_bound", "memory_bound", "disk_bound"] {
+            assert!(cpu.contains(&format!("--rsc_{limit}")), "{limit}");
+        }
+        assert_eq!(
+            Target::NativeXiaomiCpu.benchmark_template().0,
+            "templates/usnm_qwen_x08_cpu_benchmark_in"
+        );
         // The template's sticky files are the pinned model's.
         // Read, not embedded: the binary never carries this template (install.py copies it).
         let template = std::fs::read_to_string(
@@ -1205,6 +1331,7 @@ mod tests {
         assert!(
             create_work_args_with_lock(&qwen, Target::NativeXiaomi, EMBEDDED_WEIGHTS_LOCK).is_err()
         );
+        assert!(Target::NativeXiaomiCpu.check_job(&qwen).is_err());
         // Qwen pins go only to the targets that carry the pinned model (#968).
         let mut q2 = qwen.clone();
         q2.model = Some("qwen3-vl-2b-q8".into());

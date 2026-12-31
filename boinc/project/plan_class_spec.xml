@@ -303,20 +303,25 @@
         <max_batch>2</max_batch>
         <avg_ncpus>2</avg_ncpus>
     </plan_class>
-    <!-- Xiaomi-OCR-0 (0.8B) classes for usnm_qwen (#1776): batch-108 workunits only, each pinned
-         to the Xiaomi-OCR-0 model at request version 5. The app reads such a unit with that model
-         or not at all, and these classes read nothing else. They mirror the 8B classes' gates at
-         about 2 GB of GPU memory, which admits 4 GB cards. All five are closed until an operator
+    <!-- Xiaomi-OCR-0 (0.8B) classes for usnm_qwen (#1776): batch-108 workunits only on the four
+         GPU classes and batch-110 only on mt_x08, the CPU class, each pinned to the Xiaomi-OCR-0
+         model at request version 5. The app reads such a unit with that model or not at all, and
+         these classes read nothing else. The GPU classes mirror the 8B classes' gates at about 2 GB
+         of GPU memory, which admits 4 GB cards. All five are closed until an operator
          opens one audited workunit, and no version is released for them yet. -->
     <plan_class>
+        <!-- Two to four threads. On 32 page-size crops, going from 4 to 8 threads cut the time by a
+             third and raised the CPU time by a third, so more threads read fewer crops per core. -->
         <name>mt_x08</name>
         <min_wu_id>2</min_wu_id>
         <max_wu_id>1</max_wu_id>
-        <min_core_client_version>80211</min_core_client_version>
-        <min_ncpus>4</min_ncpus>
-        <max_threads>8</max_threads>
-        <min_batch>108</min_batch>
-        <max_batch>108</max_batch>
+        <!-- No GPU work, so none of the GPU classes' client floors applies. 7.16 is the oldest client
+             seen on our active computers. -->
+        <min_core_client_version>71600</min_core_client_version>
+        <min_ncpus>2</min_ncpus>
+        <max_threads>4</max_threads>
+        <min_batch>110</min_batch>
+        <max_batch>110</max_batch>
     </plan_class>
     <plan_class>
         <name>apple_gpu_x08</name>

@@ -1,4 +1,4 @@
-"""native-qwen-cohort.php --plan-class x08: Xiaomi-OCR-0 range admission scoped by root (#1867)."""
+"""native-qwen-cohort.php --plan-class x08 and x08-cpu: Xiaomi-OCR-0 range admission scoped by root (#1867, #1776)."""
 import json
 from pathlib import Path
 import shutil
@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "boinc/scripts/native-qwen-cohort.php"
-CLASSES = ("mt_x08", "apple_gpu_x08", "nvidia_vulkan_x08", "intel_vulkan_x08", "amd_vulkan_x08")
+CLASSES = ("apple_gpu_x08", "nvidia_vulkan_x08", "intel_vulkan_x08", "amd_vulkan_x08")
 
 DB = """<?php
 $GLOBALS['wus'] = json_decode(file_get_contents(__DIR__.'/../../workunits.json'));
@@ -26,9 +26,9 @@ class BoincWorkunit {
    foreach ($GLOBALS['wus'] as $w) if (in_array($w->name, $names, true)) $out[] = $w;
    return $out;
   }
-  preg_match('/id>=(\\d+) AND id<=(\\d+)/', $where, $m);
+  preg_match('/batch=(\\d+) AND id>=(\\d+) AND id<=(\\d+)/', $where, $m);
   foreach ($GLOBALS['wus'] as $w)
-   if ($w->batch == 108 && $w->id >= $m[1] && $w->id <= $m[2]) $out[] = $w;
+   if ($w->batch == $m[1] && $w->id >= $m[2] && $w->id <= $m[3]) $out[] = $w;
   return $out;
  }
 }
@@ -58,15 +58,15 @@ class X08AdmissionTest(unittest.TestCase):
         self.wus.append({"id": wu_id, "name": "usnm_qwen_" + job_id, "batch": batch, "min_quorum": 2,
                          "target_nresults": 2, "rsc_disk_bound": 12884901888})
 
-    def run_helper(self, *args):
+    def run_helper(self, *args, group="x08"):
         (self.project / "workunits.json").write_text(json.dumps(self.wus))
-        return subprocess.run(["php", str(HELPER), "--project", str(self.project), "--plan-class", "x08",
+        return subprocess.run(["php", str(HELPER), "--project", str(self.project), "--plan-class", group,
                                *args], capture_output=True, text=True)
 
-    def windows(self):
+    def windows(self, classes=CLASSES):
         root = ET.fromstring(self.policy.read_bytes())
         return {name: (root.find(f"plan_class[name='{name}']").findtext("min_wu_id"),
-                       root.find(f"plan_class[name='{name}']").findtext("max_wu_id")) for name in CLASSES}
+                       root.find(f"plan_class[name='{name}']").findtext("max_wu_id")) for name in classes}
 
     def test_benchmark_roots_open_together_over_their_own_range(self):
         for n, wu in ((1, 500), (2, 503)):
@@ -93,6 +93,38 @@ class X08AdmissionTest(unittest.TestCase):
         proc = self.run_helper("--stop", "--apply")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(set(self.windows().values()), {("2", "1")})
+
+    def test_the_cpu_class_opens_alone_over_batch_110_roots(self):
+        cpu = ("mt_x08",)
+        self.unit("cpu-pilot-x08", 1, 800, batch=110)
+        self.unit("cpu-pilot-x08", 2, 804, batch=110)
+        self.unit("rulecheck-v1a0-x08", 3, 802)  # GPU work between them is another batch
+        proc = self.run_helper("--root", "cpu-pilot-x08", "--apply", group="x08-cpu")
+        self.assertIn("needs --study", proc.stderr)
+        proc = self.run_helper("--root", "cpu-pilot-x08", "--study", "--apply", group="x08-cpu")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.windows(cpu), {"mt_x08": ("800", "804")})
+        self.assertEqual(set(self.windows().values()), {("2", "1")})
+        # The GPU window opens and closes without touching the CPU's.
+        proc = self.run_helper("--root", "rulecheck-v1a0-x08", "--study", "--apply")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((set(self.windows().values()), self.windows(cpu)["mt_x08"]),
+                         ({("802", "802")}, ("800", "804")))
+        self.assertEqual(self.run_helper("--stop", "--apply").returncode, 0)
+        self.assertEqual(self.windows(cpu), {"mt_x08": ("800", "804")})
+        proc = self.run_helper("--stop", "--apply", group="x08-cpu")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.windows(cpu), {"mt_x08": ("2", "1")})
+
+    def test_neither_group_opens_the_others_units(self):
+        self.unit("cpu-pilot-x08", 1, 800, batch=110)
+        self.unit("gpu-pilot-x08", 2, 801)
+        before = self.policy.read_bytes()
+        for root, group in (("cpu-pilot-x08", "x08"), ("gpu-pilot-x08", "x08-cpu")):
+            proc = self.run_helper("--root", root, "--study", "--apply", group=group)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Xiaomi-OCR-0 unit of the named roots", proc.stderr)
+        self.assertEqual(self.policy.read_bytes(), before)
 
     def test_production_roots_stay_closed_without_the_switch(self):
         self.unit("x08-fre-wf1415", 1, 600)
@@ -143,7 +175,7 @@ class X08AdmissionTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
         proc = subprocess.run(["php", str(HELPER), "--project", str(self.project), "--plan-class", "nvidia_vulkan_8b",
                                "--general", "--root", "bench-968-x08-sv-52"], capture_output=True, text=True)
-        self.assertIn("--root, --production and --study are for --plan-class x08 only", proc.stderr)
+        self.assertIn("--root, --production and --study are for --plan-class x08 and x08-cpu only", proc.stderr)
         self.assertEqual(set(self.windows().values()), {("2", "1")})
 
     def test_the_apply_holds_database_read_locks_and_roots_come_from_the_live_project(self):

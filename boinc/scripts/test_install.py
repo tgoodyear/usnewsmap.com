@@ -255,9 +255,10 @@ class InstallTest(unittest.TestCase):
             ("amd_vulkan_8b", "x86_64-pc-linux-gnu", True, "usnm_qwen_8b_in"),
             ("amd_vulkan_8b", "windows_x86_64", True, "usnm_qwen_8b_in"),
             # Xiaomi-OCR-0 (#1776): the classes each Qwen class above mirrors, with its own template.
-            ("mt_x08", "x86_64-pc-linux-gnu", False, "usnm_qwen_x08_in"),
-            ("mt_x08", "windows_x86_64", False, "usnm_qwen_x08_in"),
-            ("mt_x08", "arm64-apple-darwin", False, "usnm_qwen_x08_in"),
+            ("mt_x08", "x86_64-pc-linux-gnu", False, "usnm_qwen_x08_cpu_in"),
+            ("mt_x08", "windows_x86_64", False, "usnm_qwen_x08_cpu_in"),
+            ("mt_x08", "arm64-apple-darwin", False, "usnm_qwen_x08_cpu_in"),
+            ("mt_x08", "x86_64-apple-darwin", False, "usnm_qwen_x08_cpu_in"),
             ("apple_gpu_x08", "arm64-apple-darwin", True, "usnm_qwen_x08_in"),
             ("nvidia_vulkan_x08", "x86_64-pc-linux-gnu", True, "usnm_qwen_x08_in"),
             ("nvidia_vulkan_x08", "windows_x86_64", True, "usnm_qwen_x08_in"),
@@ -278,6 +279,7 @@ class InstallTest(unittest.TestCase):
             server_libraries = {
                 "windows_x86_64": ("llama-server-impl.dll", "llama-common.dll"),
                 "arm64-apple-darwin": ("libllama-server-impl.dylib", "libllama-common.0.dylib"),
+                "x86_64-apple-darwin": ("libllama-server-impl.dylib", "libllama-common.0.dylib"),
             }.get(platform, ("libllama-server-impl.so", "libllama-common.so.0"))
             extras.extend(f"{name}={srv_src}" for name in server_libraries)
             for missing in server_libraries:
@@ -318,9 +320,23 @@ class InstallTest(unittest.TestCase):
                                                         "amd_vulkan_x08")
                 else ("ggml-cuda.dll", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")
             )
-            # CPU-only classes take only the Microsoft runtime on Windows.
+            # mt takes only the Microsoft runtime on Windows; mt_x08 has the CPU backend checked everywhere.
             if plan_class in ("mt", "mt_x08"):
-                backend, llama_dlls = (), ()
+                backend = ()
+            if plan_class == "mt":
+                llama_dlls = ()
+            if plan_class == "mt_x08" and platform != "windows_x86_64":
+                libraries = (
+                    ("libggml.0.dylib", "libggml-base.0.dylib", "libggml-cpu.0.dylib", "libllama.0.dylib",
+                     "libmtmd.0.dylib") if platform.endswith("-apple-darwin")
+                    else ("libggml.so", "libggml-base.so", "libggml-cpu-x64.so", "libllama.so", "libmtmd.so",
+                          "libgomp.so.1"))
+                extras.extend(f"{name}={srv_src}" for name in libraries)
+                for missing in libraries:
+                    with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
+                        module.install(self.project, version="2.0", app="usnm_qwen", plan_class=plan_class,
+                                       platform=platform, kind="native", binary=bin_for_plat,
+                                       extra_files=[e for e in extras if not e.startswith(missing + "=")])
             dll_names = runtime + llama_dlls + backend if platform == "windows_x86_64" else ()
             extras.extend(f"{name}={llama_srv_win}" for name in dll_names)
             for missing in dll_names:

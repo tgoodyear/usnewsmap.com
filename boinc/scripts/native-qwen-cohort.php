@@ -1,13 +1,19 @@
 <?php
 // Operator-only dispatch window; never changes account preferences or scientific rows.
 // shared_8b opens Intel/NVIDIA Vulkan classes over the same audited, bounded workunit range.
-// Xiaomi-OCR-0 (0.8B) classes (#1776): batch-108 workunits, shipped closed, opened one audited
-// workunit at a time like the other independent classes and never generally. `--plan-class x08`
-// (#1867) opens all five together over the workunits of named Xiaomi-OCR-0 roots: the #968
+// Xiaomi-OCR-0 (0.8B) classes (#1776): shipped closed, opened one audited workunit at a time like
+// the other independent classes and never generally. The four GPU classes take batch 108 and the
+// CPU class, mt_x08, batch 110, so no workunit is read by both kinds. `--plan-class x08` (#1867)
+// opens the GPU classes together over the workunits of named Xiaomi-OCR-0 roots, and
+// `--plan-class x08-cpu` opens mt_x08 alone the same way: the #968
 // benchmark roots at once, the production roots only with --production, which stays off until
 // the benchmark replicate is scored. Any other study's root (`*-x08`) needs --study: its readings
-// are for a comparison only. Any other batch-108 workunit inside the range refuses it.
+// are for a comparison only. Any other workunit of that batch inside the range refuses it.
 const NATIVE_XIAOMI_CLASSES = ["mt_x08", "apple_gpu_x08", "nvidia_vulkan_x08", "intel_vulkan_x08", "amd_vulkan_x08"];
+const X08_GROUPS = [
+    "x08" => ["batch" => 108, "classes" => ["apple_gpu_x08", "nvidia_vulkan_x08", "intel_vulkan_x08", "amd_vulkan_x08"]],
+    "x08-cpu" => ["batch" => 110, "classes" => ["mt_x08"]],
+];
 const X08_BENCHMARK_ROOT = '/^bench-968-x08-[a-z0-9][a-z0-9-]{0,30}$/D';
 const X08_PRODUCTION_ROOT = '/^x08-[a-z0-9][a-z0-9-]{0,36}$/D';
 const X08_STUDY_ROOT = '/^(?!bench-|x08-)[a-z0-9][a-z0-9-]{0,40}-x08$/D';
@@ -363,7 +369,7 @@ function native_qwen_cohort_validate($workunit, $results, $plan_class, $ordinary
     $model = in_array($plan_class, NATIVE_QWEN_2B_CLASSES, true) ? "2b" : "8b";
     // Batch 9 is capped full-resolution 8B work (#2168): every 8B class takes it but
     // nvidia_vulkan_6gb_8b, whose plan class keeps max_batch 8, so a 6 GB card stays on half res.
-    $batches = $xiaomi ? [108] : ($model === "2b" ? [2]
+    $batches = $xiaomi ? [$plan_class === "mt_x08" ? 110 : 108] : ($model === "2b" ? [2]
         : ($plan_class === "nvidia_vulkan_6gb_8b" ? [8] : [8, 9]));
     // The 0.8B model's units carry the same disk bound as the 2B's (Target::disk_bound in usnm-boinc).
     $disk = $xiaomi || $model === "2b" ? 12884901888 : 19327352832;
@@ -408,7 +414,7 @@ function native_qwen_reservation_guard($original, $updated) {
     foreach (array_merge(NATIVE_QWEN_CLASSES, ["docker_nvidia_cuda_8b"]) as $name) {
         $node = $new->query("//plan_class[name='$name']")->item(0);
         // A policy from before the Xiaomi classes (#1776) has none of them; that is not a lease problem.
-        // They take batch 108 only, so no range of theirs competes for the reserved batch-8 unit.
+        // They take batches 108 and 110 only, so no range of theirs competes for the reserved batch-8 unit.
         if (in_array($name, NATIVE_XIAOMI_CLASSES, true)) continue;
         $low = $node ? $new->query("min_wu_id", $node) : null;
         $high = $node ? $new->query("max_wu_id", $node) : null;
@@ -457,7 +463,7 @@ function native_qwen_fresh_pair_lock($db) {
 // The workunit names of the submitted units of `$roots` under `$share/qwen`, each to its root.
 // A production root needs `$production` and a study root `$study`; any other name is refused.
 function native_qwen_x08_jobs($share, $roots, $production, $study) {
-    if (!$roots) throw new RuntimeException("--plan-class x08 needs at least one --root");
+    if (!$roots) throw new RuntimeException("--plan-class x08 and x08-cpu need at least one --root");
     $names = [];
     foreach ($roots as $root) {
         if (preg_match(X08_PRODUCTION_ROOT, $root)) {
@@ -495,12 +501,12 @@ function native_qwen_x08_jobs($share, $roots, $production, $study) {
 // [first, last] workunit id of `$owned` (the roots' workunits), after checking each is a
 // quorum-2 Xiaomi-OCR-0 workunit and that `$inside` (every batch-108 Qwen workunit from first to
 // last) holds no workunit of another root.
-function native_qwen_x08_range($owned, $inside, $names) {
+function native_qwen_x08_range($owned, $inside, $names, $batch = 108) {
     $ids = [];
     foreach ($owned as $wu) {
-        if (!isset($names[$wu->name]) || intval($wu->batch) !== 108 || intval($wu->min_quorum) !== 2
+        if (!isset($names[$wu->name]) || intval($wu->batch) !== $batch || intval($wu->min_quorum) !== 2
             || intval($wu->target_nresults) !== 2 || intval($wu->rsc_disk_bound) !== X08_DISK_BOUND) {
-            throw new RuntimeException("Workunit {$wu->id} is not a quorum-2 Xiaomi-OCR-0 unit of the named roots");
+            throw new RuntimeException("Workunit {$wu->id} is not a quorum-2 batch-$batch Xiaomi-OCR-0 unit of the named roots");
         }
         $ids[] = intval($wu->id);
     }
@@ -510,21 +516,21 @@ function native_qwen_x08_range($owned, $inside, $names) {
     if ($first <= 1) throw new RuntimeException("Unexpected workunit id");
     foreach ($inside as $wu) {
         if (intval($wu->id) >= $first && intval($wu->id) <= $last && !isset($names[$wu->name])) {
-            throw new RuntimeException("Batch-108 workunit {$wu->id} ({$wu->name}) lies inside the range and is not from a named root");
+            throw new RuntimeException("Batch-$batch workunit {$wu->id} ({$wu->name}) lies inside the range and is not from a named root");
         }
     }
     return [$first, $last];
 }
 
 // All five Xiaomi-OCR-0 classes bounded to [$low, $high]; [2, 1] closes them.
-function native_qwen_x08_xml($xml, $low, $high) {
+function native_qwen_x08_xml($xml, $low, $high, $group = "x08") {
     if (!(($low === 2 && $high === 1) || (2 <= $low && $low <= $high))) {
         throw new RuntimeException("Invalid x08 range");
     }
     $doc = new DOMDocument();
     if (!$doc->loadXML($xml, LIBXML_NONET)) throw new RuntimeException("Invalid plan XML");
     $xpath = new DOMXPath($doc);
-    foreach (NATIVE_XIAOMI_CLASSES as $name) {
+    foreach (X08_GROUPS[$group]["classes"] as $name) {
         $nodes = $xpath->query("//plan_class[name='$name']");
         if ($nodes->length !== 1) throw new RuntimeException("Missing or duplicate $name class");
         $node = $nodes->item(0);
@@ -582,15 +588,15 @@ function native_qwen_cohort_write($project, $plan_class, $workunit_id, $apply, $
             }
         };
         $admission_expired();
-        $updated = $plan_class === "x08"
-            ? native_qwen_x08_xml($original, $workunit_id > 1 ? $workunit_id : 2, $workunit_id > 1 ? $last_id : 1)
+        $updated = isset(X08_GROUPS[$plan_class])
+            ? native_qwen_x08_xml($original, $workunit_id > 1 ? $workunit_id : 2, $workunit_id > 1 ? $last_id : 1, $plan_class)
             : ($general ? native_qwen_general_xml($original, $plan_class)
                 : native_qwen_cohort_xml($original, $plan_class, $workunit_id, $last_id, $keep_general));
         native_qwen_reservation_guard($original, $updated);
         $proof = [
             "plan_class" => $plan_class, "workunit_id" => $workunit_id,
             "last_workunit_id" => $last_id ?? $workunit_id,
-            "other_managed_class_closed" => $plan_class === "x08"
+            "other_managed_class_closed" => isset(X08_GROUPS[$plan_class])
                 || (!$general && native_qwen_other_closed($updated, $plan_class)),
             "admission_mode" => $general ? "general"
                 : ($workunit_id > 1 ? ($ordinary_canary ? "ordinary_canary" : ($tiebreaker ? "tiebreaker" : "bounded")) : "closed"),
@@ -656,7 +662,8 @@ function native_qwen_cohort_write($project, $plan_class, $workunit_id, $apply, $
     }
 }
 
-function native_qwen_x08_main($options, $project, $db_project) {
+function native_qwen_x08_main($options, $project, $db_project, $group) {
+    $batch = X08_GROUPS[$group]["batch"];
     $stop = array_key_exists("stop", $options);
     $roots = (array)($options["root"] ?? []);
     $production = array_key_exists("production", $options);
@@ -664,14 +671,14 @@ function native_qwen_x08_main($options, $project, $db_project) {
     $expected_sha256 = $options["expected-policy-sha256"] ?? null;
     foreach (["workunit", "workunit-end", "keep-general", "general", "ordinary-canary", "tiebreaker",
               "fresh-pair", "admit-until"] as $flag) {
-        if (array_key_exists($flag, $options)) throw new RuntimeException("--plan-class x08 takes --root, not --$flag");
+        if (array_key_exists($flag, $options)) throw new RuntimeException("--plan-class $group takes --root, not --$flag");
     }
     if (($stop && ($roots || $production || $study)) || (!$stop && !$roots)
         || ($expected_sha256 !== null && !preg_match('/^[a-f0-9]{64}$/D', $expected_sha256))) {
-        throw new RuntimeException("usage: --project PATH [--db-project PATH] --plan-class x08 (--stop | --root NAME [--root NAME ...] [--production] [--study]) [--expected-policy-sha256 SHA256] [--apply]");
+        throw new RuntimeException("usage: --project PATH [--db-project PATH] --plan-class $group (--stop | --root NAME [--root NAME ...] [--production] [--study]) [--expected-policy-sha256 SHA256] [--apply]");
     }
     if ($stop) {
-        return native_qwen_cohort_write($project, "x08", 0, array_key_exists("apply", $options), 0,
+        return native_qwen_cohort_write($project, $group, 0, array_key_exists("apply", $options), 0,
             false, false, false, $expected_sha256);
     }
     // Roots live beside the live project; --db-project is only the database connection.
@@ -681,7 +688,7 @@ function native_qwen_x08_main($options, $project, $db_project) {
     require_once("boinc_db.inc");
     $app = BoincApp::lookup("name='usnm_qwen'");
     if (!$app) throw new RuntimeException("Qwen app missing");
-    $revalidate = function() use ($app, $names, &$range, $share, $roots, $production, $study) {
+    $revalidate = function() use ($app, $names, &$range, $share, $roots, $production, $study, $batch) {
         // A unit submitted since the preview would be left out of the range: rerun instead.
         if (native_qwen_x08_jobs($share, $roots, $production, $study) !== $names) {
             throw new RuntimeException("The named roots' submitted units changed; preview again");
@@ -692,9 +699,9 @@ function native_qwen_x08_main($options, $project, $db_project) {
             $owned = array_merge($owned, BoincWorkunit::enum("appid=".intval($app->id)." AND name IN ($quoted)"));
         }
         $ids = array_map(fn($wu) => intval($wu->id), $owned);
-        $inside = $ids ? BoincWorkunit::enum("appid=".intval($app->id)." AND batch=108 AND id>=".min($ids)
+        $inside = $ids ? BoincWorkunit::enum("appid=".intval($app->id)." AND batch=$batch AND id>=".min($ids)
             ." AND id<=".max($ids)) : [];
-        $found = native_qwen_x08_range($owned, $inside, $names);
+        $found = native_qwen_x08_range($owned, $inside, $names, $batch);
         if (isset($range) && $found !== $range) throw new RuntimeException("x08 range changed under the policy lock");
         $range = $found;
     };
@@ -702,8 +709,8 @@ function native_qwen_x08_main($options, $project, $db_project) {
     $revalidate();
     $apply = array_key_exists("apply", $options);
     // As for a fresh pair: database read locks hold through the last check and the policy rename,
-    // so no workunit can move into batch 108 inside the range unchecked.
-    $proof = native_qwen_cohort_write($project, "x08", $range[0], $apply, $range[1],
+    // so no workunit can move into this batch inside the range unchecked.
+    $proof = native_qwen_cohort_write($project, $group, $range[0], $apply, $range[1],
         false, false, false, $expected_sha256, $revalidate, null, false,
         $apply ? fn() => native_qwen_fresh_pair_lock(BoincDb::get()) : null);
     return $proof + ["roots" => array_values(array_unique(array_values($names))), "workunits" => count($names),
@@ -715,15 +722,15 @@ function native_qwen_cohort_main() {
     $project = isset($options["project"]) ? realpath($options["project"]) : false;
     $db_project = isset($options["db-project"]) ? realpath($options["db-project"]) : $project;
     $plan_class = $options["plan-class"] ?? "nvidia_cuda_2b";
-    if ($plan_class === "x08") {
+    if (isset(X08_GROUPS[$plan_class])) {
         if (!$project || !is_dir($project) || !$db_project || !is_file("$db_project/config.xml")) {
-            throw new RuntimeException("usage: --project PATH [--db-project PATH] --plan-class x08 ...");
+            throw new RuntimeException("usage: --project PATH [--db-project PATH] --plan-class $plan_class ...");
         }
-        echo json_encode(native_qwen_x08_main($options, $project, $db_project), JSON_PRETTY_PRINT)."\n";
+        echo json_encode(native_qwen_x08_main($options, $project, $db_project, $plan_class), JSON_PRETTY_PRINT)."\n";
         return;
     }
     if (isset($options["root"]) || array_key_exists("production", $options) || array_key_exists("study", $options)) {
-        throw new RuntimeException("--root, --production and --study are for --plan-class x08 only");
+        throw new RuntimeException("--root, --production and --study are for --plan-class x08 and x08-cpu only");
     }
     $stop = array_key_exists("stop", $options);
     $keep_general = array_key_exists("keep-general", $options);

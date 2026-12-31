@@ -24,12 +24,14 @@ WORKFLOWS = ROOT / ".github/workflows"
 BACKENDS = {"cpu", "cuda", "rocm", "metal", "vulkan"}
 VENDORS = {"none", "nvidia", "amd", "intel", "apple"}
 MODELS = {"8b", "2b", "x08"}
-PLATFORMS = {"*", "x86_64-pc-linux-gnu", "aarch64-unknown-linux-gnu", "arm64-apple-darwin", "windows_x86_64"}
-BUNDLERS = {"", "build", "build-cuda", "build-windows", "build-macos"}
-# The bundler subcommand that assembles each platform's rows.
-BUNDLER_PLATFORM = {"build": "x86_64-pc-linux-gnu", "build-cuda": "x86_64-pc-linux-gnu", "build-windows": "windows_x86_64",
-                    "build-macos": "arm64-apple-darwin"}
-# The llama.lock assets each subcommand assembles a bundle from.
+PLATFORMS = {"*", "x86_64-pc-linux-gnu", "aarch64-unknown-linux-gnu", "arm64-apple-darwin", "x86_64-apple-darwin",
+             "windows_x86_64"}
+BUNDLERS = {"", "build", "build-cuda", "build-windows", "build-macos", "build-cpu"}
+# The platforms each bundler subcommand assembles rows for.
+BUNDLER_PLATFORMS = {"build": {"x86_64-pc-linux-gnu"}, "build-cuda": {"x86_64-pc-linux-gnu"},
+                     "build-windows": {"windows_x86_64"}, "build-macos": {"arm64-apple-darwin"},
+                     "build-cpu": set(bundle.CPU_LAYOUTS)}
+# The llama.lock assets each subcommand assembles a bundle from; build-cpu has one a platform.
 BUNDLER_ASSETS = {"build": [bundle.ASSET], "build-cuda": [bundle.CUDA_ASSET, bundle.CUDA_RUNTIME_ASSET],
                   "build-windows": [bundle.WIN_ASSET], "build-macos": [bundle.MAC_ASSET]}
 # The CPU class and Apple's 8B class are open to all work, so refresh-plan-policy.py leaves them alone.
@@ -92,7 +94,7 @@ class VariantsTableTest(unittest.TestCase):
                 self.assertIn(row["model"], MODELS)
                 self.assertIn(row["bundler"], BUNDLERS)
                 self.assertEqual(row["backend"] == "cpu", row["vendor"] == "none")
-                self.assertEqual(row["platform"] == "*", row["backend"] == "cpu")
+                self.assertEqual(row["platform"] == "*", row["plan_class"] == "mt")
                 key = (row["plan_class"], row["platform"])
                 self.assertNotIn(key, seen)
                 seen.add(key)
@@ -122,8 +124,10 @@ class VariantsTableTest(unittest.TestCase):
         for row in rows():
             if row["bundler"]:
                 with self.subTest(plan_class=row["plan_class"], platform=row["platform"]):
-                    self.assertEqual(row["platform"], BUNDLER_PLATFORM[row["bundler"]])
-                    self.assertEqual(row["runtime"], BUNDLER_ASSETS[row["bundler"]])
+                    self.assertIn(row["platform"], BUNDLER_PLATFORMS[row["bundler"]])
+                    want = ([bundle.CPU_LAYOUTS[row["platform"]][0]] if row["bundler"] == "build-cpu"
+                            else BUNDLER_ASSETS[row["bundler"]])
+                    self.assertEqual(row["runtime"], want)
 
 
 class HandListsAgreeTest(unittest.TestCase):
@@ -232,7 +236,9 @@ class HandListsAgreeTest(unittest.TestCase):
         templates = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
                          and any(isinstance(t, ast.Name) and t.id == "QWEN_NATIVE_MODEL_TEMPLATES"
                                  for t in node.targets))
-        self.assertEqual(templates, {r["plan_class"]: f"usnm_qwen_{r['model']}_in" for r in rows()})
+        # mt_x08's template is the x08 one without its limits.
+        self.assertEqual(templates, {r["plan_class"]: f"usnm_qwen_{r['model']}_in" for r in rows()}
+                         | {"mt_x08": "usnm_qwen_x08_cpu_in"})
 
     def test_plan_class_spec_defines_every_class(self):
         names = {node.findtext("name") for node in ET.parse(SPEC).getroot()}
@@ -247,11 +253,12 @@ class HandListsAgreeTest(unittest.TestCase):
                                                         "intel_vulkan_8b", "amd_vulkan_8b"})
         self.assertEqual(set(bundle.MAC_PLAN_CLASSES), {"apple_gpu_8b", "apple_gpu_x08"})
         self.assertEqual(set(bundle.CUDA_PLAN_CLASSES), {"nvidia_cuda_8b"})
-        for command, platform in BUNDLER_PLATFORM.items():
+        self.assertEqual(set(bundle.CPU_PLAN_CLASSES), {"mt_x08"})
+        for command, platforms in BUNDLER_PLATFORMS.items():
             with self.subTest(command=command):
                 want = {r["plan_class"] for r in rows() if r["bundler"] == command}
                 self.assertEqual(set(bundle._bundled(command)), want)
-                self.assertTrue(all(r["platform"] == platform for r in rows() if r["bundler"] == command))
+                self.assertEqual({r["platform"] for r in rows() if r["bundler"] == command}, platforms)
 
 
 if __name__ == "__main__":
