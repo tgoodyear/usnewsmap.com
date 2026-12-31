@@ -76,8 +76,8 @@ python3 check_old_podman.py --wrapper docker_wrapper --dockerfile Dockerfile --j
   --pages pages --bundle ocr_bundle.json --work EMPTY_DIR --pause --restart
 ```
 
-Exit status 0 means that the image was built, pause, resume and a restart worked, and the task
-finished. Then compare the outputs in `EMPTY_DIR/slots/0` as in step 5.
+Exit status 0 means that the image was built, pause, resume and a restart worked, the task
+finished and every page was read. Then compare the outputs in `EMPTY_DIR/slots/0` as in step 5.
 
 The script removes the image name an earlier check left, so the wrapper has to build its own.
 
