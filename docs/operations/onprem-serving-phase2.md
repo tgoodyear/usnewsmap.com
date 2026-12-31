@@ -18,7 +18,7 @@ Don't commit private addresses, private host names, account ids or tokens with t
 
 | ID  | Item                                                 | Category              | Status, 31 Dec 2026                                                                  | Next to act                        |
 | --- | ---------------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------ | ---------------------------------- |
-| M1  | Cold-search latency on the NVMe vs Azure             | Drill                 | Open. HDD result only, plus a few single searches on 5 Nov                           | Maintainer: window                 |
+| M1  | Cold-search latency on the NVMe vs Azure             | Drill                 | Open. The 30 Oct NVMe run (p95 11.51 s, target 2 s) needs a rerun                    | Maintainer: window                 |
 | M2  | TTFB, assets and LCP from several regions            | Read-only             | Partial: a few samples from the operator's network                                   | Agent                              |
 | M3  | 30 days of traffic vs Workers Free and the uplink    | Read-only             | Open. The window ended on 30 Nov 2026. No figures are posted                         | Maintainer: read token             |
 | M4  | Fallback cold-cache load, no-connector response, XFF | Drill                 | Partial: ADR-0029 failover drills. The three named checks are not recorded           | Maintainer: window, disposition    |
@@ -114,7 +114,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** `scripts/ops/load-cold-searches.py --base-url <origin> --levels 1,4 --offset <N> --verbose` once per condition (idle, during a rebuild, during a publish) and once against the Azure spare through the drill Worker, the same day. A run makes one pass for the "first" report plus one per level, and each pass shifts every window back one more day, so a run with `--levels 1,4` uses shifts offset to offset + 2. Space the offsets by more than the passes (at least three apart here) and never reuse one (for example 600, 610, 620, 630); otherwise a later run meets responses an earlier one cached. Keep `--verbose` for per-search times, from which the percentiles come. Record the API image digest, the Quickwit build and the index version on both sides. `scripts/ops/bench-cold-searches.py` repeats three fixed searches with no offset, so it is a separate check of those searches, not this result.
 - **Evidence:** p50, p95 and failures per level, the UTC window, the load conditions (rebuild or publish running, their progress), the image and index versions and the offsets.
 - **Compared against:** uncached `/v1/aggregate` p95 ≤ 2 s ([09 §9.1](../design/09-operations-security-cost.md#91-service-level-objectives)).
-- **Status:** open. The [30 October benchmark](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6513316394) ran on the HDD mirror and failed (local p95 36.86 s against Azure's 3.97 s at concurrency 1, ten samples). The [NVMe copy and follow-on run](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6525229749) started the same day and left its receipts on the host; no NVMe result has been posted. On 5 November a [handful of single uncached searches](../notes/2026-11-05-split-count-latency.md) on the public site was timed one at a time. That is context, not this result: it had no concurrency, no rebuild or publish running and no Azure run the same day. The index has since moved to another disk (G6), so measure the disk that serves it then. The maintainer has to approve the window.
+- **Status:** open. The [30 October benchmark](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6513316394) ran on the HDD mirror and failed (local p95 36.86 s against Azure's 3.97 s at concurrency 1, ten samples). An [NVMe run](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6525229749) followed the same day, and an unmerged pull request ([#1379](https://github.com/tgoodyear/usnewsmap.com/pull/1379)) gives its figures. Through the tunnel, p95 was 11.51 s at concurrency 1 and 15.00 s at concurrency 4, against 4.16 s and 11.25 s for Azure the same day. Each pass had ten searches, so p95 is the slowest one. Both missed the 2 s target. The on-prem searcher was limited to 8 concurrent split searches, where Azure uses 48, so #1379 asks for a rerun before anyone relies on these figures. The serving config now sets 32 ([`gen-env.sh`](../../scripts/onprem/serving/gen-env.sh)). On 5 November a [handful of single uncached searches](../notes/2026-11-05-split-count-latency.md) on the public site was timed one at a time. That is context, not this result: it had no concurrency, no rebuild or publish running and no Azure run the same day. The index has since moved to another disk (G6), so measure the disk that serves it then. The maintainer has to approve the window.
 
 ### M2. Time to first byte, assets and LCP from several regions
 
@@ -162,7 +162,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** a timed upload from the host to an external endpoint, capped and scheduled off-peak, while watching that the public probes stay healthy. For the address, the ISP contract, or the history of the home-IP-change runbook ([09 §9.3.1](../design/09-operations-security-cost.md#931-on-prem-serving)).
 - **Evidence:** sustained Mbit/s over at least a minute, the time and the endpoint's region; the owner's answer on the address.
 - **Compared against:** 1 Gbit/s symmetric as recorded in [ADR-0022](../design/adr/0022-onprem-cold-storage.md), and M3's peak rates.
-- **Status:** open. The host's only NIC links at 1000 Mb/s full duplex, an upper bound.
+- **Status:** open. The LAN link ran at 1000 Mb/s full duplex on 4 November (snapshot above). That is an upper bound, not a measurement.
 
 ### M8. The current zone settings
 
@@ -171,7 +171,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Evidence:** each setting's value and the time read.
 - **Compared against:** ADR-0027 decision 3's list.
 - **Status:** partial. Some rules are now recorded in code, and the zone settings are still inferred from public responses only. The maintainer has to read the zone settings or supply a read-only token.
-  - Since 29 November 2026 Terraform owns the zone's Cache Rules, Configuration Rules and request tracing ([#2244](https://github.com/tgoodyear/usnewsmap.com/pull/2244), [#2248](https://github.com/tgoodyear/usnewsmap.com/pull/2248), [#2251](https://github.com/tgoodyear/usnewsmap.com/pull/2251)). A daily run puts back dashboard changes to them, and the [31 December run](https://github.com/tgoodyear/usnewsmap.com/actions/runs/52975241330) passed.
+  - Since 30 November 2026 Terraform owns the zone's Cache Rules, Configuration Rules and request tracing ([#2244](https://github.com/tgoodyear/usnewsmap.com/pull/2244), [#2248](https://github.com/tgoodyear/usnewsmap.com/pull/2248), [#2251](https://github.com/tgoodyear/usnewsmap.com/pull/2251)). A daily run puts back dashboard changes to them, and the [31 December run](https://github.com/tgoodyear/usnewsmap.com/actions/runs/52975241330) passed.
   - Terraform doesn't own the zone settings, Speed Brain included. [Its README](../../infra/cloudflare/README.md#not-here-yet) lists them as set in the dashboard, with no record of their values.
   - Speed Brain looks **on**: on 4 November every response carried `speculation-rules: "/cdn-cgi/speculation"`, and the home page still did at 23:20 UTC on 31 December. ADR-0027 asks for it off unless the maintainer chooses it, so this needs the maintainer.
   - The rest is from 4 November. Always Use HTTPS is on (Cloudflare answers `http://` with a 301).
@@ -208,7 +208,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** read transactions and egress by container over 30 days.
 - **Evidence:** the index's share of reads and bytes.
 - **Compared against:** the cost model ([09 §9.5](../design/09-operations-security-cost.md#95-cost-model-monthly-usd-list-prices-confirm-with-the-azure-pricing-calculator)).
-- **Status:** open and probably superseded. The legacy lake indexes were retired ([#245](https://github.com/tgoodyear/usnewsmap.com/issues/245#issuecomment-6536934940)), on-prem serves from a local disk, and the spare reads its own index account, which has been on the Cool tier since [#2261](https://github.com/tgoodyear/usnewsmap.com/pull/2261) (30 November 2026). Proposed disposition: close as superseded. The maintainer has to approve it.
+- **Status:** open and probably superseded. The legacy lake indexes were retired ([#245](https://github.com/tgoodyear/usnewsmap.com/issues/245#issuecomment-6536934940)), on-prem serves from a local disk, and the spare reads its own index account, which has been on the Cool tier since [#2261](https://github.com/tgoodyear/usnewsmap.com/pull/2261). Proposed disposition: close as superseded. The maintainer has to approve it.
 
 ### M13. Cloudflare Load Balancing's prices
 
@@ -236,7 +236,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Category:** owner.
 - **Method:** in the BIOS, the setting for restoring after AC power loss; then a test in a window (cut power at the wall, restore it, and watch the host boot unattended).
 - **Evidence:** the setting and the test's time.
-- **Status:** partial. On 31 December 2026 power to the frozen host was cut at the outlet at 10:51 UTC and restored 20 seconds later, and the host booted by itself in about two minutes (operator's notes). That is one good result. The BIOS setting itself isn't recorded, because the OS can't read it, so the owner has to look it up.
+- **Status:** partial. On 31 December 2026 power to the frozen host was cut at the outlet and restored 20 seconds later, and the host booted by itself in about two minutes (operator's notes). That is one good result. The BIOS setting itself isn't recorded, because the OS can't read it, so the owner has to look it up.
 
 ### G3. Plug-in Intel NIC
 
@@ -264,8 +264,8 @@ Each item gives the method, the evidence to record, what it's compared against a
   - 22 November: a warm reboot hung in the firmware until someone pressed the power button. The drill should shut the host down and power it on instead.
   - 28 November: a planned power-off for the network card (G3).
   - 13 December: a restart after a disk controller dropped its disks.
-  - 25 December (09:51 to 10:01) and 28 December (about 20:14 to 20:46): the host froze and recovered without a restart.
-  - 31 December: the host froze at 10:01 and was power-cycled at 10:51. The cause isn't known.
+  - 25 and 28 December: the host froze and recovered without a restart.
+  - 31 December: the host froze and was power-cycled (G2). The cause isn't known.
 
   The maintainer has to approve the window. The dev container's [reboot on 30 October](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6513316394) was a container, before the cutover.
 
