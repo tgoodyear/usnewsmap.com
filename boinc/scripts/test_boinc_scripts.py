@@ -3670,7 +3670,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 ({"RETRY_BATCH": "yes"}, 1, 0, 0), ({"CURATED_URL": ""}, 1, 0, 0),
                 ({"BUNDLE_APP_VERSION": "114"}, 1, 0, 0), ({"GIVE_UP_REFUSED": "1"}, 1, 0, 0),
                 ({"RETRY_TARGET_HOST": "7"}, 1, 0, 0), ({"JOB_UNITS": j1}, 1, 0, 0),
-                ({"NATIVE_UNITS": f"{j1}=7"}, 1, 0, 0), ({"JOB_IDS": "", "JOB_ID": j1}, 1, 0, 0)):
+                ({"NATIVE_UNITS": f"{j1}=7"}, 1, 0, 0), ({"JOB_IDS": "", "JOB_ID": j1}, 1, 0, 0),
+                ({"BRIDGE_STEP": "submit", "JOB_IDS": "", "JOB_ID": j1}, 1, 0, 0),
+                ({"BRIDGE_STEP": "submit"}, 1, 0, 0)):
             with self.subTest(extra=extra):
                 if os.path.exists(self.log):
                     os.remove(self.log)

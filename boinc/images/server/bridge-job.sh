@@ -385,7 +385,7 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_IDS:-}" ]; then
   done
   exit 0
 fi
-[ "$step" != submit-remote ] || [ -z "${RETRY_BATCH:-}" ] || fail "RETRY_BATCH needs JOB_IDS"
+case $step in submit | submit-remote) [ -z "${RETRY_BATCH:-}" ] || fail "RETRY_BATCH needs submit-remote with JOB_IDS" ;; esac
 # Native OCR units (#1780): each job of NATIVE_UNITS goes to its one host, through the
 # single-job path, so the trust check and every other check are the same as for one job.
 if [ "$step" = submit-remote ] && [ -n "${NATIVE_UNITS:-}" ]; then
