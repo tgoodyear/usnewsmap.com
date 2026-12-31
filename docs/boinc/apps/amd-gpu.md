@@ -498,7 +498,9 @@ client looks for GPUs only when it starts, so it keeps assigning a GPU that was
 switched off or unplugged later, and every task there would fail within a second. The
 app postpones such a task three times, two hours apart, with a message in BOINC
 Manager that restarting BOINC may help. After that it ends `no_gpu`. `diag.txt` gives
-the assigned index and the number of GPUs on each OpenCL platform.
+the assigned index and the number of GPUs on each OpenCL platform. A
+failed OpenCL query is not a missing GPU: that task ends `no_gpu` at once, with the
+error number.
 
 Driver support for the required
 PCI properties remains a real per-task requirement, not an assumption or a

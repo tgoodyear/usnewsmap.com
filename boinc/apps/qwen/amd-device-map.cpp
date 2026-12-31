@@ -186,8 +186,9 @@ static std::string unique_description(const std::string &name, const std::vector
     return selected;
 }
 
-// Throws "assigned AMD GPU not listed by OpenCL" if no platform has an AMD GPU at `index`. The app
-// looks for those words (gpu.rs): the GPU was there when the BOINC client started and is now gone.
+// Throws "assigned AMD GPU not listed by OpenCL" if every platform answered and none has an AMD GPU
+// at `index`. The app looks for those words (gpu.rs): the GPU was there when the BOINC client started
+// and is now gone. A failed query says nothing about that, so it gets a different message.
 static std::vector<Pci> opencl_assignment(uint32_t index) {
 #ifdef _WIN32
     Library cl("OpenCL.dll");
@@ -202,14 +203,27 @@ static std::vector<Pci> opencl_assignment(uint32_t index) {
     if (platforms(64, ids, &count) || count > 64) throw std::runtime_error("OpenCL platforms unavailable");
     std::vector<Pci> assigned;
     std::string counts;
+    bool failed = false;
     for (uint32_t p = 0; p < count; ++p) {
         void *gpus[256]{};
         uint32_t n = 0;
-        const bool listed = !devices(ids[p], 4, 256, gpus, &n) && n <= 256;
-        counts += (p ? ", " : "") + std::to_string(listed ? n : 0);
-        if (!listed || index >= n) continue;
+        const int status = devices(ids[p], 4, 256, gpus, &n);
+        if (status == -1) n = 0;  // CL_DEVICE_NOT_FOUND: the platform has no GPU
+        counts += p ? ", " : "";
+        if ((status && status != -1) || n > 256) {
+            counts += "error " + std::to_string(status);
+            failed = true;
+            continue;
+        }
+        counts += std::to_string(n);
+        if (index >= n) continue;
         uint32_t vendor = 0;
-        if (info(gpus[index], 0x1001, sizeof(vendor), &vendor, nullptr) || vendor != 0x1002) continue;
+        if (const int error = info(gpus[index], 0x1001, sizeof(vendor), &vendor, nullptr)) {
+            counts += " (vendor error " + std::to_string(error) + ")";
+            failed = true;
+            continue;
+        }
+        if (vendor != 0x1002) continue;
         // gpu_opencl_dev_index indexes all GPU devices on each platform, as in BOINC's
         // boinc_get_opencl_ids_aux. gpu_device_num is not an OpenCL/Vulkan index.
         Pci pci{};
@@ -229,7 +243,8 @@ static std::vector<Pci> opencl_assignment(uint32_t index) {
         assigned.push_back(pci);
     }
     if (assigned.empty()) {
-        throw std::runtime_error("assigned AMD GPU not listed by OpenCL; index " + std::to_string(index)
+        throw std::runtime_error((failed ? "OpenCL GPU query failed; index "
+                                         : "assigned AMD GPU not listed by OpenCL; index ") + std::to_string(index)
                                  + ", GPUs on each platform [" + counts + "]");
     }
     return assigned;
