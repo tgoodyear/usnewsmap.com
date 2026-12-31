@@ -71,6 +71,10 @@ If the Mac is already attached, do not remove and re-add the project.
    permission error on the BOINC Data folder, run the same command with
    `sudo`.
 
+   On a Mac with Podman, it also limits how many container tasks run at once, so
+   that they fit in BOINC's virtual machine
+   ([details](README.md#container-task-limits)).
+
 ## 4. Check that it works
 
 Run the preview again any time:
@@ -91,7 +95,8 @@ line the Mac gets CPU work only.
 Check `projects/boinc.usnewsmap.com/app_config.xml` in BOINC's existing data
 directory. A `project_max_concurrent` of `1` applies to **all** project apps:
 one Qwen task can indefinitely prevent CPU quality work from starting.
-The helper does not create or remove this project-specific limit.
+The helper does not create or remove this limit. On a Mac with Podman it sets
+only a `max_concurrent` for each container app, which leaves the other apps alone.
 
 If you intend to allow one Qwen task alongside one quality task, back up the
 file first. An otherwise empty configuration can use:
@@ -123,7 +128,8 @@ reading configuration again, not by resetting the project.
 
 This only concerns a Mac with Podman, which runs the container apps. The virtual
 machine those tasks share has probably run out of memory.
-[Raise its memory](README.md#raise-the-vms-memory) or run fewer tasks at once.
+[Run the helper](#3-run-the-helper) with `--apply` to limit the tasks to what the
+machine can hold, or [raise its memory](README.md#raise-the-vms-memory) to run more.
 
 ## 5. Pause, stop or leave
 
