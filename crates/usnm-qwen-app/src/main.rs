@@ -265,7 +265,7 @@ pub fn run_slot_with(
                 diag.section(
                     "boinc control",
                     &format!(
-                        "no NVIDIA Vulkan device; postponed {DRIVER_POSTPONE_SECS} s \
+                        "assigned NVIDIA GPU not listed by Vulkan; postponed {DRIVER_POSTPONE_SECS} s \
                          (attempt {attempt}), exiting without boinc_finish_called"
                     ),
                     256,
@@ -275,7 +275,7 @@ pub fn run_slot_with(
             }
             None => diag.section(
                 "gpu",
-                "no NVIDIA Vulkan device on every allowed attempt",
+                "assigned NVIDIA GPU not listed by Vulkan on every allowed attempt",
                 256,
             ),
         }
@@ -1315,6 +1315,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn missing_nvidia_vulkan_device_postpones_the_task_before_it_fails() {
+        postpones_then_ends_no_gpu(0, "AMD Ryzen 7 (RADV RAPHAEL_MENDOCINO)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_second_nvidia_device_postpones_while_the_first_is_listed() {
+        postpones_then_ends_no_gpu(1, "NVIDIA GeForce RTX 3060");
+    }
+
+    #[cfg(unix)]
+    fn postpones_then_ends_no_gpu(assigned: u32, listed: &str) {
         use crate::boinc::MAX_DRIVER_POSTPONES;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1322,12 +1333,12 @@ mod tests {
         write_qwen_unit(slot);
         std::fs::write(
             slot.join("init_data.xml"),
-            "<app_init_data><plan_class>nvidia_vulkan_8b</plan_class><gpu_type>NVIDIA</gpu_type><gpu_device_num>0</gpu_device_num></app_init_data>",
+            format!("<app_init_data><plan_class>nvidia_vulkan_8b</plan_class><gpu_type>NVIDIA</gpu_type><gpu_device_num>{assigned}</gpu_device_num></app_init_data>"),
         )
         .unwrap();
         usnm_test_support::write_executable(
             slot.join("llama-server"),
-            "#!/bin/sh\necho '  Vulkan0: AMD Ryzen 7 (RADV RAPHAEL_MENDOCINO) (24169 MiB, 24128 MiB free)'\n",
+            format!("#!/bin/sh\necho '  Vulkan0: {listed} (24169 MiB, 24128 MiB free)'\n"),
         )
         .unwrap();
         for attempt in 1..=MAX_DRIVER_POSTPONES {

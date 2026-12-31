@@ -12,7 +12,7 @@ pub(crate) const PROBE_TIMEOUTS_FILE: &str = "usnm_gpu_probe_timeouts";
 pub(crate) const MAX_PROBE_POSTPONES: u32 = 3;
 pub(crate) const PROBE_POSTPONE_SECS: u32 = 120;
 
-/// NVIDIA tasks postponed because Vulkan listed no NVIDIA GPU; kept in the slot across restarts.
+/// NVIDIA tasks postponed because Vulkan did not list their GPU; kept in the slot across restarts.
 pub(crate) const DRIVER_MISSING_FILE: &str = "usnm_gpu_driver_missing";
 pub(crate) const MAX_DRIVER_POSTPONES: u32 = 3;
 pub(crate) const DRIVER_POSTPONE_SECS: u32 = 7200;

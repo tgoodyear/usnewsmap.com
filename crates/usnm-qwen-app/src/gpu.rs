@@ -360,7 +360,7 @@ pub(crate) struct GpuState {
     pub(crate) device_label: String,
     /// The device probe hit its deadline without answering, so the GPU is unknown, not absent.
     pub(crate) probe_timed_out: bool,
-    /// BOINC assigned an NVIDIA GPU and the listing worked, but it names no NVIDIA device.
+    /// BOINC assigned an NVIDIA GPU and the listing worked, but that GPU is not in it.
     pub(crate) driver_missing: bool,
 }
 
@@ -434,10 +434,8 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
                     }
                     None => {
                         let _ = writeln!(body, "no hardware Vulkan device");
-                        if vendor == "nvidia"
-                            && wanted.is_some()
-                            && vulkan_device(text, "nvidia", 0).is_none()
-                        {
+                        // The assigned one: another NVIDIA GPU may still be listed.
+                        if vendor == "nvidia" && wanted.is_some() {
                             driver_missing = true;
                             body.push_str(&nvidia_driver_facts());
                         }
