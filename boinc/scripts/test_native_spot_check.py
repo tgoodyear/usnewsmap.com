@@ -1,9 +1,7 @@
 """Native OCR spot checks in the controller (#1863, docs/boinc/apps/native-ocr.md)."""
 import collections
-import contextlib
 import copy
 import importlib.util
-import io
 import json
 from pathlib import Path
 import random
@@ -194,33 +192,6 @@ class NativeSpotTests(unittest.TestCase):
         event = self.tick()
         self.assertEqual(event["native"]["slots"], {"13": 1, "240": 0})
         self.assertEqual(self.fake.spot_calls, [])
-
-    def test_a_page_whose_journals_are_faulty_gets_no_replay(self):
-        # #1698: a replay queued before the fault waits; one already out is still compared.
-        self.cycle()
-        pending = self.state["native_spot"]["pending"]
-        queued, out = list(pending)
-        pending[queued]["stage"] = "queued"
-        for n, job_id in enumerate((queued, out)):
-            twin = copy.deepcopy(next(row for row in self.fake.rows if row["job"]["id"] == job_id))
-            twin["job"]["id"] = "ef"[n] * 64
-            self.fake.rows.append(twin)
-        self.fake.spot_calls.clear()
-        with contextlib.redirect_stderr(io.StringIO()):
-            event = self.tick()
-        self.assertEqual(event["journal_faults"], 2)
-        (submit, check), = self.fake.spot_calls
-        self.assertNotIn(queued, submit)
-        self.assertIn(out, check)
-        self.assertEqual(self.state["native_spot"]["pending"][queued]["stage"], "queued")
-        # It keeps no room under the global cap meanwhile.
-        spot = {"native_spot": {"pending": {queued: self.state["native_spot"]["pending"][queued]}}}
-        self.assertEqual(batch.native_queued_replays(self.config, spot, NOW), 1)
-        self.assertEqual(batch.native_queued_replays(self.config, spot, NOW, passed_over={queued}), 0)
-        # Put right by hand: the replay goes out.
-        self.fake.rows = [row for row in self.fake.rows if row["job"]["id"] not in ("e" * 64, "f" * 64)]
-        self.tick()
-        self.assertIn(queued, self.fake.spot_calls[-1][0])
 
     def test_a_mismatch_holds_both_hosts_their_results_and_alerts(self):
         self.cycle()
@@ -572,29 +543,6 @@ class NativeSpotTests(unittest.TestCase):
         self.assertEqual(self.state["native_spot"]["pending"][replay]["stage"], "submitted")
         # The refill left 240 one unit short of its room for it, and the shared limit held.
         self.assertEqual((to_240, outstanding), (3, 3))
-
-    def test_a_queued_replay_of_a_page_with_faulty_journals_keeps_no_room_on_its_peer(self):
-        # #1698: the replay isn't sent, so host 240 gets all four units of its room.
-        self.config["native_spot_check"]["canary_pages_per_host"] = 4
-        self.fake.cpus = {13: 4, 240: 4}
-        inventory = self.fake.inventory
-        self.fake.inventory = lambda: {**inventory(), "native_host_units": {}}
-        batch.SPOT_RANDOM = Always(1.0)  # no new draws: only this replay is queued
-        self.tick()
-        job_id = next(job for job, host in self.state["native_targets"].items() if host == 13)
-        twin = copy.deepcopy(next(row for row in self.fake.rows if row["job"]["id"] == job_id))
-        twin["job"]["id"] = "e" * 64
-        self.fake.rows.append(twin)
-        self.state.setdefault("native_spot", {})["pending"] = {
-            job_id: {"source": 13, "target": 240, "image": self.config["image"], "page": "p",
-                     "spool": "/project/usnmocr/results/7", "at": NOW, "stage": "queued"}}
-        self.results_in()
-        self.fake.actions.clear()
-        with contextlib.redirect_stderr(io.StringIO()):
-            event = self.tick(NOW + 60)
-        self.assertEqual(event["journal_faults"], 1)
-        self.assertEqual(self.state["native_spot"]["pending"][job_id]["stage"], "queued")
-        self.assertEqual(sum(host == 240 for _, host in self.native_submissions()), 4)
 
     def test_a_replays_room_is_counted_from_the_admission_inventory_when_nothing_is_submitted(self):
         # #1780 review: side by side, another plan filled peer 240 after this tick's first

@@ -820,10 +820,6 @@ pub struct Waiting {
     pub new: Vec<String>,
 }
 
-/// The tick refuses a plan with more pages than this whose journals don't name one job
-/// (JOURNAL_FAULT_PAGES in batch_scheduler.py, #1698), so the refill stops for it too.
-const JOURNAL_FAULT_PAGES: usize = 20;
-
 /// What a refill knows of the server and the journals.
 #[derive(Debug)]
 pub struct View<'a> {
@@ -1014,30 +1010,11 @@ impl View<'_> {
     }
 
     /// A page's current job among the plan's own journals of it: its first job, or the last
-    /// reviewed retry of it (owned_records in the tick). None where the tick would stop or pass the
-    /// page over.
+    /// reviewed retry of it (owned_records in the tick). None where the tick would stop.
     fn current<'j>(&self, history: &[&'j Journal]) -> Option<&'j Journal> {
         if !history.iter().all(|j| self.allocated(j)) {
             return None;
         }
-        self.one_job(history)
-    }
-
-    /// Each page's one job among the plan's own journals of it, or None when they don't name one.
-    fn named<'j>(&self, journals: &'j Journals) -> BTreeMap<&'j str, Option<&'j str>> {
-        let mut histories: BTreeMap<&str, Vec<&Journal>> = BTreeMap::new();
-        for journal in journals.values().filter(|j| self.own(j)) {
-            histories.entry(journal.page()).or_default().push(journal);
-        }
-        histories
-            .into_iter()
-            .map(|(page, history)| (page, self.one_job(&history).map(|j| j.job.id.as_str())))
-            .collect()
-    }
-
-    /// The job that a page's journals name (current_journal in the tick), whatever their
-    /// allocation. None when they don't name one (#1698).
-    fn one_job<'j>(&self, history: &[&'j Journal]) -> Option<&'j Journal> {
         let (mut retries, roots): (Vec<&Journal>, Vec<&Journal>) =
             history.iter().copied().partition(|j| j.is_retry());
         let mut current = self.last_root(&roots)?;
@@ -1142,14 +1119,10 @@ impl View<'_> {
         let soft = global_cap - counted;
         let global_room = s.hard_cap.map_or(soft, |hard| soft.min(hard - all)) - s.gold_room();
 
-        // Results that wait for the tick to collect them. Those of a page whose journals don't name
-        // one job wait for an operator (#1698), so they don't hold the others back.
-        let named = self.named(journals);
-        let faulty = named.values().filter(|job| job.is_none()).count() > JOURNAL_FAULT_PAGES;
+        // Results that wait for the tick to collect them.
         let backlog = journals
             .iter()
             .filter(|(id, j)| self.own(j) && !self.settled(j) && i.spooled(id))
-            .filter(|(_, j)| named.get(j.page()).is_some_and(Option::is_some))
             .count() as i64;
         let unsent = app.map(|counts| counts.unsent);
         let open = backlog <= s.refill_under
@@ -1168,8 +1141,6 @@ impl View<'_> {
                 || (pending < high && (going_on || truthy(&self.state.refilling))));
         let closed = if s.drain {
             Some("draining")
-        } else if faulty {
-            Some("journal_faults")
         } else if capped {
             Some("journal_soft_cap")
         } else if backlog > 0 && !open {
@@ -1194,7 +1165,7 @@ impl View<'_> {
             global_room,
             journal_room,
             closed,
-            no_submit: s.drain || faulty || (backlog > 0 && !open) || high == 0,
+            no_submit: s.drain || (backlog > 0 && !open) || high == 0,
             refilling,
         }
     }
@@ -1273,8 +1244,7 @@ impl View<'_> {
     /// oldest refusal first. `among` names the pages to look at, or all of them.
     ///
     /// A page that another plan has a journal of is the tick's to settle, and so is one without a
-    /// usable claim. A page whose own journals, settled ones too, don't name this one job waits for
-    /// an operator (#1698).
+    /// usable claim.
     pub fn unsent<'j>(
         &self,
         journals: &'j Journals,
@@ -1287,7 +1257,6 @@ impl View<'_> {
             .filter(|j| !self.own(j))
             .map(Journal::page)
             .collect();
-        let named = self.named(journals);
         let mut jobs: Vec<&Journal> = self
             .roots(journals, claims)?
             .into_iter()
@@ -1299,7 +1268,6 @@ impl View<'_> {
                     && !self.settled_unsent(&journal.job.id)
                     && !self.settled(journal)
                     && !others.contains(page)
-                    && named.get(page) == Some(&Some(journal.job.id.as_str()))
                     && claims.get(page).is_some_and(|c| c.usable(now))
             })
             .map(|(_, journal)| journal)
@@ -1685,59 +1653,6 @@ mod tests {
             view.limits(&Journals::new(), None, true).closed,
             Some("no_active_hosts")
         );
-    }
-
-    /// The tick passes over a page whose journals name no one job, so its results wait for an
-    /// operator (#1698) and are no backlog.
-    #[test]
-    fn a_result_of_a_page_with_faulty_journals_is_no_backlog() {
-        let s = settings(&config(), "").unwrap();
-        let i = inventory(json!({"pending_workunits": 0, "existing_jobs": [id(1)],
-            "jobs": {id(1): {"stage": "submitted", "spool": "x"}}}));
-        let state = State::default();
-        let view = View {
-            settings: &s,
-            inventory: &i,
-            state: &state,
-        };
-        let mut journals: Journals = [journal(1, "plan-1", "submitted", json!({}))].into();
-        let closed = |journals: &Journals| view.limits(journals, None, false).closed;
-        assert_eq!(closed(&journals), Some("collection_backlog"));
-        let (_, mut twin) = journal(1, "plan-1", "reserved", json!({}));
-        twin.job.id = id(2);
-        journals.insert(id(2), twin);
-        assert_eq!(closed(&journals), None);
-    }
-
-    /// The tick refuses the plan past 20 such pages, so the worker makes and submits nothing.
-    #[test]
-    fn a_plan_with_too_many_faulty_pages_is_neither_refilled_nor_submitted() {
-        let s = settings(&config(), "").unwrap();
-        let i = inventory(json!({"pending_workunits": 0}));
-        let state = State::default();
-        let view = View {
-            settings: &s,
-            inventory: &i,
-            state: &state,
-        };
-        let mut journals = Journals::new();
-        for (pages, closed) in [(20, None), (21, Some("journal_faults"))] {
-            for n in 1..=pages {
-                for of in [n, n + 100] {
-                    let (_, mut twin) = journal(n, "plan-1", "published", json!({}));
-                    twin.job.id = id(of);
-                    journals.insert(id(of), twin);
-                }
-            }
-            let limits = view.limits(&journals, None, false);
-            assert_eq!(limits.closed, closed, "{pages}");
-            assert_eq!(limits.no_submit, closed.is_some(), "{pages}");
-        }
-        // Another plan's faulty pages are its own.
-        for journal in journals.values_mut() {
-            journal.plan = Some("plan-2".into());
-        }
-        assert_eq!(view.limits(&journals, None, false).closed, None);
     }
 
     /// Main's own marks and caps, with gold units in flight and without.
@@ -2394,50 +2309,6 @@ mod tests {
             .waiting(&moved, &claims, 0.0)
             .unwrap_err()
             .is::<Stopped>());
-    }
-
-    #[test]
-    fn a_page_whose_own_journals_name_no_one_job_is_not_sent() {
-        let s = settings(&config(), "").unwrap();
-        let i = inventory(json!({}));
-        let bound = json!({"page": page(1), "queued_at": "b", "timeout_secs": 60});
-        let sent = |others: &[(&str, Value)], retries: Value| {
-            let state = State::parse(&json!({"deadline_retries": retries}).to_string()).unwrap();
-            let mut claims = Claims::new(&state, BTreeSet::new());
-            claims.apply(&Entry::claimed(item(1, 1)).unwrap()).unwrap();
-            let view = View {
-                settings: &s,
-                inventory: &i,
-                state: &state,
-            };
-            let mut last = journal(9, "plan-1", "reserved", json!({})).1;
-            last.job.message.page = Some(page(1));
-            last.job.message.queued_at = "b".into();
-            let mut journals: Journals = [(id(9), last)].into();
-            for (n, (stage, more)) in (1..).zip(others) {
-                let mut other = journal(n, "plan-1", stage, more.clone()).1;
-                other.job.message.page = Some(page(1));
-                other.job.message.queued_at = "a".into();
-                journals.insert(id(n), other);
-            }
-            let unsent = view.unsent(&journals, &claims, 1000.0, None).unwrap();
-            unsent.iter().map(|j| j.job.id.clone()).collect::<Vec<_>>()
-        };
-        let none = json!({});
-        assert_eq!(sent(&[], none.clone()), [id(9)]);
-        // A first job that is settled is one all the same (#1698).
-        assert!(sent(&[("published", json!({}))], none.clone()).is_empty());
-        assert!(sent(&[("reserved", json!({"held": "scope held"}))], none.clone()).is_empty());
-        assert!(sent(&[("failed", json!({}))], none.clone()).is_empty());
-        // Unless it failed and this job is the deadline retry of it.
-        assert_eq!(
-            sent(&[("failed", json!({}))], json!({ id(1): bound })),
-            [id(9)]
-        );
-        // A retry of a job that is not there.
-        let stray =
-            json!({"retry": {"previous_job": id(7), "app_version_num": 7, "previous_attempt": 0}});
-        assert!(sent(&[("failed", stray)], none).is_empty());
     }
 
     #[test]
