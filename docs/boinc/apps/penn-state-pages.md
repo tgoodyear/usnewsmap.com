@@ -65,7 +65,8 @@ scheduler sends the job to nobody. The jobs' kind in the [job gate](../server/jo
 
 Export refuses claims, deadline retries, line reads and the column cut for these batches. The
 bundler, `usnm_ocr_native` and the retry command refuse the pages too. To try a page again,
-export it in a new plan with another `--timeout-secs`.
+export it in a new plan with another `--timeout-secs` (`HANDOFF_TIMEOUT_SECS` in the export
+step). The job id doesn't depend on the plan, so the same settings give the same job.
 
 ## Results
 
@@ -74,6 +75,19 @@ directory (`text.txt`, `layout.xml`, `result.json`) and marks the record held:
 `Penn State page <doc_id> of <batch> is not ingested yet (#1592)`. Nothing reaches the curated
 pages or the ALTO store.
 
-Keep these plans small for now. `archive_history.py` archives a published page, or a held one
-that has a queue claim, and a Penn State record is neither. Its records stay in the hand-off
-directory and count toward the limit on job records that every plan shares.
+## Archive the records
+
+A held record stays in the hand-off directory and counts toward the limit on job records that
+every plan shares. `archive_history.py dispatch --include-penn-state` moves it out, with the
+scan copy and the spool files. The job's `accepted/` directory stays where it is, because it
+holds the only copy of the reading until something uses it. The flag is off by default. Without
+it these records stay, so keep the plans small.
+
+Penn State plans have no controller, so the flag goes on another plan's archive run.
+[Archive Penn State records](../server/batch-scheduler.md#archive-penn-state-records-1592) has
+the checks, the install order and the restore step.
+
+Export refuses an archived page in the same plan, with `read already and the record archived`.
+Leave those pages out of `HANDOFF_PAGES`. `HANDOFF_JOBS` doesn't help here, because there is no
+record to keep. To read such a page again, use a new plan with a different `HANDOFF_TIMEOUT_SECS`. A
+new plan with the same settings gives the same job id and is refused too.

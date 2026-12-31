@@ -706,6 +706,45 @@ mod tests {
     }
 
     /// A pull that meets another process at work waits for it, and then looks for its job.
+    /// The export step in handoff-job.sh reads a Penn State page's job with this call. Once
+    /// `archive_history.py --include-penn-state` has moved the record out, `accepted/` without
+    /// `record.json` is how it knows the page was read (#1592).
+    #[tokio::test]
+    async fn get_shows_an_archived_job_by_its_accepted_result_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let store = usnm_store::open(root.to_str().unwrap()).unwrap();
+        let from = dir.path().join("job");
+        for name in [
+            "record.json",
+            "page",
+            "accepted/text.txt",
+            "accepted/result.json",
+        ] {
+            let path = from.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let prefix = "dispatch/jobs/a";
+        put(store.as_ref(), &from, prefix).await.unwrap();
+        let before = dir.path().join("before");
+        assert_eq!(get(store.as_ref(), prefix, &before).await.unwrap(), 4);
+        assert!(before.join("record.json").is_file());
+        for name in ["record.json", "page"] {
+            std::fs::remove_file(root.join(prefix).join(name)).unwrap();
+        }
+        let after = dir.path().join("after");
+        assert_eq!(get(store.as_ref(), prefix, &after).await.unwrap(), 2);
+        assert!(after.join("accepted/result.json").is_file());
+        assert!(!after.join("record.json").exists());
+        // A job that was never exported leaves nothing.
+        let never = dir.path().join("never");
+        let n = get(store.as_ref(), "dispatch/jobs/b", &never)
+            .await
+            .unwrap();
+        assert_eq!((n, never.exists()), (0, false));
+    }
+
     #[tokio::test]
     async fn a_pull_waits_for_the_state_directory() {
         let id = "a".repeat(64);

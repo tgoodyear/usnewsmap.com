@@ -220,6 +220,8 @@ python3 boinc/scripts/setup_mac_volunteer.py
 python3 boinc/scripts/setup_mac_volunteer.py --apply --authenticator <YOUR_ACCOUNT_KEY>
 ```
 
+On a Mac with Podman, the script also limits the container tasks to what BOINC's VM can hold ([how it does that](#container-task-limits)).
+
 #### Native CPU app (`usnm_quality`)
 
 `usnm_quality` is published as a native Mach-O executable for both `arm64-apple-darwin` and `x86_64-apple-darwin`. It runs directly in the BOINC slot directory with **no Podman installation or Linux VM required**.
@@ -284,11 +286,36 @@ documented Linux multi-CPU and GPU pilot requirements or task resource limits.
    | 16 GiB | 10            |
    | 24 GiB | 15            |
 
-   Pick one of two ways to make the numbers agree: raise the VM's RAM as
-   described next, or lower the task count with `<project_max_concurrent>` (or
-   BOINC's "Use at most N% of the CPUs"). The scheduler cannot do this for you,
-   because it sees the Mac's host RAM, not the VM's. Other containers in the same
-   VM use its memory too, so leave room for them.
+   The scheduler cannot do this for you, because it sees the Mac's host RAM, not
+   the VM's. The onboarding script sets the limit, as described next. To run more
+   tasks at once, raise the VM's RAM. Other containers in the same VM use its
+   memory too, so leave room for them.
+
+   <a id="container-task-limits"></a>**Let the script set the limit.** Once
+   BOINC's VM exists, run `setup_mac_volunteer.py` from the section above. It reads
+   the VM's memory through `Run_Podman`, applies the rule, and sets a
+   `<max_concurrent>` for each container app in the project's `app_config.xml`.
+   BOINC has no limit for a group of apps, so the script divides the number: 1 for
+   `usnm_gold` and the rest for `usnm_ocr`. An 8 GiB VM gets 1 and 3. When there is
+   no `usnm_gold` work, that one place stays empty.
+
+   - The preview shows the limits under `container_task_limits` and writes nothing.
+     `--apply` writes them, and BOINC reads them without a restart. If tasks already
+     run out of memory, click **No new tasks** and let the container tasks finish
+     first: a paused task keeps its memory in the VM.
+   - Every other setting in the file stays, and so does a limit of yours that is
+     lower. The previous version is saved beside it as
+     `app_config.xml.usnm-backup`.
+   - Native apps, such as `usnm_qwen` and `usnm_quality`, are not limited. The script
+     does not set `<project_max_concurrent>`, because that would hold them back too.
+   - If BOINC has no VM yet, the script says so and sets no limits. Run it again
+     when the VM exists.
+   - A VM below 4 GiB can't hold one task of each app. BOINC can't limit an app to
+     less than one task, so the script sets 1 for each and warns you to raise the
+     memory.
+   - If this Mac has not had work from one of the two apps yet, the Event Log may say
+     that `app_config.xml` refers to an unknown application. The limit applies once
+     that app's work arrives.
 
    <a id="raise-the-vms-memory"></a>**Raise the VM's memory.** Do this if a task
    log shows `tesseract exited with signal: 9 (SIGKILL)` or
@@ -313,7 +340,15 @@ documented Linux multi-CPU and GPU pilot requirements or task resource limits.
 
       The last command should show the new memory.
 
-   4. Open BOINC Manager and click **Allow new tasks**.
+   4. Open BOINC Manager, then raise the task limits to match the new memory:
+
+      ```sh
+      python3 boinc/scripts/setup_mac_volunteer.py --apply --raise-task-limits
+      ```
+
+      Without `--raise-task-limits` the script keeps the lower limits from before.
+
+   5. Click **Allow new tasks**.
 
    **When the VM runs out of memory** its kernel kills a process, even though
    every task is inside its own limit. The VM's kernel log then shows

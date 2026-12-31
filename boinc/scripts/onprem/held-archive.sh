@@ -101,6 +101,10 @@
 # export its page again under the same id. Run it by itself, with the controller paused. Install the archive tool and the
 # batch_scheduler.py beside it that know the flag, on the controller host, before setting it.
 #
+# --include-penn-state (#1592; default off) also archives the Penn State pages whose checked result is
+# kept, whichever plan exported them. Their accepted/ files stay in the hand-off. Install the bridge
+# image whose export knows such a page, and the archive tool on both hosts, before setting it.
+#
 # --gold-wait-hours N (default 0, off) leaves a held page whose BOINC host only lacked a gold report on
 # the hand-off for N hours. Once the host has a report its page can be published from there; an archived
 # page needs an operator's restore first. At most --gold-wait-pages of them stay (default 20000), the
@@ -251,7 +255,7 @@ PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
 SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0 ALONGSIDE=false SHORT_PAUSE=false COPY_BESIDE=false
 YIELD_BACKLOG=0 YIELD_JOURNALS=0
-INCLUDE_FAILED=false FAILED_MIN_AGE=168
+INCLUDE_FAILED=false FAILED_MIN_AGE=168 INCLUDE_PENN_STATE=false
 GOLD_WAIT_HOURS=0 GOLD_WAIT_PAGES=20000 GOLD_WAIT_JOURNALS=0
 # How old the state file's counts may be, in seconds, to hold a batch back.
 YIELD_STATE_SECS=10800
@@ -278,6 +282,7 @@ while [ $# -gt 0 ]; do
     --pages) [ $# -ge 2 ] || usage; PAGES=$2; shift 2 ;;
     --min-age-hours) [ $# -ge 2 ] || usage; MIN_AGE=$2; shift 2 ;;
     --include-failed) INCLUDE_FAILED=true; shift ;;
+    --include-penn-state) INCLUDE_PENN_STATE=true; shift ;;
     --failed-min-age-hours) [ $# -ge 2 ] || usage; FAILED_MIN_AGE=$2; shift 2 ;;
     --gold-wait-hours) [ $# -ge 2 ] || usage; GOLD_WAIT_HOURS=$2; shift 2 ;;
     --gold-wait-pages) [ $# -ge 2 ] || usage; GOLD_WAIT_PAGES=$2; shift 2 ;;
@@ -342,6 +347,7 @@ done
 # What every dispatch call gets, dry runs and pre-copies included.
 [[ $GOLD_WAIT_JOURNALS =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "--gold-wait-journals-under is a number"
 HELD_ARGS=(--include-held) GOLD_WAIT=false
+if $INCLUDE_PENN_STATE; then HELD_ARGS+=(--include-penn-state); fi
 if [ "$((10#$GOLD_WAIT_HOURS))" -gt 0 ]; then
   GOLD_WAIT=true
   HELD_ARGS+=(--gold-wait-hours "$GOLD_WAIT_HOURS" --gold-wait-pages "$GOLD_WAIT_PAGES"
