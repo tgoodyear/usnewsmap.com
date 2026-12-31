@@ -5,8 +5,14 @@
 #
 #   check-mac-ocr-image.sh --version 1.14
 set -euo pipefail
-[ $# -eq 2 ] && [ "$1" = --version ] || { sed -n '2,6s/^# \{0,1\}//p' "$0" >&2; exit 2; }
-version=$2
+version=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version) version=${2:?}; shift 2 ;;
+    *) version=; break ;;
+  esac
+done
+[ -n "$version" ] || { sed -n '2,6s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 data='/Library/Application Support/BOINC Data'
 home='/Library/Application Support/BOINC podman'
