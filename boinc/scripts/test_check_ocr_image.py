@@ -89,8 +89,15 @@ class CheckOcrImage(unittest.TestCase):
 
     @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux only")
     def test_children_finds_a_process_below_another(self):
-        self.assertIn(os.getpid(), check.children(os.getppid()))
-        self.assertEqual(check.children(-1), {})
+        self.assertIn(os.getpid(), check.children(os.getppid(), check.process_stats()))
+        self.assertEqual(check.children(-1, check.process_stats()), {})
+
+    def test_children_reads_a_list_of_stat_lines(self):
+        # As check_mac_ocr_image.py gets them from Podman's VM; a name can hold spaces and brackets.
+        line = "{} ({}) S {} " + "0 " * 9 + "{} 1 0 0"
+        stats = [line.format(1, "init", 0, 0), line.format(7, "a (b) c", 1, 0), line.format(8, "tesseract", 7, 5),
+                 line.format(9, "other", 1, 0)]
+        self.assertEqual(check.children(7, stats), {7: ("S", "a (b) c", 1), 8: ("S", "tesseract", 6)})
 
 
 if __name__ == "__main__":
