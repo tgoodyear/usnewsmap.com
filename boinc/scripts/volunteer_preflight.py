@@ -29,6 +29,13 @@ try:
 except ModuleNotFoundError:  # Python 3.9 / 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
+# Seconds a timed-out command gets to end after SIGTERM, and again after SIGKILL.
+STOP_GRACE = 10
+TIMEOUT_ADVICE = (
+    "The command may be stuck, or the disk or network may be slow. Start the BOINC service again. "
+    "If the same command times out, restart the computer, which also ends every program and container running on it. "
+    "The preflight did not change or delete your other containers or images."
+)
 MEMORY = 1536 * 1024 * 1024
 PIDS = 64
 CPU = "100000 100000"
@@ -67,6 +74,10 @@ while [ "$remaining" -gt 0 ]; do sleep 1; remaining=$((remaining - 1)); done
 
 class PreflightError(RuntimeError):
     pass
+
+
+class CommandTimeout(PreflightError):
+    """A command did not finish in time, which says nothing about what it was checking."""
 
 
 class JobLimits(NamedTuple):
@@ -300,10 +311,64 @@ def probe_script(workdir: str = WORKDIR) -> str:
     return PROBE.replace("/work", workdir)
 
 
+def stop_group(process):
+    """Stop a command we started and the children still in its process group, and nothing else.
+
+    Rootless Podman does its work in a child, so killing only the command can leave the hung part
+    running. The command is not reaped until the last signal is sent: until then the kernel cannot
+    give its process group number to another program. SIGTERM comes first so that Podman can finish
+    a storage write. Its pause process and container monitors have sessions of their own.
+    """
+    if process.returncode is not None:
+        return
+    try:
+        signal_group(process, signal.SIGTERM)
+        deadline = time.monotonic() + STOP_GRACE
+        while time.monotonic() < deadline:
+            if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                break
+            time.sleep(0.05)
+    finally:
+        signal_group(process, signal.SIGKILL)
+    try:
+        process.wait(timeout=STOP_GRACE)
+    except subprocess.TimeoutExpired:
+        pass  # Stuck in the kernel, where no signal reaches it. Report the timeout instead of waiting.
+
+
+def signal_group(process, signum):
+    try:
+        os.killpg(process.pid, signum)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_bounded(args, timeout):
+    """subprocess.run with captured text, but a timeout or an interrupt stops the whole process group."""
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except BaseException:
+        stop_group(process)
+        raise
+    finally:
+        process.stdout.close()
+        process.stderr.close()
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
+def command_name(args):
+    """The command without its options: `podman info`, `podman image inspect`."""
+    options = next((index for index, arg in enumerate(args) if arg.startswith("-")), len(args))
+    return " ".join(args[:min(options, 3)])
+
+
 def run(args, timeout=180):
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as error:
+        result = run_bounded(args, timeout)
+    except subprocess.TimeoutExpired as error:
+        raise CommandTimeout(f"`{command_name(args)}` timed out after {timeout} seconds and was stopped.") from error
+    except OSError as error:
         raise PreflightError(f"Cannot run {args[0]}: {error}") from error
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()[-3000:]
@@ -365,6 +430,14 @@ def check_info(info):
         raise PreflightError("Podman must run rootless as the BOINC service user, not root.")
     if host.get("cgroupVersion") != "v2" or host.get("cgroupManager") != "systemd":
         raise PreflightError("Rootless Podman needs cgroup v2 and its systemd cgroup manager. Use the volunteer setup helper.")
+
+
+def cleanup_failure(first, cleanup_error):
+    """Keep the error that ended the probe: with a stuck Podman the cleanup fails as well."""
+    timed_out = isinstance(first, CommandTimeout) or isinstance(cleanup_error, CommandTimeout)
+    before = f"{first} " if first is not None else ""
+    return (CommandTimeout if timed_out else PreflightError)(
+        f"{before}Preflight cleanup failed; BOINC remains stopped: {cleanup_error}")
 
 
 def state(name, runner):
@@ -488,15 +561,18 @@ def preflight(data_dir, image, runner=None, service=None, job_toml=None, job_tom
     try:
         runner(["podman", "run", "--rm", "--name", hello_name, "docker.io/library/hello-world"], timeout=180)
     finally:
+        first = sys.exc_info()[1]
         cleanup_error = None
         try:
             runner(["podman", "rm", "--force", "--ignore", hello_name])
         except PreflightError as error:
             cleanup_error = error
         if cleanup_error is not None:
-            raise PreflightError(f"Preflight cleanup failed; BOINC remains stopped: {cleanup_error}")
+            raise cleanup_failure(first, cleanup_error)
     try:
         runner(["podman", "image", "inspect", image])
+    except CommandTimeout:
+        raise  # Says nothing about the image; a pull would hang for up to 30 minutes more.
     except PreflightError:
         runner(["podman", "pull", image], timeout=1800)
     last_values = {}
@@ -517,6 +593,8 @@ def preflight(data_dir, image, runner=None, service=None, job_toml=None, job_tom
             try:
                 runner(create_cmd)
                 runner(["podman", "start", name], timeout=300)
+            except CommandTimeout:
+                raise
             except PreflightError as error:
                 if limits.use_gpu:
                     raise PreflightError(
@@ -546,6 +624,7 @@ def preflight(data_dir, image, runner=None, service=None, job_toml=None, job_tom
             last_values = values
         finally:
             # Never target a volunteer task or prune the user's runtime/storage.
+            first = sys.exc_info()[1]
             cleanup_error = None
             try:
                 runner(["podman", "rm", "--force", "--ignore", name])
@@ -554,7 +633,7 @@ def preflight(data_dir, image, runner=None, service=None, job_toml=None, job_tom
             if cleanup_error is None:
                 shutil.rmtree(scratch)
             else:
-                raise PreflightError(f"Preflight cleanup failed; BOINC remains stopped: {cleanup_error}")
+                raise cleanup_failure(first, cleanup_error)
     return {"rootless": True, "slot_io": True, "pause_resume": True, "kernel_limits": last_values,
             "disk_cold_required_bytes": required, "disk_free_bytes": disk_free}
 
@@ -649,6 +728,8 @@ def main():
         result = preflight(args.data_dir, args.image, service=args.service, job_tomls=args.job_toml)
     except (PreflightError, OSError, KeyError, ValueError, json.JSONDecodeError) as error:
         print(f"BOINC host preflight FAILED: {error}", file=sys.stderr)
+        if isinstance(error, CommandTimeout):
+            print(TIMEOUT_ADVICE, file=sys.stderr)
         return 1
     print("BOINC host preflight passed: " + json.dumps(result, sort_keys=True))
     return 0

@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 from collections import namedtuple
 import shlex
 from pathlib import Path
+import signal
+import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -509,7 +513,7 @@ class PreflightTest(unittest.TestCase):
         elapsed = 0
         probe_lifetime = 0
 
-        def slow_command(args, capture_output, text, timeout):
+        def slow_command(args, timeout):
             nonlocal elapsed, probe_lifetime
             minimum = 240 if args[1] == "start" else 45
             if timeout < minimum:
@@ -523,11 +527,45 @@ class PreflightTest(unittest.TestCase):
                     return pre.subprocess.CompletedProcess(args, 1, "", "probe exited")
             return pre.subprocess.CompletedProcess(args, 0, runtime(args, timeout), "")
 
-        with patch.object(pre.subprocess, "run", side_effect=slow_command):
+        with patch.object(pre, "run_bounded", side_effect=slow_command):
             pre.preflight(self.data, IMAGE)
         self.assertTrue(any(call[1] == "pause" for call in runtime.calls))
         self.assertTrue(any(call[1] == "unpause" for call in runtime.calls))
         self.assertTrue(any(call[1] == "rm" for call in runtime.calls))
+
+    def runner_that_times_out(self, runtime, *commands):
+        def runner(args, timeout=180):
+            if pre.command_name(args).startswith(commands):
+                runtime.calls.append(args)
+                raise pre.CommandTimeout(f"`{pre.command_name(args)}` timed out")
+            return runtime(args, timeout=timeout)
+        return runner
+
+    def test_hung_image_inspect_does_not_start_a_pull(self):
+        runtime = Runtime()
+        with self.assertRaisesRegex(pre.CommandTimeout, "podman image inspect"):
+            pre.preflight(self.data, IMAGE, self.runner_that_times_out(runtime, "podman image inspect"))
+        self.assertFalse(any(call[1] == "pull" for call in runtime.calls))
+
+    def test_cleanup_failure_keeps_the_first_error(self):
+        for first in ("podman run", "podman create"):
+            def runner(args, timeout=180, first=first, runtime=Runtime(), seen=[]):
+                if seen and args[1] == "rm":
+                    raise pre.PreflightError("podman rm failed: lock")
+                if pre.command_name(args) == first:
+                    seen.append(first)
+                    raise pre.CommandTimeout(f"`{first}` timed out")
+                return runtime(args, timeout=timeout)
+
+            with self.subTest(first=first), self.assertRaisesRegex(
+                    pre.CommandTimeout, f"`{first}` timed out Preflight cleanup failed.*podman rm failed: lock"):
+                pre.preflight(self.data, IMAGE, runner)
+
+    def test_hung_create_is_not_reported_as_a_gpu_setup_error(self):
+        gpu = Path(__file__).resolve().parents[2] / "boinc/apps/qwen/job-gpu.toml"
+        with self.assertRaises(pre.CommandTimeout) as caught:
+            pre.preflight(self.data, IMAGE, self.runner_that_times_out(Runtime(), "podman create"), job_toml=gpu)
+        self.assertNotIn("nvidia-ctk", str(caught.exception))
 
     def test_invalid_job_toml_is_rejected(self):
         bad_toml = self.data / "bad_job.toml"
@@ -603,6 +641,106 @@ class PreflightTest(unittest.TestCase):
 
             # Second call is idempotent
             pre._ensure_runtime_systemd_links(xdg_dir, 983, user_runtime_root=user_root)
+
+
+# Hangs like a stuck rootless Podman: the command waits for a child that does the work.
+HUNG_PODMAN = """#!/bin/sh
+echo "$*" >> "$STUB_DIR/calls"
+case " $STUB_HANG " in *" $1 "*) ;; *) echo '[]'; exit 0 ;; esac
+sh -c 'trap "$STUB_CHILD_TRAP" TERM; echo $$ > "$STUB_DIR/child"; while :; do sleep 0.05; done' &
+wait
+"""
+
+
+@unittest.skipUnless(Path("/proc/self/stat").exists(), "reads process states from /proc")
+class HungCommandTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.stub = self.dir / "podman"
+        self.stub.write_text(HUNG_PODMAN)
+        self.stub.chmod(0o755)
+        for patcher in (
+            patch.dict(os.environ, {"PATH": f"{self.dir}:{os.environ['PATH']}", "STUB_DIR": str(self.dir),
+                                    "STUB_HANG": "info", "STUB_CHILD_TRAP": "exit"}),
+            patch.object(pre, "STOP_GRACE", 0.5),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def running(self, pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
+    def assert_child_gone(self):
+        child = int((self.dir / "child").read_text())
+        deadline = time.monotonic() + 5
+        while self.running(child) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(self.running(child), "the hung command's child is still running")
+
+    def bystander(self):
+        """Another podman of the same user, which the preflight did not start."""
+        folder = self.dir / "bystander"
+        folder.mkdir()
+        process = subprocess.Popen([str(self.stub), "info"], start_new_session=True,
+                                   env={**os.environ, "STUB_DIR": str(folder)})
+        self.addCleanup(process.wait)
+        self.addCleanup(os.killpg, process.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while not (folder / "child").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return process
+
+    def test_timeout_stops_the_command_and_its_child_only(self):
+        other = self.bystander()
+        with self.assertRaises(pre.CommandTimeout) as caught:
+            pre.run(["podman", "info", "--format=json"], timeout=0.5)
+        self.assertEqual(str(caught.exception), "`podman info` timed out after 0.5 seconds and was stopped.")
+        self.assert_child_gone()
+        self.assertIsNone(other.poll())
+        self.assertTrue(self.running(int((self.dir / "bystander/child").read_text())))
+
+    def test_timeout_kills_a_child_that_ignores_sigterm(self):
+        with patch.dict(os.environ, {"STUB_CHILD_TRAP": ""}), self.assertRaises(pre.CommandTimeout):
+            pre.run(["podman", "info"], timeout=0.5)
+        self.assert_child_gone()
+
+    def test_interrupt_stops_the_command_and_its_child(self):
+        def interrupted(signum, frame):
+            raise pre.PreflightError("interrupted")
+
+        previous = signal.signal(signal.SIGALRM, interrupted)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        signal.setitimer(signal.ITIMER_REAL, 0.5)
+        with self.assertRaisesRegex(pre.PreflightError, "interrupted"):
+            pre.run(["podman", "info"], timeout=30)
+        self.assert_child_gone()
+
+    def test_finished_command_keeps_the_process_it_left_behind(self):
+        # Podman's pause process has to outlive the command that started it.
+        self.stub.write_text('#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $!\n')
+        left = int(pre.run(["podman", "info"], timeout=5))
+        self.addCleanup(os.kill, left, signal.SIGKILL)
+        self.assertTrue(self.running(left))
+
+    def test_main_names_the_hung_command_and_what_to_try(self):
+        errors = io.StringIO()
+        argv = ["preflight.py", "--data-dir", str(self.dir), "--image", IMAGE]
+        real = pre.run_bounded
+        previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        for signum, handler in previous.items():
+            self.addCleanup(signal.signal, signum, handler)
+        with patch.object(pre.sys, "argv", argv), patch.object(pre.os, "geteuid", return_value=1000), \
+                patch.object(pre, "run_bounded", side_effect=lambda args, timeout: real(args, 0.5)), \
+                patch.object(pre.sys, "stderr", errors):
+            self.assertEqual(pre.main(), 1)
+        self.assertIn("FAILED: `podman info` timed out after 180 seconds and was stopped.", errors.getvalue())
+        self.assertIn(pre.TIMEOUT_ADVICE, errors.getvalue())
+        self.assertEqual((self.dir / "calls").read_text().splitlines(), ["info --format=json"])
 
 
 class SetupTest(unittest.TestCase):
