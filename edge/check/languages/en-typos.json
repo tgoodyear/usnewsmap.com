@@ -1,0 +1,13 @@
+{
+  "guidance": [
+    "Only letters and digits count. Capitals and small letters count as the same, and punctuation doesn't count.",
+    "On older pages the long s (ſ), which looks like an f without the bar across, counts as s. A reading with f in its place doesn't match.",
+    "If a letter is too worn or blotted to tell which reading it supports, pick Can't tell."
+  ],
+  "intro": "Newspapers went to press in a hurry, and some words were printed wrong. Each task is one printed word. Your answers show us which programs copy a word as it was printed and which ones change it, so that people searching old newspapers get what the paper really said.",
+  "name": "English: words as printed",
+  "question": "Which reading matches the printed word, letter for letter?",
+  "rules": "The box marks one printed word. Pick the reading that has the same letters as the print, even if the word is misspelled. Don't pick a reading because it's the correct spelling. If neither matches, pick Neither matches and type the word as it is printed. If you can't make out the letters, pick Can't tell. If the box holds no letters, pick Not text.",
+  "title": "English newspapers: words as printed",
+  "unit": "words"
+}
