@@ -1010,11 +1010,18 @@ impl View<'_> {
     }
 
     /// A page's current job among the plan's own journals of it: its first job, or the last
-    /// reviewed retry of it (owned_records in the tick). None where the tick would stop.
+    /// reviewed retry of it (owned_records in the tick). None where the tick would stop or pass the
+    /// page over.
     fn current<'j>(&self, history: &[&'j Journal]) -> Option<&'j Journal> {
         if !history.iter().all(|j| self.allocated(j)) {
             return None;
         }
+        self.one_job(history)
+    }
+
+    /// The job that a page's journals name (current_journal in the tick), whatever their
+    /// allocation. None when they don't name one (#1698).
+    fn one_job<'j>(&self, history: &[&'j Journal]) -> Option<&'j Journal> {
         let (mut retries, roots): (Vec<&Journal>, Vec<&Journal>) =
             history.iter().copied().partition(|j| j.is_retry());
         let mut current = self.last_root(&roots)?;
@@ -1244,7 +1251,8 @@ impl View<'_> {
     /// oldest refusal first. `among` names the pages to look at, or all of them.
     ///
     /// A page that another plan has a journal of is the tick's to settle, and so is one without a
-    /// usable claim.
+    /// usable claim. A page whose own journals, settled ones too, don't name this one job waits for
+    /// an operator (#1698).
     pub fn unsent<'j>(
         &self,
         journals: &'j Journals,
@@ -1257,6 +1265,16 @@ impl View<'_> {
             .filter(|j| !self.own(j))
             .map(Journal::page)
             .collect();
+        let mut histories: BTreeMap<&str, Vec<&Journal>> = BTreeMap::new();
+        for journal in journals.values().filter(|j| self.own(j)) {
+            histories.entry(journal.page()).or_default().push(journal);
+        }
+        let named = |page: &str, journal: &Journal| {
+            histories
+                .get(page)
+                .and_then(|history| self.one_job(history))
+                .is_some_and(|one| one.job.id == journal.job.id)
+        };
         let mut jobs: Vec<&Journal> = self
             .roots(journals, claims)?
             .into_iter()
@@ -1268,6 +1286,7 @@ impl View<'_> {
                     && !self.settled_unsent(&journal.job.id)
                     && !self.settled(journal)
                     && !others.contains(page)
+                    && named(page, journal)
                     && claims.get(page).is_some_and(|c| c.usable(now))
             })
             .map(|(_, journal)| journal)
@@ -2309,6 +2328,50 @@ mod tests {
             .waiting(&moved, &claims, 0.0)
             .unwrap_err()
             .is::<Stopped>());
+    }
+
+    #[test]
+    fn a_page_whose_own_journals_name_no_one_job_is_not_sent() {
+        let s = settings(&config(), "").unwrap();
+        let i = inventory(json!({}));
+        let bound = json!({"page": page(1), "queued_at": "b", "timeout_secs": 60});
+        let sent = |others: &[(&str, Value)], retries: Value| {
+            let state = State::parse(&json!({"deadline_retries": retries}).to_string()).unwrap();
+            let mut claims = Claims::new(&state, BTreeSet::new());
+            claims.apply(&Entry::claimed(item(1, 1)).unwrap()).unwrap();
+            let view = View {
+                settings: &s,
+                inventory: &i,
+                state: &state,
+            };
+            let mut last = journal(9, "plan-1", "reserved", json!({})).1;
+            last.job.message.page = Some(page(1));
+            last.job.message.queued_at = "b".into();
+            let mut journals: Journals = [(id(9), last)].into();
+            for (n, (stage, more)) in (1..).zip(others) {
+                let mut other = journal(n, "plan-1", stage, more.clone()).1;
+                other.job.message.page = Some(page(1));
+                other.job.message.queued_at = "a".into();
+                journals.insert(id(n), other);
+            }
+            let unsent = view.unsent(&journals, &claims, 1000.0, None).unwrap();
+            unsent.iter().map(|j| j.job.id.clone()).collect::<Vec<_>>()
+        };
+        let none = json!({});
+        assert_eq!(sent(&[], none.clone()), [id(9)]);
+        // A first job that is settled is one all the same (#1698).
+        assert!(sent(&[("published", json!({}))], none.clone()).is_empty());
+        assert!(sent(&[("reserved", json!({"held": "scope held"}))], none.clone()).is_empty());
+        assert!(sent(&[("failed", json!({}))], none.clone()).is_empty());
+        // Unless it failed and this job is the deadline retry of it.
+        assert_eq!(
+            sent(&[("failed", json!({}))], json!({ id(1): bound })),
+            [id(9)]
+        );
+        // A retry of a job that is not there.
+        let stray =
+            json!({"retry": {"previous_job": id(7), "app_version_num": 7, "previous_attempt": 0}});
+        assert!(sent(&[("failed", stray)], none).is_empty());
     }
 
     #[test]

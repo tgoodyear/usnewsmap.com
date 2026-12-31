@@ -2974,6 +2974,28 @@ class NativePlanTests(unittest.TestCase):
         self.assertFalse(self.state.get("native_paused"), self.state.get("native_paused"))
         self.assertIn("selected", event)
 
+    def test_a_job_of_a_page_with_two_still_takes_its_hosts_room(self):
+        # #1698: the page is passed over, but its unit runs on.
+        self.config["native_hosts"] = [13, 5]
+        self.fake.cpus = {13: 2, 5: 2}
+        self.tick()
+        targets = dict(self.state["native_targets"])
+        mine = next(row for row in self.fake.rows if targets[row["job"]["id"]] == 13)
+        twin = copy.deepcopy(mine)
+        twin["job"]["id"] = "e" * 64
+        self.fake.rows.append(twin)
+        # A choice left on record for a job that never went out takes no room.
+        self.state["native_targets"][twin["job"]["id"]] = 5
+        done = next(job for job, host in targets.items() if host == 5)
+        self.fake.jobs[done]["spool"] = "/project/usnmocr/results/0"
+        self.fake.actions.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick()
+        self.assertEqual(event["journal_faults"], 1)
+        self.assertEqual([host for _, host in self.native_submissions()], [5])
+        self.assertEqual(self.state["native_targets"][mine["job"]["id"]], 13)
+        self.assertNotIn(twin["job"]["id"], self.state["native_targets"])
+
     def test_an_empty_host_list_sends_nothing(self):
         self.config["native_hosts"] = []
         event = self.tick()
@@ -5442,6 +5464,42 @@ class QueueModeTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             event = self.tick()
         self.assertEqual((event["journal_faults"], event["published"]), (1, 1))
+
+    def test_the_message_of_a_page_with_faulty_journals_stays_in_the_queue(self):
+        # A settled page's message is listed for `claim pull` to delete. One whose journals an
+        # operator has yet to put right is not, whichever plan they are of.
+        page, mine, other = self.with_two_jobs()
+        doc = page.replace("/", "_")
+        mine["stage"] = "published"
+        self.fake.jobs[mine["job"]["id"]]["spool"] = None
+        self.fake.assimilated.add(mine["job"]["id"])
+        twin = self.fake.rows[-1]
+        for rows in (self.fake.rows, [{**row, "plan": "queue-feed-13"} for row in self.fake.rows]):
+            self.assertEqual(batch.settled_messages(rows), {})
+        self.assertIn(doc, batch.settled_messages([row for row in self.fake.rows if row is not twin]))
+        listed = []
+        self.fake.publish_held = lambda pages: listed.append(pages)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.tick()
+            self.assertTrue(listed)
+            self.assertNotIn(batch.queue_message_sha256(mine["job"]["message"]), json.dumps(listed))
+            self.fake.rows.remove(twin)
+            self.tick()
+        self.assertIn(batch.queue_message_sha256(mine["job"]["message"]), json.dumps(listed[-1]))
+
+    def test_a_deadline_retry_settles_its_page_where_its_plan_is_known(self):
+        page, mine, _ = self.with_two_jobs()
+        plan, twin = mine["plan"], self.fake.rows[-1]
+        mine["stage"], twin["stage"] = "failed", "published"
+        twin["job"]["message"]["queued_at"] = "2026-11-09T00:00:00Z"
+        twin["job"]["engine"]["timeout_secs"] = 900
+        retries = {mine["job"]["id"]: {"page": page, "queued_at": "2026-11-09T00:00:00Z", "timeout_secs": 900}}
+        rows = [mine, twin]
+        self.assertEqual(batch.settled_messages(rows, None, {plan: retries}),
+                         {page.replace("/", "_"): {batch.queue_message_sha256(twin["job"]["message"])}})
+        # A plan whose state wasn't read: it can't be told from a fault, so the message stays.
+        for unknown in (None, {}, {"queue-feed-99": retries}, {plan: None}):
+            self.assertEqual(batch.settled_messages(rows, None, unknown), {})
 
     def test_what_a_quarantine_of_journals_takes(self):
         page, mine, other = self.with_two_jobs()

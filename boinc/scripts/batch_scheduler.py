@@ -3429,6 +3429,45 @@ class JournalFault(ValueError):
     """One page's own journals don't name one current job (#1698)."""
 
 
+def current_journal(page, history, deadline_retries=None, check_roots=lambda roots: None):
+    """The current job's journal among one plan's journals of a page: its one root, or the last
+    reviewed retry of it. JournalFault when they don't name one. `check_roots` gets the roots,
+    a deadline retry's dead-lettered ones too, once one of them is known to be the page's."""
+    def one_job(found, message):
+        if not found:
+            raise JournalFault(message)
+
+    roots = [record for record in history if not record.get("retry")]
+    chain = roots
+    if len(roots) > 1 and deadline_retries:
+        roots = deadline_retried(page, roots, deadline_retries)
+    one_job(len(roots) == 1, "multiple jobs for one allocated page; reconcile before feeding")
+    check_roots(chain)
+    current = roots[0]
+    remaining = [record for record in history if record.get("retry")]
+    while remaining:
+        children = [record for record in remaining
+                    if record["retry"].get("previous_job") == current["job"]["id"]]
+        one_job(len(children) == 1 and current["stage"] == "failed",
+                "invalid or branching reviewed retry lineage")
+        child = children[0]
+        job, parent = child["job"], current["job"]
+        one_job(job.get("v") == 2 and job.get("retry_of") == parent["id"]
+                and type(job.get("attempt")) is int
+                and job["attempt"] == parent.get("attempt", 0) + 1
+                and child["retry"].get("previous_attempt") == parent.get("attempt", 0)
+                and type(child["retry"].get("app_version_num")) is int
+                and child["retry"]["app_version_num"] > 0
+                and job["message"].get("language") == parent["message"].get("language")
+                and job["message"].get("reason") == parent["message"].get("reason")
+                and job["engine"]["image"].startswith("sha256:")
+                and ID.fullmatch(job["engine"]["image"][7:]),
+                "invalid reviewed retry lineage")
+        remaining.remove(child)
+        current = child
+    return current
+
+
 def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None,
                   sibling_deadline_retries=None, quarantine=False):
     """Each allocated page's current journal: its one root, or its last reviewed retry
@@ -3490,42 +3529,6 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         by_page.setdefault(page, []).append(record)
     owned, images, faults = {}, worker_pins(config), {}
 
-    def one_job(found, message):
-        if not found:
-            raise JournalFault(message)
-
-    def current_job(page, history):
-        roots = [record for record in history if not record.get("retry")]
-        chain = roots
-        if len(roots) > 1 and deadline_retries:
-            roots = deadline_retried(page, roots, deadline_retries)
-        one_job(len(roots) == 1, "multiple jobs for one allocated page; reconcile before feeding")
-        # A deadline retry's dead-lettered roots are the plan's too.
-        check_images(chain)
-        current = roots[0]
-        remaining = [record for record in history if record.get("retry")]
-        while remaining:
-            children = [record for record in remaining
-                        if record["retry"].get("previous_job") == current["job"]["id"]]
-            one_job(len(children) == 1 and current["stage"] == "failed",
-                    "invalid or branching reviewed retry lineage")
-            child = children[0]
-            job, parent = child["job"], current["job"]
-            one_job(job.get("v") == 2 and job.get("retry_of") == parent["id"]
-                    and type(job.get("attempt")) is int
-                    and job["attempt"] == parent.get("attempt", 0) + 1
-                    and child["retry"].get("previous_attempt") == parent.get("attempt", 0)
-                    and type(child["retry"].get("app_version_num")) is int
-                    and child["retry"]["app_version_num"] > 0
-                    and job["message"].get("language") == parent["message"].get("language")
-                    and job["message"].get("reason") == parent["message"].get("reason")
-                    and job["engine"]["image"].startswith("sha256:")
-                    and ID.fullmatch(job["engine"]["image"][7:]),
-                    "invalid reviewed retry lineage")
-            remaining.remove(child)
-            current = child
-        return current
-
     def check_images(roots):
         for record in roots:
             require(record["job"]["engine"]["image"] in images,
@@ -3533,7 +3536,7 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
 
     for page, history in by_page.items():
         try:
-            owned[page] = current_job(page, history)
+            owned[page] = current_journal(page, history, deadline_retries, check_images)
         except JournalFault as error:
             if not quarantine:
                 raise
@@ -5165,7 +5168,28 @@ def claimed_messages(claims, sibling_claims=None):
     return found
 
 
-def settled_messages(records, claimed=None):
+def faulty_pages(records, deadline_retries=None):
+    """The pages of which some plan's own journals don't name one current job (#1698).
+    `deadline_retries` is plan -> the controller state's entry of that name. A deadline retry of a
+    plan whose state wasn't read can't be told from a second job, so its page counts too."""
+    histories = {}
+    for record in records:
+        message = (record.get("job") or {}).get("message")
+        page = message.get("page") if isinstance(message, dict) else None
+        if isinstance(page, str):
+            histories.setdefault((str(record.get("plan")), page), []).append(record)
+    found = set()
+    for (plan, page), history in histories.items():
+        if len(history) == 1 and not history[0].get("retry"):
+            continue
+        try:
+            current_journal(page, history, (deadline_retries or {}).get(plan))
+        except JournalFault:
+            found.add(page)
+    return found
+
+
+def settled_messages(records, claimed=None, deadline_retries=None):
     """Doc id -> the queue message sha256s of journals, of any plan, settled for good with a
     result: published, kept by a held scope (#835), or a reserved first attempt the history
     archive holds published (`archived_run`, whose claim renew_held no longer renews). Such a
@@ -5179,8 +5203,12 @@ def settled_messages(records, claimed=None):
     11 Nov 2026), so the sha256 written out again matches nothing. `claimed` (claimed_messages)
     holds the shas `claim pull` recorded; when the message's own sha256 isn't among a page's
     claims, a neighbouring score's is tried, and one that is among them is listed too. A sha256
-    nobody claimed is never listed, so a newer message of the page stays new work."""
+    nobody claimed is never listed, so a newer message of the page stays new work.
+
+    No message of a page in `faulty_pages` is listed, whatever plan's journals are at fault: the
+    queue keeps it until an operator has put them right (#1698)."""
     claimed = claimed or {}
+    faulty = faulty_pages(records, deadline_retries)
     found = {}
     for record in records:
         if not (record.get("stage") == "published" or kept_by_policy(record)
@@ -5188,7 +5216,7 @@ def settled_messages(records, claimed=None):
             continue
         message = (record.get("job") or {}).get("message")
         page = message.get("page") if isinstance(message, dict) else None
-        if isinstance(page, str) and PAGE_KEY.fullmatch(page):
+        if isinstance(page, str) and PAGE_KEY.fullmatch(page) and page not in faulty:
             shas = found.setdefault(page.replace("/", "_"), set())
             own = queue_message_sha256(message)
             shas.add(own)
@@ -5221,6 +5249,11 @@ def pause_journals(owned, conflicts):
     for its own journals (#1698), each counts."""
     return (list(owned.values()) + [entry["own"] for entry in conflicts.values() if entry["own"] is not None]
             + [record for entry in conflicts.values() for record in entry.get("journals", ())])
+
+
+def quarantined_jobs(conflicts):
+    """The jobs of the pages passed over for their own journals (#1698)."""
+    return {record["job"]["id"] for entry in conflicts.values() for record in entry.get("journals", ())}
 
 
 def published_passed_over(conflicts):
@@ -5866,21 +5899,22 @@ def native_replay_room(config, snapshot, others, targets, from_trust):
                            - own.get(int(host), 0)) for host, n in cpus.items()}
 
 
-def native_queued_replays(config, state, now, active=None, target_room=None):
+def native_queued_replays(config, state, now, active=None, target_room=None, passed_over=frozenset()):
     """The queued spot replays this tick's replay step could make (#2081): unexpired, to an active
     host (`active`; None: not known), within its peer's shared room (`target_room`, as the step
     takes it; None: no limit), at most the step's 100 and what max_per_tick leaves after the
     comparisons, which the step takes first (#1940). The refill leaves them room under the
-    global cap, so ordinary work can't fill it ahead of them tick after tick."""
+    global cap, so ordinary work can't fill it ahead of them tick after tick. None for the jobs
+    `passed_over`, which the step leaves queued."""
     if NATIVE_SPOT_KEY not in config:
         return 0
     per_tick = (config.get(NATIVE_SPOT_KEY) or {}).get("max_per_tick", NATIVE_SPOT_PER_TICK)
     room = None if target_room is None else dict(target_room)
     queued = submitted = 0
-    for entry in _spot(state).get("pending", {}).values():
+    for job_id, entry in _spot(state).get("pending", {}).items():
         target = entry.get("target")
         submitted += entry.get("stage") == "submitted"
-        if (entry.get("stage") != "queued" or now - entry.get("at", now) > NATIVE_SPOT_MAX_AGE
+        if (job_id in passed_over or entry.get("stage") != "queued" or now - entry.get("at", now) > NATIVE_SPOT_MAX_AGE
                 or (active is not None and target not in active)):
             continue
         if room is not None:
@@ -5892,7 +5926,7 @@ def native_queued_replays(config, state, now, active=None, target_room=None):
 
 
 def native_spot_step(config, state, transport, now, submit_room=100, active=None, target_room=None,
-                     clock=time.monotonic):
+                     clock=time.monotonic, passed_over=frozenset()):
     """Run the bridge's native-spot step for the queued replays and the submitted ones, and act on
     what it reports: a match refreshes the host's checks and settles its unchecked pages up to
     that one; a mismatch holds both hosts (here and, already, in trust.json) with the pages each
@@ -5908,7 +5942,10 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
     stays as it was for the next tick, so the step takes at most the budget and one run. A run
     after the first that finds the step lock busy ends the step for the tick the same way.
     `deferred` also counts what max_per_tick kept out of a step that started; a skipped step,
-    which leaves everything, counts only in `lock_busy`."""
+    which leaves everything, counts only in `lock_busy`.
+
+    No replay is made of the jobs `passed_over` (`quarantined_jobs`, #1698): they stay queued until
+    their page is put right or they are given up. One already out is still compared."""
     spec = config.get(NATIVE_SPOT_KEY) or {}
     per_tick = spec.get("max_per_tick", NATIVE_SPOT_PER_TICK)
     budget = spec.get("budget_secs")
@@ -5936,7 +5973,7 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
     for job_id, entry in pending.items():
         if entry.get("third") and not entry.get("first"):
             entry["first"] = (spot.get("gated", {}).get(job_id, {}).get("first") or {}).get("target")
-    queued = [(j, e) for j, e in pending.items() if e["stage"] == "queued"
+    queued = [(j, e) for j, e in pending.items() if e["stage"] == "queued" and j not in passed_over
               and (active is None or e["target"] in active)]
     if target_room is not None:
         # A replay takes a unit of its peer's shared room (#1780): one whose peer has none left
@@ -6720,7 +6757,7 @@ def container_spot_draw(config, state, persist, now, owned, server, fresh, rng=N
     persist()
 
 
-def container_spot_step(config, state, transport, now, submit_room=100, active=None):
+def container_spot_step(config, state, transport, now, submit_room=100, active=None, passed_over=frozenset()):
     """Run the bridge's container-spot step for this tick's share of the queued and submitted
     replays, and act on what it reports. At most max_per_tick items, the comparisons first (they
     finish replays already out), then new replays up to `submit_room`; the BOINC host starts no
@@ -6730,7 +6767,7 @@ def container_spot_step(config, state, transport, now, submit_room=100, active=N
     that never started because the BOINC host's step lock stayed held for its short wait is
     skipped: everything stays as it was for the next tick. Returns "ran", "idle", "skipped" or
     "failed". `active` is the hosts the inventory saw ask for work lately, the only peers (None:
-    not known)."""
+    not known). No replay is made of the jobs `passed_over`, as in native_spot_step."""
     spec = config[CONTAINER_SPOT_KEY]
     spot = _cspot(state)
     pending = spot.get("pending", {})
@@ -6752,7 +6789,7 @@ def container_spot_step(config, state, transport, now, submit_room=100, active=N
     # take one, the queued pages wait.
     can_submit = active is None or bool(active)
     room = max(0, min(per_tick - len(submitted), submit_room)) if can_submit else 0
-    queued = [(j, e) for j, e in pending.items() if e["stage"] == "queued"][:room]
+    queued = [(j, e) for j, e in pending.items() if e["stage"] == "queued" and j not in passed_over][:room]
     if not queued and not submitted:
         spot.pop("lock_busy", None)
         return "idle"
@@ -7890,16 +7927,26 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # first would starve them for good.
     spot_cap_set = (max_global_pending if max_global_pending is not None
                     else config.get("max_global_pending")) is not None
+    def open_units():
+        # This plan's jobs that still take room on their hosts. One of a page passed over for its
+        # journals (#1698) runs on, so it does as well, unless it never reached BOINC.
+        return ({record["job"]["id"] for record in owned.values() if not settled(record)}
+                | {record["job"]["id"] for entry in conflicts.values() for record in entry.get("journals", ())
+                   if not settled(record)
+                   and (record["job"]["id"] in existing_jobs
+                        or server.get(record["job"]["id"], {}).get("stage") not in (None, "reserved"))})
+
     def queued_replays(inventory):
         if not (native and spot_cap_set and not drain):
             return 0
         # The plan's units not yet settled, as the submit below prunes them: a job collected
         # this tick has no unit left on its host and takes none of its room (#2081).
-        open_jobs = {record["job"]["id"] for record in owned.values() if not settled(record)}
+        open_jobs = open_units()
         targets = {job_id: host for job_id, host in state.get("native_targets", {}).items()
                    if job_id in open_jobs}
         return native_queued_replays(config, state, now, spot_active, native_replay_room(
-            config, inventory, native_other_units(config, inventory, targets), targets, native_from_trust))
+            config, inventory, native_other_units(config, inventory, targets), targets, native_from_trust),
+            quarantined_jobs(conflicts))
 
     replay_reserve = queued_replays(snapshot)
     global_free = max(0, global_room(cohort_info, global_pending, budgeted_other) - replay_reserve)
@@ -7966,11 +8013,17 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                          sort_keys=True), file=sys.stderr, flush=True)
     allocating = admitted and not deferred
     sync_lock_busy = False
+
+    def settled_now():
+        return settled_messages(records, claimed_messages(state.get("claims"), sibling_claims),
+                                {**(sibling_deadline_retries or {}),
+                                 config["plan"]: state.get("deadline_retries")})
+
     if feed and (admitted or not needs_admission):
         # Every tick, so the list stays current when this one claims nothing (#1754). Beside a
         # refill worker it goes by the journals and claims this tick began with: only this plan
         # writes its list, and what settled since goes out with the next tick.
-        feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))
+        feed.settled_messages = settled_now()
         feed.publish_settled()
 
     def last_refused(record):
@@ -8090,8 +8143,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             and not native_paused and refill_worker is None):
         if free > 0 and not journal_capped:
             if feed:
-                feed.settled_messages = settled_messages(
-                    records, claimed_messages(state.get("claims"), sibling_claims))
+                feed.settled_messages = settled_now()
                 feed.fill(min(refill, free, journal_room()), selected, owned, now)
                 sync_lock_busy = getattr(transport, "sync_lock_busy", False)
                 # The fresh claims are allocated now: one another plan's journal is for is passed
@@ -8199,7 +8251,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # less its units not yet settled. Recorded before submission, so a tick that stops
             # in it leaves the choice on record; a reserved job is assigned again each tick.
             targets = state.setdefault("native_targets", {})
-            open_jobs = {record["job"]["id"] for record in owned.values() if not settled(record)}
+            open_jobs = open_units()
             for job_id in [job_id for job_id in targets if job_id not in open_jobs]:
                 del targets[job_id]
             # A job still reserved here (this tick's, or one a refused batch left past it) has no
@@ -8322,7 +8374,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             spot_step = native_spot_step(
                 config, state, transport, now, submit_room=spot_room, active=spot_active,
                 target_room=native_replay_room(config, room_inventory, native_others,
-                                               state.get("native_targets", {}), native_from_trust))
+                                               state.get("native_targets", {}), native_from_trust),
+                passed_over=quarantined_jobs(conflicts))
         except Exception as error:
             # The tick's submit is done: whatever went wrong here is the spot check's, recorded
             # and alerted on as a failing step, and the tick goes on to report.
@@ -8363,7 +8416,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             room = 0
         try:
             container_step = container_spot_step(config, state, transport, now, submit_room=room,
-                                                 active=native_spot_active(snapshot))
+                                                 active=native_spot_active(snapshot),
+                                                 passed_over=quarantined_jobs(conflicts))
         except Exception as error:
             # Whatever went wrong here is the spot check's, recorded and alerted on as a failing
             # step; the tick, whose submit is done, goes on to report.

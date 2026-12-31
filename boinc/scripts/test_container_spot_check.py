@@ -1,6 +1,8 @@
 """Container OCR spot checks in the controller (#1934, docs/boinc/server/batch-scheduler.md)."""
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -128,6 +130,30 @@ class ContainerSpotTests(unittest.TestCase):
         self.assertEqual(fake.spot_calls, [])
         # The block is outside the allocation digest: turning it on is no migration.
         self.assertEqual(batch.digest(config), batch.digest({**config, "spot_check": {}}))
+
+    def test_a_page_whose_journals_are_faulty_gets_no_replay(self):
+        # #1698: its replay was queued before the fault and stays queued until it is put right.
+        self.tick()
+        self.fake.deferred = set(self.fake.jobs)
+        self.results_in()
+        self.tick()
+        job_id = next(iter(self.spot()["pending"]))
+        self.assertEqual(self.spot()["pending"][job_id]["stage"], "queued")
+        twin = copy.deepcopy(next(row for row in self.fake.rows if row["job"]["id"] == job_id))
+        twin["job"]["id"] = "e" * 64
+        self.fake.rows.append(twin)
+        self.fake.deferred = set()
+        self.fake.spot_calls.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick()
+        self.assertEqual(event["journal_faults"], 1)
+        self.assertTrue(self.fake.spot_calls[0]["submit"])
+        self.assertFalse(any(job_id in call["submit"] for call in self.fake.spot_calls))
+        self.assertEqual(self.spot()["pending"][job_id]["stage"], "queued")
+        self.fake.rows.remove(twin)
+        for _ in range(3):
+            self.tick()
+        self.assertTrue(any(job_id in call["submit"] for call in self.fake.spot_calls))
 
     def test_the_documented_empty_block_turns_checks_on_at_two_percent(self):
         self.config = validate(spot_config())

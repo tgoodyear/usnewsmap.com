@@ -1,7 +1,9 @@
 """Native OCR spot checks in the controller (#1863, docs/boinc/apps/native-ocr.md)."""
 import collections
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 from pathlib import Path
 import random
@@ -192,6 +194,33 @@ class NativeSpotTests(unittest.TestCase):
         event = self.tick()
         self.assertEqual(event["native"]["slots"], {"13": 1, "240": 0})
         self.assertEqual(self.fake.spot_calls, [])
+
+    def test_a_page_whose_journals_are_faulty_gets_no_replay(self):
+        # #1698: a replay queued before the fault waits; one already out is still compared.
+        self.cycle()
+        pending = self.state["native_spot"]["pending"]
+        queued, out = list(pending)
+        pending[queued]["stage"] = "queued"
+        for n, job_id in enumerate((queued, out)):
+            twin = copy.deepcopy(next(row for row in self.fake.rows if row["job"]["id"] == job_id))
+            twin["job"]["id"] = "ef"[n] * 64
+            self.fake.rows.append(twin)
+        self.fake.spot_calls.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick()
+        self.assertEqual(event["journal_faults"], 2)
+        (submit, check), = self.fake.spot_calls
+        self.assertNotIn(queued, submit)
+        self.assertIn(out, check)
+        self.assertEqual(self.state["native_spot"]["pending"][queued]["stage"], "queued")
+        # It keeps no room under the global cap meanwhile.
+        spot = {"native_spot": {"pending": {queued: self.state["native_spot"]["pending"][queued]}}}
+        self.assertEqual(batch.native_queued_replays(self.config, spot, NOW), 1)
+        self.assertEqual(batch.native_queued_replays(self.config, spot, NOW, passed_over={queued}), 0)
+        # Put right by hand: the replay goes out.
+        self.fake.rows = [row for row in self.fake.rows if row["job"]["id"] not in ("e" * 64, "f" * 64)]
+        self.tick()
+        self.assertIn(queued, self.fake.spot_calls[-1][0])
 
     def test_a_mismatch_holds_both_hosts_their_results_and_alerts(self):
         self.cycle()
