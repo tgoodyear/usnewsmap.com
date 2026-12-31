@@ -440,10 +440,20 @@ pub fn restore(project: &Path, needed: &BTreeSet<String>) -> anyhow::Result<(usi
     Ok((written, failed))
 }
 
+/// Takes away the mark a killed submit left beside `file`, now that `file` is the whole bundle, so
+/// that the front proxy sends it itself again.
+pub(super) fn is_whole(file: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(beside(file, ".joined")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 fn restore_one(project: &Path, name: &Path) -> anyhow::Result<bool> {
     let file = project.join("download").join(name);
     let recipe = load(project, name)?.context("the recipe is gone")?;
     if std::fs::metadata(&file).is_ok_and(|m| m.len() == recipe.bytes) {
+        is_whole(&file)?;
         return Ok(false);
     }
     let mut bytes = Vec::new();
@@ -457,6 +467,7 @@ fn restore_one(project: &Path, name: &Path) -> anyhow::Result<bool> {
         "a scan is not the one the bundle was made from"
     );
     atomic_download(&file, &bytes)?;
+    is_whole(&file)?;
     Ok(true)
 }
 
@@ -594,7 +605,7 @@ mod tests {
         let scan = |text: &'static str| Stops(std::io::Cursor::new(text.as_bytes()));
         let mut out = Vec::new();
         let scans = vec![(scan("abcd"), 4), (scan("ef"), 4), (scan("ijkl"), 4)];
-        let e = send(scans, 1, 11, Duration::from_millis(200), &mut out).unwrap_err();
+        let e = send(scans, 1, 11, Duration::from_secs(3), &mut out).unwrap_err();
         assert!(format!("{e:#}").starts_with("the kept store stopped answering"));
         assert_eq!(out, b"bcd");
     }
@@ -606,9 +617,16 @@ mod tests {
         // A finished job's file stays away.
         assert_eq!(restore(&project, &BTreeSet::new()).unwrap(), (0, 0));
         assert!(!file.exists());
+        // As a killed submit leaves it.
+        let mark = beside(&file, ".joined");
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(&mark, "").unwrap();
         assert_eq!(restore(&project, &needed).unwrap(), (1, 0));
         assert_eq!(std::fs::read(&file).unwrap(), b"abcdefghij");
+        assert!(!mark.exists());
+        std::fs::write(&mark, "").unwrap();
         assert_eq!(restore(&project, &needed).unwrap(), (0, 0));
+        assert!(!mark.exists());
         // A submit that ends after the restore leaves the full file.
         drop(StandIn(file.clone()));
         assert_eq!(std::fs::read(&file).unwrap(), b"abcdefghij");

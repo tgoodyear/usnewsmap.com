@@ -1,7 +1,7 @@
 [Unit]
 Description=usnm BOINC server: Apache and daemons (#942)
 Requires=usnm-boinc-mysql.service
-After=usnm-boinc-mysql.service network-online.target
+After=usnm-boinc-mysql.service network-online.target remote-fs.target
 
 [Service]
 Restart=on-failure
@@ -10,8 +10,10 @@ TimeoutStopSec=150
 EnvironmentFile=/etc/usnm-boinc/server.env
 # The web server joins a bundle's scans from the originals in the directories of kept-scans
 # (docs/boinc/apps/ocr-bundles.md). The script leaves out one that is not there or does not answer,
-# and writes KEPT_SCANS_MOUNTS; whatever goes wrong with it, the server starts.
+# and writes KEPT_SCANS_MOUNTS; whatever goes wrong with it, the server starts. The list of an
+# earlier start goes first, in case the script is missing or fails.
 EnvironmentFile=-/run/usnm-boinc-kept-scans.env
+ExecStartPre=-/bin/rm -f /run/usnm-boinc-kept-scans.env
 ExecStartPre=-/usr/local/sbin/usnm-boinc-kept-scans-mounts --out /run/usnm-boinc-kept-scans.env
 ExecStartPre=-/usr/bin/podman rm -f usnm-boinc-server
 ExecStart=/usr/bin/podman run --rm --name usnm-boinc-server --network host \

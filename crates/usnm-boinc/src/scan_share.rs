@@ -172,18 +172,29 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
 const KEPT_WAIT: Duration = Duration::from_secs(30);
 /// Set once the kept store kept this process waiting that long.
 static STALLED: AtomicBool = AtomicBool::new(false);
+/// The same for the check whether the web server may read an original. It has its own, so that a
+/// check that stalls costs a download copy and not the job.
+static CHECK_STALLED: AtomicBool = AtomicBool::new(false);
 const NO_ANSWER: &str = "the kept store did not answer";
 
 /// What `f` reads from the kept store, or None if the store does not answer. It is a mount of its
 /// own: one that stops answering must not hold up a step that holds the hand-off lock. After one
 /// wait the process does not ask again.
 fn ask_kept<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    if STALLED.load(Ordering::Relaxed) {
+    ask_once(&STALLED, KEPT_WAIT, f)
+}
+
+fn ask_once<T: Send + 'static>(
+    stalled: &AtomicBool,
+    wait: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if stalled.load(Ordering::Relaxed) {
         return None;
     }
-    let answer = bounded(KEPT_WAIT, f);
+    let answer = bounded(wait, f);
     if answer.is_none() {
-        STALLED.store(true, Ordering::Relaxed);
+        stalled.store(true, Ordering::Relaxed);
     }
     answer
 }
@@ -225,9 +236,8 @@ pub(crate) struct Input {
     source: Option<File>,
     /// The job folder holds no copy.
     shared: bool,
-    /// `path` is an original in the kept store that every user of the host may read, the web
-    /// server among them.
-    public_original: bool,
+    /// `path` is an original in the kept store.
+    original: bool,
 }
 
 /// The scan of the job in `dir`: its own `page` if it has one, else the file `scan.json` names.
@@ -271,7 +281,7 @@ fn open_from(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Input> 
                 path: page,
                 source: None,
                 shared: false,
-                public_original: false,
+                original: false,
             })
         }
         Look::Lost(mut reference, why) => {
@@ -307,7 +317,7 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
             path: page,
             source: None,
             shared: false,
-            public_original: false,
+            original: false,
         }));
     };
     ensure!(
@@ -317,21 +327,18 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
     // An original is on the kept store's mount, which may stop answering; the staging tree is not.
     let (path, wanted) = (reference.path.clone(), job.clone());
     let answer = match reference.original {
-        true => ask_kept(move || {
-            read_staged(&path, &wanted)
-                .map(|(bytes, source)| (bytes, source, readable_by_all(&path)))
-        }),
-        false => Some(read_staged(&path, &wanted).map(|(bytes, source)| (bytes, source, false))),
+        true => ask_kept(move || read_staged(&path, &wanted)),
+        false => Some(read_staged(&path, &wanted)),
     };
     let staged = match answer {
-        Some(Ok((bytes, source, public_original))) => {
+        Some(Ok((bytes, source))) => {
             // The bytes of an original are here already: publishing doesn't read the mount again.
             return Ok(Look::Found(Input {
                 bytes,
                 path: reference.path,
                 source: (!reference.original).then_some(source),
                 shared: true,
-                public_original,
+                original: reference.original,
             }));
         }
         Some(Err(e)) => e,
@@ -399,9 +406,13 @@ impl Input {
         self.shared
     }
 
-    /// The original the bytes were read from, when the web server can read it in place too.
+    /// The original the bytes were read from, when every user of the host may read it, the web
+    /// server among them. This asks the kept store again; no answer counts as a no.
     pub(crate) fn public_original(&self) -> Option<&Path> {
-        self.public_original.then_some(&*self.path)
+        let path = self.path.clone();
+        let public = self.original
+            && ask_once(&CHECK_STALLED, KEPT_WAIT, move || readable_by_all(&path)) == Some(true);
+        public.then_some(&*self.path)
     }
 
     /// Publishes the scan as the download file `path`: the same bytes, mode and name whichever
@@ -750,6 +761,15 @@ mod tests {
         );
         drop(hold);
         assert_eq!(bounded(Duration::from_secs(30), || 7), Some(7));
+
+        // One stall is waited for once, and only by those that share its flag.
+        let (stalled, other) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (_hold, held) = std::sync::mpsc::channel::<()>();
+        let wait = Duration::from_millis(20);
+        assert_eq!(ask_once(&stalled, wait, move || held.recv().is_ok()), None);
+        let wait = Duration::from_secs(30);
+        assert_eq!(ask_once(&stalled, wait, || 7), None);
+        assert_eq!(ask_once(&other, wait, || 7), Some(7));
     }
 
     #[test]

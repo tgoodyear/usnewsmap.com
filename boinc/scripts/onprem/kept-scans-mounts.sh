@@ -3,7 +3,8 @@
 # directory of kept-scans that answers (docs/boinc/apps/ocr-bundles.md, "Bundles from the
 # originals"). The directories are on network mounts, and podman would wait for one that hangs, or
 # refuse to start without one that is missing. So a directory that is not there or does not answer
-# in time is left out: only the bundles that need it then get 503.
+# in time is left out: only the bundles that need it then get 503. So is one without keep/ or
+# buffer/ (crates/usnm-boinc/src/kept.rs): its store is not mounted yet.
 #
 #   kept-scans-mounts.sh --out FILE [--conf /etc/usnm-boinc/kept-scans] [--wait-secs 10]
 set -euo pipefail
@@ -39,7 +40,7 @@ while IFS= read -r dir || [ -n "$dir" ]; do
   [[ $seen != *":$dir:"* ]] || continue
   seen+="$dir:"
   # Each is asked by a process of its own, which is left behind if it hangs.
-  bash -c '[ -d "$1" ] && ls -U -- "$1" > /dev/null && real=$(readlink -f -- "$1") && echo "$real" > "$2.new" && mv "$2.new" "$2"' \
+  bash -c '{ [ -d "$1/keep" ] || [ -d "$1/buffer" ]; } && ls -U -- "$1" > /dev/null && real=$(readlink -f -- "$1") && echo "$real" > "$2.new" && mv "$2.new" "$2"' \
     _ "$dir" "$answers/${#dirs[@]}" < /dev/null > /dev/null 2>&1 &
   dirs+=("$dir")
 done < "$CONF"
@@ -48,7 +49,7 @@ ends=$((SECONDS + 10#$WAIT))
 for i in ${dirs[@]+"${!dirs[@]}"}; do
   while [ ! -f "$answers/$i" ] && [ "$SECONDS" -lt "$ends" ] && [ -n "$(jobs -r)" ]; do sleep 0.02; done
   if [ ! -f "$answers/$i" ]; then
-    echo "warning: kept-scans directory ${dirs[i]} is not there or does not answer; not mounted" >&2
+    echo "warning: kept-scans directory ${dirs[i]} is not there, is empty or does not answer; not mounted" >&2
     continue
   fi
   real=$(< "$answers/$i")

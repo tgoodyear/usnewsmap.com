@@ -29,8 +29,8 @@ class KeptScansMounts(unittest.TestCase):
 
     def test_each_directory_is_mounted_read_only_where_it_is(self):
         a, b, link = self.tmp / "a", self.tmp / "b", self.tmp / "link"
-        a.mkdir()
-        b.mkdir()
+        (a / "keep").mkdir(parents=True)
+        (b / "buffer").mkdir(parents=True)
         link.symlink_to(b)
         out, err = self.run_script(f"{a}/\n\n{a}\n{link}")
         self.assertEqual(out, f"KEPT_SCANS_MOUNTS=-v {a}:{a}:ro -v {b}:{b}:ro -v {b}:{link}:ro\n")
@@ -38,17 +38,19 @@ class KeptScansMounts(unittest.TestCase):
 
     def test_a_missing_or_unusable_directory_is_left_out(self):
         a = self.tmp / "a"
-        a.mkdir()
+        (a / "keep").mkdir(parents=True)
+        # Where a store is mounted, before it is.
+        (self.tmp / "empty").mkdir()
         (self.tmp / "etc").symlink_to("/etc")
         out, err = self.run_script(
-            f"{self.tmp}/gone\n/project\n/usr/share\n{a}/../a\n{a} -v /:/x\n{self.tmp}/etc\n{a}\n")
+            f"{self.tmp}/gone\n{self.tmp}/empty\n/project\n/usr/share\n{a}/../a\n{a} -v /:/x\n{self.tmp}/etc\n{a}\n")
         self.assertEqual(out, f"KEPT_SCANS_MOUNTS=-v {a}:{a}:ro\n")
-        self.assertEqual(err.count("warning: "), 6)
+        self.assertEqual(err.count("warning: "), 7)
 
     def test_a_directory_that_hangs_is_left_out_in_time(self):
         a, hangs = self.tmp / "a", self.tmp / "hangs"
-        a.mkdir()
-        hangs.mkdir()
+        for store in (a, hangs):
+            (store / "keep").mkdir(parents=True)
         tools = self.tmp / "bin"
         tools.mkdir()
         (tools / "ls").write_text('#!/bin/sh\ncase "$*" in *hangs*) exec sleep 60;; esac\n')
@@ -58,7 +60,7 @@ class KeptScansMounts(unittest.TestCase):
                                    env=dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}"))
         self.assertLess(time.monotonic() - begun, 20)
         self.assertEqual(out, f"KEPT_SCANS_MOUNTS=-v {a}:{a}:ro\n")
-        self.assertIn(f"{hangs} is not there or does not answer", err)
+        self.assertIn(f"{hangs} is not there, is empty or does not answer", err)
 
     def test_nothing_stays_from_an_earlier_start(self):
         self.out.write_text("KEPT_SCANS_MOUNTS=-v /old:/old:ro\n")

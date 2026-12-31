@@ -603,11 +603,14 @@ pub(super) async fn submit_bundle_locked(
             crate::scan_share::note("submit: read into a bundle".into(), job.scan.bytes);
         }
         all_shared &= scan.shared();
-        originals.extend(scan.public_original().map(|path| original::Scan {
-            path: path.to_owned(),
-            bytes: job.scan.bytes,
-            sha256: job.scan.sha256.clone(),
-        }));
+        // One page that can't be read in place settles it for the bundle.
+        if from_originals && originals.len() == jobs.len() {
+            originals.extend(scan.public_original().map(|path| original::Scan {
+                path: path.to_owned(),
+                bytes: job.scan.bytes,
+                sha256: job.scan.sha256.clone(),
+            }));
+        }
         scans.extend(scan.bytes);
         jobs.push(job);
         records.push(record);
@@ -654,6 +657,9 @@ pub(super) async fn submit_bundle_locked(
                 );
             } else {
                 atomic_download(&path, bytes)?;
+                if logical == PAGES_FILE {
+                    original::is_whole(&path)?;
+                }
             }
         }
         let status = Command::new(project.join("bin/create_work"))
@@ -966,6 +972,14 @@ pub(crate) mod tests {
                 let job = load(&s.root, id).unwrap().job;
                 let paths = crate::scan_share::staged_paths(&base.join("kept"), &job).unwrap();
                 atomic(&paths[0], &scan(n)).unwrap();
+                // Whatever the umask of the test is.
+                for dir in paths[0]
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|d| d.starts_with(&base))
+                {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
                 let mode = if n == 1 { 0o644 } else { second };
                 std::fs::set_permissions(&paths[0], std::fs::Permissions::from_mode(mode)).unwrap();
                 let scans = crate::scan_share::Scans {

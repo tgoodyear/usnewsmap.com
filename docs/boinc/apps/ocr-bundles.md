@@ -190,10 +190,13 @@ To turn it on:
 1. Install `boinc/scripts/onprem/kept-scans-mounts.sh` as `/usr/local/sbin/usnm-boinc-kept-scans-mounts`
    and the new `usnm-boinc-server.service`, and set `SERVER_IMAGE` to an image that has `bundle-pages`.
 2. Restart the server. It mounts each directory of `kept-scans`, read-only, at the same path as on the
-   host. A directory that is not there or does not answer within 10 seconds is left out with a warning in
+   host. A directory that is not there, has no `keep/` or `buffer/`, or does not answer within 10 seconds is left out with a warning in
    the journal, so that the server starts: its bundles give 503 until a restart finds it. Check with
    `podman inspect usnm-boinc-server` that all of them are mounted.
-3. Set `USNM_BUNDLE_FROM_ORIGINALS=1` in `bridge.env`. The next submit uses it. Download one new bundle
+3. If the front proxy ([front-proxy.md](../server/front-proxy.md)) runs on this host, install the new
+   `boinc/scripts/onprem/front/Caddyfile` and restart `usnm-boinc-front.service`. The old one answers
+   404, or sends the empty file, for these bundles.
+4. Set `USNM_BUNDLE_FROM_ORIGINALS=1` in `bridge.env`. The next submit uses it. Download one new bundle
    through the public address, whole and resumed, and compare its MD5 with the recipe's.
 
 To go back, remove the setting. Recipes already made keep working. An image without `bundle-pages`
