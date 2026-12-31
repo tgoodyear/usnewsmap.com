@@ -105,6 +105,22 @@ class X08AdmissionTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(set(self.windows().values()), {("600", "600")})
 
+    def test_study_roots_need_their_own_switch(self):
+        self.unit("rulecheck-v1a0-x08", 1, 700)
+        before = self.policy.read_bytes()
+        for extra in ((), ("--production",)):
+            proc = self.run_helper("--root", "rulecheck-v1a0-x08", *extra, "--apply")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("needs --study", proc.stderr)
+        self.assertEqual(self.policy.read_bytes(), before)
+        proc = self.run_helper("--root", "rulecheck-v1a0-x08", "--study", "--apply")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(set(self.windows().values()), {("700", "700")})
+        # The switch opens no production root.
+        self.unit("x08-eng-x08", 2, 701)
+        proc = self.run_helper("--root", "x08-eng-x08", "--study", "--apply")
+        self.assertIn("needs --production", proc.stderr)
+
     def test_a_foreign_batch_108_unit_inside_the_range_refuses_it(self):
         self.unit("bench-968-x08-en-op", 1, 500)
         self.unit("bench-968-x08-en-op", 2, 510)
@@ -127,7 +143,7 @@ class X08AdmissionTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
         proc = subprocess.run(["php", str(HELPER), "--project", str(self.project), "--plan-class", "nvidia_vulkan_8b",
                                "--general", "--root", "bench-968-x08-sv-52"], capture_output=True, text=True)
-        self.assertIn("--root and --production are for --plan-class x08 only", proc.stderr)
+        self.assertIn("--root, --production and --study are for --plan-class x08 only", proc.stderr)
         self.assertEqual(set(self.windows().values()), {("2", "1")})
 
     def test_the_apply_holds_database_read_locks_and_roots_come_from_the_live_project(self):
