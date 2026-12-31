@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Review settled words</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="review">
+<main>
+  <header>
+    <h1>Review settled words</h1>
+    <span class="progress" id="progress"></span>
+  </header>
+  <form id="signin">
+    <label for="reviewer">Your name</label>
+    <input id="reviewer" name="username" autocomplete="username" maxlength="40" required>
+    <label for="token">Admin token</label>
+    <input id="token" name="password" type="password" autocomplete="current-password" required>
+    <button class="small" type="submit">Open</button>
+  </form>
+  <section id="report" hidden></section>
+  <section id="work" hidden>
+    <div class="card" id="card"></div>
+    <div class="row" id="marks"></div>
+    <div class="row">
+      <button class="small" id="back" type="button">Back</button>
+      <button class="small" id="stop" type="button">Stop and see the report</button>
+    </div>
+  </section>
+  <div class="status" id="status" role="status"></div>
+</main>
+<script src="/review.js" type="module"></script>
+</body>
+</html>

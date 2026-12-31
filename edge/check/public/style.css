@@ -225,3 +225,17 @@ ul.guidance[hidden] { display: none; }
 .guide .guide-off { display: none; margin: 0; font-size: .85rem; }
 .guide[data-off="1"] > :not(.guide-off) { display: none; }
 .guide[data-off="1"] > .guide-off { display: block; }
+
+/* The review page (review.html). */
+.review [hidden] { display: none; }
+.review form { display: grid; gap: 8px; max-width: 24em; }
+.review form input { font: inherit; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); }
+.review #report, .review #work { display: grid; gap: 20px; }
+.review #report[hidden], .review #work[hidden] { display: none; }
+.review .tablewrap { overflow-x: auto; }
+.review table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+.review caption { text-align: start; font-weight: 600; padding-bottom: 6px; }
+.review th, .review td { text-align: start; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.review th { color: var(--muted); font-size: .85rem; font-weight: 600; }
+.review .outcome { margin: 0; }
+.review #marks .question { width: 100%; }
