@@ -870,12 +870,22 @@ finds eligible can get the version. Have a test host with glibc older than 2.36 
 Ubuntu 22.04 (2.35), and check there that a job downloads, runs, suspends and resumes, uploads and
 validates. If any check fails, hold the version again at once.
 
-That version is `usnm_ocr` 1.14 (114), on worker `6fd0b83b`. Versions 1.12 and 1.13 were published on
-hold and stay on hold for good. Version 1.12 failed on a computer with Podman 3.4.4, which doesn't
-know `podman build --retry`. Since 1.13 the wrapper builds without that option when Podman refuses it
-(#2761). It also starts the container without the CPU limit when Podman refuses the limit (#2753),
-the other failure seen with Podman 3.4.4. Version 1.14 adds the suspend and quit fix (#2805), the page
-limit (#2764) and the build retry (#2769). Three things come before the release of 1.14:
+That version was `usnm_ocr` 1.14 (114), released for Linux and both Mac platforms on 30 December 2026.
+Versions 1.12 and 1.13 were published on hold and stay on hold for good. Version 1.12 failed on a
+computer with Podman 3.4.4, which doesn't know `podman build --retry`. Since 1.13 the wrapper builds
+without that option when Podman refuses it (#2761). It also starts the container without the CPU limit
+when Podman refuses the limit (#2753), the other failure seen with Podman 3.4.4. Version 1.14 added the
+suspend and quit fix (#2805), the page limit (#2764) and the build retry (#2769).
+
+**The next version is `usnm_ocr` 1.15** (115), on worker `a5a396d1`. It also goes out with `--hold`.
+The 1.14 wrapper can't start a container where rootless Podman uses runc and has no cgroup to put it
+in. The 1.15 wrapper starts it there without the limits that runc refuses (#2835), and tries a task
+again later when its container can't be started (#2858). The worker also runs in a slot whose file modes
+can't be changed (#2842).
+
+Version 1.15 is the first container version of `usnm_ocr` for `windows_x86_64`. No task has run with it
+on Windows yet, so that platform stays on hold until one has. Three things come before the release of
+1.15:
 
 - the BOINC server runs an image built from a commit that binds this worker in
   `gold-engine-platforms.json`,

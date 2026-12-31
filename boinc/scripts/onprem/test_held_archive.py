@@ -497,6 +497,19 @@ class HeldArchive(unittest.TestCase):
                     else:
                         self.assertIn(f"--include-failed --failed-min-age-hours {wanted}", line)
 
+    def test_include_penn_state_reaches_every_dispatch_call_and_is_off_by_default(self):
+        for extra in ((), ("--include-penn-state",)):
+            with self.subTest(extra=extra):
+                (self.root / "left").write_text("5")
+                (self.root / "log").write_text("")
+                done = self.run_archive("--skip-if-idle", "--max-batches", "1", "--pages", "7", *extra)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                calls = [line for line in self.log() if line.startswith("tool dispatch") and "--finish" not in line]
+                self.assertTrue([line for line in calls if "--apply" in line])
+                self.assertTrue([line for line in calls if "--apply" not in line])
+                for line in calls:
+                    self.assertEqual("--include-held --include-penn-state " in line, bool(extra), line)
+
     def test_include_failed_is_refused_beside_a_running_controller_or_with_a_bad_age(self):
         (self.root / "log").write_text("")
         for extra, message in ((("--include-failed", "--alongside"), "does not go with --alongside"),
