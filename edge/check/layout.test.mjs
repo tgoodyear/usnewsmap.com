@@ -850,6 +850,24 @@ test("a report that fails after the last mark leaves that word's buttons marking
   assert.deepEqual(marks.map((m) => [m.task, m.choice, m.seen]), [["yi/s/1", "a", "seen yi/s/1"], ["yi/s/2", "a", "seen yi/s/2"], ["yi/s/2", null, "seen yi/s/2"]]);
 });
 
+test("Cancel after Wrong brings Right back and saves nothing", async (t) => {
+  const chrome = reviewChrome(t);
+  if (!chrome) return;
+  const { out, marks } = await runReview(chrome, { drive: `
+  await review("${languages.yi.name}");
+  const ids = () => [...$("marks").querySelectorAll("button")].map((b) => b.id);
+  out.before = ids();
+  $("wrong").click(); out.choosing = ids();
+  $("cancel").click(); out.after = ids(); out.progress = $("progress").textContent;
+  $("right").click(); await until("word 2", () => idle() && $("progress").textContent === "2 of 2");` });
+  assert.equal(out.error, undefined);
+  assert.ok(out.choosing.includes("cancel") && !out.choosing.includes("right"));
+  assert.ok(out.before.includes("right") && !out.before.includes("cancel"));
+  assert.deepEqual(out.after, out.before);
+  assert.equal(out.progress, "1 of 2");
+  assert.deepEqual(marks.map((m) => [m.task, m.choice]), [["yi/s/1", "a"]]);
+});
+
 test("no word can be marked when the font for its letters didn't load", async (t) => {
   const chrome = reviewChrome(t);
   if (!chrome) return;

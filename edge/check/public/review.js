@@ -150,6 +150,7 @@ function buttons(choosing) {
     add("Wrong", "wrong", () => { buttons(true); }, !!t.marked && t.marked !== settled);
   }
   add("Unclear", "unclear", mark(null), t.marked === null);
+  if (choosing && t.outcome !== "disputed") add("Cancel", "cancel", () => { buttons(false); });
 }
 
 async function save(choice) {
