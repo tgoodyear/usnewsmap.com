@@ -193,6 +193,34 @@ fn device_probe_within(
     Ok(out)
 }
 
+/// What the NVIDIA driver itself says when Vulkan lists none of its GPUs. After an update without
+/// a restart, `nvidia-smi` reports that the driver and library versions differ.
+fn nvidia_driver_facts() -> String {
+    let smi = match quick(
+        "nvidia-smi",
+        &["--query-gpu=name,driver_version", "--format=csv,noheader"],
+        Duration::from_secs(10),
+    ) {
+        Ok((_, text)) => redacted_tail(text.trim(), 512),
+        Err(e) => redacted_tail(&e, 512),
+    };
+    let mut facts = format!("nvidia-smi: {smi}\n");
+    if cfg!(target_os = "linux") {
+        let loaded = std::fs::read_to_string("/sys/module/nvidia/version").unwrap_or_default();
+        let _ = writeln!(facts, "loaded nvidia kernel module: {}", loaded.trim());
+        for dir in ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"] {
+            let found = Path::new(dir).join("nvidia_icd.json").exists();
+            let _ = writeln!(facts, "{dir}/nvidia_icd.json: {found}");
+        }
+    }
+    facts
+}
+
+/// The assigned AMD device in `llama-server`'s own listing. The helper finds it by PCI identity,
+/// but in its own process, and Windows can number the GPUs of a laptop with two vendors
+/// differently for each program. So the helper also names the device, on a second line, when no
+/// other device it sees has that name; that name, listed once here, is the assigned device
+/// whatever its number. Without a name the numbers must agree.
 fn assigned_amd_device(work: &Path, host: &Host, list: &str) -> Result<VulkanDevice, String> {
     let init = std::fs::read_to_string(work.join("init_data.xml")).map_err(|e| e.to_string())?;
     let opencl_index = tag(&init, "gpu_opencl_dev_index")
@@ -223,16 +251,22 @@ fn assigned_amd_device(work: &Path, host: &Host, list: &str) -> Result<VulkanDev
     let text = std::str::from_utf8(&out.stdout)
         .map_err(|e| e.to_string())?
         .trim();
-    let index = text
-        .strip_prefix("Vulkan")
+    let mut lines = text.lines();
+    let index = lines
+        .next()
+        .and_then(|s| s.trim().strip_prefix("Vulkan"))
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or("invalid PCI device mapping")?;
+    let name = lines.next().map(str::trim).filter(|n| !n.is_empty());
     let matches: Vec<_> = (0..256)
         .map_while(|n| vulkan_device(list, "amd", n))
-        .filter(|d| d.index == index)
+        .filter(|d| name.map_or(d.index == index, |n| d.name == n))
         .collect();
     if matches.len() != 1 {
-        return Err("PCI-verified AMD device missing or duplicated in Vulkan listing".into());
+        return Err(format!(
+            "PCI-verified AMD device Vulkan{index} ({}) missing or duplicated in Vulkan listing",
+            name.unwrap_or("name not unique")
+        ));
     }
     Ok(matches[0].clone())
 }
@@ -326,6 +360,8 @@ pub(crate) struct GpuState {
     pub(crate) device_label: String,
     /// The device probe hit its deadline without answering, so the GPU is unknown, not absent.
     pub(crate) probe_timed_out: bool,
+    /// BOINC assigned an NVIDIA GPU and the listing worked, but it names no NVIDIA device.
+    pub(crate) driver_missing: bool,
 }
 
 pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuState {
@@ -347,6 +383,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             nvidia_2b: false,
             device_label: "cpu".into(),
             probe_timed_out: false,
+            driver_missing: false,
         };
     }
 
@@ -364,6 +401,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             u32::try_from(host.gpu_device_num.unwrap_or(0)).ok()
         };
         let mut probe_timeout = false;
+        let mut driver_missing = false;
         let (vulkan_device, free_mb) = match &devices {
             Ok(text) => {
                 let _ = writeln!(body, "llama-server --list-devices:\n{}", text.trim());
@@ -396,6 +434,13 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
                     }
                     None => {
                         let _ = writeln!(body, "no hardware Vulkan device");
+                        if vendor == "nvidia"
+                            && wanted.is_some()
+                            && vulkan_device(text, "nvidia", 0).is_none()
+                        {
+                            driver_missing = true;
+                            body.push_str(&nvidia_driver_facts());
+                        }
                         (None, None)
                     }
                 }
@@ -438,6 +483,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             nvidia_2b,
             device_label: "vulkan".into(),
             probe_timed_out: probe_timeout,
+            driver_missing,
         };
     }
 
@@ -483,6 +529,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
                     nvidia_2b: false,
                     device_label: "cuda".into(),
                     probe_timed_out: false,
+                    driver_missing: false,
                 };
             }
         }
@@ -506,6 +553,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             nvidia_2b: false,
             device_label: "metal".into(),
             probe_timed_out: false,
+            driver_missing: false,
         };
     }
 
@@ -522,6 +570,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
         nvidia_2b: false,
         device_label: "cpu".into(),
         probe_timed_out: false,
+        driver_missing: false,
     }
 }
 
@@ -724,6 +773,42 @@ mod tests {
             let gpu = detect_gpu(&slot, &mut host, &mut diag);
             assert!(!gpu.use_gpu);
             assert!(vulkan_refusal(&gpu, &job).is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn amd_device_numbered_differently_by_the_helper_is_found_by_its_unique_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = tmp.path();
+        std::fs::write(slot.join("init_data.xml"), "<app_init_data><plan_class>amd_vulkan_8b</plan_class><gpu_type>ATI</gpu_type><gpu_device_num>0</gpu_device_num><gpu_opencl_dev_index>0</gpu_opencl_dev_index></app_init_data>").unwrap();
+        let laptop = "  Vulkan0: AMD Radeon(TM) Graphics (16226 MiB, 15414 MiB free)
+  Vulkan1: NVIDIA GeForce RTX 3060 Laptop GPU (5994 MiB, 5226 MiB free)";
+        let twins = "  Vulkan0: AMD Radeon(TM) Graphics (16226 MiB, 15414 MiB free)
+  Vulkan1: AMD Radeon(TM) Graphics (16226 MiB, 15414 MiB free)";
+        let helper = slot.join("usnm-amd-device-map");
+        for (listing, answer, expected) in [
+            (laptop, "Vulkan1\\nAMD Radeon(TM) Graphics", Some(0)),
+            (laptop, "Vulkan1\\r\\nAMD Radeon(TM) Graphics\\r", Some(0)),
+            (laptop, "Vulkan1", None),
+            (laptop, "Vulkan0", Some(0)),
+            (laptop, "Vulkan0\\nAMD Radeon RX 9070 XT", None),
+            (laptop, "Vulkan1\\nNVIDIA GeForce RTX 3060 Laptop GPU", None),
+            (twins, "Vulkan1\\nAMD Radeon(TM) Graphics", None),
+            (twins, "Vulkan1", Some(1)),
+        ] {
+            fake_llama_server(slot, listing);
+            usnm_test_support::write_executable(
+                &helper,
+                format!("#!/bin/sh\nprintf '{answer}\\n'\n"),
+            )
+            .unwrap();
+            let mut host = Host::default();
+            let mut diag = Diag::new();
+            boinc_info(slot, &mut host, &mut diag);
+            let gpu = detect_gpu(slot, &mut host, &mut diag);
+            assert_eq!(gpu.vulkan_device, expected, "{answer}");
+            assert!(!gpu.driver_missing);
         }
     }
 

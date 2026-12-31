@@ -12,27 +12,61 @@ pub(crate) const PROBE_TIMEOUTS_FILE: &str = "usnm_gpu_probe_timeouts";
 pub(crate) const MAX_PROBE_POSTPONES: u32 = 3;
 pub(crate) const PROBE_POSTPONE_SECS: u32 = 120;
 
+/// NVIDIA tasks postponed because Vulkan listed no NVIDIA GPU; kept in the slot across restarts.
+pub(crate) const DRIVER_MISSING_FILE: &str = "usnm_gpu_driver_missing";
+pub(crate) const MAX_DRIVER_POSTPONES: u32 = 3;
+pub(crate) const DRIVER_POSTPONE_SECS: u32 = 7200;
+
 /// After a GPU device probe timed out, asks the client to restart the task later, as
 /// `boinc_temporary_exit()` does. The timed-out probe has read the driver libraries into the page
 /// cache, so the restart usually lists the device at once (#1252). Returns the attempt number, or
 /// `None` once [`MAX_PROBE_POSTPONES`] have been used and the timeout must stand as `no_gpu`.
 pub(crate) fn postpone_probe_timeout(work: &Path) -> anyhow::Result<Option<u32>> {
-    let counter = work.join(PROBE_TIMEOUTS_FILE);
+    postpone(
+        work,
+        PROBE_TIMEOUTS_FILE,
+        MAX_PROBE_POSTPONES,
+        PROBE_POSTPONE_SECS,
+        "GPU driver still loading (device probe timed out",
+    )
+}
+
+/// BOINC assigned an NVIDIA GPU that Vulkan does not list, as after a driver update that waits
+/// for a restart of the computer. Every task would fail within a second, so the task waits
+/// instead, and BOINC Manager shows the volunteer why. Returns the attempt number, or `None` once
+/// [`MAX_DRIVER_POSTPONES`] have been used and the refusal must stand as `no_gpu`.
+pub(crate) fn postpone_driver_missing(work: &Path) -> anyhow::Result<Option<u32>> {
+    postpone(
+        work,
+        DRIVER_MISSING_FILE,
+        MAX_DRIVER_POSTPONES,
+        DRIVER_POSTPONE_SECS,
+        "NVIDIA Vulkan driver not available; restarting the computer may help (try",
+    )
+}
+
+/// Counts one more postponement in the slot's `counter` file and asks the client to restart the
+/// task after `secs`, or returns `None` when `max` have been used.
+fn postpone(
+    work: &Path,
+    counter: &str,
+    max: u32,
+    secs: u32,
+    reason: &str,
+) -> anyhow::Result<Option<u32>> {
+    let counter = work.join(counter);
     let used = std::fs::read_to_string(&counter)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    if used >= MAX_PROBE_POSTPONES {
+    if used >= max {
         return Ok(None);
     }
     let attempt = used + 1;
     write_atomic(&counter, format!("{attempt}\n").as_bytes())?;
     write_atomic(
         &work.join(TEMPORARY_EXIT_FILE),
-        format!(
-            "{PROBE_POSTPONE_SECS}\nGPU driver still loading (device probe timed out {attempt}/{MAX_PROBE_POSTPONES})\n"
-        )
-        .as_bytes(),
+        format!("{secs}\n{reason} {attempt}/{max})\n").as_bytes(),
     )?;
     Ok(Some(attempt))
 }

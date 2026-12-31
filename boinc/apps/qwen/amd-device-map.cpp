@@ -82,7 +82,7 @@ struct Props {
     const char *device_id;
     struct { bool async, host_buffer, buffer_from_host_ptr, events, mmap_support; } caps;
 };
-struct Adapter { std::string name; Pci pci; };
+struct Adapter { std::string name; Pci pci; std::string description = {}; };
 
 using Luid = std::array<unsigned char, 8>;
 static Luid parse_luid(const std::string &text) {
@@ -175,6 +175,17 @@ static std::string unique_match(const std::vector<Pci> &assigned, const std::vec
     return selected;
 }
 
+// The device's description if no other device listed here has it, else empty. The app looks for it
+// in llama-server's listing, because Windows can number a laptop's GPUs differently per program.
+static std::string unique_description(const std::string &name, const std::vector<Adapter> &devices) {
+    std::string selected;
+    for (const auto &device : devices) if (device.name == name) selected = device.description;
+    auto same = std::count_if(devices.begin(), devices.end(),
+                              [&](const Adapter &device) { return device.description == selected; });
+    if (same != 1 || selected.find_first_of("\r\n") != std::string::npos) return {};
+    return selected;
+}
+
 static std::vector<Pci> opencl_assignment(uint32_t index) {
 #ifdef _WIN32
     Library cl("OpenCL.dll");
@@ -246,7 +257,7 @@ static std::vector<Adapter> vulkan_devices(const std::filesystem::path &dir) {
         if (name.rfind("Vulkan", 0) != 0) continue;
         if (!value.device_id)
             throw std::runtime_error("Vulkan adapter " + name + " has no physical identity; corrected signed runtime required");
-        result.push_back({name, vulkan_identity(value.device_id)});
+        result.push_back({name, vulkan_identity(value.device_id), value.description});
     }
     return result;
 }
@@ -256,6 +267,8 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string(argv[1]) == "--self-test") {
             auto a = parse_pci("0000:03:00.0"), b = parse_pci("0000:04:00.0");
             if (unique_match({a}, {{"Vulkan5", b}, {"Vulkan2", a}}) != "Vulkan2") return 1;
+            if (unique_description("Vulkan1", {{"Vulkan0", b, "NVIDIA"}, {"Vulkan1", a, "AMD"}}) != "AMD") return 1;
+            if (!unique_description("Vulkan1", {{"Vulkan0", b, "AMD"}, {"Vulkan1", a, "AMD"}}).empty()) return 1;
             for (const auto &devices : std::vector<std::vector<Adapter>>{
                     {{"Vulkan0", b}}, {{"Vulkan0", a}, {"Vulkan1", a}}, {}}) {
                 bool refused = false;
@@ -321,8 +334,9 @@ int main(int argc, char **argv) {
         auto index = std::stoul(raw);
         if (index > 255) throw std::runtime_error("invalid OpenCL index");
         auto assigned = opencl_assignment(static_cast<uint32_t>(index));
-        auto selected = unique_match(assigned, vulkan_devices(std::filesystem::absolute(argv[1])));
-        std::printf("%s\n", selected.c_str());
+        auto devices = vulkan_devices(std::filesystem::absolute(argv[1]));
+        auto selected = unique_match(assigned, devices);
+        std::printf("%s\n%s\n", selected.c_str(), unique_description(selected, devices).c_str());
         return 0;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "AMD identity refusal: %s\n", error.what());

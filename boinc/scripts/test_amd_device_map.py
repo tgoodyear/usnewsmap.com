@@ -210,6 +210,7 @@ void *ggml_backend_reg_dev_get(void *, size_t n) { return (void*)(n+1); }
 void ggml_backend_dev_get_props(void *d, Props *p) {
     p->name=d==(void*)1 ? "Vulkan9" : "Vulkan2";
     p->description=mode()=="software" ? "AMD lavapipe" : "AMD Radeon";
+    if (mode()=="names" && d==(void*)1) p->description="NVIDIA RTX";
     p->id=d==(void*)1 ? "0000:04:00.0" : "0000:03:00.0";
     if (mode()=="duplicate") p->id="0000:03:00.0";
     if (mode()=="domain_ambiguous" && d==(void*)1) p->id="0001:03:00.0";
@@ -239,3 +240,8 @@ void ggml_backend_dev_get_props(void *d, Props *p) {
                                     env={**env, "AMD_MAP_CASE": "amd_topology"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "Vulkan2")
+            # Two devices share a name above, so only the number is given; a unique name is added.
+            self.assertEqual(result.stdout, "Vulkan2\n\n")
+            result = subprocess.run([str(helper), str(root), "0"], capture_output=True, text=True,
+                                    env={**env, "AMD_MAP_CASE": "names"})
+            self.assertEqual(result.stdout, "Vulkan2\nAMD Radeon\n", result.stderr)
