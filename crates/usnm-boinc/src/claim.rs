@@ -1075,15 +1075,6 @@ pub(crate) async fn send_dead_letter(
     Ok(handoff.put(path, sent, JSON).await.map_err(Into::into))
 }
 
-/// The receipt of a retry job's dead letter, which has no claim. It lies with the claims' receipts
-/// because the archive moves `dispatch/jobs/<id>/`.
-pub(crate) fn retry_dead_letter_receipt_path(job_id: &str) -> String {
-    format!(
-        "claims/dead-letter-sent/{}.json",
-        usnm_ocr_contract::boinc::sha256(format!("retry\n{job_id}").as_bytes())
-    )
-}
-
 async fn dead_letter_claim(
     handoff: &dyn ObjectStore,
     queue: &dyn Queue,

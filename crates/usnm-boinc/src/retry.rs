@@ -663,6 +663,13 @@ pub async fn prepare_tracked(
     Ok(id)
 }
 
+/// Where the receipt of a retry job's dead letter is. It lies beside the letter's `.sent` mark, so
+/// both last as long: until the archive moves the settled job's directory. A job made again with
+/// the same id then starts without either.
+fn receipt_path(job_id: &str) -> String {
+    format!("dispatch/jobs/{job_id}/retry-deadletter-receipt.json")
+}
+
 /// Explicit cohorts and retries have no queue claim to release. Publish their own
 /// terminal event, never end or delete the parent's (possibly newer) claim.
 pub async fn dead_letter(
@@ -725,7 +732,7 @@ pub async fn dead_letter(
     }
     // As for a claim's dead letter, a receipt written before the send stops a second copy
     // (#1698). `.sent` stays the proof that it went, also for older images.
-    let receipt = crate::claim::retry_dead_letter_receipt_path(&record.job.id);
+    let receipt = receipt_path(&record.job.id);
     let what = format!("job {}", record.job.id);
     let recorded = crate::claim::send_dead_letter(handoff, queue, &receipt, &letter, &what).await?;
     let marked = handoff.put_new(&sent, digest.clone(), "text/plain").await;
@@ -894,7 +901,7 @@ mod tests {
                 // Nothing says that it went, so an operator looks and says so.
                 let error = next.unwrap_err().to_string();
                 assert!(error.contains("may have been sent"), "{error}");
-                let path = crate::claim::retry_dead_letter_receipt_path(&record.job.id);
+                let path = receipt_path(&record.job.id);
                 let receipt = String::from_utf8(handoff.get(&path).await.unwrap().unwrap());
                 let settled = receipt.unwrap().replace("\"sending\"", "\"sent\"");
                 handoff
@@ -910,6 +917,35 @@ mod tests {
             assert_eq!(again.unwrap(), DeadLettered::Already);
             assert_eq!(queue.approximate_count(DEADLETTER).await.unwrap(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_made_again_after_its_archive_sends_its_own_dead_letter() {
+        use crate::claim::DeadLettered;
+        let mut record = failed_job();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("handoff");
+        let handoff = usnm_store::open(root.to_str().unwrap()).unwrap();
+        let queue = usnm_store::queue::LocalQueue::new(temp.path().join("queue"));
+        let first = dead_letter(&record, handoff.as_ref(), &queue).await;
+        assert_eq!(first.unwrap(), DeadLettered::Done);
+        // The archive moves the job's directory; everything the step wrote has to be in it.
+        let jobs = format!("dispatch/jobs/{}", record.job.id);
+        let written = handoff.list("dispatch").await.unwrap();
+        assert!(
+            written.contains(&receipt_path(&record.job.id)),
+            "{written:?}"
+        );
+        assert!(written.iter().all(|p| p.starts_with(&jobs)), "{written:?}");
+        assert!(handoff.list("claims").await.unwrap().is_empty());
+        std::fs::rename(root.join(&jobs), temp.path().join("archived")).unwrap();
+        // The id leaves out when the page was queued, so the job made again has the same one.
+        let id = record.job.id.clone();
+        record.job.message.queued_at = "2026-12-31T00:00:00.000000Z".into();
+        assert_eq!(record.job.identity().unwrap(), id);
+        let second = dead_letter(&record, handoff.as_ref(), &queue).await;
+        assert_eq!(second.unwrap(), DeadLettered::Done);
+        assert_eq!(queue.approximate_count(DEADLETTER).await.unwrap(), 2);
     }
 
     #[tokio::test]
