@@ -64,7 +64,7 @@ class FrontProxyTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         work = Path(tmp.name)
-        downloads = work / "download"
+        downloads = cls.downloads = work / "download"
         (downloads / "3a").mkdir(parents=True)
         cls.data = os.urandom(48 * 1024 * 1024)
         (downloads / "3a" / "job_pages").write_bytes(cls.data)
@@ -117,6 +117,24 @@ class FrontProxyTests(unittest.TestCase):
         self.assertEqual(self.ask("POST", name, b"x")[0], 405)
         self.assertEqual(self.ask("GET", name + ".md5")[0], 404)
         self.assertEqual(len(backend.seen), 1)
+
+    def test_an_empty_stand_in_goes_to_the_backend(self):
+        name = "3a/" + "b" * 64 + "_pages"
+        for ending in ("", ".joined"):
+            path = self.downloads / (name + ending)
+            path.write_bytes(b"")
+            self.addCleanup(path.unlink)
+        self.assertEqual(self.ask("GET", "/usnmocr_download/" + name)[0], 503)
+        backend = self.backend()
+        self.assertEqual(self.ask("GET", "/usnmocr_download/" + name)[2][:8], b"backend:")
+        self.assertEqual(len(backend.seen), 1)
+
+    def test_a_bundle_with_its_file_needs_no_backend(self):
+        path = self.downloads / "3a" / ("c" * 64 + "_pages")
+        path.write_bytes(b"scans")
+        self.addCleanup(path.unlink)
+        status, _, body = self.ask("GET", "/usnmocr_download/3a/" + path.name)
+        self.assertEqual((status, body), (200, b"scans"))
 
     def test_a_download_goes_on_while_the_backend_stops(self):
         backend = Backend(self.backend_port)

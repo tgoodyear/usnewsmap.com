@@ -4,13 +4,15 @@ Requires=usnm-boinc-mysql.service
 After=usnm-boinc-mysql.service network-online.target
 
 [Service]
-# server.env may set KEPT_SCANS_MOUNTS, one -v PATH:PATH:ro for each directory of kept-scans, so the
-# web server can join a bundle's scans from the originals (docs/boinc/apps/ocr-bundles.md).
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=150
-Environment=KEPT_SCANS_MOUNTS=
 EnvironmentFile=/etc/usnm-boinc/server.env
+# The web server joins a bundle's scans from the originals in the directories of kept-scans
+# (docs/boinc/apps/ocr-bundles.md). The script leaves out one that is not there or does not answer,
+# and writes KEPT_SCANS_MOUNTS; whatever goes wrong with it, the server starts.
+EnvironmentFile=-/run/usnm-boinc-kept-scans.env
+ExecStartPre=-/usr/local/sbin/usnm-boinc-kept-scans-mounts --out /run/usnm-boinc-kept-scans.env
 ExecStartPre=-/usr/bin/podman rm -f usnm-boinc-server
 ExecStart=/usr/bin/podman run --rm --name usnm-boinc-server --network host \
   --add-host usnm-boinc-mysql:127.0.0.1 \

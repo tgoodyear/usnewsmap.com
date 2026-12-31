@@ -347,21 +347,29 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
 }
 
 /// Whether every user of the host may read `path`: the file itself, and each directory on the way
-/// to it, also behind links.
+/// to it, also behind links. The mode has to say so for owner, group and others, since the first
+/// of these that fits a user decides, and an access list, which could take it away again from one
+/// user, counts as a no.
 fn readable_by_all(path: &Path) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
+        use rustix::io::Errno;
         use std::os::unix::fs::PermissionsExt;
-        let may = |path: &Path, bit: u32| {
-            std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & bit != 0)
+        let plain = |path: &Path| {
+            let list = rustix::fs::getxattr_query(path, "system.posix_acl_access");
+            matches!(list, Err(Errno::NODATA | Errno::NOTSUP))
         };
-        let way = |path: &Path| path.ancestors().skip(1).all(|dir| may(dir, 0o001));
+        let may = |path: &Path, bits: u32| {
+            std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & bits == bits)
+                && plain(path)
+        };
+        let way = |path: &Path| path.ancestors().skip(1).all(|dir| may(dir, 0o111));
         path.is_absolute()
-            && may(path, 0o004)
+            && may(path, 0o444)
             && way(path)
             && path.canonicalize().is_ok_and(|real| way(&real))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
         false

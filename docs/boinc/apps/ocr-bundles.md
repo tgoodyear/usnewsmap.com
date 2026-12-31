@@ -166,26 +166,33 @@ default.
   `<project>/bundle-scans/<fan-out>/<id>_pages.json`: the originals in order, their sizes, and the
   size and MD5 of the whole. While `create_work` runs, an empty `<id>_pages` and its `.md5` file
   stand in the download tree, because stock `create_work` takes an input's size and MD5 from the
-  `.md5` file when `config.xml` has `<cache_md5_info>1`. Submit removes both afterwards.
+  `.md5` file when `config.xml` has `<cache_md5_info>1`. An empty `<id>_pages.joined` tells the front
+  proxy that the first is not the real file. Submit removes all three afterwards. If it is killed
+  before that, they stay and downloads work all the same.
 - **It applies to a whole bundle or not at all.** Every page must be read in place
   ([batch-scheduler.md](../server/batch-scheduler.md#reading-the-original-scans-in-place-2653)), from a
-  file that everybody may read, in directories that everybody may enter, since Apache's user opens
-  it. If one is not, or `cache_md5_info` is not plainly on, submit writes the full file as before.
+  file whose mode lets owner, group and others read it, in directories that all three may enter, since
+  Apache's user opens it. An access list on one of them counts as a no; NFS 4 does not show the list a
+  file has on its server, so do not put one on the kept store. If one is not, or `cache_md5_info` is not plainly on, submit writes the full file as before.
 - **Download.** `apache-project.conf.template` sends a request for an `<id>_pages` that has a recipe
   and no full file to `usnm-boinc bundle-pages serve`. The front proxy passes a bundle it has no file
   of on to Apache. The URL, size, MD5 and bytes are the same as before, and a resumed
   download (`Range`) works, so no client or worker changes. Every scan is opened and its size checked
   before the first byte goes out. A scan that is missing, or a store that does not answer within 10 seconds, gives 503,
-  and the BOINC client tries again later. The reason is in Apache's error log on the server only.
+  and the BOINC client tries again later. If the store stops answering for 30 seconds in the middle, the
+  download is cut off and the client goes on from there later. The reason is in Apache's error log on the server only.
 - **The originals must stay until the job is over.** With a download copy they were needed only up to
   submit. Do not remove or change an original while a job with a recipe is open. A batch moved to
   another pool must leave a link under its old name.
 
 To turn it on:
 
-1. Run a server image that has `bundle-pages`, with the new `usnm-boinc-server.service`.
-2. In `server.env` set `KEPT_SCANS_MOUNTS` to `-v PATH:PATH:ro` for each directory of `kept-scans`, and
-   restart the server. The paths in the container must be the ones on the host.
+1. Install `boinc/scripts/onprem/kept-scans-mounts.sh` as `/usr/local/sbin/usnm-boinc-kept-scans-mounts`
+   and the new `usnm-boinc-server.service`, and set `SERVER_IMAGE` to an image that has `bundle-pages`.
+2. Restart the server. It mounts each directory of `kept-scans`, read-only, at the same path as on the
+   host. A directory that is not there or does not answer within 10 seconds is left out with a warning in
+   the journal, so that the server starts: its bundles give 503 until a restart finds it. Check with
+   `podman inspect usnm-boinc-server` that all of them are mounted.
 3. Set `USNM_BUNDLE_FROM_ORIGINALS=1` in `bridge.env`. The next submit uses it. Download one new bundle
    through the public address, whole and resumed, and compare its MD5 with the recipe's.
 

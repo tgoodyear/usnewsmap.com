@@ -17,7 +17,7 @@ Apache in the server container serves the downloads too, so replacing the contai
 | Upload (`/usnmocr_cgi/file_upload_handler`) | Apache's  | 503, which the client tries again after                                    |
 | A page of the site                          | Apache's  | 503 with `Retry-After: 120`                                                |
 
-- One kind of download needs Apache: a bundle whose scans are joined on request (`docs/boinc/apps/ocr-bundles.md`, "Bundles from the originals"). It has no file, so the proxy passes it on, and while the server is away it gets 503. The client then tries again.
+- One kind of download needs Apache: a bundle whose scans are joined on request (`docs/boinc/apps/ocr-bundles.md`, "Bundles from the originals"). It has no file, or while it is being submitted an empty one with a `.joined` marker beside it, so the proxy passes it on, and while the server is away it gets 503. The client then tries again.
 - "Away" means that nothing accepts the connection. An error that Apache itself sends is passed on as it is.
 - The client chooses the time of its next try: it backs off from about a minute, longer after each failure in a row. The requested delay is the least it waits.
 - A request that finds the server away is not held back until the server returns. Debian 12's Caddy (2.6.2) sends a held POST without its body, so a report would arrive empty. `test_front_proxy.py` keeps watch over that.

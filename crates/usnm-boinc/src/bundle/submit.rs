@@ -953,10 +953,12 @@ pub(crate) mod tests {
     async fn a_bundle_of_originals_leaves_no_second_copy() {
         use std::os::unix::fs::PermissionsExt;
         let full: Vec<u8> = [1, 2].iter().flat_map(|n| scan(*n)).collect();
-        for (cached, readable, copied) in [
-            (true, true, false),
-            (false, true, true),
-            (true, false, true),
+        for (cached, second, copied) in [
+            (true, 0o644, false),
+            (false, 0o644, true),
+            (true, 0o640, true),
+            // The web server's user may be in the file's group.
+            (true, 0o604, true),
         ] {
             let (s, ids) = Server::new(&[1, 2]);
             let base = s.root.parent().unwrap().to_owned();
@@ -964,7 +966,7 @@ pub(crate) mod tests {
                 let job = load(&s.root, id).unwrap().job;
                 let paths = crate::scan_share::staged_paths(&base.join("kept"), &job).unwrap();
                 atomic(&paths[0], &scan(n)).unwrap();
-                let mode = if readable || n == 1 { 0o644 } else { 0o640 };
+                let mode = if n == 1 { 0o644 } else { second };
                 std::fs::set_permissions(&paths[0], std::fs::Permissions::from_mode(mode)).unwrap();
                 let scans = crate::scan_share::Scans {
                     staged: None,

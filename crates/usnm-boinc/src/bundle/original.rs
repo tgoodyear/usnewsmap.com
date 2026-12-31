@@ -19,6 +19,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
+    sync::mpsc,
     time::Duration,
 };
 use usnm_ocr_contract::boinc;
@@ -141,6 +142,9 @@ fn load(project: &Path, name: &Path) -> anyhow::Result<Option<Recipe>> {
 
 /// The files that stand in for a bundle's `pages` while `create_work` runs. Dropping it removes
 /// them: the recipe answers from then on. A full file that a restore has put there since stays.
+///
+/// The `.joined` file tells the front proxy, which cannot see a file's size, to leave the bundle
+/// to Apache. It is there before the empty file and goes after it, so also when submit is killed.
 pub(super) struct StandIn(PathBuf);
 
 impl Drop for StandIn {
@@ -148,7 +152,11 @@ impl Drop for StandIn {
         if std::fs::metadata(&self.0).is_ok_and(|m| m.len() > 0) {
             return;
         }
-        for path in [md5_file(&self.0), self.0.clone()] {
+        for path in [
+            beside(&self.0, ".md5"),
+            self.0.clone(),
+            beside(&self.0, ".joined"),
+        ] {
             if let Err(e) = std::fs::remove_file(&path) {
                 eprintln!("cannot remove {}: {e}", path.display());
             }
@@ -156,9 +164,9 @@ impl Drop for StandIn {
     }
 }
 
-fn md5_file(file: &Path) -> PathBuf {
+fn beside(file: &Path, ending: &str) -> PathBuf {
     let mut path = file.as_os_str().to_owned();
-    path.push(".md5");
+    path.push(ending);
     path.into()
 }
 
@@ -180,11 +188,12 @@ pub(super) fn publish(
     };
     let path = recipe_path(project, &name_in(project, file)?)?;
     atomic_download(&path, &serde_json::to_vec_pretty(&recipe)?)?;
+    atomic_download(&beside(file, ".joined"), b"")?;
     // create_work needs the name to exist, and a .md5 file no older than it.
     atomic_download(file, b"")?;
     let stand_in = StandIn(file.to_owned());
     let line = format!("{} {}\n", recipe.md5, recipe.bytes);
-    atomic_download(&md5_file(file), line.as_bytes())?;
+    atomic_download(&beside(file, ".md5"), line.as_bytes())?;
     Ok(stand_in)
 }
 
@@ -216,12 +225,44 @@ fn open(recipe: &Recipe) -> anyhow::Result<Vec<(File, u64)>> {
         .collect()
 }
 
-/// Sends `length` bytes of the joined scans from `start` on.
-fn send(
-    scans: Vec<(File, u64)>,
+/// The most read from a scan at once.
+const CHUNK: u64 = 256 * 1024;
+
+/// Sends `length` bytes of the joined scans from `start` on. The scans are read on a thread of
+/// their own, because a read from a mount that stops answering cannot be cancelled. If the next
+/// bytes take longer than `wait`, the response ends early: the client sees a short file and asks
+/// for the rest later. A slow client is not held to `wait`.
+fn send<R: Read + Seek + Send + 'static>(
+    scans: Vec<(R, u64)>,
+    start: u64,
+    length: u64,
+    wait: Duration,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let (chunks, next) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        if let Err(e) = read_joined(scans, start, length, &chunks) {
+            let _ = chunks.send(Err(e));
+        }
+    });
+    let mut left = length;
+    while left > 0 {
+        let chunk = next
+            .recv_timeout(wait)
+            .context("the kept store stopped answering")??;
+        out.write_all(&chunk)?;
+        left -= chunk.len() as u64;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Hands the bytes on in order, until they are all read or nobody takes them any more.
+fn read_joined<R: Read + Seek>(
+    scans: Vec<(R, u64)>,
     mut start: u64,
     mut length: u64,
-    out: &mut impl Write,
+    chunks: &mpsc::SyncSender<anyhow::Result<Vec<u8>>>,
 ) -> anyhow::Result<()> {
     for (mut file, bytes) in scans {
         if length == 0 {
@@ -232,14 +273,19 @@ fn send(
             continue;
         }
         file.seek(SeekFrom::Start(start))?;
-        let wanted = length.min(bytes - start);
-        let sent = std::io::copy(&mut file.take(wanted), out)?;
-        // Too few bytes: stop, so that the client sees a short file and not a wrong one.
-        ensure!(sent == wanted, "a scan ended early");
+        let mut wanted = length.min(bytes - start);
         length -= wanted;
         start = 0;
+        while wanted > 0 {
+            let mut chunk = vec![0; wanted.min(CHUNK) as usize];
+            // Too few bytes: stop, so that the client sees a short file and not a wrong one.
+            file.read_exact(&mut chunk).context("a scan ended early")?;
+            wanted -= chunk.len() as u64;
+            if chunks.send(Ok(chunk)).is_err() {
+                return Ok(());
+            }
+        }
     }
-    out.flush()?;
     Ok(())
 }
 
@@ -286,6 +332,8 @@ pub struct Request<'a> {
 
 /// How long one request waits for the kept store to open its scans.
 const OPEN_WAIT: Duration = Duration::from_secs(10);
+/// How long a response that has started waits for the next bytes from the kept store.
+const READ_WAIT: Duration = Duration::from_secs(30);
 
 /// Answers `request` on `out`. Every scan is opened before the first header goes out, so one that
 /// is missing gives 503, on which a BOINC client tries again later, and never wrong bytes.
@@ -340,7 +388,7 @@ pub fn serve(project: &Path, request: &Request, out: &mut impl Write) -> anyhow:
         out.flush()?;
         return Ok(());
     }
-    send(scans, start, length, out)
+    send(scans, start, length, READ_WAIT, out)
 }
 
 fn refuse(out: &mut impl Write, status: &str, headers: &str) -> anyhow::Result<()> {
@@ -399,7 +447,7 @@ fn restore_one(project: &Path, name: &Path) -> anyhow::Result<bool> {
         return Ok(false);
     }
     let mut bytes = Vec::new();
-    send(open(&recipe)?, 0, recipe.bytes, &mut bytes)?;
+    send(open(&recipe)?, 0, recipe.bytes, READ_WAIT, &mut bytes)?;
     let md5: String = Md5::digest(&bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -435,11 +483,14 @@ mod tests {
         let stand_in = publish(&project, &file, scans, b"abcdefghij").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"");
         assert_eq!(
-            std::fs::read_to_string(md5_file(&file)).unwrap(),
+            std::fs::read_to_string(beside(&file, ".md5")).unwrap(),
             "a925576942e94b2ef57a066101b48876 10\n"
         );
+        assert!(beside(&file, ".joined").exists());
         drop(stand_in);
-        assert!(!file.exists() && !md5_file(&file).exists());
+        for ending in ["", ".md5", ".joined"] {
+            assert!(!beside(&file, ending).exists());
+        }
         (tmp, project, file)
     }
 
@@ -519,6 +570,33 @@ mod tests {
         assert!(ask(&project, "GET", &path, None)
             .0
             .starts_with("Status: 503 "));
+    }
+
+    #[test]
+    fn a_store_that_stops_in_the_middle_ends_the_response() {
+        /// Reads its bytes, then never comes back, as a file on a mount that went away.
+        struct Stops(std::io::Cursor<&'static [u8]>);
+        impl Read for Stops {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.read(buf)? {
+                    0 => loop {
+                        std::thread::park();
+                    },
+                    n => Ok(n),
+                }
+            }
+        }
+        impl Seek for Stops {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let scan = |text: &'static str| Stops(std::io::Cursor::new(text.as_bytes()));
+        let mut out = Vec::new();
+        let scans = vec![(scan("abcd"), 4), (scan("ef"), 4), (scan("ijkl"), 4)];
+        let e = send(scans, 1, 11, Duration::from_millis(200), &mut out).unwrap_err();
+        assert!(format!("{e:#}").starts_with("the kept store stopped answering"));
+        assert_eq!(out, b"bcd");
     }
 
     #[test]
