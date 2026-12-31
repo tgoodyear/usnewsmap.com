@@ -46,8 +46,8 @@ pub enum Target {
     /// `_x08` host that does not read it, nor a region read an `_x08p` one.
     #[value(name = "native-xiaomi-page")]
     NativeXiaomiPage,
-    /// The native Xiaomi-OCR-0 worker on the CPU (#1776): the same crop jobs, template and
-    /// model files as [`Self::NativeXiaomi`], sent to `mt_x08` alone as batch 110. A CPU and a
+    /// The native Xiaomi-OCR-0 worker on the CPU (#1776): the same crop jobs and model
+    /// files as [`Self::NativeXiaomi`], with templates that leave its limits to `submit`, sent to `mt_x08` alone as batch 110. A CPU and a
     /// GPU host never read copies of one unit, and the results are kept by batch, so CPU
     /// readings stay apart from GPU ones. A workunit is named by its job, so one job goes out
     /// as one of the two targets: `create_work` refuses the name a second time.
@@ -88,9 +88,13 @@ impl Target {
                 "templates/usnm_qwen_2b_benchmark_in",
                 include_bytes!("../../../../boinc/apps/usnm_qwen_2b_benchmark_in"),
             ),
-            Self::NativeXiaomi | Self::NativeXiaomiPage | Self::NativeXiaomiCpu => (
+            Self::NativeXiaomi | Self::NativeXiaomiPage => (
                 "templates/usnm_qwen_x08_benchmark_in",
                 include_bytes!("../../../../boinc/apps/usnm_qwen_x08_benchmark_in"),
+            ),
+            Self::NativeXiaomiCpu => (
+                "templates/usnm_qwen_x08_cpu_benchmark_in",
+                include_bytes!("../../../../boinc/apps/usnm_qwen_x08_cpu_benchmark_in"),
             ),
         }
     }
@@ -100,9 +104,10 @@ impl Target {
             Self::Container | Self::Container8b => "templates/usnm_qwen_in",
             Self::Native8b | Self::Native8bFull => "templates/usnm_qwen_8b_in",
             Self::Native2b => "templates/usnm_qwen_2b_in",
-            Self::NativeXiaomi | Self::NativeXiaomiPage | Self::NativeXiaomiCpu => {
-                "templates/usnm_qwen_x08_in"
-            }
+            Self::NativeXiaomi | Self::NativeXiaomiPage => "templates/usnm_qwen_x08_in",
+            // `create_work` reads the template after its options, so a limit named in both is
+            // the template's. This one names none: a CPU unit's limits are `Target::limits`.
+            Self::NativeXiaomiCpu => "templates/usnm_qwen_x08_cpu_in",
         }
     }
 
@@ -1246,8 +1251,8 @@ mod tests {
             model_physical_name("xiaomi-ocr-0-q8_0.gguf", model_sha),
             model_physical_name("mmproj-xiaomi-ocr-0-f16.gguf", mmproj_sha),
         ]));
-        // The CPU target differs only in its batch and in what the scheduler is told: time by
-        // crop, less memory and a longer deadline.
+        // The CPU target differs only in its batch, its template and what the scheduler is told:
+        // time by crop, less memory and a longer deadline.
         let cpu =
             create_work_args_with_lock(&x, Target::NativeXiaomiCpu, EMBEDDED_WEIGHTS_LOCK).unwrap();
         assert_eq!(Target::NativeXiaomiCpu.batch(), XIAOMI_CPU_BATCH);
@@ -1260,11 +1265,38 @@ mod tests {
         assert_eq!(
             changed,
             [
+                ("--wu_template", "templates/usnm_qwen_x08_cpu_in"),
                 ("--batch", "110"),
                 ("--rsc_fpops_est", est.as_str()),
                 ("--rsc_memory_bound", XIAOMI_CPU_MEMORY_BOUND),
                 ("--delay_bound", "604800"),
             ]
+        );
+        // `create_work` lets a template's limits replace its options, so the CPU templates are
+        // the GPU ones without them.
+        let read = |name: &str| {
+            let apps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/apps");
+            std::fs::read_to_string(apps.join(name)).unwrap()
+        };
+        let is_limit =
+            |l: &&str| l.trim().starts_with("<rsc_") || l.trim().starts_with("<delay_bound>");
+        for (gpu, cpu) in [
+            ("usnm_qwen_x08_in", "usnm_qwen_x08_cpu_in"),
+            (
+                "usnm_qwen_x08_benchmark_in",
+                "usnm_qwen_x08_cpu_benchmark_in",
+            ),
+        ] {
+            let (gpu, cpu) = (read(gpu), read(cpu));
+            assert_eq!(gpu.lines().filter(is_limit).count(), 5);
+            assert!(cpu.lines().eq(gpu.lines().filter(|l| !is_limit(l))));
+        }
+        for limit in ["fpops_est", "fpops_bound", "memory_bound", "disk_bound"] {
+            assert!(cpu.contains(&format!("--rsc_{limit}")), "{limit}");
+        }
+        assert_eq!(
+            Target::NativeXiaomiCpu.benchmark_template().0,
+            "templates/usnm_qwen_x08_cpu_benchmark_in"
         );
         // The template's sticky files are the pinned model's.
         // Read, not embedded: the binary never carries this template (install.py copies it).

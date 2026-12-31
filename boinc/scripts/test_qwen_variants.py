@@ -236,7 +236,9 @@ class HandListsAgreeTest(unittest.TestCase):
         templates = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
                          and any(isinstance(t, ast.Name) and t.id == "QWEN_NATIVE_MODEL_TEMPLATES"
                                  for t in node.targets))
-        self.assertEqual(templates, {r["plan_class"]: f"usnm_qwen_{r['model']}_in" for r in rows()})
+        # mt_x08's template is the x08 one without its limits.
+        self.assertEqual(templates, {r["plan_class"]: f"usnm_qwen_{r['model']}_in" for r in rows()}
+                         | {"mt_x08": "usnm_qwen_x08_cpu_in"})
 
     def test_plan_class_spec_defines_every_class(self):
         names = {node.findtext("name") for node in ET.parse(SPEC).getroot()}

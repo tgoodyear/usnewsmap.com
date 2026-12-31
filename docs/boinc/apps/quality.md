@@ -194,6 +194,7 @@ Plan classes are in `boinc/project/plan_class_spec.xml`. Since 2 November 2026 t
 - **Submitting.** `usnm-boinc qwen submit --target native-xiaomi-cpu`. A workunit is named by its job, so a job already sent with `--target native-xiaomi` can't be sent again with this one. The campaign feeds still submit to batch 108.
 - **Opening it.** `native-qwen-cohort.php --project PATH --plan-class x08-cpu --root NAME` (preview, then `--apply`) opens it over a root's units, with `--study` for a study's root, and `--project PATH --plan-class mt_x08 --workunit ID` over one unit. `--project PATH --plan-class x08-cpu --stop --apply` closes it. The GPU group `x08` doesn't open it. A window that an earlier `x08` range left on `mt_x08` survives a restart; close it once with `--stop`.
 - **Unit size.** The app stops at the job's `cpu_timeout_secs`, counted from the start of each run. Use at most 32 crops a unit and 14,400 seconds.
+- **Limits.** `submit` sets the runtime estimate (by crop), 3 GiB of memory and a seven-day deadline. `create_work` lets a template's limits replace its options, so `usnm_qwen_x08_cpu_in` names none of them. The template is installed with the app version.
 - **Page mode** doesn't use it (see [page mode](#xiaomi-ocr-0-page-mode-held-assembly-judging-and-cost-1998)).
 
 **Measured (llama.cpp b12084, `Q8_0`, Intel Xeon Gold 6246 at 3.30 GHz, a server busy with other work, so elapsed times are high).** 32 page-size crops, each read at every thread count:

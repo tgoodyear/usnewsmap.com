@@ -53,7 +53,8 @@ QWEN_NATIVE_MODEL_TEMPLATES = {
     "nvidia_vulkan_2b": "usnm_qwen_2b_in",
     "mt": "usnm_qwen_2b_in",
     # Xiaomi-OCR-0 (#1776): batch-108 units pinned to its GGUF and projector.
-    "mt_x08": "usnm_qwen_x08_in",
+    # The CPU class's template leaves the limits to `submit`, which sets its own.
+    "mt_x08": "usnm_qwen_x08_cpu_in",
     "apple_gpu_x08": "usnm_qwen_x08_in",
     "nvidia_vulkan_x08": "usnm_qwen_x08_in",
     "intel_vulkan_x08": "usnm_qwen_x08_in",
