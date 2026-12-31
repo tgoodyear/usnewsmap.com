@@ -113,7 +113,7 @@ Stock BOINC restarts a task that exits `0` without `boinc_finish_called` in its 
 
 ### Native `usnm_quality` (`crates/usnm-quality-app`)
 
-Depends only on `usnm-ocr-quality` and the contract types in `usnm-ocr-contract` (no `tokio`, `reqwest`, `arrow`/`parquet`, `rustix`, `usnm-store`). `.github/workflows/boinc-quality-native.yml` builds it `--locked` for `x86_64-pc-linux-gnu` (`x86_64-unknown-linux-musl`, static), `aarch64-unknown-linux-gnu` (`aarch64-unknown-linux-musl`, static), `arm64-apple-darwin` (`aarch64-apple-darwin`), `x86_64-apple-darwin` and `windows_x86_64` (`x86_64-pc-windows-msvc`), runs the golden determinism test on each, and uploads `usnm_quality_<ver>_<platform>[.exe]` plus `SHA256SUMS`. On container hosts (`x86_64-pc-linux-gnu__docker`) it runs in the worker image (`boinc/apps/Containerfile`) under `boinc/apps/job.toml` (1 CPU, 1.5 GiB).
+Depends only on `usnm-ocr-quality` and the contract types in `usnm-ocr-contract` (no `tokio`, `reqwest`, `arrow`/`parquet`, `rustix`, `usnm-store`). `.github/workflows/boinc-quality-native.yml` builds it `--locked` for `x86_64-pc-linux-gnu` (`x86_64-unknown-linux-musl`, static), `aarch64-unknown-linux-gnu` (`aarch64-unknown-linux-musl`, static), `arm64-apple-darwin` (`aarch64-apple-darwin`), `x86_64-apple-darwin` and `windows_x86_64` (`x86_64-pc-windows-msvc`, static C runtime, checked to import only Windows's own DLLs), runs the golden determinism test on each, and uploads `usnm_quality_<ver>_<platform>[.exe]` plus `SHA256SUMS`. On container hosts (`x86_64-pc-linux-gnu__docker`) it runs in the worker image (`boinc/apps/Containerfile`) under `boinc/apps/job.toml` (1 CPU, 1.5 GiB).
 
 ### Native and container `usnm_qwen` (`boinc/apps/qwen/llama.lock` and `<sticky/><no_delete/>` models)
 
