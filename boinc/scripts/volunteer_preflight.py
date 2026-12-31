@@ -328,10 +328,13 @@ def stop_group(process):
         wait_for_group(process.pid)
     finally:
         signal_group(process, signal.SIGKILL)
-    gone = wait_for_group(process.pid)
-    if gone:
-        process.wait()
-    return gone  # False: stuck in the kernel, where no signal reaches it. Report that instead of waiting.
+    if not wait_for_group(process.pid):
+        return False  # Stuck in the kernel, where no signal reaches it. Report that instead of waiting.
+    try:
+        process.wait(timeout=STOP_GRACE)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
 
 
 def wait_for_group(pgid):
@@ -349,13 +352,29 @@ def group_running(pgid):
     for entry in os.listdir("/proc"):
         if entry.isdigit():
             try:
-                with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as stat:
-                    state, _, group = stat.read().rsplit(")", 1)[1].split()[:3]
+                state, group = state_and_group(f"/proc/{entry}/stat")
+                if group == pgid and (state not in "ZX" or thread_running(entry)):
+                    return True
             except (OSError, IndexError, ValueError):
                 continue  # Ended meanwhile.
-            if int(group) == pgid and state not in "ZX":
-                return True
     return False
+
+
+def thread_running(pid):
+    """Whether a thread still runs in a process whose first thread has ended, which reads as a zombie."""
+    for thread in os.listdir(f"/proc/{pid}/task"):
+        try:
+            if state_and_group(f"/proc/{pid}/task/{thread}/stat")[0] not in "ZX":
+                return True
+        except (OSError, IndexError, ValueError):
+            continue  # Ended meanwhile.
+    return False
+
+
+def state_and_group(path):
+    with open(path, encoding="utf-8", errors="replace") as stat:
+        state, _, group = stat.read().rsplit(")", 1)[1].split()[:3]
+    return state, int(group)
 
 
 def signal_group(process, signum):

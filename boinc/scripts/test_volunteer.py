@@ -10,6 +10,7 @@ import shlex
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -732,6 +733,29 @@ class HungCommandTest(unittest.TestCase):
         started[0].wait()
         self.assertEqual(str(caught.exception), "`podman info` timed out after 0.5 seconds and could not be stopped, "
                                                 "so it may still be running.")
+
+    def test_a_group_runs_while_any_thread_does(self):
+        # The first thread ends alone, so the process reads as a zombie while its other thread sleeps.
+        script = ("import ctypes, os, threading, time\n"
+                  "threading.Thread(target=time.sleep, args=(30,)).start()\n"
+                  "ctypes.CDLL(None).syscall({'x86_64': 60, 'aarch64': 93}[os.uname().machine], 0)\n")
+        process = subprocess.Popen([sys.executable, "-c", script], start_new_session=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(pre.signal_group, process, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while self.running(process.pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(self.running(process.pid), "the first thread did not end")
+        self.assertTrue(pre.group_running(process.pid))
+        pre.signal_group(process, signal.SIGKILL)
+        self.assertTrue(pre.wait_for_group(process.pid))
+
+    def test_the_last_wait_has_a_limit(self):
+        process = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        with patch.object(pre, "signal_group"), patch.object(pre, "wait_for_group", return_value=True):
+            self.assertFalse(pre.stop_group(process))
 
     def test_interrupt_stops_the_command_and_its_child(self):
         def interrupted(signum, frame):
