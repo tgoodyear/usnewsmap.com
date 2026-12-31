@@ -248,7 +248,7 @@ class PruneBundles(unittest.TestCase):
             naps.append(secs)
             shutil.rmtree(job)
 
-        with mock.patch.object(hr.time, "sleep", nap):
+        with mock.patch.object(hr.time, "sleep", nap), FIRST_LOOK_PASSES:
             self.r.run("--delete", "--kept-read-secs", "1", "--stall-secs", "1.6")
         self.assertEqual(naps, [0.4])
 
