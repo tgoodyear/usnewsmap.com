@@ -253,6 +253,10 @@ def check(
                     and resolved_platform.endswith("-linux-gnu")):
                 required_extras += ("libggml.so", "libggml-base.so", "libggml-cuda.so",
                                     "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")
+            if (version_dir.name.endswith(("__nvidia_cuda_8b", "__nvidia_cuda_2b"))
+                    and resolved_platform == "windows_x86_64"):
+                required_extras += ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll",
+                                    "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")
             missing_extras = [name for name in required_extras if name not in present_logicals]
             if missing_extras:
                 raise Refused(

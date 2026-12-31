@@ -504,6 +504,73 @@ class WindowsBundle(unittest.TestCase):
             self.build(archive, lock, out="unsafe")
 
 
+    CUDA_DLLS = ["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"]
+
+    def cuda_archives(self, skip=(), runtime_extra=()):
+        """The pinned win-cuda-12.4-x64 zip (the Vulkan layout with ggml-cuda.dll) and its CUDA runtime."""
+        import zipfile
+        path = self.dir / "llama-b12084-bin-win-cuda-12.4-x64.zip"
+        runtime = self.dir / "cudart-llama-bin-win-cuda-12.4-x64.zip"
+        for target, names in ((path, [n for n in self.RUNTIME if n != "ggml-vulkan.dll"] + ["ggml-cuda.dll", "llama-cli.exe"]),
+                              (runtime, [*self.CUDA_DLLS, *runtime_extra])):
+            with zipfile.ZipFile(target, "w") as packed:
+                for name in names:
+                    if name not in skip:
+                        packed.writestr(name, name.encode() * 3)
+        (self.artifact / "llama.lock").write_text(json.dumps({
+            "repository": "ggml-org/llama.cpp", "tag": "b12084", "assets": {
+                key: {"file": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                for key, p in (("win-cuda-12.4-x64", path), ("win-cuda-12.4-runtime-x64", runtime))}}))
+        self.sums()
+        return path, runtime
+
+    def build_cuda(self, archive, runtime, out="cuda", plan_class="nvidia_cuda_8b"):
+        return bundle.build_windows_cuda(archive, runtime, self.artifact, COMMIT, self.dir / out, plan_class)
+
+    def test_cuda_swaps_the_backend_and_adds_the_cuda_runtime(self):
+        archive, runtime = self.cuda_archives(runtime_extra=["cufft64_11.dll"])
+        release = self.build_cuda(archive, runtime)
+        self.build_cuda(archive, runtime, "again")
+        out = self.dir / "cuda"
+        self.assertEqual((out / "SHA256SUMS").read_text(), (self.dir / "again/SHA256SUMS").read_text())
+        self.assertEqual(set(release["worker"]["extra_files"]),
+                         {*self.RUNTIME, *self.CRT, *self.CUDA_DLLS, "ggml-cuda.dll", "llama.lock", "weights.lock"}
+                         - {"ggml-vulkan.dll"})
+        self.assertEqual((out / "extra/cublasLt64_12.dll").read_bytes(), b"cublasLt64_12.dll" * 3)
+        self.assertEqual(release["release"], {"app": "usnm_qwen", "kind": "native", "platform": "windows_x86_64",
+                                              "plan_class": "nvidia_cuda_8b"})
+        self.assertEqual(release["cuda_runtime"]["file"], runtime.name)
+        self.assertEqual(release["cuda_runtime"]["sha256"], hashlib.sha256(runtime.read_bytes()).hexdigest())
+        self.assertEqual(release["worker"]["extra_files"]["cudart64_12.dll"]["source_commit"],
+                         bundle.LLAMA_SOURCE["b12084"])
+        bundle.verify(out)
+        self.assertEqual(bundle.release_args(out)[:2], ["--binary", str(out.resolve() / bundle.WIN_BINARY)])
+
+    def test_cuda_and_vulkan_bundles_cannot_pass_as_each_other(self):
+        self.build_cuda(*self.cuda_archives())
+        self.build(*self.archive(), out="vulkan")
+        for out, plan_class in (("cuda", "nvidia_vulkan_8b"), ("vulkan", "nvidia_cuda_8b")):
+            with self.subTest(out):
+                path = self.dir / out / "release.json"
+                release = json.loads(path.read_text())
+                release["release"]["plan_class"] = plan_class
+                with self.assertRaisesRegex(ValueError, "plan class and CUDA runtime do not agree"):
+                    bundle.layout(release)
+
+    def test_cuda_refuses_wrong_inputs(self):
+        archive, runtime = self.cuda_archives()
+        with self.assertRaisesRegex(ValueError, "not a Windows CUDA"):
+            self.build_cuda(archive, runtime, plan_class="nvidia_vulkan_8b")
+        with self.assertRaisesRegex(ValueError, "not a Windows Vulkan"):
+            bundle.build_windows(archive, self.artifact, COMMIT, self.dir / "vulkan-path", "nvidia_cuda_8b")
+        with self.assertRaisesRegex(ValueError, "not the llama.lock-pinned cudart"):
+            self.build_cuda(archive, archive, "swapped")
+        for name in ("ggml-cuda.dll", "cublasLt64_12.dll"):
+            with self.subTest(missing=name):
+                archive, runtime = self.cuda_archives(skip={name})
+                with self.assertRaisesRegex(ValueError, f"lacks {name}"):
+                    self.build_cuda(archive, runtime, f"no-{name}")
+
     def amd_runtime(self, dll=b"MZ patched vulkan", patch=None, **receipt):
         runtime = self.dir / "amd-runtime"
         runtime.mkdir(exist_ok=True)

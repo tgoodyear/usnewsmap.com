@@ -26,14 +26,18 @@ VENDORS = {"none", "nvidia", "amd", "intel", "apple"}
 MODELS = {"8b", "2b", "x08"}
 PLATFORMS = {"*", "x86_64-pc-linux-gnu", "aarch64-unknown-linux-gnu", "arm64-apple-darwin", "x86_64-apple-darwin",
              "windows_x86_64"}
-BUNDLERS = {"", "build", "build-cuda", "build-windows", "build-macos", "build-cpu"}
+BUNDLERS = {"", "build", "build-cuda", "build-windows", "build-windows-cuda", "build-macos",
+            "build-cpu"}
 # The platforms each bundler subcommand assembles rows for.
 BUNDLER_PLATFORMS = {"build": {"x86_64-pc-linux-gnu"}, "build-cuda": {"x86_64-pc-linux-gnu"},
-                     "build-windows": {"windows_x86_64"}, "build-macos": {"arm64-apple-darwin"},
+                     "build-windows": {"windows_x86_64"}, "build-windows-cuda": {"windows_x86_64"},
+                     "build-macos": {"arm64-apple-darwin"},
                      "build-cpu": set(bundle.CPU_LAYOUTS)}
 # The llama.lock assets each subcommand assembles a bundle from; build-cpu has one a platform.
 BUNDLER_ASSETS = {"build": [bundle.ASSET], "build-cuda": [bundle.CUDA_ASSET, bundle.CUDA_RUNTIME_ASSET],
-                  "build-windows": [bundle.WIN_ASSET], "build-macos": [bundle.MAC_ASSET]}
+                  "build-windows": [bundle.WIN_ASSET],
+                  "build-windows-cuda": [bundle.WIN_CUDA_ASSET, bundle.WIN_CUDA_RUNTIME_ASSET],
+                  "build-macos": [bundle.MAC_ASSET]}
 # The CPU class and Apple's 8B class are open to all work, so refresh-plan-policy.py leaves them alone.
 POLICY_EXEMPT = {"mt", "apple_gpu_8b"}
 # A quoted name in the app's sources that has the shape of a native GPU class, or is the Xiaomi CPU class.
@@ -77,7 +81,7 @@ def appver_suffix_lists():
     for part in re.split(r"version_dir\.name\.endswith\(\(", CHECK.read_text())[1:]:
         suffixes, _, branch = part.partition("))")
         branch = branch.split("missing_extras", 1)[0]
-        checks.append((set(re.findall(r'"__([a-z0-9_]+)"', suffixes)), set(re.findall(r'"([A-Za-z0-9.-]+)"', branch))))
+        checks.append((set(re.findall(r'"__([a-z0-9_]+)"', suffixes)), set(re.findall(r'"([A-Za-z0-9._-]+)"', branch))))
     return checks
 
 
@@ -184,6 +188,8 @@ class HandListsAgreeTest(unittest.TestCase):
         self.assertEqual(requiring("usnm-amd-device-map"), [amd])
         self.assertEqual(requiring("libggml-cuda.so"), [cuda])
         self.assertEqual(requiring("libcudart.so.12"), [cuda])
+        self.assertEqual(requiring("ggml-cuda.dll"), [cuda])
+        self.assertEqual(requiring("cudart64_12.dll"), [cuda])
         vulkan = requiring("libggml-vulkan.so")
         self.assertEqual(len(vulkan), 1)
         self.assertTrue(vulkan[0])
@@ -221,7 +227,7 @@ class HandListsAgreeTest(unittest.TestCase):
         calls = []
         for workflow in sorted(WORKFLOWS.glob("*.yml")):
             for step in workflow.read_text().split("\n      - ")[1:]:
-                for command in re.findall(r"qwen_vulkan_bundle\.py (build(?:-[a-z]+)?)\s", step):
+                for command in re.findall(r"qwen_vulkan_bundle\.py (build(?:-[a-z]+)*)\s", step):
                     named = re.findall(r"--plan-class ([a-z0-9_]+)", step)
                     self.assertEqual(len(named), 1, f"{workflow.name}: one {command} with one --plan-class a step")
                     calls.append((workflow.name, command, named[0]))
@@ -253,6 +259,7 @@ class HandListsAgreeTest(unittest.TestCase):
                                                         "intel_vulkan_8b", "amd_vulkan_8b"})
         self.assertEqual(set(bundle.MAC_PLAN_CLASSES), {"apple_gpu_8b", "apple_gpu_x08"})
         self.assertEqual(set(bundle.CUDA_PLAN_CLASSES), {"nvidia_cuda_8b"})
+        self.assertEqual(set(bundle.WIN_CUDA_PLAN_CLASSES), {"nvidia_cuda_8b"})
         self.assertEqual(set(bundle.CPU_PLAN_CLASSES), {"mt_x08"})
         for command, platforms in BUNDLER_PLATFORMS.items():
             with self.subTest(command=command):

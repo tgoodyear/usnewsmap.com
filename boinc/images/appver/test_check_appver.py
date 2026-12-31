@@ -286,20 +286,26 @@ class CheckAppver(unittest.TestCase):
                 with self.assertRaisesRegex(ca.Refused, "missing required bundle files: libggml-vulkan.so"):
                     ca.check(directory, sigs, self.key, str(self.crypt), kind="native")
 
-    def test_linux_cuda_publication_refuses_a_missing_cuda_runtime(self):
-        # #2314: a Linux CUDA bundle needs the CUDA backend and the CUDA runtime it links.
-        for missing in ("libggml-cuda.so", "libcublasLt.so.12"):
+    def test_cuda_publication_refuses_a_missing_cuda_runtime(self):
+        # #2314: a CUDA bundle needs the CUDA backend and the CUDA runtime it links.
+        linux = ["llama-server", "llama.lock", "weights.lock", "libggml.so", "libggml-base.so",
+                 "libggml-cuda.so", "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12",
+                 "libllama-server-impl.so", "libllama-common.so.0"]
+        windows = ["llama-server.exe", "llama-server-impl.dll", "llama-common.dll", "llama.lock", "weights.lock",
+                   "ggml-cuda.dll", "ggml-base.dll", "ggml.dll", "llama.dll", "mtmd.dll", "ggml-cpu-x64.dll",
+                   "libomp.dll", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll", "msvcp140.dll",
+                   "vcruntime140.dll", "vcruntime140_1.dll"]
+        for missing, platform, extras in (
+                ("libggml-cuda.so", "x86_64-pc-linux-gnu", linux), ("libcublasLt.so.12", "x86_64-pc-linux-gnu", linux),
+                ("ggml-cuda.dll", "windows_x86_64", windows), ("cublasLt64_12.dll", "windows_x86_64", windows)):
             with self.subTest(missing=missing):
                 project = self.root / f"cuda-{missing}"
                 project.mkdir()
                 (project / "config.xml").write_text("<boinc/>")
                 binary = self.root / "native"
                 binary.write_bytes(b"native fixture")
-                extras = ["llama-server", "llama.lock", "weights.lock", "libggml.so", "libggml-base.so",
-                          "libggml-cuda.so", "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12",
-                          "libllama-server-impl.so", "libllama-common.so.0"]
                 directory = install.install(
-                    project, version="1.0", app="usnm_qwen", plan_class="nvidia_cuda_8b",
+                    project, version="1.0", app="usnm_qwen", plan_class="nvidia_cuda_8b", platform=platform,
                     kind="native", binary=binary, extra_files=[f"{name}={binary}" for name in extras])
                 spec = ca.ET.parse(directory / "version.xml").getroot()
                 entry = next(f for f in spec.findall("file") if f.findtext("logical_name") == missing)
