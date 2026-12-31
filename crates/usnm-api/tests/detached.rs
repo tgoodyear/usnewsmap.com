@@ -6,13 +6,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::Value;
+use tokio::time::Instant;
 use tower::ServiceExt;
 use usnm_api::config::Config;
 use usnm_api::loc_alto::LocAlto;
@@ -202,7 +203,7 @@ async fn settled(state: &Arc<AppState>) {
 
 const GOLD: &str = "/v1/aggregate?q=gold&from=1896-01-01&to=1896-12-31";
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_slow_search_answers_202_then_its_result() {
     let backend = Slow::new(Duration::from_millis(400));
     let state = state_with(config(), backend.clone()).await;
@@ -245,7 +246,7 @@ async fn a_slow_search_answers_202_then_its_result() {
     assert_eq!(state.flights.free_slots(), state.config.compute_concurrency);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn identical_requests_share_one_computation() {
     let backend = Slow::new(Duration::from_millis(150));
     let state = state_with(config(), backend.clone()).await;
@@ -271,7 +272,7 @@ async fn identical_requests_share_one_computation() {
     assert_eq!(one, alone.calls());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_visitor_who_leaves_does_not_cancel_the_search() {
     let backend = Slow::new(Duration::from_millis(300));
     let state = state_with(config(), backend.clone()).await;
@@ -290,7 +291,7 @@ async fn a_visitor_who_leaves_does_not_cancel_the_search() {
     assert_eq!(backend.calls(), calls, "served from the cache");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_search_past_the_cap_fails_and_is_not_cached() {
     let backend = Slow::new(Duration::from_secs(30));
     let mut cfg = config();
@@ -315,7 +316,7 @@ async fn a_search_past_the_cap_fails_and_is_not_cached() {
     assert!(backend.calls() > calls);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn errors_reach_every_waiter_and_are_not_cached() {
     let backend = Slow::new(Duration::from_millis(50));
     backend.fail.store(true, Ordering::SeqCst);
@@ -343,7 +344,7 @@ async fn errors_reach_every_waiter_and_are_not_cached() {
 const SILVER: &str = "/v1/aggregate?q=silver&from=1896-01-01&to=1896-12-31";
 const COPPER: &str = "/v1/aggregate?q=copper&from=1896-01-01&to=1896-12-31";
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn searches_beyond_the_slots_queue_first_come_first_served() {
     let backend = Slow::new(Duration::from_millis(1000));
     let mut cfg = config();
@@ -405,7 +406,7 @@ async fn searches_beyond_the_slots_queue_first_come_first_served() {
     assert_eq!(first.await.unwrap(), StatusCode::OK);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_search_that_finds_the_queue_full_gets_503_busy_at_once() {
     let backend = Slow::new(Duration::from_millis(600));
     let mut cfg = config();
@@ -465,7 +466,7 @@ async fn a_search_queued_past_the_cap_is_busy_and_one_that_ran_gets_its_full_tim
 
     // Deadlines and elapsed time must use the same paused clock, so scheduler
     // delays cannot consume the interval being asserted.
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let (gold, silver, copper) = tokio::join!(gold, silver, copper);
     assert_eq!(gold.2["type"], "/errors/backend-timeout", "{}", gold.2);
     assert_eq!(silver.2["type"], "/errors/backend-timeout", "{}", silver.2);
@@ -482,7 +483,7 @@ async fn a_search_queued_past_the_cap_is_busy_and_one_that_ran_gets_its_full_tim
     assert_eq!(state.flights.free_slots(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_queued_search_nobody_asks_about_gives_up_its_place() {
     let backend = Slow::new(Duration::from_secs(30));
     let mut cfg = config();
@@ -501,7 +502,7 @@ async fn a_queued_search_nobody_asks_about_gives_up_its_place() {
     assert_eq!(get(&state, COPPER).await.2["ahead"], 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn hits_are_detached_too() {
     let backend = Slow::new(Duration::from_millis(300));
     let state = state_with(config(), backend.clone()).await;
@@ -529,7 +530,7 @@ impl PageTable for Away {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn hits_that_end_between_polls_are_kept_for_the_next_one() {
     let backend = Slow::new(Duration::ZERO);
     let mut cfg = config();
@@ -601,7 +602,7 @@ async fn a_polled_search_is_logged_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_fixture_switch_slows_matching_searches_only() {
     let mut cfg = config();
     cfg.fixture_slow = Some(("gold".into(), Duration::from_millis(300)));
@@ -613,7 +614,7 @@ async fn the_fixture_switch_slows_matching_searches_only() {
     assert_eq!(poll(&state, GOLD).await.0, StatusCode::OK);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_search_nobody_asks_about_any_more_is_cancelled() {
     let backend = Slow::new(Duration::from_secs(30));
     let mut cfg = config();
@@ -694,7 +695,7 @@ async fn persisted_results_need_no_slot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_warm_up_has_its_own_slot() {
     let backend = Slow::new(Duration::from_millis(20));
     let mut cfg = config();

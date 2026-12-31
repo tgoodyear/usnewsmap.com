@@ -3,13 +3,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::Value;
+use tokio::time::Instant;
 use tower::ServiceExt;
 use usnm_api::config::Config;
 use usnm_api::prewarm::{self, Trigger};
@@ -507,7 +508,7 @@ async fn warm_up_reports_what_it_ran() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_slow_backend_holds_the_swap_for_the_budget_at_most() {
     let dir = temp_reference("slow");
     let mut cfg = config();
@@ -575,7 +576,7 @@ async fn a_searcher_that_is_still_starting_is_retried() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn slow_failures_share_one_limit_per_query() {
     let dir = temp_reference("slow-failing");
     // An attempt takes 20 ms and the first pause is 10 ms, so a query ends its
@@ -589,7 +590,7 @@ async fn slow_failures_share_one_limit_per_query() {
     // Room for every example to use its whole limit, however many there are.
     cfg.prewarm_startup_budget = limit * n as u32 + Duration::from_secs(5);
     let state = Arc::new(reloading_state(&dir, cfg, backend).await);
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
     // Every example got its turn: none used up the run's budget.
     assert_eq!(report.skipped, 0, "{report:?}");
@@ -654,7 +655,7 @@ async fn not_ready_until_warm() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn by_default_not_ready_until_the_warm_up_ends() {
     // The default cap is the startup budget plus a margin, so a warm-up that
     // computes for its whole budget holds readiness to the end of it rather
@@ -683,7 +684,7 @@ async fn by_default_not_ready_until_the_warm_up_ends() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ready_at_the_cap_even_if_still_warming() {
     let dir = temp_reference("cap");
     let mut cfg = config();
@@ -929,7 +930,7 @@ impl usnm_store::ObjectStore for Gauged {
 /// replica's warm-up wrote them) are read, a few at a time, not computed:
 /// a slow searcher costs the run nothing, and the budget meant for
 /// computations doesn't cut it short.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn after_a_start_cached_searches_are_read_not_computed() {
     let dir = temp_reference("blob-first");
     let cache = dir.join("cache");

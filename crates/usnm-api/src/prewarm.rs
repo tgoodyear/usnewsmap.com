@@ -59,13 +59,14 @@
 //! before it restarted; restarts seen while one waits share it.
 
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::http::{StatusCode, Uri};
 use axum::response::Response;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use usnm_core::params::RawParams;
 
