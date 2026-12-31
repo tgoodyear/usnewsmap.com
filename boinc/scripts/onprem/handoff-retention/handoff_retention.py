@@ -77,7 +77,7 @@ not write it. A --delete run holds a lock on the journal file until it ends: a s
 the same time ends with an error and nothing deleted.
 The journals are all read first; a job directory that is not a directory, or whose record.json
 is missing, unreadable or not a job record (an object with a stage), stops the run before anything is deleted. Only a job directory that has
-vanished (the archive moved it) is skipped. Without --delete it changes nothing and reports what it would free. With --delete
+vanished, or vanishes within 30 seconds (the archive moves it), is skipped. Without --delete it changes nothing and reports what it would free. With --delete
 it appends a journal line before each unlink and another after it, both fsynced, with the
 --commit the run came from. --max-bundles (default 5000) and --max-bytes (default 200 GB)
 bound a run; a file that would pass --max-bytes ends the run before it is touched. Run it as
@@ -226,6 +226,9 @@ PAGES = "pages"
 # A journal in one of these stages has had its create_work call; anything earlier is still
 # being submitted, so its bundle's inputs are not ours to drop.
 SUBMITTED = {"submitted", "published", "failed"}
+# How long the archive may take to remove a job's directory once its record is gone.
+ARCHIVE_MOVE_SECS = 30.0
+ARCHIVE_MOVE_POLL_SECS = 0.5
 
 
 def journal_line(journal, record):
@@ -234,7 +237,35 @@ def journal_line(journal, record):
     os.fsync(journal.fileno())
 
 
-def bundle_stages(root, alive=time.time):
+GONE = object()  # not None: a record file can hold `null`, which is no job record
+
+
+def job_record(directory, alive, poll=ARCHIVE_MOVE_POLL_SECS):
+    """A job directory's record, or GONE once the directory is.
+
+    The archive removes a job's files one by one and then its directory, and a hand-off makes
+    the directory before it saves the record. So a directory without a record is looked at
+    again for ARCHIVE_MOVE_SECS: it goes away, or its record appears. One that stays without
+    a record is unreadable recovery state, not an archived job.
+    """
+    path = os.path.join(directory, "record.json")
+    until = time.monotonic() + ARCHIVE_MOVE_SECS
+    while True:
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except FileNotFoundError as e:
+            if file_look(directory) is None:
+                return GONE
+            if time.monotonic() >= until:
+                sys.exit(f"error: {path} is unreadable ({e}); nothing deleted")
+        except (OSError, ValueError) as e:
+            sys.exit(f"error: {path} is unreadable ({e}); nothing deleted")
+        alive()
+        time.sleep(poll)
+
+
+def bundle_stages(root, alive=time.time, poll=ARCHIVE_MOVE_POLL_SECS):
     """Which stages each bundle's job journals are in: {bundle id: {stage, ...}}."""
     jobs = os.path.join(root, "jobs")
     held = {}
@@ -248,16 +279,9 @@ def bundle_stages(root, alive=time.time):
         if not stat.S_ISDIR(mode):
             sys.exit(f"error: {directory} is not a directory; nothing deleted")
         path = os.path.join(directory, "record.json")
-        try:
-            with open(path) as f:
-                record = json.load(f)
-        except (OSError, ValueError) as e:
-            # The archive moves the whole directory, so a job archived since the check above
-            # has no directory either. A directory without its record is unreadable recovery
-            # state, not an archived job.
-            if isinstance(e, FileNotFoundError) and file_look(directory) is None:
-                continue
-            sys.exit(f"error: {path} is unreadable ({e}); nothing deleted")
+        record = job_record(directory, alive, poll)
+        if record is GONE:
+            continue  # moved to the archive while it was being read
         if not isinstance(record, dict) or not isinstance(record.get("stage"), str):
             sys.exit(f"error: {path} is not a job record; nothing deleted")
         bundle = record.get("bundle")
@@ -322,10 +346,10 @@ def bundle_scans(directory, pages_path, size):
     return scans, None
 
 
-def candidates(root, min_age, now, alive=time.time, after=None):
+def candidates(root, min_age, now, alive=time.time, after=None, poll=ARCHIVE_MOVE_POLL_SECS):
     """(bundle id, path of its pages, bytes, why not) for each bundle with a pages file, in
     name order, starting past `after` and coming round to it last."""
-    held = bundle_stages(root, alive)
+    held = bundle_stages(root, alive, poll)
     base = os.path.join(root, "bundles")
     names = sorted(os.listdir(base))
     if after:
@@ -466,6 +490,8 @@ def prune_bundles(a):
     with contextlib.ExitStack() as stack:
         journal, seen = None, set()
         alive = time.time  # nothing watches a dry run
+        # Well inside the watchdog's limit, however short that is.
+        poll = min(ARCHIVE_MOVE_POLL_SECS, a.stall_secs / 4)
         if a.delete:
             alive = stack.enter_context(watched(a.stall_secs, "prune-bundles"))
             seen = journalled_keeps(a.journal)
@@ -485,7 +511,7 @@ def prune_bundles(a):
 
         after = read_cursor(a.cursor) if a.cursor else None
         moves = bool(a.cursor and a.delete)
-        for bundle, path, size, why in candidates(a.root, a.min_age_hours * 3600, now, alive, after):
+        for bundle, path, size, why in candidates(a.root, a.min_age_hours * 3600, now, alive, after, poll):
             alive()
             entries = None
             if not why:
