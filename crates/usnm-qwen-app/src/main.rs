@@ -37,7 +37,7 @@ use crate::{
         start_boinc_control, DRIVER_POSTPONE_SECS, PROBE_POSTPONE_SECS, TEMPORARY_EXIT_FILE,
     },
     checkpoint::{QwenCheckpoint, CHECKPOINT_FILE},
-    gpu::{detect_gpu, gpu_used_mib, vulkan_refusal, GpuState},
+    gpu::{amd_plan, detect_gpu, gpu_used_mib, vulkan_refusal, GpuState},
     locks::{check_engine, resolve_model_logged},
     report::{diag_block, failure_report, redacted_tail, report_failure},
     retry::{run_crop, write_temporary_exit, CropEnd, MAX_TEMPORARY_EXITS},
@@ -260,12 +260,18 @@ pub fn run_slot_with(
     }
 
     if gpu.driver_missing {
-        match postpone_driver_missing(work)? {
+        let amd = host.plan_class.as_deref().is_some_and(amd_plan);
+        let missing = if amd {
+            "assigned AMD GPU not listed by OpenCL"
+        } else {
+            "assigned NVIDIA GPU not listed by Vulkan"
+        };
+        match postpone_driver_missing(work, amd)? {
             Some(attempt) => {
                 diag.section(
                     "boinc control",
                     &format!(
-                        "assigned NVIDIA GPU not listed by Vulkan; postponed {DRIVER_POSTPONE_SECS} s \
+                        "{missing}; postponed {DRIVER_POSTPONE_SECS} s \
                          (attempt {attempt}), exiting without boinc_finish_called"
                     ),
                     256,
@@ -273,11 +279,7 @@ pub fn run_slot_with(
                 write_atomic(&diag_out, &diag.finish())?;
                 return Ok(());
             }
-            None => diag.section(
-                "gpu",
-                "assigned NVIDIA GPU not listed by Vulkan on every allowed attempt",
-                256,
-            ),
+            None => diag.section("gpu", &format!("{missing} on every allowed attempt"), 256),
         }
     }
 
@@ -1315,17 +1317,48 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn missing_nvidia_vulkan_device_postpones_the_task_before_it_fails() {
-        postpones_then_ends_no_gpu(0, "AMD Ryzen 7 (RADV RAPHAEL_MENDOCINO)");
+        postpones_then_ends_no_gpu(
+            "nvidia_vulkan_8b",
+            "NVIDIA",
+            0,
+            "AMD Ryzen 7 (RADV RAPHAEL_MENDOCINO)",
+            "NVIDIA Vulkan driver not available",
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn missing_second_nvidia_device_postpones_while_the_first_is_listed() {
-        postpones_then_ends_no_gpu(1, "NVIDIA GeForce RTX 3060");
+        postpones_then_ends_no_gpu(
+            "nvidia_vulkan_8b",
+            "NVIDIA",
+            1,
+            "NVIDIA GeForce RTX 3060",
+            "NVIDIA Vulkan driver not available",
+        );
+    }
+
+    /// The other AMD GPU is still listed and must not be used: it may have a task of its own.
+    #[cfg(unix)]
+    #[test]
+    fn amd_gpu_gone_since_boinc_started_postpones_while_another_is_listed() {
+        postpones_then_ends_no_gpu(
+            "amd_vulkan_8b",
+            "ATI",
+            1,
+            "AMD Radeon RX 9070 XT",
+            "AMD GPU no longer available; restarting BOINC may help",
+        );
     }
 
     #[cfg(unix)]
-    fn postpones_then_ends_no_gpu(assigned: u32, listed: &str) {
+    fn postpones_then_ends_no_gpu(
+        plan: &str,
+        gpu_type: &str,
+        assigned: u32,
+        listed: &str,
+        reason: &str,
+    ) {
         use crate::boinc::MAX_DRIVER_POSTPONES;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1333,7 +1366,7 @@ mod tests {
         write_qwen_unit(slot);
         std::fs::write(
             slot.join("init_data.xml"),
-            format!("<app_init_data><plan_class>nvidia_vulkan_8b</plan_class><gpu_type>NVIDIA</gpu_type><gpu_device_num>{assigned}</gpu_device_num></app_init_data>"),
+            format!("<app_init_data><plan_class>{plan}</plan_class><gpu_type>{gpu_type}</gpu_type><gpu_device_num>{assigned}</gpu_device_num><gpu_opencl_dev_index>{assigned}</gpu_opencl_dev_index></app_init_data>"),
         )
         .unwrap();
         usnm_test_support::write_executable(
@@ -1341,10 +1374,15 @@ mod tests {
             format!("#!/bin/sh\necho '  Vulkan0: {listed} (24169 MiB, 24128 MiB free)'\n"),
         )
         .unwrap();
+        usnm_test_support::write_executable(
+            slot.join("usnm-amd-device-map"),
+            "#!/bin/sh\necho 'AMD identity refusal: assigned AMD GPU not listed by OpenCL; index 1, GPUs on each platform [1]' >&2\nexit 1\n",
+        )
+        .unwrap();
         for attempt in 1..=MAX_DRIVER_POSTPONES {
             run_slot_with(slot, None, None).unwrap();
             let request = std::fs::read_to_string(slot.join(TEMPORARY_EXIT_FILE)).unwrap();
-            assert!(request.starts_with("7200\nNVIDIA Vulkan driver not available"));
+            assert!(request.starts_with(&format!("7200\n{reason}")));
             assert!(request.contains(&format!("{attempt}/3")));
             assert!(!slot.join(FINISH_FILE).exists());
             assert!(!slot.join(RESULT_FILE).exists());

@@ -12,7 +12,7 @@ pub(crate) const PROBE_TIMEOUTS_FILE: &str = "usnm_gpu_probe_timeouts";
 pub(crate) const MAX_PROBE_POSTPONES: u32 = 3;
 pub(crate) const PROBE_POSTPONE_SECS: u32 = 120;
 
-/// NVIDIA tasks postponed because Vulkan did not list their GPU; kept in the slot across restarts.
+/// Tasks postponed because their NVIDIA or AMD GPU was not listed; kept in the slot across restarts.
 pub(crate) const DRIVER_MISSING_FILE: &str = "usnm_gpu_driver_missing";
 pub(crate) const MAX_DRIVER_POSTPONES: u32 = 3;
 pub(crate) const DRIVER_POSTPONE_SECS: u32 = 7200;
@@ -32,16 +32,22 @@ pub(crate) fn postpone_probe_timeout(work: &Path) -> anyhow::Result<Option<u32>>
 }
 
 /// BOINC assigned an NVIDIA GPU that Vulkan does not list, as after a driver update that waits
-/// for a restart of the computer. Every task would fail within a second, so the task waits
-/// instead, and BOINC Manager shows the volunteer why. Returns the attempt number, or `None` once
+/// for a restart of the computer, or an AMD GPU that OpenCL does not list, as after a GPU was
+/// switched off or unplugged while BOINC ran: the client looks for GPUs only when it starts.
+/// Every task would fail within a second, so the task waits instead, and BOINC Manager shows the
+/// volunteer why. Returns the attempt number, or `None` once
 /// [`MAX_DRIVER_POSTPONES`] have been used and the refusal must stand as `no_gpu`.
-pub(crate) fn postpone_driver_missing(work: &Path) -> anyhow::Result<Option<u32>> {
+pub(crate) fn postpone_driver_missing(work: &Path, amd: bool) -> anyhow::Result<Option<u32>> {
     postpone(
         work,
         DRIVER_MISSING_FILE,
         MAX_DRIVER_POSTPONES,
         DRIVER_POSTPONE_SECS,
-        "NVIDIA Vulkan driver not available; restarting the computer may help (try",
+        if amd {
+            "AMD GPU no longer available; restarting BOINC may help (try"
+        } else {
+            "NVIDIA Vulkan driver not available; restarting the computer may help (try"
+        },
     )
 }
 

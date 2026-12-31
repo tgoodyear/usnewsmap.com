@@ -491,7 +491,18 @@ Vulkan device it sees has the same one. The app looks for that name in
 number them differently for each program. The name must be listed exactly once;
 without a name the numbers must agree. A missing helper/assignment, unverifiable
 identity, failed probe or insufficient free memory ends `no_gpu`; it never
-selects another adapter or falls back to CPU. Driver support for the required
+selects another adapter or falls back to CPU.
+
+If OpenCL no longer lists the assigned GPU, the task waits before it fails. The BOINC
+client looks for GPUs only when it starts, so it keeps assigning a GPU that was
+switched off or unplugged later, and every task there would fail within a second. The
+app postpones such a task three times, two hours apart, with a message in BOINC
+Manager that restarting BOINC may help. After that it ends `no_gpu`. `diag.txt` gives
+the assigned index and the number of GPUs on each OpenCL platform. A
+failed OpenCL query is not a missing GPU: that task ends `no_gpu` at once, with the
+error number.
+
+Driver support for the required
 PCI properties remains a real per-task requirement, not an assumption or a
 waived check for initial volunteer use.
 
