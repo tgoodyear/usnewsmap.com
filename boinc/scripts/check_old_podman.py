@@ -108,16 +108,20 @@ def container():
     return podman("ps", "--all", "--filter", "name=check_0", "--format", "{{.Names}}|{{.Status}}")
 
 
-def unread(folder):
-    """The pages of a finished bundle without a reading, each with its error."""
+def unread(folder, bundle):
+    """The pages of `bundle` without one good reading in the finished task's results, each with why."""
+    wanted = [page["job"]["id"] for page in json.loads(bundle.read_text())["pages"]]
+    if not wanted:
+        return ["the bundle has no page"]
     try:
         pages = json.loads((folder / "results.json").read_text())["pages"]
-    except (OSError, ValueError, KeyError) as error:
+        found = [page["job_id"] for page in pages]
+    except (OSError, ValueError, KeyError, TypeError) as error:
         return [f"results.json: {error!r}"]
-    if not pages:
-        return ["results.json lists no page"]
-    return [f"page {str(page.get('job_id'))[:12]}: {page.get('error') or page.get('outcome')}"
-            for page in pages if page.get("outcome") != "ok"]
+    failed = [f"page {str(page['job_id'])[:12]}: {page.get('error') or page.get('outcome')}"
+              for page in pages if page.get("outcome") != "ok"]
+    failed += [f"page {job[:12]}: {found.count(job)} results" for job in wanted if found.count(job) != 1]
+    return failed + [f"page {str(job)[:12]}: not in the bundle" for job in found if job not in wanted]
 
 
 def main():
@@ -189,7 +193,7 @@ def exercise(a, task, check):
     code = finish.read_text().split()[0] if finish.exists() else "none"
     check(code == "0", f"the wrapper finished with {code}")
     if code == "0":
-        failed = unread(task.dir)
+        failed = unread(task.dir, a.bundle)
         check(not failed, "; ".join(["every page was read", *failed]))
     check(not container(), "the container was removed")
 
