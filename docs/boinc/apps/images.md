@@ -51,7 +51,7 @@ A volunteer who suspends or quits BOINC must get the computer back at once. `doc
 With `boinc/scripts/patch-wrapper-suspend.py`, the wrapper tries these in turn:
 
 1. **Pause** the container.
-2. **Freeze** it, on Linux: send each of its processes `SIGSTOP`, and check in two complete process lists in a row that all have stopped. No work is lost, and `SIGCONT` lets them carry on.
+2. **Freeze** it, on Linux: send each of its processes `SIGSTOP`, and check in two complete process lists in a row that all have stopped. A process is stopped only after its parent has, because a parent that is starting a program (`vfork`) can't stop until the child runs it. No work is lost, and `SIGCONT` lets them carry on.
 3. **Kill** it. The worker starts again from its checkpoint when BOINC resumes the task. The wrapper leaves the file `usnm_wrapper_suspended` in the slot, so the worker doesn't count this as a kill for memory.
 
 It does the same when the client asks it to quit or stops answering, and when it gets a signal. If none of the three works, it says so in the task's output (`can't stop the container`) and keeps trying. Until one works it doesn't exit, and it goes on asking for about five minutes when Podman can't tell the container's state, because one such failure used to end the task. It doesn't start or resume a container while the task is suspended. If Podman can't resume a container that is seen to be still stopped, the wrapper tries again, so the work isn't lost. When a task ends, it removes the container, and tries for about five minutes until the container is gone. A signal that arrives while the wrapper waits for a Podman command no longer fails the task.
