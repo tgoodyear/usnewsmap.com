@@ -135,7 +135,7 @@ class Suspend(unittest.TestCase):
     def test_the_pinned_source_takes_all_the_wrapper_patches(self):
         source = Path(os.environ["BOINC_SOURCE_ROOT"], "samples/docker_wrapper/docker_wrapper.cpp").read_text()
         for name in ("patch-mac-wrapper", "patch-wrapper-temporary-exit", "patch-wrapper-cpu-limit",
-                     "patch-wrapper-build-retry", "patch-wrapper-suspend"):
+                     "patch-wrapper-build-retry", "patch-wrapper-suspend", "patch-wrapper-start-retry"):
             source = load(name).patch_source(source)
 
 

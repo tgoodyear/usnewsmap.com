@@ -45,7 +45,7 @@ class CheckMacWrapper(unittest.TestCase):
                                 if l.startswith("ARG BOINC_COMMIT=")))
             module.check(wrapper, "arm64-apple-darwin", digest, pin)
             self.assertEqual(set(module.PATCH_MARKS), {"patch-wrapper-temporary-exit.py", "patch-wrapper-suspend.py",
-                                                       "patch-wrapper-cpu-limit.py"})
+                                                       "patch-wrapper-cpu-limit.py", "patch-wrapper-start-retry.py"})
             stock = root / "stock"
             for patch, mark in module.PATCH_MARKS.items():
                 stock.write_bytes(wrapper.read_bytes().replace(mark, b""))
