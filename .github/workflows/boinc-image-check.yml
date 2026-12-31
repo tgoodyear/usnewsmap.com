@@ -1,12 +1,17 @@
 name: boinc-image-check
-# The checks of a new OCR worker image (boinc-worker.yml), by hand for one that exists: a published
+# The checks of a new OCR worker image (boinc-worker.yml, boinc-ndlocr-lite.yml), by hand for one that exists: a published
 # version or an image. It reads from public addresses only, and publishes nothing.
-run-name: boinc-image-check (${{ inputs.version || inputs.image }})
+run-name: boinc-image-check (${{ inputs.app }} ${{ inputs.version || inputs.image }})
 on:
   workflow_dispatch:
     inputs:
+      app:
+        description: The app, usnm_ndlocr for Japanese
+        type: choice
+        options: [usnm_ocr, usnm_ndlocr]
+        default: usnm_ocr
       version:
-        description: A published usnm_ocr version such as 1.14, also one on hold, with its own wrapper
+        description: A published version of the app such as 1.14, also one on hold, with its own wrapper
         required: false
         default: ''
       image:
@@ -21,6 +26,7 @@ jobs:
     timeout-minutes: 90
     runs-on: ubuntu-24.04
     env:
+      APP: ${{ inputs.app }}
       VERSION: ${{ inputs.version }}
       IMAGE: ${{ inputs.image }}
     steps:
@@ -41,6 +47,6 @@ jobs:
       - if: inputs.image != ''
         run: |
           docker pull --quiet "$IMAGE"
-          boinc/scripts/check-ocr-image.sh --image "$IMAGE" --wrapper boinc-wrapper/docker_wrapper --wrapper-tests yes
+          boinc/scripts/check-ocr-image.sh --app "$APP" --image "$IMAGE" --wrapper boinc-wrapper/docker_wrapper --wrapper-tests yes
       - if: inputs.version != ''
-        run: boinc/scripts/check-ocr-image.sh --version "$VERSION" --wrapper-tests yes
+        run: boinc/scripts/check-ocr-image.sh --app "$APP" --version "$VERSION" --wrapper-tests yes

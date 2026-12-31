@@ -463,7 +463,8 @@ After merge:
 
 1. Dispatch `boinc-ndlocr-lite` on main. It builds the pinned engine, checks
    Python parity, builds the BOINC worker on that verified local image, and runs
-   a real Japanese BOINC unit plus validator offline before publishing both.
+   a real Japanese BOINC unit plus validator offline. It then suspends, resumes and
+   stops the worker [under the volunteers' wrapper](images.md), and publishes both.
 2. Deploy the rebuilt server and bridge images, register `usnm_ndlocr` with
    `xadd`, and restart daemons so its script validator and batch assimilator
    run. Install the input/output templates when publishing the app version.
