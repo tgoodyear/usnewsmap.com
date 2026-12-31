@@ -904,7 +904,7 @@ mod tests {
         let bundle_id = {
             let _lock = Lock::take(&s.root).unwrap();
             let pages = [ids[0].clone(), exact.clone()];
-            crate::bundle::submit::submit_bundle_locked(&s.root, &s.project, &pages, 106)
+            crate::bundle::submit::submit_bundle_locked(&s.root, &s.project, &pages, 106, false)
                 .await
                 .unwrap()
         };

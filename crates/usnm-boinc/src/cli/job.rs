@@ -558,6 +558,11 @@ pub struct SubmitBundleArgs {
     /// in memory while it is created.
     #[arg(long, default_value_t = 1, requires = "units")]
     parallel: usize,
+    /// With `--unit`: a bundle whose pages all read their original in the kept store gets no
+    /// file of its scans in the download tree; the web server joins the originals when the file
+    /// is asked for (`bundle-pages serve`). Other bundles are written as without it.
+    #[arg(long, requires = "units")]
+    bundle_from_originals: bool,
     /// The `usnm_ocr` app version whose worker reads bundles (`--app_version_num`); required
     /// to submit a bundle, so an older worker never gets one.
     #[arg(long)]
@@ -571,6 +576,7 @@ pub async fn submit_bundle(args: SubmitBundleArgs) -> anyhow::Result<()> {
         jobs,
         units,
         parallel,
+        bundle_from_originals,
         app_version_num,
     } = args;
     let print = |out: crate::bundle::submit::Submitted| {
@@ -589,15 +595,67 @@ pub async fn submit_bundle(args: SubmitBundleArgs) -> anyhow::Result<()> {
         .iter()
         .map(|unit| unit.split('+').map(str::to_owned).collect())
         .collect();
-    let done =
-        crate::bundle::submit::submit_units(&root, &project, &units, app_version_num, parallel)
-            .await?;
+    use crate::bundle::submit::{submit_units, submit_units_from_originals};
+    let done = match bundle_from_originals {
+        true => {
+            submit_units_from_originals(&root, &project, &units, app_version_num, parallel).await?
+        }
+        false => submit_units(&root, &project, &units, app_version_num, parallel).await?,
+    };
     // What was created is printed even when a later unit failed: the log is how an operator
     // sees which workunits exist.
     done.units.into_iter().for_each(print);
     match done.error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+#[derive(clap::Subcommand)]
+pub enum BundlePagesCommands {
+    /// Answer one CGI request for a bundle's scans, joined from the originals its recipe names.
+    /// Reads REQUEST_METHOD, PATH_INFO and HTTP_RANGE, as the web server sets them.
+    Serve {
+        #[arg(long)]
+        project: PathBuf,
+    },
+    /// Write the full download file of the bundles that have only a recipe, before going back to
+    /// a server image that does not know recipes.
+    Restore {
+        #[arg(long)]
+        project: PathBuf,
+        /// The files that open jobs still need, one name (`<id>_pages`) a line. The query for it
+        /// is in docs/boinc/apps/ocr-bundles.md.
+        #[arg(long)]
+        needed: PathBuf,
+    },
+}
+
+pub fn bundle_pages(command: BundlePagesCommands) -> anyhow::Result<()> {
+    use crate::bundle::original::{restore, serve, Request};
+    match command {
+        BundlePagesCommands::Serve { project } => {
+            let var = |name: &str| std::env::var(name).ok();
+            let range = var("HTTP_RANGE");
+            let request = Request {
+                method: &var("REQUEST_METHOD").unwrap_or_default(),
+                path: &var("PATH_INFO").unwrap_or_default(),
+                range: range.as_deref(),
+            };
+            // Stdout alone would flush at every newline byte in a scan.
+            let mut out = std::io::BufWriter::with_capacity(256 << 10, std::io::stdout().lock());
+            serve(&project, &request, &mut out)
+        }
+        BundlePagesCommands::Restore { project, needed } => {
+            let needed = std::fs::read_to_string(&needed)?
+                .lines()
+                .map(|line| line.trim().to_owned())
+                .collect();
+            let (written, failed) = restore(&project, &needed)?;
+            println!("{written} written, {failed} failed");
+            anyhow::ensure!(failed == 0, "{failed} bundles could not be restored");
+            Ok(())
+        }
     }
 }
 

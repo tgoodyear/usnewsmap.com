@@ -321,6 +321,12 @@ SPOOL_PARALLEL=${USNM_SPOOL_PARALLEL:-4}
 # sets USNM_SHARE_SCANS=1. Submit needs no setting: it follows what the pull left.
 SHARE_SCANS=${USNM_SHARE_SCANS:-0}
 [[ $SHARE_SCANS =~ ^[01]$ ]] || fail "USNM_SHARE_SCANS is 0 or 1"
+# Whether a bundle whose pages all read their original in place is submitted without a file of its
+# scans: the web server then joins the originals on each download (usnm-boinc submit-bundle
+# --bundle-from-originals, docs/boinc/apps/ocr-bundles.md). Off unless the host's bridge.env sets
+# USNM_BUNDLE_FROM_ORIGINALS=1, which needs a server image and unit that know how.
+BUNDLE_FROM_ORIGINALS=${USNM_BUNDLE_FROM_ORIGINALS:-0}
+[[ $BUNDLE_FROM_ORIGINALS =~ ^[01]$ ]] || fail "USNM_BUNDLE_FROM_ORIGINALS is 0 or 1"
 scan_args=()
 if [ -d /project/handoff-scans/keep ]; then
   scan_args=(--scans /project/handoff-scans)
@@ -457,6 +463,7 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_UNITS:-}" ]; then
     unit_args+=(--unit "$(IFS=+; printf '%s' "${reserved[*]}")")
   done
   if [ "${#unit_args[@]}" -gt 0 ]; then
+    if [ "$BUNDLE_FROM_ORIGINALS" = 1 ]; then unit_args+=(--bundle-from-originals); fi
     usnm-boinc submit-bundle --root "$HANDOFF_DIR" --project "$PROJ" --app-version-num "$BUNDLE_APP_VERSION" \
       --parallel "$SUBMIT_PARALLEL" "${unit_args[@]}" ||
       fail "submit-remote stopped at the unit the error names; the units printed as created exist, a bundle the error lists as failed beside it may exist in BOINC as the named one may, and no other was started"
