@@ -624,6 +624,22 @@ mod tests {
         // Before either directory exists.
         refused(&opts, uploaded.clone()).await;
         assert!(!store.exists());
+        // A symlink to it that dangles until the upload makes its target.
+        let early = dir.path().join("early");
+        let target = std::path::absolute(&uploaded).unwrap();
+        std::os::unix::fs::symlink(target, &early).unwrap();
+        for out in [early.clone(), early.join("local")] {
+            let mut opts = opts.clone();
+            opts.out_dir = Some(out);
+            let error = publish(&opts, tables(), None).await.unwrap_err();
+            assert!(error.to_string().contains("does not exist"));
+            assert!(!store.exists());
+        }
+        // A local store with "://" in its path is still local.
+        let odd = dir.path().join("cache://v1");
+        let mut local = opts.clone();
+        local.curated_url = Some(odd.to_str().unwrap().to_owned());
+        refused(&local, odd.join("audit/quality/test")).await;
         std::fs::create_dir_all(&uploaded).unwrap();
         std::fs::write(uploaded.join("pages.parquet"), b"old").unwrap();
         let link = dir.path().join("link");

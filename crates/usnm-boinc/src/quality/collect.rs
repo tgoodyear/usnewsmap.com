@@ -2250,7 +2250,11 @@ fn ensure_apart(opts: &Options) -> anyhow::Result<()> {
     let (Some(url), Some(dir)) = (&opts.curated_url, &opts.out_dir) else {
         return Ok(());
     };
-    if url.contains("://") {
+    // As `usnm_store::open` tells a remote store from a local directory.
+    if ["r2://", "https://", "http://"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+    {
         return Ok(());
     }
     let uploads = Path::new(url).join("audit/quality").join(&opts.campaign);
@@ -2262,11 +2266,17 @@ fn ensure_apart(opts: &Options) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `path` with its symlinks followed, whether or not its last directories exist yet.
+/// `path` with its symlinks followed, whether or not its last directories exist yet. A symlink to
+/// something missing is refused: what it names could be made later.
 fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     match std::fs::canonicalize(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&path).is_err(),
+                "{} is a symlink to something that does not exist",
+                path.display()
+            );
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 anyhow::bail!("{} can't be resolved", path.display());
             };
