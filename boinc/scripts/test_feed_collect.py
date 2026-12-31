@@ -2737,6 +2737,28 @@ class BoincDb {
             self.assertEqual(next(c for c in document["checks"]
                                   if c["code"] == "qwen_refill_window")["state"], "healthy")
 
+    def test_monitor_reads_the_maintenance_file_until_it_expires_or_is_damaged(self):
+        with fixture() as root:
+            config, state_dir = root / "config.json", root / "state"
+            config.write_text("{}")
+            state_dir.mkdir()
+            facts = {"tick": {"ok": False, "seconds": 1, "maintenance_failure_at": 0, "failed_in_a_row": 3}}
+            with patch.object(C, "collect", side_effect=lambda _: dict(facts, observed_at=int(F.time.time()))), \
+                    patch.object(F.time, "time", return_value=NOW) as wall, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                def tick(at):
+                    wall.return_value = at
+                    checks = F.monitor(config, state_dir)["checks"]
+                    return next(c for c in checks if c["code"] == "controller_tick")["state"]
+
+                self.assertEqual(tick(NOW), "firing")
+                F.start_maintenance(state_dir, 1, "rollout", ["controller_tick"], NOW)
+                self.assertEqual((tick(NOW + 59), tick(NOW + 60)), ("pending", "firing"))
+                F.start_maintenance(state_dir, 1, "rollout", ["controller_tick"], NOW + 60)
+                self.assertEqual(tick(NOW + 61), "pending")
+                (state_dir / F.MAINTENANCE_FILE).write_bytes(b'{"checks": ["\xff')
+                self.assertEqual(tick(NOW + 62), "firing")
+
     def test_wrong_json_shapes_are_source_local_and_recover(self):
         with fixture() as root:
             docs = self.documents()

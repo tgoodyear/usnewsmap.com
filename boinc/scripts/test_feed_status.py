@@ -863,6 +863,241 @@ class DurationTest(unittest.TestCase):
             self.assertTrue(json.loads(out.getvalue())["had_window"])
             self.assertFalse((Path(folder) / F.ROTATION_FILE).exists())
 
+    def window(self, *checks, seconds=3600):
+        return {"reason": "monitor rollout", "started_at": NOW, "until": NOW + seconds, "checks": list(checks)}
+
+    def down(self, *names):
+        """The named sources fail, as feed_collect.collect reports it."""
+        self.facts["errors"] = list(names)
+        self.facts["sources"] = {name: {"observed_at": None, "state": "unknown", "reason": "unavailable_or_invalid"}
+                                 for name in names}
+        if "server" in names:
+            self.facts["supply"], self.facts["last_workunits"] = {}, {}
+        if "controller" in names:
+            self.facts.pop("tick", None)
+
+    def rows(self):
+        """The Check values boinc-feed-alerts.bicep's condition query sends for the last document."""
+        checks = self.document["checks"] + self.document.get("plan_checks", [])
+        collection = next(c for c in checks if c["code"] == "collection")
+        return {c.get("cause", c["code"]) if c["state"] == "unknown" else c["code"] for c in checks
+                if c["state"] == "firing" and (c is not collection or c["uncovered"] > 0)
+                or c["state"] == "unknown" and collection["state"] == "firing" and c.get("excused") is not True}
+
+    def test_a_maintenance_window_holds_only_the_checks_it_names_and_they_fire_when_it_ends(self):
+        # #1698: cpu_shortage is due after 30 minutes and usnm_ocr_no_work after an hour.
+        window = self.window("cpu_shortage", seconds=3900)
+        for at in range(0, 3900, 60):
+            checks = self.tick(at, maintenance=window)
+        self.assertEqual((checks["cpu_shortage"]["state"], checks["cpu_shortage"]["maintenance_until"]),
+                         ("pending", NOW + 3900))
+        self.assertEqual(checks["usnm_ocr_no_work"]["state"], "firing")
+        self.assertNotIn("maintenance_until", checks["usnm_ocr_no_work"])
+        self.assertEqual(self.rows(), {"usnm_ocr_no_work"})
+        self.assertIs(self.document["healthy"], False)
+        self.assertEqual(self.document["maintenance"],
+                         {"reason": "monitor rollout", "until": NOW + 3900, "checks": ["cpu_shortage"]})
+        checks = self.tick(3900, maintenance=F.maintenance_window(json.dumps(window), NOW + 3900))
+        self.assertEqual((checks["cpu_shortage"]["state"], checks["cpu_shortage"]["duration_s"]), ("firing", 3900))
+        self.assertNotIn("maintenance_until", checks["cpu_shortage"])
+        self.assertNotIn("maintenance", self.document)
+        self.assertEqual(self.rows(), {"cpu_shortage", "usnm_ocr_no_work"})
+
+    def test_a_source_under_maintenance_is_held_and_alerts_at_once_when_the_window_ends(self):
+        window = self.window("source:server")
+        self.tick(0, maintenance=window)
+        self.down("server")
+        for at in range(60, 3600, 60):
+            checks = self.tick(at, maintenance=window)
+            self.state = json.loads(json.dumps(self.state))
+            self.assertEqual(self.rows(), set())
+        held = checks["cpu_shortage"]
+        self.assertEqual((held["state"], held["cause"], held["excused"], held["maintenance_until"]),
+                         ("unknown", "source:server", True, NOW + 3600))
+        self.assertEqual((checks["collection"]["state"], checks["collection"]["maintenance_until"]),
+                         ("pending", NOW + 3600))
+        checks = self.tick(3600)
+        self.assertEqual((checks["collection"]["state"], checks["collection"]["uncovered"]), ("firing", 0))
+        self.assertEqual(self.rows(), {"source:server"})
+        self.assertNotIn("collection_outside", self.state)
+
+    def test_a_source_outside_the_window_alerts_after_its_own_hold(self):
+        window = self.window("source:server", "collection")
+        self.tick(0, maintenance=window)
+        self.down("server")
+        for at in range(60, 600, 60):
+            self.tick(at, maintenance=window)
+        # The server has been down for longer than the hold: a second source still waits its own.
+        self.down("server", "controller")
+        for at in range(600, 780, 60):
+            self.tick(at, maintenance=window)
+            self.assertEqual(self.rows(), set())
+        checks = self.tick(780, maintenance=window)
+        self.assertEqual(self.rows(), {"source:controller"})
+        self.assertNotIn("excused", checks["controller_tick"])
+        self.assertIs(checks["cpu_shortage"]["excused"], True)
+        # usnm_ocr_no_work waits on both: the source under maintenance doesn't hide the other.
+        self.down("server", "backlog")
+        self.facts["tick"] = {"ok": True, "seconds": 1}
+        checks = self.tick(840, maintenance=window)
+        self.assertEqual(checks["usnm_ocr_no_work"]["cause"], "source:backlog")
+        self.assertEqual(self.rows(), {"source:backlog"})
+
+    def test_a_window_opened_during_an_outage_does_not_count_it_against_another_source(self):
+        # The window opens as the controller fails its first read, or after its second (60 seconds).
+        for first, due in ((240, 420), (180, 360)):
+            for before in (None, self.window("source:backlog")):   # none open, or one that names another source
+                with self.subTest(first=first, replaces=bool(before)):
+                    self.state = {}
+                    self.facts["tick"] = {"ok": True, "seconds": 1}
+                    for at in range(0, 240, 60):
+                        self.down("server", *(["controller"] if at >= first else []))
+                        self.tick(at, maintenance=before)
+                    self.down("server", "controller")
+                    window = self.window("source:server", "collection")
+                    for at in range(240, due, 60):
+                        self.tick(at, maintenance=window)
+                        self.state = json.loads(json.dumps(self.state))
+                        self.assertEqual(self.rows(), set(), at)
+                    self.tick(due, maintenance=window)
+                    self.assertEqual(self.rows(), {"source:controller"})
+                    # The full time ran on: the server's outage alerts as soon as the window ends.
+                    self.tick(due + 60)
+                    self.assertEqual(self.rows(), {"source:server", "source:controller"})
+
+    def test_a_window_opened_over_a_state_without_fault_times_keeps_the_full_count(self):
+        self.down("server", "controller")
+        for at in range(0, 240, 60):
+            self.tick(at)
+        del self.state["collection_faults"]
+        self.tick(240, maintenance=self.window("source:server"))
+        self.assertEqual(self.rows(), {"source:controller"})
+
+    def test_holding_every_check_of_a_source_does_not_hold_the_source(self):
+        window = self.window("controller_tick")
+        self.tick(0, maintenance=window)
+        self.down("controller")
+        for at in range(60, 300, 60):
+            self.tick(at, maintenance=window)
+        self.assertEqual(self.rows(), {"collection"})
+
+    def test_the_monitor_group_holds_a_rollout_but_no_real_condition(self):
+        window = self.window(*F.MAINTENANCE_GROUPS["monitor"])
+        self.down("server", "controller", "backlog", "client_a")
+        for at in range(0, 1200, 60):   # the sources down, and the config changing: a reset each minute
+            checks = self.tick(at, maintenance=window, config_id=str(at))
+            self.assertEqual(self.rows(), set())
+        self.assertEqual((checks["collection"]["reset"], checks["collection"]["maintenance_until"]),
+                         (True, NOW + 3600))
+        self.facts["errors"], self.facts["sources"] = [], {}
+        self.facts["tick"] = {"ok": False, "seconds": 1, "maintenance_failure_at": 0, "failed_in_a_row": 3}
+        self.tick(1200, maintenance=window)
+        self.assertEqual(self.rows(), {"controller_tick"})
+
+    def test_a_shortage_check_under_maintenance_holds_the_error_that_makes_it_unknown(self):
+        self.facts["supply"].pop("gpu")
+        self.facts["supply_errors"] = {"gpu": "shared_capacity_unproven"}
+        self.facts["errors"] = ["gpu_shared_capacity_unproven"]
+        for window, rows in ((self.window("gpu_shortage"), set()), (self.window("cpu_shortage"), {"collection", "gpu_shortage"}),
+                             (self.window("collection"), {"gpu_shortage"})):
+            with self.subTest(checks=window["checks"]):
+                self.state = {}
+                for at in range(0, 300, 60):
+                    self.tick(at, maintenance=window)
+                self.assertEqual(self.rows(), rows)
+
+    def test_a_window_that_holds_the_controller_holds_it_during_a_rotation_too(self):
+        # A stopped timer in a rotation isn't counted as an outage, but its checks are still unknown.
+        rotation = {"reason": "#529 claim", "started_at": NOW, "until": NOW + 3600}
+        for window, cause in ((self.window("source:controller"), "source:controller"), (self.window("source:server"), None)):
+            with self.subTest(checks=window["checks"]):
+                self.state = {}
+                self.facts["tick"] = {"ok": True, "seconds": 1}
+                self.facts["errors"], self.facts["sources"] = [], {}
+                self.tick(0, rotation=rotation, maintenance=window)
+                self.down("controller")
+                self.facts["sources"]["controller"]["reason"] = F.NO_RECENT_TICK
+                for at in range(60, 600, 60):
+                    checks = self.tick(at, rotation=rotation, maintenance=window)
+                self.assertEqual(checks["controller_tick"].get("cause"), cause)
+                self.assertEqual(self.rows(), set())
+
+    def test_a_shortage_check_does_not_hold_the_failed_source_of_its_error(self):
+        # Without own clients that can prove their capacity, the clients source is down. Only its own name holds it.
+        self.facts["supply"].pop("gpu")
+        self.facts["supply_errors"] = {"gpu": F.NO_PROVEN_CLIENTS}
+        self.facts["errors"] = ["gpu_" + F.NO_PROVEN_CLIENTS]
+        for name, held in (("gpu_shortage", False), ("collection", False), ("source:clients", True)):
+            with self.subTest(name=name):
+                self.state = {}
+                for at in range(0, 300, 60):
+                    checks = self.tick(at, maintenance=self.window(name))
+                self.assertEqual(checks["collection"]["state"], "pending" if held else "firing")
+
+    def test_uncovered_counts_the_same_things_with_a_window_as_without_one(self):
+        # An error and the check it leaves unknown are one fault: a window for something else must not count both.
+        self.facts["supply"].pop("gpu")
+        self.facts["supply_errors"] = {"gpu": "shared_capacity_unproven"}
+        self.facts["errors"] = ["gpu_shared_capacity_unproven"]
+        counts = []
+        for window in (None, self.window("plan_discovery")):
+            self.state = {}
+            for at in range(0, 300, 60):
+                checks = self.tick(at, maintenance=window)
+            counts.append((checks["collection"]["state"], checks["collection"]["uncovered"]))
+        self.assertEqual(counts[0][0], "firing")
+        self.assertEqual(counts[1], counts[0])
+
+    def test_a_missing_damaged_or_expired_maintenance_file_is_no_window(self):
+        good = self.window("cpu_shortage", "plan_tick:0123abcd")
+        self.assertEqual(F.maintenance_window(json.dumps(good), NOW), good)
+        without = {key: value for key, value in good.items() if key != "checks"}
+        for bad in (None, "", json.dumps(good)[:-5], "[" * 100_000, "[]", json.dumps(without),
+                    json.dumps(dict(good, extra=1)), json.dumps(dict(good, until=NOW)),
+                    json.dumps(dict(good, started_at=NOW + 1)), json.dumps(dict(good, until=NOW + 240 * 60 + 1)),
+                    json.dumps(dict(good, until=float("inf"))), json.dumps(dict(good, until=float("nan"))),
+                    json.dumps(dict(good, checks=[])), json.dumps(dict(good, checks="cpu_shortage")),
+                    json.dumps(dict(good, checks=["cpu_shortage", "cpu_shortag"])), json.dumps(dict(good, checks=[["x"]])),
+                    json.dumps(dict(good, checks=["cpu_shortage"] * (F.MAINTENANCE_MAX_CHECKS + 1)))):
+            with self.subTest(bad=(bad or "")[:120]):
+                self.assertIsNone(F.maintenance_window(bad, NOW))
+        # Neither file passes for the other.
+        self.assertIsNone(F.rotation_window(json.dumps(good), NOW))
+        # The names an operator may give are the checks that exist: every one evaluated here is known.
+        self.tick(0)
+        self.assertEqual([c["code"] for c in self.document["checks"] if not F.maintenance_name(c["code"])], [])
+
+    def test_a_maintenance_window_is_written_by_named_flags_beside_a_rotation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            def run(*argv):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(F.main([*argv, "--state-dir", folder]), 0)
+                return json.loads(out.getvalue())
+            run("--rotation-start", "--minutes", "10", "--reason", "rotation")
+            started = run("--maintenance-start", "--minutes", "30", "--reason", "rollout",
+                          "--check", "monitor", "--check", "gpu_shortage")
+            self.assertEqual((started["event"], started["action"]), ("boinc_feed_maintenance", "start"))
+            self.assertEqual(started["checks"], sorted([*F.MAINTENANCE_GROUPS["monitor"], "gpu_shortage"]))
+            written = F.maintenance_window(F.read_rotation(folder, F.MAINTENANCE_FILE), started["started_at"] + 1)
+            self.assertEqual(written["until"] - written["started_at"], 1800)
+            for argv in (["--minutes", "241", "--reason", "x", "--check", "monitor"],
+                         ["--minutes", "0", "--reason", "x", "--check", "monitor"],
+                         ["--minutes", "10", "--reason", "", "--check", "monitor"],
+                         ["--minutes", "10", "--reason", "x", "--check", "no_such_check"],
+                         ["--minutes", "10", "--reason", "x"], ["--minutes", "10", "--check", "monitor"],
+                         ["--reason", "x", "--check", "monitor"], ["--maintenance-end"]):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    F.main(["--maintenance-start", "--state-dir", folder, *argv])
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                F.main(["--maintenance-end", "--state-dir", folder, "--check", "monitor"])
+            self.assertEqual(json.loads(F.read_rotation(folder, F.MAINTENANCE_FILE)), written)
+            self.assertTrue(run("--maintenance-end")["had_window"])
+            self.assertFalse(run("--maintenance-end")["had_window"])
+            self.assertTrue(run("--rotation-end")["had_window"])
+
     def test_a_wall_clock_jump_or_a_reboot_cannot_shorten_the_collection_hold(self):
         self.tick(0)                                           # the first evaluation is a reset
         self.assertEqual(self.tick(60)["collection"]["state"], "healthy")

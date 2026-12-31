@@ -32,6 +32,8 @@ boinc/scripts/onprem/feed-monitor/install.sh
 
 It installs `jq` if missing, the GitHub CLI release pinned in `install.sh` (checked against its sha256) as `/usr/local/libexec/usnm-feed-monitor/gh`, the updater as `/usr/local/sbin/usnm-feed-monitor-update`, and its service and timer. Then it runs the updater once and enables the timer. The first run moves the hand-copied files in `/opt/usnm-feed-monitor/` aside to `/opt/usnm-feed-monitor.pre-ci-<time>/`, untouched, then links the release. It doesn't change the feed units, their environment files or `feed-monitor.json`.
 
+An install stops a host's feed timers for a while. Open a [maintenance window](../../../../docs/boinc/server/boundaries-and-monitoring.md#timing-and-alert-conditions) with `--check monitor` on the evaluator first, and close it when every source is fresh again.
+
 Check that every host reports the same version:
 
 ```sh

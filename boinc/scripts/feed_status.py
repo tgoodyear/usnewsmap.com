@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -164,6 +165,18 @@ DEPENDS = (
     ("clients", ("cpu_shortage", "gpu_shortage")),
     ("dbbackup", DB_CHECKS),
 )
+# A planned maintenance window (#1698): the rotation window's file format, limit and expiry, plus the
+# alerts it holds. It names them, so nothing else is held: a check by its code, a source by the
+# `source:<name>` its alert has, `collection` for what no source or check accounts for (a reset, a
+# model error), or a group. A held check that would fire stays pending and carries
+# `maintenance_until`. A held unknown one stays unknown and carries `excused` too, which the alert
+# rule already skips. Timers keep running, so what is still wrong at the end fires then.
+MAINTENANCE_FILE = "maintenance.json"
+MAINTENANCE_SOURCES = tuple("source:" + source for source, _ in DEPENDS)
+MAINTENANCE_GROUPS = {"monitor": (*MAINTENANCE_SOURCES, "collection")}  # a rollout of the monitor itself
+MAINTENANCE_NAMES = frozenset(("collection", *MAINTENANCE_SOURCES, *(code for _, codes in DEPENDS for code in codes)))
+PLAN_TICK_NAME = re.compile(r"plan_tick:(?:[0-9a-f]{8}|[0-9a-f]{16})")  # feed_collect.plan_ticks' ids
+MAINTENANCE_MAX_CHECKS = 32
 # After a healthy evaluation the collection hold runs down at half the rate it builds, so a
 # source that fails most minutes still fires, and a single failed read never does.
 COLLECTION_DECAY = 0.5
@@ -233,14 +246,14 @@ def qwen_admission(record, facts, now):
             backlog, report["status"])
 
 
-def rotation_window(raw, now):
+def rotation_window(raw, now, fields=frozenset({"reason", "started_at", "until"})):
     """The planned rotation from ROTATION_FILE's contents, while it lasts, else None. Anything
     malformed, expired or longer than ROTATION_MAX_MINUTES is no window: alerts as usual."""
     try:
         window = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
-    if (not isinstance(window, dict) or set(window) != {"reason", "started_at", "until"}
+    if (not isinstance(window, dict) or set(window) != fields
             or type(window["until"]) not in (int, float) or type(window["started_at"]) not in (int, float)
             or not isinstance(window["reason"], str) or not 0 < len(window["reason"]) <= 200
             or not window["started_at"] <= now < window["until"]
@@ -249,27 +262,53 @@ def rotation_window(raw, now):
     return window
 
 
-def read_rotation(state_dir):
-    """ROTATION_FILE's text, or None when it is missing, unreadable or not UTF-8: no window, and
+def maintenance_name(name):
+    return isinstance(name, str) and (name in MAINTENANCE_NAMES or PLAN_TICK_NAME.fullmatch(name) is not None)
+
+
+def maintenance_window(raw, now):
+    """The planned maintenance from MAINTENANCE_FILE's contents: a rotation_window that also names
+    its checks. One name it doesn't know makes it no window, like any other damage."""
+    window = rotation_window(raw, now, frozenset({"reason", "started_at", "until", "checks"}))
+    if (window is None or not isinstance(window["checks"], list)
+            or not 0 < len(window["checks"]) <= MAINTENANCE_MAX_CHECKS
+            or not all(maintenance_name(name) for name in window["checks"])):
+        return None
+    return window
+
+
+def read_rotation(state_dir, name=ROTATION_FILE):
+    """The window file's text, or None when it is missing, unreadable or not UTF-8: no window, and
     the monitor carries on."""
     try:
-        return (Path(state_dir) / ROTATION_FILE).read_text(encoding="utf-8")
+        return (Path(state_dir) / name).read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return None
 
 
-def start_rotation(state_dir, minutes, reason, now):
+def start_rotation(state_dir, minutes, reason, now, name=ROTATION_FILE, **fields):
     if not 1 <= minutes <= ROTATION_MAX_MINUTES:
         raise ValueError(f"--minutes is 1 to {ROTATION_MAX_MINUTES}")
     if not 0 < len(reason) <= 200:
         raise ValueError("--reason is 1 to 200 characters")
-    window = {"reason": reason, "started_at": now, "until": now + minutes * 60}
-    atomic_json(Path(state_dir) / ROTATION_FILE, window)
+    window = {"reason": reason, "started_at": now, "until": now + minutes * 60, **fields}
+    atomic_json(Path(state_dir) / name, window)
     return window
 
 
-def end_rotation(state_dir):
-    path = Path(state_dir) / ROTATION_FILE
+def start_maintenance(state_dir, minutes, reason, names, now):
+    checks = sorted({check for name in names for check in MAINTENANCE_GROUPS.get(name, (name,))})
+    unknown = [name for name in checks if not maintenance_name(name)]
+    if unknown:
+        raise ValueError("--check doesn't know %s; it takes %s, plan_tick:<id>, or the group %s" % (
+            ", ".join(unknown), ", ".join(sorted(MAINTENANCE_NAMES)), ", ".join(MAINTENANCE_GROUPS)))
+    if not 0 < len(checks) <= MAINTENANCE_MAX_CHECKS:
+        raise ValueError(f"--check names 1 to {MAINTENANCE_MAX_CHECKS} checks")
+    return start_rotation(state_dir, minutes, reason, now, MAINTENANCE_FILE, checks=checks)
+
+
+def end_rotation(state_dir, name=ROTATION_FILE):
+    path = Path(state_dir) / name
     existed = path.exists()
     path.unlink(missing_ok=True)
     return existed
@@ -347,9 +386,10 @@ def archive_excuse(runs, latest, now):
     return min(max(ends), latest + ARCHIVE_WORKUNIT_MAX_AGE_S) if ends else None
 
 
-def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None):
+def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None, maintenance=None):
     """Durations require uninterrupted, fresh observations; never bridge an unknown gap.
-    `rotation` is a current rotation_window: ROTATION_DEFERRED checks wait for its end."""
+    `rotation` is a current rotation_window: ROTATION_DEFERRED checks wait for its end.
+    `maintenance` is a current maintenance_window: the checks it names do."""
     if (not isinstance(previous, dict)
             or type(previous.get("time", 0)) not in (int, float)
             or type(previous.get("monotonic", 0)) not in (int, float)
@@ -370,6 +410,7 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
     conditions, checks = {}, []
 
     deferred_until = rotation["until"] if rotation else None
+    held_names = frozenset(maintenance["checks"]) if maintenance else frozenset()
     # In a rotation the controller may be missing a tick on purpose; nothing else is excused.
     excused = bool(rotation) and facts.get("sources", {}).get("controller", {}).get("reason") == NO_RECENT_TICK
     down = set()
@@ -379,16 +420,15 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
     # No own client configured, or none that can prove its capacity (#1698): the clients' cause.
     if set(facts.get("supply_errors", {}).values()) & {"no_own_clients_configured", NO_PROVEN_CLIENTS}:
         down.add("clients")
-    if excused:
-        down.discard("controller")
+    if excused and "source:controller" not in held_names:
+        down.discard("controller")  # a window that holds the controller still needs it as a cause
 
     def cause(code):
-        for source, codes in DEPENDS:
-            # Admissions come from the server source's cohort record, not the backlog source.
-            if (source in down and code in codes
-                    and not (source == "backlog" and code == "usnm_qwen_no_work" and facts.get("qwen_admission"))):
-                return "source:" + source
-        return None
+        # Admissions come from the server source's cohort record, not the backlog source.
+        found = ["source:" + source for source, codes in DEPENDS if source in down and code in codes
+                 and not (source == "backlog" and code == "usnm_qwen_no_work" and facts.get("qwen_admission"))]
+        # A source under maintenance must not hide another that is down too.
+        return next((source for source in found if source not in held_names), found[0] if found else None)
 
     def check(code, condition, hold=0, generation=None, archive_until=None, **measurements):
         prior = old.get(code, {})
@@ -402,7 +442,8 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
         duration = now - since if condition is True else 0
         rotated = code in ROTATION_DEFERRED and deferred_until is not None and now < deferred_until
         archived = archive_until is not None and now < archive_until
-        deferred = rotated or archived
+        named = code in held_names
+        deferred = rotated or archived or named
         state = ("unknown" if condition is None else
                  "firing" if condition and duration >= hold and not deferred else
                  "pending" if condition else "healthy")
@@ -410,8 +451,12 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
             measurements["rotation_until"] = deferred_until
         if archived and condition:
             measurements["archive_until"] = archive_until
+        if named and condition:
+            measurements["maintenance_until"] = maintenance["until"]
         if state == "unknown" and cause(code):
             measurements["cause"] = cause(code)
+        if state == "unknown" and (named or cause(code) in held_names):
+            measurements.update(excused=True, maintenance_until=maintenance["until"])
         if state == "unknown" and excused and code in ("controller_tick", *CONTROLLER_SIGNAL_CHECKS):
             # Paused on purpose in a rotation: still unknown, but no alert row (#1687, #1698).
             measurements["excused"] = True
@@ -529,38 +574,89 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
     unknown = errors or [c["code"] for c in checks if c["state"] == "unknown"
                          and not (excused and c["code"] in ("controller_tick", *CONTROLLER_SIGNAL_CHECKS))]
     # What a cause row in the alert doesn't already name: the alert sends collection only for these.
-    causes = {c["cause"] for c in checks if "cause" in c}
+    # A held check sends no row, so it names nothing for the alert.
+    causes = {c["cause"] for c in checks if "cause" in c and "maintenance_until" not in c}
     by_code = {c["code"]: c for c in checks}
 
+    def source_of(item):
+        return "source:" + ("clients" if item.startswith("client_") or item.endswith(
+            ("_no_own_clients_configured", "_" + NO_PROVEN_CLIENTS)) else item)
+
     def covered(item):
-        if item in by_code:
-            return "cause" in by_code[item]
-        group = "clients" if item.startswith("client_") or item.endswith(
-            ("_no_own_clients_configured", "_" + NO_PROVEN_CLIENTS)) else item
-        return "source:" + group in causes
+        return "cause" in by_code[item] if item in by_code else source_of(item) in causes
+
+    # What the maintenance window doesn't hold. An unknown check outside it always counts, beside the
+    # errors: the alert sends unknown checks only while collection fires. A window that names
+    # collection holds what is neither a source nor a check, and the reset.
+    def held(fault):
+        """Whether the window holds an error, a check unknown for no other cause, or a reset."""
+        if fault in by_code:
+            return fault in held_names
+        if source_of(fault) in MAINTENANCE_SOURCES:
+            return source_of(fault) in held_names
+        # Another cpu_ or gpu_ error is why that shortage check is unknown.
+        return (fault[:4] in ("cpu_", "gpu_") and fault[:4] + "shortage" in held_names
+                or "collection" in held_names)
+
+    reset, outstanding, reported = not continuous, unknown, unknown
+    if maintenance:
+        reset = reset and "collection" not in held_names
+        unheld = [e for e in errors if not held(e)]
+        unproven = [c["code"] for c in checks if c["state"] == "unknown" and not c.get("excused")]
+        # Both keep collection's time. Its row counts the errors first, as it does without a window.
+        outstanding, reported = unheld + unproven, unheld or unproven
     # Held: one failed source run (a single unknown evaluation) is not worth an email.
     # Its time is kept apart from the condition timers a reset clears, so resets that
     # recur (an evaluator running only every few minutes, configs changing) still fire.
     # It adds monotonic time within one boot only, so a wall-clock jump can't fire it
     # early; across a reboot it adds nothing for that step.
     # A healthy evaluation runs the hold down (COLLECTION_DECAY) rather than clearing it.
-    unhealthy = bool(unknown) or not continuous
-    held = previous.get("collection_elapsed")
-    if held is not None and (type(held) not in (int, float) or not 0 <= held <= 10 ** 9):
-        held = None
     step = monotonic - previous.get("monotonic", monotonic) if previous.get("boot_id") == boot_id else 0
     step = step if 0 < step <= 10 ** 9 else 0
-    if unhealthy:
-        elapsed = held + step if held is not None else 0
-        carried = elapsed
-    else:
-        elapsed = None
+
+    def collection_hold(held, unhealthy):
+        """(elapsed, None when healthy; what to carry to the next evaluation)."""
+        if held is not None and (type(held) not in (int, float) or not 0 <= held <= 10 ** 9):
+            held = None
+        if unhealthy:
+            elapsed = held + step if held is not None else 0
+            return elapsed, elapsed
         carried = max(0, min(held, COLLECTION_HOLD_S) - COLLECTION_DECAY * step) if held is not None else 0
-        carried = carried if carried > 0 and previous.get("boot_id") == boot_id else None
-    checks.append({"code": "collection", "state": ("firing" if elapsed >= COLLECTION_HOLD_S else "pending")
+        return None, carried if carried > 0 and previous.get("boot_id") == boot_id else None
+
+    unhealthy = bool(unknown) or not continuous
+    before = previous.get("collection_elapsed")
+    elapsed, carried = collection_hold(before, unhealthy)
+    # Each fault's own time, window or not. A window that opens during an outage, or names other
+    # checks than the last one, starts from the longest of the faults it doesn't hold.
+    faults = {*errors, *(c["code"] for c in checks if c["state"] == "unknown" and "cause" not in c
+                         and not (excused and c["code"] in ("controller_tick", *CONTROLLER_SIGNAL_CHECKS))),
+              *(() if continuous else ("reset",))}
+    timed = previous.get("collection_faults")
+    timed = timed if isinstance(timed, dict) else None
+    fault_times = {fault: collection_hold((timed or {}).get(fault), fault in faults)[1]
+                   for fault in sorted(faults | set(timed or {}))}
+    # In a maintenance window what it doesn't hold is timed apart, so one failed read outside the
+    # window still waits its hold. The full time runs on, and is what counts once the window ends.
+    outside, outside_carried = elapsed, None
+    if maintenance:
+        if previous.get("collection_outside_checks") == maintenance["checks"]:
+            started = previous.get("collection_outside")
+        elif timed is None:   # a state from before this was kept: early rather than late
+            started = before
+        else:
+            started = max((value for fault, value in timed.items()
+                           if type(value) in (int, float) and not held(fault)), default=None)
+        outside, outside_carried = collection_hold(started, bool(outstanding) or reset)
+    checks.append({"code": "collection",
+                   "state": ("firing" if outside is not None and outside >= COLLECTION_HOLD_S else "pending")
                    if unhealthy else "healthy", "duration_s": int(elapsed or 0),
                    "threshold_s": COLLECTION_HOLD_S, "reset": not continuous,
-                   "uncovered": (sum(not covered(item) for item in unknown) + (not continuous)) if unhealthy else 0})
+                   "uncovered": (sum(not covered(item) for item in reported
+                                     if not (item in by_code and "collection" in held_names)) + reset)
+                   if unhealthy else 0,
+                   **({"maintenance_until": maintenance["until"]}
+                      if maintenance and unhealthy and outside is None else {})})
     # The plans' checks (#1690) ride beside the others, not in them: the dashboard accepts only the
     # check codes it knows and one per plan can't be listed, so it reads `checks` as before and
     # ignores `plan_checks`; the alert reads both.
@@ -573,11 +669,16 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
         document["plan_checks"] = [plan_row(c) for c in checks if c["code"].startswith(PLAN_CHECK_PREFIX)]
     if rotation:
         document["rotation"] = {"reason": rotation["reason"], "until": rotation["until"]}
+    if maintenance:
+        document["maintenance"] = {key: maintenance[key] for key in ("reason", "until", "checks")}
     state = {"schema_version": 1, "config_id": config_id, "boot_id": boot_id,
              "time": now, "monotonic": monotonic, "conditions": conditions,
              "last_failure_at": max(failure_at, previous.get("last_failure_at", 0)),
              "maintenance_failure_at": maintenance_at,
-             "collection_elapsed": carried, "archive_runs": archived_runs}
+             "collection_elapsed": carried, "archive_runs": archived_runs,
+             "collection_faults": {fault: value for fault, value in fault_times.items() if value is not None},
+             **({"collection_outside": outside_carried, "collection_outside_checks": maintenance["checks"]}
+                if maintenance else {})}
     return document, state
 
 
@@ -907,9 +1008,10 @@ def monitor(config_path, state_dir):
             boot = feed_collect.run(["sysctl", "-n", "kern.boottime"], limit=1024).decode().strip()
         else:
             boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        raw = read_rotation(state_dir)
         document, state = evaluate(facts, previous, now, time.monotonic(), boot,
-                                   hashlib.sha256(config_bytes).hexdigest(), rotation_window(raw, now))
+                                   hashlib.sha256(config_bytes).hexdigest(),
+                                   rotation_window(read_rotation(state_dir), now),
+                                   maintenance_window(read_rotation(state_dir, MAINTENANCE_FILE), now))
         atomic_json(state_dir / "feed-health.json", document)
         atomic_text(state_dir / "feed-health.prom", metrics(document))
         print(json.dumps(document, sort_keys=True), flush=True)
@@ -948,6 +1050,8 @@ def main(argv=None):
     mode.add_argument("--delivery-test", action="store_true")
     mode.add_argument("--rotation-start", action="store_true")
     mode.add_argument("--rotation-end", action="store_true")
+    mode.add_argument("--maintenance-start", action="store_true")
+    mode.add_argument("--maintenance-end", action="store_true")
     selected, _ = mode.parse_known_args(argv)
     if selected.rotation_start or selected.rotation_end:
         parser = argparse.ArgumentParser(description="Open or close a planned rotation window (#1687)")
@@ -973,6 +1077,34 @@ def main(argv=None):
         except ValueError as error:
             parser.error(str(error))
         print(json.dumps({"event": "boinc_feed_rotation", "action": "start", **window}, sort_keys=True), flush=True)
+        return 0
+    if selected.maintenance_start or selected.maintenance_end:
+        parser = argparse.ArgumentParser(description="Open or close a planned maintenance window (#1698)")
+        action = parser.add_mutually_exclusive_group(required=True)
+        action.add_argument("--maintenance-start", action="store_true",
+                            help="hold the alerts --check names until --minutes from now; replaces an open window")
+        action.add_argument("--maintenance-end", action="store_true", help="close the window now")
+        parser.add_argument("--state-dir", type=Path, required=True)
+        parser.add_argument("--minutes", type=int, help=f"1 to {ROTATION_MAX_MINUTES}, with --maintenance-start")
+        parser.add_argument("--reason", help="what the work is, with --maintenance-start")
+        parser.add_argument("--check", action="append", metavar="NAME",
+                            help="with --maintenance-start, once per name: a check's code, source:<name>, or "
+                                 "the group monitor (every source, and collection)")
+        args = parser.parse_args(argv)
+        if args.maintenance_end:
+            if args.minutes is not None or args.reason is not None or args.check is not None:
+                parser.error("--maintenance-end takes only --state-dir")
+            print(json.dumps({"event": "boinc_feed_maintenance", "action": "end",
+                              "had_window": end_rotation(args.state_dir, MAINTENANCE_FILE)}, sort_keys=True),
+                  flush=True)
+            return 0
+        if args.minutes is None or args.reason is None or args.check is None:
+            parser.error("--maintenance-start needs --minutes, --reason and --check")
+        try:
+            window = start_maintenance(args.state_dir, args.minutes, args.reason, args.check, int(time.time()))
+        except ValueError as error:
+            parser.error(str(error))
+        print(json.dumps({"event": "boinc_feed_maintenance", "action": "start", **window}, sort_keys=True), flush=True)
         return 0
     if selected.delivery_test:
         parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
