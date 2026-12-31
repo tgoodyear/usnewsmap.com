@@ -1105,6 +1105,17 @@ The `accepted/` files stay in the hand-off, untouched. The manifest lists them u
 
 Install in this order: a bridge image whose export has that check, then `archive_history.py` on the BOINC host and the controller host, then `held-archive.sh`, then the flag. An older bridge image would export an archived page again under the same job id. An older `archive_history.py` on the BOINC host stops the `bridge` step with `exported again`. Don't resume a batch that has `kept_blobs` with an older copy on the controller host. `held-archive.sh --include-penn-state` passes the flag to every dispatch call, and it goes with all the other options.
 
+Before the flag goes on a timer, try it on the real hand-off with one page:
+
+1. Check that the installed bridge image has the export check: its `handoff-job.sh` contains `read already and the record archived`. If it doesn't, stop here, since an export after step 3 would write the page's record again.
+2. Run `dispatch --include-penn-state --pages 1` without `--apply` and check that the plan names one Penn State page. The oldest page goes first, so use a plan with no other page to archive.
+3. Apply it. Check that `record.json` is gone, and that the three `accepted/` files are still in the hand-off with the SHA-256 values under `kept_blobs`.
+4. Run `restore-penn-state` for the batch without `--apply`. It must find the kept files unchanged and name the one page.
+5. Export the page again in its own plan. It must stop with `read already and the record archived` and write nothing.
+6. Run the `bridge` and `db` steps of the batch.
+
+If step 4 or 5 goes wrong, leave the flag off and don't run step 6.
+
 To put records back, use `restore-penn-state` with the options of `restore-held`, below. It checks that the `accepted/` files are still the ones the batch left, uploads the rest with the record last, and refuses if `MAX_JOBS` would be passed. It is a dry run without `--apply --confirm-controller-paused`, and can be run again after a stop. It writes `receipts/restore-penn-state-<time>.json`. Like `restore-held`, it puts back the hand-off's files only. What the `bridge` step moved off the BOINC host stays in the batch.
 
 #### Archive held pages (#835)
