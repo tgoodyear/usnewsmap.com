@@ -24,6 +24,12 @@
       "image": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:6fd0b83bccc4d0c025d5500f120c72cb4ddea8e262894aefab81d841e42dd92e",
       "kinds": ["page", "page-score", "retry", "bundle", "page-psu", "page-column-cut", "retry-column-cut", "bundle-column-cut"],
       "refuses": {}
+    },
+    {
+      "app_version_num": 115,
+      "image": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:a5a396d1bd6abc65176328436d3a4da010d99c79590c54f40c1c4680c7f9234b",
+      "kinds": ["page", "page-score", "retry", "bundle", "page-psu", "page-column-cut", "retry-column-cut", "bundle-column-cut"],
+      "refuses": {}
     }
   ]
 }
