@@ -195,7 +195,8 @@
         <gpu_type>nvidia</gpu_type>
         <cuda/>
         <!-- CUDA detects/assigns the NVIDIA device; execution uses bundled Vulkan. -->
-        <!-- Native app, no container: clients 8.2.4 to 8.2.9 return valid native results (docs/boinc/verified-facts.md). -->
+        <!-- Native app, no container. Clients 8.2.4 to 8.2.9 return valid results from our other native
+             apps; no usnm_qwen GPU task has been checked below 8.2.9 (docs/boinc/verified-facts.md). -->
         <min_core_client_version>80204</min_core_client_version>
         <min_gpu_ram_mb>7000</min_gpu_ram_mb>
         <gpu_ram_used_mb>6500</gpu_ram_used_mb>
