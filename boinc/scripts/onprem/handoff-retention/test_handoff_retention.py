@@ -187,6 +187,23 @@ class PruneBundles(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.r.run("--delete")
 
+    def test_a_job_archived_while_the_jobs_are_read_is_passed_over(self):
+        job = self.r.job(1, "first")
+        other = self.r.job(2, "second")
+        lstat = os.lstat
+
+        def then_archived(path, *args, **kwargs):
+            found = lstat(path, *args, **kwargs)
+            if str(path) == str(job) and job.is_dir():
+                job.rename(Path(self.tmp.name) / "archived")
+            return found
+
+        with mock.patch.object(hr.os, "lstat", then_archived):
+            held = hr.bundle_stages(str(self.r.root))
+        self.assertFalse(job.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual(held, {"second": {"submitted"}})
+
     def test_a_record_that_is_not_a_job_stops_the_run(self):
         _, d = self.r.bundle(1)
         for body in ("null", "[]", '"x"', "{}", '{"stage": "submitted", "bundle": 5}'):
