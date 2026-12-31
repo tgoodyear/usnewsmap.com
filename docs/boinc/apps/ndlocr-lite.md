@@ -454,8 +454,10 @@ complete and are not queued again.
 and a three-day return window. The estimate comes from the measured **48–66
 CPU-s/full page** with a roughly 3× FLOPS margin at an assumed 5 GFLOPS/core;
 4 GiB leaves roughly 2.7× the observed 1.46 GiB RSS. These are scheduling
-estimates, not measured host FLOPS. The default engine deadline is 600 seconds,
-including model loading, and the container has a 4 GiB memory cap with no swap.
+estimates, not measured host FLOPS. A page may run for 600 seconds by default,
+including model loading. Time in which BOINC has the task paused doesn't count
+(#2796), but a page not finished three days after it started ends anyway. The
+container has a 4 GiB memory cap with no swap.
 
 After merge:
 
