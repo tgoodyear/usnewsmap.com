@@ -12,7 +12,9 @@
 //!   gate's result and the page's agreeing share;
 //! - `vlm_page_cost.jsonl`: one row per result and page, for `quality.vlm_page_cost`: GPU
 //!   seconds for every returned result, a second replica, a third and an invalid one included;
-//! - `summary.json`.
+//! - `summary.json`;
+//! - `qwen-coverage.json`, last: which spool files this publication accounts for (#2407,
+//!   [`crate::quality::qwen_coverage`]).
 //!
 //! Nothing here writes `ocr-local`, `ocr-out` or the search index, and the held root may not be
 //! under a directory with one of those names. A page is acceptable ([`PageRow::accepted`]) when
@@ -24,6 +26,7 @@ use super::consensus::{self, Record, MAX_RECORD};
 use super::page_assemble::{self, Facts, Inputs, RegionIn};
 use super::page_mode::{BundleProvenance, PageProvenance, PROVENANCE_FILE};
 use super::{units, validate, JOB_FILE};
+use crate::quality::qwen_coverage;
 use crate::{atomic, read};
 use anyhow::{ensure, Context};
 use serde::Serialize;
@@ -509,6 +512,11 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         Err(e) => return Err(e).context("reading the staging root"),
     };
     unit_dirs.sort();
+    // The spool as it is before any result is read: what the coverage record can claim (#2407).
+    let mut coverage = qwen_coverage::list_page_mode(&opts.root, &opts.spool)?;
+    // The unit whose text the held page has. A page two units read is written twice, and only
+    // the last one's text is in the held root.
+    let mut held_from: BTreeMap<String, String> = BTreeMap::new();
     // The checked results are listed once, not for each unit.
     let seen = opts.seen.as_deref().map(Seen::scan).transpose()?;
     let mut summary = Summary::default();
@@ -560,6 +568,11 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
             continue;
         };
         if canon.result.outcome != Outcome::Ok {
+            // The unit has no text to hold. Its canonical result's cost rows are what this
+            // publication keeps of it, and there is one only with `--seen`.
+            for c in costs.iter().filter(|c| c.canonical && c.job_id == job.id) {
+                coverage.joined_from(&job.workunit(), &c.doc_id);
+            }
             summary.unfinished += 1;
             summary.units_invalid += 1;
             summary.pages_invalid += staged.len();
@@ -592,10 +605,13 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
                 Ok(row) => {
                     summary.held += 1;
                     summary.accepted += usize::from(row.accepted);
+                    held_from.insert(p.doc_id.to_owned(), job.workunit());
                     pages.push(row);
                 }
                 Err(e) => {
                     eprintln!("{}: not held: {e:#}", p.doc_id);
+                    // A page an earlier unit held may have been written over in part.
+                    held_from.remove(p.doc_id);
                     summary.refused += 1;
                 }
             }
@@ -604,11 +620,31 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     }
     pages.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
     costs.sort_by(|a, b| (&a.doc_id, &a.result_name).cmp(&(&b.doc_id, &b.result_name)));
-    atomic(&opts.held.join(OCR_OUTPUTS_FILE), &jsonl(&pages)?)?;
-    atomic(&opts.held.join(COST_FILE), &jsonl(&costs)?)?;
+    for (doc, workunit) in &held_from {
+        coverage.joined_from(workunit, doc);
+    }
+    let mut tables = BTreeMap::new();
+    for (name, bytes) in [
+        (OCR_OUTPUTS_FILE, jsonl(&pages)?),
+        (COST_FILE, jsonl(&costs)?),
+    ] {
+        atomic(&opts.held.join(name), &bytes)?;
+        tables.insert(name.to_owned(), sha256(&bytes));
+    }
     atomic(
         &opts.held.join(SUMMARY_FILE),
         &serde_json::to_vec_pretty(&summary)?,
+    )?;
+    // After the tables it describes and with their digests, as `quality collect` writes it: a
+    // run that stops before this leaves a record that does not match its tables. The campaign
+    // is the staging root's name.
+    let campaign = std::fs::canonicalize(&opts.root)
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    atomic(
+        &opts.held.join(qwen_coverage::FILE),
+        &serde_json::to_vec(&coverage.record(&campaign, tables))?,
     )?;
     Ok(summary)
 }
@@ -1180,6 +1216,206 @@ mod tests {
         let mut unseen = w.opts.clone();
         unseen.seen = None;
         assert_eq!(run(&unseen).unwrap().cost_rows, 0);
+    }
+
+    fn coverage(opts: &Options) -> qwen_coverage::Record {
+        serde_json::from_slice(&std::fs::read(opts.held.join(qwen_coverage::FILE)).unwrap())
+            .unwrap()
+    }
+
+    /// The state, joined pages and `accounted` of the record's only unit.
+    fn only(opts: &Options) -> (qwen_coverage::State, usize, bool) {
+        let record = coverage(opts);
+        assert_eq!(record.units.len(), 1);
+        let u = &record.units[0];
+        (u.state, u.pages_joined, u.accounted)
+    }
+
+    #[test]
+    fn the_coverage_record_accounts_only_for_what_this_run_kept() {
+        use qwen_coverage::State;
+        let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
+        let w = world(&all, &all);
+        run(&w.opts).unwrap();
+        let record = coverage(&w.opts);
+        assert_eq!(record.campaign, "stage");
+        assert_eq!(
+            record.qwen_root,
+            std::fs::canonicalize(&w.opts.root)
+                .unwrap()
+                .display()
+                .to_string()
+        );
+        assert_eq!((record.counts.staged, record.counts.files), (1, 3));
+        assert_eq!(only(&w.opts), (State::Result, 1, true));
+        assert_eq!(record.tables.len(), 2);
+        for name in [OCR_OUTPUTS_FILE, COST_FILE] {
+            let bytes = std::fs::read(w.opts.held.join(name)).unwrap();
+            assert_eq!(record.tables[name], sha256(&bytes));
+        }
+
+        // Judged by no pair: a later compare may still judge it, so nothing is claimed.
+        let mut unjudged = w.opts.clone();
+        unjudged.crop_states = w.opts.held.join("empty-states");
+        std::fs::create_dir_all(&unjudged.crop_states).unwrap();
+        run(&unjudged).unwrap();
+        assert_eq!(only(&unjudged), (State::Result, 0, false));
+
+        // One output so far, then a unit BOINC gave up.
+        let early = Options {
+            spool: w.opts.held.join("early-spool"),
+            ..w.opts.clone()
+        };
+        std::fs::create_dir_all(&early.spool).unwrap();
+        let wu = w.job.workunit();
+        let diag = early
+            .spool
+            .join(format!("{wu}__file_{}", super::super::DIAG_FILE));
+        std::fs::write(&diag, "diag").unwrap();
+        run(&early).unwrap();
+        assert_eq!(only(&early), (State::Partial, 0, false));
+        std::fs::remove_file(&diag).unwrap();
+        std::fs::write(early.spool.join(format!("{wu}_error")), "").unwrap();
+        run(&early).unwrap();
+        assert_eq!(only(&early), (State::GaveUp, 0, true));
+
+        // A page refused: LoC's ALTO changed since staging.
+        let alto = w.opts.quality_root.join("pages").join(DOC);
+        std::fs::write(
+            alto.join(crate::quality::ALTO_FILE),
+            ALTO.replace("shlp", "ship"),
+        )
+        .unwrap();
+        assert_eq!(run(&w.opts).unwrap().refused, 1);
+        assert_eq!(only(&w.opts), (State::Result, 0, false));
+    }
+
+    #[test]
+    fn a_result_that_did_not_finish_is_accounted_for_by_its_cost_row() {
+        use qwen_coverage::State;
+        let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
+        let w = world(&all, &all);
+        let wu = w.job.workunit();
+        // The canonical result, in the spool and among the checked ones, found no GPU.
+        let spooled = |f: &str| w.opts.spool.join(format!("{wu}__file_{f}"));
+        let readings = Readings {
+            refused: Vec::new(),
+            v: VERSION,
+            job_id: w.job.id.clone(),
+            device: "none".into(),
+            diag: Default::default(),
+            model: None,
+            outcome: Outcome::NoGpu,
+            prompt_version: PROMPT_VERSION_XIAOMI,
+            readings: Vec::new(),
+        };
+        let rb = serde_json::to_vec(&readings).unwrap();
+        let mut manifest: ResultManifest =
+            serde_json::from_slice(&std::fs::read(spooled(super::super::RESULT_FILE)).unwrap())
+                .unwrap();
+        manifest.outcome = Outcome::NoGpu;
+        manifest.device = "none".into();
+        manifest.model = None;
+        manifest.read = 0;
+        manifest.readings_bytes = rb.len() as u64;
+        manifest.readings_sha256 = sha256(&rb);
+        let mb = serde_json::to_vec(&manifest).unwrap();
+        let seen = w.opts.seen.clone().unwrap().join(format!("{wu}_0"));
+        for (name, bytes) in [
+            (super::super::READINGS_FILE, &rb),
+            (super::super::RESULT_FILE, &mb),
+        ] {
+            std::fs::write(spooled(name), bytes).unwrap();
+            std::fs::write(seen.join(name), bytes).unwrap();
+        }
+        assert_eq!(run(&w.opts).unwrap().unfinished, 1);
+        assert_eq!(only(&w.opts), (State::Result, 1, true));
+        // Without its checked copy no row names it, and with no `--seen` there is no row at all.
+        std::fs::remove_dir_all(&seen).unwrap();
+        assert_eq!(run(&w.opts).unwrap().unfinished, 1);
+        assert_eq!(only(&w.opts), (State::Result, 0, false));
+        let mut unseen = w.opts.clone();
+        unseen.seen = None;
+        run(&unseen).unwrap();
+        assert_eq!(only(&unseen), (State::Result, 0, false));
+    }
+
+    #[test]
+    fn a_unit_whose_held_page_another_unit_wrote_over_is_not_accounted_for() {
+        let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
+        let w = world(&all, &all);
+        // The same page staged again under other limits: another job, with its own result and
+        // pair record. Its directory sorts after the first, so its text is what stays held.
+        let mut again = w.job.clone();
+        again.gpu_timeout_secs += 1;
+        again.id = again.identity().unwrap();
+        let first = units(&w.opts.root).join(DOC);
+        let second = units(&w.opts.root).join(format!("{DOC}-again"));
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join(JOB_FILE), serde_json::to_vec(&again).unwrap()).unwrap();
+        std::fs::copy(first.join(PROVENANCE_FILE), second.join(PROVENANCE_FILE)).unwrap();
+        let res = w.opts.held.with_file_name("res");
+        let pair: Vec<_> = (0..2)
+            .map(|n| {
+                write_result(
+                    &res,
+                    &format!("{}_{n}", again.workunit()),
+                    &again,
+                    &all,
+                    "4",
+                )
+            })
+            .collect();
+        let _ = compare_with(
+            &pair[0],
+            &pair[1],
+            Compare {
+                min_dice: 0.5,
+                rule: Rule::PageBlocksV1,
+                bundle_verdict: BundleVerdict::Unit,
+                log: None,
+                pages: None,
+                crop_states: Some(&w.opts.crop_states),
+                guard_job: None,
+            },
+        );
+        for (src, out) in pair[0].iter().zip(super::super::outputs()) {
+            std::fs::copy(
+                src,
+                w.opts
+                    .spool
+                    .join(format!("{}__file_{out}", again.workunit())),
+            )
+            .unwrap();
+        }
+        assert_eq!(run(&w.opts).unwrap().held, 2);
+        let accounted: BTreeMap<String, bool> = coverage(&w.opts)
+            .units
+            .into_iter()
+            .map(|u| (u.workunit, u.accounted))
+            .collect();
+        assert_eq!(
+            accounted,
+            BTreeMap::from([(w.job.workunit(), false), (again.workunit(), true)])
+        );
+    }
+
+    #[test]
+    fn a_unit_this_collector_does_not_read_is_staged_and_not_listed() {
+        let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
+        let w = world(&all, &all);
+        let mut other = w.job.clone();
+        other.page_mode = None;
+        other.id = other.identity().unwrap();
+        let unit = units(&w.opts.root).join("crops");
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::write(unit.join(JOB_FILE), serde_json::to_vec(&other).unwrap()).unwrap();
+        let marker = format!("{}_error", other.workunit());
+        std::fs::write(w.opts.spool.join(marker), "").unwrap();
+        run(&w.opts).unwrap();
+        let record = coverage(&w.opts);
+        assert_eq!((record.counts.staged, record.units.len()), (2, 1));
+        assert_eq!(record.units[0].workunit, w.job.workunit());
     }
 
     #[test]

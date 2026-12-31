@@ -103,8 +103,9 @@ pub struct Options {
     /// texts join `crops.parquet` as the reader `surya`.
     pub surya_root: Option<PathBuf>,
     pub surya_spool: Option<PathBuf>,
-    /// A local directory instead of the curated store.
+    /// A local directory for the tables, with the Qwen coverage record beside them (#2407).
     pub out_dir: Option<PathBuf>,
+    /// The curated store. With `out_dir` too, the local copy is written after the upload.
     pub curated_url: Option<String>,
     /// Content-addressed row parts; unchanged units avoid repeating page-hat computation.
     pub cache: Option<PathBuf>,
@@ -2198,8 +2199,8 @@ pub fn files(
 
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
     anyhow::ensure!(
-        opts.warm_only || opts.out_dir.is_some() != opts.curated_url.is_some(),
-        "one of --out-dir and --curated-url"
+        opts.warm_only || opts.out_dir.is_some() || opts.curated_url.is_some(),
+        "--out-dir, --curated-url or both"
     );
     anyhow::ensure!(
         !opts.warm_only || (opts.out_dir.is_none() && opts.curated_url.is_none()),
@@ -2237,13 +2238,37 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
         None
     };
     let out = files(&opts.campaign, opts.selection.as_deref(), crop_res, &c)?;
+    publish(opts, &out, coverage).await?;
+    Ok(c.summary)
+}
+
+/// The published files to `--curated-url`, `--out-dir` or both, with the Qwen coverage record
+/// beside the local copy.
+pub(in crate::quality) async fn publish(
+    opts: &Options,
+    out: &[(String, Vec<u8>, &'static str)],
+    coverage: Option<super::qwen_coverage::Listing>,
+) -> anyhow::Result<()> {
+    // Before the local copy, so a coverage record is never beside tables that were not uploaded.
+    // The record itself is not uploaded: it holds this host's paths and is read on this host.
+    if let Some(url) = &opts.curated_url {
+        let store = usnm_store::open(url)?;
+        for (name, bytes, mime) in out {
+            store
+                .put(
+                    &format!("audit/quality/{}/{name}", opts.campaign),
+                    bytes.clone(),
+                    mime,
+                )
+                .await?;
+        }
+    }
     if let Some(dir) = &opts.out_dir {
-        for (name, bytes, _) in &out {
+        for (name, bytes, _) in out {
             atomic(&dir.join(name), bytes)?;
         }
         // The Qwen coverage record, after the tables it describes and with their digests: a
-        // run that stops between the two leaves a record that does not match its tables. It
-        // holds this host's paths and is read on this host, so `--curated-url` uploads none.
+        // run that stops between the two leaves a record that does not match its tables.
         if let Some(listing) = coverage {
             let tables = out
                 .iter()
@@ -2256,19 +2281,7 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
             )?;
         }
     }
-    if let Some(url) = &opts.curated_url {
-        let store = usnm_store::open(url)?;
-        for (name, bytes, mime) in out {
-            store
-                .put(
-                    &format!("audit/quality/{}/{name}", opts.campaign),
-                    bytes,
-                    mime,
-                )
-                .await?;
-        }
-    }
-    Ok(c.summary)
+    Ok(())
 }
 
 #[cfg(test)]

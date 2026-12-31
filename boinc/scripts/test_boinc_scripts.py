@@ -4532,6 +4532,20 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertEqual(len(collect), 1, collect)
         self.assertIn("--surya-root " + share + "/surya/pilot-1 --surya-spool /spool/s", collect[0])
 
+        # #2407: a run that uploads its tables keeps them locally too, away from `out`, so it has
+        # the coverage record the spool archive step reads.
+        before = len(self.calls())
+        r = subprocess.run(
+            [bridge_copy], cwd=ROOT,
+            env={**base, "BRIDGE_STEP": "quality-collect", "QUALITY_SPOOL": "/spool/q",
+                 "QWEN_SPOOL": "/spool/w", "QUALITY_CURATED_URL": "/curated"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        collect = [c for c in self.calls()[before:] if c.startswith("quality collect")]
+        self.assertEqual(len(collect), 1, collect)
+        self.assertIn(f"--curated-url /curated --out-dir {share}/quality/pilot-1/curated-out", collect[0])
+
         # surya-submit reads the database, so it fetches secrets first: stub that out.
         with open(bridge_copy) as src:
             text = src.read()

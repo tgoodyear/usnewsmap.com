@@ -102,7 +102,8 @@
 #                               agreeing crop-consensus-v2 pair vouched for join, #1434)
 #                               [SURYA_CAMPAIGN=... SURYA_SPOOL=...] (crop units' texts join
 #                               crops.parquet as the reader surya, #968)
-#                               [QUALITY_CURATED_URL=...] (else writes <campaign>/out)
+#                               [QUALITY_CURATED_URL=...] (uploads, and keeps the tables and their
+#                               coverage record in <campaign>/curated-out; else writes <campaign>/out)
 #   BRIDGE_STEP=quality-summary writes <campaign>/summary.md from <project>/quality
 #   BRIDGE_STEP=qwen-stage      QUALITY_CAMPAIGN=<quality campaign>
 #                               QWEN_ENGINE_IMAGE=sha256:... QWEN_ENGINE_LLAMA=sha256:...
@@ -705,7 +706,7 @@ case "$step" in
       surya_args=(--surya-root "$SHARE_DIR/surya/$SURYA_CAMPAIGN" --surya-spool "${SURYA_SPOOL:?set SURYA_SPOOL}")
     fi
     out_args=(--out-dir "$QUALITY/out")
-    [ -n "${QUALITY_CURATED_URL:-}" ] && out_args=(--curated-url "$QUALITY_CURATED_URL")
+    [ -n "${QUALITY_CURATED_URL:-}" ] && out_args=(--curated-url "$QUALITY_CURATED_URL" --out-dir "$QUALITY/curated-out")
     exec usnm-boinc quality collect --campaign "$QUALITY_CAMPAIGN" --root "$QUALITY" \
       --spool "${QUALITY_SPOOL:?set QUALITY_SPOOL}" --qwen-root "$qwen_root" --qwen-spool "$qwen_spool" \
       ${QWEN_CROP_STATES:+--qwen-crop-states "$QWEN_CROP_STATES"} \

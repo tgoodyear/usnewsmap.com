@@ -16,7 +16,8 @@ a batch's spool may be archived, never deleted, once collect accounts for every 
 newest file is at least 30 days old and no campaign that reads it is on hold.
 
 "Collect accounts for a file" is read from the coverage record (#2407), `qwen-coverage.json`,
-which `quality collect` writes beside the tables it publishes. A file of a campaign is covered
+which `quality collect` writes beside the tables it publishes and `qwen page-collect`, the
+collector of page-mode units, beside its `ocr_outputs.jsonl`. A file of a campaign is covered
 when the record is the one of the tables beside it, names this root and this spool, lists the
 file with the size and modification time it has now, and says the file's unit is accounted
 for. A campaign with files in the spool and no such record is a blocker.
@@ -59,6 +60,8 @@ DAY = 86400
 COVERAGE_FILE = "qwen-coverage.json"
 COVERAGE_SCHEMA = 1
 PAGES_TABLE = "pages.parquet"
+# crates/usnm-boinc/src/qwen/page_collect.rs: OCR_OUTPUTS_FILE, the table of a page-collect record.
+PAGE_MODE_TABLE = "ocr_outputs.jsonl"
 SAMPLE = 10
 
 
@@ -146,13 +149,14 @@ def read_coverage(table, root, spool):
         tables, spools, units = record["tables"], record["spools"], record["units"]
         if not (isinstance(tables, dict) and isinstance(spools, list) and isinstance(units, list)):
             raise ValueError("tables, spools or units has the wrong type")
-        if PAGES_TABLE not in tables:
-            raise ValueError(f"it names no {PAGES_TABLE}")
+        main = next((name for name in (PAGES_TABLE, PAGE_MODE_TABLE) if name in tables), None)
+        if main is None:
+            raise ValueError(f"it names no {PAGES_TABLE} and no {PAGE_MODE_TABLE}")
         if record.get("qwen_root") != str(root):
             raise NoRecord(f"{path} is the record of {record.get('qwen_root')}, not of {root}")
         for name, digest in sorted(tables.items()):
             # The record names the tables it was written with by file name, in its own directory.
-            beside = table if name == PAGES_TABLE else path.with_name(name)
+            beside = table if name == main else path.with_name(name)
             if not isinstance(name, str) or os.path.basename(name) != name or not beside.is_file() \
                     or sha256_file(beside) != digest:
                 raise NoRecord(f"{path} is not the record of the {name} beside it, so it covers nothing")
@@ -288,8 +292,9 @@ def parser():
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     top.add_argument("--spool", type=Path, required=True, help="one batch directory under the project's results/")
     top.add_argument("--campaign", type=campaign_arg, action="append", required=True, metavar="ROOT[=TABLE]",
-                     help="a campaign's staging root and the table its collect publishes (pages.parquet, with "
-                          "qwen-coverage.json beside it). Once per campaign that reads this spool")
+                     help="a campaign's staging root and the table its collect publishes (pages.parquet, or "
+                          "ocr_outputs.jsonl from qwen page-collect, with qwen-coverage.json beside it). "
+                          "Once per campaign that reads this spool")
     return top
 
 

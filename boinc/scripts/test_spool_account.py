@@ -252,6 +252,40 @@ class SpoolAccount(unittest.TestCase):
         _, report = self.run_tool()
         self.assertIn("is not the record of the crops.parquet beside it", report["blockers"][0])
 
+    def page_mode(self, name, units):
+        """A page-mode campaign: `qwen page-collect` publishes two row files, not Parquet tables."""
+        root, table = self.root(name, units)
+        held = self.base / "held" / name
+        held.mkdir(parents=True)
+        tables = {"ocr_outputs.jsonl": b'{"doc_id":"page"}\n', "vlm_page_cost.jsonl": b""}
+        for file, content in tables.items():
+            (held / file).write_bytes(content)
+        self.roots[name] = (root, held / "ocr_outputs.jsonl")
+        return root, held, {file: hashlib.sha256(content).hexdigest() for file, content in tables.items()}
+
+    def test_a_page_collect_record_covers_its_files(self):
+        root, held, tables = self.page_mode("pages", [1, 2])
+        self.result(1)
+        self.gave_up(2)
+        self.cover(tables=tables)
+        _, report = self.run_tool()
+        self.assertEqual(report["blockers"], [])
+        self.assertEqual(self.coverage(report, "pages")["covered"], 4)
+        # Rows written after the record, in either file, and the wrong file as the table.
+        record = held / "qwen-coverage.json"
+        for file in tables:
+            kept = (held / file).read_bytes()
+            (held / file).write_bytes(b"later rows\n")
+            _, report = self.run_tool()
+            self.assertEqual(report["blockers"],
+                             [f"{root}: {record} is not the record of the {file} beside it, so it covers nothing"])
+            (held / file).write_bytes(kept)
+        _, report = self.run_tool([f"{root}={held / 'vlm_page_cost.jsonl'}"])
+        self.assertIn("is not the record of the ocr_outputs.jsonl beside it", report["blockers"][0])
+        self.cover(tables={"vlm_page_cost.jsonl": tables["vlm_page_cost.jsonl"]})
+        _, report = self.run_tool()
+        self.assertIn("it names no pages.parquet and no ocr_outputs.jsonl", report["blockers"][0])
+
     def test_a_record_of_another_root_or_spool_covers_nothing(self):
         self.quiet_spool()
         root, table = self.roots["first"]
@@ -338,6 +372,8 @@ class SpoolAccount(unittest.TestCase):
             self.assertRegex(module, rf"pub {field}: ", field)
         collect = (REPO / "crates/usnm-boinc/src/quality/collect.rs").read_text()
         self.assertIn(f'"{tool.PAGES_TABLE}".into()', collect)
+        page_collect = (REPO / "crates/usnm-boinc/src/qwen/page_collect.rs").read_text()
+        self.assertIn(f'pub const OCR_OUTPUTS_FILE: &str = "{tool.PAGE_MODE_TABLE}";', page_collect)
 
     def test_a_unit_with_some_outputs_and_no_give_up_file_is_a_blocker(self):
         # Collect reads a unit's outputs only when all three are there.

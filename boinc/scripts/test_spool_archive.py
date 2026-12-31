@@ -205,6 +205,34 @@ class SpoolArchive(unittest.TestCase):
         self.assertFalse((self.target / "intent.json").exists())
         self.assertEqual(len(list(self.spool.iterdir())), 10)
 
+    def test_a_page_mode_campaign_moves_only_once_every_unit_is_accounted_for(self):
+        # `qwen page-collect` writes ocr_outputs.jsonl, not pages.parquet, with its record beside it.
+        root, _ = self.root("pages", [1, 2])
+        rows = self.base / "held" / "ocr_outputs.jsonl"
+        rows.parent.mkdir()
+        rows.write_text("{}\n")
+        self.roots["pages"] = (root, rows)
+        self.result(1)
+        self.result(2)
+        record = rows.with_name("qwen-coverage.json")
+
+        def cover(accounted):
+            self.cover(accounted=accounted)
+            written = json.loads(record.read_text())
+            written["tables"] = {rows.name: hashlib.sha256(rows.read_bytes()).hexdigest()}
+            record.write_text(json.dumps(written))
+
+        cover(lambda workunit: not workunit.endswith("2"))
+        code, report = self.archive("--apply", "--expect-files", "6")
+        self.assertEqual(code, 1)
+        self.assertIn(f"{root}: 3 of its 6 files are not covered by {record}", report["blockers"])
+        self.assertEqual(len(list(self.spool.iterdir())), 6)
+        cover(lambda workunit: True)
+        code, report = self.archive("--apply", "--expect-files", "6")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(list(self.spool.iterdir()), [])
+        self.assertEqual(len(list((self.target / "files").iterdir())), 6)
+
     def test_a_campaign_with_no_file_in_the_spool_still_needs_its_record(self):
         self.quiet_spool()
         root, table = self.root("later", [50])

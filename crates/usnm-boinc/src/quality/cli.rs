@@ -237,13 +237,12 @@ pub enum QualityCommands {
         surya_root: Option<PathBuf>,
         #[arg(long, requires = "surya_root")]
         surya_spool: Option<PathBuf>,
-        /// A local directory instead of the curated store.
-        #[arg(
-            long,
-            required_unless_present_any = ["curated_url", "warm_only"],
-            conflicts_with = "curated_url"
-        )]
+        /// A local directory for the tables. With a Qwen root, `qwen-coverage.json` is written
+        /// beside them: the record the spool archive step needs (#2407).
+        #[arg(long, required_unless_present_any = ["curated_url", "warm_only"])]
         out_dir: Option<PathBuf>,
+        /// Uploads the tables to the curated store. No coverage record is uploaded. Give
+        /// `--out-dir` as well for a local copy of the tables with the record.
         #[arg(long)]
         curated_url: Option<String>,
     },

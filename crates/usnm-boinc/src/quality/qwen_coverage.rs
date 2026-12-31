@@ -1,4 +1,4 @@
-//! Which `usnm_qwen` spool files a `quality collect` publication covers (#2407).
+//! Which `usnm_qwen` spool files a collector's publication covers (#2407).
 //!
 //! Nothing archives a Qwen results spool, because nothing showed that a collect had read a
 //! file of it. A table's write time is when its collect ended, and collect publishes while a
@@ -7,7 +7,8 @@
 //! A publishing run therefore lists the spool once, before it reads any result, and writes
 //! that listing beside its tables as `qwen-coverage.json`: every staged Qwen unit with a file
 //! in the spool, each file's size and modification time, and whether the published tables
-//! account for the unit.
+//! account for the unit. `quality collect` writes it with [`list`] and `qwen page-collect`,
+//! the collector of page-mode units, with [`list_page_mode`].
 //!
 //! The record holds what the run saw at `listed_at`, so a reader compares each spool file
 //! with it. A file that is not in the record, or whose size or time is not the record's,
@@ -22,7 +23,7 @@ use usnm_ocr_contract::qwen;
 
 use super::exclusions::Exclusions;
 
-/// The record's name beside `pages.parquet`.
+/// The record's name beside the tables it describes.
 pub const FILE: &str = "qwen-coverage.json";
 pub const SCHEMA: u32 = 1;
 /// What the assimilator leaves, after the workunit's name, for a unit BOINC gave up.
@@ -60,8 +61,9 @@ pub struct Unit {
     pub excluded: bool,
     /// The pages the unit reads: one, or a bundle's count.
     pub pages: usize,
-    /// How many of them have rows in this publication. Collect looks a page's Qwen readings up
-    /// when it builds the page's rows, and only then.
+    /// How many of them have rows in this publication. `quality collect` looks a page's Qwen
+    /// readings up when it builds the page's rows, and only then. `qwen page-collect` counts the
+    /// pages whose rows came from this unit.
     pub pages_joined: usize,
     /// Whether the publication accounts for the unit's files: a result with every page joined,
     /// a result the exclusion list drops, or a unit BOINC gave up.
@@ -91,7 +93,7 @@ pub struct Record {
     pub qwen_root: String,
     /// The spool directories the campaign reads. A unit's `spool` is an index into this.
     pub spools: Vec<String>,
-    /// SHA-256 of each Parquet table published with this record.
+    /// SHA-256 of each table published with this record.
     pub tables: BTreeMap<String, String>,
     pub counts: Counts,
     pub units: Vec<Unit>,
@@ -107,6 +109,8 @@ pub struct Listing {
     /// Each unit with the doc ids of its pages.
     units: Vec<(Unit, Vec<String>)>,
     joined: BTreeSet<String>,
+    /// Workunit and doc id of each page whose rows came from that unit alone.
+    unit_joined: BTreeSet<(String, String)>,
 }
 
 fn resolved(path: &Path) -> String {
@@ -145,6 +149,27 @@ pub fn list(
     xiaomi_spool: Option<&Path>,
     exclusions: &Exclusions,
 ) -> anyhow::Result<Listing> {
+    let spools: Vec<&Path> = std::iter::once(spool).chain(xiaomi_spool).collect();
+    list_units(root, &spools, exclusions, |job| {
+        super::collect::qwen_spool_for(job, spool, xiaomi_spool)
+    })
+}
+
+/// Lists the files of every page-mode unit staged under `root`, for `qwen page-collect`. It
+/// reads no other unit, so any other unit is counted as staged and its files are not listed.
+pub fn list_page_mode(root: &Path, spool: &Path) -> anyhow::Result<Listing> {
+    list_units(root, &[spool], &Exclusions::default(), |job| {
+        job.page_mode.is_some().then_some(spool)
+    })
+}
+
+/// Lists the units of `root` that `spool_for` gives a directory of `spools` for.
+fn list_units<'a>(
+    root: &Path,
+    spools: &[&'a Path],
+    exclusions: &Exclusions,
+    spool_for: impl Fn(&qwen::Job) -> Option<&'a Path>,
+) -> anyhow::Result<Listing> {
     let listed_at = chrono::Utc::now();
     let dir = crate::qwen::units(root);
     let mut unit_dirs: Vec<PathBuf> = match std::fs::read_dir(&dir) {
@@ -165,9 +190,13 @@ pub fn list(
             qwen::MAX_JOB_JSON,
         )?)
         .with_context(|| format!("{}", unit.display()))?;
-        let Some(at) = super::collect::qwen_spool_for(&job, spool, xiaomi_spool) else {
+        let Some(at) = spool_for(&job) else {
             continue;
         };
+        let spool = spools
+            .iter()
+            .position(|s| *s == at)
+            .context("a unit's spool is not one of the collector's")?;
         let wu = job.workunit();
         let mut files = Vec::new();
         for name in crate::qwen::outputs() {
@@ -194,7 +223,7 @@ pub fn list(
         units.push((
             Unit {
                 workunit: wu,
-                spool: usize::from(at != spool),
+                spool,
                 state,
                 excluded: exclusions.job(&job.id).is_some_and(|e| e.whole),
                 pages: docs.len(),
@@ -209,13 +238,11 @@ pub fn list(
     Ok(Listing {
         listed_at,
         qwen_root: resolved(root),
-        spools: std::iter::once(spool)
-            .chain(xiaomi_spool)
-            .map(resolved)
-            .collect(),
+        spools: spools.iter().map(|s| resolved(s)).collect(),
         staged,
         units,
         joined: BTreeSet::new(),
+        unit_joined: BTreeSet::new(),
     })
 }
 
@@ -223,6 +250,13 @@ impl Listing {
     /// The page `doc` has rows in the publication: its Qwen readings were looked up for them.
     pub fn joined(&mut self, doc: &str) {
         self.joined.insert(doc.to_owned());
+    }
+
+    /// The page `doc` has rows in the publication that came from `workunit`. It says nothing of
+    /// another unit that reads the same page.
+    pub fn joined_from(&mut self, workunit: &str, doc: &str) {
+        self.unit_joined
+            .insert((workunit.to_owned(), doc.to_owned()));
     }
 
     /// The record of a publication of `tables` (name to SHA-256).
@@ -233,7 +267,15 @@ impl Listing {
         };
         let mut units = Vec::with_capacity(self.units.len());
         for (mut unit, docs) in self.units {
-            unit.pages_joined = docs.iter().filter(|d| self.joined.contains(*d)).count();
+            unit.pages_joined = docs
+                .iter()
+                .filter(|d| {
+                    self.joined.contains(*d)
+                        || self
+                            .unit_joined
+                            .contains(&(unit.workunit.clone(), (*d).clone()))
+                })
+                .count();
             unit.accounted = match unit.state {
                 State::Result => unit.excluded || unit.pages_joined == unit.pages,
                 State::GaveUp => true,
@@ -267,7 +309,7 @@ impl Listing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quality::collect::{run, tests::cached_fixture, Options};
+    use crate::quality::collect::{publish, run, tests::cached_fixture, Options};
     use crate::quality::{ALTO_FILE, PAGE_FILE};
     use usnm_ocr_contract::boinc::sha256;
 
@@ -500,6 +542,58 @@ mod tests {
         );
         assert!(!listed.accounted);
         assert_eq!(record.counts.accounted, 0);
+    }
+
+    /// An uploading run writes the record only with `--out-dir`, beside a local copy of the very
+    /// tables it uploaded, and only once they are uploaded.
+    #[tokio::test]
+    async fn an_uploading_run_with_an_out_dir_writes_the_record_beside_the_same_tables() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (mut opts, quality_unit, quality) = cached_fixture(dir.path()).await;
+        let page = stage(&opts, &quality_unit, "page", &quality.doc_id);
+        result(&opts, &page);
+        let listing = || {
+            let mut l = list(&opts.qwen_root, &opts.qwen_spool, None, &Default::default()).unwrap();
+            l.joined(&quality.doc_id);
+            Some(l)
+        };
+        let tables = |text: &str| {
+            ["pages.parquet", "crops.parquet"]
+                .map(|name| (name.to_owned(), text.as_bytes().to_vec(), "x/y"))
+        };
+        let (first, second) = (listing(), listing());
+        let (third, fourth) = (listing(), listing());
+        let store = dir.path().join("curated");
+        std::fs::create_dir_all(&store).unwrap();
+        let uploaded = store.join("audit/quality/test");
+        opts.curated_url = Some(store.to_str().unwrap().to_owned());
+
+        let out = opts.out_dir.take().unwrap();
+        publish(&opts, &tables("one"), first).await.unwrap();
+        assert!(uploaded.join("pages.parquet").is_file());
+        assert!(!uploaded.join(FILE).exists() && !out.join(FILE).exists());
+
+        opts.out_dir = Some(out.clone());
+        publish(&opts, &tables("two"), second).await.unwrap();
+        assert!(!uploaded.join(FILE).exists());
+        let record = published(&opts);
+        assert!(unit(&record, &page).accounted);
+        for name in ["pages.parquet", "crops.parquet"] {
+            assert_eq!(std::fs::read(uploaded.join(name)).unwrap(), b"two");
+            assert_eq!(std::fs::read(out.join(name)).unwrap(), b"two");
+            assert_eq!(record.tables[name], sha256(b"two"));
+        }
+
+        // A failed upload changes nothing here: the earlier tables keep their own record, and a
+        // directory that had none gets none.
+        std::fs::remove_dir_all(&uploaded).unwrap();
+        std::fs::write(&uploaded, b"not a directory").unwrap();
+        assert!(publish(&opts, &tables("three"), third).await.is_err());
+        assert_eq!(std::fs::read(out.join("pages.parquet")).unwrap(), b"two");
+        assert_eq!(published(&opts), record);
+        opts.out_dir = Some(dir.path().join("fresh"));
+        assert!(publish(&opts, &tables("three"), fourth).await.is_err());
+        assert!(!dir.path().join("fresh").exists());
     }
 
     #[tokio::test]

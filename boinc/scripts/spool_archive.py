@@ -298,8 +298,9 @@ def parser():
     top.add_argument("--spool", type=Path, required=True, help="one batch directory under the project's results/")
     top.add_argument("--campaign", type=counted.campaign_arg, action="append", required=True,
                      metavar="ROOT=TABLE",
-                     help="a campaign's staging root and the table its collect publishes (pages.parquet, with "
-                          "qwen-coverage.json beside it). Once per campaign that reads this spool")
+                     help="a campaign's staging root and the table its collect publishes (pages.parquet, or "
+                          "ocr_outputs.jsonl from qwen page-collect, with qwen-coverage.json beside it). "
+                          "Once per campaign that reads this spool")
     top.add_argument("--archive-dir", type=Path, required=True,
                      help="where this batch's files go; its files/ directory is then the collect spool")
     top.add_argument("--expect-files", type=int, help="the file count of the dry run; required with --apply")
