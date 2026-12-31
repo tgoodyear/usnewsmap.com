@@ -1006,6 +1006,48 @@ class DurationTest(unittest.TestCase):
                     self.tick(at, maintenance=window)
                 self.assertEqual(self.rows(), rows)
 
+    def test_a_window_that_holds_the_controller_holds_it_during_a_rotation_too(self):
+        # A stopped timer in a rotation isn't counted as an outage, but its checks are still unknown.
+        rotation = {"reason": "#529 claim", "started_at": NOW, "until": NOW + 3600}
+        for window, cause in ((self.window("source:controller"), "source:controller"), (self.window("source:server"), None)):
+            with self.subTest(checks=window["checks"]):
+                self.state = {}
+                self.facts["tick"] = {"ok": True, "seconds": 1}
+                self.facts["errors"], self.facts["sources"] = [], {}
+                self.tick(0, rotation=rotation, maintenance=window)
+                self.down("controller")
+                self.facts["sources"]["controller"]["reason"] = F.NO_RECENT_TICK
+                for at in range(60, 600, 60):
+                    checks = self.tick(at, rotation=rotation, maintenance=window)
+                self.assertEqual(checks["controller_tick"].get("cause"), cause)
+                self.assertEqual(self.rows(), set())
+
+    def test_a_shortage_check_does_not_hold_the_failed_source_of_its_error(self):
+        # Without own clients that can prove their capacity, the clients source is down. Only its own name holds it.
+        self.facts["supply"].pop("gpu")
+        self.facts["supply_errors"] = {"gpu": F.NO_PROVEN_CLIENTS}
+        self.facts["errors"] = ["gpu_" + F.NO_PROVEN_CLIENTS]
+        for name, held in (("gpu_shortage", False), ("collection", False), ("source:clients", True)):
+            with self.subTest(name=name):
+                self.state = {}
+                for at in range(0, 300, 60):
+                    checks = self.tick(at, maintenance=self.window(name))
+                self.assertEqual(checks["collection"]["state"], "pending" if held else "firing")
+
+    def test_uncovered_counts_the_same_things_with_a_window_as_without_one(self):
+        # An error and the check it leaves unknown are one fault: a window for something else must not count both.
+        self.facts["supply"].pop("gpu")
+        self.facts["supply_errors"] = {"gpu": "shared_capacity_unproven"}
+        self.facts["errors"] = ["gpu_shared_capacity_unproven"]
+        counts = []
+        for window in (None, self.window("plan_discovery")):
+            self.state = {}
+            for at in range(0, 300, 60):
+                checks = self.tick(at, maintenance=window)
+            counts.append((checks["collection"]["state"], checks["collection"]["uncovered"]))
+        self.assertEqual(counts[0][0], "firing")
+        self.assertEqual(counts[1], counts[0])
+
     def test_a_missing_damaged_or_expired_maintenance_file_is_no_window(self):
         good = self.window("cpu_shortage", "plan_tick:0123abcd")
         self.assertEqual(F.maintenance_window(json.dumps(good), NOW), good)

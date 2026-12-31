@@ -420,8 +420,8 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
     # No own client configured, or none that can prove its capacity (#1698): the clients' cause.
     if set(facts.get("supply_errors", {}).values()) & {"no_own_clients_configured", NO_PROVEN_CLIENTS}:
         down.add("clients")
-    if excused:
-        down.discard("controller")
+    if excused and "source:controller" not in held_names:
+        down.discard("controller")  # a window that holds the controller still needs it as a cause
 
     def cause(code):
         # Admissions come from the server source's cohort record, not the backlog source.
@@ -592,16 +592,19 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
         """Whether the window holds an error, a check unknown for no other cause, or a reset."""
         if fault in by_code:
             return fault in held_names
-        # A cpu_ or gpu_ error is why that shortage check is unknown.
-        return (source_of(fault) in held_names
-                or fault[:4] in ("cpu_", "gpu_") and fault[:4] + "shortage" in held_names
-                or "collection" in held_names and source_of(fault) not in MAINTENANCE_SOURCES)
+        if source_of(fault) in MAINTENANCE_SOURCES:
+            return source_of(fault) in held_names
+        # Another cpu_ or gpu_ error is why that shortage check is unknown.
+        return (fault[:4] in ("cpu_", "gpu_") and fault[:4] + "shortage" in held_names
+                or "collection" in held_names)
 
-    reset, outstanding = not continuous, unknown
+    reset, outstanding, reported = not continuous, unknown, unknown
     if maintenance:
         reset = reset and "collection" not in held_names
-        outstanding = [e for e in errors if not held(e)] + [
-            c["code"] for c in checks if c["state"] == "unknown" and not c.get("excused")]
+        unheld = [e for e in errors if not held(e)]
+        unproven = [c["code"] for c in checks if c["state"] == "unknown" and not c.get("excused")]
+        # Both keep collection's time. Its row counts the errors first, as it does without a window.
+        outstanding, reported = unheld + unproven, unheld or unproven
     # Held: one failed source run (a single unknown evaluation) is not worth an email.
     # Its time is kept apart from the condition timers a reset clears, so resets that
     # recur (an evaluator running only every few minutes, configs changing) still fire.
@@ -649,7 +652,7 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
                    "state": ("firing" if outside is not None and outside >= COLLECTION_HOLD_S else "pending")
                    if unhealthy else "healthy", "duration_s": int(elapsed or 0),
                    "threshold_s": COLLECTION_HOLD_S, "reset": not continuous,
-                   "uncovered": (sum(not covered(item) for item in outstanding
+                   "uncovered": (sum(not covered(item) for item in reported
                                      if not (item in by_code and "collection" in held_names)) + reset)
                    if unhealthy else 0,
                    **({"maintenance_until": maintenance["until"]}
