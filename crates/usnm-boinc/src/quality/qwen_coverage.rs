@@ -601,6 +601,7 @@ mod tests {
     }
 
     /// A local curated store and the local copy may not be one directory, under any name.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_out_dir_in_the_uploads_own_directory_is_refused() {
         let dir = tempfile::tempdir_in(".").unwrap();
