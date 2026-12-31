@@ -5,6 +5,7 @@
 CREATE TABLE IF NOT EXISTS gold (
   task_id TEXT PRIMARY KEY,
   choice TEXT CHECK (choice IN ('a', 'b', 'neither', 'unsure', 'notext', 'badcrop')),  -- the correct answer; NULL when the reviewer couldn't tell (left out of the report)
+  seen TEXT NOT NULL,             -- what was judged: a JSON array of the readings, the clip keys and the box, as in the task's body at the time. A mark counts only while the body still says the same
   reviewer TEXT NOT NULL,         -- the name the reviewer typed
   at INTEGER NOT NULL             -- unix milliseconds
 );

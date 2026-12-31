@@ -898,12 +898,12 @@ async function admin(request, env, url) {
     if (!Number.isInteger(limit) || limit < 1 || limit > SAMPLE_MAX) throw new HttpError(400, `limit must be 1 to ${SAMPLE_MAX}`);
     const rows = await sampleGold(env, lang(url), url.searchParams.get("disputed") === "1", limit);
     // As on the word page, a blind word's `private` (which reading is which) is not sent: the reviewer judges the print.
-    return json({ words: rows.map((r) => ({ id: r.id, lang: r.lang, outcome: r.outcome, ...shownBody(r.body) })) });
+    return json({ words: rows.map((r) => ({ id: r.id, lang: r.lang, outcome: r.outcome, ...shownBody(r.body), seen: r.seen })) });
   }
   if (p === "/admin/gold" && request.method === "POST") {
-    const mark = cleanMark(await body(request));
-    if (!mark) throw new HttpError(400, `body wants {"task", "outcome": the one shown, "choice": the correct answer, or null if unclear, "reviewer": 1 to ${REVIEWER_MAX} characters}`);
-    if (!(await markGold(env, mark))) throw new HttpError(409, "this word is not settled with that outcome now");
+    const mark = cleanMark(await body(request, 20000));
+    if (!mark) throw new HttpError(400, `body wants {"task", "outcome" and "seen": as the sample gave them, "choice": the correct answer, or null if unclear, "reviewer": 1 to ${REVIEWER_MAX} characters}`);
+    if (!(await markGold(env, mark))) throw new HttpError(409, "this word has changed since the sample was loaded");
     return json({ ok: true });
   }
   if (p === "/admin/dump" && request.method === "GET") {

@@ -13,7 +13,7 @@
     <h1>Review settled words</h1>
     <span class="progress" id="progress"></span>
   </header>
-  <form id="signin">
+  <form id="signin" method="post">
     <label for="reviewer">Your name</label>
     <input id="reviewer" name="username" autocomplete="username" maxlength="40" required>
     <label for="token">Admin token</label>
@@ -22,6 +22,13 @@
   </form>
   <section id="report" hidden></section>
   <section id="work" hidden>
+    <details class="card-guidance" open>
+      <summary>The rules volunteers had</summary>
+      <p class="how" id="intro"></p>
+      <p class="how" id="rules">The box marks one word in a line. Pick a reading only if every one of its letters matches the print. Highlighted letters show where the two readings differ, but check the rest too. If neither matches, pick Neither matches, then type what the print says or copy in the closer reading and fix it. If you can't make out the letters, pick Can't tell. If the box holds no letters (a picture or a smudge), pick Not text. You only need to match letter shapes, not know the language. Add a note to tell us anything else.</p>
+      <ul class="how guidance" id="guidance" hidden></ul>
+      <p class="how" id="badcrop-help">Pick Bad crop if the box shows more than one line, cuts off the word, or marks the wrong thing.</p>
+    </details>
     <div class="card" id="card"></div>
     <div class="row" id="marks"></div>
     <div class="row">

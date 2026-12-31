@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { BOXES_MAX, cleanBoxes, consensus, iou, settleBoxes } from "./boxes.mjs";
 import { GOLD_TABLE_SQL, choiceOf, wilson } from "./gold.mjs";
+import { drawSource } from "./page-source.mjs";
 import { pieces, tighten } from "./public/tighten.js";
 import worker, { DISPLAY_REVISION, NOTES_TABLE_SQL, NOTE_MAX, SUGGEST_MAX, cleanNote, cleanSuggestion, settle, signSession, verifySession } from "./worker.mjs";
 
@@ -161,7 +162,7 @@ test("/admin/tasks with if_body replaces a body only while it is still the one t
 test("the dump has every table's rows", async () => {
   const data = { languages: [{ code: "chr", config: "{}" }], tasks: [{ id: "t1" }, { id: "t2" }], answers: [{ task_id: "t1", contributor: "c", choice: "a", at: 1 }],
     answers_excluded: [{ task_id: "t2", contributor: "d", choice: "b", at: 2 }], suggestions: [{ task_id: "t1", contributor: "c", text: "x", at: 3 }],
-    notes: [{ task_id: "t1", contributor: "c", text: "J not I", at: 4 }], box_answers: [{ task_id: "t2", contributor: "e", boxes: "[]", at: 5 }], gold: [{ task_id: "t1", choice: null, reviewer: "r", at: 6 }] };
+    notes: [{ task_id: "t1", contributor: "c", text: "J not I", at: 4 }], box_answers: [{ task_id: "t2", contributor: "e", boxes: "[]", at: 5 }], gold: [{ task_id: "t1", choice: null, seen: "[]", reviewer: "r", at: 6 }] };
   let batches = 0;
   const DB = {
     prepare: (sql) => ({ sql, run: async () => {} }),
@@ -651,8 +652,8 @@ test("the page sends a value the Worker stores, and a language with no letter na
 
 test("namesState looks at each reading on its own, so a leading combining mark in one cannot hide the other's names", () => {
   const app = readFileSync(new URL("./public/app.js", import.meta.url), "utf8");
-  const start = app.indexOf("const segmenter"), end = app.indexOf("function examples(");
-  const make = (cfg, on) => new Function(`const cfg = ${JSON.stringify(cfg)}, showNames = ${on};\n${app.slice(start, end)}\nconst namesOn = () => showNames && hasNames();\n${app.slice(app.indexOf("function namesState"), app.indexOf("// What the page reports with an answer about the bundled font"))}\nreturn namesState;`)();
+  const start = app.indexOf("const { letters"), end = app.indexOf("// Letter names are showing");
+  const make = (cfg, on) => new Function(`const cfg = ${JSON.stringify(cfg)}, showNames = ${on};\n${drawSource}${app.slice(start, end)}\nconst namesOn = () => showNames && hasNames();\n${app.slice(app.indexOf("function namesState"), app.indexOf("// What the page reports with an answer about the bundled font"))}\nreturn namesState;`)();
   const labels = { labels: { "Ꭰ": "a" } };
   assert.equal(make(labels, true)({ a: "Ꭰ", b: "\u0301x" }), "shown", "b starts with a combining mark");
   assert.equal(make(labels, true)({ a: "\u0301x", b: "Ꭰ" }), "shown");
@@ -1824,6 +1825,8 @@ test("the word box table is the same in the Worker, the schema and the migration
 
 const adminGet = (DB, path, token = "secret-admin") => worker.fetch(new Request("https://check.usnewsmap.com" + path, { headers: token ? { authorization: "Bearer " + token } : {} }), { ...env, DB }, {});
 
+// What a mark on goldSetup's words says it judged: the readings, no clips, no box.
+const SEEN = '["x","y",null,null,null]';
 // Two languages (one unlisted), and `words` as [id, outcome, answers, extra columns or body].
 async function goldSetup(words) {
   const { db, DB } = await sqliteD1();
@@ -1835,7 +1838,7 @@ async function goldSetup(words) {
     let k = 0;
     for (const [choice, count] of Object.entries(answers)) for (let i = 0; i < count; i++) db.prepare("INSERT INTO answers (task_id, contributor, choice, at) VALUES (?, ?, ?, 1)").run(id, "c" + k++, choice);
   }
-  const mark = (task, outcome, choice, reviewer = "R") => adminCall(DB, "/admin/gold", { task, outcome, choice, reviewer });
+  const mark = (task, outcome, choice, reviewer = "R", seen = SEEN) => adminCall(DB, "/admin/gold", { task, outcome, seen, choice, reviewer });
   const report = async () => Object.fromEntries((await (await adminGet(DB, "/admin/gold/report")).json()).languages.map((l) => [l.lang, l]));
   const sample = async (query) => (await (await adminGet(DB, "/admin/gold/sample?" + query)).json()).words;
   return { db, DB, mark, report, sample };
@@ -1846,7 +1849,7 @@ test("the review calls are refused without the admin token, and store nothing", 
   const session = await signSession(env.SESSION_KEY, "v1");
   for (const token of [null, "wrong", session]) {
     for (const path of ["/admin/gold/report", "/admin/gold/sample?lang=yi"]) assert.equal((await adminGet(DB, path, token)).status, 401, path);
-    const r = await worker.fetch(new Request("https://check.usnewsmap.com/admin/gold", { method: "POST", headers: token ? { authorization: "Bearer " + token } : {}, body: JSON.stringify({ task: "yi/s/1", outcome: "a", choice: "a", reviewer: "R" }) }), { ...env, DB }, {});
+    const r = await worker.fetch(new Request("https://check.usnewsmap.com/admin/gold", { method: "POST", headers: token ? { authorization: "Bearer " + token } : {}, body: JSON.stringify({ task: "yi/s/1", outcome: "a", seen: SEEN, choice: "a", reviewer: "R" }) }), { ...env, DB }, {});
     assert.equal(r.status, 401);
   }
   assert.equal(db.prepare("SELECT COUNT(*) AS k FROM gold").get().k, 0);
@@ -1900,8 +1903,8 @@ test("right, wrong and unclear are stored, a second mark replaces the first, and
 test("a mark needs a word still settled with the outcome shown, a known answer and a reviewer", async () => {
   const { db, DB, mark } = await goldSetup([["yi/s/1", "a", { a: 3 }], ["yi/s/2", null, { a: 1 }], ["yi/s/3", "unsure", { unsure: 3 }], ["yi/s/4", "a", { a: 3 }, { held: 1 }], ["yi/s/5", "a", { a: 3 }, { body: { kind: "cover" } }]]);
   for (const [task, outcome] of [["yi/s/1", "b"], ["yi/s/2", "a"], ["yi/s/none", "a"], ["yi/s/4", "a"], ["yi/s/5", "a"]]) assert.equal((await mark(task, outcome, "a")).status, 409, task);
-  for (const b of [{ choice: "bad_crop" }, { choice: "x" }, { choice: undefined }, { choice: "unsure" }, { reviewer: " " }, { reviewer: "x".repeat(41) }, { reviewer: "a\nb" }, { reviewer: 1 }, { task: 1 }, { outcome: undefined }]) {
-    assert.equal((await adminCall(DB, "/admin/gold", { task: "yi/s/1", outcome: "a", choice: "a", reviewer: "R", ...b })).status, 400, JSON.stringify(b));
+  for (const b of [{ choice: "bad_crop" }, { choice: "x" }, { choice: undefined }, { choice: "unsure" }, { reviewer: " " }, { reviewer: "x".repeat(41) }, { reviewer: "a\nb" }, { reviewer: 1 }, { task: 1 }, { outcome: undefined }, { seen: undefined }, { seen: ["x", "y"] }]) {
+    assert.equal((await adminCall(DB, "/admin/gold", { task: "yi/s/1", outcome: "a", seen: SEEN, choice: "a", reviewer: "R", ...b })).status, 400, JSON.stringify(b));
   }
   assert.equal((await adminCall(DB, "/admin/gold", null)).status, 400);
   assert.equal(db.prepare("SELECT COUNT(*) AS k FROM gold").get().k, 0);
@@ -1922,7 +1925,7 @@ test("the report compares marks with outcomes per language, and splits disputed 
     by_outcome: { a: { reviewed: 2, right: 1 }, b: { reviewed: 1, right: 1 } }, by_votes: { "3 of 3": { reviewed: 1, right: 1 }, "2 of 3": { reviewed: 2, right: 1 } },
   });
   assert.deepEqual(r.yi.disputed, {
-    words: 4, answers: { a: 10, b: 14, neither: 3, unsure: 1, notext: 0, badcrop: 0 }, reviewed: 3, unclear: 1,
+    words: 4, answers: { a: 7, b: 10, neither: 3, unsure: 1, notext: 0, badcrop: 0 }, reviewed: 3, unclear: 1,
     correct: { a: 2, b: 0, neither: 1, unsure: 0, notext: 0, badcrop: 0 }, leading: { right: 1, wrong: 1, tied: 1 },
   });
   assert.equal(r["en-xx"].unlisted, true);
@@ -1933,6 +1936,50 @@ test("the report compares marks with outcomes per language, and splits disputed 
   assert.deepEqual(wilson(50, 50), [0.929, 1]);
   assert.equal(wilson(0, 0), null);
   assert.equal(choiceOf("bad_crop"), "badcrop");
+});
+
+test("a mark stops counting, and the word is offered again, when its crop, box or readings change", async () => {
+  const body = { line: "yi/s/l1.png", word: "yi/s/w1.png", box: [0.1, 0, 0.25, 1], label: "p. 1" };
+  const { db, DB, mark, report, sample } = await goldSetup([["yi/s/1", "a", { a: 3 }, { body }], ["yi/s/d", "disputed", { a: 4, b: 3 }, { body }]]);
+  const seen = (await sample("lang=yi"))[0].seen;
+  assert.deepEqual(JSON.parse(seen), ["x", "y", "yi/s/l1.png", "yi/s/w1.png", [0.1, 0, 0.25, 1]]);
+  const load = (id, change) => adminCall(DB, "/admin/tasks", null, JSON.stringify({ id, lang: "yi", set: "s", page: "p", a: "x", b: "y", ...body, ...change }));
+  for (const change of [{ line: "yi/s/l2.png" }, { word: "yi/s/w2.png" }, { box: [0.1, 0, 0.3, 1] }, { a: "z" }, { b: "z" }]) {
+    assert.equal((await mark("yi/s/1", "a", "a", "R", seen)).status, 200);
+    assert.deepEqual([(await sample("lang=yi")).length, (await report()).yi.settled.reviewed], [0, 1]);
+    assert.equal((await load("yi/s/1", change)).status, 200);
+    assert.equal((await report()).yi.settled.reviewed, 0, JSON.stringify(change));
+    const again = await sample("lang=yi");
+    assert.equal(again.length, 1);
+    assert.equal((await mark("yi/s/1", "a", "a", "R", seen)).status, 409, "a page that still shows the old word");
+    assert.equal((await mark("yi/s/1", "a", "b", "R", again[0].seen)).status, 200);
+    assert.equal((await report()).yi.settled.wrong, 1);
+    await load("yi/s/1", {});
+  }
+  // a change the reviewer's judgment doesn't rest on keeps the mark
+  await mark("yi/s/1", "a", "a", "R", seen);
+  await load("yi/s/1", { label: "p. 2", private: { a_is: "loc" } });
+  assert.equal((await report()).yi.settled.right, 1);
+  // an unclear mark on an old crop no longer keeps a disputed word out of the split
+  await mark("yi/s/d", "disputed", null, "R", seen);
+  assert.deepEqual([(await report()).yi.disputed.unclear, (await report()).yi.disputed.answers.a], [1, 0]);
+  await load("yi/s/d", { line: "yi/s/l2.png" });
+  assert.deepEqual([(await report()).yi.disputed.unclear, (await report()).yi.disputed.answers.a], [0, 4]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS k FROM gold").get().k, 2, "the old marks are kept until a new one replaces them");
+});
+
+test("a mark of can't tell counts only while the word is settled that way, and the word is offered again after", async () => {
+  const { db, mark, report, sample } = await goldSetup([["yi/s/1", "unsure", { unsure: 3 }]]);
+  assert.equal((await mark("yi/s/1", "unsure", "unsure")).status, 200);
+  const figures = async () => { const { settled: s, disputed: d } = (await report()).yi; return [s.reviewed, s.right, s.wrong, s.unclear, d.reviewed, d.correct.unsure, d.leading.wrong]; };
+  assert.deepEqual(await figures(), [1, 1, 0, 0, 0, 0, 0]);
+  for (const outcome of ["a", "disputed"]) {
+    db.prepare("UPDATE tasks SET outcome = ?").run(outcome);
+    assert.deepEqual(await figures(), [0, 0, 0, 0, 0, 0, 0], outcome);
+    assert.equal((await sample("lang=yi" + (outcome === "disputed" ? "&disputed=1" : ""))).length, 1, outcome);
+  }
+  db.prepare("UPDATE tasks SET outcome = 'unsure'").run();
+  assert.deepEqual(await figures(), [1, 1, 0, 0, 0, 0, 0]);
 });
 
 test("marks change nothing public, and unlisted languages stay unlisted", async () => {

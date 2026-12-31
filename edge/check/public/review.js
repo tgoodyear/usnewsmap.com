@@ -1,9 +1,12 @@
 // The review page (README.md, "Reviewing settled words"): the maintainer checks a random sample of settled words against the print.
 // The page itself holds no data: every word and figure comes from /admin/gold*, which needs the admin token. The token stays in
 // this page's memory, so a reload asks for it again.
+import { examples, fontReady, lookalikeLabels, markLabels, scriptText } from "./letters.js";
+
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const NAMES = { a: "Reading 1", b: "Reading 2", neither: "Neither matches", unsure: "Can't tell", notext: "Not text", badcrop: "Bad crop", bad_crop: "Bad crop" };
+const RULES = $("rules").textContent; // for a language with no rules of its own, as on the word page
 let token = "", reviewer = "", words = [], at = 0, cfg = {}, busy = false;
 
 function status(msg, err = false) { const s = $("status"); s.textContent = msg; s.classList.toggle("err", err); }
@@ -86,20 +89,21 @@ async function open(l, disputed) {
     fetch("/api/languages/" + encodeURIComponent(l.lang)).then((r) => { if (!r.ok) throw new Error("The language didn't load."); return r.json(); }),
   ]);
   if (!got.length) { status(`No ${disputed ? "disputed" : "settled"} words left to review.`); return; }
+  // As on the word page, a reading is judged only in the font the site serves for its letters.
+  if (!(await fontReady({ a: got.map((t) => t.a + t.b).join(""), b: "" }))) throw new Error("The font for these words didn't load, so the readings can't be told apart here. Reload the page.");
   words = got; at = 0; cfg = conf;
+  help();
   $("report").hidden = true; $("work").hidden = false;
   render();
 }
 
-// A letter is a base character with its marks, as a_diff and b_diff count them (app.js, letters()).
-const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-function script(t, side) {
-  const s = el("span", "script"); s.lang = t.lang;
-  if (cfg.dir) s.dir = cfg.dir;
-  if (cfg.unit === "lines") s.classList.add("spaces");
-  const marked = new Set(t[side + "_diff"]);
-  Array.from(segmenter.segment(t[side]), (x) => x.segment).forEach((ch, i) => s.append(marked.has(i) ? el("mark", "", ch) : ch));
-  return s;
+// The rules the volunteers had: the language's own, or the word page's.
+function help() {
+  $("intro").textContent = cfg.intro || "";
+  $("rules").textContent = cfg.rules || RULES;
+  const notes = Array.isArray(cfg.guidance) ? cfg.guidance : [];
+  $("guidance").replaceChildren(...notes.map((g) => el("li", "", g)));
+  $("guidance").hidden = !notes.length;
 }
 
 function picture(key, alt) { const i = new Image(); i.src = "/clips/" + key; i.alt = alt; return i; }
@@ -117,10 +121,8 @@ function render() {
   const readings = el("div", "options");
   for (const side of ["a", "b"]) {
     const r = el("div", "reading");
-    r.append(el("div", "key", NAMES[side]), script(t, side));
-    // Letters the page draws almost alike are told apart by name, as on the word page.
-    const alike = [...new Set((t.lookalikes || []).map((p) => p[side + "_label"]).filter(Boolean))];
-    if (alike.length) r.appendChild(el("div", "key", alike.join(", ")));
+    r.append(el("div", "key", NAMES[side]), scriptText(cfg, t.lang, t[side], t[side + "_diff"]),
+      examples(cfg, t.lang, t[side], t[side + "_diff"] || [], lookalikeLabels(cfg, t, side), markLabels(cfg, t, side)));
     readings.appendChild(r);
   }
   const p = el("p", "outcome", "Settled as: ");
@@ -153,15 +155,14 @@ function buttons(choosing) {
 async function save(choice) {
   const t = words[at];
   try {
-    await call("/admin/gold", { task: t.id, outcome: t.outcome, choice, reviewer });
+    await call("/admin/gold", { task: t.id, outcome: t.outcome, seen: t.seen, choice, reviewer });
     t.marked = choice;
   } catch (e) {
     if (e.status !== 409) throw e;
     status("The last word changed since you opened it, so it was skipped.");
   }
-  if (++at < words.length) { render(); return; }
-  at = 0;
-  await showReport();
+  // The last word stays the current one until the report has loaded: if that fails, its buttons still mark it and no other.
+  if (at + 1 < words.length) { at++; render(); } else await showReport();
 }
 
 $("back").addEventListener("click", () => { if (at > 0 && !busy) { at--; render(); $("back").disabled = at === 0; } });

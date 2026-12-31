@@ -5,6 +5,7 @@
 export const GOLD_TABLE_SQL = `CREATE TABLE IF NOT EXISTS gold (
   task_id TEXT PRIMARY KEY,
   choice TEXT CHECK (choice IN ('a', 'b', 'neither', 'unsure', 'notext', 'badcrop')),
+  seen TEXT NOT NULL,
   reviewer TEXT NOT NULL,
   at INTEGER NOT NULL
 )`;
@@ -19,28 +20,36 @@ export const choiceOf = (outcome) => (outcome === "bad_crop" ? "badcrop" : outco
 const REVIEWABLE = `t.settled = 1 AND (t.held = 0 OR t.outcome = 'bad_crop')
   AND COALESCE(json_extract(t.body, '$.kind'), '') NOT IN ('gutter', 'cover', 'boxes')`;
 
+// What a mark judges, as text: the pictures, the box and the two readings. A task's body can be replaced after its review
+// (/admin/tasks), and a mark made on another crop or other readings says nothing about the new ones.
+const SEEN = `json_array(${["a", "b", "line", "word", "box"].map((k) => `json_extract(t.body, '$.${k}')`).join(", ")})`;
+// The marks `g` that count for a row `t`: made on what the word shows now, and not "can't tell was right" on a word that has since
+// got another outcome, which leaves no correct answer to compare. A word whose mark doesn't count is offered again.
+const CURRENT = `g.seen = ${SEEN} AND NOT (COALESCE(g.choice, '') = 'unsure' AND t.outcome <> 'unsure')`;
+
 // ?1 language, ?2 1 for disputed words and 0 for words that settled on an answer, ?3 how many.
-export const SAMPLE_SQL = `SELECT t.id, t.lang, t.outcome, t.body FROM tasks t
+export const SAMPLE_SQL = `SELECT t.id, t.lang, t.outcome, t.body, ${SEEN} AS seen FROM tasks t
   WHERE t.lang = ?1 AND ${REVIEWABLE} AND (t.outcome = 'disputed') = ?2
-    AND NOT EXISTS (SELECT 1 FROM gold g WHERE g.task_id = t.id)
+    AND NOT EXISTS (SELECT 1 FROM gold g WHERE g.task_id = t.id AND ${CURRENT})
   ORDER BY random() LIMIT ?3`;
 
-// One mark per word; a second one replaces the first. It is stored only while the word still has the outcome the reviewer saw (?5).
-export const MARK_GOLD_SQL = `INSERT INTO gold (task_id, choice, reviewer, at)
-SELECT t.id, ?2, ?3, ?4 FROM tasks t WHERE t.id = ?1 AND t.outcome = ?5 AND ${REVIEWABLE}
-ON CONFLICT (task_id) DO UPDATE SET choice = excluded.choice, reviewer = excluded.reviewer, at = excluded.at`;
+// One mark per word; a second one replaces the first. It is stored only while the word still has the
+// outcome (?5) and shows the pictures and readings (?6) the reviewer saw.
+export const MARK_GOLD_SQL = `INSERT INTO gold (task_id, choice, seen, reviewer, at)
+SELECT t.id, ?2, ?6, ?3, ?4 FROM tasks t WHERE t.id = ?1 AND t.outcome = ?5 AND ${SEEN} = ?6 AND ${REVIEWABLE}
+ON CONFLICT (task_id) DO UPDATE SET choice = excluded.choice, seen = excluded.seen, reviewer = excluded.reviewer, at = excluded.at`;
 
-// A mark as the review page sends it: {task, outcome, choice, reviewer}. `outcome` is the one shown, `choice` the correct answer, or
+// A mark as the review page sends it: {task, outcome, seen, choice, reviewer}. `outcome` and `seen` are the ones the sample gave, `choice` the correct answer, or
 // null when the reviewer can't tell. Null when refused. "unsure" is a correct answer only for a word that settled as unsure: on any
 // other word a reviewer who can't tell sends null, which is left out of the report.
 export function cleanMark(b) {
-  if (!b || typeof b.task !== "string" || !b.task || b.task.length > 300 || typeof b.outcome !== "string") return null;
+  if (!b || typeof b.task !== "string" || !b.task || b.task.length > 300 || typeof b.outcome !== "string" || typeof b.seen !== "string") return null;
   if (b.choice !== null && !KEYS.includes(b.choice)) return null;
   if (b.choice === "unsure" && b.outcome !== "unsure") return null;
   if (typeof b.reviewer !== "string" || /\p{Cc}/u.test(b.reviewer)) return null;
   const reviewer = b.reviewer.normalize("NFC").trim();
   if (!reviewer || Array.from(reviewer).length > REVIEWER_MAX) return null;
-  return { task: b.task, outcome: b.outcome, choice: b.choice, reviewer };
+  return { task: b.task, outcome: b.outcome, seen: b.seen, choice: b.choice, reviewer };
 }
 
 export async function sampleGold(env, lang, disputed, limit) {
@@ -48,10 +57,10 @@ export async function sampleGold(env, lang, disputed, limit) {
   return (await env.DB.prepare(SAMPLE_SQL).bind(lang, disputed ? 1 : 0, limit).all()).results;
 }
 
-// True when stored; false when the word is no longer settled with the outcome the reviewer saw.
+// True when stored; false when the word is no longer settled with the outcome, or no longer shows the pictures and readings, the reviewer saw.
 export async function markGold(env, m, at = Date.now()) {
   await env.DB.prepare(GOLD_TABLE_SQL).run();
-  const r = await env.DB.prepare(MARK_GOLD_SQL).bind(m.task, m.choice, m.reviewer, at, m.outcome).run();
+  const r = await env.DB.prepare(MARK_GOLD_SQL).bind(m.task, m.choice, m.reviewer, at, m.outcome, m.seen).run();
   return !!r.meta?.changes;
 }
 
@@ -66,14 +75,15 @@ export function wilson(k, n) {
 
 const TOTALS_SQL = `SELECT t.lang, t.outcome = 'disputed' AS disputed, COUNT(*) AS words FROM tasks t WHERE ${REVIEWABLE} GROUP BY 1, 2`;
 const SPLIT_SQL = `SELECT t.lang, a.choice, COUNT(*) AS k FROM tasks t JOIN answers a ON a.task_id = t.id
-  WHERE t.outcome = 'disputed' AND ${REVIEWABLE} GROUP BY 1, 2`;
+  WHERE t.outcome = 'disputed' AND ${REVIEWABLE}
+    AND NOT EXISTS (SELECT 1 FROM gold g WHERE g.task_id = t.id AND g.choice IS NULL AND ${CURRENT}) GROUP BY 1, 2`;
 const REVIEWED_SQL = `SELECT t.lang, t.outcome, g.choice,
     ${KEYS.map((k) => `COALESCE(SUM(a.choice = '${k}'), 0) AS n_${k}`).join(", ")}
-  FROM gold g JOIN tasks t ON t.id = g.task_id LEFT JOIN answers a ON a.task_id = t.id WHERE ${REVIEWABLE} GROUP BY t.id`;
+  FROM gold g JOIN tasks t ON t.id = g.task_id LEFT JOIN answers a ON a.task_id = t.id WHERE ${REVIEWABLE} AND ${CURRENT} GROUP BY t.id`;
 
 // Per language with settled words. Each word's outcome is compared as it is now, so the report follows a word whose outcome changed
 // after its review. `settled` covers words that settled on an answer: `by_votes` groups them by how many of the answers agreed ("2 of
-// 3"). `disputed` covers the words that closed without agreement: `answers` is how volunteers split over all of them, `correct` what
+// 3"). `disputed` covers the words that closed without agreement: `answers` is how volunteers split over all of them but those marked unclear, `correct` what
 // the reviewer says of those reviewed, and `leading` whether the answer most people gave was the correct one. Words marked unclear
 // are counted in `unclear` only, never in `reviewed`.
 export async function goldReport(env) {
