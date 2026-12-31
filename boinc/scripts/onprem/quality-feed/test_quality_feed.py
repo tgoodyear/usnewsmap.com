@@ -1226,6 +1226,26 @@ class FollowChunkTest(unittest.TestCase):
         self.assertEqual(texts.loc("xx_test", 1, {"a", "c", "z"}), ({"a": "new"}, True))
         self.assertEqual(texts.loc("xx_other", 1, {"a"}), ({}, False))
 
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required for the follower")
+    def test_every_text_read_asks_parquet_for_the_listed_pages_only(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        curated = self.root / "curated"
+        table = pa.table({c: ["a", "b"] for c in ("doc_id", "ocr_engine", "ocr_source", "text", "node",
+                                                  "ocred_at", "source_part")})
+        for path in ("pages/xx_test/v01/20260101T000000Z/p.parquet", "american-stories/pages/sn1/1900-1.parquet",
+                     "ocr-local/pages/sn1/20260101T000000Z.parquet"):
+            (curated / path).parent.mkdir(parents=True)
+            pq.write_table(table, curated / path)
+        texts = feed.Texts(str(curated))
+        for name, read in (("loc", lambda: texts.loc("xx_test", 1, {"a"})[0]),
+                           ("american_stories", lambda: texts.american_stories("sn1", {1900}, {"a"})),
+                           ("ours", lambda: texts.ours("sn1", {"a"}))):
+            with self.subTest(name), mock.patch.object(pq, "read_table", wraps=pq.read_table) as spy:
+                self.assertEqual(list(read()), ["a"])
+                self.assertEqual([c.kwargs["filters"] for c in spy.call_args_list], [[("doc_id", "in", ["a"])]])
+
     @unittest.skipUnless(importlib.util.find_spec("pyarrow") and importlib.util.find_spec("PIL"),
                          "PyArrow and Pillow required for the follower")
     def test_a_part_chunk_waits_for_more_pages_until_overdue(self):
