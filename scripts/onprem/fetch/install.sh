@@ -39,6 +39,8 @@ plain_path() { [[ $1 =~ ^(/[A-Za-z0-9._-]+)+$ ]] && [[ ! $1 =~ /\.\.?(/|$) ]]; }
 [ "${#ROOTS[@]}" -eq 1 ] || die "give --dest-root once: a finished download is hard-linked to its name, which can't cross the service's separate writable mounts"
 for root in "${ROOTS[@]}"; do
   plain_path "$root" || die "destination root must be an absolute path of letters, digits, '.', '_' and '-': $root"
+  # The unit's ProtectHome=yes hides these from the service, whatever its writable paths say.
+  [[ ! $root =~ ^/(home|root|run/user)(/|$) ]] || die "destination root is under /home, /root or /run/user, which the service can't see: $root"
   [ -d "$root" ] && [ ! -L "$root" ] || die "destination root is not a directory: $root"
 done
 plain_path "$PART" || die "--part-dir must be an absolute path of letters, digits, '.', '_' and '-'"
