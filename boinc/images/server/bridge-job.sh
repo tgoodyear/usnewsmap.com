@@ -147,6 +147,10 @@
 #                               to send it to one calibrated host; it goes in batch 1621.
 #                               A Penn State page (#1592) needs LINE_APP_VERSION too: a version
 #                               whose worker takes that site's scans.
+#                               RETRY_BATCH=1 with JOB_IDS (up to 100 retries, #1869) and
+#                               COSMOS_ENDPOINT and CURATED_URL submits them all in one process,
+#                               under one lease and one reading of the ledger, up to the first
+#                               failure. It takes no units, version, target host or GIVE_UP_REFUSED.
 #                               A controller-side retry's child (#1938) takes RETRY_TARGET_HOST=<id>,
 #                               one of the hosts its journal names; usnm-boinc checks it against
 #                               $SHARE_DIR/gold/trust.json for the child's image.
@@ -351,12 +355,37 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_IDS:-}" ]; then
   [ -z "${JOB_ID:-}" ] || fail "set JOB_ID or JOB_IDS, not both"
   [[ $JOB_IDS =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,99}$ ]] || fail "JOB_IDS is 1 to 100 comma-separated job ids"
   IFS=, read -r -a batch_ids <<< "$JOB_IDS"
+  # RETRY_BATCH=1, which only an operator sets: every job is a retry (#1869), and one process
+  # submits them all. It takes the ledger's lease and reads the ledger once, where a process a job
+  # did both each time, 12 s a job (30 Dec 2026). It stops at the first failure and names it, as
+  # the loop below does.
+  if [ -n "${RETRY_BATCH:-}" ]; then
+    [ "$RETRY_BATCH" = 1 ] || fail "RETRY_BATCH is 1 or unset"
+    [ -n "${COSMOS_ENDPOINT:-}" ] && [ -n "${CURATED_URL:-}" ] || fail "RETRY_BATCH needs COSMOS_ENDPOINT and CURATED_URL"
+    [ -z "${JOB_UNITS:-}${NATIVE_UNITS:-}${LINE_APP_VERSION:-}${LINE_TARGET_HOST:-}${BUNDLE_APP_VERSION:-}${GIVE_UP_REFUSED:-}${RETRY_TARGET_HOST:-}${NATIVE_TARGET_HOST:-}" ] ||
+      fail "RETRY_BATCH takes JOB_IDS alone, with no units, version, target host or GIVE_UP_REFUSED"
+    validate_handoff_location
+    : "${HANDOFF_DIR:?}"
+    umask 0002
+    pull_args=()
+    for id in "${batch_ids[@]}"; do pull_args+=(--job "$id"); done
+    states=$(usnm-boinc handoff pull --from-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --list --parallel "$PULL_PARALLEL" \
+      "${pull_args[@]}" ${scan_args[@]+"${scan_args[@]}"}) || fail "the pull failed; none of the jobs was submitted"
+    [ "$(grep -c . <<< "$states")" -eq "${#batch_ids[@]}" ] || fail "the pull did not report every job; none was submitted"
+    submit_args=()
+    while read -r id state; do
+      if [ "$state" = reserved ]; then submit_args+=(--job "$id"); else log "job $id is already $state on the server; nothing submitted"; fi
+    done <<< "$states"
+    [ "${#submit_args[@]}" -gt 0 ] || exit 0
+    exec usnm-boinc submit --retry-batch --root "$HANDOFF_DIR" --project "$PROJ" --cosmos "$COSMOS_ENDPOINT" --curated-url "$CURATED_URL" "${submit_args[@]}"
+  fi
   for id in "${batch_ids[@]}"; do
     log "submit-remote $id"
     JOB_ID=$id JOB_IDS="" "${BASH_SOURCE[0]}" || fail "submit-remote stopped at $id; the jobs after it were not submitted"
   done
   exit 0
 fi
+case $step in submit | submit-remote) [ -z "${RETRY_BATCH:-}" ] || fail "RETRY_BATCH needs submit-remote with JOB_IDS" ;; esac
 # Native OCR units (#1780): each job of NATIVE_UNITS goes to its one host, through the
 # single-job path, so the trust check and every other check are the same as for one job.
 if [ "$step" = submit-remote ] && [ -n "${NATIVE_UNITS:-}" ]; then

@@ -82,6 +82,70 @@ pub async fn submit_with_download(
 pub struct RetryNative<'a> {
     pub state: &'a usnm_state::state::State,
     pub curated: &'a dyn usnm_store::ObjectStore,
+    held: Option<&'a HeldBatch<'a>>,
+}
+
+impl<'a> RetryNative<'a> {
+    pub fn new(
+        state: &'a usnm_state::state::State,
+        curated: &'a dyn usnm_store::ObjectStore,
+    ) -> Self {
+        Self {
+            state,
+            curated,
+            held: None,
+        }
+    }
+}
+
+/// What the retries of one [`submit_retries`] share: its lease and ledger. It exists only while
+/// that call also holds the state directory's lock. Each job's worker is still checked for that
+/// job, as a version can lose its registration while the batch runs.
+struct HeldBatch<'a> {
+    retries: &'a usnm_ocr_local::boinc::HeldRetries,
+}
+
+/// Runs `one` for each id in order, up to the first failure, which names its id.
+async fn in_order(
+    ids: &[String],
+    mut one: impl AsyncFnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for id in ids {
+        one(id).await.with_context(|| {
+            format!("submit stopped at {id}; the jobs after it were not submitted")
+        })?;
+    }
+    Ok(())
+}
+
+/// Submits deliberate retries that go to no target host, in order, up to the first failure. They
+/// share one lease and one reading of the ledger, which take most of the time of a retry
+/// submitted alone. The state directory is locked before the lease is taken, as for one retry.
+pub async fn submit_retries(
+    root: &Path,
+    project: &Path,
+    ids: &[String],
+    download: Option<&Download>,
+    native: &RetryNative<'_>,
+) -> anyhow::Result<()> {
+    let _lock = Lock::take_for_submit(root).await?;
+    usnm_ocr_local::boinc::with_held_retries(native.state, native.curated, async |retries| {
+        let batch = HeldBatch { retries };
+        let native = RetryNative {
+            state: native.state,
+            curated: native.curated,
+            held: Some(&batch),
+        };
+        in_order(ids, async |id| {
+            ensure!(
+                load(root, id)?.retry.is_some(),
+                "a batch takes retries only, and this is a first attempt"
+            );
+            submit_placed(root, project, id, download, Some(&native), None, None).await
+        })
+        .await
+    })
+    .await
 }
 
 pub async fn submit_checked(
@@ -446,7 +510,12 @@ async fn submit_unit(
     target_host: Option<u64>,
     build: Build<'_>,
 ) -> anyhow::Result<()> {
-    let _lock = Lock::take_for_submit(root).await?;
+    let batch = native.and_then(|native| native.held);
+    // A batch already holds the lock.
+    let _lock = match batch {
+        Some(_) => None,
+        None => Some(Lock::take_for_submit(root).await?),
+    };
     let project = project.canonicalize()?;
     let mut record = load(root, id)?;
     ensure!(
@@ -724,6 +793,12 @@ async fn submit_unit(
     };
     if is_retry {
         let native = native.context("retry submission requires native stores")?;
+        if let Some(batch) = batch {
+            return batch
+                .retries
+                .submit(&expected, |lease| submission(Some(lease)))
+                .await;
+        }
         usnm_ocr_local::boinc::with_retry_reservation(
             native.state,
             native.curated,
@@ -1196,10 +1271,7 @@ mod native_tests {
             usnm_state::docs::MemoryDocs::default(),
         ));
         let curated = usnm_store::open(s.root.join("curated").to_str().unwrap()).unwrap();
-        let stores = RetryNative {
-            state: &state,
-            curated: curated.as_ref(),
-        };
+        let stores = RetryNative::new(&state, curated.as_ref());
         // An untrusted host gets nothing, retry or not: the trust check is the same one.
         let trust = trust(&s.root, &[13]);
         let error = submit_native_retry(
@@ -1304,6 +1376,33 @@ mod native_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_batch_runs_in_order_and_stops_at_the_first_failure() {
+        let ids = ["a", "b", "c"].map(String::from);
+        let mut seen = Vec::new();
+        super::in_order(&ids, async |id| {
+            seen.push(id.to_owned());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen, ids);
+        seen.clear();
+        let error = super::in_order(&ids, async |id| {
+            seen.push(id.to_owned());
+            anyhow::ensure!(id != "b", "refused");
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(seen, ids[..2]);
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("stopped at b;") && error.ends_with("refused"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn user_pages_get_a_shorter_deadline_and_a_higher_priority() {
