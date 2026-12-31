@@ -736,6 +736,7 @@ class BuildInputs(unittest.TestCase):
             ("boinc/scripts/check-ocr-image.sh", "boinc_worker"),
             ("boinc/scripts/check_ocr_image.py", "boinc_worker"),
             ("boinc/scripts/patch-wrapper-suspend.py", "boinc_worker"),
+            ("boinc/scripts/patch-wrapper-start-retry.py", "boinc_worker"),
             ("boinc/apps/job.toml", "boinc_worker"),
             ("boinc/apps/qwen/Containerfile", "boinc_qwen"),
             ("boinc/scripts/qwen_disk.py", "boinc_qwen"),

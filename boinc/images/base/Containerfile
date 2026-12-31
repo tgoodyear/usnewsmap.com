@@ -52,14 +52,16 @@ RUN git init /usr/local/boinc \
 # one needs this image's glibc (2.36) or newer and exits at once on Ubuntu 22.04 or Debian 11 (#2675).
 # It's patched so that a task can ask to run again later without the client aborting it (#2732), and
 # so that it starts where Podman can't limit CPU use (#2748) or has no build --retry (#2675), and
-# stops the work on a suspend where Podman can't pause a container (#2796).
+# stops the work on a suspend where Podman can't pause a container (#2796). A container that can't be
+# started now is tried again later.
 COPY boinc/scripts/check-linux-wrapper.py boinc/scripts/patch-wrapper-temporary-exit.py \
   boinc/scripts/patch-wrapper-cpu-limit.py boinc/scripts/patch-wrapper-build-retry.py \
-  boinc/scripts/patch-wrapper-suspend.py /opt/usnm-build/
+  boinc/scripts/patch-wrapper-suspend.py boinc/scripts/patch-wrapper-start-retry.py /opt/usnm-build/
 RUN python3 /opt/usnm-build/patch-wrapper-temporary-exit.py --source /usr/local/boinc/samples/docker_wrapper/docker_wrapper.cpp \
  && python3 /opt/usnm-build/patch-wrapper-cpu-limit.py --source /usr/local/boinc/samples/docker_wrapper/docker_wrapper.cpp \
  && python3 /opt/usnm-build/patch-wrapper-build-retry.py --source /usr/local/boinc/samples/docker_wrapper/docker_wrapper.cpp \
  && python3 /opt/usnm-build/patch-wrapper-suspend.py --source /usr/local/boinc/samples/docker_wrapper/docker_wrapper.cpp \
+ && python3 /opt/usnm-build/patch-wrapper-start-retry.py --source /usr/local/boinc/samples/docker_wrapper/docker_wrapper.cpp \
  && make -C /usr/local/boinc/samples/docker_wrapper LDFLAGS="-O0 -g -static" \
  && w="$(find /usr/local/boinc/samples/docker_wrapper -maxdepth 1 -type f -perm -u+x -name 'docker_wrapper*' | head -n 1)" \
  && test -n "$w" \

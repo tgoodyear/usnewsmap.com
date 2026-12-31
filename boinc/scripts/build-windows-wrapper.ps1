@@ -41,7 +41,8 @@ try {
 
     $source = Join-Path $work 'samples/docker_wrapper/docker_wrapper.cpp'
     foreach ($patch in 'patch-wrapper-temporary-exit.py', 'patch-wrapper-cpu-limit.py',
-        'patch-wrapper-build-retry.py', 'patch-wrapper-suspend.py') {
+        'patch-wrapper-build-retry.py', 'patch-wrapper-suspend.py',
+        'patch-wrapper-start-retry.py') {
         Invoke-Checked python @((Join-Path $PSScriptRoot $patch), '--source', $source)
     }
 
