@@ -77,7 +77,7 @@ pub(crate) const NVIDIA_2B_FREE_MIB: u64 = 4544;
 pub(crate) const XIAOMI_CPU_PLAN: &str = "mt_x08";
 
 /// The AMD classes: the device is assigned by PCI identity, not by ordinal.
-fn amd_plan(plan: &str) -> bool {
+pub(crate) fn amd_plan(plan: &str) -> bool {
     plan == "amd_vulkan_8b" || plan == "amd_vulkan_x08"
 }
 
@@ -145,6 +145,9 @@ fn list_devices(server_bin: &Path) -> Result<String, String> {
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok(text)
 }
+
+/// What `usnm-amd-device-map` says when OpenCL no longer lists the AMD GPU BOINC assigned.
+const AMD_GPU_GONE: &str = "assigned AMD GPU not listed by OpenCL";
 
 fn device_probe(cmd: &mut Command, server_bin: &Path) -> Result<std::process::Output, String> {
     #[cfg(test)]
@@ -360,7 +363,7 @@ pub(crate) struct GpuState {
     pub(crate) device_label: String,
     /// The device probe hit its deadline without answering, so the GPU is unknown, not absent.
     pub(crate) probe_timed_out: bool,
-    /// BOINC assigned an NVIDIA GPU and the listing worked, but that GPU is not in it.
+    /// BOINC assigned an NVIDIA or AMD GPU and the listing worked, but that GPU is not in it.
     pub(crate) driver_missing: bool,
 }
 
@@ -419,6 +422,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
                         Ok(d) => Some(d),
                         Err(error) => {
                             probe_timeout = probe_timed_out(&error);
+                            driver_missing = error.contains(AMD_GPU_GONE);
                             let _ = writeln!(body, "AMD PCI identity mapping refused: {error}");
                             None
                         }

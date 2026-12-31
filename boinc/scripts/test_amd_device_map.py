@@ -183,10 +183,14 @@ static std::string mode() { const char *s = std::getenv("AMD_MAP_CASE"); return 
 extern "C" {
 int clGetPlatformIDs(uint32_t, void **p, uint32_t *n) { *n=1; p[0]=(void*)1; return 0; }
 int clGetDeviceIDs(void *, uint64_t, uint32_t, void **d, uint32_t *n) {
+    if (mode()=="gone") { *n=1; d[0]=(void*)1; return 0; }
+    if (mode()=="no_gpus") { *n=0; return -1; }
+    if (mode()=="list_error") { *n=0; return -5; }
     *n=2; d[0]=(void*)1; d[1]=(void*)2; return 0;
 }
 int clGetDeviceInfo(void *d, uint32_t key, size_t, void *out, size_t *) {
     uint32_t *v=(uint32_t*)out;
+    if (key==0x1001 && mode()=="vendor_error") return -5;
     if (key==0x1001) { *v=mode()=="wrong_vendor" ? 0x8086 : 0x1002; return 0; }
     if (mode()=="no_pci") return -1;
     if (key==0x410F) {
@@ -236,6 +240,25 @@ void ggml_backend_dev_get_props(void *d, Props *p) {
                                             env={**env, "AMD_MAP_CASE": mode})
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
+            # The app postpones a task on these words, so they must not change here alone.
+            for mode, counts in (("gone", "1"), ("no_gpus", "0"), ("wrong_vendor", "2")):
+                with self.subTest(mode=mode):
+                    result = subprocess.run([str(helper), str(root), "1"], capture_output=True, text=True,
+                                            env={**env, "AMD_MAP_CASE": mode})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("assigned AMD GPU not listed by OpenCL; index 1, "
+                                  f"GPUs on each platform [{counts}]", result.stderr)
+            # A failed query does not show that the GPU is gone, so the task must not be postponed.
+            for mode, counts in (("list_error", "error -5"), ("vendor_error", "2 (vendor error -5)")):
+                with self.subTest(mode=mode):
+                    result = subprocess.run([str(helper), str(root), "1"], capture_output=True, text=True,
+                                            env={**env, "AMD_MAP_CASE": mode})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertNotIn("not listed by OpenCL", result.stderr)
+                    self.assertIn("OpenCL GPU query failed; index 1, "
+                                  f"GPUs on each platform [{counts}]", result.stderr)
             result = subprocess.run([str(helper), str(root), "0"], capture_output=True, text=True,
                                     env={**env, "AMD_MAP_CASE": "amd_topology"})
             self.assertEqual(result.returncode, 0, result.stderr)
