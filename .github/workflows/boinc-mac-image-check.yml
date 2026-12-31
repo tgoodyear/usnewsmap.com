@@ -14,6 +14,12 @@ on:
       - .github/workflows/boinc-mac-image-check.yml
       - boinc/scripts/check-mac-ocr-image.sh
       - boinc/scripts/check_mac_ocr_image.py
+      - boinc/scripts/check_ocr_image.py
+      - boinc/scripts/check_old_podman.py
+      - boinc/scripts/check_wrapper_suspend.py
+      - boinc/scripts/native_test_bundle.py
+      # The BOINC commit the Podman helper is built from.
+      - boinc/images/base/Containerfile
 permissions:
   contents: read
 jobs:
