@@ -1444,6 +1444,244 @@ class RereadCollisionTests(unittest.TestCase):
                          {page_key(1): True, page_key(2): False})
 
 
+class PennStateTests(DispatchFixture):
+    """--include-penn-state (#1592): records of Penn State pages, whose checked results stay in the
+    hand-off, and restore-penn-state putting the rest back beside them."""
+
+    PLAN = "psu-test"
+    JOBS = {job_id(n) for n in (40, 41)}
+
+    def setUp(self):
+        super().setUp()
+        self.old = time.time() - 40 * DAY
+        # Page 41's key is one this plan has claimed: the page it means there is another scan.
+        for number, page in ((40, page_key(40)), (41, page_key(6))):
+            self.penn_state(number, page)
+        # Not read yet.
+        waiting = self.record(42, page_key(42))
+        del waiting["held"]
+        self.put_record(waiting)
+        self.originals = self.container.snapshot()[0]
+
+    def record(self, number, page):
+        record = journal(number, page, "reserved", plan=self.PLAN)
+        record["job"]["message"]["batch"] = "psu_pst_test"
+        record["held"] = f"Penn State page {page.replace('/', '_')} of psu_pst_test is not ingested yet (#1592)"
+        return record
+
+    def put_record(self, record):
+        self.container.put(f"dispatch/jobs/{record['job']['id']}/record.json", json.dumps(record).encode(), self.old)
+
+    def result(self, number, **changes):
+        text, layout = f"read {number}".encode(), f"<alto>{number}</alto>".encode()
+        said = {"v": 1, "job_id": job_id(number), "scan_sha256": hashlib.sha256(b"synthetic page").hexdigest(),
+                "text_sha256": hashlib.sha256(text).hexdigest(), "alto_sha256": hashlib.sha256(layout).hexdigest()}
+        return {"text.txt": text, "layout.xml": layout, "result.json": json.dumps({**said, **changes}).encode()}
+
+    def penn_state(self, number, page, **changes):
+        job = job_id(number)
+        for name, data in self.result(number, **changes).items():
+            self.container.put(f"dispatch/jobs/{job}/accepted/{name}", data, self.old)
+        self.container.put(f"dispatch/jobs/{job}/page", b"synthetic page", self.old)
+        self.container.put(f"spool/{job}/usnm_{job}__file_result.json", b"{}", self.old)
+        self.put_record(self.record(number, page))
+
+    def restore_argv(self, *extra):
+        return ["restore-penn-state", "--config", str(self.config_path), "--state-dir", str(self.state_dir),
+                "--archive-dir", str(self.archive_dir), "--batch", "0001", *extra]
+
+    def of_jobs(self, names):
+        return {name for name in names if (match := archive.JOB_BLOB.fullmatch(name)) and match[1] in self.JOBS}
+
+    def results_as_they_were(self):
+        """The accepted/ files, checked to be the very objects the import left."""
+        here = self.container.snapshot()[0]
+        kept = {name for name in self.of_jobs(self.originals) if "/accepted/" in name}
+        self.assertEqual(len(kept), 6)
+        self.assertEqual({name: here.get(name) for name in kept}, {name: self.originals[name] for name in kept})
+        return kept
+
+    def manifest(self):
+        return json.loads((self.archive_dir / "batches/0001/manifest.json").read_text())
+
+    def test_they_stay_without_the_flag(self):
+        for extra in ((), ("--include-held",)):
+            code, summary, _ = run(self.argv(*extra))
+            self.assertEqual(code, 0)
+            self.assertEqual(summary["pages"]["skipped"]["held_for_another_plan" if extra else "held_from_publication"], 2)
+            self.assertNotIn("eligible_penn_state", summary["pages"])
+        code, receipt, _ = self.apply("--include-held")
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.of_jobs(self.container.snapshot()[0]), self.of_jobs(self.originals))
+        self.assertFalse({"include_penn_state", "kept_blobs"} & set(self.manifest()))
+
+    def test_a_dry_run_with_the_flag_reads_only(self):
+        before = self.snapshot()
+        code, summary, _ = run(self.argv("--include-penn-state"))
+        self.assertEqual((code, before), (0, self.snapshot()))
+        self.assertEqual((summary["pages"]["eligible_penn_state"], summary["batch"]["penn_state_pages"],
+                          summary["batch"]["kept_blobs"]), (2, 2, 6))
+        self.assertTrue(summary["outstanding_pages"]["unchanged"])
+        code, summary, _ = run(self.argv("--include-penn-state", "--min-age-hours", str(50 * 24)))
+        self.assertEqual(summary["pages"]["skipped"]["penn_state_too_recently"], 2)
+
+    def test_archive_then_restore_gives_back_what_was_there(self):
+        code, receipt, _ = self.apply("--include-penn-state")
+        self.assertEqual(code, 0, receipt)
+        kept = self.results_as_they_were()
+        self.assertEqual(self.of_jobs(self.container.snapshot()[0]), kept)
+        moved = self.of_jobs(self.originals) - kept
+        batch = self.archive_dir / "batches/0001"
+        for name in moved:
+            self.assertEqual((batch / "handoff" / name).read_bytes(), self.originals[name][1])
+        self.assertEqual({blob["name"] for blob in self.manifest()["kept_blobs"]}, kept)
+        self.assertFalse(kept & {blob["name"] for blob in self.manifest()["blobs"]})
+        # The claim of the page that shares a key is this plan's own, and stays.
+        state = self.state_now()
+        self.assertIn(page_key(6), state["claims"])
+        self.assertFalse(state.get("archived_held"))
+        # A later run finds nothing of them, and no journal is left to count.
+        code, summary, _ = run(self.argv("--include-penn-state"))
+        self.assertEqual((code, summary["pages"]["eligible_penn_state"]), (0, 0))
+
+        before, files = self.snapshot(), tree(self.state_dir)
+        code, summary, _ = run(self.restore_argv())
+        self.assertEqual((code, summary["pages"], summary["blobs"]), (0, 2, len(moved)))
+        self.assertEqual(before, self.snapshot())
+        code, _, errors = run(self.restore_argv("--apply"))
+        self.assertEqual(code, 1)
+        self.assertIn("--confirm-controller-paused", errors[-1]["error"])
+        go = ("--apply", "--confirm-controller-paused")
+        code, result, _ = run(self.restore_argv(*go, "--page", page_key(40)))
+        self.assertEqual((code, result["restored"]), (0, 1), result)
+        self.assertTrue(self.container.uploads[-1].endswith(f"{job_id(40)}/record.json"))
+        for written in (len(moved) // 2, 0):  # the other page, then nothing
+            code, result, _ = run(self.restore_argv(*go))
+            self.assertEqual((code, result["restored"], result["blobs_written"]), (0, 2, written), result)
+        here = self.container.snapshot()[0]
+        self.assertEqual({name: here[name][1] for name in self.of_jobs(here)},
+                         {name: self.originals[name][1] for name in self.of_jobs(self.originals)})
+        self.results_as_they_were()
+        self.assertEqual(files, tree(self.state_dir))
+        # restore-held has nothing to do with them.
+        code, _, errors = run(["restore-held", *self.restore_argv(*go)[1:]])
+        self.assertEqual(code, 1)
+
+    def test_a_stop_at_any_delete_keeps_the_results_and_resumes(self):
+        self.container.fail_deletes_after = 0
+        # The batch says what it holds: a resume needs no flag.
+        extra = ("--include-penn-state",)
+        while self.apply(*extra)[0] != 0:
+            self.results_as_they_were()
+            here, manifest = self.container.snapshot()[0], self.manifest()
+            for blob in manifest["blobs"]:
+                if blob["name"] not in here:
+                    self.assertEqual((self.archive_dir / "batches/0001/handoff" / blob["name"]).read_bytes(),
+                                     self.originals[blob["name"]][1])
+            extra = ()
+            self.container.fail_deletes_after += 1
+            self.assertLess(self.container.fail_deletes_after, 200)
+        self.assertEqual(extra, ())
+        self.assertEqual(self.of_jobs(self.container.snapshot()[0]), self.results_as_they_were())
+
+    def test_a_stopped_restore_resumes(self):
+        self.assertEqual(self.apply("--include-penn-state")[0], 0)
+        go = self.restore_argv("--apply", "--confirm-controller-paused")
+        with mock.patch.object(archive, "put_back", side_effect=self.half_put_back):
+            self.assertEqual(run(go)[0], 1)
+        here = self.container.snapshot()[0]
+        self.assertFalse([name for name in self.of_jobs(here) if name.endswith("/record.json")])
+        self.assertGreater(len(self.of_jobs(here)), 6)
+        code, result, errors = run(go)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(self.of_jobs(self.container.snapshot()[0]), self.of_jobs(self.originals))
+
+    @staticmethod
+    def half_put_back(container, batch, blobs, live):
+        for items in blobs.values():
+            for blob in items:
+                if blob["name"].endswith("/page"):
+                    container.upload(blob["name"], (batch / "handoff" / blob["name"]).read_bytes(), blob["md5"])
+        raise RuntimeError("injected")
+
+    def test_a_short_pause_keeps_the_results_too(self):
+        self.units = {"timer": "active", "service": "active"}
+        code, _, errors = run(self.argv("--pre-copy", "--include-penn-state"))
+        self.assertEqual(code, 0, errors)
+        self.units = {"timer": "inactive", "service": "inactive"}
+        code, _, errors = self.apply("--short-pause", "--include-penn-state")
+        self.assertEqual(code, 0, errors)
+        self.results_as_they_were()
+        self.units = {"timer": "active", "service": "active"}
+        code, receipt, errors = run(self.argv("--finish"))
+        self.assertEqual(code, 0, errors)
+        self.assertTrue((self.archive_dir / "batches/0001/receipts/dispatch.json").is_file())
+        self.assertEqual(self.of_jobs(self.container.snapshot()[0]), self.results_as_they_were())
+
+    def test_a_record_without_a_whole_result_is_skipped(self):
+        del self.container.blobs[f"dispatch/jobs/{job_id(40)}/accepted/result.json"]
+        self.penn_state(41, page_key(6), text_sha256="0" * 64)
+        for number, changes in ((43, {"job_id": job_id(40)}), (44, {"scan_sha256": "0" * 64}), (45, {"alto_sha256": 1})):
+            self.penn_state(number, page_key(number), **changes)
+        self.penn_state(46, page_key(46))
+        self.container.put(f"dispatch/jobs/{job_id(46)}/accepted/result.json", b"not json", self.old)
+        before = self.container.snapshot()[0]
+        code, summary, _ = run(self.argv("--include-penn-state"))
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["pages"]["skipped"]["penn_state_without_accepted_result"], 1)
+        self.assertEqual(summary["pages"]["skipped"]["penn_state_result_not_as_checked"], 5)
+        self.assertEqual(summary["batch"]["penn_state_pages"], 0)
+        self.assertEqual(self.apply("--include-penn-state")[0], 0)
+        jobs = {job_id(n) for n in (40, 41, 43, 44, 45, 46)}
+        here = self.container.snapshot()[0]
+        for name in before:
+            if (match := archive.JOB_BLOB.fullmatch(name)) and match[1] in jobs:
+                self.assertEqual(here[name], before[name])
+
+    def test_only_what_import_wrote_of_a_penn_state_page_counts(self):
+        good = self.record(40, page_key(40))
+        self.assertTrue(archive.penn_state_result(good))
+        for change in ({"held": "host 42 is held for an engine image"}, {"held": good["held"] + " and more"},
+                       {"held": good["held"].replace("psu_pst_test", "psu_other")}, {"stage": "published"},
+                       {"stage": "failed"}):
+            self.assertFalse(archive.penn_state_result({**good, **change}), change)
+        good["job"]["message"]["batch"] = "test_batch"
+        self.assertFalse(archive.penn_state_result(good))
+
+    def test_a_result_that_changed_or_went_stops_the_batch(self):
+        name = f"dispatch/jobs/{job_id(40)}/accepted/text.txt"
+        self.container.fail_deletes_after = 0
+        self.assertEqual(self.apply("--include-penn-state")[0], 1)
+        self.container.fail_deletes_after = None
+        self.container.put(name, b"another reading", self.old)
+        before = self.of_jobs(self.container.snapshot()[0])
+        code, _, errors = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("only reading", errors[-1]["error"])
+        self.assertEqual(self.of_jobs(self.container.snapshot()[0]), before)
+        del self.container.blobs[name]
+        code, _, errors = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("only reading", errors[-1]["error"])
+        self.assertEqual(self.of_jobs(self.container.snapshot()[0]), before - {name})
+
+    def test_a_restore_beside_another_result_is_refused(self):
+        self.assertEqual(self.apply("--include-penn-state")[0], 0)
+        name = f"dispatch/jobs/{job_id(40)}/accepted/text.txt"
+        go = self.restore_argv("--apply", "--confirm-controller-paused")
+        right = self.result(40)["text.txt"]
+        for data in (b"longer than what was read", right[:-1] + b"9"):
+            self.container.put(name, data, self.old)
+            before = self.container.snapshot()[0]
+            code, _, errors = run(go)
+            self.assertEqual(code, 1)
+            self.assertIn("not as the batch left them", errors[-1]["error"])
+            self.assertEqual(self.container.snapshot()[0], before)
+        self.container.put(name, right, time.time())  # the same bytes, as after a move to another disk
+        code, _, errors = run(go)
+        self.assertEqual(code, 0, errors)
+
+
 class FailedTests(DispatchFixture):
     """--include-failed (#2725): pages whose job failed for good and was dead-lettered."""
 
@@ -2359,6 +2597,10 @@ class OnpremShortPauseTests(OnpremMixin, ShortPauseTests):
 
 class OnpremFailedTests(OnpremMixin, FailedTests):
     """--include-failed with the hand-off on the BOINC host."""
+
+
+class OnpremPennStateTests(OnpremMixin, PennStateTests):
+    """--include-penn-state and restore-penn-state over the step runner."""
 
 
 class OnpremHeldTests(OnpremMixin, HeldTests):
@@ -3709,6 +3951,24 @@ class SlicedBridgeTests(BridgeTests):
                     self.assertEqual(self.of_job_1(), before)
                 self.tearDown()
                 self.setUp()
+
+    def test_a_kept_result_is_no_new_export_but_a_record_is(self):
+        # #1592: the dispatch step leaves a Penn State page's accepted/ files in the hand-off.
+        names = [f"dispatch/jobs/{job_id(1)}/accepted/{name}" for name in archive.PENN_STATE_RESULT]
+        for name in names:
+            self.in_hand_off(name)
+        self.refused("exported again", job_id(1))  # not a file the batch says it kept
+        manifest = json.loads((self.batch / "manifest.json").read_text())
+        archive.write_json(self.batch / "manifest.json", {**manifest, "kept_blobs": [{"name": name} for name in names]})
+        receipt = json.loads((self.batch / "receipts/dispatch.json").read_text())
+        archive.write_json(self.batch / "receipts/dispatch.json",
+                           {**receipt, "manifest_sha256": archive.sha256_file(self.batch / "manifest.json")})
+        record = self.dispatch / "dispatch/jobs" / job_id(1) / "record.json"
+        self.in_hand_off(f"dispatch/jobs/{job_id(1)}/record.json")
+        self.refused("exported again", job_id(1))
+        record.unlink()
+        self.finish()
+        self.assertTrue(all((self.dispatch / name).is_file() for name in names))
 
     def test_what_a_delete_or_a_dead_upload_leaves_is_no_object(self):
         # As the hand-off's own listing, which the dispatch step ends with, sees it.

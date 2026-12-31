@@ -2346,6 +2346,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                   'fi\n')
         to = 'to=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --to ] && j=$((i + 1)) && to=${!j}; done\n'
         there = '[[ "$1 $2 $*" != "handoff get "*dispatch/jobs/* ]] || { mkdir -p "$to" && echo "{}" > "$to/record.json"; }\n'
+        # Archived (archive_history.py --include-penn-state): only its result is left.
+        read = ('[[ "$1 $2 $*" != "handoff get "*dispatch/jobs/* ]] || '
+                '{ mkdir -p "$to/accepted" && echo "{}" > "$to/accepted/result.json"; }\n')
         get_file = '[ "$1 $2" != "handoff get-file" ] || { mkdir -p "$(dirname "$to")" && echo "{}" > "$to"; }\n'
         psu = dict(HANDOFF_MANIFEST=manifest, HANDOFF_PAGES="sn83031981/1900-01-01/ed-1/seq-1",
                    HANDOFF_BATCH="psu_pst_test", HANDOFF_SCANS=scan, HANDOFF_PLAN="psu-test",
@@ -2360,6 +2363,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         sent = ('from=""; for ((i = 1; i <= $#; i++)); do [ "${!i}" = --from ] && j=$((i + 1)) && from=${!j}; done\n'
                 '[ "$1 $2" != "handoff put" ] || (cd "$from" && find . -type f | sort >> "$STUB_LOG")\n')
         for body, extra, code, puts in ((sent + export, {}, 0, 2), (to + there + export, {}, 1, 0),
+                                        (to + read + export, {}, 1, 0),
+                                        (to + read + owner(job) + export, {}, 1, 0),
                                         # Its page's job, written down by an export that stopped.
                                         (to + owner(job) + export, {}, 0, 2),
                                         # Another job of the page: other settings make another id.
@@ -2373,6 +2378,10 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertEqual(len([c for c in self.calls() if c.startswith("handoff put")]), puts)
                 if body == to + there + export:
                     self.assertIn("HANDOFF_JOBS=" + job, r.stderr)
+                if read in body:
+                    self.assertIn("read already and the record archived", r.stderr)
+                    self.assertIn(job, r.stderr)
+                    self.assertNotIn("HANDOFF_JOBS", r.stderr)
                 if body == sent + export:
                     calls = self.calls()
                     self.assertIn("./page", calls)

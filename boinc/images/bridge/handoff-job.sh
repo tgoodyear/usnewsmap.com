@@ -827,7 +827,9 @@ case "${HANDOFF_STEP:-}" in
       # times. Its first records may be submitted already, so they are never written over.
       # Other settings (a page deadline, an engine image) build another id for the same page,
       # so each page's job is also written down, under psu-pages/<plan>/<page>.
-      again=()
+      # A job whose record was archived (archive_history.py --include-penn-state) left its result in
+      # accepted/: that page has been read, and its job may be gone from BOINC's database too.
+      again=() read_already=()
       IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
       for d in ${touched[@]+"${touched[@]}"}; do
         id=${d#jobs/}
@@ -848,8 +850,15 @@ case "${HANDOFF_STEP:-}" in
         printf '%s\n' "$id" > "$work/owned/$doc/job"
         usnm-boinc handoff get --from-url "$HANDOFF_URL" --prefix "dispatch/jobs/$id" \
           --to "$work/earlier/$id" || fail "looking for an earlier record of job $id failed; nothing was written back"
-        [ ! -f "$work/earlier/$id/record.json" ] || again+=("$id")
+        if [ -f "$work/earlier/$id/record.json" ]; then
+          again+=("$id")
+        elif [ -d "$work/earlier/$id/accepted" ]; then
+          read_already+=("$id")
+        fi
       done
+      if [ "${#read_already[@]}" -gt 0 ]; then
+        fail "read already and the record archived, so nothing was written back: $(IFS=,; echo "${read_already[*]}"); leave these pages out, or read them again in a new plan"
+      fi
       if [ "${#again[@]}" -gt 0 ]; then
         fail "exported already, so nothing was written back; to go on, add HANDOFF_JOBS=$(IFS=,; echo "${again[*]}")"
       fi
