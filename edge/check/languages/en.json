@@ -124,7 +124,8 @@
     "en-read",
     "en-gutter",
     "en-cover",
-    "en-lines"
+    "en-lines",
+    "en-typos"
   ],
   "insert_chars": [
     "½",
@@ -145,8 +146,12 @@
     "°",
     "—"
   ],
-  "intro": "These come from English-language pages in Chronicling America, the Library of Congress's collection of historic American newspapers. Most are words where two machine readings disagree. Others ask you to check a whole printed line, whether a drawn line runs between two columns, or whether a machine reading missed part of a block of print. Each card says what to look for.",
+  "intro": "These come from English-language pages in Chronicling America, the Library of Congress's collection of historic American newspapers. Most are words where two machine readings disagree. Others ask you to match a word exactly as it was printed, check a whole printed line, whether a drawn line runs between two columns, or whether a machine reading missed part of a block of print. Each card says what to look for.",
   "name": "English",
+  "serve_last": [
+    "en-lines",
+    "en-typos"
+  ],
   "title": "English newspapers",
   "unit": "items"
 }
