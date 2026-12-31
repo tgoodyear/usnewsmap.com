@@ -223,6 +223,35 @@ class PruneBundles(unittest.TestCase):
         self.assertEqual(len(naps), 3)
         self.assertEqual(held, {"second": {"submitted"}})
 
+    def test_a_job_whose_record_is_saved_during_the_wait_is_read(self):
+        job = self.r.job(1, "first")
+        saved = (job / "record.json").read_text()
+        (job / "record.json").unlink()
+        naps = []
+
+        def nap(secs):
+            naps.append(secs)
+            if len(naps) == 2:
+                (job / "record.json").write_text(saved)
+
+        with mock.patch.object(hr.time, "sleep", nap):
+            held = hr.bundle_stages(str(self.r.root), poll=0.01)
+        self.assertEqual(naps, [0.01, 0.01])
+        self.assertEqual(held, {"first": {"submitted"}})
+
+    def test_the_wait_for_a_record_naps_well_inside_a_short_stall_limit(self):
+        job = self.r.job(1)
+        (job / "record.json").unlink()
+        naps = []
+
+        def nap(secs):
+            naps.append(secs)
+            shutil.rmtree(job)
+
+        with mock.patch.object(hr.time, "sleep", nap):
+            self.r.run("--delete", "--kept-read-secs", "1", "--stall-secs", "1.6")
+        self.assertEqual(naps, [0.4])
+
     def test_a_job_directory_that_cannot_be_looked_up_again_stops_the_run(self):
         job = self.r.job(1, "first")
         (job / "record.json").unlink()
