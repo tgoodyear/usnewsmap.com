@@ -169,6 +169,11 @@ All read on 2026-10-13 (US Eastern): wiki commit `7e16379`, source commit `0f611
   no 9.x client had been released as of 2026-10-14 (newest Linux packages: 8.2.13 stable,
   8.2.15 alpha), so a 9.0 minimum blocked every host. 8.2.13 on Debian 13 detects Docker
   (`Docker: version ...` in its event log).
+- **Client floor of the native GPU classes, 2026-12-31.** `nvidia_vulkan_8b`, `amd_vulkan_8b` and their
+  `x08` classes accept client 8.2.4 and later. They run the native app and need no container. Computers on
+  8.2.4, 8.2.5, 8.2.8 and 8.2.9 returned valid results from `usnm_quality`, `usnm_ocr_native` and
+  `usnm_gold_native`, and the 6 GB NVIDIA class already accepted 8.2.9. A GPU result from a client older
+  than 8.2.9 is still UNVERIFIED. The Intel and Apple classes keep 8.2.11, and container classes are unchanged.
 - **Platform correction, 2026-10-16:** the recommended stable Mac client is
   **8.2.11**, which already contains Podman path detection, the installed
   `Run_Podman` helper, and BOINC-owned VM initialization in upstream stable

@@ -409,7 +409,7 @@ python3 boinc/scripts/qwen_vulkan_bundle.py verify --bundle target/qwen-mac \
   --same-runtime-as boinc/infra/boinc/releases/prod-onprem-usnm_qwen-1.20-apple_gpu_8b-arm64-apple-darwin.json
 ```
 
-These native-only classes admit stable BOINC 8.2.11+ (the 6 GB and 2B profiles 8.2.9) and
+These native-only classes admit stable BOINC 8.2.11+ (the NVIDIA and AMD Vulkan 8B classes 8.2.4, the 6 GB and 2B profiles 8.2.9) and
 do not require a container runtime. The ordinary OCR `docker` class also admits stable 8.2.11 when
 its platform runtime is available; do not require a development Mac client for it.
 Native CUDA classes require a CUDA 12.4-capable NVIDIA driver (the pinned runtime
