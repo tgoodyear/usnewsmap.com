@@ -1302,10 +1302,20 @@ RENEW_LONG_TICK_STEPS = 200
 RENEW_RETRY_SECS = 900
 # A failed job whose dead letter failed on its own waits this long before the next try, twice as
 # long after each further failure, up to the maximum. A tick stops looking for the job at fault
-# after DEAD_LETTER_FAILED_STEPS failed steps: finding one among STEP_IDS takes 8.
+# after DEAD_LETTER_FAILED_STEPS failed steps: finding one among STEP_IDS takes 8, and jobs due for
+# another try take every second step. Once a step has failed, none starts after the tick's
+# dead-letter steps have taken DEAD_LETTER_BUDGET_SECS, so slow failures can't hold up the refill.
 DEAD_LETTER_RETRY_SECS = 900
 DEAD_LETTER_RETRY_MAX_SECS = 6 * 3600
 DEAD_LETTER_FAILED_STEPS = 16
+DEAD_LETTER_BUDGET_SECS = 600
+# onprem-step.sh's last line for a step whose container ran and ended by itself with an error. A
+# step refused before its launch, a lost ssh connection and a timeout don't have it. Nor does a
+# container podman could not start (125 to 127) or that a signal ended (above 128) count.
+STEP_ENDED_LINE = re.compile(r"^error: \S+ ended with status (\d+); its log is in ", re.M)
+# The private receipts of dead letters that failed, one per job, the newest of them kept.
+DEAD_LETTER_RECEIPTS = "dead-letter-failures"
+DEAD_LETTER_RECEIPTS_KEPT = 50
 # Each plan's list of pages whose held result is settled (archived_held, its own and the
 # --check-state-dir plans'), each with its job's message sha256, as <prefix><plan>.<NNNN>.json: the claim
 # step reads every plan's list and deletes such a message when it comes back instead of claiming
@@ -1678,6 +1688,26 @@ class Transport:
                         f"{label} failed; private command failure receipt cleanup failed"
                     ) from failure
 
+    def keep_dead_letter_receipt(self, job_id):
+        """Keep the last failure's receipt as this job's: the next failed command replaces
+        last-command-failure.json. The newest DEAD_LETTER_RECEIPTS_KEPT jobs' are kept."""
+        require(ID.fullmatch(job_id), "invalid dead-letter receipt job")
+        kept = self.directory / DEAD_LETTER_RECEIPTS
+        try:
+            kept.mkdir(mode=0o700, exist_ok=True)
+            temporary = kept / f".{job_id}.tmp"
+            temporary.unlink(missing_ok=True)
+            # A link, not a copy: the receipt is replaced whole, never written again.
+            os.link(self.directory / "last-command-failure.json", temporary)
+            os.replace(temporary, kept / f"{job_id}.json")
+            temporary.unlink(missing_ok=True)  # still there when both names were already one file
+            receipts = sorted(kept.glob("*.json"), key=lambda path: (path.stat().st_mtime_ns, path.name))
+            for path in receipts[:-DEAD_LETTER_RECEIPTS_KEPT]:
+                path.unlink()
+        except OSError as failure:
+            raise FailureReceiptError("handoff/dead-letter failed; its job's private receipt could not be "
+                                      "kept") from failure
+
     def run(self, argv, label, timeout=2100, ok=(0,), *, execution_route=None, stdin=None):
         # In the tick's timings a storage call goes by its az verb (list, download, lease, ...).
         kind = f"storage {argv[3]}" if argv[:3] == ["az", "storage", "blob"] and len(argv) > 3 else label
@@ -1711,6 +1741,8 @@ class Transport:
             # Kept off the message, which is logged: the tick reads which jobs a collect failed on.
             # Those lines only, from all of its output: the receipt's tail can start after them.
             failure.trust_current = trust_current
+            ended = STEP_ENDED_LINE.findall(text)
+            failure.step_ended = bool(ended) and 0 < int(ended[-1]) < 125
             failure.collect_failed_lines = "\n".join(re.findall(r"collect failed for (?:[0-9a-f]{64}\b|\d+ of \d+ jobs)", text))
             raise failure
         log_job_gate(label, done.stderr)
@@ -4263,8 +4295,11 @@ class QueueFeed:
                 continue
             journal = journals.get(page)
             # The message of a rebuilt failed job (`archived_failed`) has no outcome yet: its claim
-            # is kept until an operator settles it, or the message would come back every lease.
-            if journal is not None and settled(journal) and not journal.get("archived_failed"):
+            # is kept until an operator settles it, or the message would come back every lease. Nor
+            # has a failed job's until its dead letter went (#1698): the step needs the claim held.
+            unlettered = (journal is not None and journal["stage"] == "failed"
+                          and journal["job"]["id"] not in self.state.get("dead_lettered", {}))
+            if journal is not None and settled(journal) and not journal.get("archived_failed") and not unlettered:
                 continue
             start, until = claim.get("lease_from"), claim.get("lease_until")
             if type(start) is int and type(until) is int and now < start + (until - start) / 2:
@@ -7262,7 +7297,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                  and server.get(record["job"]["id"], {}).get("spool")
                  and record["job"]["id"] not in native_spot_kept_out(config, state)}
 
-    dead_letter_steps = {"failed": 0}  # over the whole tick, which settles more than once
+    dead_letter_steps = {"failed": 0, "secs": 0.0}  # over the whole tick, which settles more than once
 
     def settle_failed(owned):
         """A page whose BOINC workunit failed for good stops the tick, naming it, unless
@@ -7272,7 +7307,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         A job whose dead letter fails doesn't stop the others or the rest of the tick (#1698): a
         failed step is split until the job is found, which is then kept in `dead_letter_failures`
         and tried again later. It never goes in `dead_lettered`, which the archive reads as proof
-        that its queue message ended. The run still ends as failed (main), so it stays in sight."""
+        that its queue message ended. The run still ends as failed (main), so it stays in sight.
+        Only a step that ran and ended with an error says so of its jobs. After any other failure
+        (the lock lost, ssh gone, a timeout) the tick stops, as it can't know what was done."""
         letters = state.setdefault("dead_lettered", {})
         failed = {page: record for page, record in owned.items()
                   if record["stage"] == "failed" and record["job"]["id"] not in letters}
@@ -7284,27 +7321,42 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 "(#1154) or reconcile it by hand")
         stuck = state.setdefault("dead_letter_failures", {})
         jobs = {record["job"]["id"] for record in failed.values()}
-        # The step takes STEP_IDS job ids at most. Jobs that failed before go one by one, last.
-        groups = chunks(sorted(jobs - set(stuck)))
-        groups += [[job] for job in sorted(jobs & set(stuck), key=lambda job: (stuck[job]["retry_at"], job))
-                   if stuck[job]["retry_at"] <= now]
-        while groups and dead_letter_steps["failed"] < DEAD_LETTER_FAILED_STEPS:
-            group = groups.pop(0)
+        # The step takes STEP_IDS job ids at most, or as many as the last tick had split down to
+        # when it ran out of tries, so a search that takes several ticks goes on where it was.
+        size = min(state.get("dead_letter_split") or STEP_IDS, STEP_IDS)
+        fresh = chunks(sorted(jobs - set(stuck)), size)
+        # Jobs that failed before go one by one, and take turns with the others: neither can use up
+        # every try.
+        due = [[job] for job in sorted(jobs & set(stuck), key=lambda job: (stuck[job]["retry_at"], job))
+               if stuck[job]["retry_at"] <= now]
+        retry = False
+        while fresh or due:
+            if dead_letter_steps["failed"] >= DEAD_LETTER_FAILED_STEPS or (
+                    (dead_letter_steps["failed"] or size < STEP_IDS)
+                    and dead_letter_steps["secs"] >= DEAD_LETTER_BUDGET_SECS):
+                break
+            again = bool(due) and (retry or not fresh)
+            group = (due if again else fresh).pop(0)
+            retry = not again
+            started = time.monotonic()
             try:
                 transport.dead_letter(group)
-            except (StepLockTimeout, FailureReceiptError):
-                raise  # nothing ran, or the controller's own disk failed: no job is at fault
             except RuntimeError as error:
+                if not getattr(error, "step_ended", False):
+                    raise
                 dead_letter_steps["failed"] += 1
                 if len(group) > 1:
                     # A job settled before the failure is answered as already dead-lettered.
                     middle = len(group) // 2
-                    groups[:0] = [group[:middle], group[middle:]]
+                    fresh[:0] = [group[:middle], group[middle:]]
                     continue
-                entry = stuck.setdefault(group[0], {"first": int(now), "tries": 0})
+                transport.keep_dead_letter_receipt(group[0])
+                # When it failed, not when the tick began: the wait starts here.
+                failed_at = int(now + (time.monotonic() - tick_started))
+                entry = stuck.setdefault(group[0], {"first": failed_at, "tries": 0})
                 entry["tries"] += 1
-                entry["retry_at"] = int(now) + min(DEAD_LETTER_RETRY_SECS * 2 ** min(entry["tries"] - 1, 10),
-                                                   DEAD_LETTER_RETRY_MAX_SECS)
+                entry["retry_at"] = failed_at + min(DEAD_LETTER_RETRY_SECS * 2 ** min(entry["tries"] - 1, 10),
+                                                    DEAD_LETTER_RETRY_MAX_SECS)
                 log_event({"event": "boinc_batch_dead_letter_failed", "schema_version": 1,
                            "plan": config["plan"], "job": group[0], "tries": entry["tries"],
                            "retry_at": entry["retry_at"], "error": str(error)[:500]})
@@ -7312,7 +7364,14 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 for job in group:
                     letters[job] = int(now)
                     stuck.pop(job, None)
+            finally:
+                dead_letter_steps["secs"] += time.monotonic() - started
             persist()
+        if fresh:
+            state["dead_letter_split"] = len(fresh[0])
+        else:
+            state.pop("dead_letter_split", None)
+        persist()
 
     settle_failed(owned)
     if feed:

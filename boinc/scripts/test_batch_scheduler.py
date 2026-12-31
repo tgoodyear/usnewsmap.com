@@ -4218,9 +4218,13 @@ class QueueModeTests(unittest.TestCase):
         def dead_letter(doc_ids):
             original(doc_ids)
             if set(doc_ids) & broken:
-                raise RuntimeError("handoff/dead-letter failed; inspect the execution privately before retrying")
+                error = RuntimeError("handoff/dead-letter failed; inspect the execution privately before retrying")
+                error.step_ended = True
+                raise error
 
         self.fake.dead_letter = dead_letter
+        self.receipts = []
+        self.fake.keep_dead_letter_receipt = self.receipts.append
 
     def letters(self, since=0):
         return [a[1] for a in self.fake.actions[since:] if a[0] == "dead-letter"]
@@ -4247,6 +4251,7 @@ class QueueModeTests(unittest.TestCase):
             event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
         # The step is split until the job is found. The other is settled and the feed goes on.
         self.assertEqual(self.letters(before), [[bad, good], [bad], [good]])
+        self.assertEqual(self.receipts, [bad])
         after = [a[0] for a in self.fake.actions[before:]]
         self.assertIn("claim", after)
         self.assertIn("export", after)
@@ -4300,10 +4305,54 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(set(self.state["dead_letter_failures"]), {failed[0]})
         self.assertEqual(self.state["dead_lettered"], {})
 
-    def test_a_dead_letter_step_that_never_ran_still_stops_the_tick(self):
-        # Neither error is about a job: the step lock stayed held, or the evidence was not kept.
+    def test_slow_failures_end_a_ticks_dead_letters_and_the_next_tick_goes_on_from_the_split(self):
+        bad, good = self.two_failed_pages()
+        self.fail_dead_letters({bad})
+        clock = [1000.0]
+        step = self.fake.dead_letter
+
+        def slow(doc_ids):
+            clock[0] += batch.DEAD_LETTER_BUDGET_SECS
+            step(doc_ids)
+
+        self.fake.dead_letter = slow
+        before = len(self.fake.actions)
+        with patch.object(batch.time, "monotonic", side_effect=lambda: clock[0]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+            self.assertEqual(self.letters(before), [[bad, good]])
+            self.assertEqual((event["dead_letters_failed"], self.state["dead_letter_split"]), (2, 1))
+            # The refill was not held up.
+            self.assertIn("export", [a[0] for a in self.fake.actions[before:]])
+            before = len(self.fake.actions)
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW + 60, dead_letter_failed=True)
+            self.assertEqual(self.letters(before), [[bad]])
+            # The wait starts when the step failed, not when its tick began.
+            self.assertEqual(self.state["dead_letter_failures"][bad]["retry_at"],
+                             int(NOW) + 60 + batch.DEAD_LETTER_BUDGET_SECS + batch.DEAD_LETTER_RETRY_SECS)
+            before = len(self.fake.actions)
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW + 120, dead_letter_failed=True)
+        self.assertEqual(self.letters(before), [[good]])
+        self.assertIn(good, self.state["dead_lettered"])
+        self.assertNotIn("dead_letter_split", self.state)
+
+    def test_a_job_due_for_another_try_gets_one_among_new_failures(self):
+        new, due = self.two_failed_pages()
+        self.fail_dead_letters({new, due})
+        self.state["dead_letter_failures"] = {due: {"first": 1, "tries": 1, "retry_at": 1}}
+        before = len(self.fake.actions)
+        with patch.object(batch, "DEAD_LETTER_FAILED_STEPS", 2), \
+                patch.object(batch, "chunks", side_effect=lambda items, size=None: [[i] for i in items] * 3), \
+                contextlib.redirect_stderr(io.StringIO()):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        self.assertEqual(self.letters(before), [[new], [due]])
+
+    def test_a_dead_letter_failure_that_says_nothing_of_its_jobs_still_stops_the_tick(self):
+        # The step lock stayed held, the evidence was not kept, or the outcome isn't known (the
+        # controller's lock lost, ssh gone, a timeout).
         self.two_failed_pages()
-        for error in (batch.StepLockTimeout("lock held"), batch.FailureReceiptError("no receipt")):
+        for error in (batch.StepLockTimeout("lock held"), batch.FailureReceiptError("no receipt"),
+                      RuntimeError("controller lock lost: x; the tick stops")):
             with self.subTest(type(error).__name__), \
                     patch.object(self.fake, "dead_letter", side_effect=error), \
                     self.assertRaises(type(error)):
@@ -6913,6 +6962,18 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
                               self.page(2): {**record(self.page(2), 2), "archived_run": "0001"}}, NOW)
         self.assertEqual([[doc for doc, _, _ in step] for step in self.fake.renewals], [[self.doc(1)]])
 
+    def test_a_failed_jobs_claim_is_renewed_until_its_dead_letter_went(self):
+        # #1698: a dead letter that failed is tried again later, and needs the claim still held.
+        self.claim([leased(1, NOW - 35 * self.HOUR, NOW + self.HOUR)])
+        failed = record(self.page(1), 1, "failed")
+        self.state["dead_lettered"] = {failed["job"]["id"]: int(NOW)}
+        self.feed.renew_held({self.page(1): failed}, NOW)
+        self.assertEqual(self.fake.renewals, [])
+        self.state["dead_lettered"] = {}
+        self.feed.renew_held({self.page(1): failed}, NOW)
+        self.assertEqual([[doc for doc, _, _ in step] for step in self.fake.renewals], [[self.doc(1)]])
+        self.assertEqual(self.state["claims"][self.page(1)]["lease_until"], NOW + 36 * self.HOUR)
+
     def test_a_held_unsettled_claim_past_half_its_lease_is_renewed_and_a_settled_one_is_not(self):
         hour = self.HOUR
         self.claim([
@@ -6920,7 +6981,7 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
             leased(2, NOW - 20 * hour, NOW + 16 * hour),  # past half, published: settled
             leased(3, NOW - 1 * hour, NOW + 35 * hour),   # held, but its lease is young
             leased(4, NOW - 30 * hour, NOW + 6 * hour),   # past half, no journal yet (its scan)
-            leased(5, NOW - 20 * hour, NOW + 16 * hour),  # failed for good: settled
+            leased(5, NOW - 20 * hour, NOW + 16 * hour),  # failed for good, dead-lettered: settled
         ])
         claim = self.state["claims"][self.page(1)]
         self.assertEqual((claim["lease_from"], claim["lease_until"]), (NOW - 20 * hour, NOW + 16 * hour))
@@ -6929,6 +6990,7 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
                     self.page(2): record(self.page(2), 2, "published"),
                     self.page(3): record(self.page(3), 3, "reserved"),
                     self.page(5): record(self.page(5), 5, "failed")}
+        self.state["dead_lettered"] = {journals[self.page(5)]["job"]["id"]: int(NOW)}
         self.feed.renew_held(journals, NOW)
         # The one whose lease ends first goes first; each names its claim by message and claimed_at.
         self.assertEqual(self.fake.renewals, [[
@@ -8578,6 +8640,37 @@ class TimingsTests(unittest.TestCase):
         with patch.object(batch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", "")):
             self.assertEqual(t.run([], "success"), "ok")
         self.assertEqual(json.loads(path.read_text()), receipt)
+
+    def test_only_a_container_that_ran_and_ended_with_an_error_marks_its_step_as_ended(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        t = batch.Transport(queue_config(), directory)
+        line = "error: usnm-boinc-dead-letter-1 ended with status {}; its log is in journalctl -t usnm-boinc-step\n"
+        cases = [(1, "running dead-letter\n" + line.format(1), True), (1, line.format(125), False),
+                 (1, line.format(137), False), (255, "Connection to host closed.\n", False),
+                 (1, "error: the controller lock is not this controller's; dead-letter not run\n", False)]
+        for returncode, stderr, ended in cases:
+            with self.subTest(stderr=stderr), self.assertRaises(RuntimeError) as caught, \
+                    patch.object(batch.subprocess, "run",
+                                 return_value=subprocess.CompletedProcess([], returncode, "", stderr)):
+                t.run([], "handoff/dead-letter")
+            self.assertIs(caught.exception.step_ended, ended)
+
+    def test_each_failed_dead_letter_keeps_its_own_private_receipt(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        t = batch.Transport(queue_config(), directory)
+        jobs = [digit * 64 for digit in "abc"]
+        with patch.object(batch, "DEAD_LETTER_RECEIPTS_KEPT", 2):
+            for job in jobs:
+                t.retain_failure("handoff/dead-letter", returncode=1, stderr=job)
+                t.keep_dead_letter_receipt(job)
+                t.keep_dead_letter_receipt(job)
+        kept = directory / batch.DEAD_LETTER_RECEIPTS
+        self.assertEqual(sorted(path.name for path in kept.iterdir()), [f"{job}.json" for job in jobs[1:]])
+        for job in jobs[1:]:
+            path = kept / f"{job}.json"
+            self.assertEqual(json.loads(path.read_text())["stderr_tail"], job)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(kept.stat().st_mode & 0o777, 0o700)
 
     def test_a_passed_step_logs_what_the_job_checks_said(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
