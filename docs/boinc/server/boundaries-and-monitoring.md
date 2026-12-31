@@ -132,7 +132,7 @@ An unknown name is refused. `--minutes` is at most 240, the rotation window's li
 During the window:
 
 - A held check that would fire stays `pending`. A held unknown check stays `unknown` with `excused`, which the alert rule already skips. Both carry `maintenance_until`, and the health line lists the window under `maintenance` (reason, end and names). `healthy` stays false.
-- Everything the window doesn't name alerts as usual. `source:<name>` holds no measured condition: with `monitor` open, a failing controller tick still fires. A source that is down outside the window waits its own 180-second `collection` hold, and a check that waits on two down sources names the one the window doesn't hold.
+- Everything the window doesn't name alerts as usual. `source:<name>` holds no measured condition: with `monitor` open, a failing controller tick still fires. A source that is down outside the window waits its own 180-second `collection` hold, and time that a held source was down before the window opened doesn't count towards it. A check that waits on two down sources names the one the window doesn't hold.
 - Naming every check of a source doesn't hold the source: it alerts as `collection`.
 
 Timers keep running, so a check still over its hold and a source still down fire on the first evaluation after the window ends. A missing, damaged or expired file is no window. An evaluator from before this option ignores the file, so it alerts as usual.

@@ -943,6 +943,36 @@ class DurationTest(unittest.TestCase):
         self.assertEqual(checks["usnm_ocr_no_work"]["cause"], "source:backlog")
         self.assertEqual(self.rows(), {"source:backlog"})
 
+    def test_a_window_opened_during_an_outage_does_not_count_it_against_another_source(self):
+        # The window opens as the controller fails its first read, or after its second (60 seconds).
+        for first, due in ((240, 420), (180, 360)):
+            for before in (None, self.window("source:backlog")):   # none open, or one that names another source
+                with self.subTest(first=first, replaces=bool(before)):
+                    self.state = {}
+                    self.facts["tick"] = {"ok": True, "seconds": 1}
+                    for at in range(0, 240, 60):
+                        self.down("server", *(["controller"] if at >= first else []))
+                        self.tick(at, maintenance=before)
+                    self.down("server", "controller")
+                    window = self.window("source:server", "collection")
+                    for at in range(240, due, 60):
+                        self.tick(at, maintenance=window)
+                        self.state = json.loads(json.dumps(self.state))
+                        self.assertEqual(self.rows(), set(), at)
+                    self.tick(due, maintenance=window)
+                    self.assertEqual(self.rows(), {"source:controller"})
+                    # The full time ran on: the server's outage alerts as soon as the window ends.
+                    self.tick(due + 60)
+                    self.assertEqual(self.rows(), {"source:server", "source:controller"})
+
+    def test_a_window_opened_over_a_state_without_fault_times_keeps_the_full_count(self):
+        self.down("server", "controller")
+        for at in range(0, 240, 60):
+            self.tick(at)
+        del self.state["collection_faults"]
+        self.tick(240, maintenance=self.window("source:server"))
+        self.assertEqual(self.rows(), {"source:controller"})
+
     def test_holding_every_check_of_a_source_does_not_hold_the_source(self):
         window = self.window("controller_tick")
         self.tick(0, maintenance=window)

@@ -588,14 +588,17 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
     # What the maintenance window doesn't hold. An unknown check outside it always counts, beside the
     # errors: the alert sends unknown checks only while collection fires. A window that names
     # collection holds what is neither a source nor a check, and the reset.
+    def held(fault):
+        """Whether the window holds an error, a check unknown for no other cause, or a reset."""
+        if fault in by_code:
+            return fault in held_names
+        # A cpu_ or gpu_ error is why that shortage check is unknown.
+        return (source_of(fault) in held_names
+                or fault[:4] in ("cpu_", "gpu_") and fault[:4] + "shortage" in held_names
+                or "collection" in held_names and source_of(fault) not in MAINTENANCE_SOURCES)
+
     reset, outstanding = not continuous, unknown
     if maintenance:
-        def held(error):
-            # A cpu_ or gpu_ error is why that shortage check is unknown.
-            return (source_of(error) in held_names
-                    or error[:4] in ("cpu_", "gpu_") and error[:4] + "shortage" in held_names
-                    or "collection" in held_names and source_of(error) not in MAINTENANCE_SOURCES)
-
         reset = reset and "collection" not in held_names
         outstanding = [e for e in errors if not held(e)] + [
             c["code"] for c in checks if c["state"] == "unknown" and not c.get("excused")]
@@ -621,10 +624,27 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
     unhealthy = bool(unknown) or not continuous
     before = previous.get("collection_elapsed")
     elapsed, carried = collection_hold(before, unhealthy)
+    # Each fault's own time, window or not. A window that opens during an outage, or names other
+    # checks than the last one, starts from the longest of the faults it doesn't hold.
+    faults = {*errors, *(c["code"] for c in checks if c["state"] == "unknown" and "cause" not in c
+                         and not (excused and c["code"] in ("controller_tick", *CONTROLLER_SIGNAL_CHECKS))),
+              *(() if continuous else ("reset",))}
+    timed = previous.get("collection_faults")
+    timed = timed if isinstance(timed, dict) else None
+    fault_times = {fault: collection_hold((timed or {}).get(fault), fault in faults)[1]
+                   for fault in sorted(faults | set(timed or {}))}
     # In a maintenance window what it doesn't hold is timed apart, so one failed read outside the
     # window still waits its hold. The full time runs on, and is what counts once the window ends.
-    outside, outside_carried = (collection_hold(previous.get("collection_outside", before), bool(outstanding) or reset)
-                                if maintenance else (elapsed, None))
+    outside, outside_carried = elapsed, None
+    if maintenance:
+        if previous.get("collection_outside_checks") == maintenance["checks"]:
+            started = previous.get("collection_outside")
+        elif timed is None:   # a state from before this was kept: early rather than late
+            started = before
+        else:
+            started = max((value for fault, value in timed.items()
+                           if type(value) in (int, float) and not held(fault)), default=None)
+        outside, outside_carried = collection_hold(started, bool(outstanding) or reset)
     checks.append({"code": "collection",
                    "state": ("firing" if outside is not None and outside >= COLLECTION_HOLD_S else "pending")
                    if unhealthy else "healthy", "duration_s": int(elapsed or 0),
@@ -653,7 +673,9 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
              "last_failure_at": max(failure_at, previous.get("last_failure_at", 0)),
              "maintenance_failure_at": maintenance_at,
              "collection_elapsed": carried, "archive_runs": archived_runs,
-             **({"collection_outside": outside_carried} if maintenance else {})}
+             "collection_faults": {fault: value for fault, value in fault_times.items() if value is not None},
+             **({"collection_outside": outside_carried, "collection_outside_checks": maintenance["checks"]}
+                if maintenance else {})}
     return document, state
 
 
