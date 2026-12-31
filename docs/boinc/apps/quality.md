@@ -76,7 +76,7 @@ On #529 version 2 raised image-checked Yiddish words from 23% to 59% and left En
 
 Version 5 is Xiaomi-OCR-0 (#1776) as Study 9 read with it: the prompt `Extract the text in the image.` before the image, thinking off, a 16,384-token context and at most 2,048 output tokens a crop, whatever its area. Only a job pinned to a Xiaomi-OCR-0 model reads with it, and such a job reads with nothing else.
 
-**Model pins.** A job's `model` names the model it must be read with (`xiaomi-ocr-0-q8`, `qwen3-vl-8b-q4km` or `qwen3-vl-2b-q8`). Jobs without one keep their identity and the plan class's choice. With one, `usnm_qwen` reads with that model's files or fails the unit (`model_pin_refused` in its `USNM_QWEN_FAILURE` report); it never falls back to another model, and a Qwen class never reads a Xiaomi-OCR-0 unit. The `_x08` classes (`mt_x08`, `apple_gpu_x08`, `nvidia_vulkan_x08`, `intel_vulkan_x08`, `amd_vulkan_x08`) take batch-108 units only, read pinned Xiaomi-OCR-0 units only and are closed. `native-qwen-cohort.php --plan-class x08 --root NAME [--root NAME ...] [--apply]` opens all five over the workunits of named Xiaomi-OCR-0 roots at once (#1867). The range runs from the roots' first workunit to their last, and the helper refuses it if any other batch-108 workunit lies inside. The #968 benchmark roots (`bench-968-x08-*`) open this way. The root of any other study (`<study>-x08`) also needs `--study`; its readings are for the comparison only and are never imported or published. A production root (`x08-*`) also needs `--production`. That switch stays off until the BOINC replicate is collected and scored: Xiaomi's BOINC CER must match the local evaluation container run within noise on the nine sets, with no blank-output cluster on any host class. `--plan-class x08 --stop` closes all five. The plan-policy refresh keeps an x08 range of any length. `qwen stage --model NAME` pins a root's jobs (version 5 by default for Xiaomi-OCR-0, whose engine lists it alone), and a root refuses a page staged for another reader, so 8B and 2B can be staged on the same crops in two roots (#968). `qwen submit --target native-xiaomi` sends them with `templates/usnm_qwen_x08_in`; Xiaomi-OCR-0's GGUF and projector are in `weights.lock` from 1.20 (served from R2 like the Qwen files, [Qwen model files on R2](../server/onprem.md#qwen-model-files-on-r2)). Xiaomi-OCR-0 is a benchmark reader only: no production feed or refill pins it. The validator never pairs a Xiaomi-OCR-0 result with another model's.
+**Model pins.** A job's `model` names the model it must be read with (`xiaomi-ocr-0-q8`, `qwen3-vl-8b-q4km` or `qwen3-vl-2b-q8`). Jobs without one keep their identity and the plan class's choice. With one, `usnm_qwen` reads with that model's files or fails the unit (`model_pin_refused` in its `USNM_QWEN_FAILURE` report); it never falls back to another model, and a Qwen class never reads a Xiaomi-OCR-0 unit. The `_x08` classes read pinned Xiaomi-OCR-0 units only and are closed: the four GPU classes (`apple_gpu_x08`, `nvidia_vulkan_x08`, `intel_vulkan_x08`, `amd_vulkan_x08`) take batch 108 only, and the CPU class `mt_x08` takes [batch 110 only](#xiaomi-ocr-0-on-the-cpu-mt_x08). `native-qwen-cohort.php --plan-class x08 --root NAME [--root NAME ...] [--apply]` opens the four GPU classes over the workunits of named Xiaomi-OCR-0 roots at once (#1867). The range runs from the roots' first workunit to their last, and the helper refuses it if any other batch-108 workunit lies inside. The #968 benchmark roots (`bench-968-x08-*`) open this way. The root of any other study (`<study>-x08`) also needs `--study`; its readings are for the comparison only and are never imported or published. A production root (`x08-*`) also needs `--production`. That switch stays off until the BOINC replicate is collected and scored: Xiaomi's BOINC CER must match the local evaluation container run within noise on the nine sets, with no blank-output cluster on any host class. `--plan-class x08 --stop` closes the four, and `--plan-class x08-cpu` does the same for `mt_x08` alone. The plan-policy refresh keeps an x08 range of any length. `qwen stage --model NAME` pins a root's jobs (version 5 by default for Xiaomi-OCR-0, whose engine lists it alone), and a root refuses a page staged for another reader, so 8B and 2B can be staged on the same crops in two roots (#968). `qwen submit --target native-xiaomi` sends them with `templates/usnm_qwen_x08_in`; Xiaomi-OCR-0's GGUF and projector are in `weights.lock` from 1.20 (served from R2 like the Qwen files, [Qwen model files on R2](../server/onprem.md#qwen-model-files-on-r2)). Xiaomi-OCR-0 is a benchmark reader only: no production feed or refill pins it. The validator never pairs a Xiaomi-OCR-0 result with another model's.
 
 `qwen stage --prompt-version` and `qwen_submit.py --prompt-version` choose it (default 1). `qwen_submit.py` defers a chunk (exit 75, READY kept) while any dispatchable app version can't read the version, and refuses a second version in one root. The feed stages 3, and 4 for Yiddish ([Request versions on the feed](#request-versions-on-the-feed)).
 
@@ -192,18 +192,34 @@ Plan classes are in `boinc/project/plan_class_spec.xml`. Since 2 November 2026 t
 
 - **Kept apart from GPU readings.** Its units are batch 110 and the four GPU classes take batch 108, so a CPU and a GPU never read copies of one unit. The results land in `results/110`, which no collector reads yet. Every result also records the device (`cpu`) and the engine build.
 - **Submitting.** `usnm-boinc qwen submit --target native-xiaomi-cpu`. A workunit is named by its job, so a job already sent with `--target native-xiaomi` can't be sent again with this one. The campaign feeds still submit to batch 108.
-- **Opening it.** `native-qwen-cohort.php --plan-class x08-cpu --workunit ID` (preview, then `--apply`), and `--plan-class x08-cpu --stop --apply` closes it. The GPU group `x08` doesn't open it. A window that an earlier `x08` range left on `mt_x08` survives a restart; close it once with `--stop`.
+- **Opening it.** `native-qwen-cohort.php --project PATH --plan-class x08-cpu --root NAME` (preview, then `--apply`) opens it over a root's units, with `--study` for a study's root, and `--project PATH --plan-class mt_x08 --workunit ID` over one unit. `--project PATH --plan-class x08-cpu --stop --apply` closes it. The GPU group `x08` doesn't open it. A window that an earlier `x08` range left on `mt_x08` survives a restart; close it once with `--stop`.
 - **Unit size.** The app stops at the job's `cpu_timeout_secs`, counted from the start of each run. Use at most 32 crops a unit and 14,400 seconds.
 - **Page mode** doesn't use it (see [page mode](#xiaomi-ocr-0-page-mode-held-assembly-judging-and-cost-1998)).
 
 **Measured (llama.cpp b12084, `Q8_0`, Intel Xeon Gold 6246 at 3.30 GHz, a server busy with other work, so elapsed times are high).** 32 page-size crops, each read at every thread count:
 
-| Threads | Mean s a crop | Median | Longest | CPU s a crop | Peak memory |
-| ------- | ------------- | ------ | ------- | ------------ | ----------- |
-| 4       | 30.2          | 18.3   | 203.9   | 112          | 2,539 MiB   |
-| 8       | 19.5          | 13.9   | 75.4    | 152          | 2,536 MiB   |
+| Threads | Mean s a crop | Median | Longest | CPU s a crop | Peak memory | Same text as the GPU reading |
+| ------- | ------------- | ------ | ------- | ------------ | ----------- | ---------------------------- |
+| 1       | 65.3          | 41.8   | 285.1   | 65           | 2,551 MiB   | 25 of 32                     |
+| 2       | 41.9          | 26.9   | 172.4   | 83           | 2,548 MiB   | 26 of 32                     |
+| 4       | 30.2          | 18.3   | 203.9   | 112          | 2,539 MiB   | 25 of 32                     |
+| 8       | 19.5          | 13.9   | 75.4    | 152          | 2,536 MiB   | 26 of 32                     |
 
-At 4 threads 25 of the 32 readings are the same text as the GPU reading of that crop, and at 8 threads 26; none is less than 95% similar. 28 of 32 are the same at 4 and 8 threads, so two CPU copies don't always agree exactly either. Peak memory is `llama-server` alone with its prompt cache off (`--cache-ram 0 --ctx-checkpoints 0`, which the app sets on the CPU). With the default cache it was 2,959 MiB after 21 crops and still growing.
+No reading is less than 95% similar to the GPU reading of the same crop. The runs at different thread counts agree with each other on 26 to 30 of the 32 crops, so two CPU copies don't always agree exactly either. The runs at 1 and 2 threads shared the server with the 612-crop run below, the other two did not.
+
+The 612 crops of [study 9](../../reports/2026-11-gpu-studies/report.md) (360 of them short Neue Zürcher Zeitung crops), read once at 4 threads: 4.7 s a crop on average, 2.1 s median, 99 s at most, 19 CPU seconds, 2,629 MiB at peak, none empty and none cut off. Character error rate against the study's references:
+
+| Reader                             | All 612 | NZZ (360) |
+| ---------------------------------- | ------- | --------- |
+| llama.cpp b12084, CPU (this run)   | 4.4%    | 8.0%      |
+| llama.cpp b12084, Vulkan GPU       | 4.6%    | 8.0%      |
+| llama.cpp CUDA, RTX 3090           | 4.3%    | 7.3%      |
+| llama.cpp b8799, CPU (the study's) | 5.8%    | 13.6%     |
+| Tesseract                          | 9.0%    | 13.4%     |
+
+The CPU and Vulkan readings from b12084 are the same text, apart from spacing, on 554 of the 612, at least 98% similar on 593, and under 95% on 6. CPU against CUDA is the same on 220 and under 95% on 132, which is what Vulkan against CUDA gives too (221 and 131).
+
+Peak memory is `llama-server` alone with its prompt cache off (`--cache-ram 0 --ctx-checkpoints 0`, which the app sets on the CPU). With the default cache it was 2,959 MiB after 21 crops and still growing.
 
 ### NVIDIA userspace in an LXC
 

@@ -384,8 +384,8 @@ impl Target {
 /// 6 GiB: the 8B model at Q4 needs about 7 GB of GPU memory and 4 GiB of
 /// RAM; the 2B model at Q8 about 3 GiB of RAM (`boinc/apps/qwen/`).
 pub const MEMORY_BOUND: &str = "6442450944";
-/// 3 GiB for a Xiaomi-OCR-0 unit on the CPU: `llama-server` peaked at 2.5 GiB over 32
-/// page-size crops, with its prompt cache off, and the app holds the page beside it.
+/// 3 GiB for a Xiaomi-OCR-0 unit on the CPU: `llama-server` peaked at 2.6 GiB over 612
+/// crops, with its prompt cache off, and the app holds the page beside it.
 pub const XIAOMI_CPU_MEMORY_BOUND: &str = "3221225472";
 
 pub fn create_work_args(job: &Job) -> Vec<String> {
