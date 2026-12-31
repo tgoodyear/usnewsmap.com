@@ -717,10 +717,10 @@ A reader has to compare each spool file with the record. A file in no unit's `fi
 
 **With `--curated-url`.** The record holds local paths and is read on the host that holds the spool, so it is never uploaded. A run given both `--curated-url` and `--out-dir` uploads the tables first, then writes the same bytes and the record to `--out-dir`. A failed upload leaves no new record. The bridge's `quality-collect` step does this in `<campaign>/curated-out/`.
 
-**`qwen page-collect`** writes the same record into its held root on every run, after its row files. `campaign` is the name of the staging root's directory. A page-mode unit has one page, and `accounted` is true in three cases:
+**`qwen page-collect`** writes the same record into its held root on every run, after its row files. `campaign` is the name of the staging root's directory. A page-mode unit has one page or is a bundle of several. `accounted` is true in three cases:
 
-- The page is held from this unit's result: this run wrote its `ours.xml`, `blocks.json` and row. When two units hold the same page, only the one whose text stays held is accounted for.
-- The canonical result did not finish, so it has no text, and this run wrote its cost row. That needs `--seen`.
+- Every page of the unit is held from this unit's result: this run wrote each page's `ours.xml`, `blocks.json` and row. When two units hold the same page, it counts only for the one whose text stays held. A bundle with some pages held and others refused has `accounted` false, so its files block the archive.
+- The canonical result did not finish, and this run wrote its cost row for every page of the unit. That needs `--seen`. Such a result can contain readings, those of the regions read before it stopped. This publication holds none of that text. It keeps only the cost rows, and the readings stay in the result's own files.
 - A unit BOINC gave up.
 
 A result that no agreeing pair judged and a refused page are listed with `accounted` false, since a later compare or a corrected staging copy can still make them collectable. A unit of the root that is not page-mode is counted in `staged` and gets no entry, so its files block the archive as `not_listed`.

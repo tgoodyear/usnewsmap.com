@@ -281,10 +281,32 @@ class SpoolAccount(unittest.TestCase):
                              [f"{root}: {record} is not the record of the {file} beside it, so it covers nothing"])
             (held / file).write_bytes(kept)
         _, report = self.run_tool([f"{root}={held / 'vlm_page_cost.jsonl'}"])
-        self.assertIn("is not the record of the ocr_outputs.jsonl beside it", report["blockers"][0])
+        self.assertEqual(report["blockers"], [f"{root}: {record} is the record of ocr_outputs.jsonl, "
+                                              "not of vlm_page_cost.jsonl, so it covers nothing"])
         self.cover(tables={"vlm_page_cost.jsonl": tables["vlm_page_cost.jsonl"]})
         _, report = self.run_tool()
         self.assertIn("it names no pages.parquet and no ocr_outputs.jsonl", report["blockers"][0])
+
+    def test_an_empty_table_of_another_name_is_refused(self):
+        # Only give-ups: both row files are empty, so they have the same digest and only the
+        # name tells them apart.
+        root, held, _ = self.page_mode("pages", [1])
+        self.gave_up(1)
+        main, cost = held / "ocr_outputs.jsonl", held / "vlm_page_cost.jsonl"
+        main.write_bytes(b"")
+        self.assertEqual(main.read_bytes(), cost.read_bytes())
+        empty = hashlib.sha256(b"").hexdigest()
+        self.cover(tables={main.name: empty, cost.name: empty})
+        _, report = self.run_tool()
+        self.assertEqual((report["blockers"], self.coverage(report, "pages")["covered"]), ([], 1))
+        refused = [f"{root}: {held / 'qwen-coverage.json'} is the record of ocr_outputs.jsonl, "
+                   "not of vlm_page_cost.jsonl, so it covers nothing"]
+        wrong = [f"{root}={cost}"]
+        self.assertEqual(self.run_tool(wrong)[1]["blockers"], refused)
+        main.write_bytes(b"later rows\n")
+        self.assertEqual(self.run_tool(wrong)[1]["blockers"], refused)
+        main.unlink()
+        self.assertEqual(self.run_tool(wrong)[1]["blockers"], refused)
 
     def test_a_record_of_another_root_or_spool_covers_nothing(self):
         self.quiet_spool()

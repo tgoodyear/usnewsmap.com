@@ -154,9 +154,12 @@ def read_coverage(table, root, spool):
             raise ValueError(f"it names no {PAGES_TABLE} and no {PAGE_MODE_TABLE}")
         if record.get("qwen_root") != str(root):
             raise NoRecord(f"{path} is the record of {record.get('qwen_root')}, not of {root}")
+        # A digest alone can't tell the tables apart: two empty row files have the same one.
+        if table.name != main:
+            raise NoRecord(f"{path} is the record of {main}, not of {table.name}, so it covers nothing")
         for name, digest in sorted(tables.items()):
             # The record names the tables it was written with by file name, in its own directory.
-            beside = table if name == main else path.with_name(name)
+            beside = path.with_name(name)
             if not isinstance(name, str) or os.path.basename(name) != name or not beside.is_file() \
                     or sha256_file(beside) != digest:
                 raise NoRecord(f"{path} is not the record of the {name} beside it, so it covers nothing")
