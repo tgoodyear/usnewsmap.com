@@ -319,8 +319,9 @@ class TestSetupWithVm(unittest.TestCase):
         self.assertEqual(backup.read_text(), before)
         self.calls.clear()
         self.setup(apply=True)
-        self.assertNotIn("--read_cc_config", self.calls)
         self.assertEqual(backup.read_text(), before)
+        # Reloaded all the same: the first run's reload may have failed.
+        self.assertIn("--read_cc_config", self.calls)
 
     def test_new_attachment_gets_the_limits_after_it(self) -> None:
         (self.dir / "client_state.xml").unlink()
@@ -363,6 +364,17 @@ class TestSetupWithVm(unittest.TestCase):
             self.assertEqual(self.setup()["mode"], "check-only")
             with self.assertRaisesRegex(MacSetupError, "sudo"):
                 self.setup(apply=True)
+        self.assertFalse((self.dir / "global_prefs_override.xml").exists())
+        self.assertEqual(self.calls, [])
+
+    def test_backup_we_may_not_write_stops_before_any_change(self) -> None:
+        self.config.write_text("<app_config/>", encoding="utf-8")
+        backup = self.project / "app_config.xml.usnm-backup"
+        backup.write_text("old", encoding="utf-8")
+        with mock.patch("os.access", side_effect=lambda path, _: Path(path) != backup):
+            with self.assertRaisesRegex(MacSetupError, "sudo"):
+                self.setup(apply=True)
+        self.assertEqual(self.config.read_text(), "<app_config/>")
         self.assertFalse((self.dir / "global_prefs_override.xml").exists())
         self.assertEqual(self.calls, [])
 

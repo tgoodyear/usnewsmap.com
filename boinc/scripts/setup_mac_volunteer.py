@@ -65,6 +65,7 @@ PODMAN_PATHS = (
     Path("/usr/local/bin/podman"),
 )
 RAISE_MEMORY_DOC = "docs/boinc/volunteer/README.md#raise-the-vms-memory"
+BACKUP_NAME = "app_config.xml.usnm-backup"
 
 
 class MacSetupError(RuntimeError):
@@ -356,15 +357,18 @@ def require_writable(path: Path) -> None:
     folder = path.parent
     while not folder.exists():
         folder = folder.parent
-    if not os.access(folder, os.W_OK) or (path.exists() and not os.access(path, os.W_OK)):
-        raise PermissionError(f"not writable: {path}")
+    if not os.access(folder, os.W_OK):
+        raise PermissionError(f"not writable: {folder}")
+    for file in (path, path.with_name(BACKUP_NAME)):
+        if file.exists() and not os.access(file, os.W_OK):
+            raise PermissionError(f"not writable: {file}")
 
 
 def write_app_config(path: Path, text: str) -> list[str]:
     """Write in place, so the file keeps its owner and mode. The previous version is kept beside it."""
     actions = []
     if path.exists():
-        backup = path.with_name("app_config.xml.usnm-backup")
+        backup = path.with_name(BACKUP_NAME)
         backup.write_bytes(path.read_bytes())
         actions.append(f"saved the previous version as {backup}")
         path.write_text(text, encoding="utf-8")
@@ -431,6 +435,9 @@ def setup_mac(
         if attached:
             if limits_xml is not None:
                 actions += write_app_config(limits_path, limits_xml)
+            if limits is not None:
+                # Also when the file was right already: an earlier run may have written it and
+                # then failed to reload it.
                 run_boinccmd(boinccmd, data_dir, ["--read_cc_config"])
                 actions.append("reloaded app_config.xml")
             run_boinccmd(boinccmd, data_dir, ["--project", project_url, "update"])
