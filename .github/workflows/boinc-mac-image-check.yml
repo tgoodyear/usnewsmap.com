@@ -1,0 +1,30 @@
+name: boinc-mac-image-check
+# A published usnm_ocr version on GitHub's Macs, with the version's own wrapper and a real Podman:
+# pauses, a restart and the text (docs/boinc/apps/images.md). It reads from public addresses only,
+# and publishes nothing.
+run-name: boinc-mac-image-check (${{ inputs.version || '1.14' }})
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: A published usnm_ocr version such as 1.14, also one on hold
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/boinc-mac-image-check.yml
+      - boinc/scripts/check-mac-ocr-image.sh
+      - boinc/scripts/check_mac_ocr_image.py
+permissions:
+  contents: read
+jobs:
+  check:
+    # Intel only: Podman's VM can't run on GitHub's Apple Silicon runners, which are VMs themselves.
+    timeout-minutes: 90
+    runs-on: macos-15-intel
+    env:
+      VERSION: ${{ inputs.version || '1.14' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: boinc/scripts/check-mac-ocr-image.sh --version "$VERSION"
