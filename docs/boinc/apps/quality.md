@@ -677,13 +677,15 @@ An empty `blockers` list does not make a spool ready to archive. Limits that rem
 ```
 python3 boinc/scripts/spool_archive.py --spool /project/usnmocr/results/8 \
     --campaign /project/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
-    --campaign ... --archive-dir <archive>/8 [--expect-files N --apply]
+    --campaign ... --feed-campaign <name> [--feed-campaign ...] \
+    --archive-dir <archive>/8 [--expect-files N --apply]
 ```
 
 It runs the count above and is refused while `blockers` is not empty. On top of the count:
 
 - Every campaign given needs its coverage record beside the table given, even a campaign with no file in this spool. A campaign without a table or without a usable record is refused.
 - Only files a record covers are planned, with the size and modification time the record lists. A spool file no record covers, or one that changed since the listing, is a blocker. The intent file names the files as the records list them.
+- A campaign the scheduled feed collects is refused, on a first run and on a resume. `quality_results.py` and `quality_results_partial.py` (`boinc/scripts/onprem/quality-feed/`) build the batch paths themselves and take no archive path, so they would read the emptied spool. The feed's list is on the host that runs them, where this tool can't read it, so the operator gives it: `--feed-campaign` once for each name in `CAMPAIGN`, `NATIVE_QWEN_ARGS` and `X08_QWEN_ARGS` of its `/etc/usnm/quality-results*.env` files, or `--no-feed-campaigns` when the feed's units are stopped and disabled. An unset variable means the default in the unit file. One of the two is required, and a path in place of a name is refused.
 - Before it reads the intent or the receipt, it takes an exclusive lock on `<archive-dir>/.lock` and holds it until the receipt is written. A second run while one holds the lock is refused and reads nothing. It also locks the spool directory itself, so two runs that archive one spool into two archive directories can't both go on. The count and the intent come from listings taken under both locks, and a plan with no file is refused. Only `--apply` creates the lock file. A dry run where it does not exist yet takes no lock and writes nothing, since an `--apply` run creates it before any other file.
 - Each file is copied, read back and compared by SHA-256. Then, before the first removal, it syncs `files/`, the archive directory and each of its ancestors up to `/`, as `crates/usnm-boinc/src/qwen/retain.rs` does for retained evidence. A resume does the same before it removes anything more.
 - Each file's size and time are read again right before its removal, and the spool is listed once more before the receipt.
@@ -691,7 +693,7 @@ It runs the count above and is refused while `blockers` is not empty. On top of 
 
 A run stopped half way is resumed with the same arguments. The intent names the files, and a resume is refused while a root of the plan has a `HOLD` file.
 
-What it cannot see, and the operator checks before `--apply`: that the BOINC database holds no unsent or in-progress workunit of the batch, and that every collect that reads the batch directory is stopped. Collect stays stopped until `<archive-dir>/receipt.json` exists, and is then pointed at `<archive-dir>/files`. The scheduled runners `boinc/scripts/onprem/quality-feed/quality_results.py` and `quality_results_partial.py` build the batch paths themselves and take no archive path. Until they do, a campaign they collect is not archived, because restarting them unchanged would read the emptied spool. A campaign collected only by `qwen page-collect` or with `--curated-url` has no record, so its spool cannot be archived yet.
+What it cannot see, and the operator checks before `--apply`: that the BOINC database holds no unsent or in-progress workunit of the batch, and that every collect that reads the batch directory is stopped. Collect stays stopped until `<archive-dir>/receipt.json` exists, and is then pointed at `<archive-dir>/files`. The feed list given is taken as it is, so the operator also checks that it is the one the feed runs with. A campaign must not go back on the scheduled feed after its spool is archived. A campaign collected only by `qwen page-collect` or with `--curated-url` has no record, so its spool cannot be archived yet.
 
 ### The Qwen coverage record (#2407)
 
