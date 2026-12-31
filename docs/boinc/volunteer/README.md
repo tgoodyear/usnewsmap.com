@@ -300,7 +300,9 @@ documented Linux multi-CPU and GPU pilot requirements or task resource limits.
    no `usnm_gold` work, that one place stays empty.
 
    - The preview shows the limits under `container_task_limits` and writes nothing.
-     `--apply` writes them, and BOINC reads them without a restart.
+     `--apply` writes them, and BOINC reads them without a restart. If tasks already
+     run out of memory, click **No new tasks** and let the container tasks finish
+     first: a paused task keeps its memory in the VM.
    - Every other setting in the file stays, and so does a limit of yours that is
      lower. The previous version is saved beside it as
      `app_config.xml.usnm-backup`.

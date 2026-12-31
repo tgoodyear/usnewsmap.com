@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -375,6 +376,37 @@ class TestSetupWithVm(unittest.TestCase):
             with self.assertRaisesRegex(MacSetupError, "sudo"):
                 self.setup(apply=True)
         self.assertEqual(self.config.read_text(), "<app_config/>")
+        self.assertFalse((self.dir / "global_prefs_override.xml").exists())
+        self.assertEqual(self.calls, [])
+
+    def test_new_files_get_the_owner_of_the_project_directory(self) -> None:
+        """BOINC refuses to start when root owns a file in a project directory."""
+        real = os.stat(self.project)
+        owned = os.stat_result((*real[:4], 501, 502, *real[6:]))
+        stat = Path.stat
+
+        def fake_stat(path: Path, **kwargs: object) -> os.stat_result:
+            return owned if path == self.project else stat(path, **kwargs)
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch.object(Path, "stat", fake_stat),
+            mock.patch("os.chown") as chown,
+        ):
+            self.setup(apply=True)
+            self.assertEqual(chown.call_args_list, [mock.call(self.config, 501, 502)])
+            chown.reset_mock()
+            # A config that was already there keeps its owner. Its backup is new.
+            self.config.write_text("<app_config/>", encoding="utf-8")
+            self.setup(apply=True)
+        backup = self.project / "app_config.xml.usnm-backup"
+        self.assertEqual(chown.call_args_list, [mock.call(backup, 501, 502)])
+
+    def test_new_file_for_another_owner_needs_root_before_any_change(self) -> None:
+        with mock.patch("os.geteuid", return_value=os.stat(self.project).st_uid + 1):
+            with self.assertRaisesRegex(MacSetupError, "sudo"):
+                self.setup(apply=True)
+        self.assertFalse(self.config.exists())
         self.assertFalse((self.dir / "global_prefs_override.xml").exists())
         self.assertEqual(self.calls, [])
 

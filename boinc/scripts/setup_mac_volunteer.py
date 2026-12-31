@@ -353,7 +353,8 @@ def merge_app_limits(
 
 
 def require_writable(path: Path) -> None:
-    """Fail before anything is changed when the limits can't be written."""
+    """Fail before anything is changed when the limits can't be written, or when a new file could not
+    be given to BOINC (see give_to_boinc)."""
     folder = path.parent
     while not folder.exists():
         folder = folder.parent
@@ -362,20 +363,39 @@ def require_writable(path: Path) -> None:
     for file in (path, path.with_name(BACKUP_NAME)):
         if file.exists() and not os.access(file, os.W_OK):
             raise PermissionError(f"not writable: {file}")
+    creates = not path.exists() or not path.with_name(BACKUP_NAME).exists()
+    if creates and os.geteuid() not in (0, folder.stat().st_uid):
+        raise PermissionError(f"only root can make a file for the owner of {folder}")
+
+
+def give_to_boinc(path: Path) -> None:
+    """Give a new file the owner and group of its project directory.
+
+    BOINC on a Mac checks them at start, and refuses to run when a file in a project directory
+    belongs to anyone but its own users, such as root under sudo.
+    """
+    folder, file = path.parent.stat(), path.stat()
+    if (file.st_uid, file.st_gid) != (folder.st_uid, folder.st_gid):
+        os.chown(path, folder.st_uid, folder.st_gid)
 
 
 def write_app_config(path: Path, text: str) -> list[str]:
-    """Write in place, so the file keeps its owner and mode. The previous version is kept beside it."""
+    """Write in place, so an existing file keeps its owner and mode. The previous version is kept
+    beside it."""
     actions = []
     if path.exists():
         backup = path.with_name(BACKUP_NAME)
+        new_backup = not backup.exists()
         backup.write_bytes(path.read_bytes())
+        if new_backup:
+            give_to_boinc(backup)
         actions.append(f"saved the previous version as {backup}")
         path.write_text(text, encoding="utf-8")
     else:
         path.write_text(text, encoding="utf-8")
         # The client runs as another user and must be able to read it.
         path.chmod(0o644)
+        give_to_boinc(path)
     actions.append(f"wrote {path}")
     return actions
 
