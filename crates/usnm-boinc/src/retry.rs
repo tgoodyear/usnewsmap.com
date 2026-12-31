@@ -1,6 +1,6 @@
 //! Deliberate, journalled retry of a settled terminal single-page workunit.
 use crate::{atomic, dir, load, read, save, LedgerRow, Lock, Record, Stage, TerminalFailure};
-use anyhow::{ensure, Context};
+use anyhow::{bail, ensure, Context};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -8,7 +8,7 @@ use usnm_ocr_contract::boinc;
 use usnm_ocr_contract::message::{Cause, DeadLetter};
 use usnm_ocr_local::boinc::Snapshot;
 use usnm_state::state::State;
-use usnm_store::queue::{Queue, BULK, DEADLETTER, PRIORITY};
+use usnm_store::queue::{Queue, BULK, PRIORITY};
 use usnm_store::ObjectStore;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -723,10 +723,20 @@ pub async fn dead_letter(
         ensure!(receipt == digest, "retry dead-letter receipt changed");
         return Ok(crate::claim::DeadLettered::Already);
     }
-    // Like claim dead letters, lost send acknowledgement can duplicate an event.
-    // The durable payload retains its identity and the native retry-time fence.
-    queue.send(DEADLETTER, &text).await?;
-    if !handoff.put_new(&sent, digest.clone(), "text/plain").await? {
+    // As for a claim's dead letter, a receipt written before the send stops a second copy
+    // (#1698). `.sent` stays the proof that it went, also for older images.
+    let receipt = crate::claim::retry_dead_letter_receipt_path(&record.job.id);
+    let what = format!("job {}", record.job.id);
+    let recorded = crate::claim::send_dead_letter(handoff, queue, &receipt, &letter, &what).await?;
+    let marked = handoff.put_new(&sent, digest.clone(), "text/plain").await;
+    let new = match (marked, recorded) {
+        (Ok(new), _) => new,
+        (Err(e), Ok(())) => return Err(e.into()),
+        (Err(e), Err(receipt)) => {
+            bail!("{e}; the dead letter went, but that was not recorded: {receipt}")
+        }
+    };
+    if !new {
         ensure!(
             handoff.get(&sent).await?.as_ref() == Some(&digest),
             "retry dead-letter receipt differs"
@@ -742,6 +752,7 @@ mod tests {
     use usnm_ocr_contract::boinc::Job;
     use usnm_ocr_local::ledger;
     use usnm_state::docs::MemoryDocs;
+    use usnm_store::queue::DEADLETTER;
 
     #[test]
     fn a_native_retry_keeps_the_build_and_is_never_for_a_line_job() {
@@ -773,6 +784,157 @@ mod tests {
             assert!(native_retry_timeout(&job, Some(3600)).is_err());
             assert!(native_retry_timeout(&job, None).is_err());
         }
+    }
+
+    /// While `broken`, refuses a queue's sends, a store's `.sent` marks and, with `receipts`
+    /// too, a new state in an existing receipt.
+    #[derive(Debug)]
+    struct Unreliable<T> {
+        inner: T,
+        broken: bool,
+        receipts: bool,
+    }
+    #[async_trait::async_trait]
+    impl Queue for Unreliable<usnm_store::queue::LocalQueue> {
+        async fn receive(
+            &self,
+            queue: &str,
+            visibility: std::time::Duration,
+        ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
+            self.inner.receive(queue, visibility).await
+        }
+        async fn delete(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
+            self.inner.delete(msg).await
+        }
+        async fn send(&self, queue: &str, text: &str) -> anyhow::Result<()> {
+            ensure!(!self.broken, "send: queue is full");
+            self.inner.send(queue, text).await
+        }
+        async fn approximate_count(&self, queue: &str) -> anyhow::Result<u64> {
+            self.inner.approximate_count(queue).await
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for Unreliable<Arc<dyn ObjectStore>> {
+        async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+            self.inner.get(path).await
+        }
+        async fn put_new(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<bool, usnm_store::StoreError> {
+            if self.broken && path.ends_with(".sent") {
+                return Err(usnm_store::StoreError::Io("mark not written".into()));
+            }
+            self.inner.put_new(path, body, content_type).await
+        }
+        async fn put(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<(), usnm_store::StoreError> {
+            if self.broken && self.receipts {
+                return Err(usnm_store::StoreError::Io("receipt not written".into()));
+            }
+            self.inner.put(path, body, content_type).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+            self.inner.list(prefix).await
+        }
+    }
+
+    fn failed_job() -> Record {
+        let job: Job = serde_json::from_str(include_str!(
+            "../../usnm-ocr-contract/src/fixtures/boinc-tesseract.json"
+        ))
+        .unwrap();
+        Record {
+            job,
+            plan: "reviewed-retry".into(),
+            stage: Stage::Failed,
+            stamp: "prior".into(),
+            error: Some("BOINC workunit failed for good".into()),
+            terminal: Some(TerminalFailure::from_marker(Some(b"0x2\n"))),
+            retry: None,
+            ledger: None,
+            bundle: None,
+            unbundled: None,
+            left_bundle: None,
+            held: None,
+            origin: None,
+            engine_failure: None,
+            result_exit_status: None,
+            reread: None,
+            exporter_build: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_dead_letter_that_went_unrecorded_is_not_sent_again() {
+        use crate::claim::DeadLettered;
+        let record = failed_job();
+        for receipts in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let handoff = usnm_store::open(temp.path().join("handoff").to_str().unwrap()).unwrap();
+            let queue = usnm_store::queue::LocalQueue::new(temp.path().join("queue"));
+            let store = Unreliable {
+                inner: handoff.clone(),
+                broken: true,
+                receipts,
+            };
+            let error = dead_letter(&record, &store, &queue).await.unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("mark not written"), "{error}");
+            assert_eq!(error.contains("receipt not written"), receipts, "{error}");
+            let next = dead_letter(&record, handoff.as_ref(), &queue).await;
+            if receipts {
+                // Nothing says that it went, so an operator looks and says so.
+                let error = next.unwrap_err().to_string();
+                assert!(error.contains("may have been sent"), "{error}");
+                let path = crate::claim::retry_dead_letter_receipt_path(&record.job.id);
+                let receipt = String::from_utf8(handoff.get(&path).await.unwrap().unwrap());
+                let settled = receipt.unwrap().replace("\"sending\"", "\"sent\"");
+                handoff
+                    .put(&path, settled.into_bytes(), "application/json")
+                    .await
+                    .unwrap();
+                let done = dead_letter(&record, handoff.as_ref(), &queue).await;
+                assert_eq!(done.unwrap(), DeadLettered::Done);
+            } else {
+                assert_eq!(next.unwrap(), DeadLettered::Done);
+            }
+            let again = dead_letter(&record, handoff.as_ref(), &queue).await;
+            assert_eq!(again.unwrap(), DeadLettered::Already);
+            assert_eq!(queue.approximate_count(DEADLETTER).await.unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_dead_letter_the_queue_refused_is_sent_by_the_next_try() {
+        let record = failed_job();
+        let temp = tempfile::tempdir().unwrap();
+        let handoff = usnm_store::open(temp.path().join("handoff").to_str().unwrap()).unwrap();
+        let queue = |broken| Unreliable {
+            inner: usnm_store::queue::LocalQueue::new(temp.path().join("queue")),
+            broken,
+            receipts: false,
+        };
+        for _ in 0..2 {
+            let refused = dead_letter(&record, handoff.as_ref(), &queue(true)).await;
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("queue is full"), "{error}");
+        }
+        let queue = queue(false);
+        assert_eq!(
+            dead_letter(&record, handoff.as_ref(), &queue)
+                .await
+                .unwrap(),
+            crate::claim::DeadLettered::Done
+        );
+        assert_eq!(queue.approximate_count(DEADLETTER).await.unwrap(), 1);
     }
 
     #[tokio::test]
