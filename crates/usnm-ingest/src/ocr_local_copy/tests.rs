@@ -116,6 +116,24 @@ async fn copies_what_is_missing_read_only_and_skips_requests() {
 }
 
 #[tokio::test]
+async fn a_copy_keeps_the_time_the_object_was_created() {
+    let f = fixture(false);
+    let created = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(f.root.join("ocr-local/alto/a.node.1.xml"))
+        .unwrap()
+        .set_modified(created)
+        .unwrap();
+    let report = copy_objects(f.store.as_ref(), &options(&f.dest))
+        .await
+        .unwrap();
+    assert!(report.ok);
+    let copy = std::fs::metadata(f.dest.join("alto/a.node.1.xml")).unwrap();
+    assert_eq!(copy.modified().unwrap(), created);
+}
+
+#[tokio::test]
 async fn a_seeded_file_is_kept_and_verify_reads_only_the_copy() {
     let f = fixture(false);
     std::fs::create_dir_all(f.dest.join("alto")).unwrap();

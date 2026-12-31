@@ -50,6 +50,10 @@ The command is `crates/usnm-ingest/src/cli/ocr_local_copy.rs` and the logic `cra
 
    The run checks and copies 8 runs of objects at once (`--jobs`) and logs a progress line as each run of 250 ends. A seeded dataset on a busy spinning pool read one file at a time at under 1 MB/s, so one at a time is not enough there.
 
+## File times
+
+Each new copy keeps the time the lake created the object as its modification time. The site compares a revocation's `from` with that time when it reads the dataset. Copies made by earlier versions have the time of copying, and the command doesn't change them: correct those times before using a revocation with `from`, or older readings copied after it are hidden too.
+
 ## The alert
 
 A run fails, and the unit with it, when an object is still missing, different or unverified more than 48 hours after it was written. Only `--verify` reports unverified objects: those listed with no Content-MD5, which it can't check. `/var/lib/usnm-ocr-local-copy/status.json` has `ok`, the counts, the first overdue paths and every path that differs. home-infra's watcher reads it each hour.
