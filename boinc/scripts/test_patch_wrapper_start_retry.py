@@ -28,9 +28,10 @@ SOURCE = "".join(old for old, _ in PATCH.REPLACEMENTS)
 # The two ways out, as BOINC's library ends the process.
 HARNESS = r'''#include <cstdio>
 #include <cstdlib>
+#define TEMPORARY_EXIT_FILE "boinc_temporary_exit"
 static void boinc_finish(int status) { exit(status); }
 static int boinc_temporary_exit(int delay, const char* reason) {
-    FILE* f = fopen("boinc_temporary_exit", "w");
+    FILE* f = fopen(TEMPORARY_EXIT_FILE, "w");
     fprintf(f, "%d\n%s\n", delay, reason);
     fclose(f);
     exit(0);
@@ -93,6 +94,10 @@ class StartRetry(unittest.TestCase):
 
             self.assertEqual([end() for _ in range(5)],
                              [(0, 600), (0, 1200), (0, 1800), (1, False), (1, False)])
+            # A request the worker left doesn't keep a task that has used its tries.
+            request.write_text("300\n")
+            self.assertEqual(subprocess.run(["./end"], cwd=slot, stderr=subprocess.DEVNULL).returncode, 1)
+            self.assertFalse(request.exists())
             for broken in ("", "x", "-1\n"):
                 with self.subTest(broken):
                     count.write_text(broken)

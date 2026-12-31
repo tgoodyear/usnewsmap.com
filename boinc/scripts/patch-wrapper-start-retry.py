@@ -57,6 +57,9 @@ static void retry_start_later() {
             boinc_temporary_exit(600*failures, "The container could not be started");
         }
     }
+    // The worker may have asked for a restart meanwhile. The client would follow that request
+    // instead of failing the task.
+    remove(TEMPORARY_EXIT_FILE);
     boinc_finish(1);
 }
 
