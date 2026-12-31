@@ -4,7 +4,7 @@ Part of the [operations guide](README.md). This is the checklist for [#1101](htt
 
 Public serving moved on-prem at 02:01:07 UTC on 31 October 2026 ([cutover receipt](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6537903917)). [ADR-0029](../design/adr/0029-onprem-primary-azure-failover.md) keeps Azure as a cold spare behind a health-driven Worker, so ADR-0027's Phase 4 deletions are gone, but these measurements and gates still apply to serving on-prem.
 
-An item is done when it has evidence or a disposition the maintainer has approved. The statuses below are as of **4 November 2026**. Earlier results that came from other hardware or other conditions (the HDD benchmark, the dev container's reboot) are listed as context, not as the Phase 2 result.
+An item is done when it has evidence or a disposition the maintainer has approved. The statuses below are as of **31 December 2026**. M2, M5, M6, M7, M11 and M14 have no newer result in this repository or its issues than the 4 November snapshot. Facts marked "operator's notes" come from the maintenance notes kept outside this repository, and nobody read them back from the host for this update. Earlier results that came from other hardware or other conditions (the HDD benchmark, the dev container's reboot) are listed as context, not as the Phase 2 result.
 
 ## Categories
 
@@ -16,32 +16,32 @@ Don't commit private addresses, private host names, account ids or tokens with t
 
 ## Summary
 
-| ID  | Item                                                 | Category              | Status, 4 Nov 2026                                                      |
-| --- | ---------------------------------------------------- | --------------------- | ----------------------------------------------------------------------- |
-| M1  | Cold-search latency on the NVMe vs Azure             | Drill                 | Open. HDD result only; no NVMe result published                         |
-| M2  | TTFB, assets and LCP from several regions            | Read-only             | Partial: a few samples from the operator's network                      |
-| M3  | 30 days of traffic vs Workers Free and the uplink    | Read-only             | Open. Window ends 30 Nov 2026                                           |
-| M4  | Fallback cold-cache load, no-connector response, XFF | Drill                 | Partial: ADR-0029 failover drills; the three named checks not recorded  |
-| M5  | Does `cloudflared` add an `X-Forwarded-For` entry    | Drill                 | Open                                                                    |
-| M6  | Forced upstream failure leaves no query or IP in log | Drill                 | Open. Redaction is in code; the drill isn't recorded                    |
-| M7  | Sustained upstream throughput; static home IP        | Drill + owner         | Open. Link speed only                                                   |
-| M8  | Current zone settings                                | Read-only             | Partial: public inference; Speed Brain appears on                       |
-| M9  | M.2 slot vs SATA ports                               | Read-only             | Answered: all six SATA ports enumerate with the NVMe in                 |
-| M10 | Azure certificate renewal lead time                  | Read-only             | Superseded by DNS-01 origin TLS; disposition needed                     |
-| M11 | Security Analytics / Events and the query string     | Read-only             | Open                                                                    |
-| M12 | Share of the lake's Hot reads that is the index      | Read-only             | Open; likely superseded; disposition needed                             |
-| M13 | Cloudflare Load Balancing prices                     | Read-only             | Answered: from $5 a month; not chosen (ADR-0029)                        |
-| M14 | On-prem power draw                                   | Owner                 | Open                                                                    |
-| G1  | UPS for the host and the network gear, USB shutdown  | Owner                 | Not met as far as the host shows: no UPS tooling and no UPS on USB      |
-| G2  | BIOS powers on after a power loss                    | Owner                 | Unknown                                                                 |
-| G3  | Plug-in Intel NIC                                    | Read-only, then owner | Not met: only the onboard I219-V                                        |
-| G4  | 30 days at 99.0%, fallback answers counted as down   | Read-only             | In progress; fallback counts aren't exported, so early days are unknown |
-| G5  | Rehearsed reboot                                     | Drill                 | Not met: no host boot since the cutover                                 |
-| G6  | NVMe holds the serving index (ADR-0027 decision 5)   | Read-only + decision  | Installed (2 TB, one version); decision 5's two versions don't fit      |
+| ID  | Item                                                 | Category              | Status, 31 Dec 2026                                                                  | Next to act                        |
+| --- | ---------------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------ | ---------------------------------- |
+| M1  | Cold-search latency on the NVMe vs Azure             | Drill                 | Open. HDD result only, plus a few single searches on 5 Nov                           | Maintainer: window                 |
+| M2  | TTFB, assets and LCP from several regions            | Read-only             | Partial: a few samples from the operator's network                                   | Agent                              |
+| M3  | 30 days of traffic vs Workers Free and the uplink    | Read-only             | Open. The window ended on 30 Nov 2026. No figures are posted                         | Maintainer: read token             |
+| M4  | Fallback cold-cache load, no-connector response, XFF | Drill                 | Partial: ADR-0029 failover drills. The three named checks are not recorded           | Maintainer: window, disposition    |
+| M5  | Does `cloudflared` add an `X-Forwarded-For` entry    | Drill                 | Open                                                                                 | Maintainer: window                 |
+| M6  | Forced upstream failure leaves no query or IP in log | Drill                 | Open. Redaction is in code. The drill isn't recorded                                 | Maintainer: window                 |
+| M7  | Sustained upstream throughput; static home IP        | Drill + owner         | Open. Link speed only                                                                | Maintainer: window. Owner: address |
+| M8  | Current zone settings                                | Read-only             | Partial: Terraform owns the cache rules, not the zone settings. Speed Brain is on    | Maintainer: read token, decision   |
+| M9  | M.2 slot vs SATA ports                               | Read-only             | Answered: all six SATA ports enumerate with the NVMe in                              | None                               |
+| M10 | Azure certificate renewal lead time                  | Read-only             | Superseded by DNS-01 origin TLS, which renewed on 28 Dec 2026                        | Maintainer: disposition            |
+| M11 | Security Analytics / Events and the query string     | Read-only             | Open                                                                                 | Maintainer: read token             |
+| M12 | Share of the lake's Hot reads that is the index      | Read-only             | Open, probably superseded                                                            | Maintainer: disposition            |
+| M13 | Cloudflare Load Balancing prices                     | Read-only             | Answered: from $5 a month; not chosen (ADR-0029)                                     | None                               |
+| M14 | On-prem power draw                                   | Owner                 | Open                                                                                 | Owner                              |
+| G1  | UPS for the host and the network gear, USB shutdown  | Owner                 | Not met: the serving host has no UPS                                                 | Owner                              |
+| G2  | BIOS powers on after a power loss                    | Owner                 | Partial: it booted by itself after a power cut on 31 Dec. The setting isn't recorded | Owner: read the setting            |
+| G3  | Plug-in Intel NIC                                    | Read-only, then owner | Not met: the LAN link still uses the onboard I219-V                                  | Owner                              |
+| G4  | 30 days at 99.0%, fallback answers counted as down   | Read-only             | Not met: the window ended on 30 Nov and the fallback counts weren't exported         | Maintainer: decision               |
+| G5  | Rehearsed reboot                                     | Drill                 | Not met: several restarts since the cutover, none of them rehearsed                  | Maintainer: window                 |
+| G6  | NVMe holds the serving index (ADR-0027 decision 5)   | Read-only + decision  | Not met: the index is now on a SATA SSD, one version                                 | Maintainer: decision               |
 
 ## Read-only snapshot, 4 November 2026
 
-Taken between 22:40:55 and 22:42:42 UTC by the agent working #1101.
+Taken between 22:40:55 and 22:42:42 UTC by the agent working #1101. It is kept as the record of that day. The host has changed since: see G3, G5 and G6.
 
 - **Public checks** ran from the operator's Mac on the home network, which is the origin's own network, through Cloudflare's Atlanta colocation (`cf-ray` suffix `ATL`). A visitor elsewhere takes a different path, so these numbers show the edge and tunnel path from here, not what visitors see. Each request sent `DNT: 1` and a `usnm-phase2-readonly` user agent. No search was sent.
 - **Host inventory** ran over SSH on the serving host with read-only commands only: `lsblk`, `zpool list`, `zpool status -x`, `lspci`, `ip -br link`, `ethtool`, `dmidecode`, `smartctl -A`, `lsusb`, `command -v`, `systemctl is-active`, `journalctl --list-boots`, `journalctl -k` (a count) and `pct list`/`pct config`.
@@ -114,7 +114,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** `scripts/ops/load-cold-searches.py --base-url <origin> --levels 1,4 --offset <N> --verbose` once per condition (idle, during a rebuild, during a publish) and once against the Azure spare through the drill Worker, the same day. A run makes one pass for the "first" report plus one per level, and each pass shifts every window back one more day, so a run with `--levels 1,4` uses shifts offset to offset + 2. Space the offsets by more than the passes (at least three apart here) and never reuse one (for example 600, 610, 620, 630); otherwise a later run meets responses an earlier one cached. Keep `--verbose` for per-search times, from which the percentiles come. Record the API image digest, the Quickwit build and the index version on both sides. `scripts/ops/bench-cold-searches.py` repeats three fixed searches with no offset, so it is a separate check of those searches, not this result.
 - **Evidence:** p50, p95 and failures per level, the UTC window, the load conditions (rebuild or publish running, their progress), the image and index versions and the offsets.
 - **Compared against:** uncached `/v1/aggregate` p95 ≤ 2 s ([09 §9.1](../design/09-operations-security-cost.md#91-service-level-objectives)).
-- **Status:** open. The [30 October benchmark](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6513316394) ran on the HDD mirror and failed (local p95 36.86 s against Azure's 3.97 s at concurrency 1, ten samples). The [NVMe copy and follow-on run](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6525229749) started the same day and left its receipts on the host; no NVMe result has been posted.
+- **Status:** open. The [30 October benchmark](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6513316394) ran on the HDD mirror and failed (local p95 36.86 s against Azure's 3.97 s at concurrency 1, ten samples). The [NVMe copy and follow-on run](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6525229749) started the same day and left its receipts on the host; no NVMe result has been posted. On 5 November a [handful of single uncached searches](../notes/2026-11-05-split-count-latency.md) on the public site was timed one at a time. That is context, not this result: it had no concurrency, no rebuild or publish running and no Azure run the same day. The index has since moved to another disk (G6), so measure the disk that serves it then. The maintainer has to approve the window.
 
 ### M2. Time to first byte, assets and LCP from several regions
 
@@ -122,7 +122,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** `python3 scripts/bench-site-speed.py --base-url https://usnewsmap.com --globalping --json <file>`; `python3 scripts/bench-site-speed.py --base-url https://usnewsmap.com --runs 5` from a network outside the home; `node scripts/bench-site-lcp.mjs --base-url https://usnewsmap.com --profile desktop` and `--profile mobile` ([#1006](https://github.com/tgoodyear/usnewsmap.com/pull/1006)). All send `DNT: 1`.
 - **Evidence:** per-URL and per-country medians and worst cases, LCP per page and profile, the UTC time, and the `X-USNM-Origin` that answered.
 - **Compared against:** the [Phase 0 baselines](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6355390978) (median first byte 383 ms over 12 probes for `/`), and SPA LCP p75 ≤ 2.5 s (09 §9.1).
-- **Status:** partial. The snapshot above has three samples per URL from the home network. The Globalping and browser runs are still to do.
+- **Status:** partial. The snapshot above has three samples per URL from the home network. The Globalping and browser runs are still to do. They need no approval.
 
 ### M3. 30 days of traffic
 
@@ -130,7 +130,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** Cloudflare analytics for the zone and the production Worker (requests a day, busiest second and minute, bytes), read with a read-only token or the dashboard. `scripts/azure/logs.sh --env prod --query-name serving-load --span 30d` covers only requests that reach Application Insights, so check first that the on-prem API's requests are there.
 - **Evidence:** the daily series, the busiest day, second and minute, bytes a day, the window and the source.
 - **Compared against:** Workers Free's 100,000 requests a day and 10 ms CPU a request; the uplink (M7).
-- **Status:** open. A full window of on-prem traffic ends at 02:01 UTC on 30 November 2026. ADR-0029's drill-day sample (1,900 production Worker requests to 03:36 UTC, fetch CPU up to 8 ms) is a sample, not this measurement.
+- **Status:** open. The first full window of on-prem traffic ended at 02:01 UTC on 30 November 2026, and no figures for it have been posted. The maintainer has to read them from the dashboard or supply a read-only token. ADR-0027 (settled decision 1) puts Cloudflare's sampled analytics at up to 31 days on the Free plan, so check first which days can still be read. If November is gone, use the latest 30 days. ADR-0029's drill-day sample (1,900 production Worker requests to 03:36 UTC, fetch CPU up to 8 ms) is a sample, not this measurement.
 
 ### M4. Fallback cold-cache load, the no-connector response and `X-Forwarded-For` at Azure
 
@@ -138,7 +138,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** the [cold drill](search-serving.md#cold-drill) on the drill hostname. With the connector stopped, run `node scripts/bench-site-lcp.mjs --base-url https://<drill hostname>` (a fresh browser context is a cold browser cache) and confirm every asset loads with `X-USNM-Origin: azure`. Record the Worker's outcome record for the failed primary probe. The API logs no client addresses, and DNT turns off the page-view path that uses one, so the header order needs its own probe: a temporary app in the same Container Apps environment, behind the same ingress, reachable only through the drill Worker, that answers `/readyz` with 200 and the exact body `ready` (the Worker's readiness check), returns the request headers in its response body on every other path, and logs nothing. Confirm the echoed response came from this app, not an `azure-unready` 503. Send one DNT request with a known `X-Forwarded-For`, save the response, then delete the app and confirm it is gone.
 - **Evidence:** page load and LCP, failed requests, origin per request, the Worker's outcome reason and status, and the observed header order.
 - **Compared against:** ADR-0029 decision 1 (a ready origin is chosen before the request) and decision 4 (an explicit 503 with `Retry-After` if neither is ready).
-- **Status:** partial. The [cutover drills](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6537903917) had 0 of 865 synthetic requests fail, including a connector outage with both Azure apps at zero (first Azure answer after 68.3 s). They used readiness and aggregate requests, not a browser, and recorded neither the no-connector response nor the header order. Under ADR-0029 the Worker chooses by `/readyz`, not by a 530, so the maintainer may dispose of the no-connector question.
+- **Status:** partial. The [cutover drills](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6537903917) had 0 of 865 synthetic requests fail, including a connector outage with both Azure apps at zero (first Azure answer after 68.3 s). They used readiness and aggregate requests, not a browser, and recorded neither the no-connector response nor the header order. Under ADR-0029 the Worker chooses by `/readyz`, not by a 530, so the maintainer may dispose of the no-connector question. The Worker has changed since those drills: it now confirms a failed readiness probe with a second one ([ADR-0029's November amendment](../design/adr/0029-onprem-primary-azure-failover.md#amendment-november-2026-fewer-spare-wakes-308)), so run the drill on the current version.
 
 ### M5. Does `cloudflared` add an `X-Forwarded-For` entry
 
@@ -170,9 +170,11 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** `GET /zones/<zone>/settings` and the Bot Fight Mode, Browser Integrity Check, Web Analytics and Speed Brain settings, saved with the time read. ADR-0027 decision 12 says the recorded values are the reference until a script applies them.
 - **Evidence:** each setting's value and the time read.
 - **Compared against:** ADR-0027 decision 3's list.
-- **Status:** partial: inferred from public responses only.
-  - Speed Brain looks **on**: every response carries `speculation-rules: "/cdn-cgi/speculation"`. ADR-0027 asks for it off unless the maintainer chooses it, so this needs the maintainer.
-  - Always Use HTTPS is on (Cloudflare answers `http://` with a 301).
+- **Status:** partial. Some rules are now recorded in code, and the zone settings are still inferred from public responses only. The maintainer has to read the zone settings or supply a read-only token.
+  - Since 29 November 2026 Terraform owns the zone's Cache Rules, Configuration Rules and request tracing ([#2244](https://github.com/tgoodyear/usnewsmap.com/pull/2244), [#2248](https://github.com/tgoodyear/usnewsmap.com/pull/2248), [#2251](https://github.com/tgoodyear/usnewsmap.com/pull/2251)). A daily run puts back dashboard changes to them, and the [31 December run](https://github.com/tgoodyear/usnewsmap.com/actions/runs/52975241330) passed.
+  - Terraform doesn't own the zone settings, Speed Brain included. [Its README](../../infra/cloudflare/README.md#not-here-yet) lists them as set in the dashboard, with no record of their values.
+  - Speed Brain looks **on**: on 4 November every response carried `speculation-rules: "/cdn-cgi/speculation"`, and the home page still did at 23:20 UTC on 31 December. ADR-0027 asks for it off unless the maintainer chooses it, so this needs the maintainer.
+  - The rest is from 4 November. Always Use HTTPS is on (Cloudflare answers `http://` with a 301).
   - Rocket Loader, Email Obfuscation and Web Analytics' automatic setup show no trace in the home page's HTML, and robots.txt is the origin's. No response set `__cf_bm`, which suggests Bot Fight Mode is off but doesn't prove it.
   - HSTS is `max-age=300`, HTTP/3 is advertised and DNSSEC is on.
 
@@ -190,7 +192,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** the [origin TLS](origin-tls.md) runbook's checks, and the `origin-tls` workflow's run history.
 - **Evidence:** the origin certificate's expiry and the last scheduled renewal run.
 - **Compared against:** Phase 3's hard end, which was set by the managed certificates' 28 March 2027 expiry.
-- **Status:** superseded. [ADR-0028](../design/adr/0028-cloudflare-with-azure-origin.md) replaced the managed certificates with one DNS-01 Let's Encrypt certificate that a weekly workflow renews with under 30 days left; it expires 25 January 2027 ([origin TLS](origin-tls.md#live-acceptance-27-october-2026)). The last scheduled `origin-tls` run, on 2 November 2026, succeeded. Checking the origin certificate directly would wake the spare, so it wasn't done here. Proposed disposition: close as superseded.
+- **Status:** superseded. [ADR-0028](../design/adr/0028-cloudflare-with-azure-origin.md) replaced the managed certificates with one DNS-01 Let's Encrypt certificate that a weekly workflow renews with under 30 days left ([origin TLS](origin-tls.md)). The [scheduled run on 28 December 2026](https://github.com/tgoodyear/usnewsmap.com/actions/runs/52338717185) got a new certificate, which expires on 28 March 2027. The one before it was due to expire on 25 January. Proposed disposition: close as superseded. The maintainer has to approve it.
 
 ### M11. Do Security Analytics or Security Events keep the query string
 
@@ -206,7 +208,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** read transactions and egress by container over 30 days.
 - **Evidence:** the index's share of reads and bytes.
 - **Compared against:** the cost model ([09 §9.5](../design/09-operations-security-cost.md#95-cost-model-monthly-usd-list-prices-confirm-with-the-azure-pricing-calculator)).
-- **Status:** open and probably superseded. The legacy lake indexes were retired ([#245](https://github.com/tgoodyear/usnewsmap.com/issues/245#issuecomment-6536934940)), on-prem serves from its NVMe, and the spare reads its own index account. Proposed disposition: close as superseded.
+- **Status:** open and probably superseded. The legacy lake indexes were retired ([#245](https://github.com/tgoodyear/usnewsmap.com/issues/245#issuecomment-6536934940)), on-prem serves from a local disk, and the spare reads its own index account, which has been on the Cool tier since [#2261](https://github.com/tgoodyear/usnewsmap.com/pull/2261) (30 November 2026). Proposed disposition: close as superseded. The maintainer has to approve it.
 
 ### M13. Cloudflare Load Balancing's prices
 
@@ -227,14 +229,14 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** install a UPS that covers the host and the network gear on the path to the internet, with a USB link to the host; install NUT (or the vendor's daemon) and test a clean shutdown in a window.
 - **Evidence:** the model, what it powers, the runtime at the host's load, `upsc` output and the shutdown test.
 - **Compared against:** the [22 October decision](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6354758689), which made a UPS a condition of the move.
-- **Status:** not met, as far as the host shows: no UPS software and no UPS on USB (snapshot above). The owner should confirm whether a UPS without a data link is in place.
+- **Status:** not met. The host showed no UPS software and no UPS on USB on 4 November (snapshot above), and the operator's notes of 30 December say it has no UPS. The owner has to buy and connect one that also covers the network gear.
 
 ### G2. BIOS powers on after a power loss
 
 - **Category:** owner.
 - **Method:** in the BIOS, the setting for restoring after AC power loss; then a test in a window (cut power at the wall, restore it, and watch the host boot unattended).
 - **Evidence:** the setting and the test's time.
-- **Status:** unknown. The OS can't read this setting.
+- **Status:** partial. On 31 December 2026 power to the frozen host was cut at the outlet at 10:51 UTC and restored 20 seconds later, and the host booted by itself in about two minutes (operator's notes). That is one good result. The BIOS setting itself isn't recorded, because the OS can't read it, so the owner has to look it up.
 
 ### G3. Plug-in Intel NIC
 
@@ -242,7 +244,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** `lspci -nn | grep -i ethernet` and `ethtool -i <iface>`; after the install, move the bridge to the new NIC in a window.
 - **Evidence:** the NIC's model and driver, and the reset count in the kernel log over 30 days.
 - **Compared against:** ADR-0027 decision 10 (the onboard NIC reset every 30 seconds for 6 minutes on 21 October 2026).
-- **Status:** not met. The only NIC is the onboard I219-V. No reset has been logged since the cutover.
+- **Status:** not met. A plug-in four-port Intel card has been in the host since late November, but it carries the links to the other hosts, and the LAN link was still on the onboard I219-V then (operator's notes). The kernel log showed no reset from the cutover to 4 November (snapshot above). It hasn't been read since for this page. The owner has to move the LAN link to a plug-in NIC, in a window.
 
 ### G4. 30 days at 99.0%, with fallback answers counted as downtime
 
@@ -250,26 +252,35 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** the availability test's results for the window, and the Worker's fixed outcome records counted by origin (ADR-0029, "Code-backed edge configuration"). Every answer from `azure`, and every 5xx, counts as down. Native analytics have no origin dimension, and the outcome records expire after three days on Free (seven on Paid), so a query at the end of the window can't recover 30 days. Visitor counts must leave out the heartbeat's records (`trigger: "heartbeat"`) and the healthcheck hostname's invocations (by the invocation's hostname), because both log the same origin, reason and status fields. Export privacy-safe aggregate visitor counts (origin, reason, status, per hour) at least daily, before the records expire, and check the export's coverage from the cutover. Intervals with no export are unknown, not up.
 - **Evidence:** good and bad minutes or requests, the number of fallback answers, and the window.
 - **Compared against:** 99.0% (09 §9.1), about 7.3 hours a month.
-- **Status:** in progress, with a gap. The window opened at the cutover and ends at 02:01 UTC on 30 November 2026. No recurring export of the outcome counts is recorded, so fallback counts older than the retention period are probably gone already and those days are unknown; the gate can't pass on this window unless the maintainer accepts that, or a new window starts once the export runs. On 4 November `healthcheck.usnewsmap.com` reported on-prem primary and ready.
+- **Status:** not met. The first window ran from the cutover to 02:01 UTC on 30 November 2026. This repository has no export of the outcome counts, and the Worker answers with `X-USNM-Fallback-Metric: native-aggregate`, which means its own [per-origin counter](../../edge/fallback-worker/README.md#explicit-native-metrics-alternative) is off. The fallback counts for that window are therefore past their retention and unknown. The host was also off for planned work inside it (G5). The maintainer has to choose between accepting that gap and starting a new window once an export or the counter runs. The December freezes (G5) would count as downtime in any window that includes them. At 23:20 UTC on 31 December `healthcheck.usnewsmap.com` reported on-prem primary and ready.
 
 ### G5. Rehearsed reboot
 
 - **Category:** drill.
 - **Method:** the host reboot runbook in [09 §9.3.1](../design/09-operations-security-cost.md#931-on-prem-serving), in a window, with a DNT synthetic probe on the public hostname across the reboot, as in the ADR-0029 drills. Record the NVMe's unsafe-shutdown count before and after.
 - **Evidence:** the time of the reboot, when the Worker moved to Azure and back, failed requests, `systemctl --failed` in the container, and the readiness checks.
-- **Status:** not met. The host last booted three hours before the cutover and not since. The dev container's [reboot on 30 October](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6513316394) was a container, before the cutover.
+- **Status:** not met. The host has gone down several times since the cutover, but none was a rehearsed reboot with a probe running, so the failed requests and the return from Azure aren't recorded. The dates are from the operator's notes, in UTC:
+  - 9 November: two planned power-offs for disk work. Traffic was moved off the host by hand first, and the first Azure answer took 53 seconds.
+  - 22 November: a warm reboot hung in the firmware until someone pressed the power button. The drill should shut the host down and power it on instead.
+  - 28 November: a planned power-off for the network card (G3).
+  - 13 December: a restart after a disk controller dropped its disks.
+  - 25 December (09:51 to 10:01) and 28 December (about 20:14 to 20:46): the host froze and recovered without a restart.
+  - 31 December: the host froze at 10:01 and was power-cycled at 10:51. The cause isn't known.
+
+  The maintainer has to approve the window. The dev container's [reboot on 30 October](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6513316394) was a container, before the cutover.
 
 ### G6. NVMe for the serving index
 
 - **Category:** read-only, plus a decision.
-- **Evidence:** the snapshot above.
+- **Evidence:** the snapshot above, and the operator's notes for the changes since.
 - **Compared against:** [ADR-0027 decision 5](../design/adr/0027-onprem-serving-behind-cloudflare.md#5-index-on-nvme-previous-version-on-tank) (a 4 TB drive holding two versions).
-- **Status:** a 2 TB drive is installed and serving. The 1.2 TB index leaves room for one version, so the previous version stays on HDD, as the 30 October benchmark recommended. ADR-0027 decision 5 and [#1100](https://github.com/tgoodyear/usnewsmap.com/issues/1100) need the maintainer to accept that or buy a larger drive.
+- **Status:** not met. The 2 TB drive served the 1.2 TB index from the cutover, with room for one version. The live release, `pages-v20261120-1` ([`/v1/meta`](https://usnewsmap.com/v1/meta), 31 December), is instead served from a larger SATA SSD that works as a cache, with its primary copy on HDD (operator's notes of 4 and 29 December). [#1100](https://github.com/tgoodyear/usnewsmap.com/issues/1100#issuecomment-7703770806), the test of two versions side by side, was closed as overtaken on 14 December, because the installed disk holds one version. ADR-0027 decision 5 still asks for an NVMe drive with two. The maintainer has to accept the present layout and amend the ADR, or buy a larger drive.
 
 ## Decisions needed
 
-- Speed Brain is on (M8): keep it, or turn it off as ADR-0027 asks.
+- Speed Brain is still on (M8): keep it, or turn it off as ADR-0027 asks.
+- A read-only Cloudflare token, or dashboard readings, for M3, M8 and M11.
 - Dispositions for M10 and M12 (superseded), and M4's no-connector question under ADR-0029.
-- G6: one version on a 2 TB NVMe with the previous one on HDD, or a 4 TB drive.
-- G4: start a daily export of the Worker's aggregate visitor outcome counts (heartbeat and healthcheck records left out), and whether the 30-day window restarts from it.
+- G6: accept one version on a SATA SSD with its primary copy on HDD and amend ADR-0027 decision 5, or buy a 4 TB NVMe drive.
+- G4: start a daily export of the Worker's aggregate visitor outcome counts (heartbeat and healthcheck records left out) or turn on its per-origin counter, and whether the 30-day window restarts from then.
 - A maintenance window for the drills: M1, M4, M5, M6, M7's throughput test and G5.
