@@ -65,7 +65,8 @@ scheduler sends the job to nobody. The jobs' kind in the [job gate](../server/jo
 
 Export refuses claims, deadline retries, line reads and the column cut for these batches. The
 bundler, `usnm_ocr_native` and the retry command refuse the pages too. To try a page again,
-export it in a new plan with another `--timeout-secs`.
+export it in a new plan with another `--timeout-secs` (`HANDOFF_TIMEOUT_SECS` in the export
+step). The job id doesn't depend on the plan, so the same settings give the same job.
 
 ## Results
 
@@ -88,4 +89,5 @@ the checks, the install order and the restore step.
 
 Export refuses an archived page in the same plan, with `read already and the record archived`.
 Leave those pages out of `HANDOFF_PAGES`. `HANDOFF_JOBS` doesn't help here, because there is no
-record to keep. To read such a page again, use a new plan with another `--timeout-secs`.
+record to keep. To read such a page again, use a new plan with a different `HANDOFF_TIMEOUT_SECS`. A
+new plan with the same settings gives the same job id and is refused too.

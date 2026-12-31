@@ -1095,11 +1095,11 @@ Install in this order: `handoff_archive.py`, `handoff_lock.py` and `onprem-step.
 
 `dispatch --include-penn-state` also archives the records of [Penn State pages](../apps/penn-state-pages.md) that have been read. It is off by default. Those plans have no controller, so the flag goes on the archive run of any controller plan, and takes the records of every `psu_` batch. A page qualifies when all of these hold:
 
-- Its record is held with the exact text that `import` writes for a Penn State page of that batch, and the page has only one job.
-- All three files of `accepted/` are there (otherwise `penn_state_without_accepted_result`). `result.json` must name this job and this scan, and the SHA-256 of `text.txt` and `layout.xml` must match it. The record stays otherwise, is counted as `penn_state_result_not_as_checked`, and a warning names the first such job.
+- Its record is held with the exact text that `import` writes for that page and batch, and the page has only one job.
+- All three files of `accepted/` are there (otherwise `penn_state_without_accepted_result`). `result.json` must pass the checks `import` made: all of its fields and no others, this job's version, id, scan and engine, and the SHA-256 of `text.txt` and `layout.xml`. The record stays otherwise, is counted as `penn_state_result_not_as_checked`, and a warning names the first such job. The next page takes its place in the batch, and it isn't counted as eligible. Only the results a batch needs are read, so `eligible_penn_state` can include unread ones past a full batch.
 - The record was last written at least `--min-age-hours` ago (otherwise `penn_state_too_recently`).
 
-The `accepted/` files stay in the hand-off, untouched. The manifest lists them under `kept_blobs`, with their SHA-256. The step stops if one of them is missing or has changed, and the `bridge` step doesn't take them for a new export. Everything else of the job moves to the batch as usual. No controller state changes.
+The `accepted/` files stay in the hand-off, untouched. The manifest lists them under `kept_blobs`, with their SHA-256. The step looks at them before it deletes anything and again before the batch counts as moved, with `--short-pause` too, and stops if one is missing or has changed. The `bridge` step doesn't take them for a new export. Everything else of the job moves to the batch as usual. No controller state changes.
 
 `accepted/` is also what stops a second export. The export step refuses a page whose job still has files there but no record.
 

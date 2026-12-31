@@ -120,8 +120,14 @@ RECORD_BLOB = re.compile(r"dispatch/jobs/([0-9a-f]{64})/record\.json")
 # What import (crates/usnm-boinc/src/lib.rs) says of a Penn State result it has checked and kept
 # (#1592), and the files it kept, the last written last.
 PENN_STATE_BATCH = "psu_"
-PENN_STATE_HELD = re.compile(r"Penn State page \S+ of (\S+) is not ingested yet \(#1592\)")
 PENN_STATE_RESULT = ("text.txt", "layout.xml", "result.json")
+# The limits of ResultManifest::matches (crates/usnm-ocr-contract/src/boinc.rs), for result_matches.
+MAX_RESULT_TEXT = 512 << 10
+MAX_RESULT_LAYOUT = 32 << 20
+RFC3339 = re.compile(r"(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(?:\.\d+)?(?:[Zz]|[+-]([01]\d|2[0-3]):[0-5]\d)", re.ASCII)
+# Once one Penn State page's result was refused, how many pages past the batch are read with those
+# that take the refused ones' places, so that many bad ones in a row don't cost a round trip each.
+PENN_STATE_AHEAD = 100
 RETRIES_ROOT = "dispatch/retries/"
 RETRY_BLOB = re.compile(r"dispatch/retries/([0-9a-f]{64})(\.intent)?\.json")
 REQUESTS = 16
@@ -970,17 +976,33 @@ def accepted_root(job):
 
 
 def penn_state_result(record):
-    """Whether the journal is of a Penn State page whose checked result import kept (#1592)."""
-    batch = str(record["job"]["message"].get("batch", ""))
-    said = PENN_STATE_HELD.fullmatch(str(record.get("held") or ""))
-    return (batch.startswith(PENN_STATE_BATCH) and said is not None and said[1] == batch
-            and record["stage"] not in ("published", "failed"))
+    """Whether the journal is of a Penn State page whose checked result import kept (#1592): held,
+    with exactly what import writes for this page of this batch (crates/usnm-boinc/src/lib.rs)."""
+    batch, page = record["job"]["message"].get("batch"), record["job"]["message"]["page"]
+    return (str(batch).startswith(PENN_STATE_BATCH) and record["stage"] not in ("published", "failed")
+            and record.get("held") == f"Penn State page {page.replace('/', '_')} of {batch} is not ingested yet (#1592)")
+
+
+def take_checked(candidates, pages, check):
+    """The first `pages` candidates with every Penn State page among them checked, as (chosen, left,
+    wrong): check(pages) gives the jobs whose results are not good, and the next candidates take
+    their places. `left` is the candidates without those. With fewer than `pages` chosen, every
+    Penn State page was checked, so no refused one is counted in `left`."""
+    good, wrong, ahead = set(), set(), 0
+    while True:
+        left = [page for page in candidates if wrong.isdisjoint(page["jobs"])]
+        if all(page["jobs"][0] in good for page in left[:pages] if page.get("penn_state")):
+            return left[:pages], left, wrong
+        ask = [page for page in left[:pages + ahead] if page.get("penn_state") and page["jobs"][0] not in good]
+        wrong |= check(ask)
+        good |= {page["jobs"][0] for page in ask} - wrong
+        ahead = PENN_STATE_AHEAD
 
 
 def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_held=False,
            include_penn_state=False, include_failed=False, failed_min_age_hours=DEFAULT_FAILED_MIN_AGE_HOURS,
            gold_wait_hours=0, gold_wait_pages=DEFAULT_GOLD_WAIT_PAGES,
-           others=frozenset(), passed=frozenset(), retries=(frozenset(), {})):
+           others=frozenset(), passed=frozenset(), retries=(frozenset(), {}), check=lambda pages: set()):
     """The oldest fully published pages, up to `pages`, as (chosen, summary). A page qualifies
     when every journal it has forms one retry chain that ends `published`, the last write of
     that journal is at least min_age_hours old, and the controller's state agrees: a page of
@@ -992,7 +1014,8 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     (#2725, failed_for_good, with `retries` from list_retries). With include_penn_state, another
     plan's Penn State page with a kept result qualifies too (#1592). No controller has a claim of
     it, and a plan of LoC pages reads past it even where the two share a page key
-    (batch_scheduler.of_another_source), so claims and selections don't matter for it. With gold_wait_hours, a held
+    (batch_scheduler.of_another_source), so claims and selections don't matter for it. `check` reads
+    such pages' results and gives the jobs to leave out (take_checked). With gold_wait_hours, a held
     page whose host only lacked a gold report stays for that long, where it can still be
     published without a restore: at most the gold_wait_pages newest of them, those younger than
     min_age_hours included, so a host that never gets a report can't fill the hand-off. A page that a checked plan has claimed or selected
@@ -1099,7 +1122,9 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     if waiting[:room]:
         skipped["held_for_a_gold_report"] = len(waiting[:room])
     candidates.sort(key=age)
-    chosen = candidates[:pages]
+    chosen, candidates, wrong = take_checked(candidates, pages, check)
+    if wrong:
+        skipped["penn_state_result_not_as_checked"] = len(wrong)
     summary = {"eligible": len(candidates), "skipped": dict(sorted(skipped.items())),
                "eligible_this_plan": sum(1 for page in candidates if page["plan"] == config["plan"]),
                "eligible_held": sum(1 for page in candidates if page.get("held")),
@@ -1111,40 +1136,54 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     return chosen, summary
 
 
-def kept_results(container, chosen, blobs, records):
-    """Reads the `accepted/` files of the chosen Penn State pages, as (kept, wrong): the files that
-    stay in the hand-off, each with its sha256, and the jobs whose files aren't the one result
-    import checked. Such a job stays whole: its record says more about it than its files do."""
-    jobs = {page["jobs"][0] for page in chosen if page.get("penn_state")}
-    names = {job: [] for job in sorted(jobs)}
+def result_matches(data, job, text, layout):
+    """Whether result.json's bytes are the result of `job` (a journal's) with these outputs, by the
+    rules of ResultManifest::matches (crates/usnm-ocr-contract/src/boinc.rs), which import used."""
+    def same(value):
+        # As JSON, where true is not 1. The engine's defaults may be left out.
+        engine = {"kind": "tesseract", "column_cut": False, **value["engine"]}
+        return json.dumps({**value, "engine": engine}, sort_keys=True)
+
+    try:
+        said = json.loads(data)
+        elapsed, completed = said.pop("elapsed_ms"), RFC3339.fullmatch(said.pop("completed_at"))
+        time.strptime(" ".join(completed.group(1, 2)), "%Y-%m-%d %H:%M:%S")
+        lines = job.get("lines")
+        words = text.decode()
+        return (type(elapsed) is int and 0 <= elapsed < 1 << 64
+                and len(text) <= MAX_RESULT_TEXT and len(layout) <= MAX_RESULT_LAYOUT
+                and same(said) == same({"v": job["v"], "job_id": job["id"], "scan_sha256": job["scan"]["sha256"],
+                                        "engine": job["engine"], "text_sha256": sha256_bytes(text),
+                                        "alto_sha256": sha256_bytes(layout)})
+                and (lines is None or words.endswith("\n") and "\r" not in words
+                     and words.count("\n") == len(lines["lines"])))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def kept_results(container, pages, blobs, records):
+    """Reads the `accepted/` files of these Penn State pages: for each job whose files are the one
+    result import checked, the files, which stay in the hand-off, each with its sha256. A job that
+    is not in the answer stays whole: its record says more about it than its files do."""
+    names = {page["jobs"][0]: [] for page in pages}
     for name, blob in sorted(blobs.items()):
-        if blob["job"] in jobs and name.startswith(accepted_root(blob["job"])):
+        if blob["job"] in names and name.startswith(accepted_root(blob["job"])):
             names[blob["job"]].append(name)
-    scans = {record["job"]["id"]: record["job"].get("scan", {}).get("sha256")
-             for record in records if record["job"]["id"] in jobs}
-    kept, wrong = [], set()
+    jobs = {record["job"]["id"]: record["job"] for record in records if record["job"]["id"] in names}
+    kept = {}
     for group in job_groups(list(names.values()), blobs):
         got = fetch_blobs(container, [(name, blobs[name]["size"]) for files in group for name in files],
                           workers_for(container))
         for files in group:
-            job, digests = blobs[files[0]]["job"], {}
             for name in files:
-                data, etag = got[name]
-                require(etag == blobs[name]["etag"], f"{name} changed while it was read; nothing was changed")
-                digests[name] = sha256_bytes(data)
-            text, layout, result = (accepted_root(job) + name for name in PENN_STATE_RESULT)
-            try:
-                said = json.loads(got[result][0])
-                good = (said["job_id"], said["scan_sha256"], said["text_sha256"], said["alto_sha256"]) \
-                    == (job, scans[job], digests[text], digests[layout])
-            except (ValueError, KeyError, TypeError):
-                good = False
-            if good:
-                kept += [{**{key: blobs[name][key] for key in ("name", "etag", "size", "md5")},
-                          "sha256": digests[name]} for name in files]
-            else:
-                wrong.add(job)
-    return kept, wrong
+                require(got[name][1] == blobs[name]["etag"],
+                        f"{name} changed while it was read; nothing was changed")
+            job = blobs[files[0]]["job"]
+            text, layout, result = (got[accepted_root(job) + name][0] for name in PENN_STATE_RESULT)
+            if result_matches(result, jobs[job], text, layout):
+                kept[job] = [{**{key: blobs[name][key] for key in ("name", "etag", "size", "md5")},
+                              "sha256": sha256_bytes(got[name][0])} for name in files]
+    return kept
 
 
 def state_entries(config, state, chosen, now):
@@ -1283,19 +1322,25 @@ def plan_batch(scheduler, config, state, container, now, args, moving=False):
         check["before"] = sorted(outstanding(scheduler, config, state, records, conflicts_before))
     except ValueError as error:
         check["error"] = str(error)
+    results = {}  # of the Penn State pages checked
+
+    def check_results(asked):
+        found = kept_results(container, asked, blobs, records)
+        results.update(found)
+        wrong = {page["jobs"][0] for page in asked} - set(found)
+        if wrong:
+            progress(f"warning: the accepted/ files of {len(wrong)} Penn State jobs are not the result their "
+                     f"record is for (first: {min(wrong)}); they stay, look at them")
+        return wrong
+
     chosen, pages = choose(config, state, records, blobs, now, pages=args.pages,
                            min_age_hours=args.min_age_hours, include_held=include_held,
                            include_penn_state=include_penn_state, include_failed=include_failed,
                            failed_min_age_hours=args.failed_min_age_hours if include_failed else 0,
                            gold_wait_hours=gold_wait_hours, gold_wait_pages=args.gold_wait_pages,
                            others=other_plans_pages(scheduler, args), passed=frozenset(conflicts_before),
-                           **retries)
-    kept, wrong = kept_results(container, chosen, blobs, records) if include_penn_state else ([], set())
-    if wrong:
-        chosen = [page for page in chosen if wrong.isdisjoint(page["jobs"])]
-        pages["skipped"]["penn_state_result_not_as_checked"] = len(wrong)
-        progress(f"warning: the accepted/ files of {len(wrong)} Penn State jobs are not the result their record is "
-                 f"for (first: {min(wrong)}); they stay, look at them")
+                           check=check_results, **retries)
+    kept = [blob for page in chosen if page.get("penn_state") for blob in results[page["jobs"][0]]]
     jobs = sorted(job for page in chosen for job in page["jobs"])
     require(len(set(jobs)) == len(jobs), "a job belongs to two pages; reconcile the journals first")
     entries = state_entries(config, state, chosen, now)
@@ -1711,7 +1756,8 @@ def left_in_handoff(manifest, listed):
 
 def verify_handoff(manifest, listed, batch):
     """The whole-batch check before the receipt: no blob of the batch's jobs is left in the hand-off
-    (`listed`) but those that stay (left_in_handoff), and the archive holds each planned blob, unchanged since it was copied."""
+    (`listed`) but those that stay (left_in_handoff), and the archive holds each planned blob, unchanged
+    since it was copied."""
     left = left_in_handoff(manifest, listed)
     require(not left, f"{len(left)} of the batch's blobs are still in the container")
     entries = archived_entries(batch / "handoff")
@@ -1736,10 +1782,11 @@ def handoff_step(manifest, container, batch, live=None, staging=None, resumed=Fa
     deleted, how many of the copies came from the staging, and how many blobs there were to delete.
 
     `live` is the listing the plan was just made from, under the same lock; without it the store is
-    listed again. With `staging`, a pre-copy's copies are moved in first where they are the
+    listed again. So it is for a batch with `kept_blobs`: they must be there before anything is
+    deleted, and no ETag of a delete says so. With `staging`, a pre-copy's copies are moved in first where they are the
     planned blobs."""
     planned = {blob["name"]: blob for blob in manifest["blobs"]}
-    if live is None:
+    if live is None or manifest.get("kept_blobs"):
         listed = list_job_blobs(container)
         live = {name: listed[name] for name in left_in_handoff(manifest, listed)}
     unexpected = sorted(set(live) - set(planned))
@@ -1984,8 +2031,9 @@ def dispatch(args):
                 except (Refused, OSError) as error:
                     progress(f"warning: {error}; every blob is copied now")
                 moved = handoff_step(manifest, container, batch, live, staging, planned)
-            if moved["deleted_now"] != moved["live"]:
-                # Something else removed a blob meanwhile: look before the controller goes on.
+            if moved["deleted_now"] != moved["live"] or manifest.get("kept_blobs"):
+                # Something else removed a blob meanwhile, or the batch leaves pages' only readings
+                # in the hand-off: look before the controller goes on.
                 left = left_in_handoff(manifest, list_job_blobs(container))
                 require(not left, f"{len(left)} of the batch's blobs are still in the container")
             drained = {"schema_version": SCHEMA_VERSION, "step": "dispatch", "batch": batch.name,

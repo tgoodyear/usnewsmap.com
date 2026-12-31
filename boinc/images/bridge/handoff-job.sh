@@ -857,7 +857,7 @@ case "${HANDOFF_STEP:-}" in
         fi
       done
       if [ "${#read_already[@]}" -gt 0 ]; then
-        fail "read already and the record archived, so nothing was written back: $(IFS=,; echo "${read_already[*]}"); leave these pages out, or read them again in a new plan"
+        fail "read already and the record archived, so nothing was written back: $(IFS=,; echo "${read_already[*]}"); leave these pages out, or read them again in a new plan with a different HANDOFF_TIMEOUT_SECS (the same settings give the same job id)"
       fi
       if [ "${#again[@]}" -gt 0 ]; then
         fail "exported already, so nothing was written back; to go on, add HANDOFF_JOBS=$(IFS=,; echo "${again[*]}")"

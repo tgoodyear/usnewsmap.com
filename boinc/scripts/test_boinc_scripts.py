@@ -2382,6 +2382,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                     self.assertIn("read already and the record archived", r.stderr)
                     self.assertIn(job, r.stderr)
                     self.assertNotIn("HANDOFF_JOBS", r.stderr)
+                    # A new plan alone gives the same job id, which would be refused again.
+                    self.assertIn("a new plan with a different HANDOFF_TIMEOUT_SECS", r.stderr)
                 if body == sent + export:
                     calls = self.calls()
                     self.assertIn("./page", calls)
