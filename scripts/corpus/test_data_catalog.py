@@ -643,7 +643,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_snapshot_counts_source_run_page_and_long_stage_identities(self):
         first = event("first", "run")
-        second = event("second", "run", page_id="other:" + PAGE.split(":", 1)[1])
+        second = event("second", "run", page_id="ghn:" + PAGE.split(":", 1)[1])
         self.ingest(first, second)
         self.assertEqual(c.snapshot(self.db)["runs"], {"total": 2, "pages": 2})
         events = []
@@ -930,10 +930,19 @@ class CatalogTests(unittest.TestCase):
             self.assertNotIn(b"never-store", file.read_bytes())
         self.assertFalse(set(record) & {"ocr_text", "text"})
 
+    def test_page_sources_are_those_of_the_rust_page_id(self):
+        rust = (ROOT / "crates/usnm-core/src/page_id.rs").read_text()
+        body = rust.split("pub fn as_str(self)", 1)[1].split("\n    }\n", 1)[0]
+        self.assertEqual(c.PAGE_SOURCES, tuple(re.findall(r'Source::\w+ => "([^"]+)"', body)))
+        self.ingest(*(event(source, "run", page_id=source + ":" + PAGE.split(":", 1)[1])
+                      for source in c.PAGE_SOURCES))
+        self.assertEqual(c.snapshot(self.db)["runs"]["pages"], len(c.PAGE_SOURCES))
+
     def test_schema_types_hashes_and_uri_validation(self):
         cases = []
         for field, value in (("schema_version", 2), ("schema_version", True),
-                             ("page_id", "unqualified"), ("observed_at", "2026-01-01")):
+                             ("page_id", "unqualified"), ("page_id", "loc:"),
+                             ("page_id", "other:page"), ("page_id", "LOC:page"), ("observed_at", "2026-01-01")):
             cases.append(event(**{field: value}))
         for field, value in (("sha256", "short"), ("state", "ready"),
                              ("reference", "https://blob/scan?" + urllib.parse.urlencode({"sig": "secret"})),
