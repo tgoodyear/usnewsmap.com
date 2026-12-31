@@ -179,8 +179,9 @@ platform = "*"
 backend = "cpu"
 vendor = "none"
 model = "x08"
-runtime = []
-bundler = ""
+# One archive a platform: Linux x86-64, Windows, and both Macs.
+runtime = ["ubuntu-x64", "win-vulkan-x64", "macos-arm64", "macos-x64"]
+bundler = "build-cpu"
 
 [[variant]]
 plan_class = "apple_gpu_x08"

@@ -113,8 +113,8 @@ def merge_policy(source: bytes, current: bytes) -> bytes:
         if any(len(field) != 1 for field in fields) or name not in reviewed:
             raise ValueError(f"Cannot preserve cohort bounds for {name}")
         low, high = (int(field[0].text) for field in fields)
-        # The Xiaomi-OCR-0 classes take batch 108 only; native-qwen-cohort.php --plan-class x08
-        # opens them over every workunit of named roots, which can be any length (#1867).
+        # The Xiaomi-OCR-0 classes take batch 108 (GPU) or 110 (CPU) only; native-qwen-cohort.php
+        # --plan-class x08 or x08-cpu opens them over every workunit of named roots, which can be any length (#1867).
         if (low, high) != (2, 1) and not (2 <= low <= high and (high - low < 10 or name in XIAOMI_CLASSES)):
             raise ValueError(f"Invalid bounded cohort for {name}")
         if name in SINGLE_WORKUNIT_CLASSES and (low, high) != (2, 1) and low != high:

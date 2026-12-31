@@ -182,8 +182,28 @@ Plan classes are in `boinc/project/plan_class_spec.xml`. Since 2 November 2026 t
 | `usnm_qwen`    | `native`    | `nvidia_vulkan_2b`      | Linux x86_64          | Closed (#1234): >= 4,500 MB GPU RAM and 4,096 MiB free (estimates), BOINC >= 8.2.9, 2B fully on GPU                                                                    |
 | `usnm_qwen`    | `native`    | `nvidia_cuda_2b`        | Linux x86_64, Windows | `<gpu_type>nvidia</gpu_type><cuda/>`, CUDA 12+, compute capability >= 5.0, >= 3,000 MB GPU RAM                                                                         |
 | `usnm_qwen`    | `native`    | `mt`                    | all five              | CPU, `min_ncpus` 4, `max_threads` 8, 2B                                                                                                                                |
+| `usnm_qwen`    | `native`    | `mt_x08`                | all but ARM Linux     | Closed (#1776): CPU, Xiaomi-OCR-0, batch 110 only, BOINC >= 7.16, `min_ncpus` 2, `max_threads` 4, 3 GiB                                                                |
 | `usnm_qwen`    | `container` | `docker_mt_2b`          | Linux x86_64          | `boinc/apps/qwen/job-cpu.toml`: 2B, `--cpus` from the thread count (4–8), 6 GiB, no swap                                                                               |
 | `usnm_qwen`    | `container` | `docker_nvidia_cuda_8b` | Linux x86_64          | `boinc/apps/qwen/job-gpu.toml`: 8B, `--gpus all`, 2 CPUs, >= 7,000 MB GPU RAM, compute capability >= 6.0, 6 GiB, no swap                                               |
+
+### Xiaomi-OCR-0 on the CPU (`mt_x08`)
+
+`mt_x08` is for computers that get no GPU work. It reads the same Xiaomi-OCR-0 crop jobs as the GPU classes, with the same model files and request version 5, and it is closed: no version is released for it.
+
+- **Kept apart from GPU readings.** Its units are batch 110 and the four GPU classes take batch 108, so a CPU and a GPU never read copies of one unit. The results land in `results/110`, which no collector reads yet. Every result also records the device (`cpu`) and the engine build.
+- **Submitting.** `usnm-boinc qwen submit --target native-xiaomi-cpu`. A workunit is named by its job, so a job already sent with `--target native-xiaomi` can't be sent again with this one. The campaign feeds still submit to batch 108.
+- **Opening it.** `native-qwen-cohort.php --plan-class x08-cpu --workunit ID` (preview, then `--apply`), and `--plan-class x08-cpu --stop --apply` closes it. The GPU group `x08` doesn't open it. A window that an earlier `x08` range left on `mt_x08` survives a restart; close it once with `--stop`.
+- **Unit size.** The app stops at the job's `cpu_timeout_secs`, counted from the start of each run. Use at most 32 crops a unit and 14,400 seconds.
+- **Page mode** doesn't use it (see [page mode](#xiaomi-ocr-0-page-mode-held-assembly-judging-and-cost-1998)).
+
+**Measured (llama.cpp b12084, `Q8_0`, Intel Xeon Gold 6246 at 3.30 GHz, a server busy with other work, so elapsed times are high).** 32 page-size crops, each read at every thread count:
+
+| Threads | Mean s a crop | Median | Longest | CPU s a crop | Peak memory |
+| ------- | ------------- | ------ | ------- | ------------ | ----------- |
+| 4       | 30.2          | 18.3   | 203.9   | 112          | 2,539 MiB   |
+| 8       | 19.5          | 13.9   | 75.4    | 152          | 2,536 MiB   |
+
+At 4 threads 25 of the 32 readings are the same text as the GPU reading of that crop, and at 8 threads 26; none is less than 95% similar. 28 of 32 are the same at 4 and 8 threads, so two CPU copies don't always agree exactly either. Peak memory is `llama-server` alone with its prompt cache off (`--cache-ram 0 --ctx-checkpoints 0`, which the app sets on the CPU). With the default cache it was 2,959 MiB after 21 crops and still growing.
 
 ### NVIDIA userspace in an LXC
 

@@ -226,7 +226,7 @@ class PlanPolicyRefresh(unittest.TestCase):
                          {k: v for k, v in before.items() if k.endswith("_x08")})
 
     @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
-    def test_cohort_helper_accepts_only_batch_108_pairs_for_xiaomi_classes(self):
+    def test_cohort_helper_accepts_only_its_own_batch_for_each_xiaomi_class(self):
         helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
         def validate(plan, batch, disk):
             code = ("$_SERVER['SCRIPT_FILENAME'] = ''; require " + json.dumps(str(helper)) + "; "
@@ -237,7 +237,9 @@ class PlanPolicyRefresh(unittest.TestCase):
             return subprocess.run(["php", "-r", code], text=True, capture_output=True)
         for name in POLICY.XIAOMI_CLASSES:
             with self.subTest(plan=name):
-                self.assertEqual(validate(name, 108, 12884901888).stdout, "ok")
+                own, other = (110, 108) if name == "mt_x08" else (108, 110)
+                self.assertEqual(validate(name, own, 12884901888).stdout, "ok")
+                self.assertNotEqual(validate(name, other, 12884901888).returncode, 0)
                 self.assertNotEqual(validate(name, 8, 12884901888).returncode, 0)
                 self.assertNotEqual(validate(name, 2, 12884901888).returncode, 0)
         self.assertNotEqual(validate("nvidia_vulkan_8b", 108, 12884901888).returncode, 0)

@@ -25,13 +25,14 @@ BACKENDS = {"cpu", "cuda", "rocm", "metal", "vulkan"}
 VENDORS = {"none", "nvidia", "amd", "intel", "apple"}
 MODELS = {"8b", "2b", "x08"}
 PLATFORMS = {"*", "x86_64-pc-linux-gnu", "aarch64-unknown-linux-gnu", "arm64-apple-darwin", "windows_x86_64"}
-BUNDLERS = {"", "build", "build-cuda", "build-windows", "build-macos"}
+BUNDLERS = {"", "build", "build-cuda", "build-windows", "build-macos", "build-cpu"}
 # The bundler subcommand that assembles each platform's rows.
 BUNDLER_PLATFORM = {"build": "x86_64-pc-linux-gnu", "build-cuda": "x86_64-pc-linux-gnu", "build-windows": "windows_x86_64",
-                    "build-macos": "arm64-apple-darwin"}
+                    "build-macos": "arm64-apple-darwin", "build-cpu": "*"}
 # The llama.lock assets each subcommand assembles a bundle from.
 BUNDLER_ASSETS = {"build": [bundle.ASSET], "build-cuda": [bundle.CUDA_ASSET, bundle.CUDA_RUNTIME_ASSET],
-                  "build-windows": [bundle.WIN_ASSET], "build-macos": [bundle.MAC_ASSET]}
+                  "build-windows": [bundle.WIN_ASSET], "build-macos": [bundle.MAC_ASSET],
+                  "build-cpu": [layout[0] for layout in bundle.CPU_LAYOUTS.values()]}
 # The CPU class and Apple's 8B class are open to all work, so refresh-plan-policy.py leaves them alone.
 POLICY_EXEMPT = {"mt", "apple_gpu_8b"}
 # A quoted name in the app's sources that has the shape of a native GPU class, or is the Xiaomi CPU class.
@@ -247,6 +248,7 @@ class HandListsAgreeTest(unittest.TestCase):
                                                         "intel_vulkan_8b", "amd_vulkan_8b"})
         self.assertEqual(set(bundle.MAC_PLAN_CLASSES), {"apple_gpu_8b", "apple_gpu_x08"})
         self.assertEqual(set(bundle.CUDA_PLAN_CLASSES), {"nvidia_cuda_8b"})
+        self.assertEqual(set(bundle.CPU_PLAN_CLASSES), {"mt_x08"})
         for command, platform in BUNDLER_PLATFORM.items():
             with self.subTest(command=command):
                 want = {r["plan_class"] for r in rows() if r["bundler"] == command}

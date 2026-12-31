@@ -318,6 +318,13 @@ def install(
                 # The CUDA backend and the CUDA runtime it links (#2314).
                 required_extras += ("libggml.so", "libggml-base.so", "libggml-cuda.so",
                                     "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")
+            if plan_class == "mt_x08" and platform != "windows_x86_64":
+                # The CPU backend, and on Linux the OpenMP runtime it links (#1776).
+                required_extras += (
+                    ("libggml.0.dylib", "libggml-base.0.dylib", "libggml-cpu.0.dylib", "libllama.0.dylib",
+                     "libmtmd.0.dylib") if platform.endswith("-apple-darwin")
+                    else ("libggml.so", "libggml-base.so", "libllama.so", "libmtmd.so", "libgomp.so.1")
+                    + (("libggml-cpu-x64.so",) if platform == "x86_64-pc-linux-gnu" else ()))
             if platform == "windows_x86_64":
                 required_extras += ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
                 if plan_class in ("nvidia_cuda_2b", "nvidia_cuda_8b"):
@@ -326,6 +333,9 @@ def install(
                         "ggml-cpu-x64.dll", "libomp.dll",
                         "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll",
                     )
+                if plan_class == "mt_x08":
+                    required_extras += ("ggml-base.dll", "ggml.dll", "llama.dll", "mtmd.dll", "ggml-cpu-x64.dll",
+                                        "libomp.dll")
                 if plan_class in ("intel_vulkan_8b", "nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b", "amd_vulkan_8b",
                                   "intel_vulkan_x08", "nvidia_vulkan_x08", "amd_vulkan_x08"):
                     # vulkan-1.dll, the Vulkan loader, comes with the GPU driver.

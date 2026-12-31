@@ -30,6 +30,14 @@ checked against the artifact's SHA256SUMS (the artifact's llama.lock also pins t
                                     every ggml*.dll, llama.dll, mtmd.dll, libomp.dll, the
                                     Microsoft runtime DLLs and the locks
 
+`build-cpu` does the same for mt_x08 (#1776), the CPU class, on x86_64-pc-linux-gnu, windows_x86_64,
+arm64-apple-darwin and x86_64-apple-darwin, from --platform's native CI artifact, whose locks it
+carries. Linux and both Macs take the llama.lock-pinned CPU tarball of their platform (Apple's
+arm64 build always links Metal; the app turns it off). Windows takes the pinned win-vulkan-x64 zip
+without ggml-vulkan.dll: every other file in it is the one in upstream's win-cpu-x64 zip. There is
+no aarch64-unknown-linux-gnu bundle: the pinned arm64 build needs glibc 2.38 and GCC 13's libstdc++,
+which most ARM Linux distributions in use don't have.
+
 For amd_vulkan_8b (docs/boinc/apps/amd-gpu.md), `build` also takes the Linux native CI artifact
 (--artifact) and adds its usnm-amd-device-map, and `build-windows` adds the Windows artifact's
 usnm-amd-device-map.exe and replaces only ggml-vulkan.dll with the identity-patched one from the
@@ -57,6 +65,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = ROOT / "boinc/apps/qwen/llama.lock"
@@ -120,6 +129,10 @@ MAC_RUNTIME = {"llama-server", "libggml-base.0.dylib", "libggml-blas.0.dylib", "
                "libggml-metal.0.dylib", "libggml-rpc.0.dylib", "libggml.0.dylib", "libllama-common.0.dylib",
                "libllama-server-impl.dylib", "libllama.0.dylib", "libmtmd.0.dylib"}
 MAC_REQUIRED = MAC_RUNTIME | {"llama.lock", "weights.lock"}
+# mt_x08 (#1776) runs on the CPU on four platforms. x86_64-apple-darwin's build has no Metal.
+CPU_PLAN_CLASSES = _bundled("build-cpu")
+MAC_X64_PLATFORM = "x86_64-apple-darwin"
+MAC_X64_RUNTIME = MAC_RUNTIME - {"libggml-metal.0.dylib"}
 LIBRARY = re.compile(r"lib[A-Za-z0-9_-]+\.so(\.[0-9]+)*")
 # What install.py requires of a Linux Vulkan bundle, and what llama-server links.
 REQUIRED = {"llama-server", "llama.LICENSE", "llama.lock", "weights.lock", "libggml.so", "libggml-base.so",
@@ -127,6 +140,15 @@ REQUIRED = {"llama-server", "llama.LICENSE", "llama.lock", "weights.lock", "libg
             "libgomp.so.1", "libgomp.LICENSE"}
 # The CUDA bundle swaps the Vulkan backend for the CUDA one and adds the CUDA runtime it links.
 CUDA_REQUIRED = (REQUIRED - {"libggml-vulkan.so"}) | {"libggml-cuda.so"} | CUDA_RUNTIME
+
+# platform: (llama.lock asset, archive suffix, binary, required extra files).
+CPU_LAYOUTS = {
+    PLATFORM: ("ubuntu-x64", ".tar.gz", BINARY, (REQUIRED - {"libggml-vulkan.so"}) | {"libggml-cpu-x64.so"}),
+    WIN_PLATFORM: (WIN_ASSET, ".zip", WIN_BINARY, WIN_REQUIRED - {"ggml-vulkan.dll"}),
+    MAC_PLATFORM: (MAC_ASSET, ".tar.gz", MAC_BINARY, MAC_REQUIRED),
+    MAC_X64_PLATFORM: ("macos-x64", ".tar.gz", f"usnm_qwen_{MAC_X64_PLATFORM}",
+                       MAC_X64_RUNTIME | {"llama.lock", "weights.lock"}),
+}
 
 
 def sha256(path):
@@ -245,7 +267,7 @@ def runtime_members(packed, prefix, logical_of=None, required=None):
 
 def write_sums(out, names):
     lines = "".join(f"{sha256(out / name)}  {name}\n" for name in sorted(names))
-    (out / "SHA256SUMS").write_text(lines)
+    (out / "SHA256SUMS").write_text(lines, newline="\n")
 
 
 def checked_artifact(artifact, source_commit, names):
@@ -373,6 +395,89 @@ def _build_linux(archive, binary, source_commit, out, plan_class, libgomp_deb, l
     return release
 
 
+def build_cpu(archive, artifact, source_commit, out, plan_class, platform, libgomp_deb=None, lock_path=None,
+              libgomp_lock=LIBGOMP_LOCK):
+    """The CPU bundle of one platform, from its pinned llama.cpp archive and its native CI artifact.
+
+    The locks are the artifact's, as in build_macos; `lock_path` overrides llama.lock (tests)."""
+    if plan_class not in CPU_PLAN_CLASSES:
+        raise ValueError(f"not a CPU usnm_qwen plan class built here: {plan_class}")
+    if platform not in CPU_LAYOUTS:
+        raise ValueError(f"no CPU usnm_qwen bundle for {platform}")
+    if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
+        raise ValueError("--source-commit must be the 40-hex commit the binary was built from")
+    if (libgomp_deb is not None) != (platform == PLATFORM):
+        raise ValueError(f"--libgomp-deb is required for {PLATFORM}, and only for it")
+    asset_key, suffix, binary, required = CPU_LAYOUTS[platform]
+    artifact = Path(artifact)
+    crt = sorted(p.name for p in artifact.iterdir() if WIN_CRT.fullmatch(p.name)) if platform == WIN_PLATFORM else []
+    checked_artifact(artifact, source_commit, [binary, *crt, "llama.lock", "weights.lock"])
+    lock_path = artifact / "llama.lock" if lock_path is None else Path(lock_path)
+    lock = json.loads(lock_path.read_text())
+    asset = lock["assets"][asset_key]
+    if lock["tag"] not in LLAMA_SOURCE or asset["file"] != f"llama-{lock['tag']}-bin-{asset_key}{suffix}":
+        raise ValueError("llama.lock pins a runtime this script has not reviewed")
+    if Path(archive).name != asset["file"] or sha256(archive) != asset["sha256"]:
+        raise ValueError(f"{archive} is not the llama.lock-pinned {asset['file']}")
+    gomp = libgomp_from_deb(libgomp_deb, libgomp_lock) if libgomp_deb is not None else None
+    out = Path(out)
+    out.mkdir()
+    extra = out / "extra"
+    extra.mkdir()
+    if platform == WIN_PLATFORM:
+        with zipfile.ZipFile(archive) as packed:
+            names = [info.filename for info in packed.infolist()]
+            if len(names) != len(set(names)):
+                raise ValueError("duplicate archive member")
+            for name in names:
+                # A full match has no path separator, so nothing is written outside extra/.
+                if WIN_RUNTIME.fullmatch(name) and name != "ggml-vulkan.dll":
+                    (extra / name).write_bytes(packed.read(name))
+        for name in crt:
+            shutil.copyfile(artifact / name, extra / name)
+    else:
+        own = {"llama.lock", "weights.lock", "libgomp.so.1", "libgomp.LICENSE"}
+        logical_of = logical_name if platform == PLATFORM else lambda name: name if name in required else None
+        with tarfile.open(archive, "r:gz") as packed:
+            members = runtime_members(packed, f"llama-{lock['tag']}/", logical_of, required - own)
+            for logical, member in sorted(members.items()):
+                with packed.extractfile(member) as source, open(extra / logical, "wb") as target:
+                    shutil.copyfileobj(source, target)
+                (extra / logical).chmod(0o755 if logical == "llama-server" else 0o644)
+    if gomp is not None:
+        (extra / "libgomp.so.1").write_bytes(gomp[0])
+        (extra / "libgomp.so.1").chmod(0o644)
+        (extra / "libgomp.LICENSE").write_text(gomp[1])
+    shutil.copyfile(lock_path, extra / "llama.lock")
+    shutil.copyfile(artifact / "weights.lock", extra / "weights.lock")
+    shutil.copyfile(artifact / binary, out / binary)
+    (out / binary).chmod(0o755)
+    names = sorted(p.name for p in extra.iterdir())
+    missing = sorted(required - set(names))
+    if missing:
+        raise ValueError("bundle lacks " + ", ".join(missing))
+    bound = json.loads(DISK_POLICY.read_text())["native_bundle_bound_bytes"]
+    if sum(p.stat().st_size for p in [out / binary, *extra.iterdir()]) > bound:
+        raise ValueError("bundle exceeds the reviewed native Qwen disk envelope")
+    llama = LLAMA_SOURCE[lock["tag"]]
+    release = {
+        "release": {"app": "usnm_qwen", "kind": "native", "platform": platform, "plan_class": plan_class},
+        "worker": {
+            "sha256": sha256(out / binary),
+            "source_commit": source_commit,
+            "extra_files": {name: {"sha256": sha256(extra / name),
+                                   "source_commit": source_commit if name.endswith(".lock") or name in crt
+                                   or name.startswith("libgomp.") else llama}
+                            for name in names},
+        },
+        "runtime": {"repository": lock["repository"], "tag": lock["tag"], "file": asset["file"],
+                    "sha256": asset["sha256"], "source_commit": llama},
+    }
+    (out / "release.json").write_text(json.dumps(release, indent=2, sort_keys=True) + "\n", newline="\n")
+    write_sums(out, [binary, "release.json", *(f"extra/{name}" for name in names)])
+    return release
+
+
 def read_sums(path):
     sums = {}
     for line in Path(path).read_text().splitlines():
@@ -404,7 +509,6 @@ def build_windows(archive, artifact, source_commit, out, plan_class, lock_path=N
     The locks are the artifact's, the ones its usnm_qwen was built against and checks at run time,
     each verified against the artifact's SHA256SUMS, as in build_macos; `lock_path` overrides
     llama.lock (tests)."""
-    import zipfile
     if plan_class not in WIN_PLAN_CLASSES:
         raise ValueError(f"not a Windows Vulkan usnm_qwen plan class built here: {plan_class}")
     if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
@@ -552,6 +656,10 @@ def layout(release):
     amd = release["release"].get("plan_class") == AMD_PLAN_CLASS
     if "cuda_runtime" in release and release["release"]["platform"] != PLATFORM:
         raise ValueError("release.json's plan class and CUDA runtime do not agree")
+    if release["release"].get("plan_class") in CPU_PLAN_CLASSES:
+        if release["release"]["platform"] not in CPU_LAYOUTS:
+            raise ValueError("release.json names a platform with no CPU bundle")
+        return CPU_LAYOUTS[release["release"]["platform"]][2:]
     if release["release"]["platform"] == WIN_PLATFORM:
         return WIN_BINARY, WIN_REQUIRED | ({WIN_AMD_HELPER, AMD_RECEIPT} if amd else set())
     if release["release"]["platform"] == MAC_PLATFORM:
@@ -657,6 +765,17 @@ def main(argv=None):
     mac.add_argument("--source-commit", required=True)
     mac.add_argument("--plan-class", required=True, choices=MAC_PLAN_CLASSES)
     mac.add_argument("--out", type=Path, required=True)
+    cpu = commands.add_parser("build-cpu")
+    cpu.add_argument("--platform", required=True, choices=sorted(CPU_LAYOUTS))
+    cpu.add_argument("--archive", type=Path, required=True,
+                     help="the llama.lock-pinned archive: " + ", ".join(f"{v[0]} for {k}" for k, v in CPU_LAYOUTS.items()))
+    cpu.add_argument("--artifact", type=Path, required=True,
+                     help="the unpacked boinc-native-<platform> CI artifact of --source-commit")
+    cpu.add_argument("--source-commit", required=True)
+    cpu.add_argument("--plan-class", required=True, choices=CPU_PLAN_CLASSES)
+    cpu.add_argument("--out", type=Path, required=True)
+    cpu.add_argument("--libgomp-deb", type=Path,
+                     help=f"{PLATFORM} only: the libgomp.lock-pinned libgomp1 package")
     check = commands.add_parser("verify")
     check.add_argument("--bundle", type=Path, required=True)
     check.add_argument("--same-runtime-as", type=Path)
@@ -682,6 +801,11 @@ def main(argv=None):
         elif args.command == "build-macos":
             release = build_macos(args.archive, args.artifact, args.source_commit, args.out, args.plan_class)
             print(f"{release['worker']['sha256']}  {args.out / MAC_BINARY}")
+            print(f"{len(release['worker']['extra_files'])} extra files; see {args.out / 'SHA256SUMS'}")
+        elif args.command == "build-cpu":
+            release = build_cpu(args.archive, args.artifact, args.source_commit, args.out, args.plan_class,
+                                args.platform, args.libgomp_deb)
+            print(f"{release['worker']['sha256']}  {args.out / CPU_LAYOUTS[args.platform][2]}")
             print(f"{len(release['worker']['extra_files'])} extra files; see {args.out / 'SHA256SUMS'}")
         elif args.command == "verify":
             verify(args.bundle, args.same_runtime_as)
