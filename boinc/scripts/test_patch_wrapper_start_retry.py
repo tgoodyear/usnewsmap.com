@@ -49,7 +49,10 @@ class StartRetry(unittest.TestCase):
 
     def test_the_container_is_removed_before_the_task_waits(self):
         patched = PATCH.patch_source(SOURCE)
-        self.assertEqual(patched.count("            cleanup();\n            retry_start_later();\n"), 3)
+        self.assertEqual(patched.count("            cleanup();\n            retry_start_later();\n"), 2)
+        # Only a container nobody could ask about may still have been reading a page.
+        self.assertEqual(patched.count(
+            "            cleanup();\n            note_wrapper_stopped();\n            retry_start_later();\n"), 1)
         self.assertNotIn("cleanup();\n            boinc_finish(1);", patched)
 
     def test_all_builds_apply_the_patch_last(self):
@@ -76,7 +79,10 @@ class StartRetry(unittest.TestCase):
     def test_a_task_waits_three_times_and_then_fails(self):
         with tempfile.TemporaryDirectory() as folder:
             slot = Path(folder)
-            (slot / "end.cpp").write_text(HARNESS + PATCH.FUNCTION + "int main() { retry_start_later(); return 99; }\n")
+            (slot / "end.cpp").write_text(HARNESS + PATCH.FUNCTION + 
+                                            "int main(int argc, char**) {\n"
+                                            "    if (argc > 1) note_wrapper_stopped();\n"
+                                            "    retry_start_later();\n    return 99;\n}\n")
             subprocess.run(["g++", "-o", "end", "end.cpp"], cwd=slot, check=True)
             request, count = slot / "boinc_temporary_exit", slot / "usnm_start_failures"
 
@@ -94,6 +100,16 @@ class StartRetry(unittest.TestCase):
             count.unlink()
             count.mkdir()  # the count can't be written
             self.assertEqual(end(), (1, False))
+            count.rmdir()
+            count.symlink_to(count.name)  # it exists, but opening it fails, for root too
+            self.assertEqual(end(), (1, False))
+            count.unlink()
+
+            marker = slot / "usnm_wrapper_stopped"
+            self.assertEqual(end(), (0, 600))
+            self.assertFalse(marker.exists())
+            subprocess.run(["./end", "stopped"], cwd=slot, stderr=subprocess.DEVNULL, check=True)
+            self.assertTrue(marker.exists())
 
 
 if __name__ == "__main__":

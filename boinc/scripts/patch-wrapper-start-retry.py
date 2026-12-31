@@ -9,7 +9,12 @@ task fails as before. The same applies when Podman doesn't answer about the cont
 minutes at the start.
 
 The tries are counted in `usnm_start_failures` in the slot, which the client keeps until the task
-ends. Without that count written, the task fails at once, so a full disk can't keep it going.
+ends. When that count can't be read or written, the task fails at once, so a full disk or a damaged
+file can't keep it going.
+
+When Podman doesn't answer, the container that is removed may be an earlier run's, still reading a
+page. The wrapper then leaves `usnm_wrapper_stopped`, so the worker doesn't take that for a kill of
+the page (patch-wrapper-temporary-exit.py, crates/usnm-boinc/src/memgate.rs).
 
 Applied to the Linux build (boinc/images/base/Containerfile), the Mac build (build-mac-wrapper.sh)
 and the Windows build (build-windows-wrapper.ps1), after the other patches.
@@ -17,17 +22,28 @@ and the Windows build (build-windows-wrapper.ps1), after the other patches.
 import argparse
 from pathlib import Path
 
-FUNCTION = r'''// The container can't be created or started now, and has been removed.
-// Ask the client to run the task again later, up to 3 times, else fail it.
-//
+FUNCTION = r'''#include <cerrno>
+
 #define START_FAILURES_FILE "usnm_start_failures"
 
+// Tell the worker that this wrapper, not a lack of memory, ended the last run.
+//
+static void note_wrapper_stopped() {
+    FILE* f = fopen("usnm_wrapper_stopped", "w");
+    if (f) fclose(f);
+}
+
+// The container can't be created or started now, and has been removed.
+// Ask the client to run the task again later, up to 3 times, else fail it.
+//
 static void retry_start_later() {
     int failures = 0;
     FILE* f = fopen(START_FAILURES_FILE, "r");
     if (f) {
         if (fscanf(f, "%d", &failures) != 1 || failures < 0) failures = 3;
         fclose(f);
+    } else if (errno != ENOENT) {
+        failures = 3;
     }
     if (failures < 3) {
         failures++;
@@ -53,6 +69,7 @@ REPLACEMENTS = (
      '            boinc_finish(1);\n',
      '            fprintf(stderr, "get_container_state() failed: %d\\n", retval);\n'
      '            cleanup();\n'
+     '            note_wrapper_stopped();\n'
      '            retry_start_later();\n'),
     ('            fprintf(stderr, "create_container() failed: %d\\n", retval);\n'
      '            cleanup();\n'
