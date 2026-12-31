@@ -7346,7 +7346,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             try:
                 transport.dead_letter(group)
             except RuntimeError as error:
-                if not getattr(error, "step_ended", False):
+                # Without the lock nothing may be settled or recorded, whatever the step says.
+                if transport.lock_lost is not None or not getattr(error, "step_ended", False):
                     raise
                 dead_letter_steps["failed"] += 1
                 if len(group) > 1:

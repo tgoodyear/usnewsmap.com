@@ -948,7 +948,8 @@ pub const SOURCE_TRUNCATED: &str =
 /// as a v2 `permanent` dead letter, then delete it with the claim's pop receipt, so the page
 /// is not taken again. A release would not do: the copy is the same job, with the same
 /// workunit name, which BOINC already has. The dead letter goes first, so a failed delete
-/// leaves the page on both queues rather than on neither.
+/// leaves the page on both queues rather than on neither. A receipt ([`dead_letter_sent_path`])
+/// says that it went, so a retry after a failed delete only deletes.
 pub async fn dead_letter(
     handoff: &dyn ObjectStore,
     queue: &dyn Queue,
@@ -996,6 +997,17 @@ pub async fn dead_letter_source_truncated(
     .await
 }
 
+/// The receipt of a claim's dead letter: written once the letter went and before its message is
+/// deleted, it holds the letter. Named by the sha256 of the message's queue, id and text, so the
+/// same message claimed again finds it and a page queued again does not.
+fn dead_letter_sent_path(claim: &Claim) -> String {
+    let message = format!("{}\n{}\n{}", claim.queue, claim.message_id, claim.text);
+    format!(
+        "claims/dead-letter-sent/{}.json",
+        usnm_ocr_contract::boinc::sha256(message.as_bytes())
+    )
+}
+
 async fn dead_letter_claim(
     handoff: &dyn ObjectStore,
     queue: &dyn Queue,
@@ -1032,7 +1044,19 @@ async fn dead_letter_claim(
     letter
         .validate()
         .map_err(|e| anyhow::anyhow!("{e} for {doc_id}"))?;
-    queue.send(DEADLETTER, &letter.encode()).await?;
+    // A retry whose first try sent the letter and could not delete the message must not send it
+    // again: `ocr-sync` would record each copy as an outcome of its own.
+    let sent = dead_letter_sent_path(&claim);
+    if !handoff.exists(&sent).await? {
+        queue.send(DEADLETTER, &letter.encode()).await?;
+        handoff
+            .put_new(
+                &sent,
+                serde_json::to_vec_pretty(&letter)?,
+                "application/json",
+            )
+            .await?;
+    }
     let done = match queue.delete(&claim.received()).await {
         Ok(()) => DeadLettered::Done,
         Err(e) if e.downcast_ref::<LeaseLost>().is_some() => DeadLettered::LeaseLost,

@@ -51,6 +51,8 @@ def record(page, number, stage="reserved"):
 
 
 class Fake:
+    lock_lost = None
+
     def __init__(self):
         self.rows = []
         self.jobs = {}
@@ -4240,6 +4242,26 @@ class QueueModeTests(unittest.TestCase):
         failed = sorted(row["job"]["id"] for row in self.fake.rows if row["stage"] == "failed")
         self.assertEqual(len(failed), 2)
         return failed
+
+    def test_a_dead_letter_that_fails_after_the_lock_is_lost_stops_the_tick_and_records_nothing(self):
+        for pages in (2, 1):
+            with self.subTest(pages=pages):
+                self.setUp()
+                failed = self.two_failed_pages()
+                self.fail_dead_letters(set(failed))
+                failing = self.fake.dead_letter
+
+                def dead_letter(doc_ids):
+                    self.fake.lock_lost = "the controller lock was taken or expired"
+                    failing(doc_ids)
+
+                self.fake.dead_letter = dead_letter
+                before = len(self.fake.actions)
+                with patch.object(batch, "STEP_IDS", pages), self.assertRaisesRegex(RuntimeError, "dead-letter failed"):
+                    batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+                self.assertEqual(self.letters(before), [failed[:pages]])
+                self.assertEqual((self.receipts, self.state.get("dead_letter_failures")), ([], {}))
+                self.assertEqual(self.state["dead_lettered"], {})
 
     def test_one_job_whose_dead_letter_fails_does_not_stop_the_others_or_the_tick(self):
         bad, good = self.two_failed_pages()

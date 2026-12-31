@@ -5199,6 +5199,74 @@ mod queue_feed {
         );
     }
 
+    /// Forwards to a queue, but its first `failures` deletes end with the connection gone.
+    #[derive(Debug)]
+    struct DeleteFails {
+        inner: Arc<dyn usnm_store::queue::Queue>,
+        failures: std::sync::Mutex<usize>,
+    }
+    #[async_trait::async_trait]
+    impl usnm_store::queue::Queue for DeleteFails {
+        async fn receive(
+            &self,
+            queue: &str,
+            visibility: Duration,
+        ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
+            self.inner.receive(queue, visibility).await
+        }
+        async fn delete(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
+            {
+                let mut left = self.failures.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    anyhow::bail!("delete message: connection reset");
+                }
+            }
+            self.inner.delete(msg).await
+        }
+        async fn send(&self, queue: &str, text: &str) -> anyhow::Result<()> {
+            self.inner.send(queue, text).await
+        }
+        async fn approximate_count(&self, queue: &str) -> anyhow::Result<u64> {
+            self.inner.approximate_count(queue).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_letter_whose_delete_failed_is_not_sent_again() {
+        // #1698: the controller tries a failed step again, in smaller groups at first.
+        let f = fed(true).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        publish_claim(&f, &claims).await;
+        let q = f.fx.stores.queue.as_ref();
+        let failing = DeleteFails {
+            inner: f.fx.stores.queue.clone(),
+            failures: 2.into(),
+        };
+        let send = || {
+            claim::dead_letter(
+                f.handoff.as_ref(),
+                &failing,
+                DOC,
+                "failed for good",
+                Some(&f.message),
+            )
+        };
+        for _ in 0..2 {
+            let error = send().await.unwrap_err();
+            assert!(error.to_string().contains("connection reset"), "{error}");
+            assert_eq!(q.approximate_count(BULK).await.unwrap(), 1);
+        }
+        assert_eq!(send().await.unwrap(), claim::DeadLettered::Done);
+        assert_eq!(q.approximate_count(BULK).await.unwrap(), 0);
+        let letters = q.peek(usnm_store::queue::DEADLETTER, 32).await.unwrap();
+        assert_eq!(letters.len(), 1);
+        let letter = usnm_ocr_contract::message::decode_dead_letter(&letters[0]).unwrap();
+        assert_eq!(letter.message.as_ref(), Some(&f.message));
+        assert_eq!(send().await.unwrap(), claim::DeadLettered::Already);
+    }
+
     #[tokio::test]
     async fn a_claimed_page_whose_jp2_loc_holds_cut_short_is_dead_lettered_by_doc_id() {
         // #1457: never exported, so there is no job to name; the dead letter says why.
