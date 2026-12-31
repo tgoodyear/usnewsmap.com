@@ -820,6 +820,10 @@ pub struct Waiting {
     pub new: Vec<String>,
 }
 
+/// The tick refuses a plan with more pages than this whose journals don't name one job
+/// (JOURNAL_FAULT_PAGES in batch_scheduler.py, #1698), so the refill stops for it too.
+const JOURNAL_FAULT_PAGES: usize = 20;
+
 /// What a refill knows of the server and the journals.
 #[derive(Debug)]
 pub struct View<'a> {
@@ -1141,6 +1145,7 @@ impl View<'_> {
         // Results that wait for the tick to collect them. Those of a page whose journals don't name
         // one job wait for an operator (#1698), so they don't hold the others back.
         let named = self.named(journals);
+        let faulty = named.values().filter(|job| job.is_none()).count() > JOURNAL_FAULT_PAGES;
         let backlog = journals
             .iter()
             .filter(|(id, j)| self.own(j) && !self.settled(j) && i.spooled(id))
@@ -1163,6 +1168,8 @@ impl View<'_> {
                 || (pending < high && (going_on || truthy(&self.state.refilling))));
         let closed = if s.drain {
             Some("draining")
+        } else if faulty {
+            Some("journal_faults")
         } else if capped {
             Some("journal_soft_cap")
         } else if backlog > 0 && !open {
@@ -1187,7 +1194,7 @@ impl View<'_> {
             global_room,
             journal_room,
             closed,
-            no_submit: s.drain || (backlog > 0 && !open) || high == 0,
+            no_submit: s.drain || faulty || (backlog > 0 && !open) || high == 0,
             refilling,
         }
     }
@@ -1700,6 +1707,37 @@ mod tests {
         twin.job.id = id(2);
         journals.insert(id(2), twin);
         assert_eq!(closed(&journals), None);
+    }
+
+    /// The tick refuses the plan past 20 such pages, so the worker makes and submits nothing.
+    #[test]
+    fn a_plan_with_too_many_faulty_pages_is_neither_refilled_nor_submitted() {
+        let s = settings(&config(), "").unwrap();
+        let i = inventory(json!({"pending_workunits": 0}));
+        let state = State::default();
+        let view = View {
+            settings: &s,
+            inventory: &i,
+            state: &state,
+        };
+        let mut journals = Journals::new();
+        for (pages, closed) in [(20, None), (21, Some("journal_faults"))] {
+            for n in 1..=pages {
+                for of in [n, n + 100] {
+                    let (_, mut twin) = journal(n, "plan-1", "published", json!({}));
+                    twin.job.id = id(of);
+                    journals.insert(id(of), twin);
+                }
+            }
+            let limits = view.limits(&journals, None, false);
+            assert_eq!(limits.closed, closed, "{pages}");
+            assert_eq!(limits.no_submit, closed.is_some(), "{pages}");
+        }
+        // Another plan's faulty pages are its own.
+        for journal in journals.values_mut() {
+            journal.plan = Some("plan-2".into());
+        }
+        assert_eq!(view.limits(&journals, None, false).closed, None);
     }
 
     /// Main's own marks and caps, with gold units in flight and without.

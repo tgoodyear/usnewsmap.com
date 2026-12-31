@@ -1048,6 +1048,7 @@ mod tests {
             std::slice::from_ref(&ids),
             Some(106),
             1,
+            false,
             stopped_first,
         )
         .await

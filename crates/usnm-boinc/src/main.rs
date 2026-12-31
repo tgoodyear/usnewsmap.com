@@ -39,6 +39,9 @@ enum Commands {
     Submit(job::SubmitArgs),
     /// Submit several reserved pages as one OCR bundle workunit (#1059).
     SubmitBundle(job::SubmitBundleArgs),
+    /// The scans of bundles submitted with --bundle-from-originals, for the web server.
+    #[command(subcommand)]
+    BundlePages(job::BundlePagesCommands),
     /// Line jobs' merged pages (#1621): lines that took the model's reading, fallbacks, and
     /// whether rule v1 would admit each page.
     LineReport(job::LineReportArgs),
@@ -164,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::PrepareDownload(args) => job::prepare_download(args),
         Commands::Submit(args) => job::submit(args).await,
         Commands::SubmitBundle(args) => job::submit_bundle(args).await,
+        Commands::BundlePages(command) => job::bundle_pages(command),
         Commands::LineReport(args) => job::line_report(args),
         Commands::LinePages(args) => job::line_pages(args),
         Commands::LineStage(args) => job::line_stage(args),

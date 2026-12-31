@@ -3,6 +3,7 @@
 // /admin/*. README.md describes the data, the settling rule and how tasks are loaded.
 
 import { cleanBoxes, consensus, focusError, settleBoxes, BOXES_MAX } from "./boxes.mjs";
+import { cleanMark, goldReport, markGold, sampleGold, GOLD_TABLE_SQL, REVIEWER_MAX, SAMPLE_MAX } from "./gold.mjs";
 
 // `badcrop` (README.md, "Bad crop") says the box itself is wrong: it shows more than one line, cuts off the word or marks the wrong
 // thing. Every task kind takes it. It never makes a reading win: a task where it wins settles as `bad_crop` and is held.
@@ -890,13 +891,29 @@ async function admin(request, env, url) {
     if (!MARK_REASONS.includes(reason)) throw new HttpError(400, `reason is one of ${MARK_REASONS.join(", ")}`);
     return json(await confusable(env, b.action, ids, reason));
   }
+  // The review page's calls (public/review.html; README.md, "Reviewing settled words").
+  if (p === "/admin/gold/report" && request.method === "GET") return json({ languages: await goldReport(env) });
+  if (p === "/admin/gold/sample" && request.method === "GET") {
+    const limit = Number(url.searchParams.get("limit") || SAMPLE_MAX);
+    if (!Number.isInteger(limit) || limit < 1 || limit > SAMPLE_MAX) throw new HttpError(400, `limit must be 1 to ${SAMPLE_MAX}`);
+    const rows = await sampleGold(env, lang(url), url.searchParams.get("disputed") === "1", limit);
+    // As on the word page, a blind word's `private` (which reading is which) is not sent: the reviewer judges the print.
+    return json({ words: rows.map((r) => ({ id: r.id, lang: r.lang, outcome: r.outcome, ...shownBody(r.body), seen: r.seen })) });
+  }
+  if (p === "/admin/gold" && request.method === "POST") {
+    const mark = cleanMark(await body(request, 20000));
+    if (!mark) throw new HttpError(400, `body wants {"task", "outcome" and "seen": as the sample gave them, "choice": the correct answer, or null if unclear, "reviewer": 1 to ${REVIEWER_MAX} characters}`);
+    if (!(await markGold(env, mark))) throw new HttpError(409, "this word has changed since the sample was loaded");
+    return json({ ok: true });
+  }
   if (p === "/admin/dump" && request.method === "GET") {
     // Everything in D1 as JSON lines, one {"table", "row"} per line, for the nightly backup
     // (backup/README.md). The reads run as one batch, which D1 runs as one transaction,
     // so tasks' counts and the answers come from the same moment and no row is read twice.
-    const tables = [["languages", "code"], ["tasks", "id"], ["answers", "task_id, contributor"], ["answers_excluded", "task_id, contributor"], ["suggestions", "task_id, contributor"], ["notes", "task_id, contributor"], ["box_answers", "task_id, contributor"]];
+    const tables = [["languages", "code"], ["tasks", "id"], ["answers", "task_id, contributor"], ["answers_excluded", "task_id, contributor"], ["suggestions", "task_id, contributor"], ["notes", "task_id, contributor"], ["box_answers", "task_id, contributor"], ["gold", "task_id"]];
     await env.DB.prepare(BOX_TABLE_SQL).run();
     await env.DB.prepare(NOTES_TABLE_SQL).run(); // the notes table may not exist yet (see NOTES_TABLE_SQL)
+    await env.DB.prepare(GOLD_TABLE_SQL).run();
     const results = await env.DB.batch(tables.map(([table, order]) => env.DB.prepare(`SELECT * FROM ${table} ORDER BY ${order}`)));
     const out = [];
     tables.forEach(([table], k) => { for (const row of results[k].results) out.push(JSON.stringify({ table, row })); });

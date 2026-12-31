@@ -4254,6 +4254,21 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
                     self.assertTrue(pulls[0].strip().endswith(f"--job {j4} {args}".strip()), pulls[0])
         with open(bridge, "w") as f:
             f.write(text)
+        # Bundles joined from the originals at download time, off unless bridge.env turns it on.
+        for value, asked in ((None, False), ("0", False), ("1", True), ("yes", None)):
+            with self.subTest(from_originals=value):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                setting = {} if value is None else {"USNM_BUNDLE_FROM_ORIGINALS": value}
+                r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, **setting}, capture_output=True, text=True)
+                bundles = [c for c in self.calls() if c.startswith("submit-bundle ")]
+                if asked is None:
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn("USNM_BUNDLE_FROM_ORIGINALS is 0 or 1", r.stderr)
+                    self.assertEqual(self.calls(), [])
+                else:
+                    self.assertEqual(len(bundles), 1, r.stderr)
+                    self.assertEqual("--bundle-from-originals" in bundles[0], asked, bundles[0])
         # A step whose pages are all past reserved submits nothing and succeeds.
         if os.path.exists(self.log):
             os.remove(self.log)

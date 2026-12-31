@@ -517,6 +517,31 @@ class ControllerTests(unittest.TestCase):
                     transport.step("handoff", "collect", JOB_ID="1" * 64)
         self.assertIn("LOCK_CLEAN=1", calls[-1])
 
+    def test_a_failed_step_known_to_have_ended_leaves_the_release_clean(self):
+        def attempt(*outcomes):
+            transport = self.transport(local_lock=True, onprem_handoff=("claim", "collect", "export"))
+            calls, left = [], list(outcomes)
+
+            def run(argv, label, **kwargs):
+                calls.append(argv)
+                if label == "handoff/collect":
+                    failure = RuntimeError("handoff/collect failed; inspect")
+                    failure.step_ended = left.pop(0)
+                    raise failure
+                return json.dumps({"generation": 7}) if label == "handoff/lock-acquire" else ""
+
+            with patch.object(transport, "run", side_effect=run), patch.object(batch, "LOCK_HEARTBEAT_SECS", 3600):
+                with transport.lock():
+                    for _ in outcomes:
+                        with self.assertRaises(RuntimeError):
+                            transport.step("handoff", "collect", JOB_ID="1" * 64)
+            return "LOCK_CLEAN=1" in calls[-1]
+
+        self.assertTrue(attempt(True))
+        self.assertFalse(attempt(False))
+        # A later confirmed end says nothing about an earlier step that may still run.
+        self.assertFalse(attempt(False, True))
+
     def test_unfenced_without_the_flag(self):
         transport = self.transport(onprem_handoff=("claim", "collect", "export"))
         with patch.object(transport, "run") as run:

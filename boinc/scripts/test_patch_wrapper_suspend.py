@@ -8,8 +8,11 @@ checked against that too.
 import importlib.util
 import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -66,8 +69,146 @@ int main(int, char **argv) {
 }
 '''
 
+# Prints whether the process argv[1] or a descendant is stopped, freezes them all, prints the result
+# and their states, and lets them carry on. The container's first process is named directly, without Podman.
+FREEZER = r'''#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <utility>
+#include <vector>
+#include <dirent.h>
+#include <unistd.h>
+using std::string; using std::vector;
+static bool sent_stop = false;
+static int root_pid;
+static int container_pid() { return root_pid; }
+%s
+int main(int, char **argv) {
+    root_pid = atoi(argv[1]);
+    printf("%%s ", container_frozen() ? "frozen" : "running");
+    int retval = freeze_container();
+    vector<int> tree;
+    process_tree(root_pid, tree);
+    printf("%%d ", retval);
+    for (int pid: tree) {
+        char state;
+        int ppid;
+        string name;
+        if (!read_proc(pid, state, ppid, name)) putchar(state);
+    }
+    return continue_processes(root_pid) ? 1 : 0;
+}
+'''
+# Starts a program over and over, and takes argv[1] milliseconds each time between vfork and exec.
+STARTER = r'''#include <cstdlib>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int, char **argv) {
+    while (1) {
+        pid_t pid = vfork();
+        if (!pid) {
+            usleep(1000 * atoi(argv[1]));
+            execl("/bin/true", "true", (char*)0);
+            _exit(1);
+        }
+        waitpid(pid, 0, 0);
+    }
+}
+'''
+# A chain of argv[1] processes, each the parent of the next. Prints a line once the last one runs.
+CHAIN = r'''#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
+int main(int, char **argv) {
+    for (int i=1; i<atoi(argv[1]); i++) if (fork()) while (1) pause();
+    puts("ready");
+    fflush(stdout);
+    while (1) pause();
+}
+'''
+
+
+def freeze_functions():
+    """The Linux functions of the patch that stop and continue processes."""
+    text = PATCH.FUNCTIONS
+    first, podman = text.index("// Read a process's state letter"), text.index("// The process ID, on this computer")
+    tree, end = text.index("// List the given process and all"), text.index("static int thaw_container() {")
+    return text[first:podman] + text[tree:end]
+
 
 class Suspend(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "only the Linux wrapper freezes processes")
+    def test_a_process_that_is_starting_a_program_can_be_frozen(self):
+        """Its child must not be stopped first: the parent waits for it, and never stops."""
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in {"freezer": FREEZER % freeze_functions(), "starter": STARTER}.items():
+                Path(folder, f"{name}.cpp").write_text(text)
+                subprocess.run(["c++", "-std=c++11", "-o", name, f"{name}.cpp"], cwd=folder, check=True)
+            starter = subprocess.Popen(["./starter", "50"], cwd=folder)
+
+            def state(pid):
+                return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+
+            def freeze(before="running"):
+                run = subprocess.run(["./freezer", str(starter.pid)], cwd=folder, capture_output=True, text=True, timeout=60)
+                self.assertRegex(run.stdout, rf"^{before} 0 T[TZ]*$", run.stderr)
+                self.assertEqual(run.returncode, 0)
+
+            try:
+                for _ in range(5):
+                    freeze()
+                # An earlier wrapper has stopped both, the child first.
+                deadline = time.monotonic() + 30
+                while True:
+                    self.assertLess(time.monotonic(), deadline, "the child was never stopped before its program ran")
+                    os.kill(starter.pid, signal.SIGSTOP)
+                    for child in Path(f"/proc/{starter.pid}/task/{starter.pid}/children").read_text().split():
+                        try:
+                            os.kill(int(child), signal.SIGSTOP)
+                        except ProcessLookupError:
+                            pass
+                    time.sleep(0.2)
+                    if state(starter.pid) == "D":
+                        break
+                    # The child first: the parent may be waiting for it to end.
+                    for pid in (*map(int, Path(f"/proc/{starter.pid}/task/{starter.pid}/children").read_text().split()), starter.pid):
+                        try:
+                            os.kill(pid, signal.SIGCONT)
+                        except ProcessLookupError:
+                            pass
+                    time.sleep(0.01)
+                # The new wrapper must see that, or it kills the container.
+                freeze("frozen")
+            finally:
+                children = Path(f"/proc/{starter.pid}/task/{starter.pid}/children").read_text().split()
+                for pid in (starter.pid, *map(int, children)):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                starter.wait()
+
+    @unittest.skipUnless(sys.platform == "linux", "only the Linux wrapper freezes processes")
+    def test_a_long_chain_of_processes_can_be_frozen(self):
+        """Each stops only after its parent, which takes a pass for each."""
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in {"freezer": FREEZER % freeze_functions(), "chain": CHAIN}.items():
+                Path(folder, f"{name}.cpp").write_text(text)
+                subprocess.run(["c++", "-std=c++11", "-o", name, f"{name}.cpp"], cwd=folder, check=True)
+            chain = subprocess.Popen(["./chain", "80"], cwd=folder, stdout=subprocess.PIPE, text=True, start_new_session=True)
+            try:
+                self.assertEqual(chain.stdout.readline(), "ready\n")
+                run = subprocess.run(["./freezer", str(chain.pid)], cwd=folder, capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.stdout, f"running 0 {'T' * 80}", run.stderr)
+            finally:
+                os.killpg(chain.pid, signal.SIGKILL)
+                chain.wait()
+                chain.stdout.close()
+
     def test_a_failed_command_is_noticed_on_every_system(self):
         """A failed look at the container that seems to work says there is none, and its work goes on."""
         with tempfile.TemporaryDirectory() as folder:

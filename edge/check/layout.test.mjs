@@ -7,11 +7,14 @@
 // Run: node --test edge/check/layout.test.mjs   (CHROME=/path/to/chrome to choose the browser)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, extname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { drawSource } from "./page-source.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const publicDir = join(here, "public");
@@ -58,10 +61,10 @@ function findChrome() {
 
 // scriptText() and what it needs, taken from the page's own source so this tests what ships.
 function scriptTextSource() {
-  const start = appJs.indexOf("const segmenter");
-  const end = appJs.indexOf("function examples(");
+  const start = appJs.indexOf("const { letters");
+  const end = appJs.indexOf("// Letter names are showing");
   assert.ok(start > 0 && end > start, "app.js no longer has the markers this test slices between");
-  return appJs.slice(start, end);
+  return drawSource + appJs.slice(start, end);
 }
 
 const languages = Object.fromEntries(readdirSync(join(here, "languages")).filter((f) => f.endsWith(".json"))
@@ -175,10 +178,10 @@ test("highlights never overlap other letters (real layout, all languages)", (t) 
 // ---------- labels under the readings of a flagged pair (#1939) ----------
 
 function examplesSource() {
-  const start = appJs.indexOf("const segmenter");
+  const start = appJs.indexOf("const { letters");
   const end = appJs.indexOf("function render(");
   assert.ok(start > 0 && end > start, "app.js no longer has the markers this test slices between");
-  return appJs.slice(start, end);
+  return drawSource + appJs.slice(start, end);
 }
 
 test("lookalikeLabels maps flagged letter positions to names, and ignores tasks with no flags", () => {
@@ -369,10 +372,10 @@ test("the page serves a Cherokee font first in the stack, for the Cherokee block
 });
 
 test("a Cherokee word is answerable only once the served font has loaded", async () => {
-  const start = appJs.indexOf("const CHEROKEE");
+  const start = appJs.indexOf("const { letters");
   const end = appJs.indexOf("function render(");
   assert.ok(start > 0 && end > start, "app.js no longer has the markers this test slices between");
-  const ready = (document) => new Function("document", `${appJs.slice(start, end)}\nreturn fontReady;`)(document);
+  const ready = (document) => new Function("document", `${drawSource}${appJs.slice(start, end)}\nreturn fontReady;`)(document);
   const word = { a: "ᏒᎯ", b: "ᎡᎯ" };
   const loads = [];
   const fonts = (result) => ({ fonts: { load: async (spec, text) => { loads.push([spec, text]); if (result instanceof Error) throw result; return result; } } });
@@ -393,10 +396,10 @@ test("a Cherokee word is answerable only once the served font has loaded", async
 });
 
 test("each answer carries what the page knows about the bundled font", () => {
-  const start = appJs.indexOf("const CHEROKEE");
+  const start = appJs.indexOf("const { letters");
   const end = appJs.indexOf("function render(");
   assert.ok(start > 0 && end > start, "app.js no longer has the markers this test slices between");
-  const state = (document) => new Function("document", `${appJs.slice(start, end)}\nreturn fontState;`)(document);
+  const state = (document) => new Function("document", `${drawSource}${appJs.slice(start, end)}\nreturn fontState;`)(document);
   const word = { a: "ᏒᎯ", b: "ᎡᎯ" };
   const checks = [];
   const fonts = (result) => ({ fonts: { check: (spec, text) => { checks.push([spec, text]); if (result instanceof Error) throw result; return result; } } });
@@ -412,7 +415,7 @@ test("each answer carries what the page knows about the bundled font", () => {
   assert.deepEqual(checks, []);
   // the page sends only that value, and the family it names is the one @font-face declares
   assert.match(css, /font-family:\s*"Noto Sans Cherokee"/);
-  assert.doesNotMatch(appJs, /queryLocalFonts|navigator\.userAgent|document\.fonts\.forEach|document\.fonts\.values/);
+  assert.doesNotMatch(appJs + drawSource, /queryLocalFonts|navigator\.userAgent|document\.fonts\.forEach|document\.fonts\.values/);
 });
 
 // ---------- letter names under the letters (the "Show letter names" option) ----------
@@ -547,7 +550,7 @@ document.fonts.load('32px "Noto Sans Cherokee"', "ᎠᎡᏒ").then(() => documen
 
 test("a look-alike label the same as the name under the letter is not printed twice; one that adds something is kept", () => {
   // the rule in the source: examples() skips a chip whose text is nameOf(ch) when names are on, and keeps everything else
-  assert.match(appJs, /if \(name !== undefined && !\(named && nameOf\(ch\) === name\)\) \{/);
+  assert.match(drawSource, /if \(name !== undefined && !\(named && nameOf\(cfg, ch\) === name\)\) \{/);
   assert.match(appJs, /examples\(t\[side\], t\[side \+ "_diff"\], lookalikeLabels\(t, side\), markLabels\(t, side\), named\)/);
 });
 
@@ -737,7 +740,144 @@ test("a card with its own question replaces the page's rules, on every task kind
 });
 
 test("a whole line keeps every space it has, and still wraps", () => {
-  assert.match(appJs, /if \(cfg\.unit === "lines"\) span\.classList\.add\("spaces"\);/);
+  assert.match(drawSource, /if \(cfg\.unit === "lines"\) span\.classList\.add\("spaces"\);/);
   assert.match(css, /\.script\.spaces \{ white-space: break-spaces; \}/);
   assert.equal(JSON.parse(readFileSync(new URL("./languages/en-lines.json", import.meta.url), "utf8")).unit, "lines");
+});
+
+// ---------- the review page (review.html, #1651) ----------
+
+const reviewHtml = readFileSync(join(publicDir, "review.html"), "utf8");
+
+test("the review page's sign-in never puts the token in the address, even when its script doesn't load", () => {
+  assert.match(reviewHtml, /<form id="signin" method="post">/);
+});
+
+test("the review page gives the word page's rules, word for word", () => {
+  const index = readFileSync(join(publicDir, "index.html"), "utf8");
+  for (const id of ["rules", "badcrop-help"]) {
+    const text = (html) => html.match(new RegExp(`id="${id}">([^<]+)</p>`))[1];
+    assert.equal(text(reviewHtml), text(index), id);
+  }
+});
+
+// Runs the page's own files in headless Chrome with made-up words. `drive` is script that clicks through the page and puts what it
+// saw in `out`. The site's calls are answered here: `failReport` says which calls of the report fail, `font` whether the Cherokee
+// font is served. Returns `out` and the marks the page sent.
+async function runReview(chrome, { drive, failReport = [], font = true }) {
+  const task = (id, a, b, extra = {}) => ({ id, lang: id.split("/")[0], outcome: "a", seen: "seen " + id, a, b, a_diff: [0], b_diff: [0], line: "x/l.png", word: "x/w.png", box: [0, 0, 1, 1], ...extra });
+  const words = { yi: [task("yi/s/1", "װאָס", "וואָס"), task("yi/s/2", "דער", "רער")], chr: [task("chr/s/1", "ᏒᎯ", "ᎡᎯ", { lookalikes: [{ a: 0, a_label: "sv", b: 0, b_label: "e" }] })] };
+  const zeros = { a: 0, b: 0, neither: 0, unsure: 0, notext: 0, badcrop: 0 };
+  const report = Object.keys(words).map((lang) => ({ lang, name: languages[lang].name,
+    settled: { words: 2, reviewed: 0, right: 0, wrong: 0, unclear: 0, accuracy: null, range: null, by_outcome: {}, by_votes: {} },
+    disputed: { words: 0, answers: zeros, reviewed: 0, unclear: 0, correct: zeros, leading: { right: 0, wrong: 0, tied: 0 } } }));
+  const marks = [];
+  let reports = 0;
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    const send = (status, type, body) => { res.writeHead(status, { "content-type": type }); res.end(body); };
+    const json = (status, value) => send(status, "application/json", JSON.stringify(value));
+    if (url.pathname === "/admin/gold/report") return failReport.includes(++reports) ? json(500, { error: "report failed" }) : json(200, { languages: report });
+    if (url.pathname === "/admin/gold/sample") return json(200, { words: words[url.searchParams.get("lang")] });
+    if (url.pathname === "/admin/gold") {
+      let text = ""; for await (const part of req) text += part;
+      marks.push(JSON.parse(text)); return json(200, { ok: true });
+    }
+    if (url.pathname.startsWith("/api/languages/")) return json(200, languages[url.pathname.slice("/api/languages/".length)]);
+    if (url.pathname === "/drive.js") return send(200, "text/javascript", `
+const $ = (id) => document.getElementById(id), out = {};
+const until = async (what, f) => { for (let i = 0; i < 200; i++) { if (f()) return; await new Promise((ok) => setTimeout(ok, 25)); } throw new Error("waited for " + what); };
+const idle = () => !$("stop").disabled;
+const review = async (name) => { await until("the report", () => idle() && !$("report").hidden); document.querySelector('[aria-label="Review settled words, ' + name + '"]').click(); await until("the sample", idle); };
+try {
+  $("reviewer").value = "R"; $("token").value = "t"; document.querySelector("#signin button").click();
+  ${drive}
+} catch (e) { out.error = String(e); }
+const pre = document.createElement("pre"); pre.id = "out"; pre.textContent = encodeURIComponent(JSON.stringify(out)); document.body.appendChild(pre);`);
+    if (url.pathname === "/review") return send(200, "text/html", reviewHtml.replace("</body>", '<script src="/drive.js" type="module"></script></body>'));
+    const file = join(publicDir, url.pathname);
+    if ((!font && url.pathname.startsWith("/fonts/")) || !existsSync(file)) return send(404, "text/plain", "");
+    send(200, { ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2" }[extname(file)] || "application/octet-stream", readFileSync(file));
+  });
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  try {
+    const { stdout } = await promisify(execFile)(chrome, ["--headless=new", "--no-sandbox", "--disable-gpu", "--virtual-time-budget=20000", "--dump-dom", `http://127.0.0.1:${server.address().port}/review`],
+      { encoding: "utf8", timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
+    const m = stdout.match(/<pre id="out">([^<]*)<\/pre>/);
+    assert.ok(m, "the review page produced no result");
+    return { out: JSON.parse(decodeURIComponent(m[1])), marks };
+  } finally { server.closeAllConnections(); server.close(); }
+}
+
+function reviewChrome(t) {
+  const chrome = findChrome();
+  if (!chrome && process.env.CI) assert.fail("CI is set but no Chrome was found");
+  if (!chrome) t.skip("no Chrome or Chromium found; set CHROME=/path/to/chrome");
+  return chrome;
+}
+
+test("the review page draws readings as the word page does, with the language's own rules or the page's", async (t) => {
+  const chrome = reviewChrome(t);
+  if (!chrome) return;
+  const { out } = await runReview(chrome, { drive: `
+  await review("${languages.yi.name}");
+  const card = () => ({ work: !$("work").hidden, intro: $("intro").textContent, rules: $("rules").textContent, notes: [...$("guidance").children].map((x) => x.textContent), readings: [...document.querySelectorAll(".reading")].map((r) => r.querySelector(".script").innerHTML), names: [...document.querySelectorAll(".reading .name")].map((x) => x.textContent) });
+  out.yi = card();
+  $("stop").click(); await review("${languages.chr.name}");
+  out.chr = card();` });
+  assert.equal(out.error, undefined);
+  const rules = reviewHtml.match(/id="rules">([^<]+)</)[1];
+  assert.ok(out.yi.work && out.chr.work);
+  for (const code of ["yi", "chr"]) assert.deepEqual([out[code].intro, out[code].rules, out[code].notes], [languages[code].intro, languages[code].rules || rules, languages[code].guidance || []], code);
+  // the two letters of וו touch, as in the ligature the language counts as the same spelling
+  assert.deepEqual(out.yi.readings, ["<mark>װ</mark>אָס", '<mark class="tight">ו</mark>ואָס']);
+  assert.deepEqual(out.chr.names, ["sv", "e"]);
+});
+
+test("a report that fails after the last mark leaves that word's buttons marking that word", async (t) => {
+  const chrome = reviewChrome(t);
+  if (!chrome) return;
+  const { out, marks } = await runReview(chrome, { failReport: [2], drive: `
+  await review("${languages.yi.name}");
+  $("right").click(); await until("word 2", () => idle() && $("progress").textContent === "2 of 2");
+  $("right").click(); await until("the failure", () => idle() && $("status").textContent === "report failed");
+  out.shown = [$("progress").textContent, $("work").hidden, $("back").disabled];
+  $("unclear").click(); await until("the report", () => idle() && !$("report").hidden);
+  out.end = $("work").hidden;` });
+  assert.equal(out.error, undefined);
+  assert.deepEqual(out.shown, ["2 of 2", false, false]);
+  assert.equal(out.end, true);
+  assert.deepEqual(marks.map((m) => [m.task, m.choice, m.seen]), [["yi/s/1", "a", "seen yi/s/1"], ["yi/s/2", "a", "seen yi/s/2"], ["yi/s/2", null, "seen yi/s/2"]]);
+});
+
+test("Cancel after Wrong brings Right back and saves nothing", async (t) => {
+  const chrome = reviewChrome(t);
+  if (!chrome) return;
+  const { out, marks } = await runReview(chrome, { drive: `
+  await review("${languages.yi.name}");
+  const ids = () => [...$("marks").querySelectorAll("button")].map((b) => b.id);
+  out.before = ids();
+  $("wrong").click(); out.choosing = ids();
+  $("cancel").click(); out.after = ids(); out.progress = $("progress").textContent;
+  $("right").click(); await until("word 2", () => idle() && $("progress").textContent === "2 of 2");` });
+  assert.equal(out.error, undefined);
+  assert.ok(out.choosing.includes("cancel") && !out.choosing.includes("right"));
+  assert.ok(out.before.includes("right") && !out.before.includes("cancel"));
+  assert.deepEqual(out.after, out.before);
+  assert.equal(out.progress, "1 of 2");
+  assert.deepEqual(marks.map((m) => [m.task, m.choice]), [["yi/s/1", "a"]]);
+});
+
+test("no word can be marked when the font for its letters didn't load", async (t) => {
+  const chrome = reviewChrome(t);
+  if (!chrome) return;
+  const { out } = await runReview(chrome, { font: false, drive: `
+  await review("${languages.chr.name}");
+  out.chr = [$("work").hidden, $("marks").children.length, $("status").textContent];
+  await review("${languages.yi.name}");
+  out.yi = $("work").hidden;` });
+  assert.equal(out.error, undefined);
+  assert.deepEqual(out.chr.slice(0, 2), [true, 0]);
+  assert.match(out.chr[2], /font for these words didn't load/);
+  assert.equal(out.yi, false, "a language that needs no served font still opens");
 });

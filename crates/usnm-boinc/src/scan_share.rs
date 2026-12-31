@@ -172,18 +172,29 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
 const KEPT_WAIT: Duration = Duration::from_secs(30);
 /// Set once the kept store kept this process waiting that long.
 static STALLED: AtomicBool = AtomicBool::new(false);
+/// The same for the check whether the web server may read an original. It has its own, so that a
+/// check that stalls costs a download copy and not the job.
+static CHECK_STALLED: AtomicBool = AtomicBool::new(false);
 const NO_ANSWER: &str = "the kept store did not answer";
 
 /// What `f` reads from the kept store, or None if the store does not answer. It is a mount of its
 /// own: one that stops answering must not hold up a step that holds the hand-off lock. After one
 /// wait the process does not ask again.
 fn ask_kept<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    if STALLED.load(Ordering::Relaxed) {
+    ask_once(&STALLED, KEPT_WAIT, f)
+}
+
+fn ask_once<T: Send + 'static>(
+    stalled: &AtomicBool,
+    wait: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if stalled.load(Ordering::Relaxed) {
         return None;
     }
-    let answer = bounded(KEPT_WAIT, f);
+    let answer = bounded(wait, f);
     if answer.is_none() {
-        STALLED.store(true, Ordering::Relaxed);
+        stalled.store(true, Ordering::Relaxed);
     }
     answer
 }
@@ -196,7 +207,10 @@ pub(crate) fn kept_scan(job: &Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>>
 
 /// `f`'s answer, or None if it takes longer than `wait`. Its thread is then left behind: a read
 /// from a dead mount cannot be cancelled, and it ends with the process.
-fn bounded<T: Send + 'static>(wait: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) fn bounded<T: Send + 'static>(
+    wait: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     let (answer, answered) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = answer.send(f());
@@ -222,6 +236,8 @@ pub(crate) struct Input {
     source: Option<File>,
     /// The job folder holds no copy.
     shared: bool,
+    /// `path` is an original in the kept store.
+    original: bool,
 }
 
 /// The scan of the job in `dir`: its own `page` if it has one, else the file `scan.json` names.
@@ -265,6 +281,7 @@ fn open_from(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Input> 
                 path: page,
                 source: None,
                 shared: false,
+                original: false,
             })
         }
         Look::Lost(mut reference, why) => {
@@ -300,6 +317,7 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
             path: page,
             source: None,
             shared: false,
+            original: false,
         }));
     };
     ensure!(
@@ -320,6 +338,7 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
                 path: reference.path,
                 source: (!reference.original).then_some(source),
                 shared: true,
+                original: reference.original,
             }));
         }
         Some(Err(e)) => e,
@@ -332,6 +351,36 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
             Look::Lost(reference, why)
         }
     })
+}
+
+/// Whether every user of the host may read `path`: the file itself, and each directory on the way
+/// to it, also behind links. The mode has to say so for owner, group and others, since the first
+/// of these that fits a user decides, and an access list, which could take it away again from one
+/// user, counts as a no.
+fn readable_by_all(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::io::Errno;
+        use std::os::unix::fs::PermissionsExt;
+        let plain = |path: &Path| {
+            let list = rustix::fs::getxattr_query(path, "system.posix_acl_access");
+            matches!(list, Err(Errno::NODATA | Errno::NOTSUP))
+        };
+        let may = |path: &Path, bits: u32| {
+            std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & bits == bits)
+                && plain(path)
+        };
+        let way = |path: &Path| path.ancestors().skip(1).all(|dir| may(dir, 0o111));
+        path.is_absolute()
+            && may(path, 0o444)
+            && way(path)
+            && path.canonicalize().is_ok_and(|real| way(&real))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn is_scan(bytes: &[u8], job: &Job) -> bool {
@@ -355,6 +404,15 @@ impl Input {
     /// True when the job folder holds no copy of the scan.
     pub(crate) fn shared(&self) -> bool {
         self.shared
+    }
+
+    /// The original the bytes were read from, when every user of the host may read it, the web
+    /// server among them. This asks the kept store again; no answer counts as a no.
+    pub(crate) fn public_original(&self) -> Option<&Path> {
+        let path = self.path.clone();
+        let public = self.original
+            && ask_once(&CHECK_STALLED, KEPT_WAIT, move || readable_by_all(&path)) == Some(true);
+        public.then_some(&*self.path)
     }
 
     /// Publishes the scan as the download file `path`: the same bytes, mode and name whichever
@@ -703,6 +761,15 @@ mod tests {
         );
         drop(hold);
         assert_eq!(bounded(Duration::from_secs(30), || 7), Some(7));
+
+        // One stall is waited for once, and only by those that share its flag.
+        let (stalled, other) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (_hold, held) = std::sync::mpsc::channel::<()>();
+        let wait = Duration::from_millis(20);
+        assert_eq!(ask_once(&stalled, wait, move || held.recv().is_ok()), None);
+        let wait = Duration::from_secs(30);
+        assert_eq!(ask_once(&stalled, wait, || 7), None);
+        assert_eq!(ask_once(&other, wait, || 7), Some(7));
     }
 
     #[test]
