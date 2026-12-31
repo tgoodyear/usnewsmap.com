@@ -393,6 +393,23 @@ python3 boinc/scripts/qwen_vulkan_bundle.py build-cuda --archive llama-b12084-bi
   --libgomp-deb libgomp1.deb --source-commit COMMIT --plan-class nvidia_cuda_8b --out target/qwen-cuda
 ```
 
+On `windows_x86_64`, `build-windows-cuda` assembles `build-windows`'s layout from the pinned
+`win-cuda-12.4-x64` zip, which carries `ggml-cuda.dll` in place of `ggml-vulkan.dll`. It adds
+`cudart64_12.dll`, `cublas64_12.dll` and `cublasLt64_12.dll` from the pinned
+`win-cuda-12.4-runtime-x64` zip, recorded as `cuda_runtime`. The locks, `usnm_qwen` and the
+Microsoft runtime come from the Windows native CI artifact. The bundle is about 1.2 GB. The
+approval rule and the closed class above apply here too. A bundle ran twice on Windows with an RTX
+2060 SUPER on 31 December 2026, outside the BOINC client. Each run read 25 of 25 crops, with 3 of
+7,187 characters different from the Windows Vulkan bundle's readings, at a peak of 7,035 MiB of GPU
+memory. No task has gone through a BOINC client on Windows with it yet:
+
+```sh
+python3 boinc/scripts/qwen_vulkan_bundle.py build-windows-cuda \
+  --archive llama-b12084-bin-win-cuda-12.4-x64.zip --cuda-runtime cudart-llama-bin-win-cuda-12.4-x64.zip \
+  --artifact boinc-native-windows_x86_64 --source-commit COMMIT --plan-class nvidia_cuda_8b \
+  --out target/qwen-cuda-win
+```
+
 For `arm64-apple-darwin` (`apple_gpu_8b`, `apple_gpu_x08`), `build-macos` takes the
 `llama.lock`-pinned `macos-arm64` tarball's `llama-server` and the ten dylibs the reviewed 1.20
 release ships (links copied as files; nothing else from the tarball), and from the merged
@@ -430,7 +447,7 @@ successful inference.
 Windows publication must include both pinned CUDA archives in `llama.lock`: the
 llama archive does **not** include `cudart64_12.dll` or the cuBLAS DLLs. The
 companion runtime archive contributes 574,138,880 bytes; the selected llama-server
-and DLL payload contributes 545,153,592 bytes before the small driver, locks and
+and DLL payload contributes 654,432,768 bytes before the small driver, locks and
 Microsoft runtime. Together they fit the reviewed 2 GiB native bundle envelope
 (enforced by staging). The Windows native CI artifact supplies app-local Microsoft
 CRT DLLs from the installed Visual Studio redistributable, verifies their

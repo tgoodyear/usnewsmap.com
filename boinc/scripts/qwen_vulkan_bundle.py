@@ -30,6 +30,11 @@ checked against the artifact's SHA256SUMS (the artifact's llama.lock also pins t
                                     every ggml*.dll, llama.dll, mtmd.dll, libomp.dll, the
                                     Microsoft runtime DLLs and the locks
 
+`build-windows-cuda` does the same for nvidia_cuda_8b on windows_x86_64 (#2314) from the pinned
+win-cuda-12.4-x64 zip, with ggml-cuda.dll in place of ggml-vulkan.dll, plus the CUDA runtime
+(cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll) from the pinned win-cuda-12.4-runtime-x64
+zip, which its release.json also records as `cuda_runtime`.
+
 `build-cpu` does the same for mt_x08 (#1776), the CPU class, on x86_64-pc-linux-gnu, windows_x86_64,
 arm64-apple-darwin and x86_64-apple-darwin, from --platform's native CI artifact, whose locks it
 carries. Linux and both Macs take the llama.lock-pinned CPU tarball of their platform (Apple's
@@ -107,6 +112,11 @@ BINARY = f"usnm_qwen_{PLATFORM}"
 WIN_ASSET = "win-vulkan-x64"
 WIN_PLATFORM = "windows_x86_64"
 WIN_PLAN_CLASSES = _bundled("build-windows")
+# nvidia_cuda_8b on Windows (#2314): the pinned CUDA build and the CUDA runtime upstream publishes beside it.
+WIN_CUDA_ASSET = "win-cuda-12.4-x64"
+WIN_CUDA_RUNTIME_ASSET = "win-cuda-12.4-runtime-x64"
+WIN_CUDA_PLAN_CLASSES = _bundled("build-windows-cuda")
+WIN_CUDA_RUNTIME = {"cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"}
 WIN_BINARY = f"usnm_qwen_{WIN_PLATFORM}.exe"
 # From b12084, llama-server.exe is a launcher for llama-server-impl.dll and llama-common.dll, and the
 # OpenMP runtime is libomp.dll (b8799's libomp140.x86_64.dll).
@@ -119,6 +129,8 @@ WIN_REQUIRED = {"llama-server.exe", "llama-server-impl.dll", "llama-common.dll",
                 "ggml-vulkan.dll", "ggml-base.dll", "ggml.dll",
                 "llama.dll", "mtmd.dll", "ggml-cpu-x64.dll", "libomp.dll", "msvcp140.dll",
                 "vcruntime140.dll", "vcruntime140_1.dll"}
+# The CUDA bundle swaps the Vulkan backend for the CUDA one and adds the CUDA runtime it links.
+WIN_CUDA_REQUIRED = (WIN_REQUIRED - {"ggml-vulkan.dll"}) | {"ggml-cuda.dll"} | WIN_CUDA_RUNTIME
 # arm64-apple-darwin (Apple GPU, Metal): the runtime of the reviewed usnm_qwen 1.20 apple_gpu_8b
 # release, by name; the tarball's other files (other tools, versioned dylib aliases) stay out.
 MAC_ASSET = "macos-arm64"
@@ -502,6 +514,21 @@ def amd_runtime_files(amd_runtime, llama, patch=AMD_PATCH):
     return (amd_runtime / "GIT_COMMIT").read_text().strip(), amd_runtime / AMD_DLL, amd_runtime / AMD_RECEIPT
 
 
+def extract_dlls(archive, extra, wanted):
+    """Write the archive's top-level files whose names `wanted` accepts into `extra`."""
+    with zipfile.ZipFile(archive) as packed:
+        for info in packed.infolist():
+            name = info.filename
+            if name.startswith("/") or "\\" in name or ".." in PurePosixPath(name).parts:
+                raise ValueError(f"unexpected archive member {name!r}")
+            if info.is_dir() or not wanted(name):
+                continue
+            if (extra / name).exists():
+                raise ValueError(f"duplicate archive member {name!r}")
+            with packed.open(info) as source, open(extra / name, "wb") as target:
+                shutil.copyfileobj(source, target)
+
+
 def build_windows(archive, artifact, source_commit, out, plan_class, lock_path=None, amd_runtime=None,
                   amd_patch=AMD_PATCH):
     """The windows_x86_64 bundle from the pinned zip and the Windows native CI artifact directory.
@@ -511,6 +538,21 @@ def build_windows(archive, artifact, source_commit, out, plan_class, lock_path=N
     llama.lock (tests)."""
     if plan_class not in WIN_PLAN_CLASSES:
         raise ValueError(f"not a Windows Vulkan usnm_qwen plan class built here: {plan_class}")
+    return _build_windows(archive, artifact, source_commit, out, plan_class, lock_path, amd_runtime, amd_patch)
+
+
+def build_windows_cuda(archive, cuda_runtime, artifact, source_commit, out, plan_class, lock_path=None):
+    """The Windows CUDA bundle (#2314): `build_windows`'s, from the pinned CUDA zip, plus the CUDA
+    runtime DLLs from the pinned runtime zip."""
+    if plan_class not in WIN_CUDA_PLAN_CLASSES:
+        raise ValueError(f"not a Windows CUDA usnm_qwen plan class built here: {plan_class}")
+    return _build_windows(archive, artifact, source_commit, out, plan_class, lock_path, cuda_runtime=cuda_runtime)
+
+
+def _build_windows(archive, artifact, source_commit, out, plan_class, lock_path, amd_runtime=None,
+                   amd_patch=AMD_PATCH, cuda_runtime=None):
+    cuda = cuda_runtime is not None
+    asset_key = WIN_CUDA_ASSET if cuda else WIN_ASSET
     if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
         raise ValueError("--source-commit must be the 40-hex commit the binary was built from")
     amd = plan_class == AMD_PLAN_CLASS
@@ -526,30 +568,27 @@ def build_windows(archive, artifact, source_commit, out, plan_class, lock_path=N
             raise ValueError(f"{name} does not match the artifact's SHA256SUMS")
     lock_path = artifact / "llama.lock" if lock_path is None else Path(lock_path)
     lock = json.loads(lock_path.read_text())
-    asset = lock["assets"][WIN_ASSET]
-    if lock["tag"] not in LLAMA_SOURCE or asset["file"] != f"llama-{lock['tag']}-bin-{WIN_ASSET}.zip":
+    asset = lock["assets"][asset_key]
+    if lock["tag"] not in LLAMA_SOURCE or asset["file"] != f"llama-{lock['tag']}-bin-{asset_key}.zip":
         raise ValueError("llama.lock pins a runtime this script has not reviewed")
     if Path(archive).name != asset["file"] or sha256(archive) != asset["sha256"]:
         raise ValueError(f"{archive} is not the llama.lock-pinned {asset['file']}")
+    if cuda:
+        # Unlike the Linux one, upstream's Windows CUDA runtime archive has no tag in its name.
+        cuda_asset = lock["assets"][WIN_CUDA_RUNTIME_ASSET]
+        if cuda_asset["file"] != f"cudart-llama-bin-{WIN_CUDA_ASSET}.zip":
+            raise ValueError("llama.lock pins a CUDA runtime this script has not reviewed")
+        if Path(cuda_runtime).name != cuda_asset["file"] or sha256(cuda_runtime) != cuda_asset["sha256"]:
+            raise ValueError(f"{cuda_runtime} is not the llama.lock-pinned {cuda_asset['file']}")
     llama = LLAMA_SOURCE[lock["tag"]]
     runtime_commit, *patched = amd_runtime_files(amd_runtime, llama, amd_patch) if amd else (None,)
     out = Path(out)
     out.mkdir()
     extra = out / "extra"
     extra.mkdir()
-    with zipfile.ZipFile(archive) as packed:
-        seen = set()
-        for info in packed.infolist():
-            name = info.filename
-            if name.startswith("/") or "\\" in name or ".." in PurePosixPath(name).parts:
-                raise ValueError(f"unexpected archive member {name!r}")
-            if info.is_dir() or not WIN_RUNTIME.fullmatch(name):
-                continue
-            if name in seen:
-                raise ValueError(f"duplicate archive member {name!r}")
-            seen.add(name)
-            with packed.open(info) as source, open(extra / name, "wb") as target:
-                shutil.copyfileobj(source, target)
+    extract_dlls(archive, extra, WIN_RUNTIME.fullmatch)
+    if cuda:
+        extract_dlls(cuda_runtime, extra, WIN_CUDA_RUNTIME.__contains__)
     for name in crt:
         shutil.copyfile(artifact / name, extra / name)
     if amd:
@@ -562,7 +601,7 @@ def build_windows(archive, artifact, source_commit, out, plan_class, lock_path=N
     shutil.copyfile(artifact / "weights.lock", extra / "weights.lock")
     shutil.copyfile(artifact / WIN_BINARY, out / WIN_BINARY)
     names = sorted(p.name for p in extra.iterdir())
-    missing = sorted(WIN_REQUIRED - set(names))
+    missing = sorted((WIN_CUDA_REQUIRED if cuda else WIN_REQUIRED) - set(names))
     if missing:
         raise ValueError("bundle lacks " + ", ".join(missing))
     bound = json.loads(DISK_POLICY.read_text())["native_bundle_bound_bytes"]
@@ -584,6 +623,9 @@ def build_windows(archive, artifact, source_commit, out, plan_class, lock_path=N
         "runtime": {"repository": lock["repository"], "tag": lock["tag"], "file": asset["file"],
                     "sha256": asset["sha256"], "source_commit": llama},
     }
+    if cuda:
+        release["cuda_runtime"] = {"repository": lock["repository"], "tag": lock["tag"],
+                                   "file": cuda_asset["file"], "sha256": cuda_asset["sha256"]}
     (out / "release.json").write_text(json.dumps(release, indent=2, sort_keys=True) + "\n")
     write_sums(out, [WIN_BINARY, "release.json", *(f"extra/{name}" for name in names)])
     return release
@@ -654,21 +696,22 @@ def build_macos(archive, artifact, source_commit, out, plan_class, lock_path=Non
 def layout(release):
     """(binary name, required extras) of a release.json's platform and plan class."""
     amd = release["release"].get("plan_class") == AMD_PLAN_CLASS
-    if "cuda_runtime" in release and release["release"]["platform"] != PLATFORM:
+    # The plan class decides the layout; CUDA runtime metadata must agree with it, so a
+    # Vulkan bundle labelled CUDA (or the reverse) fails instead of passing the other's check.
+    cuda = release["release"].get("plan_class") in {
+        PLATFORM: CUDA_PLAN_CLASSES, WIN_PLATFORM: WIN_CUDA_PLAN_CLASSES}.get(release["release"]["platform"], ())
+    if cuda != ("cuda_runtime" in release):
         raise ValueError("release.json's plan class and CUDA runtime do not agree")
     if release["release"].get("plan_class") in CPU_PLAN_CLASSES:
         if release["release"]["platform"] not in CPU_LAYOUTS:
             raise ValueError("release.json names a platform with no CPU bundle")
         return CPU_LAYOUTS[release["release"]["platform"]][2:]
     if release["release"]["platform"] == WIN_PLATFORM:
+        if cuda:
+            return WIN_BINARY, WIN_CUDA_REQUIRED
         return WIN_BINARY, WIN_REQUIRED | ({WIN_AMD_HELPER, AMD_RECEIPT} if amd else set())
     if release["release"]["platform"] == MAC_PLATFORM:
         return MAC_BINARY, MAC_REQUIRED
-    # The plan class decides the layout; CUDA runtime metadata must agree with it, so a
-    # Vulkan bundle labelled CUDA (or the reverse) fails instead of passing the other's check.
-    cuda = release["release"].get("plan_class") in CUDA_PLAN_CLASSES
-    if cuda != ("cuda_runtime" in release):
-        raise ValueError("release.json's plan class and CUDA runtime do not agree")
     if cuda:
         return BINARY, CUDA_REQUIRED
     return BINARY, REQUIRED | ({AMD_HELPER} if amd else set())
@@ -758,6 +801,15 @@ def main(argv=None):
     win.add_argument("--out", type=Path, required=True)
     win.add_argument("--amd-runtime", type=Path,
                      help="amd_vulkan_8b only: the unpacked amd-vulkan-runtime-windows_x86_64 artifact")
+    wcu = commands.add_parser("build-windows-cuda")
+    wcu.add_argument("--archive", type=Path, required=True, help="the llama.lock-pinned win-cuda-12.4-x64 zip")
+    wcu.add_argument("--cuda-runtime", type=Path, required=True,
+                     help="the llama.lock-pinned win-cuda-12.4-runtime-x64 (cudart) zip")
+    wcu.add_argument("--artifact", type=Path, required=True,
+                     help="the unpacked boinc-native-windows_x86_64 CI artifact of --source-commit")
+    wcu.add_argument("--source-commit", required=True)
+    wcu.add_argument("--plan-class", required=True, choices=WIN_CUDA_PLAN_CLASSES)
+    wcu.add_argument("--out", type=Path, required=True)
     mac = commands.add_parser("build-macos")
     mac.add_argument("--archive", type=Path, required=True, help="the llama.lock-pinned macos-arm64 tarball")
     mac.add_argument("--artifact", type=Path, required=True,
@@ -796,6 +848,11 @@ def main(argv=None):
         elif args.command == "build-windows":
             release = build_windows(args.archive, args.artifact, args.source_commit, args.out, args.plan_class,
                                     amd_runtime=args.amd_runtime)
+            print(f"{release['worker']['sha256']}  {args.out / WIN_BINARY}")
+            print(f"{len(release['worker']['extra_files'])} extra files; see {args.out / 'SHA256SUMS'}")
+        elif args.command == "build-windows-cuda":
+            release = build_windows_cuda(args.archive, args.cuda_runtime, args.artifact, args.source_commit,
+                                         args.out, args.plan_class)
             print(f"{release['worker']['sha256']}  {args.out / WIN_BINARY}")
             print(f"{len(release['worker']['extra_files'])} extra files; see {args.out / 'SHA256SUMS'}")
         elif args.command == "build-macos":

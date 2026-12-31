@@ -63,7 +63,7 @@ backend = "cuda"
 vendor = "nvidia"
 model = "8b"
 runtime = ["win-cuda-12.4-x64", "win-cuda-12.4-runtime-x64"]
-bundler = ""
+bundler = "build-windows-cuda"
 
 [[variant]]
 plan_class = "nvidia_cuda_2b"
