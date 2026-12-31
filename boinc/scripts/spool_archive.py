@@ -132,11 +132,32 @@ def feed_campaign_arg(text):
     return name
 
 
-def fed_roots(roots, feed_campaigns):
-    """The roots the scheduled feed collects: it reads `/project/qwen/<name>` for each name. A root
-    given through a symlink counts under both names."""
+def campaign_arg(text):
+    """`spool_account`'s campaign, and the root's path as it was given, which may be a symlink."""
+    root, table = counted.campaign_arg(text)
+    return root, table, os.path.abspath(text.partition("=")[0])
+
+
+def fed_roots(roots, given, feed_campaigns):
+    """The roots the scheduled feed collects: it reads `/project/qwen/<name>` for each name. `roots`
+    are resolved, and `given` maps each to the paths it was given by. A root counts under the name
+    of each of those paths, under its own, and under any symlink to it beside one of them."""
     names = set(feed_campaigns)
-    return sorted(str(root) for root in roots if names & {Path(root).name, Path(root).resolve().name})
+
+    def is_fed(root):
+        paths = [Path(root), *map(Path, given.get(str(root), ()))]
+        return any(path.name in names or any((path.parent / name).resolve() == Path(root) for name in names)
+                   for path in paths)
+
+    return sorted(str(root) for root in roots if is_fed(root))
+
+
+def given_paths(campaigns):
+    """Each campaign's resolved root to every path that names it on the command line."""
+    given = {}
+    for root, _, path in campaigns:
+        given.setdefault(str(root), set()).add(path)
+    return {root: sorted(paths) for root, paths in given.items()}
 
 
 def fed_message(roots):
@@ -204,13 +225,15 @@ def archive(args, now):
 
 
 def plan(args, spool, target, now, lock):
-    report = counted.account(spool, args.campaign, now)
+    campaigns = [(root, table) for root, table, _ in args.campaign]
+    given = given_paths(args.campaign)
+    report = counted.account(spool, campaigns, now)
     summary = {"event": "boinc_spool_archive", "applied": False, "archive_dir": str(target), **report}
-    covered = covered_files(spool, args.campaign)
+    covered = covered_files(spool, campaigns)
     entries = list_spool(spool)
     if len(entries) != report["entries"]:
         report["blockers"].append("the spool changed while it was counted")
-    fed = fed_roots([root for root, _ in args.campaign], args.feed_campaign)
+    fed = fed_roots([root for root, _ in campaigns], given, args.feed_campaign)
     if fed:
         report["blockers"].append(fed_message(fed))
     uncovered = sorted(name for name, entry in entries.items() if entry is None or covered.get(name) != entry)
@@ -230,7 +253,7 @@ def plan(args, spool, target, now, lock):
     require(not any((target / FILES).iterdir()), f"{target / FILES} is not empty and no intent file names its files")
     # Only what the records cover, as they list it. The spool was checked equal to that above.
     write_json(target / INTENT, {
-        "schema": SCHEMA_VERSION, "spool": str(spool), "app": APP, "account": report,
+        "schema": SCHEMA_VERSION, "spool": str(spool), "app": APP, "account": report, "given": given,
         "files": {name: list(covered[name]) for name in sorted(entries)},
     })
     return move(spool, target, summary)
@@ -245,8 +268,11 @@ def resume(args, spool, target):
     # The plan's own roots, not this run's --campaign: a hold set after the plan stops the rest of
     # the move too, and a dry run says so.
     check_holds(intent["account"]["campaigns"])
-    # Likewise a campaign put on the feed since the plan.
-    fed = fed_roots(intent["account"]["campaigns"], args.feed_campaign)
+    # Likewise a campaign put on the feed since the plan, under any path the plan or this run gives.
+    given = given_paths(args.campaign)
+    for root, paths in intent.get("given", {}).items():
+        given[root] = sorted({*paths, *given.get(root, ())})
+    fed = fed_roots(intent["account"]["campaigns"], given, args.feed_campaign)
     require(not fed, fed_message(fed) + ". The archive is not resumed, and collect stays stopped while the "
                                         "spool is half moved")
     if not args.apply:
@@ -328,7 +354,7 @@ def move(spool, target, summary):
 def parser():
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     top.add_argument("--spool", type=Path, required=True, help="one batch directory under the project's results/")
-    top.add_argument("--campaign", type=counted.campaign_arg, action="append", required=True,
+    top.add_argument("--campaign", type=campaign_arg, action="append", required=True,
                      metavar="ROOT=TABLE",
                      help="a campaign's staging root and the table its collect publishes (pages.parquet, with "
                           "qwen-coverage.json beside it). Once per campaign that reads this spool")

@@ -234,12 +234,36 @@ class SpoolArchive(unittest.TestCase):
                 self.assertEqual(report["blockers"], [tool.fed_message([str(root)])])
                 self.assertEqual(self.tree(self.spool), before)
                 self.assertFalse((self.target / "intent.json").exists())
-        # The same root under another name.
-        link = self.base / "qwen" / "renamed"
-        link.symlink_to(root)
-        self.assertEqual(tool.fed_roots([link], [name]), [str(link)])
-        self.assertEqual(tool.fed_roots([link], ["renamed"]), [str(link)])
         code, report = self.archive("--apply", "--expect-files", "10", feed=("--no-feed-campaigns",))
+        self.assertEqual(code, 0, report)
+
+    def test_a_fed_campaign_is_refused_under_a_symlinks_name(self):
+        self.quiet_spool()
+        name = sorted(self.roots)[0]
+        root, table = self.roots[name]
+        others = [f"{self.roots[other][0]}={self.roots[other][1]}" for other in self.roots if other != name]
+        link = root.with_name("feed-name")
+        link.symlink_to(root)
+        # A link elsewhere is found only by the path given.
+        far = self.base / "far-name"
+        far.symlink_to(root)
+        for given, fed in ((link, "feed-name"), (link, name), (root, "feed-name"), (far, "far-name"),
+                           (far, "feed-name")):
+            with self.subTest(given=given.name, fed=fed):
+                code, report = self.archive("--apply", "--expect-files", "10", feed=("--feed-campaign", fed),
+                                            campaigns=[f"{given}={table}", *others])
+                self.assertEqual(code, 1)
+                self.assertEqual(report["blockers"], [tool.fed_message([str(root)])])
+                self.assertFalse((self.target / "intent.json").exists())
+        with self.stop_after(3)[0], self.assertRaises(KeyboardInterrupt):
+            self.archive("--apply", "--expect-files", "10", campaigns=[f"{far}={table}", *others])
+        left = self.tree(self.spool)
+        # The resume names the root itself. The plan's path for it still counts.
+        code, report = self.archive("--apply", feed=("--feed-campaign", "far-name"))
+        self.assertEqual(code, 1)
+        self.assertIn("The archive is not resumed", report["refused"])
+        self.assertEqual(self.tree(self.spool), left)
+        code, report = self.archive("--apply")
         self.assertEqual(code, 0, report)
 
     def test_what_the_feed_collects_has_to_be_said(self):
