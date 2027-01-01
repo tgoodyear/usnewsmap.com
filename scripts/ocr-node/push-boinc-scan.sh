@@ -9,7 +9,7 @@
 #     [--scan ...] [--manifest /tank/ocr/manifests/<version>/manifest.parquet]
 #     [--scans-root /tank/ocr/scans] [--manifests-root /tank/ocr/manifests] [--what-if]
 #   push-boinc-scan.sh --account <exchange account> --keep-page <batch>/<lccn>/<date>/<edition>/<seq> ...
-#     [--skip-truncated]
+#     [--skip-truncated] [--journaled-scan <page>=<digest> ...]
 #
 # --keep-page names a page by where the fetcher files it (keep/<that path>.jp2 or .jpg), for
 # pages that came off the work queues, whose scan format nobody has said. The fetcher's buffer
@@ -21,12 +21,26 @@
 # one with no cached scan, and then exits 3 if any was missing, so the caller can hand that
 # message back to the queue. It may be given with --scan.
 #
+# A page is only called missing while the scan store is there (#1698). The run stops with exit 1,
+# names no page as missing and sends nothing when --scans-root holds no scans at all, when the
+# batch of a page not found is a link that leads nowhere (the store it is in is not mounted), or when
+# more than 20 of the --keep-page pages are not found. If their scans really are lost,
+# USNM_PUSH_MAX_MISSING=<number> in the environment allows more.
+#
 # --skip-truncated (#1457) checks each --keep-page JP2's headers first
 # (boinc/scripts/onprem/quality-feed/quality_feed.py jp2-check; Python 3, no network): one cut
 # short at its source, which LoC holds as it is, is not pushed, and is named as `truncated <page>
 # <reason>` instead, with exit 3 as for a missing page, so the caller can keep it from OCR. Only
 # a JP2 that is what its sidecar records (size, sha256, the bag's md5) is judged: a copy damaged
 # here is pushed as before, with a warning, and export's own check against the sidecar stops it.
+#
+# --journaled-scan (#1698) is for a --keep-page page that has a job already. The job's id comes from its
+# scan, so an export of other bytes would make a second job for the page. <digest> is the sha256 of the
+# scan's url, iiif_base, sha256, size and md5 (empty if it has none) as the job has them, one a line
+# with a newline after each. Of the page's files (keep/, then buffer/, each .jp2, then .jpg) the first
+# that is that scan, with a sidecar that says so, is pushed. When none is, the page is not pushed, its
+# staged copy stays as it is, and it is named as `changed <page>`, with exit 3 as for a missing page. What
+# is staged or sent is a copy that was checked itself (stage_scans.py).
 #
 # --to-onprem (#1116) sends the --keep-page scans to the BOINC host instead of the container: a
 # tar of copies, named keep/<that path>.<ext> with their sidecars, piped to the controller's step
@@ -60,6 +74,7 @@ set -euo pipefail
 usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0" >&2; exit 2; }
 ACCOUNT="" MANIFEST="" SCANS_ROOT=/tank/ocr/scans MANIFESTS_ROOT=/tank/ocr/manifests WHAT_IF=false
 SCANS=() KEEP_PAGES=() TO_ONPREM=false ONPREM_ENV=prod STEP_CMD=() SKIP_TRUNCATED=false ONPREM_STAGE="" IN_PLACE=()
+JOURNALED=()
 while [ $# -gt 0 ]; do
   case $1 in
     --account) [ $# -ge 2 ] || usage; ACCOUNT=$2; shift 2 ;;
@@ -75,18 +90,21 @@ while [ $# -gt 0 ]; do
     --onprem-stage) [ $# -ge 2 ] || usage; ONPREM_STAGE=${2%/}; shift 2 ;;
     --in-place) [ $# -ge 2 ] || usage; IN_PLACE+=("${2%/}"); shift 2 ;;
     --skip-truncated) SKIP_TRUNCATED=true; shift ;;
+    --journaled-scan) [ $# -ge 2 ] || usage; JOURNALED+=("$2"); shift 2 ;;
     -h | --help) usage ;;
     *) echo "error: unknown argument: $1" >&2; usage ;;
   esac
 done
 die() { echo "error: $*" >&2; exit 1; }
+MAX_MISSING=${USNM_PUSH_MAX_MISSING:-20}
+[[ $MAX_MISSING =~ ^[0-9]{1,6}$ ]] || die "USNM_PUSH_MAX_MISSING is a number of pages"
 [ -n "$ACCOUNT" ] && { [ ${#SCANS[@]} -gt 0 ] || [ ${#KEEP_PAGES[@]} -gt 0 ] || [ -n "$MANIFEST" ]; } || usage
 [[ $ACCOUNT =~ ^[a-z0-9]{3,24}$ ]] || die "--account is a storage account name"
 CONTAINER=boinc-handoff
 # Blob names are /-separated segments of [A-Za-z0-9._-], starting with a letter or digit
 # (usnm_store::validate_path), so the hand-off job can copy them.
 segments='^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$'
-uploads=() missing=() staged=() unstaged=() pushed=() found_pages=() truncated=()
+uploads=() missing=() staged=() unstaged=() pushed=() found_pages=() truncated=() changed=()
 [ -z "$ONPREM_STAGE" ] || $TO_ONPREM || die "--onprem-stage goes with --to-onprem"
 [ ${#IN_PLACE[@]} -eq 0 ] || [ -n "$ONPREM_STAGE" ] || die "--in-place goes with --onprem-stage"
 for dir in ${IN_PLACE[@]+"${IN_PLACE[@]}"}; do
@@ -104,6 +122,14 @@ if $TO_ONPREM; then
   [ ${#SCANS[@]} -eq 0 ] || die "--to-onprem takes --keep-page pages only"
   [[ $ONPREM_ENV =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "--onprem-env is an environment name"
 fi
+declare -A digests=()
+for j in ${JOURNALED[@]+"${JOURNALED[@]}"}; do
+  [[ $j =~ ^([^=]+)=([0-9a-f]{64})$ ]] || die "--journaled-scan is <page>=<sha256>"
+  [[ " ${KEEP_PAGES[*]-} " == *" ${BASH_REMATCH[1]} "* ]] ||
+    die "--journaled-scan ${BASH_REMATCH[1]} is not a --keep-page page"
+  digests[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+done
+stager="$(dirname "${BASH_SOURCE[0]}")/stage_scans.py" candidates=()
 # A page the fetcher filed under keep/ (or, failing that, buffer/) is pushed under its keep/ name.
 for p in ${KEEP_PAGES[@]+"${KEEP_PAGES[@]}"}; do
   [[ $p =~ ^[a-z]{2,10}_[A-Za-z0-9_]+/[A-Za-z0-9_-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]+/[0-9]+$ ]] ||
@@ -112,11 +138,57 @@ for p in ${KEEP_PAGES[@]+"${KEEP_PAGES[@]}"}; do
   for set in keep buffer; do
     for ext in jp2 jpg; do
       f="$SCANS_ROOT/$set/$p.$ext"
-      if [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$f.json" ]; then found=$f name=keep/$p.$ext; break 2; fi
+      [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$f.json" ] || continue
+      [ -n "$found" ] || found=$f name=keep/$p.$ext
+      [ -n "${digests[$p]-}" ] || break 2
+      candidates+=("$p"$'\t'"${digests[$p]}"$'\t'"$f")
     done
   done
   if [ -n "$found" ]; then found_pages+=("$p" "$found" "$name"); else missing+=("$p"); fi
 done
+# An unmounted store leaves no directory, or empty ones, and every page would look missing. This reads
+# no further than the first scan.
+if [ ${#missing[@]} -gt 0 ] && [ ${#found_pages[@]} -eq 0 ] &&
+  [ -z "$(find -L "$SCANS_ROOT/keep" "$SCANS_ROOT/buffer" -type f \( -name '*.jp2' -o -name '*.jpg' \) \
+    -print -quit 2> /dev/null)" ]; then
+  die "the scan store $SCANS_ROOT holds no scans: is it mounted?"
+fi
+for p in ${missing[@]+"${missing[@]}"}; do
+  for set in keep buffer; do
+    f="$SCANS_ROOT/$set/${p%%/*}"
+    if [ -L "$f" ] && [ ! -e "$f" ]; then die "$f is a link that leads nowhere: is the other scan store mounted?"; fi
+  done
+done
+[ ${#missing[@]} -le "$MAX_MISSING" ] ||
+  die "${#missing[@]} of ${#KEEP_PAGES[@]} scans are missing, more than $MAX_MISSING: is the whole scan store there?"
+# Before anything is staged or sent: a page whose job was made from a scan that is not here is left out.
+if [ ${#candidates[@]} -gt 0 ]; then
+  out=$(printf '%s\n' "${candidates[@]}" | python3 "$stager" --match) || die "can't compare the scans with their jobs"
+  declare -A matched=()
+  while IFS=$'\t' read -r p f; do [ -z "$p" ] || matched[$p]=$f; done <<< "$out"
+  if [ ${#matched[@]} -gt 0 ] && [ -z "$ONPREM_STAGE" ] && ! $WHAT_IF; then
+    # The cache can get another scan before this one is sent, so what is sent is a checked copy.
+    checked=$(mktemp -d)
+    trap 'rm -rf "$checked" ${tree:+"$tree"}' EXIT
+    out=$(for p in "${!matched[@]}"; do
+      printf '%s\tkeep/%s\tjournaled=%s\n' "${matched[$p]}" "$p.${matched[$p]##*.}" "${digests[$p]}"
+    done | python3 "$stager" --stage "$checked" --no-prune) || die "can't copy the scans that have jobs"
+    for p in "${!matched[@]}"; do matched[$p]="$checked/keep/$p.${matched[$p]##*.}"; done
+    while read -r _ name; do [ -z "$name" ] || { p=${name#keep/} && unset "matched[${p%.*}]"; }; done <<< "$out"
+  fi
+  kept=()
+  for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
+    p=${found_pages[i]}
+    if [ -z "${digests[$p]-}" ]; then
+      kept+=("${found_pages[@]:i:3}")
+    elif [ -n "${matched[$p]-}" ]; then
+      kept+=("$p" "${matched[$p]}" "keep/$p.${matched[$p]##*.}")
+    else
+      changed+=("$p")
+    fi
+  done
+  found_pages=(${kept[@]+"${kept[@]}"})
+fi
 # One line a JP2, in order: `ok`, or `truncated` and a tab and why.
 checks=()
 if $SKIP_TRUNCATED; then
@@ -203,27 +275,40 @@ if $TO_ONPREM && [ -n "$ONPREM_STAGE" ]; then
     if $WHAT_IF; then
       echo "would stage $((${#staged[@]} / 2)) scans in $ONPREM_STAGE"
     else
-      {
-        for ((i = 0; i < ${#staged[@]}; i += 2)); do printf '%s\t%s\n' "${staged[i]}" "${staged[i + 1]}"; done
+      # stage_line <scan> <name> [<tab>in-place]
+      stage_line() {
+        local p=${2#keep/} digest=""
+        p=${p%.*}
+        [ -z "${digests[$p]-}" ] || digest=$'\t'journaled=${digests[$p]}
+        printf '%s\t%s%s%s\n' "$1" "$2" "${3-}" "$digest"
+      }
+      out=$({
+        for ((i = 0; i < ${#staged[@]}; i += 2)); do stage_line "${staged[i]}" "${staged[i + 1]}"; done
         for ((i = 0; i < ${#unstaged[@]}; i += 2)); do
-          printf '%s\t%s\tin-place\n' "${unstaged[i]}" "${unstaged[i + 1]}"
+          stage_line "${unstaged[i]}" "${unstaged[i + 1]}" $'\tin-place'
         done
-      } |
-        python3 "$(dirname "${BASH_SOURCE[0]}")/stage_scans.py" --stage "$ONPREM_STAGE" ||
-        die "the scans were not all staged in $ONPREM_STAGE"
+      } | python3 "$stager" --stage "$ONPREM_STAGE") || die "the scans were not all staged in $ONPREM_STAGE"
+      # `changed <name>` for one that was replaced in the cache after the check above.
+      kept=()
+      for name in "${pushed[@]}"; do
+        p=${name#keep/}
+        if [[ $'\n'$out$'\n' == *$'\n'"changed $name"$'\n'* ]]; then changed+=("${p%.*}"); else kept+=("$name"); fi
+      done
+      pushed=(${kept[@]+"${kept[@]}"})
     fi
   fi
   for name in ${pushed[@]+"${pushed[@]}"}; do echo "pushed $name"; done
   for p in ${missing[@]+"${missing[@]}"}; do echo "missing $p"; done
   for t in ${truncated[@]+"${truncated[@]}"}; do echo "truncated $t"; done
-  [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] || exit 3
+  for p in ${changed[@]+"${changed[@]}"}; do echo "changed $p"; done
+  [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] && [ ${#changed[@]} -eq 0 ] || exit 3
   exit 0
 fi
 if $TO_ONPREM; then
   if [ ${#staged[@]} -gt 0 ]; then
     # Links named as the host files them; tar -h archives the files they point to.
     tree=$(mktemp -d)
-    trap 'rm -rf "$tree"' EXIT
+    trap 'rm -rf "$tree" ${checked:+"$checked"}' EXIT
     for ((i = 0; i < ${#staged[@]}; i += 2)); do
       file=${staged[i]} name=${staged[i + 1]}
       mkdir -p "$tree/$(dirname "$name")"
@@ -241,7 +326,8 @@ if $TO_ONPREM; then
   fi
   for p in ${missing[@]+"${missing[@]}"}; do echo "missing $p"; done
   for t in ${truncated[@]+"${truncated[@]}"}; do echo "truncated $t"; done
-  [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] || exit 3
+  for p in ${changed[@]+"${changed[@]}"}; do echo "changed $p"; done
+  [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] && [ ${#changed[@]} -eq 0 ] || exit 3
   exit 0
 fi
 for s in ${SCANS[@]+"${SCANS[@]}"}; do
@@ -280,4 +366,5 @@ for ((i = 0; i < ${#uploads[@]}; i += 2)); do
 done
 for p in ${missing[@]+"${missing[@]}"}; do echo "missing $p"; done
 for t in ${truncated[@]+"${truncated[@]}"}; do echo "truncated $t"; done
-[ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] || exit 3
+for p in ${changed[@]+"${changed[@]}"}; do echo "changed $p"; done
+[ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] && [ ${#changed[@]} -eq 0 ] || exit 3

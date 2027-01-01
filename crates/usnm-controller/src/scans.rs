@@ -20,13 +20,20 @@ pub enum Scan {
     Missing,
     /// Cut short at the source, with why.
     Truncated(String),
+    /// Not the scan that the page's job was made from. Nothing was staged or sent.
+    Changed,
 }
 
 #[allow(async_fn_in_trait)] // Used on one task only.
 pub trait ScanStore {
     /// Makes the scans ready for an export. A scan is named by where the fetcher files it, without
-    /// its extension; the answer has every one asked for. Asking again is harmless.
-    async fn ready(&self, bases: &[String]) -> anyhow::Result<BTreeMap<String, Scan>>;
+    /// its extension; the answer has every one asked for. Asking again is harmless. `journaled` has
+    /// the digest of the scan that a page's job was made from, for the pages that have a job.
+    async fn ready(
+        &self,
+        bases: &[String],
+        journaled: &BTreeMap<String, String>,
+    ) -> anyhow::Result<BTreeMap<String, Scan>>;
 }
 
 /// The tick's `push_command` (`push_args` in `boinc/scripts/batch_scheduler.py`): it copies each
@@ -40,7 +47,11 @@ pub struct Pushed<'a, R> {
 }
 
 impl<R: Runner> Pushed<'_, R> {
-    fn argv(&self, bases: &[String]) -> anyhow::Result<Vec<String>> {
+    fn argv(
+        &self,
+        bases: &[String],
+        journaled: &BTreeMap<String, String>,
+    ) -> anyhow::Result<Vec<String>> {
         let c = &self.settings.controller;
         let mut argv = c.push_command.clone();
         let manifest = format!("{}/{}", c.manifests_root.trim_end_matches('/'), c.manifest);
@@ -69,12 +80,17 @@ impl<R: Runner> Pushed<'_, R> {
         if self.settings.skip_truncated {
             argv.push("--skip-truncated".into());
         }
+        let mut jobs = Vec::new();
         for base in bases {
             let Some(page) = base.strip_prefix("keep/") else {
                 bail!("a claimed scan is not under keep/");
             };
             argv.extend(["--keep-page".into(), page.into()]);
+            if let Some(digest) = journaled.get(base) {
+                jobs.extend(["--journaled-scan".into(), format!("{page}={digest}")]);
+            }
         }
+        argv.extend(jobs);
         Ok(argv)
     }
 }
@@ -98,6 +114,7 @@ fn accounted(output: &str, bases: &[String]) -> anyhow::Result<BTreeMap<String, 
                 (base.to_owned(), Scan::Found(rest.to_owned()))
             }
             "missing" => (format!("keep/{rest}"), Scan::Missing),
+            "changed" => (format!("keep/{rest}"), Scan::Changed),
             "truncated" => {
                 let (page, why) = rest.split_once(' ').unwrap_or((rest, ""));
                 (format!("keep/{page}"), Scan::Truncated(why.to_owned()))
@@ -117,12 +134,19 @@ fn accounted(output: &str, bases: &[String]) -> anyhow::Result<BTreeMap<String, 
 }
 
 impl<R: Runner> ScanStore for Pushed<'_, R> {
-    async fn ready(&self, bases: &[String]) -> anyhow::Result<BTreeMap<String, Scan>> {
+    async fn ready(
+        &self,
+        bases: &[String],
+        journaled: &BTreeMap<String, String>,
+    ) -> anyhow::Result<BTreeMap<String, Scan>> {
         let mut all = BTreeMap::new();
         for group in bases.chunks(STEP_IDS) {
             (self.go)()?;
-            let done = self.runner.run(&self.argv(group)?, PUSH_LIMIT).await?;
-            // 3: some scans are missing.
+            let done = self
+                .runner
+                .run(&self.argv(group, journaled)?, PUSH_LIMIT)
+                .await?;
+            // 3: some scans are missing, or are not the ones that the jobs were made from.
             if !matches!(done.code, Some(0 | 3)) {
                 tracing::warn!(
                     code = done.code,
@@ -153,6 +177,10 @@ mod tests {
         assert_eq!(
             accounted(&format!("{all}missing a/2"), &bases).unwrap()["keep/a/2"],
             Scan::Missing
+        );
+        assert_eq!(
+            accounted(&format!("{all}changed a/2"), &bases).unwrap()["keep/a/2"],
+            Scan::Changed
         );
         for more in ["", "missing a/2\nmissing a/3", "missing a/2\nmissing a/1"] {
             assert!(
@@ -198,9 +226,16 @@ mod tests {
                 settings: &s,
                 go: &|| Ok(()),
             };
-            assert_eq!(push.argv(&["keep/a/1".into()]).unwrap(), tick);
+            let mut journaled = BTreeMap::new();
+            let one = ["keep/a/1".into()];
+            assert_eq!(push.argv(&one, &journaled).unwrap(), tick);
             assert_eq!(tick.contains(&"--in-place".into()), in_place);
-            assert!(push.argv(&["other/a/1".into()]).is_err());
+            assert!(push.argv(&["other/a/1".into()], &journaled).is_err());
+            // All the pages, then the jobs' scans, as the tick has them.
+            journaled.insert("keep/a/1".into(), "d".into());
+            tick.extend(["--keep-page", "a/2", "--journaled-scan", "a/1=d"].map(String::from));
+            let two = ["keep/a/1".into(), "keep/a/2".into()];
+            assert_eq!(push.argv(&two, &journaled).unwrap(), tick);
         }
     }
 }

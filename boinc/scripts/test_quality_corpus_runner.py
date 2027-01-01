@@ -409,6 +409,9 @@ class SkipList(unittest.TestCase):
         for name in ("UNITS_DIR", "LOCKS_DIR", "LOCAL_LOCKS_DIR"):
             os.makedirs(d / name)
             setattr(self.r, name, str(d / name))
+        # process_shard empties its work directory first, so two runs of this file on one machine must
+        # not share it: each would delete the other's pages.
+        self.r.LOCAL_WORK_DIR = self.tmp.name
         self.r.EXCLUDED_DOCS_PATH = str(d / "excluded_docs.txt")
         self.r.NUM_SHARDS = 1
         self.r.PASSES = ("archived", "archived")
