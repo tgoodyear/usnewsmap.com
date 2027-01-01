@@ -60,9 +60,9 @@ never lands in the journal), as the user `usnmbackup@127.0.0.1` (TLS only; `SELE
     `usnm-boinc-db-backup-r2-reader-secret-access-key`
   - endpoint: `usnm-boinc-db-backup-r2-endpoint`
 
-Both are growing. From 29 to 31 December 2026 the dumps were 308 to 450 MB a night, and the compressed
-binlogs 239 to 770 MB a day. A month at 450 MB of dump and 500 MB of binlogs a day is about 30 GB,
-which is more than R2's free 10 GB.
+Both are growing. From 29 to 31 December 2026 the dumps were 308 to 450 MB a night. The compressed
+binlogs were 310 MB on 30 December and 783 MB on 31 December. At 450 MB of dump and 500 MB of binlogs
+a day, a month is about 30 GB, which is more than R2's free 10 GB.
 
 ## Install or reinstall on the BOINC server container
 
