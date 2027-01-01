@@ -1540,7 +1540,7 @@ class OnpremStep(unittest.TestCase):
     QWEN_SUBMIT = ("--env", "prod", "--step", "qwen-submit", "--wait-mins", "2",
                    "--var", "QWEN_CAMPAIGN=x08-probe", "--var", "QWEN_MAX=250")
 
-    def run_qwen_submit(self, *extra, models="exit 0", submit=QWEN_SUBMIT):
+    def run_qwen_submit(self, *extra, models="exit 0", submit=QWEN_SUBMIT, stderr=subprocess.PIPE):
         """(the run, its steps in order), each step as (name, is the step lock free, its settings)
         seen from inside the step's container. `models` is what the qwen-models container does."""
         import shlex
@@ -1564,7 +1564,7 @@ class OnpremStep(unittest.TestCase):
                "USNM_BOINC_STEP_RUN": str(run_dir),
                "USNM_BOINC_LOCK_LOG": str(Path(self.conf.name, "locks.jsonl"))}
         done = subprocess.run(["bash", str(SCRIPT), *submit, *extra],
-                              env=env, capture_output=True, text=True, timeout=30)
+                              env=env, stdout=subprocess.PIPE, stderr=stderr, text=True, timeout=30)
         seen = [line.split(maxsplit=2) for line in steps.read_text().splitlines()]
         return done, [(step, free, settings.split()) for step, free, settings in seen]
 
@@ -1597,6 +1597,27 @@ class OnpremStep(unittest.TestCase):
                     self.assertEqual([(step, free) for step, free, _ in steps],
                                      [("qwen-models", "free")] * native + [("qwen-submit", "held")])
                     self.assertEqual("QWEN_MODELS_PRECHECKED=1" in steps[-1][2], native)
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_a_terminal_does_not_replace_the_hosts_first_setting(self):
+        import fcntl
+        import pty
+        import struct
+        import termios
+
+        bridge_env = Path(self.conf.name, "bridge.env")
+        bridge_env.write_text("QWEN_TARGET=native-8b\n" + bridge_env.read_text())
+        master, terminal = pty.openpty()
+        try:
+            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 90, 0, 0))
+            done, steps = self.run_qwen_submit(stderr=terminal)
+        finally:
+            os.close(master)
+            os.close(terminal)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual([step for step, _, _ in steps], ["qwen-models", "qwen-submit"])
+        for _, _, settings in steps:
+            self.assertIn("QWEN_TARGET=native-8b", settings)
 
     @unittest.skipUnless(shutil.which("flock"), "native flock is required")
     def test_an_image_without_the_model_step_leaves_the_check_to_the_submission(self):

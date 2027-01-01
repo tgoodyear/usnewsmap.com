@@ -109,6 +109,8 @@
 # Called over ssh with a forced command (the controller's key may run nothing else), use
 # --from-ssh: the arguments come from SSH_ORIGINAL_COMMAND, split without a shell.
 set -euo pipefail
+# On a terminal bash writes the window's height over the first of LINES, the host's settings below.
+shopt -u checkwinsize
 usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0" >&2; exit 2; }
 die() { echo "error: $*" >&2; exit 1; }
 
