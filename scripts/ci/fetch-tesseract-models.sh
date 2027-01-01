@@ -2,15 +2,23 @@
 # Downloads the models that ocr/engines/tesseract/models.lock pins into a directory, for the
 # native build (.github/workflows/boinc-ocr-native.yml, on Linux, macOS and Windows runners).
 #
-#   scripts/ci/fetch-tesseract-models.sh OUT
+#   scripts/ci/fetch-tesseract-models.sh --out DIR
 #
-# writes OUT/tessdata/<model>.traineddata for each line of the lock. A file is kept only when its
+# writes DIR/tessdata/<model>.traineddata for each line of the lock. A file is kept only when its
 # sha256 is the lock's, whichever address served it. A model with a second address (second_url)
 # is fetched from there when the lock's address fails, so one host that is down does not fail the
 # build. Runs on macOS's bash 3.2. MODELS_LOCK, SECOND_URLS and ROUND_WAIT are for the test.
 set -euo pipefail
 
-out=${1:?usage: fetch-tesseract-models.sh OUT}
+usage() { echo "usage: fetch-tesseract-models.sh --out DIR" >&2; exit 2; }
+out=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --out) [ $# -ge 2 ] || usage; out=$2; shift 2 ;;
+    *) usage ;;
+  esac
+done
+[ -n "$out" ] || usage
 lock=${MODELS_LOCK:-$(cd "$(dirname "$0")/../.." && pwd)/ocr/engines/tesseract/models.lock}
 rounds=3
 wait=${ROUND_WAIT:-60}

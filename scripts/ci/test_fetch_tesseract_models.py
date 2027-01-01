@@ -51,7 +51,7 @@ class FetchTests(unittest.TestCase):
         self.assertIn("--retry-delay 5 ", text)
         script.write_text(text.replace("--retry 4 ", "--retry 1 ").replace("--retry-delay 5 ", "--retry-delay 1 "))
         return subprocess.run(
-            ["bash", str(script), str(self.dir / "out")], text=True, capture_output=True, timeout=60,
+            ["bash", str(script), "--out", str(self.dir / "out")], text=True, capture_output=True, timeout=60,
             env={**os.environ, "MODELS_LOCK": str(lock), "ROUND_WAIT": "0", "NO_PROXY": "127.0.0.1",
                  "SECOND_URLS": f"{NAME} {self.base}{second}" if second else "none none"},
         )
@@ -83,7 +83,7 @@ class FetchTests(unittest.TestCase):
     def test_a_lock_without_models_fails(self):
         lock = self.dir / "empty.lock"
         lock.write_text("# nothing\n")
-        run = subprocess.run(["bash", str(SCRIPT), str(self.dir / "out")], text=True, capture_output=True,
+        run = subprocess.run(["bash", str(SCRIPT), "--out", str(self.dir / "out")], text=True, capture_output=True,
                              env={**os.environ, "MODELS_LOCK": str(lock)})
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("pins no model", run.stderr)
@@ -96,7 +96,7 @@ class FetchTests(unittest.TestCase):
     def test_every_native_job_uses_the_script(self):
         text = WORKFLOW.read_text()
         self.assertEqual(text.count("- name: Fetch the locked models"), 3)
-        self.assertEqual(text.count("scripts/ci/fetch-tesseract-models.sh ."), 3)
+        self.assertEqual(text.count("scripts/ci/fetch-tesseract-models.sh --out ."), 3)
 
 
 if __name__ == "__main__":

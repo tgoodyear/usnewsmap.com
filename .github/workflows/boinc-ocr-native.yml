@@ -62,7 +62,7 @@ jobs:
           chmod +x build/usnm_tesseract
       - name: Fetch the locked models
         run: |
-          scripts/ci/fetch-tesseract-models.sh .
+          scripts/ci/fetch-tesseract-models.sh --out .
           for model in tessdata/*.traineddata; do cp "$model" "build/tessdata_${model#tessdata/}"; done
       # A model's notice and licence ship with it (Apache-2.0 section 4): chr_phoenix's, from its
       # release, each checked against the release's SHA256SUMS, itself checked against the hash
@@ -233,7 +233,7 @@ jobs:
           cat engine/usnm_tesseract.sources
       - name: Fetch the locked models
         run: |
-          scripts/ci/fetch-tesseract-models.sh .
+          scripts/ci/fetch-tesseract-models.sh --out .
           for model in tessdata/*.traineddata; do cp "$model" "build/tessdata_${model#tessdata/}"; done
       - name: Fetch the models' notices
         run: |
@@ -417,7 +417,7 @@ jobs:
       - name: Fetch the locked models
         shell: bash
         run: |
-          scripts/ci/fetch-tesseract-models.sh .
+          scripts/ci/fetch-tesseract-models.sh --out .
           for model in tessdata/*.traineddata; do cp "$model" "build/tessdata_${model#tessdata/}"; done
       - name: Fetch the models' notices
         shell: bash
