@@ -70,11 +70,11 @@ We read 3,042 of these files, every held file of 54 batches taken in random orde
 
 A bare number was the frame on all but one page, so we use bare numbers. A number after a path was the frame on 372 of 516 pages, and the name alone doesn't show which ones, so we leave those out. We found this rule in these pages. On 68 validation images with a bare name and enough caption words to check, the words were on the same page each time. In a second sample of 3,346 random pages, two from each of 1,673 batches, 2,022 pages (60.4%) had a bare number, and the two pages of a batch always agreed on whether the number was bare.
 
-| Source of the page number                 |    Boxes on a page | Share | How sure                                                    |
-| ----------------------------------------- | -----------------: | ----: | ----------------------------------------------------------- |
-| Scan index, today                         |            123,810 |  3.8% | Counted                                                     |
-| Scan index and all held METS              |            421,029 | 12.9% | Counted by issue. The frame was there for every box checked |
-| Scan index, held METS and bare ALTO names | about 1.54 million |   47% | Estimated from 1,043 batches, 95% interval 43% to 51%       |
+| Source of the page number                 |    Boxes on a page | Share | How sure                                                                                                                             |
+| ----------------------------------------- | -----------------: | ----: | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Scan index, today                         |            123,810 |  3.8% | Counted by the join                                                                                                                  |
+| Scan index and all held METS              |      about 421,000 | 12.9% | Projected: every box of an issue whose METS we hold. We read 3,042 of the 59,145 files, and all 27,215 boxes checked had their frame |
+| Scan index, held METS and bare ALTO names | about 1.54 million |   47% | Estimated from 1,043 batches, 95% interval 43% to 51%                                                                                |
 
 The estimate resamples whole batches, weights them by their boxes, and takes a box as placed when its batch has bare names and the curated version of its batch has the title-day. Boxes in batches LoC has reissued count as not placed.
 
