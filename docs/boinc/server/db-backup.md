@@ -1,21 +1,17 @@
 # BOINC database backups
 
-The BOINC MySQL in the BOINC server container (on the Proxmox host, [onprem.md](onprem.md)) has three copies
-besides its own data directory:
+The BOINC MySQL runs in the BOINC server container ([onprem.md](onprem.md)). Two things besides its own
+data directory can bring it back:
 
-| Copy                                              | Where                                                       | How far behind   | Kept                                  |
-| ------------------------------------------------- | ----------------------------------------------------------- | ---------------- | ------------------------------------- |
-| Standby copy of the BOINC server container's disk | another server in the house                                 | about 15 minutes | the last 12 copies, about three hours |
-| Live replica                                      | The BOINC database replica ([db-replica.md](db-replica.md)) | seconds          | current only                          |
-| Dump and binlogs                                  | R2 bucket `usnm-boinc-db-backup` (off site)                 | about 5 minutes  | 30 nightly dumps, binlogs to match    |
+| Copy             | Where                                                       | How far behind  | Kept                               |
+| ---------------- | ----------------------------------------------------------- | --------------- | ---------------------------------- |
+| Live replica     | The BOINC database replica ([db-replica.md](db-replica.md)) | seconds         | current only                       |
+| Dump and binlogs | R2 bucket `usnm-boinc-db-backup` (off site)                 | about 5 minutes | 30 nightly dumps, binlogs to match |
 
-The replica and the standby copy protect against losing the BOINC server container or its host, and the R2 copy against losing the house.
-Only R2 protects against a bad change found later than about three hours after it: for that, restore from R2 to just before
-it (below). The nightly Proxmox backup of the whole container has been off since 8 December 2026. The disk had
-grown too large for it to finish.
-
-The standby copy's schedule and the number of copies kept are set on the servers, not in this
-repository. They were read there on 31 December 2026.
+The replica protects against losing the BOINC server container or its host, and the R2 copy against losing the site.
+Short-lived copies of the whole container are described in the private operations repository, with the real names
+behind the placeholders on this page. Only R2 protects against a bad change found hours after it: for that, restore from
+R2 to just before it (below).
 
 The scripts are in `boinc/scripts/onprem/db-backup/`.
 
@@ -66,16 +62,16 @@ a day, a month is about 30 GB, which is more than R2's free 10 GB.
 
 ## Install or reinstall on the BOINC server container
 
-From a checkout of reviewed main on a host with the Key Vault and root ssh to the Proxmox host:
+From a checkout of reviewed main on a host with the Key Vault and root ssh to the host that holds the container:
 
 ```sh
-# <key vault> holds the R2 keys; <Proxmox host> holds the BOINC server container, whose ID is <onprem-ct>.
+# <key vault> holds the R2 keys; <onprem-host> holds the BOINC server container, whose ID is <onprem-ct>.
 V=<key vault>
 s() { az keyvault secret show --vault-name $V --name "usnm-boinc-db-backup-r2-$1" --query value -o tsv; }
 { printf 'R2_ACCESS_KEY_ID=%s\n' "$(s writer-access-key-id)"
   printf 'R2_SECRET_ACCESS_KEY=%s\n' "$(s writer-secret-access-key)"
   printf 'R2_ENDPOINT=%s\n' "$(s endpoint)"; } |
-  ssh root@<Proxmox host> 'pct exec <onprem-ct> -- <checkout>/boinc/scripts/onprem/db-backup/install.sh --r2-env-stdin'
+  ssh root@<onprem-host> 'pct exec <onprem-ct> -- <checkout>/boinc/scripts/onprem/db-backup/install.sh --r2-env-stdin'
 ```
 
 `install.sh` installs the pinned rclone, `db-backup.sh`, the four units and the `usnmbackup`
@@ -140,7 +136,7 @@ Use this when the BOINC server container's data is lost and the replica can't be
 
 ## Monthly drill
 
-`restore-drill.sh` runs on the Proxmox node that holds the replica CT, from
+`restore-drill.sh` runs on the host that holds the replica CT, from
 `usnm-boinc-db-restore-drill.timer` (the 3rd of each month, 14:40 UTC). It makes a scratch container,
 installs podman and the pinned rclone there, runs `restore.sh` with the reader key, compares each table's row count with the live replica,
 and destroys the CT. The replica runs a few minutes ahead of the newest shipped binlog, so a
@@ -152,9 +148,9 @@ the replica CT. The feed monitor alerts on it (`db_drill`), and on the newest du
 R2 (`db_dump`, `db_binlog`); see
 [boundaries-and-monitoring.md](boundaries-and-monitoring.md#optional-checks).
 
-The drill runs `pct exec` and `pct push` on the replica CT, which work only on the node that
-holds it. Install on that node, and move the timer, the scripts and the reader key with the
-replica if it ever moves to another node. From a checkout of reviewed main:
+The drill runs `pct exec` and `pct push` on the replica CT, which work only on the host that
+holds it. Install on that host, and move the timer, the scripts and the reader key with the
+replica if it ever moves to another host. From a checkout of reviewed main:
 
 ```sh
 install -d -m 755 /usr/local/lib/usnm-db-backup-drill

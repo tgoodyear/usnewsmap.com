@@ -1,6 +1,6 @@
 # Sample page ids on the Qwen wire: inventory and an additive encoding
 
-**Status:** shipped in `usnm-boinc` (opt-in; no worker, image or bridge change) · **Date:** November 2026 · **Measured on:** `main` at c6b667dd, the `bundle-v1` and `bundle-v2` gold locks · **Code:** `crates/usnm-boinc/src/qwen/doc_id.rs`, `qwen/benchmark.rs`, ADR-0026 · **Issues:** #983
+**Status:** shipped in `usnm-boinc`, and the default for new benchmark campaigns since the decision of 1 January 2027 ([What was decided](#what-was-decided)). The sections before that one describe November 2026 · **Date:** November 2026 · **Measured on:** `main` at c6b667dd, the `bundle-v1` and `bundle-v2` gold locks · **Code:** `crates/usnm-boinc/src/qwen/doc_id.rs`, `qwen/benchmark.rs`, ADR-0026 · **Issues:** #983
 
 ## The question
 
@@ -67,12 +67,12 @@ Nothing else changed. The contract crate, the worker, its request version, the b
 
 The tests show the spelling is accepted by the contract code the workers are built from. No live unit was submitted with it.
 
-## What is left
+## What was decided
 
-These need an owner's decision, and none of them is needed to keep current campaigns running.
+This note listed five questions for an owner. They were settled on 1 January 2027 (#983), and [ADR-0026](../design/adr/0026-source-qualified-page-ids.md) item 5 records the result.
 
-1. **Switch the bridge's Qwen benchmark staging.** The bridge variable `QWEN_DOC_IDS` (default `legacy`) now passes `--doc-ids` to the two `qwen benchmark-stage` calls in `boinc/images/server/bridge-job.sh` (`qwen-benchmark-prepare` and `qwen-benchmark-stage`, #983); the default adds no argument. Still to do: set it to `sample` only for a new `QWEN_CAMPAIGN`, after rebuilding and installing the bridge image through its existing dispatch workflow. The deployed workers need no change. Existing campaigns, such as `transcription-baseline-v1`, keep their legacy ids: re-staging one with `sample` is refused, never rewritten, which is why the default should stay `legacy` until no legacy campaign needs re-staging.
-2. **Qualified ids in the Qwen contract itself.** Only if `sample:` must appear verbatim on the wire: a request version 2 whose doc id check accepts the `PageId` grammar, while version 1 keeps `check_doc_id`. Bundle crops would then split at the last `:`, since crop ids hold none. That means a new `usnm_qwen` build signed and released for every platform. The encoding here makes that unnecessary for the current sources.
-3. **Gold bundle v3.** Gold crop ids are inside the digest-pinned bundle and returned by the signed gold worker, so qualifying them means a new bundle version and lock, not a change to v1 or v2. Each crop's `source` already gives the qualified form, `sample:<source>/<crop_id>`.
-4. **The data catalog.** Done for the source: an event whose `page_id` names a source outside ADR-0026 is refused. The local id's own rules in `PageId` are still not checked there, which matters once a source other than `loc` is written.
-5. **Local benchmark slots.** `usnm-ocr-survey` `qwen_bench` could use the same spelling, but a release's sample ids may hold `/`, which a single-segment `sample` id doesn't allow. That needs a rule for multi-part sample ids first.
+1. **The encoded spelling is final, and new campaigns use it.** `qwen benchmark-stage` names crops `sample-<dataset>_<id>` unless told otherwise. With no `--doc-ids`, staging an existing root again keeps the spelling in its `benchmark.json`, so a finished legacy campaign such as `transcription-baseline-v1` can still be staged again and collected. Asking for the other spelling on an existing root is still refused. The bridge variable `QWEN_DOC_IDS` is unset by default and adds no argument. `legacy` and `sample` each pass the matching `--doc-ids`. The bridge image has to be rebuilt and installed through its dispatch workflow before its staging steps follow the new default.
+2. **No request version 2.** `sample:` won't appear verbatim in a Qwen job, so there is no new `usnm_qwen` release for it.
+3. **No gold bundle v3 for this.** Gold crops keep their plain ids. Each crop's `source` gives the qualified form, `sample:<source>/<crop_id>`.
+4. **The data catalog** refuses an event whose `page_id` names a source outside ADR-0026 (#2868). The local id's own rules in `PageId` are still not checked there, which matters once a source other than `loc` is written.
+5. **A slash inside a sample id is refused.** The one `/` in `sample:<dataset>/<sample id>` separates the two parts and becomes the first `_` on the wire. There is no escape for a second one. A benchmark release's sample ids may hold `/`, so the local `qwen_bench` slots keep their `bench-<32 hex>` ids, which `qwen-bench.json` maps back to the sample id.

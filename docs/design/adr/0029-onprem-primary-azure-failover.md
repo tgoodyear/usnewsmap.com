@@ -9,7 +9,7 @@
 
 Before this rollout, the public apex, `www` and `api` used Cloudflare in front
 of Azure; the isolated `dev` origin served the same Oct26 index from read-only
-local NVMe. Production switched to on-prem at 02:01:07 UTC on 31 October 2026.
+local storage. Production switched to on-prem at 02:01:07 UTC on 31 October 2026.
 A healthy homepage is not proof that the searcher, published indexes or
 reference state are usable. The previous Worker handles connector failure but
 deliberately passes through application 503s and timeouts. That is insufficient

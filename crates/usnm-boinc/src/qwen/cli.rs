@@ -31,10 +31,11 @@ pub enum QwenCommands {
         max_crops: usize,
         #[arg(long, default_value_t = 1800)]
         timeout_secs: u32,
-        /// `sample` names each crop by its dataset sample id; a campaign keeps the spelling
-        /// it was staged with.
-        #[arg(long, value_enum, default_value_t = crate::qwen::benchmark::DocIds::Legacy)]
-        doc_ids: crate::qwen::benchmark::DocIds,
+        /// How each crop's doc id is spelled. Without it a new campaign gets `sample`, the
+        /// dataset sample id of ADR-0026, and an existing root keeps the spelling it was
+        /// staged with.
+        #[arg(long, value_enum)]
+        doc_ids: Option<crate::qwen::benchmark::DocIds>,
         /// The request version every job carries: 1 as before, 3 for Study 5's loop guard,
         /// 5 for Xiaomi-OCR-0. A campaign keeps the one it was staged with.
         #[arg(long, default_value_t = 1)]
@@ -777,6 +778,25 @@ mod tests {
         ];
         args.extend(extra.iter().map(|s| (*s).to_owned()));
         Cli::try_parse_from(args).unwrap().command
+    }
+
+    #[test]
+    fn benchmark_stage_leaves_the_doc_id_spelling_open_unless_given() {
+        use crate::qwen::benchmark::DocIds;
+        for (extra, want) in [
+            (&[][..], None),
+            (&["--doc-ids", "legacy"][..], Some(DocIds::Legacy)),
+            (&["--doc-ids", "sample"][..], Some(DocIds::Sample)),
+        ] {
+            let args = ["t", "benchmark-stage", "--crops", "c", "--root", "r"];
+            let args = args.iter().chain(&["--engine", "e"]).chain(extra);
+            let QwenCommands::BenchmarkStage { doc_ids, .. } =
+                Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("not benchmark-stage");
+            };
+            assert_eq!(doc_ids, want, "{extra:?}");
+        }
     }
 
     #[tokio::test]

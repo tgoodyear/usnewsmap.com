@@ -33,7 +33,7 @@ same native producer service; do not start a competing producer for this change.
 
 The actual forced command was checked read-only on 29 October: it runs
 `nice -n 19 ionice -c 3 python3 /opt/usnm-quality-feed/archive_alto.py --pages -
---archives /tank/locbulk/ocr --out /tank/locstats/qwen-alto`.
+--archives <loc-bulk-ocr> --out <alto-cache>`.
 An empty stdin request through the real producer's SSH alias returned the
 legacy three empty lists without error. The additive inventory uses that exact
 stdin contract, not a new remote-command flag or a broader SSH permission.

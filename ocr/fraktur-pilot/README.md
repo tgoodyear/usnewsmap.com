@@ -63,12 +63,12 @@ Every eligible title of every decade has at least one page in the sample. The Da
 
 The inputs are read-only copies, taken on 5 November 2026, of what the scan host and the curated store hold:
 
-| Input            | Source                                                                                                                                                                    | sha256                                                             |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `--manifest`     | `/tank/ocr/manifests/pages-v20261010-2/manifest.parquet` on usnm-scanfetch (1,922,826 rows)                                                                               | `ddc1fb2520cbea24ca9633e19da32fcce25f8ec010e473e77195f83462fc5140` |
-| `--sidecars`     | `/tank/ocr/scans/index-full.jsonl` on usnm-scanfetch (417,820 pages)                                                                                                      | `e287669f8ccb5b225e9e2ec762a1e3138bfc3d49f62874cb9564ac06dffa420b` |
-| `--audit-pages`  | curated `audit/ocr-quality-v2-pages-v20261003-1-10pct-pages.csv.gz` (2,359,875 pages)                                                                                     | `ca9890d21db07108f90454e1b16887a18ee4b962d54329ce7cdb409f8e373514` |
-| `--scan-listing` | `find keep/<batch>/<lccn> -type f -printf '%p\t%s\n'` under `/tank/ocr/scans`, for the 171 batch and title directories of the four languages' frame pages (113,270 files) | `a006273ba0f91e597a8f0be690f06ce89e20eb0255502ae1c9e06415684f59e7` |
+| Input            | Source                                                                                                                                                            | sha256                                                             |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `--manifest`     | `<manifests>/pages-v20261010-2/manifest.parquet` on the scan host (1,922,826 rows)                                                                                | `ddc1fb2520cbea24ca9633e19da32fcce25f8ec010e473e77195f83462fc5140` |
+| `--sidecars`     | `<scans>/index-full.jsonl` on the scan host (417,820 pages)                                                                                                       | `e287669f8ccb5b225e9e2ec762a1e3138bfc3d49f62874cb9564ac06dffa420b` |
+| `--audit-pages`  | curated `audit/ocr-quality-v2-pages-v20261003-1-10pct-pages.csv.gz` (2,359,875 pages)                                                                             | `ca9890d21db07108f90454e1b16887a18ee4b962d54329ce7cdb409f8e373514` |
+| `--scan-listing` | `find keep/<batch>/<lccn> -type f -printf '%p\t%s\n'` under `<scans>`, for the 171 batch and title directories of the four languages' frame pages (113,270 files) | `a006273ba0f91e597a8f0be690f06ce89e20eb0255502ae1c9e06415684f59e7` |
 
 The fetcher's index grows as it fetches, so a later copy has a different digest; `summary.json` records the one used. To draw again from the same copies (Python 3 with `pyarrow` for a parquet manifest):
 
@@ -96,7 +96,7 @@ After the draw, the on-disk sidecars of all 1,300 selected pages were read on th
 ```sh
 scripts/fraktur-pilot/plan.py --pages ocr/fraktur-pilot/pages.jsonl --sample ger \
   --variants deu_latf,deu --tesseract-image sha256:<the production Tesseract image id> \
-  --scans-root /tank/ocr/scans --work-root <new run dir> \
+  --scans-root <scans> --work-root <new run dir> \
   --verify-scans --commands-out run.sh --jobs-out jobs.jsonl
 ```
 

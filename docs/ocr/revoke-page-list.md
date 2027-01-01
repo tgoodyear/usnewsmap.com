@@ -185,7 +185,7 @@ files, as above.
 
 ## Where the release reads it
 
-Releases run in the `usnm-release` container on the storage host, on the same LAN as the replica. The
+Releases run in the release container, on the same LAN as the replica. The
 replica admits a role only over TLS with its client certificate (`hostssl usnm_quality all
 samenet cert`), so the container needs the `quality_reader` certificate, key and CA and a DSN
 file naming them, then `USNM_QUALITY_DSN_FILE` set in the release environment. The DSN file
@@ -221,4 +221,4 @@ no database and applies no hold rows. A non-zero `--expect-revoked` is an error 
 both flags need `--ocr-local`. The Azure ingest job (`infra/modules/ingestjobs.bicep`) has no route to
 the replica, so it passes `--no-db-holds`.
 
-On `usnm-release` (installed 14 November 2026) they are `/etc/usnm/quality-reader/{ca.pem,client.crt,client.key,dsn}` (root:usnm, key mode 0640) and `/etc/usnm/release.env`, which `release.sh` runs get through `systemd-run -p EnvironmentFile=/etc/usnm/release.env` (see the rebuild runbook). The certificate comes from `queue-ct.sh --issue-client --role quality_reader` on the Proxmox host and is valid 825 days (renew before 2029-02). The container stays stopped between releases.
+In the release container they are `/etc/usnm/quality-reader/{ca.pem,client.crt,client.key,dsn}` (root:usnm, key mode 0640) and `/etc/usnm/release.env`, which `release.sh` runs get through `systemd-run -p EnvironmentFile=/etc/usnm/release.env` (see the rebuild runbook). The certificate comes from the queue container's certificate authority (role `quality_reader`) and is valid 825 days (renew before 2029-02). The container stays stopped between releases.

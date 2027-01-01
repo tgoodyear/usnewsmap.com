@@ -81,6 +81,21 @@ not current defects, and mixing sources would break them:
    gives a `PageKey` only for `loc`. It replaces the two Rust charset checks, and the Python
    copies are replaced by it or by a generated equivalent.
 
+5. **On the Qwen wire a sample is `sample-<dataset>_<sample id>`, and that spelling is final**
+   (decided 1 January 2027, #983). Released `usnm_qwen` workers accept only `[A-Za-z0-9_-]` in a
+   `doc_id`, so `sample:` itself can't go on the wire. The encoded spelling (#1510) passes that
+   check and reads back to the same `PageId`, so there is no new request version and no new app
+   release for it.
+   - New benchmark campaigns are staged with it by default.
+   - Gold bundles and finished Qwen campaigns keep their plain ids, as an exception to item 3.
+     The dataset stays beside each id, in the gold bundle's `source` and the campaign manifest's
+     `source_dataset`, and gives the qualified form when one is needed.
+   - **Slashes.** A `sample` id holds exactly one `/`, between the dataset and the sample id. On
+     the wire it becomes the first `_`. A sample id with a `/` of its own is refused, both by
+     `PageId` and by the wire reader, and is never escaped or shortened. Benchmark releases may
+     name samples with a `/`. The local `qwen_bench` runs of those keep their hashed
+     `bench-<32 hex>` ids and map them back to the sample id in `qwen-bench.json`.
+
 ## Consequences
 
 - LoC-only code keeps working with no change, and code that may see other sources has to
@@ -100,13 +115,13 @@ not current defects, and mixing sources would break them:
   sample is spelled `sample-<dataset>_<sample id>`, with the sample id's `_` and `.` written
   `_5F` and `_2E` (`usnm-boinc/src/qwen/doc_id.rs`). The spelling is reversible and can't
   collide with a LoC `doc_id` or with the legacy `benchmark-<sha256>` ids, which stay valid for
-  every campaign staged with them. `qwen benchmark-stage --doc-ids sample` uses it; the default
-  is still the legacy spelling.
+  every campaign staged with them. `qwen benchmark-stage` uses it for every new campaign.
+  Staging an existing campaign again keeps the spelling that campaign has, and
+  `--doc-ids legacy` still stages a new one with the old spelling.
 - Georgia Historic Newspapers pages, fetched through GHN's IIIF images (#1193), are
   `ghn:<lccn>_<date>_ed-<n>_seq-<n>`. GHN runs Open ONI, so the local id has the LoC `doc_id`
   shape and the same rule, but it never gives a `PageKey`: a GHN page of a title LoC also holds
   is a different page until a page-level duplicate check says otherwise.
 - The data catalog refuses an event whose `page_id` names a source outside this list.
-- Gold bundle crops are unchanged. The inventory, the collision rules and
-  the remaining cutover steps are in the
-  [2026-11-04 note](../../notes/2026-11-04-page-id-wire-inventory.md) (#983).
+- Gold bundle crops are unchanged and stay that way (item 5). The inventory and the collision
+  rules are in the [2026-11-04 note](../../notes/2026-11-04-page-id-wire-inventory.md) (#983).

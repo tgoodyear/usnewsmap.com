@@ -258,17 +258,28 @@ def digest_args(args, base):
     return ["--digest-cache", str(base / DIGESTS_DIR)]
 
 
+def submit_batch(qwen_root):
+    """The batch recorded in a Qwen root's `submit-batch`, or None without one."""
+    try:
+        return (Path(qwen_root) / "submit-batch").read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
 def qwen_spool(project, qwen_root):
     """The batch spool a Qwen root's canonical 8B results arrive in: batch 9 when qwen_submit
     recorded that the root submits there (`submit-batch`, a full-resolution 8B root, #2168),
     batch 8 otherwise. A root's crop-res alone doesn't say it: a full-resolution Xiaomi-OCR-0
     root still submits to batch 108, read through --qwen-xiaomi-spool, and a root that went to
     batch 8 before keeps its results there."""
-    try:
-        nine = (Path(qwen_root) / "submit-batch").read_text().strip() == "9"
-    except FileNotFoundError:
-        nine = False
-    return project / ("usnmocr/results/9" if nine else "usnmocr/results/8")
+    return project / ("usnmocr/results/9" if submit_batch(qwen_root) == "9" else "usnmocr/results/8")
+
+
+def xiaomi_spool(project, qwen_root):
+    """The batch spool a Qwen root's Xiaomi-OCR-0 results arrive in: batch 110 when the root's
+    `submit-batch` says its units went to the CPU class, batch 108 otherwise (#1776). The
+    collector takes one such spool, so a root's units all go to one of the two."""
+    return project / ("usnmocr/results/110" if submit_batch(qwen_root) == "110" else "usnmocr/results/108")
 
 
 def completion_inventory(args, project, base, selected=None, deadline=None, limit=CALL_SECONDS,
@@ -280,8 +291,8 @@ def completion_inventory(args, project, base, selected=None, deadline=None, limi
             pass
         with os.scandir(qwen_spool(project, qwen_root)):
             pass
-        # Likewise batch 108, where Xiaomi-OCR-0 results arrive (#1776).
-        with os.scandir(project / "usnmocr/results/108"):
+        # Likewise the batch its Xiaomi-OCR-0 results arrive in, 108 or 110 (#1776).
+        with os.scandir(xiaomi_spool(project, qwen_root)):
             pass
     command = [
         args.collector, "quality", "collect", "--campaign", args.campaign,
@@ -293,8 +304,8 @@ def completion_inventory(args, project, base, selected=None, deadline=None, limi
         "--cache", str(base / "frontier-parts"), "--inventory-only", *digest_args(args, base),
     ]
     if args.qwen_campaign:
-        # Xiaomi-OCR-0 units are batch 108 (#1776); their jobs read only this spool.
-        command += ["--qwen-xiaomi-spool", str(project / "usnmocr/results/108")]
+        # Xiaomi-OCR-0 units are batch 108 or 110 (#1776); their jobs read only this spool.
+        command += ["--qwen-xiaomi-spool", str(xiaomi_spool(project, qwen_root))]
     if selected:
         command += ["--inventory-unit", selected]
     budget = min(limit, deadline - time.monotonic()) if deadline is not None else limit
@@ -423,7 +434,7 @@ def scope_command(args, project, base, scope):
         "--cache", str(scope / "parts"), "--max-dirty-units", "1", *digest_args(args, base),
     ]
     if args.qwen_campaign:
-        command += ["--qwen-xiaomi-spool", str(project / "usnmocr/results/108")]
+        command += ["--qwen-xiaomi-spool", str(xiaomi_spool(project, qwen_root))]
     return command
 
 

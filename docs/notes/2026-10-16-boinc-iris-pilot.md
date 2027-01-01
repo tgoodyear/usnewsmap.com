@@ -32,7 +32,7 @@ Use the normal release PR and publication process. Deploy compatible server/brid
 images with the app registration, Intel plan class, validator, and assigned-job
 configuration before dispatch. Do not overwrite concurrent runtime pins.
 
-On Computer 9, expose only `/dev/dri/renderD128` to the laptop's client container, provide the Intel OpenCL
+On Computer 9, expose only `/dev/dri/renderD128` to its client container, provide the Intel OpenCL
 runtime, and verify BOINC reports an Intel OpenCL GPU. Keep existing attachments,
 preferences, and tasks. Drain before any required client restart. Preserve other
 app settings and add this to the local project configuration:
@@ -140,7 +140,7 @@ For a source-only snapshot from the existing full-resolution JPEG cache:
 
 ```sh
 python3 boinc/scripts/iris-stage-pages.py \
-  --cache /tank/ocr/scans/keep --index /tank/ocr/scans/index-full.jsonl \
+  --cache <scans>/keep --index <scans>/index-full.jsonl \
   --acceptance inspected-pilot-acceptance.json --out iris-20000-pages \
   --worker-image ghcr.io/tgoodyear/usnm-boinc-worker@sha256:WORKER_DIGEST
 ```

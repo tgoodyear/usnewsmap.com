@@ -1582,9 +1582,10 @@ impl<'a, R: Runner> Worker<'a, R> {
     }
 
     /// Gives back pages that the export passed over, as `prepare` does those without a scan: each was
-    /// answered in the ledger after its claim. The tick no longer renews their leases, and the next
-    /// claim that gets such a message deletes it. `unused` of them are new, with room in the
-    /// `reservation`: the export has ended, so no job can use it any more.
+    /// answered in the ledger after its claim, or is a column-cut re-read that is not this plan's.
+    /// The tick no longer renews their leases. The next claim deletes the message of an answered
+    /// page, and a plan that may read the other claims it. `unused` of them are new, with room in
+    /// the `reservation`: the export has ended, so no job can use it any more.
     async fn give_back(
         &self,
         refill: &Refill,
@@ -1596,7 +1597,10 @@ impl<'a, R: Runner> Worker<'a, R> {
         if pages.is_empty() {
             return Ok(());
         }
-        tracing::info!(?pages, "answered since they were claimed: given back");
+        tracing::info!(
+            ?pages,
+            "the export made no job for them, its log says why: given back"
+        );
         let entries = {
             let claims = work.claims.borrow();
             pages

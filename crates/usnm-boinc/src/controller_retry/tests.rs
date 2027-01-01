@@ -365,11 +365,15 @@ impl Fx {
 
     /// The same journal and page in the live hand-off.
     async fn put_live(&self) {
-        let prefix = format!("dispatch/jobs/{}", self.id());
+        self.put_live_record(&self.parent).await;
+    }
+
+    async fn put_live_record(&self, record: &Record) {
+        let prefix = format!("dispatch/jobs/{}", record.job.id);
         self.handoff
             .put(
                 &format!("{prefix}/record.json"),
-                serde_json::to_vec_pretty(&self.parent).unwrap(),
+                serde_json::to_vec_pretty(record).unwrap(),
                 "application/json",
             )
             .await
@@ -1854,10 +1858,98 @@ async fn a_list_reports_each_job_and_a_refusal_stops_none_of_the_others() {
             "exact-identity: 1 jobs, 1 checked, 0 refused".to_owned(),
         ]
     );
+}
 
-    // The list is for this reason only.
-    let other = fx.request(None);
-    assert!(run_list(&jobs, &other, &stores, |_| ()).await.is_err());
+#[tokio::test]
+async fn a_slow_class_list_proves_each_job_in_the_database() {
+    let fx = Fx::new().await;
+    fx.put_live().await;
+    // The first is a parent like the other, of another page, that the proof does not cover.
+    let mut uncovered = fx.parent.clone();
+    uncovered.job.message.page = uncovered.job.message.page.replace("seq-1", "seq-2");
+    uncovered.job.id = uncovered.job.identity().unwrap();
+    fx.put_live_record(&uncovered).await;
+    let jobs = [uncovered.job.id.clone(), fx.id().to_owned()];
+    let stores = fx.stores(true);
+    let request = fx.request(None);
+
+    // A proof too old for one job is too old for the list: nothing is made.
+    let old = Utc::now() - chrono::Duration::seconds(MAX_PROOF_AGE_SECS + 60);
+    fx.put_proof(NONCE, old, 2, 0).await;
+    let refused = run_list(&jobs, &request, &stores, |_| ()).await.unwrap();
+    assert_eq!(refused, 2);
+
+    // So is a job the database has a canonical result for.
+    fx.put_proof(NONCE, Utc::now(), 2, 7).await;
+    let refused = run_list(&jobs, &request, &stores, |_| ()).await.unwrap();
+    assert_eq!(refused, 2);
+
+    fx.put_proof(NONCE, Utc::now(), 2, 0).await;
+    let mut said = Vec::new();
+    let refused = run_list(&jobs, &request, &stores, |line| said.push(line))
+        .await
+        .unwrap();
+    assert_eq!(refused, 1);
+    assert_eq!(said[0], format!("refused {}", jobs[0]));
+    let alone = Request {
+        parent: &jobs[0],
+        ..fx.request(None)
+    };
+    let error = format!("{:#}", fx.run(&alone).await.unwrap_err());
+    assert!(
+        error.contains("the BOINC database proof has no workunit"),
+        "{error}"
+    );
+    let Outcome::Prepared { child, exported } = fx.run(&request).await.unwrap() else {
+        panic!("expected a prepared child");
+    };
+    assert!(!exported);
+    assert_eq!(said[1], format!("retried {} {child}", jobs[1]));
+    assert_eq!(said[2], "slow-class: 2 jobs, 1 retried, 1 refused");
+    let record: Record = serde_json::from_slice(
+        &fx.handoff
+            .get(&format!("dispatch/jobs/{child}/record.json"))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.job.engine.timeout_secs, 3600);
+    assert_eq!(
+        record.retry.unwrap().provenance.unwrap().reason,
+        Reason::SlowClass
+    );
+}
+
+#[tokio::test]
+async fn a_proof_for_a_full_list_is_read() {
+    let fx = Fx::new().await;
+    fx.put_live().await;
+    fx.put_proof(NONCE, Utc::now(), 2, 0).await;
+    let bytes = fx.handoff.get(WU_PROOF_PATH).await.unwrap().unwrap();
+    let mut proof: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let rows = proof["workunits"].as_array_mut().unwrap();
+    for n in rows.len()..100 {
+        rows.push(serde_json::json!({
+            "name": format!("usnm_{n:064x}"),
+            "id": 4_294_967_295_u32,
+            "error_mask": 31,
+            "canonical_resultid": 0,
+            "assimilate_state": 2,
+        }));
+    }
+    // The bridge step writes its JSON with spaces, so its file is larger than the compact form.
+    let full = serde_json::to_vec_pretty(&proof).unwrap();
+    assert!(full.len() > boinc::MAX_JSON && full.len() < MAX_PROOF_BYTES);
+    fx.handoff
+        .put(WU_PROOF_PATH, full, "application/json")
+        .await
+        .unwrap();
+    let request = fx.request(None);
+    assert!(matches!(
+        fx.run(&request).await.unwrap(),
+        Outcome::Prepared { .. }
+    ));
 }
 
 #[tokio::test]

@@ -26,7 +26,7 @@ Cost on a host: loading a file and checking its two `fst` checksums takes about 
 
 ## Resource files
 
-One file per language, `<lang>.qe`, pinned by [`resources.lock.json`](resources.lock.json). The files are on the lake, on the storage host, at `/tank/usnm-lake/qe-resources/qe-v1/`, each with `<lang>.NOTICE.txt` beside it; the notice is also inside the file, after the magic bytes. A file is immutable: a change is a new file, a new sha256 and a new lock entry.
+One file per language, `<lang>.qe`, pinned by [`resources.lock.json`](resources.lock.json). The files are in the lake, under `qe-resources/qe-v1/`, each with `<lang>.NOTICE.txt` beside it; the notice is also inside the file, after the magic bytes. A file is immutable: a change is a new file, a new sha256 and a new lock entry.
 
 Each file holds the lexicon as an `fst` set and the character model as an `fst` map from each n-gram (and each history) to its packed counts. 4- and 5-grams seen fewer than 3 times are dropped; the truth-set check below is on the pruned files.
 

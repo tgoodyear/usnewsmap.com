@@ -41,7 +41,7 @@
 - **Damage.** The damage metric exists only in Python (`ocr/ja-ocr/quality.py`). 12 Steps 4 to 6 port it to `usnm_core::damage`.
 - **`loc_text`.** The worker writes the queue reason (`bulk` or `user`) there, and `usnm_ingest::ocr_ja` reads the column as LoC's failure class. Nothing reads `ocr-out` or `curated/ocr-local/` yet; 12 Steps 8 and 9 plan the pickup and the release's reader. Read through `ocr_ja::load`, a worker row with `loc_text = bulk` would count as indexable Japanese text.
 - **The worker's unit can't run rootless podman.** `usnm-ocr-worker.service` runs as `usnm` and sets `PrivateDevices`, `ProtectKernelTunables`, `RestrictSUIDSGID`, `RestrictAddressFamilies` and similar options. systemd documents that, for a unit without `CAP_SYS_ADMIN`, these imply `NoNewPrivileges=yes`. Under no_new_privs, `newuidmap` can't use its file capabilities, so podman can't map the subordinate ids `node-setup.sh` gives `usnm`. The unit's comment assumes that leaving out `NoNewPrivileges=` is enough. `ProtectHome=yes` also hides `/run/user`, where rootless podman keeps its runtime state. 12 Step 2 moves the unit to `scripts/ocr-node/usnm-ocr-worker.service`.
-- **Node 1** has 8 GB of memory, 2 cores and 4 threads, and no GPU, so engine instances have to share its memory under a budget.
+- **Node 1** is a small machine with little memory and no GPU, so engine instances have to share its memory under a budget.
 
 ## Decision
 
@@ -136,8 +136,8 @@ We compared three full designs. This decision is the one with a container per en
 ## Runtime spike evidence (2026-10-18)
 
 [Issue #307's item-0 receipt](https://github.com/tgoodyear/usnewsmap.com/issues/307#issuecomment-6250783922)
-records a passing SELinux-enforcing run on a new, isolated RHEL 10.2 VM
-on the storage host (a test VM), not either production OCR node. It used kernel
+records a passing SELinux-enforcing run on a new, isolated RHEL 10.2
+test VM, not either production OCR node. It used kernel
 6.12.0-211.66.1, Podman 5.8.2, crun 1.27, container-selinux 2.248.0 and
 systemd 257. The worker unit's hardening remained intact. The checks cover
 the rootless API socket, delegated controllers, subordinate IDs, JSON-line

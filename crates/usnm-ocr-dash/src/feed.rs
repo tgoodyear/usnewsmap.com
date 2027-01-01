@@ -18,7 +18,7 @@ const CHECKS: [&str; 7] = [
 /// Opt-in checks (#1462, #1698, #1715, #1898, #2118, #2508, #2052, #2796, and the BOINC database's backups and replica): each appears
 /// at most once, and no other code is accepted. Deploy a dashboard that knows a code before an
 /// evaluator config turns it on.
-const OPTIONAL_CHECKS: [&str; 15] = [
+const OPTIONAL_CHECKS: [&str; 16] = [
     "feeder_allocation",
     "general_admission",
     "controller_cap",
@@ -34,6 +34,7 @@ const OPTIONAL_CHECKS: [&str; 15] = [
     "server_root_disk",
     "archive_timer_stopped",
     "wrapper_stops",
+    "dead_letter_growth",
 ];
 const MAX_BYTES: u64 = 65536;
 /// feed_collect's own-client limit: a shortage check can't exclude more hosts than that.
@@ -145,7 +146,8 @@ pub struct Check {
     pub free_gb: Option<f64>,
     pub threshold_gb: Option<f64>,
     /// wrapper_stops (#2796): tasks whose container couldn't be stopped, on how many computers,
-    /// and the app versions, such as "usnm_ocr 114".
+    /// and the app versions, such as "usnm_ocr 114". dead_letter_growth (#1698): `results` is
+    /// the pages dead-lettered in the last 24 hours.
     pub results: Option<u64>,
     pub hosts: Option<u64>,
     pub versions: Option<Vec<String>>,
@@ -511,6 +513,21 @@ mod tests {
             stops.versions.as_deref(),
             Some(&["usnm_ocr 114".to_string()][..])
         );
+        value["checks"].as_array_mut().unwrap().push(check);
+        assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
+    }
+
+    #[test]
+    fn the_dead_letter_growth_check_is_accepted_once() {
+        let now = Utc::now();
+        let mut value = document(now.timestamp());
+        let check = json!({
+            "code": "dead_letter_growth", "state": "firing", "duration_s": 0, "threshold_s": 0,
+            "results": 120, "reason": null
+        });
+        value["checks"].as_array_mut().unwrap().push(check.clone());
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        assert_eq!(view.checks.last().unwrap().results, Some(120));
         value["checks"].as_array_mut().unwrap().push(check);
         assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
     }
