@@ -183,6 +183,10 @@ const WINDOWS_LOADER_CODES: [u32; 7] = [
 /// the log names no such program. The numbers count, since Windows words its messages in the
 /// computer's language.
 pub(crate) fn program_not_started(log: &str) -> Option<&'static str> {
+    // `find_llama_server` found no file to start.
+    if log.contains("llama-server binary not found in slot") {
+        return Some("missing");
+    }
     let line = log.lines().find(|line| line.contains(" did not start"))?;
     let has = |signs: &[&str]| signs.iter().any(|sign| line.contains(sign));
     Some(
@@ -929,6 +933,7 @@ mod tests {
                  .../{name} or USNM_LLAMA_SERVER"
             )
         );
+        assert_eq!(program_not_started(&error.to_lowercase()), Some("missing"));
     }
 
     #[cfg(unix)]

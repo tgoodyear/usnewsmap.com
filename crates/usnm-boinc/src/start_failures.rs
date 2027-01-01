@@ -27,15 +27,20 @@ pub struct StartFailuresArgs {
 
 /// The newest finished results of every pair of computer and app version whose last report was a
 /// failure and that isn't limited yet. Results that say nothing about the program (no reply, not
-/// needed, detached) are left out. Negative version ids are a volunteer's own programs.
+/// needed, detached) are left out. BOINC stores the time of a report in whole seconds, so every
+/// result that shares the last one's second comes along: their order is not known. Negative
+/// version ids are a volunteer's own programs.
+///
+/// A validated older success raises `consecutive_valid` again, which puts the limit off until the
+/// next failure sets it back to 0.
 fn newest_sql() -> String {
     format!(
-        "SELECT h.host_id, h.app_version_id, n.id, n.outcome, n.exit_status \
+        "SELECT h.host_id, h.app_version_id, n.id, n.outcome, n.exit_status, n.received_time \
          FROM host_app_version h JOIN LATERAL (\
-         SELECT r.id, r.outcome, r.exit_status, r.received_time FROM result r \
+         SELECT r.id, r.outcome, r.exit_status, r.received_time, \
+         RANK() OVER (ORDER BY r.received_time DESC) AS place FROM result r \
          WHERE r.hostid=h.host_id AND r.app_version_id=h.app_version_id \
-         AND r.server_state=5 AND r.outcome IN (1,{CLIENT_ERROR},6) \
-         ORDER BY r.received_time DESC, r.id DESC LIMIT {FAILURES}) n ON TRUE \
+         AND r.server_state=5 AND r.outcome IN (1,{CLIENT_ERROR},6)) n ON n.place<={FAILURES} \
          WHERE h.app_version_id>0 AND h.consecutive_valid=0 AND h.max_jobs_per_day>1 \
          ORDER BY h.host_id, h.app_version_id, n.received_time DESC, n.id DESC"
     )
@@ -44,18 +49,35 @@ fn newest_sql() -> String {
 fn logs_sql(results: &[u64]) -> String {
     let ids: Vec<String> = results.iter().map(u64::to_string).collect();
     format!(
-        "SELECT id, exit_status, HEX(RIGHT(stderr_out,65536)) FROM result WHERE id IN ({})",
+        "SELECT id, exit_status, COALESCE(HEX(RIGHT(stderr_out,65536)),'') \
+         FROM result WHERE id IN ({})",
         ids.join(",")
     )
 }
 
-/// The conditions are checked again, as the computer may have reported a good result since.
-fn limit_sql(host: u64, version: u64) -> String {
+/// Sets the limit unless the computer has reported anything else since `seen` was read. The
+/// isolation level keeps the check from locking the results that the scheduler writes.
+fn limit_sql(host: u64, version: u64, seen: &[Attempt]) -> String {
+    let newest = seen.iter().map(|a| a.received).max().unwrap_or(0);
+    let ids: Vec<String> = seen.iter().map(|a| a.id.to_string()).collect();
     format!(
-        "UPDATE host_app_version SET max_jobs_per_day=1 WHERE host_id={host} \
-         AND app_version_id={version} AND consecutive_valid=0 AND max_jobs_per_day>1; \
-         SELECT ROW_COUNT()"
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; \
+         UPDATE host_app_version SET max_jobs_per_day=1 WHERE host_id={host} \
+         AND app_version_id={version} AND consecutive_valid=0 AND max_jobs_per_day>1 \
+         AND NOT EXISTS (SELECT 1 FROM result r WHERE r.hostid={host} \
+         AND r.app_version_id={version} AND r.server_state=5 \
+         AND r.outcome IN (1,{CLIENT_ERROR},6) AND r.received_time>={newest} \
+         AND r.id NOT IN ({})); \
+         SELECT ROW_COUNT()",
+        ids.join(",")
     )
+}
+
+/// A finished result of one computer and app version.
+struct Attempt {
+    id: u64,
+    received: u64,
+    maybe: bool,
 }
 
 /// Whether an attempt with this exit status can be a start failure, before its log is read: BOINC
@@ -78,25 +100,25 @@ async fn run_with<Q>(
 where
     Q: AsyncFn(String) -> anyhow::Result<String>,
 {
-    let mut newest: BTreeMap<(u64, u64), Vec<(u64, bool)>> = BTreeMap::new();
+    let mut newest: BTreeMap<(u64, u64), Vec<Attempt>> = BTreeMap::new();
     for line in query(newest_sql()).await?.lines() {
         let columns: Vec<&str> = line.split('\t').collect();
-        let [host, version, id, outcome, exit_status] = columns[..] else {
+        let [host, version, id, outcome, exit_status, received] = columns[..] else {
             anyhow::bail!("unexpected result row");
         };
         newest
             .entry((host.parse()?, version.parse()?))
             .or_default()
-            .push((
-                id.parse()?,
-                may_be_start_failure(outcome.parse()?, exit_status.parse()?),
-            ));
+            .push(Attempt {
+                id: id.parse()?,
+                received: received.parse()?,
+                maybe: may_be_start_failure(outcome.parse()?, exit_status.parse()?),
+            });
     }
     let looked_at = newest.len();
-    newest
-        .retain(|_, results| results.len() == FAILURES && results.iter().all(|(_, maybe)| *maybe));
+    newest.retain(|_, results| results.len() >= FAILURES && results.iter().all(|a| a.maybe));
 
-    let ids: Vec<u64> = newest.values().flatten().map(|(id, _)| *id).collect();
+    let ids: Vec<u64> = newest.values().flatten().map(|a| a.id).collect();
     let mut reasons = BTreeMap::new();
     for ids in ids.chunks(LOGS_PER_QUERY) {
         for line in query(logs_sql(ids)).await?.lines() {
@@ -118,14 +140,14 @@ where
     for ((host, version), results) in newest {
         let said: Vec<&str> = results
             .iter()
-            .filter_map(|(id, _)| reasons.get(id).copied().flatten())
+            .filter_map(|a| reasons.get(&a.id).copied().flatten())
             .filter(|reason| matches!(*reason, "program_blocked" | "program_missing"))
             .collect();
-        if said.len() < FAILURES {
+        if said.len() < results.len() {
             continue;
         }
         let action = if apply {
-            let out = query(limit_sql(host, version)).await?;
+            let out = query(limit_sql(host, version, &results)).await?;
             let rows: u8 = out.trim().parse().context("unexpected row count")?;
             ensure!(rows <= 1, "more than one row for a host and version");
             if rows == 1 {
@@ -153,43 +175,44 @@ mod tests {
     use std::cell::RefCell;
 
     /// An outcome, an exit status and a log.
-    type Attempt = (u8, i64, &'static str);
+    type Report = (u8, i64, &'static str);
     /// A computer and app version, and its finished results, oldest first.
-    type Pair<'a> = ((u64, u64), &'a [Attempt]);
+    type Pair<'a> = ((u64, u64), &'a [Report]);
 
-    const BLOCKED: Attempt = (
+    const BLOCKED: Report = (
         3,
         -185,
         "couldn't start app: CreateProcess() failed - En policy har blokkert filen.\r\n (0x11c7)",
     );
-    const NOT_FOUND: Attempt = (
+    const NOT_FOUND: Report = (
         3,
         -185,
         "couldn't start app: CreateProcess() failed - Datei nicht gefunden.\r\n (0x2)",
     );
-    const FILE_MISSING: Attempt = (
+    const FILE_MISSING: Report = (
         3,
         -185,
         "couldn't start app: Task file usnm_qwen_1.22_windows_x86_64_nvidia_vulkan_8b.exe: \
          file missing",
     );
-    const ENGINE_BLOCKED: Attempt = (
+    const ENGINE_BLOCKED: Report = (
         3,
         1,
         r#"USNM_QWEN_FAILURE {"outcome":"no_gpu","program":"blocked"}"#,
     );
-    const NO_GPU: Attempt = (3, 1, r#"USNM_QWEN_FAILURE {"outcome":"no_gpu"}"#);
-    const GOOD: Attempt = (1, 0, "");
-    const CRASH: Attempt = (3, -1073741819, "");
-    const OTHER_START: Attempt = (
+    const NO_GPU: Report = (3, 1, r#"USNM_QWEN_FAILURE {"outcome":"no_gpu"}"#);
+    const GOOD: Report = (1, 0, "");
+    const CRASH: Report = (3, -1073741819, "");
+    const OTHER_START: Report = (
         3,
         -185,
         "couldn't start app: CreateProcess() failed - Access is denied. (0x5)",
     );
-    const INVALID: Attempt = (6, 0, "");
-    const ABORTED: Attempt = (3, 203, "");
+    const INVALID: Report = (6, 0, "");
+    const ABORTED: Report = (3, 203, "");
 
-    /// Runs the rule on the pairs and returns the pairs it limits.
+    /// Runs the rule on the pairs and returns the pairs it limits. Each result came in its own
+    /// second.
     async fn limits(pairs: &[Pair<'_>], apply: bool) -> Vec<(u64, u64)> {
         let updated = RefCell::new(vec![]);
         let mut rows = String::new();
@@ -198,7 +221,7 @@ mod tests {
             for (at, (outcome, exit_status, log)) in results.iter().enumerate().rev().take(FAILURES)
             {
                 let id = host * 1_000_000 + version * 1_000 + at as u64;
-                rows += &format!("{host}\t{version}\t{id}\t{outcome}\t{exit_status}\n");
+                rows += &format!("{host}\t{version}\t{id}\t{outcome}\t{exit_status}\t{at}\n");
                 let hex: String = log.bytes().map(|b| format!("{b:02X}")).collect();
                 logs.insert(id, format!("{id}\t{exit_status}\t{hex}\n"));
             }
@@ -206,7 +229,7 @@ mod tests {
         let query = async |sql: String| {
             Ok(if sql == newest_sql() {
                 rows.clone()
-            } else if sql.starts_with("UPDATE") {
+            } else if sql.contains("UPDATE") {
                 updated.borrow_mut().push(sql);
                 "1\n".to_owned()
             } else {
@@ -233,16 +256,16 @@ mod tests {
                 )
             })
             .collect();
-        let expected: Vec<String> = found
-            .iter()
-            .filter(|_| apply)
-            .map(|(host, version)| limit_sql(*host, *version))
-            .collect();
-        assert_eq!(*updated.borrow(), expected);
+        let updated = updated.into_inner();
+        assert_eq!(updated.len(), if apply { found.len() } else { 0 });
+        for (sql, (host, version)) in updated.iter().zip(&found) {
+            let row = format!("WHERE host_id={host} AND app_version_id={version} AND");
+            assert!(sql.contains(&row), "{sql}");
+        }
         found
     }
 
-    async fn is_limited(results: &[Attempt]) -> bool {
+    async fn is_limited(results: &[Report]) -> bool {
         !limits(&[((7, 2), results)], true).await.is_empty()
     }
 
@@ -288,8 +311,6 @@ mod tests {
             ((8, 2), &[GOOD, GOOD, BLOCKED]),
         ];
         assert_eq!(limits(pairs, true).await, [(7, 2)]);
-        let sql = limit_sql(7, 2);
-        assert!(sql.contains("WHERE host_id=7 AND app_version_id=2 AND"));
     }
 
     #[tokio::test]
@@ -305,23 +326,58 @@ mod tests {
         assert_eq!(limits(&pairs, true).await.len(), 20);
     }
 
-    #[tokio::test]
-    async fn a_good_result_during_the_run_keeps_the_whole_quota() {
+    /// Runs the rule on the rows of `newest_sql`, all blocked, and returns the lines it prints
+    /// and the last statement. The update reports `changed` rows.
+    async fn run_rows(rows: &str, changed: u8) -> (Vec<serde_json::Value>, String) {
         let hex: String = BLOCKED.2.bytes().map(|b| format!("{b:02X}")).collect();
+        let last = RefCell::new(String::new());
         let query = async |sql: String| {
+            last.replace(sql.clone());
             Ok(if sql == newest_sql() {
-                "7\t2\t3\t3\t-185\n7\t2\t2\t3\t-185\n7\t2\t1\t3\t-185\n".to_owned()
-            } else if sql.starts_with("UPDATE") {
-                "0\n".to_owned()
+                rows.to_owned()
+            } else if sql.contains("UPDATE") {
+                format!("{changed}\n")
             } else {
-                (1..=3).map(|id| format!("{id}\t-185\t{hex}\n")).collect()
+                // A missing log is empty, and the other rows still count.
+                (1..=4)
+                    .map(|id| format!("{id}\t-185\t{hex}\n"))
+                    .chain(["9\t-185\t\n".to_owned()])
+                    .collect()
             })
         };
         let mut lines = vec![];
         run_with(true, query, |line| lines.push(line))
             .await
             .unwrap();
+        (lines, last.into_inner())
+    }
+
+    #[tokio::test]
+    async fn a_report_during_the_run_keeps_the_whole_quota() {
+        let rows = "7\t2\t3\t3\t-185\t52\n7\t2\t2\t3\t-185\t51\n7\t2\t1\t3\t-185\t50\n";
+        let (lines, update) = run_rows(rows, 0).await;
+        assert!(update.contains("r.received_time>=52 AND r.id NOT IN (3,2,1)"));
         assert_eq!(lines[0]["action"], "left");
         assert_eq!(lines[1]["limited"], 0);
+    }
+
+    #[tokio::test]
+    async fn results_of_the_same_second_all_count() {
+        // Six tasks often come back together; BOINC stores no order within a second.
+        let blocked = "7\t2\t4\t3\t-185\t50\n7\t2\t3\t3\t-185\t50\n7\t2\t2\t3\t-185\t50\n";
+        let (lines, _) = run_rows(&format!("{blocked}7\t2\t1\t3\t-185\t50\n"), 1).await;
+        assert_eq!(lines[0]["action"], "limited");
+        let (lines, _) = run_rows(&format!("{blocked}7\t2\t1\t1\t0\t50\n"), 1).await;
+        assert_eq!(lines[0]["limited"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_result_without_a_log_stops_only_its_own_limit() {
+        assert!(logs_sql(&[1]).contains("COALESCE("));
+        let rows = "7\t2\t9\t3\t-185\t52\n7\t2\t2\t3\t-185\t51\n7\t2\t1\t3\t-185\t50\n\
+                    8\t2\t4\t3\t-185\t52\n8\t2\t3\t3\t-185\t51\n8\t2\t2\t3\t-185\t50\n";
+        let (lines, _) = run_rows(rows, 1).await;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["host"], 8);
     }
 }
