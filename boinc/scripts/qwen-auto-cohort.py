@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 PHP_TIMEOUT = 15
 CHECK_TIMEOUT = 10
 CLASSES = ("intel_vulkan_8b", "nvidia_vulkan_8b")
-MANAGED = (*CLASSES, "nvidia_cuda_2b", "nvidia_cuda_8b", "docker_nvidia_cuda_8b")
+MANAGED = (*CLASSES, "nvidia_cuda_2b", "docker_nvidia_cuda_8b")
 ENGINE = {
     "image": "sha256:a25da41a10f266e5c2d02206bf9f0e40b54d476609f85d70a72e4e11792d0efe",
     "llama": "sha256:d962a8228c42c84583150e809d654f9ec995cdf9f4e02e37365293642210a309",
@@ -64,10 +64,10 @@ EXTRA_LANGUAGES = ()
 # The first app version that reads each request version.
 REQUEST_MIN_APP = {1: 0, 2: 115, 3: 117, 4: 117}
 # Classes this controller does not open: with no workunit bounds they take any unsent replica.
-# nvidia_vulkan_8b and nvidia_vulkan_6gb_8b are ones only while generally admitted; bounded,
-# they have min_wu_id.
+# nvidia_vulkan_8b, nvidia_vulkan_6gb_8b and nvidia_cuda_8b are ones only while generally
+# admitted; bounded, they have min_wu_id.
 UNBOUNDED_READERS = ("amd_vulkan_8b", "apple_gpu_8b", "nvidia_vulkan_8b", "intel_vulkan_8b",
-                     "nvidia_vulkan_6gb_8b")
+                     "nvidia_vulkan_6gb_8b", "nvidia_cuda_8b")
 # The helper's explicit marker: NVIDIA takes any Qwen work and this controller refills Intel alone.
 NVIDIA_GENERAL_MARKER = "usnm-nvidia-general-admission-v1"
 # With Intel's marker too (the helper requires NVIDIA's first), this controller owns no window.
@@ -109,7 +109,7 @@ def policy_window(payload):
         require((low, high) == (2, 1) or 2 <= low <= high and high - low < 10, "Not a finite pilot")
         ranges.append([low, high])
     require(all(value == ranges[0] for value in ranges), "Different NVIDIA/Intel windows: another operator owns admission")
-    for name in ("nvidia_cuda_2b", "nvidia_cuda_8b", "docker_nvidia_cuda_8b"):
+    for name in ("nvidia_cuda_2b", "docker_nvidia_cuda_8b"):
         node = classes[name]
         require(node.findtext("min_wu_id") == "2" and node.findtext("max_wu_id") == "1",
                 "Another managed GPU pilot is active")

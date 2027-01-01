@@ -19,14 +19,20 @@ const X08_PRODUCTION_ROOT = '/^x08-[a-z0-9][a-z0-9-]{0,36}$/D';
 const X08_STUDY_ROOT = '/^(?!bench-|x08-)[a-z0-9][a-z0-9-]{0,40}-x08$/D';
 const X08_DISK_BOUND = 12884901888;
 const NATIVE_QWEN_CLASSES = ["nvidia_cuda_2b", "nvidia_cuda_8b", "intel_vulkan_8b", "nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b", "nvidia_vulkan_2b", "amd_vulkan_8b", ...NATIVE_XIAOMI_CLASSES];
-const INDEPENDENT_QWEN_CLASSES = ["amd_vulkan_8b", "nvidia_vulkan_6gb_8b", "nvidia_vulkan_2b", ...NATIVE_XIAOMI_CLASSES];
+// Classes with a window of their own: opening or stopping another class leaves them alone.
+const INDEPENDENT_QWEN_CLASSES = ["nvidia_cuda_8b", "amd_vulkan_8b", "nvidia_vulkan_6gb_8b", "nvidia_vulkan_2b", ...NATIVE_XIAOMI_CLASSES];
 // Native classes that run the 2B model on batch-2 workunits; the rest run 8B on batch 8.
 const NATIVE_QWEN_2B_CLASSES = ["nvidia_cuda_2b", "nvidia_vulkan_2b"];
 const SHARED_QWEN_CLASSES = ["intel_vulkan_8b", "nvidia_vulkan_8b"];
 const TIEBREAKER_QWEN_CLASSES = ["intel_vulkan_8b", "nvidia_vulkan_8b", "shared_8b"];
 // A contiguous range of up to ten workunits: the shared window, or Intel's alone, which the
-// refill opens while nvidia_vulkan_8b is generally admitted (#1445).
-const RANGE_QWEN_CLASSES = ["shared_8b", "intel_vulkan_8b"];
+// refill opens while nvidia_vulkan_8b is generally admitted (#1445), or CUDA 8B's for its
+// first volunteer units (#2314).
+const RANGE_QWEN_CLASSES = ["shared_8b", "intel_vulkan_8b", "nvidia_cuda_8b"];
+// Classes whose window can name a workunit staged for chosen hosts (create_work
+// --no_new_results, then assignment rows): it has no results until the scheduler makes them.
+// AMD's default window takes nothing else; CUDA 8B's also takes an ordinary unsent pair.
+const TARGETED_QWEN_CLASSES = ["amd_vulkan_8b", "nvidia_cuda_8b"];
 const AMD_GENERAL_MARKER = "usnm-amd-general-admission-v1";
 // General admission: the class takes any of the app's work, with no workunit bounds. The
 // marker records the operator's choice, so a plan-policy refresh keeps it (refresh-plan-policy.py).
@@ -39,11 +45,15 @@ const INTEL_GENERAL_MARKER = "usnm-intel-general-admission-v1";
 // max_gpu_ram_mb keeps it off cards nvidia_vulkan_8b admits, which needs the patched scheduler
 // (boinc/scripts/patch-server-gpu-ram-cap.py): stock BOINC skips the tag and caps nothing.
 const NVIDIA_6GB_GENERAL_MARKER = "usnm-nvidia-6gb-general-admission-v1";
+// nvidia_cuda_8b (#2314) is independent too: it can open and close while Vulkan stays open, and
+// the scheduler picks between the two versions on a card both admit.
+const NVIDIA_CUDA_GENERAL_MARKER = "usnm-nvidia-cuda-general-admission-v1";
 const GENERAL_MARKERS = [
     "amd_vulkan_8b" => AMD_GENERAL_MARKER,
     "nvidia_vulkan_8b" => NVIDIA_GENERAL_MARKER,
     "intel_vulkan_8b" => INTEL_GENERAL_MARKER,
     "nvidia_vulkan_6gb_8b" => NVIDIA_6GB_GENERAL_MARKER,
+    "nvidia_cuda_8b" => NVIDIA_CUDA_GENERAL_MARKER,
 ];
 
 const NVIDIA_6GB_MAX_GPU_RAM_MB = "6999";
@@ -90,7 +100,8 @@ function native_qwen_general_xml($xml, $plan_class = "amd_vulkan_8b") {
         || !preg_match('/^[1-9][0-9]*$/D', $high->item(0)->nodeValue)
         || !(($low->item(0)->nodeValue === "2" && $high->item(0)->nodeValue === "1")
             || (intval($low->item(0)->nodeValue) > 1 && (in_array($plan_class, INDEPENDENT_QWEN_CLASSES, true)
-                // AMD's and 6 GB's windows are one workunit; NVIDIA's can be a shared_8b range (up to ten).
+                && !in_array($plan_class, RANGE_QWEN_CLASSES, true)
+                // AMD's and 6 GB's windows are one workunit; the others' can be a range (up to ten).
                 ? $low->item(0)->nodeValue === $high->item(0)->nodeValue
                 : intval($high->item(0)->nodeValue) >= intval($low->item(0)->nodeValue)
                     && intval($high->item(0)->nodeValue) - intval($low->item(0)->nodeValue) < 10)))) {
@@ -176,7 +187,7 @@ function native_qwen_general_intent($journal, $original, $updated) {
 // $keep_general (with --stop only) closes this scope's bounded windows as --stop does and
 // leaves general admission; independent windows keep their own stops.
 function native_qwen_cohort_xml($xml, $plan_class, $workunit_id, $last_id = null, $keep_general = false) {
-    // Unqualified profiles have independent one-workunit windows; shared refills leave them alone.
+    // Independent classes have windows of their own; shared refills leave them alone.
     $classes = in_array($plan_class, INDEPENDENT_QWEN_CLASSES, true) ? [$plan_class]
         : array_values(array_diff(NATIVE_QWEN_CLASSES, INDEPENDENT_QWEN_CLASSES));
     if ($plan_class === "shared_8b") $classes[] = "docker_nvidia_cuda_8b";
@@ -373,6 +384,8 @@ function native_qwen_cohort_validate($workunit, $results, $plan_class, $ordinary
         : ($plan_class === "nvidia_vulkan_6gb_8b" ? [8] : [8, 9]));
     // The 0.8B model's units carry the same disk bound as the 2B's (Target::disk_bound in usnm-boinc).
     $disk = $xiaomi || $model === "2b" ? 12884901888 : 19327352832;
+    $targeted = !$ordinary_canary && in_array($plan_class, TARGETED_QWEN_CLASSES, true)
+        && ($plan_class === "amd_vulkan_8b" || count($results) === 0);
     if (!in_array(intval($workunit->batch), $batches, true) || intval($workunit->rsc_disk_bound) !== $disk
         || intval($workunit->min_quorum) !== 2 || intval($workunit->target_nresults) !== 2
         || intval($workunit->canonical_resultid) !== 0 || intval($workunit->error_mask) !== 0
@@ -380,14 +393,14 @@ function native_qwen_cohort_validate($workunit, $results, $plan_class, $ordinary
             || intval($workunit->transitioner_flags ?? -1) !== 0
             || intval($workunit->need_validate ?? -1) !== 0
             || intval($workunit->app_version_num ?? -1) !== 0))
-        || (!$ordinary_canary && ($plan_class === "amd_vulkan_8b" ? (
+        || (!$ordinary_canary && ($targeted ? (
             count($results) !== 0 || intval($workunit->transitioner_flags ?? 0) !== 2
             || intval($workunit->transition_time ?? 0) <= time()
             || intval($workunit->need_validate ?? 0) !== 0
         ) : count($results) !== 2))) {
         throw new RuntimeException($ordinary_canary
             ? "AMD ordinary canary requires one unassigned, unbound quorum-2 workunit with two unsent replicas"
-            : "Expected unaccepted native quorum-2 work; AMD requires targeted staging without results");
+            : "Expected unaccepted native quorum-2 work: two unsent results, or targeted staging without results (AMD takes only that)");
     }
     foreach ($results as $result) {
         if (intval($result->server_state) !== 2 || intval($result->sent_time) !== 0) {

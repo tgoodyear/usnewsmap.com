@@ -1151,6 +1151,20 @@ class BoincDb {static $q=0;static function get(){return new self();}
         self.assertEqual(R.open_reader_versions(payload, [{**small, "version_num": 118}], 0),
                          [["nvidia_vulkan_6gb_8b", 1, 118]])
 
+    def test_cuda_window_is_not_this_controllers_and_general_cuda_is_an_open_reader(self):
+        cuda = {"id": 91, "version_num": 116, "platformid": 1, "plan_class": "nvidia_cuda_8b"}
+        root = ET.fromstring(self.policy.read_bytes())
+        node = root.find("plan_class[name='nvidia_cuda_8b']")
+        before = R.policy_window(ET.tostring(root)), R.class_scope(ET.tostring(root))
+        node.find("min_wu_id").text, node.find("max_wu_id").text = "300", "309"
+        self.assertEqual((R.policy_window(ET.tostring(root)), R.class_scope(ET.tostring(root))), before)
+        self.assertEqual(R.unreadable_by_open_classes(ET.tostring(root), [cuda], 0, 3), [])
+        for tag in ("min_wu_id", "max_wu_id"):
+            node.remove(node.find(tag))
+        self.assertEqual(R.policy_window(ET.tostring(root)), before[0])
+        self.assertEqual(R.unreadable_by_open_classes(ET.tostring(root), [cuda], 0, 3),
+                         [["nvidia_cuda_8b", 1, 116]])
+
     def campaign_rows(self, *specs):
         rows, audits = [], {}
         for number, language, campaign, version in specs:

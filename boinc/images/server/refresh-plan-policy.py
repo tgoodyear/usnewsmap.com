@@ -26,11 +26,14 @@ NVIDIA_GENERAL_MARKER = "usnm-nvidia-general-admission-v1"
 INTEL_GENERAL_MARKER = "usnm-intel-general-admission-v1"
 # nvidia_vulkan_6gb_8b is independent like AMD: it rides on no other class's admission.
 NVIDIA_6GB_GENERAL_MARKER = "usnm-nvidia-6gb-general-admission-v1"
+# nvidia_cuda_8b (#2314) is independent too, but its bounded window can hold up to ten workunits.
+NVIDIA_CUDA_GENERAL_MARKER = "usnm-nvidia-cuda-general-admission-v1"
 GENERAL_MARKERS = {"amd_vulkan_8b": AMD_GENERAL_MARKER, "nvidia_vulkan_8b": NVIDIA_GENERAL_MARKER,
                    "intel_vulkan_8b": INTEL_GENERAL_MARKER,
-                   "nvidia_vulkan_6gb_8b": NVIDIA_6GB_GENERAL_MARKER}
+                   "nvidia_vulkan_6gb_8b": NVIDIA_6GB_GENERAL_MARKER,
+                   "nvidia_cuda_8b": NVIDIA_CUDA_GENERAL_MARKER}
 GENERAL_LABELS = {"amd_vulkan_8b": "AMD", "nvidia_vulkan_8b": "NVIDIA", "intel_vulkan_8b": "Intel",
-                  "nvidia_vulkan_6gb_8b": "NVIDIA 6 GB"}
+                  "nvidia_vulkan_6gb_8b": "NVIDIA 6 GB", "nvidia_cuda_8b": "NVIDIA CUDA"}
 AMD_FIRST_MARKER = "usnm-amd-first-reservation-v1"
 # Any admission marker an operator tool can leave in the config. A refresh that does not
 # recognise one would drop it with the rest of the old plan class, so it stops instead.

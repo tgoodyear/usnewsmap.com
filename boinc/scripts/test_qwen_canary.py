@@ -581,7 +581,8 @@ class PlanPolicyRefresh(unittest.TestCase):
         (self.root / "config.xml").write_text("<boinc/>")
         helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
         for arguments in (
-            ["--plan-class", "nvidia_cuda_8b", "--general"],
+            ["--plan-class", "nvidia_cuda_2b", "--general"],
+            ["--plan-class", "nvidia_cuda_8b", "--general", "--workunit", "300"],
             ["--plan-class", "nvidia_vulkan_8b", "--general", "--workunit", "300"],
             ["--plan-class", "shared_8b", "--general"],
             ["--plan-class", "amd_vulkan_8b", "--general", "--workunit", "300"],
@@ -886,6 +887,49 @@ foreach ([["batch"=>8,"rsc_disk_bound"=>19327352832], ["batch"=>8], ["rsc_disk_b
                 self.assertIn("Invalid nvidia_vulkan_6gb_8b admission state", general(low, high).stdout
                               + general(low, high).stderr)
 
+    @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
+    def test_cuda_general_admission_opens_from_a_range_survives_restart_and_has_its_own_stop(self):
+        (self.root / "config.xml").write_text("<boinc/>")
+        helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
+        base = ["php", str(helper), "--project", str(self.root)]
+        def run(*arguments):
+            return subprocess.run([*base, *arguments, "--apply"], text=True, capture_output=True, check=True)
+        def bounds(name):
+            node = ET.parse(self.target).find(f"plan_class[name='{name}']")
+            return node.findtext("min_wu_id"), node.findtext("max_wu_id")
+        run("--plan-class", "nvidia_vulkan_8b", "--general")
+        # Keep comments: Vulkan's marker is one.
+        root = ET.parse(self.target, ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+        node = root.find("plan_class[name='nvidia_cuda_8b']")
+        node.find("min_wu_id").text, node.find("max_wu_id").text = "300", "309"
+        root.write(self.target)
+        # A restart keeps the ten-workunit window of the first volunteer units.
+        POLICY.refresh(self.source, self.target)
+        self.assertEqual(bounds("nvidia_cuda_8b"), ("300", "309"))
+        opened = json.loads(run("--plan-class", "nvidia_cuda_8b", "--general").stdout)
+        self.assertEqual(sorted(opened["general_admission"]), ["nvidia_cuda_8b", "nvidia_vulkan_8b"])
+        self.assertEqual(bounds("nvidia_vulkan_8b"), (None, None))
+        POLICY.refresh(self.source, self.target)
+        self.assertEqual(bounds("nvidia_cuda_8b"), (None, None))
+        self.assertIn(POLICY.NVIDIA_CUDA_GENERAL_MARKER, self.target.read_text())
+        # The shared stop closes Vulkan and leaves CUDA; CUDA's own stop leaves Vulkan.
+        run("--stop")
+        self.assertEqual(bounds("nvidia_vulkan_8b"), ("2", "1"))
+        self.assertEqual(bounds("nvidia_cuda_8b"), (None, None))
+        run("--plan-class", "nvidia_vulkan_8b", "--general")
+        run("--plan-class", "nvidia_cuda_8b", "--stop")
+        POLICY.refresh(self.source, self.target)
+        self.assertEqual(bounds("nvidia_cuda_8b"), ("2", "1"))
+        self.assertEqual(bounds("nvidia_vulkan_8b"), (None, None))
+        self.assertNotIn(POLICY.NVIDIA_CUDA_GENERAL_MARKER, self.target.read_text())
+
+    def test_every_general_marker_matches_between_the_tool_and_the_refresh(self):
+        helper = (ROOT / "boinc/scripts/native-qwen-cohort.php").read_text()
+        for name, marker in POLICY.GENERAL_MARKERS.items():
+            self.assertIn(f'= "{marker}";', helper)
+            self.assertIn(name, POLICY.COHORT_CLASSES)
+            self.assertIn(name, POLICY.GENERAL_LABELS)
+
     def test_six_gb_general_marker_malformed_states_fail_closed(self):
         for count, bounds in ((1, ("2", "1")), (2, None), (1, ("300", None))):
             with self.subTest(markers=count, bounds=bounds):
@@ -1092,11 +1136,21 @@ foreach ($opened->plan_class as $node) {
     $name = (string)$node->name;
     if ($name === "intel_vulkan_8b") {
         assert((string)$node->min_wu_id === "102" && (string)$node->max_wu_id === "102");
-    } elseif (in_array($name, ["nvidia_cuda_2b", "nvidia_cuda_8b"], true)) {
+    } elseif ($name === "nvidia_cuda_8b") {
+        assert((string)$node->min_wu_id === "101" && (string)$node->max_wu_id === "101");
+    } elseif ($name === "nvidia_cuda_2b") {
         assert((int)$node->min_wu_id > (int)$node->max_wu_id);
     }
 }
 native_qwen_cohort_write($project, "nvidia_cuda_2b", 0, true);
+// CUDA 8B's window is its own (#2314): the shared stop leaves it, its own stop closes it alone.
+$after = simplexml_load_file("$project/plan_class_spec.xml");
+assert((int)$after->xpath("plan_class[name='nvidia_cuda_8b']")[0]->min_wu_id === 101);
+$range = native_qwen_cohort_write($project, "nvidia_cuda_8b", 110, true, 119);
+assert($range["other_managed_class_closed"]);
+$after = simplexml_load_file("$project/plan_class_spec.xml");
+assert((int)$after->xpath("plan_class[name='nvidia_cuda_8b']")[0]->max_wu_id === 119);
+native_qwen_cohort_write($project, "nvidia_cuda_8b", 0, true);
 $closed = simplexml_load_file("$project/plan_class_spec.xml");
 foreach ($closed->plan_class as $node) {
     if (in_array((string)$node->name, ["nvidia_cuda_2b","nvidia_cuda_8b","intel_vulkan_8b"], true)) {
@@ -1151,7 +1205,7 @@ foreach ($after->plan_class as $node) {
         assert($node->asXML() === $beforeAmd->xpath("plan_class[name='$name']")[0]->asXML());
     }
 }
-foreach ([["shared_8b",200,210],["shared_8b",200,199],["nvidia_cuda_8b",200,201],
+foreach ([["shared_8b",200,210],["shared_8b",200,199],["nvidia_cuda_8b",200,210],
           ["amd_vulkan_8b",300,301],["amd_vulkan_8b",1,1]] as $bad) {
     $refused = false;
     try { native_qwen_cohort_xml($xml, ...$bad); }
@@ -1187,6 +1241,14 @@ native_qwen_cohort_validate($wu, $results, "intel_vulkan_8b");
 native_qwen_cohort_validate($wu, $results, "nvidia_vulkan_8b");
 $wu->transitioner_flags = 2; $wu->transition_time = 2147483647; $wu->need_validate = 0;
 native_qwen_cohort_validate($wu, [], "amd_vulkan_8b");
+// CUDA 8B also takes that targeted staging; no other class does.
+native_qwen_cohort_validate($wu, [], "nvidia_cuda_8b");
+foreach (["intel_vulkan_8b", "nvidia_vulkan_8b"] as $class) {
+    $refused = false;
+    try { native_qwen_cohort_validate($wu, [], $class); }
+    catch (RuntimeException $e) { $refused = true; }
+    assert($refused);
+}
 $refused = false;
 try { native_qwen_cohort_validate($wu, $results, "amd_vulkan_8b"); }
 catch (RuntimeException $e) { $refused = true; }
@@ -1194,10 +1256,13 @@ assert($refused);
 foreach (["batch"=>2,"rsc_disk_bound"=>12884901888,"min_quorum"=>1,
     "target_nresults"=>3,"canonical_resultid"=>10,"error_mask"=>1,
     "transitioner_flags"=>0,"transition_time"=>1,"need_validate"=>1] as $key=>$value) {
-    $bad = clone $wu; $bad->$key = $value; $refused = false;
-    try { native_qwen_cohort_validate($bad, [], "amd_vulkan_8b"); }
-    catch (RuntimeException $e) { $refused = true; }
-    assert($refused);
+    $bad = clone $wu; $bad->$key = $value;
+    foreach (["amd_vulkan_8b", "nvidia_cuda_8b"] as $class) {
+        $refused = false;
+        try { native_qwen_cohort_validate($bad, [], $class); }
+        catch (RuntimeException $e) { $refused = true; }
+        assert($refused);
+    }
 }
 foreach ($results as $row) $row->sent_time = 1;
 $refused = false;
