@@ -39,6 +39,7 @@ class Runner:
     def __init__(self, reports, hold_rc=0, stranded=None, release_rc=0):
         self.reports, self.hold_rc, self.release_rc, self.calls = list(reports), hold_rc, release_rc, []
         self.stranded = stranded or {}
+        self.trials = {}
 
     def __call__(self, cmd, **_):
         self.calls.append(cmd)
@@ -50,7 +51,8 @@ class Runner:
                 cmd, 1 if refused else 0, json.dumps({"stranded_workunits": self.stranded}) + "\n",
                 "Refusing: unfinished workunits pinned" if refused else "")
         rc = self.release_rc if "release" in cmd else self.hold_rc
-        return subprocess.CompletedProcess(cmd, rc, "", "Refusing: example" if rc else "")
+        record = json.dumps({"stranded_trial_workunits": self.trials}) + "\n"
+        return subprocess.CompletedProcess(cmd, rc, record, "Refusing: example" if rc else "")
 
     def actions(self):
         """The applied actions, in order (previews left out)."""
@@ -213,6 +215,29 @@ class WindowTests(unittest.TestCase):
         self.assertIn("--action hold --apply", text)
         # The failure hold and the cleanup hold each warn.
         self.assertEqual(text.count("HOLD FAILED"), 2)
+
+    def test_every_hold_names_the_trial_units_it_strands(self):
+        def fails(*_):
+            raise OSError("no such command")
+        for on_sleep, reports in ((None, [outcomes(client_errors=1)]), (fails, [outcomes()])):
+            w, r = self.window(reports, on_sleep=on_sleep)
+            r.trials = {"107": 24}
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                w.run_window()
+            self.assertEqual(r.actions(), ["release", "hold"])
+            self.assertEqual(err.getvalue().count('{"107": 24}'), 1)
+            self.assertIn("Stop a trial", err.getvalue())
+            entries = [json.loads(line) for line in Path(w.journal).read_text().splitlines()]
+            self.assertEqual([e["event"] for e in entries if e.get("stranded_trial_workunits") == {"107": 24}],
+                             ["cleanup_hold" if on_sleep else "hold"])
+
+    def test_a_hold_that_strands_no_trial_says_nothing_of_them(self):
+        w, _ = self.window([outcomes(client_errors=1)])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            w.run_window()
+        self.assertEqual(err.getvalue(), "")
 
     def test_qualification_does_not_hold(self):
         w, r = self.window([outcomes(valid=2)])

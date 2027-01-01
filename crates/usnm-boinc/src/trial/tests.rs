@@ -1378,6 +1378,25 @@ async fn a_campaign_is_not_collected_over_another_one() {
 /// A campaign that is staged again under its old name can have other pages. The index would lose
 /// what it says of the first ones.
 #[tokio::test]
+async fn a_campaign_staged_again_under_its_name_takes_no_result_of_the_first() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    let first = Campaign::load(&site.path("one")).unwrap();
+    site.return_page(&first, 1, "eng");
+    std::fs::rename(site.path("one"), site.path("first")).unwrap();
+    stage::run(&site.stage("one")).unwrap();
+    let again = Campaign::load(&site.path("one")).unwrap();
+    assert_eq!(again.pages[0].scan, first.pages[0].scan);
+    assert_ne!(again.instance, first.instance);
+    assert_ne!(again.pages[0].workunit, first.pages[0].workunit);
+    let (_, lines) = site.collect("one");
+    assert_eq!(lines[0]["status"], "not_submitted", "{lines:?}");
+    std::fs::rename(site.path("out"), site.path("out-again")).unwrap();
+    let (_, lines) = site.collect("first");
+    assert_eq!(lines[0]["status"], "collected", "{lines:?}");
+}
+
+#[tokio::test]
 async fn a_campaign_staged_again_with_other_pages_is_not_collected_over_the_first() {
     let site = Site::new(2);
     stage::run(&site.stage("one")).unwrap();

@@ -1220,12 +1220,13 @@ set_fail_for_good() {
   rm -f "$mycnf"
   [ "$rows" = 1 ] || fail "workunit $wu was created but does not have max_error_results 0 (found $rows rows)"
 }
-# Fails unless usnm_ocr version $1 is live on every platform that has a live container version. A
+# Fails unless usnm_ocr version $1 is live: with $2 "every", on every platform that has a live
+# container version; with "any", on one of them at least, since else no computer could run the units. A
 # computer whose platform lacks the version a trial is pinned to can get no usnm_ocr work at all
 # while such units wait (docs/boinc/apps/trial-models.md#platforms). "Live" is what the feeder
 # loads, as for the native versions in submit_ocr_job.
 trial_platforms() {
-  local num=$1 rows missing
+  local num=$1 need=$2 rows missing
   [[ $num =~ ^[1-9][0-9]{0,8}$ ]] || fail "not a version number: $num"
   write_mycnf
   rows=$(mysql --defaults-extra-file="$mycnf" --ssl --ssl-verify-server-cert \
@@ -1234,6 +1235,7 @@ trial_platforms() {
     fail "could not read the usnm_ocr versions"
   rm -f "$mycnf"
   grep -q '^1[[:space:]]' <<<"$rows" || fail "usnm_ocr version $num is live on no platform"
+  [ "$need" = every ] || return 0
   missing=$(sed -n 's/^0[[:space:]]*//p' <<<"$rows" | paste -sd, -)
   [ -z "$missing" ] ||
     fail "usnm_ocr version $num is not live on $missing, whose computers could get no usnm_ocr work while these units wait: release it there, or send to one computer with TRIAL_TARGET_HOST"
@@ -1264,10 +1266,14 @@ case "$step" in
       target_args=(--target-host "$TRIAL_TARGET_HOST")
     fi
     case "${TRIAL_ALLOW_MISSING_PLATFORMS:-0}" in
-      0) [ -n "${TRIAL_TARGET_HOST:-}" ] || trial_platforms "$TRIAL_APP_VERSION_NUM" ;;
-      1) [ -z "${TRIAL_TARGET_HOST:-}" ] || fail "TRIAL_ALLOW_MISSING_PLATFORMS takes no TRIAL_TARGET_HOST" ;;
+      0) need=every ;;
+      1) need=any
+         [ -z "${TRIAL_TARGET_HOST:-}" ] || fail "TRIAL_ALLOW_MISSING_PLATFORMS takes no TRIAL_TARGET_HOST" ;;
       *) fail "TRIAL_ALLOW_MISSING_PLATFORMS must be 0 or 1" ;;
     esac
+    # Units for one computer are offered to no other, so the other platforms don't matter.
+    [ -z "${TRIAL_TARGET_HOST:-}" ] || need=any
+    trial_platforms "$TRIAL_APP_VERSION_NUM" "$need"
     stamp="$(mktemp)"
     rc=0
     usnm-boinc trial submit --root "$TRIAL" --project "$PROJ" \

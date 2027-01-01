@@ -163,9 +163,13 @@ doesn't name its own base: with only the amd64 one, every unit that goes to an a
 A campaign has 1 to 8 models of at most 64 MiB each. A model's name is 1 to 32 of `a-z`, `0-9` and
 `_`, and can't be `eng`.
 
-`campaign.json` then holds what is needed to make the same units again: the engine, the control and
-its checksum, the checksum of the `models.lock` it came from, each model's checksum, each page's
-scan, checksum and unit name, and the settings of every submit. The models are copied to `models/`.
+`campaign.json` then holds what is needed to make the same units again: a checksum made for this
+staging alone (`instance`), the engine, the control and its checksum, the checksum of the
+`models.lock` it came from, each model's checksum, each page's scan, checksum and unit name, and the
+settings of every submit. The models are copied to `models/`.
+
+`instance` is part of every unit's name. A campaign staged again under the same name makes other units
+and never takes the first one's results.
 
 A page whose scan is missing, empty, too large, cut short, or neither a JP2 nor a JPEG isn't staged.
 (A JPEG is cut short when it has no end-of-image marker at its end.) It is listed in `campaign.json`

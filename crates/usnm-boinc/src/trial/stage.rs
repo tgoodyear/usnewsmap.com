@@ -145,11 +145,18 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
             bytes: bytes.len() as u64,
         });
     }
+    let staged_at = chrono::Utc::now().to_rfc3339();
     let mut campaign = Campaign {
         v: VERSION,
         campaign: opts.campaign.clone(),
+        instance: sha256(&serde_json::to_vec(&(
+            &opts.campaign,
+            &staged_at,
+            std::process::id(),
+            &list,
+        ))?),
         r#use: "study".into(),
-        staged_at: chrono::Utc::now().to_rfc3339(),
+        staged_at,
         engine: Engine {
             image: opts.engine_image.clone(),
             bases: opts.engine_bases.clone(),

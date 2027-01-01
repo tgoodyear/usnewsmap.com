@@ -15,6 +15,9 @@ const MAX_MANIFEST: usize = 64 << 20;
 pub struct Campaign {
     pub v: u32,
     pub campaign: String,
+    /// Made once, when the campaign is staged, and part of every job: a campaign staged again under
+    /// the same name has other workunit names, and can't take this one's results.
+    pub instance: String,
     /// Always `study`: nothing here may reach production.
     pub r#use: String,
     pub staged_at: String,
@@ -103,6 +106,7 @@ impl Campaign {
             v: VERSION,
             kind: KIND.into(),
             campaign: self.campaign.clone(),
+            instance: self.instance.clone(),
             doc_id: doc_id.to_owned(),
             scan: scan.clone(),
             engine: self.engine.clone(),

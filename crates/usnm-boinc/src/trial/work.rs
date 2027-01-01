@@ -339,7 +339,15 @@ async fn read_page(
         }));
     }
     let output = |file: &str, max| {
-        read(&scratch.path().join(file), max).map_err(|e| BadOutput(format!("{file}: {e:#}")))
+        read(&scratch.path().join(file), max).map_err(|e| {
+            // A file that is there and can't be read is this computer's fault, not the model's.
+            match e.downcast_ref::<std::io::Error>() {
+                Some(io) if io.kind() != std::io::ErrorKind::NotFound => {
+                    e.context(format!("reading the engine's {file}"))
+                }
+                _ => BadOutput(format!("{file}: {e:#}")).into(),
+            }
+        })
     };
     let text = output("page.txt", MAX_TEXT)?;
     if std::str::from_utf8(&text).is_err() {
@@ -502,6 +510,7 @@ mod tests {
                 v: VERSION,
                 kind: KIND.into(),
                 campaign: "test".into(),
+                instance: "0".repeat(64),
                 doc_id: "sn00000001_1900-01-01_ed-1_seq-1".into(),
                 scan: Scan {
                     sha256: sha256(scan),
@@ -730,6 +739,17 @@ mod tests {
             assert!(matches!(result.readings[2].outcome, Outcome::Ok { .. }));
             assert_eq!(slot.log().len(), 3, "{first}");
         }
+    }
+
+    /// A file in the place of the output's directory makes reading fail as a failing disk would,
+    /// also for root.
+    #[tokio::test]
+    async fn an_output_that_the_computer_can_not_read_fails_the_unit() {
+        let slot = Slot::new(":", "d=$PWD; rm -r \"$d\"; : > \"$d\"; exit 0", ":");
+        let error = format!("{:#}", slot.run().await.unwrap_err());
+        assert!(error.contains("reading the engine's page.txt"), "{error}");
+        assert!(!slot.has_result());
+        assert!(!slot.has_tessdata());
     }
 
     #[tokio::test]

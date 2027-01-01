@@ -339,6 +339,11 @@ fn trial_steps_run_only_the_trial_commands() {
     let target = ("TRIAL_TARGET_HOST", "7");
     run("trial-submit", &[campaign, version, partly, target]).unwrap();
     run("trial-submit", &[campaign, version, partly, anyway]).unwrap();
+    // But never a version that no computer can get.
+    let nowhere = (
+        "LIVE",
+        "0\\tarm64-apple-darwin\\n0\\tx86_64-pc-linux-gnu\\n",
+    );
     assert_eq!(
         run("trial-collect", &[campaign]).unwrap(),
         "trial collect --root /share/trial/one --project /nonexistent/proj \
@@ -369,14 +374,17 @@ fn trial_steps_run_only_the_trial_commands() {
         ),
         (
             "trial-submit",
-            vec![
-                campaign,
-                version,
-                (
-                    "LIVE",
-                    "0\\tarm64-apple-darwin\\n0\\tx86_64-pc-linux-gnu\\n",
-                ),
-            ],
+            vec![campaign, version, nowhere],
+            "live on no platform",
+        ),
+        (
+            "trial-submit",
+            vec![campaign, version, nowhere, anyway],
+            "live on no platform",
+        ),
+        (
+            "trial-submit",
+            vec![campaign, version, nowhere, target],
             "live on no platform",
         ),
         (

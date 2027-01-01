@@ -349,7 +349,8 @@ mod tests {
             std::fs::write(slot.path().join(other), "{}").unwrap();
         }
         let job = serde_json::json!({
-            "v": 2, "kind": "trial", "campaign": "test", "doc_id": "a",
+            "v": 2, "kind": "trial", "campaign": "test", "instance": "",
+            "doc_id": "a",
             "scan": {"sha256": "", "bytes": 1},
             "engine": {"image": "", "bases": [], "version": "", "psm": 3, "dpi": 300,
                        "timeout_secs": 1},

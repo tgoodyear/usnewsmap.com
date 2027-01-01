@@ -92,6 +92,9 @@ pub struct Job {
     /// Always [`KIND`].
     pub kind: String,
     pub campaign: String,
+    /// The sum that tells this staging of the campaign from another under the same name, so that
+    /// their units never share a workunit name.
+    pub instance: String,
     pub doc_id: String,
     pub scan: Scan,
     pub engine: Engine,
@@ -147,6 +150,7 @@ impl Job {
         ensure!(self.v == VERSION, "unsupported trial job version");
         ensure!(self.kind == KIND, "not a trial job");
         check_campaign(&self.campaign)?;
+        ensure!(is_sha256(&self.instance), "invalid campaign instance");
         crate::quality::check_doc_id(&self.doc_id)?;
         ensure!(is_sha256(&self.scan.sha256), "invalid scan checksum");
         ensure!(
@@ -392,6 +396,7 @@ mod tests {
             v: VERSION,
             kind: KIND.into(),
             campaign: "test-1".into(),
+            instance: "0".repeat(64),
             doc_id: "sn00000001_1900-01-01_ed-1_seq-1".into(),
             scan: Scan {
                 sha256: "a".repeat(64),
@@ -443,7 +448,7 @@ mod tests {
     #[test]
     fn the_identity_changes_with_what_is_read_and_how() {
         let id = job().identity().unwrap();
-        let changes: [fn(&mut Job); 8] = [
+        let changes: [fn(&mut Job); 9] = [
             |j| j.models[1].sha256 = "0".repeat(64),
             |j| j.models[1].name = "other".into(),
             |j| j.models.swap(0, 1),
@@ -452,6 +457,7 @@ mod tests {
             |j| j.engine.bases[1] = format!("sha256:{}", "0".repeat(64)),
             |j| j.control.sha256 = "0".repeat(64),
             |j| j.campaign = "test-2".into(),
+            |j| j.instance = "1".repeat(64),
         ];
         for (i, change) in changes.iter().enumerate() {
             let mut j = job();
@@ -463,12 +469,13 @@ mod tests {
 
     #[test]
     fn a_job_outside_the_rules_is_refused() {
-        let bad: [fn(&mut Job); 23] = [
+        let bad: [fn(&mut Job); 24] = [
             |j| j.v = 2,
             |j| j.kind = "page".into(),
             |j| j.campaign = "-a".into(),
             |j| j.campaign = "a".repeat(42),
             |j| j.campaign = "../a".into(),
+            |j| j.instance.clear(),
             |j| j.doc_id = "../a".into(),
             |j| j.scan.bytes = 0,
             |j| j.scan.sha256 = "A".repeat(64),
