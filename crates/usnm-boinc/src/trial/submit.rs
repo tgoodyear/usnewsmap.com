@@ -13,7 +13,7 @@ use super::limits::{FreeBytes, Limits};
 use super::JOB_FILE;
 use crate::gold::{prepare, submit as gold};
 use crate::{atomic, atomic_download, read};
-use anyhow::{ensure, Context};
+use anyhow::{bail, ensure, Context};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -169,6 +169,63 @@ fn create_work_args(job: &Job, opts: &Options) -> anyhow::Result<Vec<String>> {
     Ok(args)
 }
 
+/// The installed Docker builds of `version` must run the campaign's worker image. The worker can't
+/// tell which image it runs in, so the readings would name the wrong one.
+fn check_image(project: &Path, version: u32, image: &str) -> anyhow::Result<()> {
+    let apps = project.join("apps").join(APP);
+    let mut builds = 0;
+    for folder in entries(&apps)? {
+        let name = folder.file_name().unwrap_or_default().to_string_lossy();
+        let number = name.split_once('.').and_then(|(major, minor)| {
+            let minor = minor.parse::<u32>().ok().filter(|m| *m < 100)?;
+            Some(major.parse::<u32>().ok()?.checked_mul(100)? + minor)
+        });
+        if number != Some(version) {
+            continue;
+        }
+        for platform in entries(&folder)? {
+            if !platform.to_string_lossy().ends_with("__docker") {
+                continue;
+            }
+            let dockerfiles: Vec<PathBuf> = entries(&platform)?
+                .into_iter()
+                .filter(|f| {
+                    let name = f.file_name().unwrap_or_default().to_string_lossy();
+                    name.starts_with("Dockerfile_") && !name.ends_with(".sig")
+                })
+                .collect();
+            let [dockerfile] = dockerfiles.as_slice() else {
+                bail!("{} must hold one Dockerfile", platform.display());
+            };
+            let text = String::from_utf8(read(dockerfile, 64 * 1024)?)?;
+            let bases: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("FROM "))
+                .collect();
+            ensure!(
+                matches!(bases.as_slice(), [base] if base.trim().ends_with(&format!("@{image}"))),
+                "{} doesn't run the campaign's worker image, {image}: --app-version-num must be the \
+                 version that --engine-image named when the campaign was staged",
+                dockerfile.display()
+            );
+            builds += 1;
+        }
+    }
+    ensure!(
+        builds > 0,
+        "{} holds no Docker build of --app-version-num {version}",
+        apps.display()
+    );
+    Ok(())
+}
+
+fn entries(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    std::fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .map(|entry| Ok(entry?.path()))
+        .collect()
+}
+
 /// What BOINC needs to know of `source`, when it is still the file the campaign records.
 fn staged(source: &Path, sha256: &str, bytes: u64) -> anyhow::Result<prepare::Staged> {
     let (size, md5, sum) =
@@ -289,6 +346,7 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
         );
     }
     let mut campaign = Campaign::load(&opts.root)?;
+    check_image(&project, opts.app_version_num, &campaign.engine.image)?;
     let mut summary = Summary::default();
     let mut sent = HashSet::new();
     let mut due: Vec<&Page> = vec![];
@@ -325,7 +383,9 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
         files.insert(job_physical(&p.job)?, p.bytes.len() as u64);
     }
     let units: Vec<String> = planned.iter().map(|p| p.page.workunit.clone()).collect();
-    let new = opts.limits.allow(&project, &sent, &units, files, free)?;
+    // What is still to be written. A file leaves it once it is there, so two pages with the same scan
+    // are charged for one copy.
+    let mut new = opts.limits.allow(&project, &sent, &units, files, free)?;
 
     let count = campaign.models.len();
     let (input, output) = template_names(count);
@@ -334,6 +394,7 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
     atomic_download(&project.join(output), result_template(count).as_bytes())?;
     for (name, source, model) in &models {
         publish(&project, name, source, model).await?;
+        new.remove(name);
     }
     let download = project.join("download");
     for Planned {
@@ -352,7 +413,9 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
             .sum();
         opts.limits.allow_copy(&download, copy, free)?;
         publish(&project, &scan_name, source, scan).await?;
+        new.remove(&scan_name);
         crate::assess::submit::stage_file(&project, &job_name, bytes).await?;
+        new.remove(&job_name);
         let args = create_work_args(job, opts)?;
         if summary.submitted == 0 {
             campaign.submits.push(Submit {

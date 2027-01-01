@@ -64,7 +64,21 @@ impl Site {
         };
         tool("dir_hier_path", "echo \"download/$1\"");
         tool("create_work", "[ ! -e fail ] && echo \"$*\" >> created");
+        site.install("1.16", "x86_64-pc-linux-gnu", &"a".repeat(64));
         site
+    }
+
+    /// Installs a Docker build of `usnm_ocr` that runs the worker image `digest`, signed as
+    /// `update_versions` wants it.
+    fn install(&self, version: &str, platform: &str, digest: &str) {
+        let dir = self.path(&format!(
+            "project/apps/usnm_ocr/{version}/{platform}__docker"
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("Dockerfile_usnm_ocr_{version}_{platform}_docker");
+        let text = format!("FROM registry.example/worker@sha256:{digest}\n");
+        std::fs::write(dir.join(&name), text).unwrap();
+        std::fs::write(dir.join(format!("{name}.sig")), "signature").unwrap();
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -343,6 +357,41 @@ fn a_scan_that_is_not_a_whole_jp2_or_jpeg_is_refused() {
     );
 }
 
+/// A store may hold links into an older one. Only a directory that the command names is read.
+#[tokio::test]
+async fn a_link_is_followed_only_into_a_directory_that_was_named() {
+    use std::os::unix::fs::symlink;
+    let site = Site::new(2);
+    // A link to a file, and a directory link on the way to one.
+    std::fs::create_dir_all(site.path("older/b")).unwrap();
+    std::fs::rename(site.path("scans/a/1.jpg"), site.path("older/b/1.jpg")).unwrap();
+    std::fs::rename(site.path("scans/a/2.jpg"), site.path("older/b/2.jpg")).unwrap();
+    symlink(site.path("older/b/1.jpg"), site.path("scans/a/1.jpg")).unwrap();
+    symlink(site.path("older/b"), site.path("scans/b")).unwrap();
+    let page = |n: usize, scan: &str| {
+        let row = serde_json::json!({"doc_id": doc(n), "scan": scan});
+        std::fs::write(site.path("pages.jsonl"), format!("{row}\n")).unwrap();
+    };
+    let mut both = site.stage("none");
+    both.scans.push(site.path("older"));
+    for (n, scan) in [(1, "a/1.jpg"), (2, "b/2.jpg")] {
+        page(n, scan);
+        let error = format!("{:#}", stage::run(&site.stage("none")).unwrap_err());
+        let says = format!("no directory of --scans holds {scan}");
+        assert!(error.contains(&says), "{error}");
+
+        let name = format!("linked-{n}");
+        both.root = site.path(&name);
+        both.campaign.clone_from(&name);
+        stage::run(&both).unwrap();
+        let mut opts = site.submit(&name);
+        let s = send(&opts).await.unwrap();
+        assert_eq!((s.submitted, s.skipped.len()), (0, 1), "{scan}");
+        opts.scans.push(site.path("older"));
+        assert_eq!(send(&opts).await.unwrap().submitted, 1, "{scan}");
+    }
+}
+
 #[tokio::test]
 async fn units_are_pinned_and_none_is_submitted_twice() {
     let site = Site::new(3);
@@ -487,6 +536,31 @@ async fn a_submit_that_must_not_start_leaves_nothing() {
     assert!(c.submits.is_empty());
 }
 
+/// The version number only names a build. The image in it decides what reads the pages.
+#[tokio::test]
+async fn a_version_that_runs_another_image_sends_nothing() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    // One of two platforms of a version, every platform of one, and a version that isn't there.
+    site.install("1.17", "x86_64-pc-linux-gnu", &"a".repeat(64));
+    site.install("1.17", "aarch64-apple-darwin", &"d".repeat(64));
+    site.install("1.18", "x86_64-pc-linux-gnu", &"d".repeat(64));
+    for (version, says) in [
+        (117, "doesn't run the campaign's worker image"),
+        (118, "doesn't run the campaign's worker image"),
+        (119, "holds no Docker build of --app-version-num 119"),
+    ] {
+        let mut opts = site.submit("one");
+        opts.app_version_num = version;
+        let error = format!("{:#}", send(&opts).await.unwrap_err());
+        assert!(error.contains(says), "{version}: {error}");
+        assert!(site.downloads().is_empty() && site.created().is_empty());
+    }
+    // A build that isn't Docker's, such as the native one of the same version, has no image.
+    std::fs::create_dir_all(site.path("project/apps/usnm_ocr/1.16/x86_64-pc-linux-gnu")).unwrap();
+    assert_eq!(send(&site.submit("one")).await.unwrap().submitted, 1);
+}
+
 /// The step says what the trial files would take with this submit, and stops over 20 GB.
 #[tokio::test]
 async fn a_submit_that_would_put_too_much_in_the_download_tree_copies_nothing() {
@@ -572,6 +646,30 @@ async fn a_disk_that_fills_up_meanwhile_stops_the_pages_that_are_left() {
     assert_eq!(site.created().len(), 1);
     let s = send(&site.submit("one")).await.unwrap();
     assert_eq!((s.submitted, s.already, s.uncertain), (2, 1, 0));
+}
+
+/// The disk's free space falls as the step copies. A scan or a model that two pages share is copied
+/// once, and counts once.
+#[tokio::test]
+async fn pages_that_share_a_scan_fit_the_room_that_was_approved_for_them() {
+    let site = Site::new(2);
+    std::fs::copy(site.path("scans/a/1.jpg"), site.path("scans/a/2.jpg")).unwrap();
+    stage::run(&site.stage("one")).unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    assert_eq!(c.pages[0].scan, c.pages[1].scan);
+    let second = site.path("one/units").join(doc(2)).join(JOB_FILE);
+    let needed = site.new_bytes("one", 1) + std::fs::metadata(second).unwrap().len();
+    let copied = || -> u64 {
+        let files = std::fs::read_dir(site.path("project/download")).unwrap();
+        files.map(|e| e.unwrap().metadata().unwrap().len()).sum()
+    };
+    let opts = site.submit("one");
+    let short = |_: &Path| Ok(MIN_FREE_BYTES + needed - 1 - copied());
+    assert!(submit::run(&opts, &short).await.is_err());
+    assert!(site.downloads().is_empty());
+    let exact = |_: &Path| Ok(MIN_FREE_BYTES + needed - copied());
+    assert_eq!(submit::run(&opts, &exact).await.unwrap().submitted, 2);
+    assert_eq!(copied(), needed);
 }
 
 #[tokio::test]
@@ -850,6 +948,49 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
         .collect();
     pages.sort();
     assert_eq!(pages, ["index.jsonl".to_owned(), doc(1), doc(2)]);
+}
+
+/// A model whose reading failed has no files, also where an earlier collect left some.
+#[tokio::test]
+async fn a_failed_reading_leaves_no_files_of_an_earlier_collect() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    send(&site.submit("one")).await.unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    site.return_page(&c, 1, "eng");
+    let dir = site.path("out").join(doc(1));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["second.txt", "second.xml"] {
+        std::fs::write(dir.join(name), "old").unwrap();
+    }
+    site.collect("one");
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("second"))
+        .collect();
+    names.sort();
+    assert!(names.is_empty(), "{names:?}");
+    assert!(dir.join("first.txt").exists());
+}
+
+/// The assimilator that stops between moving the files and marking the unit finds none the second
+/// time, and says so beside the result it has already moved.
+#[tokio::test]
+async fn a_whole_result_counts_beside_the_mark_of_an_interrupted_assimilator() {
+    let site = Site::new(2);
+    stage::run(&site.stage("one")).unwrap();
+    send(&site.submit("one")).await.unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    site.return_page(&c, 1, "eng");
+    for page in &c.pages {
+        let mark = format!("project/results/7301/{}_no_output_files", page.workunit);
+        std::fs::write(site.path(&mark), "").unwrap();
+    }
+    let (summary, rows) = site.collect("one");
+    assert_eq!((summary.collected, summary.failed), (1, 1));
+    assert_eq!(rows[0]["status"], "collected");
+    assert_eq!(rows[1]["status"], "failed");
 }
 
 /// The files of a finished campaign are removed from the server in the end, and its index is then

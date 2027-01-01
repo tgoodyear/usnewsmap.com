@@ -126,7 +126,9 @@ The page list has one JSON object per line:
   Collection then says whether the control is the same text. It can be left out.
 
 `trial stage` runs by hand, where the scans can be read. It writes nothing to the scans. `--scans`
-takes one directory or several, separated by colons, and the first that holds a scan is used.
+takes one directory or several, separated by colons, and the first that holds a scan is used. A scan
+may be a link into another of these directories. A link that leads anywhere else is not followed, and
+the page isn't staged.
 
 ```sh
 usnm-boinc trial stage --root CAMPAIGN_DIR --scans SCANS_DIR --pages pages.jsonl \
@@ -135,7 +137,8 @@ usnm-boinc trial stage --root CAMPAIGN_DIR --scans SCANS_DIR --pages pages.jsonl
   --engine-base sha256:AMD64_DIGEST --engine-base sha256:ARM64_DIGEST --max-pages 100
 ```
 
-`--engine-image` is the digest of the worker image in the app version. `--engine-base` is the
+`--engine-image` is the digest of the worker image in the app version that will read the pages. A
+submit with a version that runs another image sends nothing. `--engine-base` is the
 Tesseract image it was built on, exactly as the worker image records it in `USNM_TESSERACT_IMAGE`.
 That is a different image for amd64 and arm64, so give the option once for each. Read both from the
 configs of the published worker image, or from `boinc/project/gold-engine-platforms.json` when it
@@ -171,7 +174,8 @@ After that, send chunks of about 500. Before each chunk, check that production's
 count haven't fallen. Production's refill doesn't count trial units, but the computers that read
 them do less production work meanwhile.
 
-`TRIAL_PRIORITY` can't be above 0, the priority of the bulk work.
+`TRIAL_PRIORITY` can't be above 0, the priority of the bulk work, and is 0 when it isn't given. Use -1
+or lower for a large trial, so that the bulk work goes first.
 
 #### Limits
 
@@ -190,7 +194,7 @@ The step also checks the free space again before each page, because other work u
 The counts come from files, not from BOINC's database:
 
 - A trial file is any file in the download tree whose name starts with `usnm_trial_`. A scan or a
-  model that is there already isn't counted twice.
+  model that is there already, or that two pages share, is counted once.
 - A unit is unfinished when its job file, `usnm_trial_<sha256>_json`, is in the download tree, or
   this campaign has a marker for it, and `results/7301` has no file of it. The assimilator writes
   one for each unit that ends, also for one that failed or was cancelled.
@@ -244,6 +248,12 @@ more results arrive.
 | `uncertain`     | left at `submitting`                                                        |
 | `not_submitted` | staged only                                                                 |
 | `not_staged`    | the page couldn't be sent                                                   |
+
+A page whose result is whole is `collected` even when the assimilator also marked the unit as one
+without output files. It leaves that mark when it was stopped after it had moved the files and had to
+do the unit again.
+
+When a reading failed, its `.txt` and `.xml` from an earlier collection are removed.
 
 A `refused` or `failed` page isn't sent again in its campaign. To try it again, stage it in a new
 campaign.

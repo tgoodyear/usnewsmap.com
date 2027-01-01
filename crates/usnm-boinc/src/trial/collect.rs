@@ -137,6 +137,17 @@ fn write(out: &Path, page: &Page, got: &Got) -> anyhow::Result<Value> {
                     .as_ref()
                     .map(|p| *p == text.sha256);
             }
+        } else {
+            // An earlier result of this page may have had it.
+            for ext in ["txt", "xml"] {
+                let old = dir.join(format!("{}.{ext}", r.name));
+                match std::fs::remove_file(&old) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(e).with_context(|| format!("removing {}", old.display()));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     Ok(json!({
@@ -164,19 +175,21 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         let unit = unit_dir(&opts.root, &page.doc_id);
         let wu = &page.workunit;
         let file = |name: &str| spool.join(format!("{wu}__file_{name}"));
-        let gave_up = ["error", "no_output_files"]
-            .into_iter()
-            .find(|e| spool.join(format!("{wu}_{e}")).exists());
-        let (status, detail) = if let Some(why) = gave_up {
-            ("failed", json!({ "reason": why }))
-        } else if [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE]
+        let marked = |what: &str| spool.join(format!("{wu}_{what}")).exists();
+        let whole = [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE]
             .iter()
-            .all(|n| file(n).exists())
-        {
+            .all(|n| file(n).exists());
+        let (status, detail) = if marked("error") {
+            ("failed", json!({ "reason": "error" }))
+        // The assimilator moves the files before it marks the unit in the database. One that stops in
+        // between does the unit again and leaves `no_output_files` beside a whole result.
+        } else if whole {
             match load(&campaign.job(&page.doc_id, &page.scan)?, file) {
                 Ok(got) => ("collected", write(&opts.out, page, &got)?),
                 Err(e) => ("refused", json!({ "reason": format!("{e:#}") })),
             }
+        } else if marked("no_output_files") {
+            ("failed", json!({ "reason": "no_output_files" }))
         } else if let Some(row) = finished.remove(wu) {
             summary.count(&row);
             index.push_str(&format!("{row}\n"));

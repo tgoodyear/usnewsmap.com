@@ -1,6 +1,6 @@
 //! The worker's side of a trial unit, inside BOINC's job container. No network use.
 use super::JOB_FILE;
-use crate::memgate::{Memory, SETUP};
+use crate::memgate::{Memory, ASSEMBLY, SETUP};
 use crate::{atomic_in_slot, read, worker};
 use anyhow::{ensure, Context};
 use std::{
@@ -66,7 +66,7 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
 
 /// Reads the slot `work` as the image does, with the Tesseract image `base` and the engine `program`
 /// in place of the image's own.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) async fn run_as(work: &Path, base: &str, program: PathBuf) -> anyhow::Result<()> {
     let bench = Bench {
         base: base.to_owned(),
@@ -120,16 +120,19 @@ async fn read_unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> 
         }
         let mut measured = Measured::default();
         let label = format!("trial_{name}");
-        let one = read_page(work, job, bench, name, control, &mut measured);
+        let one = async {
+            let (text, layout) = read_page(work, job, bench, name, control, &mut measured).await?;
+            Ok((
+                Span::push(&mut texts, &text),
+                Span::push(&mut layouts, &layout),
+            ))
+        };
         // Killed for the VM's memory: the client retries the whole unit later.
         let Some(output) = bench.memory.read(&label, one).await? else {
             return Ok(());
         };
         let outcome = match output {
-            Ok((text, layout)) => Outcome::Ok {
-                text: Span::push(&mut texts, &text),
-                layout: Span::push(&mut layouts, &layout),
-            },
+            Ok((text, layout)) => Outcome::Ok { text, layout },
             // Nothing to compare the models with.
             Err(e) if control => return Err(e.context("the control reading failed")),
             Err(e) => failed(e)?,
@@ -146,21 +149,27 @@ async fn read_unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> 
         let done = (i + 1) as f64 / (total + 1) as f64;
         atomic_in_slot(&work.join(FRACTION_FILE), format!("{done:.4}\n").as_bytes())?;
     }
-    let result = TrialResult {
-        v: VERSION,
-        job_sha256: job.identity()?,
-        engine_version,
-        engine_base: bench.base.clone(),
-        readings,
-        completed_at: chrono::Utc::now().to_rfc3339(),
+    let assembled = async {
+        let result = TrialResult {
+            v: VERSION,
+            job_sha256: job.identity()?,
+            engine_version,
+            engine_base: bench.base.clone(),
+            readings,
+            completed_at: chrono::Utc::now().to_rfc3339(),
+        };
+        result.check(job, &texts, &layouts)?;
+        atomic_in_slot(&work.join(TEXTS_FILE), &texts)?;
+        atomic_in_slot(&work.join(LAYOUTS_FILE), &layouts)?;
+        atomic_in_slot(
+            &work.join(RESULT_FILE),
+            &serde_json::to_vec_pretty(&result)?,
+        )
     };
-    result.check(job, &texts, &layouts)?;
-    atomic_in_slot(&work.join(TEXTS_FILE), &texts)?;
-    atomic_in_slot(&work.join(LAYOUTS_FILE), &layouts)?;
-    atomic_in_slot(
-        &work.join(RESULT_FILE),
-        &serde_json::to_vec_pretty(&result)?,
-    )?;
+    let Some(written) = bench.memory.read(ASSEMBLY, assembled).await? else {
+        return Ok(());
+    };
+    written?;
     atomic_in_slot(&work.join(FRACTION_FILE), b"1.0\n")
 }
 
@@ -196,9 +205,16 @@ async fn set_up(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<String>
     if tessdata.exists() {
         std::fs::remove_dir_all(&tessdata)?;
     }
-    std::fs::create_dir_all(tessdata.join("configs"))?;
+    let configs = tessdata.join("configs");
+    for dir in [&tessdata, &configs] {
+        std::fs::create_dir(dir)?;
+        // The client, another user than this container's, must be able to empty the slot, also
+        // after a run that was killed here.
+        #[cfg(unix)]
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o777))?;
+    }
     for (name, text) in worker::CONFIGS {
-        std::fs::write(tessdata.join("configs").join(name), text)?;
+        std::fs::write(configs.join(name), text)?;
     }
     for (n, m) in job.models.iter().enumerate() {
         let model = read(&work.join(Model::input(n)), MAX_MODEL)?;
@@ -618,6 +634,17 @@ mod tests {
         }
         let done = std::fs::read_to_string(slot.work().join(FRACTION_FILE)).unwrap();
         assert_eq!(done, "1.0\n");
+    }
+
+    /// The client isn't this container's user. It has to empty the slot, also after a run that was
+    /// killed with the models still in it.
+    #[tokio::test]
+    async fn any_user_may_remove_the_models_while_a_page_is_read() {
+        let modes = "stat -c %a \"$TESSDATA_PREFIX\" \"$TESSDATA_PREFIX/configs\" > \"$bin/modes\"";
+        let slot = Slot::new(":", modes, ":");
+        slot.run().await.unwrap();
+        let modes = std::fs::read_to_string(slot.bin.path().join("modes")).unwrap();
+        assert_eq!(modes, "777\n777\n");
     }
 
     #[tokio::test]

@@ -109,12 +109,18 @@ pub fn model_path(root: &Path, sha256: &str) -> PathBuf {
     root.join("models").join(format!("{sha256}.traineddata"))
 }
 
-/// The scan at `path` in the first of the scans directories that holds it.
+/// The scan at `path` in the first of the scans directories that holds it, with its links followed.
+/// A link may lead into another of these directories, such as an older store's, never out of them.
 pub fn find_scan(scans: &[PathBuf], path: &Path) -> anyhow::Result<PathBuf> {
-    scans
+    check_relative(path)?;
+    let roots: Vec<PathBuf> = scans
         .iter()
-        .map(|dir| dir.join(path))
-        .find(|file| file.is_file())
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
+    roots
+        .iter()
+        .filter_map(|root| root.join(path).canonicalize().ok())
+        .find(|file| file.is_file() && roots.iter().any(|root| file.starts_with(root)))
         .with_context(|| format!("no directory of --scans holds {}", path.display()))
 }
 
