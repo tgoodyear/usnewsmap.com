@@ -344,8 +344,10 @@ with one nonce, reason, review text, deadline and host list for all of them, and
 step that named all their workunits. Each job is checked and retried on its own, and a refusal stops
 none of the others. The step prints `checked`, `retried` or `refused` with each id (and the child's
 id), then a count line, and fails if any was refused. The proof's age is checked for each job, so if
-the list takes longer than the hour the rest are refused: run `wu-terminal` again under a new nonce
-and repeat the step with the refused ids.
+the list takes longer than the hour the rest are refused. The list holds the hand-off lock until it
+ends or `--wait-mins` stops it, so give a long list more than the 15 minutes above. After a refusal
+or a stopped step, run `wu-terminal` again under a new nonce and repeat the whole list with the same
+settings: a job already retried returns the child it has, and one that was only reserved is finished.
 
 **The parent's journal** is the live hand-off's `dispatch/jobs/<id>/record.json`, or, with
 `RETRY_JOURNAL_DIR` (`--journal-dir`), an archive or evidence copy: a directory holding

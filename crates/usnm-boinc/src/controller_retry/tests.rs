@@ -1905,6 +1905,37 @@ async fn a_slow_class_list_proves_each_job_in_the_database() {
 }
 
 #[tokio::test]
+async fn a_proof_for_a_full_list_is_read() {
+    let fx = Fx::new().await;
+    fx.put_live().await;
+    fx.put_proof(NONCE, Utc::now(), 2, 0).await;
+    let bytes = fx.handoff.get(WU_PROOF_PATH).await.unwrap().unwrap();
+    let mut proof: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let rows = proof["workunits"].as_array_mut().unwrap();
+    for n in rows.len()..100 {
+        rows.push(serde_json::json!({
+            "name": format!("usnm_{n:064x}"),
+            "id": 4_294_967_295_u32,
+            "error_mask": 31,
+            "canonical_resultid": 0,
+            "assimilate_state": 2,
+        }));
+    }
+    // The bridge step writes its JSON with spaces, so its file is larger than the compact form.
+    let full = serde_json::to_vec_pretty(&proof).unwrap();
+    assert!(full.len() > boinc::MAX_JSON && full.len() < MAX_PROOF_BYTES);
+    fx.handoff
+        .put(WU_PROOF_PATH, full, "application/json")
+        .await
+        .unwrap();
+    let request = fx.request(None);
+    assert!(matches!(
+        fx.run(&request).await.unwrap(),
+        Outcome::Prepared { .. }
+    ));
+}
+
+#[tokio::test]
 async fn a_list_reads_each_ledger_file_once() {
     let fx = exact_parent(Some(b"0x10\n")).await;
     let curated = Reads {

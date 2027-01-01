@@ -23,6 +23,8 @@ use usnm_store::ObjectStore;
 /// Where the `wu-terminal` bridge step writes the BOINC database's answer, in the hand-off
 /// container.
 pub const WU_PROOF_PATH: &str = "scheduler/wu-terminal.json";
+/// The largest answer read: a hundred workunits, the most one step asks for, take about 16 KiB.
+const MAX_PROOF_BYTES: usize = 64 * 1024;
 /// The oldest a database answer may be.
 const MAX_PROOF_AGE_SECS: i64 = 3600;
 /// How far ahead of this host's clock one may be.
@@ -683,7 +685,7 @@ async fn proof_terminal(
         format!("no {WU_PROOF_PATH} in the hand-off: run the wu-terminal bridge step first")
     })?;
     ensure!(
-        proof_bytes.len() <= boinc::MAX_JSON,
+        proof_bytes.len() <= MAX_PROOF_BYTES,
         "the proof is too large"
     );
     let proof: WuProof = serde_json::from_slice(&proof_bytes)?;
