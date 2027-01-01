@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -806,6 +807,21 @@ class PublishReadsTest(unittest.TestCase):
             qwen_submit.add_receipts(self.root, {"9" * 64: row})
             self.assertEqual(reader.read(), before)
         self.assertEqual(len(json.loads(receipt.read_text())), 3)
+
+    def test_a_verify_puts_the_receipt_on_disk_also_when_it_finds_nothing_new(self):
+        self.fixture()
+        events, replace = [], Path.replace
+
+        def fsync(fd):
+            events.append("directory" if os.path.samestat(os.fstat(fd), self.root.stat()) else "file")
+
+        with mock.patch.object(qwen_submit.os, "fsync", fsync), \
+                mock.patch.object(Path, "replace", lambda p, to: (events.append("rename"), replace(p, to))[1]):
+            qwen_submit.add_receipts(self.root, {"9" * 64: {"job_sha256": "9", "workunit_id": 9}})
+            self.assertEqual(events, ["file", "rename", "directory"])
+            events.clear()
+            self.assertEqual(qwen_submit.audit(self.root, self.root, 8, [])["verified_new"], 0)
+            self.assertEqual(events, ["directory"])
 
     def test_two_audits_at_once_keep_each_others_receipts(self):
         self.fixture()

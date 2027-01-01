@@ -770,6 +770,16 @@ def admission(a, state, root):
         raise SystemExit(75)
 
 
+def sync_receipts(root):
+    """Puts audit.json's last rename on disk: the shipper forgets that a root owes a verify once
+    the verify reports success, so a crash after that must not bring the older file back."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def add_receipts(root, new):
     """Adds `new` rows to the root's audit.json and gives all its rows. Two verifies, or a verify
     and a subset transaction, can run at once: each reads the file again under a lock of its own,
@@ -790,6 +800,7 @@ def add_receipts(root, new):
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(receipt)
+        sync_receipts(root)
     return verified
 
 
@@ -806,6 +817,7 @@ def audit(root, project, batch=8, found=None):
             expected[job["id"]] = digest
             bindings[job["id"]] = source_bindings(root, job)
     if not pending:
+        sync_receipts(root)  # a verify that died after its rename may have left these rows unsynced
         return {"verified_new": 0, "verified_total": len(verified)}
     php = """
 chdir(%s);
