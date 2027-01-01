@@ -561,7 +561,7 @@ else: print(json.dumps(dict(released=True,dispatched=True)))
         with patch.object(subprocess.Popen, '_communicate', communicate), \
                 self.assertRaisesRegex(A.AcceptanceError, 'interrupted by signal 15'):
             A.run([sys.executable, '-c', 'import time; time.sleep(60)'], 60)
-        self.assertEqual(calls[0].returncode, -signal.SIGKILL)
+        self.assertEqual(calls[0].wait(60), -signal.SIGKILL)
         self.assertTrue(all(stream.closed for stream in (calls[0].stdin, calls[0].stdout, calls[0].stderr)))
 
     def test_timeout_kills_descendants_even_after_group_leader_exits(self):

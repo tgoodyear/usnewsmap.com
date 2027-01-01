@@ -187,12 +187,17 @@ sys.exit("unexpected az command: " + repr(args))
         return {"status": "Succeeded", "outputImages": [
             {"repository": "nested/image", "tag": "test", "digest": self.DIGEST, **changes}]}
 
-    # The timer of a request that has a deadline is `sleep`: here it starts once the request named
-    # in STUB_AWAIT has reached the stub, so a busy machine cannot end a request before it starts.
-    SLEEP = r"""
+    # For a test whose request is cut off. Unset, SECONDS becomes a plain variable, which only a sleep
+    # moves: however slow the machine is, there is time left when the request named in STUB_AWAIT is
+    # due. The timer that cuts it off is a real sleep, which starts once the request has reached the
+    # stub. A pause between two requests comes after that, so it sleeps at once.
+    CLOCK = r"""
+unset SECONDS
+SECONDS=0
 sleep() {
-  if [ -n "${STUB_AWAIT:-}" ]; then until grep -qF "$STUB_AWAIT" "$STUB_LOG"; do command sleep 0.05; done; fi
+  until grep -qF "$STUB_AWAIT" "$STUB_LOG"; do command sleep 0.05; done
   command sleep "$1"
+  SECONDS=$((SECONDS + $1))
 }
 """
 
@@ -206,7 +211,7 @@ sleep() {
                       "STUB_RUN_ID": "ch2c", "STUB_RUNS": json.dumps(runs or [self.succeeded()]),
                       "STUB_DIGEST": self.DIGEST, "ACR_WAIT_SECONDS": "60", "ACR_POLL_INTERVAL": "0",
                       **env}
-            command = self.SLEEP + r"""
+            command = (self.CLOCK if "STUB_AWAIT" in env else "") + r"""
 set -euo pipefail
 . scripts/lib/acr-build.sh
 scoped_az() { "$STUB_AZ" "$@" --subscription test-sub; }
@@ -292,18 +297,18 @@ echo verified
                 self.assertIn("timed out", result.stderr)
                 self.assertEqual(len(calls), 1)
 
-    # A wait of 1 second can have almost nothing left of it: bash counts whole seconds. The stub
-    # sleeps past invoke's own limit, so a run that ends at all cut the request off.
+    # The stub sleeps past invoke's own limit, so a run that ends at all cut the request off.
     def test_slow_successful_and_failed_status_requests_are_bounded(self):
         for run in (self.succeeded(), {"status": "Failed"}, "error"):
             with self.subTest(run=run):
-                result, calls = self.assert_failed([run], ACR_WAIT_SECONDS="3", STUB_RUN_DELAY="120",
-                                                   STUB_AWAIT="show-run")
+                # The pause after the request uses the rest of the wait, so no second one starts.
+                result, calls = self.assert_failed([run], ACR_WAIT_SECONDS="1", ACR_POLL_INTERVAL="1",
+                                                   STUB_RUN_DELAY="120", STUB_AWAIT="show-run")
                 self.assertIn("timed out", result.stderr)
                 self.assertEqual(len(calls), 2)
 
     def test_slow_digest_verification_is_bounded(self):
-        result, calls = self.assert_failed(ACR_WAIT_SECONDS="5", STUB_DIGEST_DELAY="120",
+        result, calls = self.assert_failed(ACR_WAIT_SECONDS="1", STUB_DIGEST_DELAY="120",
                                            STUB_AWAIT='"repository", "show"')
         self.assertIn("cannot verify", result.stderr)
         self.assertEqual(calls[-1][:3], ["acr", "repository", "show"])

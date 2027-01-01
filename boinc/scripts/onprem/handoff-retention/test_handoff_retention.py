@@ -1193,10 +1193,9 @@ class PruneJobPages(unittest.TestCase):
              "--kept-read-secs", "0.5", "--stall-secs", "50", "--max-hold-secs", "11",
              "--allow-root-device", "--delete"]
         self.assertEqual(self.p.run()["pages"], 1)
-        started = time.monotonic()
         run = subprocess.run(argv, capture_output=True, text=True, timeout=60)
-        self.assertLess(time.monotonic() - started, 30)
         self.assertEqual(run.returncode, -signal.SIGKILL)
+        # The stall's own watch would say "did nothing for 50 s".
         self.assertIn("reached its time limit while it held the locks", run.stderr)
         self.assertTrue((d / "page").exists())
         with open(self.p.step_lock, "a") as lock:

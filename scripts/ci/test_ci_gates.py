@@ -149,6 +149,8 @@ class Gates(unittest.TestCase):
         for name in ("quickwit-tests", "image-tests", "script-tests",
                      "quickwit", "image", "infra-checks", "infra"):
             self.assertNotIn("continue-on-error", job(name), name)
+        # The shards' times are in their logs: a stalled upload would fail a job whose tests passed.
+        self.assertNotIn("upload-artifact", job("script-tests"))
         needs = re.search(r"needs: \[(.*)\]", job("publish"))[1].split(", ")
         self.assertTrue({"quickwit", "image", "infra", "rust"} <= set(needs))
 
