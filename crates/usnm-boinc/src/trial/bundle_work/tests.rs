@@ -20,6 +20,7 @@ struct Slot {
     dir: tempfile::TempDir,
     bin: tempfile::TempDir,
     job: Job,
+    prepare: fn(Grey, Preparation) -> Option<Vec<u8>>,
 }
 
 /// A small JPEG that starts with a comment: the page's number.
@@ -170,7 +171,12 @@ impl Slot {
             page_margin_secs: 43_200,
             reading_margin_secs: 14_400,
         };
-        Self { dir, bin, job }
+        Self {
+            dir,
+            bin,
+            job,
+            prepare: prepare::prepare,
+        }
     }
 
     /// Sends `scan` as the page `n`, with the job's sums to match.
@@ -202,6 +208,7 @@ impl Slot {
             program: self.bin.path().join("tesseract"),
             memory,
             check_installed: |_| Ok(()),
+            prepare: self.prepare,
         };
         unit(self.work(), &read_job(self.work())?, &bench).await
     }
@@ -1204,9 +1211,109 @@ fn a_page_that_could_not_be_prepared_is_not_the_models_fault() {
     for (error, reason) in [
         (Unprepared::Undecoded("cut".into()), Reason::Undecoded),
         (Unprepared::NoRoom, Reason::Memory),
+        (Unprepared::NoTime, Reason::Deadline),
     ] {
         let error = anyhow::Error::new(error);
         let found = computers_fault(&error, &Measured::default());
         assert_eq!(found, Some(reason));
     }
+}
+
+#[tokio::test]
+async fn a_scan_damaged_after_it_was_measured_keeps_no_measures() {
+    let slot = prepared_slot();
+    slot.stop_at(1).await;
+    assert!(slot.checkpoint().pages[0].measures.is_some());
+    let mut scans = slot.file(SCANS_FILE);
+    scans[40] ^= 1;
+    std::fs::write(slot.work().join(SCANS_FILE), scans).unwrap();
+    slot.run().await.unwrap();
+    let result = slot.result();
+    assert_eq!(summary(&result), ["bad_scan: ", ALL_READ]);
+    assert_eq!(result.pages[0].measures, None);
+}
+
+/// A checkpoint in a slot of its own.
+fn saved_in(dir: &tempfile::TempDir) -> Checkpoint {
+    let checkpoint = Checkpoint::new(&prepared_slot().job, "");
+    checkpoint.save(dir.path()).unwrap();
+    checkpoint
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_adds_little_to_the_time_of_a_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut checkpoint = saved_in(&dir);
+    checkpoint.seconds = 100.0;
+    let second = Duration::from_secs(1);
+    let work = async {
+        tokio::time::sleep(3 * second).await;
+        tokio::time::advance(27 * 60 * second).await;
+        tokio::time::sleep(3 * second).await;
+    };
+    let mut spent = Spent::new(&mut checkpoint, dir.path());
+    let ((), ran) = timed(work, clock() + HOUR, &mut spent).await.unwrap();
+    assert!((6 * second..12 * second).contains(&ran), "{ran:?}");
+    assert_eq!(checkpoint.seconds, 100.0 + ran.as_secs_f64());
+}
+
+fn slow(page: Grey, preparation: Preparation) -> Option<Vec<u8>> {
+    std::thread::sleep(Duration::from_secs(3));
+    prepare::prepare(page, preparation)
+}
+
+fn slow_and_useless(_: Grey, _: Preparation) -> Option<Vec<u8>> {
+    std::thread::sleep(Duration::from_secs(1));
+    None
+}
+
+#[tokio::test]
+async fn a_preparation_is_given_up_at_the_deadline() {
+    let mut slot = prepared_slot();
+    slot.prepare = |page, preparation| {
+        std::thread::sleep(Duration::from_secs(60));
+        prepare::prepare(page, preparation)
+    };
+    // Under way already, so only the margin of a reading counts.
+    slot.stop_at(1).await;
+    slot.due_in(f64::from(slot.job.reading_margin_secs) + 6.0);
+    slot.run().await.unwrap();
+    let result = slot.result();
+    assert_eq!(
+        summary(&result),
+        ["read: ok deadline deadline deadline", "deadline: "]
+    );
+    // Nothing but the control was started, and it twice.
+    assert_eq!(slot.log().len(), 2);
+    assert!(result.engine_seconds > 1.0);
+    assert!(result.engine_seconds < 20.0);
+}
+
+#[tokio::test]
+async fn the_time_of_a_preparation_is_saved_while_it_runs_and_when_it_fails() {
+    let mut slot = prepared_slot();
+    slot.prepare = slow;
+    let preparing = async {
+        while slot.log().is_empty()
+            || slot.checkpoint().now.map(|n| (n.page, n.reading)) != Some((0, 1))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let before = slot.checkpoint().seconds;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        (before, slot.checkpoint().seconds, slot.log().len())
+    };
+    let (before, after, starts) = tokio::select! {
+        ended = slot.run() => panic!("the forms were made too soon: {ended:?}"),
+        seen = preparing => seen,
+    };
+    assert_eq!(starts, 1);
+    assert!(after > before + 0.3, "{before} {after}");
+
+    // A form that can't be made ends the unit. Its time is kept.
+    let mut slot = prepared_slot();
+    slot.prepare = slow_and_useless;
+    let error = slot.run().await.unwrap_err();
+    assert!(format!("{error:#}").contains("no preparation"), "{error:#}");
+    assert!(slot.checkpoint().seconds >= 1.0);
 }

@@ -1,5 +1,8 @@
 //! The worker's side of a trial unit, inside BOINC's job container. No network use.
-use super::JOB_FILE;
+use super::{
+    prepare::{self, Grey},
+    JOB_FILE,
+};
 use crate::memgate::{Memory, ASSEMBLY, SETUP};
 use crate::{atomic_in_slot, read, worker};
 use anyhow::{ensure, Context};
@@ -16,6 +19,7 @@ use usnm_ocr_contract::{
         Control, FailureClass, Job, Model, Outcome, Reading, Result as TrialResult, Span,
         LAYOUTS_FILE, MAX_JSON, MAX_MODEL, RESULT_FILE, TEXTS_FILE, VERSION,
     },
+    trial_bundle::Preparation,
 };
 use usnm_ocr_worker::engine::{
     self,
@@ -27,7 +31,7 @@ const FRACTION_FILE: &str = "fraction_done";
 /// Where the job's models are laid out for the engine.
 const TESSDATA: &str = "tessdata";
 /// How often a running engine's memory is looked at.
-const SAMPLE: Duration = Duration::from_millis(100);
+pub(super) const SAMPLE: Duration = Duration::from_millis(100);
 /// How long an engine that was killed for its time may take to end.
 const KILLED: Duration = Duration::from_secs(5);
 
@@ -39,6 +43,8 @@ pub(super) struct Bench {
     pub(super) memory: Memory,
     /// Checks the image's own models against its lock.
     pub(super) check_installed: fn(&boinc::Engine) -> anyhow::Result<()>,
+    /// Makes a page's prepared form.
+    pub(super) prepare: fn(Grey, Preparation) -> Option<Vec<u8>>,
 }
 
 /// What was measured of one reading, kept also when the reading fails.
@@ -70,6 +76,7 @@ impl Bench {
             program: worker::engine_program(),
             memory: Memory::system(work, EngineKind::Tesseract),
             check_installed: worker::check_models,
+            prepare: prepare::prepare,
         })
     }
 
@@ -103,6 +110,7 @@ pub(super) async fn run_as(work: &Path, base: &str, program: PathBuf) -> anyhow:
         program,
         memory: Memory::unreadable(work),
         check_installed: |_| Ok(()),
+        prepare: prepare::prepare,
     };
     unit(work, &read_job(work)?, &bench).await
 }
@@ -629,6 +637,7 @@ pub(super) mod tests {
                 program: self.bin.path().join("tesseract"),
                 memory,
                 check_installed: |_| Ok(()),
+                prepare: prepare::prepare,
             }
         }
 

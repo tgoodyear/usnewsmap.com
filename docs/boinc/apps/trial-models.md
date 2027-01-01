@@ -114,16 +114,21 @@ variant has to give it, and the control always has `none`.
 
 A form is an 8-bit grey picture with the scan's size in pixels, so its boxes need no mapping.
 Tesseract reads a black and white form as it reads any other picture, so `binarisation` applies to
-it too. `flat80`, `wolf` and `clahewolf` are the same to the pixel as those OpenCV 5.1 makes of the
-same grey pixels. `bilateral` can be one grey level off. The worker's own decoder can also give a
-pixel one level more or less than OpenCV's.
+it too. The forms were compared with those that OpenCV 5.1 makes of the same grey pixels, on two
+pictures made for the test, of 300 by 260 and 40 by 30 pixels. There `flat80`, `wolf` and
+`clahewolf` are the same to the pixel, and `bilateral` is at most one grey level off. The worker's
+own decoder can also give a pixel one level more or less than OpenCV's.
 
 The form is not returned. The reading has its sum instead, in `preparation`:
 
 - `sha256` is over the width and the height, each as 4 bytes with the lowest first, and then one
   byte for each pixel, row by row from the top.
-- `seconds` is the time to decode the scan and make the form. The reading's own `seconds` leave it
-  out, and the unit's `engine_seconds` include it.
+- `seconds` is the time to decode the scan and make the form. Each time the computer pauses the task
+  adds at most 5 seconds. The reading's own `seconds` leave this time out, and the unit's
+  `engine_seconds` include it.
+
+A form that isn't ready by the last time a reading may start is given up. That reading and the rest
+of the unit are then `not_read`, with the reason `deadline`.
 
 The worker keeps one form at a time and makes it again when it is needed later. So put readings with
 the same `preparation` next to each other in the job. They then share one form, with the same
@@ -132,8 +137,8 @@ the same `preparation` next to each other in the job. They then share one form, 
 ### Measures of a page
 
 With `measure_pages` in the job, each page also has `measures` of its grey scan, made once before the
-readings. They are null when the page was not loaded, or could not be decoded or measured. The page
-is read all the same.
+readings. They are null when the page was not loaded, is a `bad_scan`, or could not be decoded or
+measured in time.
 
 | Measure      | What it is                                                                                  |
 | ------------ | ------------------------------------------------------------------------------------------- |
