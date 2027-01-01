@@ -4559,9 +4559,10 @@ class QueueFeed:
 
     def settle_export_skipped(self, exported, records, selected, owned, conflicts):
         """Claimed pages a finished export made no job for: each was answered in the ledger after
-        its claim (an `ocr-sync` pass can run meanwhile), and the export passed it over. Given back
-        as a page whose scan is gone is, so its lease isn't renewed and it takes no export slot
-        again; the next claim to receive the message deletes it, its page being answered. Returns
+        its claim (an `ocr-sync` pass can run meanwhile), or is a column-cut re-read that is not
+        this plan's, and the export passed it over. Given back as a page whose scan is gone is, so
+        its lease isn't renewed and it takes no export slot again; the next claim to receive the
+        message of an answered page deletes it, and a plan that may read the other claims it. Returns
         the pages given back. A page with any journal of this plan, or another plan's, stays. One whose
         journal is still `prepared` was passed over too (an export that succeeds reserves the rest):
         the journal would count as backlog for good, so the tick stops for an operator, as for a
@@ -4573,7 +4574,7 @@ class QueueFeed:
         if skipped:
             try:
                 print(json.dumps({"event": "boinc_batch_export_skipped", "schema_version": 1, "pages": skipped,
-                                  "message": "answered since they were claimed: not exported, given back"},
+                                  "message": "the export made no job for them, its log says why: given back"},
                                  sort_keys=True), file=sys.stderr, flush=True)
             except (OSError, ValueError):
                 pass
