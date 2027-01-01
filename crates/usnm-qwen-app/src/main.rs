@@ -70,6 +70,10 @@ use usnm_ocr_quality::{
 
 pub const JOB_FILE: &str = "qwen.json";
 pub const READINGS_FILE: &str = "readings.json";
+/// The most of a skip reason that `diag.txt` keeps. A section keeps the start of its text, and a
+/// failed device probe puts what the program said last, or its exit status, at the end. So this is
+/// more than the longest reason: 1,024 bytes of error output and the words before it.
+const MAX_SKIP_REASON: usize = 1536;
 
 fn main() -> anyhow::Result<()> {
     if run_slot_reporting(Path::new(".")).is_err() {
@@ -318,7 +322,7 @@ pub fn run_slot_with(
                 .then(|| vulkan_refusal(&gpu, &l.job))
                 .flatten();
             if let Some(reason) = vulkan_refused {
-                diag.section("skipped", &reason, 256);
+                diag.section("skipped", &reason, MAX_SKIP_REASON);
                 empty_result(
                     l.job.id.clone(),
                     l.job.engine.clone(),
@@ -328,11 +332,10 @@ pub fn run_slot_with(
                     l.job.prompt_version,
                 )
             } else if want_cuda_only && gpu.cuda_device.is_none() {
-                diag.section(
-                    "skipped",
-                    "CUDA plan class assigned, but nvidia-smi sees no GPU",
-                    256,
-                );
+                let error = gpu.probe_error.as_deref();
+                let error = error.unwrap_or("nvidia-smi sees no GPU");
+                let reason = format!("CUDA plan class assigned, but {error}");
+                diag.section("skipped", &reason, MAX_SKIP_REASON);
                 empty_result(
                     l.job.id.clone(),
                     l.job.engine.clone(),
@@ -1392,6 +1395,139 @@ mod tests {
         let result: ResultManifest =
             serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
         assert_eq!(result.outcome, Outcome::NoGpu);
+    }
+
+    /// Windows can block the engine or one of its libraries: nothing reaches stderr then, so the
+    /// report must say what happened itself. The outcome stays `no_gpu`, and nothing is postponed.
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_that_cannot_list_devices_ends_no_gpu_and_the_report_says_why() {
+        // Almost all the error output a probe keeps. Its last line has to reach the report.
+        let lines = "ggml_vulkan: a driver file that did not load\n".repeat(22);
+        let long_script = format!("#!/bin/sh\nprintf '%s' '{lines}the cause' >&2\nexit 3\n");
+        let long = format!("GPU device probe failed (exit status: 3): {lines}the cause\n");
+        for (script, reason) in [
+            (Some(long_script.as_str()), long.as_str()),
+            (None, "llama-server did not start: "),
+            (
+                Some("#!/bin/sh\nexit 3\n"),
+                "GPU device probe failed (exit status: 3): no error output",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let slot = tmp.path();
+            write_qwen_unit(slot);
+            std::fs::write(
+                slot.join("init_data.xml"),
+                "<app_init_data><plan_class>nvidia_vulkan_8b</plan_class><gpu_type>NVIDIA</gpu_type><gpu_device_num>0</gpu_device_num></app_init_data>",
+            )
+            .unwrap();
+            let server = slot.join("llama-server");
+            let _ = std::fs::remove_file(&server);
+            match script {
+                Some(script) => usnm_test_support::write_executable(&server, script).unwrap(),
+                // Not executable, so it cannot be started at all.
+                None => std::fs::write(&server, "").unwrap(),
+            }
+            run_slot_with(slot, None, None).unwrap();
+            assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+            assert_eq!(
+                std::fs::read_to_string(slot.join(FINISH_FILE)).unwrap(),
+                "1\n"
+            );
+            let result: ResultManifest =
+                serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+            assert_eq!(result.outcome, Outcome::NoGpu);
+            let report = diag_block(&std::fs::read(slot.join(DIAG_FILE)).unwrap());
+            for line in [
+                format!("listing Vulkan devices failed: {reason}"),
+                format!(
+                    "Vulkan plan class assigned, but llama-server gave no device list: {reason}"
+                ),
+            ] {
+                assert!(report.contains(&line), "{report}");
+            }
+            assert!(!report.contains("lists no hardware"), "{report}");
+        }
+    }
+
+    /// An `nvidia-smi` that fails or cannot start has not said that there is no GPU. One that ran
+    /// and listed none still ends with the old reason, and is not reported as a missing program.
+    #[cfg(unix)]
+    #[test]
+    fn a_cuda_task_says_whether_nvidia_smi_failed_or_saw_no_gpu() {
+        // One line for each of five GPUs, then the exit status, which must not be cut off.
+        let lines = "Unable to determine the device handle for GPU: Unknown Error\n".repeat(5);
+        let long_script = format!("printf '%s' '{lines}'; exit 15");
+        let long = format!("listing NVIDIA GPUs failed: nvidia-smi: {lines}\n[exit status: 15]\n");
+        for (script, said, runtime_missing) in [
+            (Some(long_script.as_str()), long.as_str(), false),
+            (
+                Some("echo 'Failed to initialize NVML: Driver/library version mismatch'; exit 18"),
+                "listing NVIDIA GPUs failed: nvidia-smi: Failed to initialize NVML: \
+                 Driver/library version mismatch\n\n[exit status: 18]\n",
+                false,
+            ),
+            (
+                Some("exit 9"),
+                "listing NVIDIA GPUs failed: nvidia-smi: [exit status: 9]\n",
+                false,
+            ),
+            (
+                None,
+                "listing NVIDIA GPUs failed: .../nvidia-smi: No such file or directory (os error 2)\n",
+                true,
+            ),
+            (
+                Some("echo 'No devices were found'; exit 6"),
+                "listing NVIDIA GPUs failed: nvidia-smi: No devices were found\n\n[exit status: 6]\n",
+                false,
+            ),
+            (
+                Some("echo 'No devices were found'"),
+                "nvidia-smi sees no GPU\n",
+                false,
+            ),
+            (Some("exit 0"), "nvidia-smi sees no GPU\n", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let slot = tmp.path();
+            write_qwen_unit(slot);
+            std::fs::write(
+                slot.join("init_data.xml"),
+                "<app_init_data><plan_class>nvidia_cuda_8b</plan_class><gpu_type>NVIDIA</gpu_type><gpu_device_num>0</gpu_device_num></app_init_data>",
+            )
+            .unwrap();
+            let smi = slot.join("nvidia-smi");
+            if let Some(script) = script {
+                usnm_test_support::write_executable(&smi, format!("#!/bin/sh\n{script}\n"))
+                    .unwrap();
+            }
+            let real = gpu::TEST_NVIDIA_SMI.replace(smi.to_str().unwrap().into());
+            run_slot_with(slot, None, None).unwrap();
+            gpu::TEST_NVIDIA_SMI.set(real);
+            assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+            assert_eq!(
+                std::fs::read_to_string(slot.join(FINISH_FILE)).unwrap(),
+                "1\n"
+            );
+            let result: ResultManifest =
+                serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+            assert_eq!(result.outcome, Outcome::NoGpu);
+            let diag = std::fs::read_to_string(slot.join(DIAG_FILE)).unwrap();
+            let reason = format!("== skipped\nCUDA plan class assigned, but {said}");
+            assert!(diag.contains(&reason), "{diag}");
+            let failed = said.starts_with("listing");
+            assert_eq!(diag.matches(said).count(), if failed { 2 } else { 1 }, "{diag}");
+            assert_eq!(diag.contains("sees no GPU"), !failed, "{diag}");
+            let report = failure_report(&result, diag.as_bytes());
+            let facts: serde_json::Value =
+                serde_json::from_str(report.strip_prefix("USNM_QWEN_FAILURE ").unwrap()).unwrap();
+            assert_eq!(facts["runtime_missing"], runtime_missing, "{diag}");
+            for fact in ["cuda_error", "runtime_exited"] {
+                assert_eq!(facts[fact], false, "{fact}: {diag}");
+            }
+        }
     }
 
     #[test]

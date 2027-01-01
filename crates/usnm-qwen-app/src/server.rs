@@ -1385,6 +1385,7 @@ mod completion_tests {
                 cpu_projector,
                 nvidia_2b: false,
                 device_label: "vulkan".into(),
+                probe_error: None,
                 probe_timed_out: false,
                 driver_missing: false,
             };
@@ -1457,6 +1458,7 @@ mod completion_tests {
             cpu_projector: false,
             nvidia_2b: false,
             device_label: "cpu".into(),
+            probe_error: None,
             probe_timed_out: false,
             driver_missing: false,
         };
