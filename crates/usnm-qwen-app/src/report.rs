@@ -240,6 +240,8 @@ pub(crate) fn failure_report(result: &ResultManifest, diag: &[u8]) -> String {
         "load_ms": result.load_ms, "engine_ms": result.engine_ms,
         "runtime_missing": evidence.contains("no such file") || evidence.contains("os error 2"),
         "access_denied": evidence.contains("permission denied") || evidence.contains("os error 5"),
+        // `blocked`, `missing` or `not_started` when a program of ours did not start, else null.
+        "program": crate::gpu::program_not_started(&evidence),
         "cuda_error": evidence.contains("cuda error"),
         "out_of_memory": evidence.contains("out of memory"),
         "runtime_exited": evidence.contains("exited"),

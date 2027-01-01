@@ -187,6 +187,20 @@ sys.exit("unexpected az command: " + repr(args))
         return {"status": "Succeeded", "outputImages": [
             {"repository": "nested/image", "tag": "test", "digest": self.DIGEST, **changes}]}
 
+    # For a test whose request is cut off. Unset, SECONDS becomes a plain variable, which only a sleep
+    # moves: however slow the machine is, there is time left when the request named in STUB_AWAIT is
+    # due. The timer that cuts it off is a real sleep, which starts once the request has reached the
+    # stub. A pause between two requests comes after that, so it sleeps at once.
+    CLOCK = r"""
+unset SECONDS
+SECONDS=0
+sleep() {
+  until grep -qF "$STUB_AWAIT" "$STUB_LOG"; do command sleep 0.05; done
+  command sleep "$1"
+  SECONDS=$((SECONDS + $1))
+}
+"""
+
     def invoke(self, runs=None, **env):
         with tempfile.TemporaryDirectory(prefix=".acr-test-") as work:
             stub = Path(work, "az")
@@ -195,9 +209,9 @@ sys.exit("unexpected az command: " + repr(args))
             log = Path(work, "calls.jsonl")
             values = {**os.environ, "STUB_AZ": str(stub), "STUB_LOG": str(log),
                       "STUB_RUN_ID": "ch2c", "STUB_RUNS": json.dumps(runs or [self.succeeded()]),
-                      "STUB_DIGEST": self.DIGEST, "ACR_WAIT_SECONDS": "5", "ACR_POLL_INTERVAL": "0",
+                      "STUB_DIGEST": self.DIGEST, "ACR_WAIT_SECONDS": "60", "ACR_POLL_INTERVAL": "0",
                       **env}
-            command = r"""
+            command = (self.CLOCK if "STUB_AWAIT" in env else "") + r"""
 set -euo pipefail
 . scripts/lib/acr-build.sh
 scoped_az() { "$STUB_AZ" "$@" --subscription test-sub; }
@@ -206,7 +220,7 @@ acr_build_verified scoped_az test-registry nested/image:test 7200 \
 echo verified
 """
             result = subprocess.run(["bash", "-c", command], cwd=ROOT, env=values,
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, timeout=90)
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             return result, calls
 
@@ -283,19 +297,21 @@ echo verified
                 self.assertIn("timed out", result.stderr)
                 self.assertEqual(len(calls), 1)
 
+    # The stub sleeps past invoke's own limit, so a run that ends at all cut the request off.
     def test_slow_successful_and_failed_status_requests_are_bounded(self):
         for run in (self.succeeded(), {"status": "Failed"}, "error"):
             with self.subTest(run=run):
-                start = time.monotonic()
-                result, calls = self.assert_failed([run], ACR_WAIT_SECONDS="1", STUB_RUN_DELAY="30")
-                self.assertLess(time.monotonic() - start, 4)
+                # The pause after the request uses the rest of the wait, so no second one starts.
+                result, calls = self.assert_failed([run], ACR_WAIT_SECONDS="1", ACR_POLL_INTERVAL="1",
+                                                   STUB_RUN_DELAY="120", STUB_AWAIT="show-run")
                 self.assertIn("timed out", result.stderr)
                 self.assertEqual(len(calls), 2)
 
     def test_slow_digest_verification_is_bounded(self):
-        start = time.monotonic()
-        self.assert_failed(ACR_WAIT_SECONDS="1", STUB_DIGEST_DELAY="30")
-        self.assertLess(time.monotonic() - start, 4)
+        result, calls = self.assert_failed(ACR_WAIT_SECONDS="1", STUB_DIGEST_DELAY="120",
+                                           STUB_AWAIT='"repository", "show"')
+        self.assertIn("cannot verify", result.stderr)
+        self.assertEqual(calls[-1][:3], ["acr", "repository", "show"])
 
     def test_success_requires_valid_matching_run_output_and_registry_digest(self):
         invalid_runs = [
@@ -3540,7 +3556,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         for d in (bindir, templates, handoff):
             os.makedirs(d)
         with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
-            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n')
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n'
+                    '[ "$1" != start-failures ] || exit "${LIMIT_EXIT:-0}"\n')
         os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
         with open(os.path.join(templates, "batch-inventory.py"), "w") as f:
             f.write("import json, sys\nargs = sys.argv[1:]\n"
@@ -3566,6 +3583,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         trusted = "host-trust native-trusted --trust /share/gold/trust.json"
         settle = ("settle --mysql-defaults-file /dev/null --database usnmocr --handoff " + handoff +
                   " --deadline-secs 120 --tries 3 --journal /share/maintenance/single-page-timeouts.jsonl")
+        # #2891: then the computers that cannot start a program, in preview unless bridge.env says 1.
+        limit = ("start-failures --mysql-defaults-file /dev/null"
+                 " --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database usnmocr")
         r = run(BATCH_SCOPE="native-feed-9")
         self.assertEqual(r.returncode, 0, r.stderr)
         scoped = os.path.join(handoff, "scheduler-plans", "native-feed-9")
@@ -3574,22 +3594,22 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(handoff, "scheduler", "inventory.json")))
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, settle + " --apply",
+                             [trusted, settle + " --apply", limit,
                               f"handoff put --from {scoped} --to-url /handoff-state --prefix scheduler/plans/native-feed-9"])
         r = run()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.exists(os.path.join(handoff, "scheduler", "inventory.json")))
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, settle + " --apply",
+                             [trusted, settle + " --apply", limit,
                               f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"])
         # The switch in bridge.env: preview writes nothing, 0 skips the step. A failed step is
         # logged and the inventory is still written.
         put = f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"
-        for extra, lines in (({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "preview"}, [trusted, settle, put]),
-                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "0"}, [trusted, put]),
-                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "1"}, [trusted, settle + " --apply", put]),
-                             ({"SET_ASIDE_EXIT": "1"}, [trusted, settle + " --apply", put])):
+        for extra, lines in (({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "preview"}, [trusted, settle, limit, put]),
+                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "0"}, [trusted, limit, put]),
+                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "1"}, [trusted, settle + " --apply", limit, put]),
+                             ({"SET_ASIDE_EXIT": "1"}, [trusted, settle + " --apply", limit, put])):
             with self.subTest(extra=extra):
                 r = run(**extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -3602,21 +3622,37 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 r = run(USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=value)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(self.log) as f:
-                    self.assertEqual(f.read().splitlines(), [trusted, put])
+                    self.assertEqual(f.read().splitlines(), [trusted, limit, put])
                 self.assertIn("must be 1, preview or 0", r.stderr)
         # The number of tries is 1 to 3, and any other value skips the step too.
         r = run(USNM_SINGLE_PAGE_TIMEOUT_TRIES="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, settle.replace("--tries 3", "--tries 1") + " --apply", put])
+                             [trusted, settle.replace("--tries 3", "--tries 1") + " --apply", limit, put])
         for value in ("", "0", "4", "three"):
             with self.subTest(tries=value):
                 r = run(USNM_SINGLE_PAGE_TIMEOUT_TRIES=value)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(self.log) as f:
-                    self.assertEqual(f.read().splitlines(), [trusted, put])
+                    self.assertEqual(f.read().splitlines(), [trusted, limit, put])
                 self.assertIn("must be 1, 2 or 3", r.stderr)
+        # The switch of the start failures: unset is a preview.
+        settle += " --apply"
+        for extra, lines, said in (
+                ({"USNM_START_FAILURE_LIMIT": "preview"}, [trusted, settle, limit, put], ""),
+                ({"USNM_START_FAILURE_LIMIT": "1"}, [trusted, settle, limit + " --apply", put], ""),
+                ({"USNM_START_FAILURE_LIMIT": "0"}, [trusted, settle, put], ""),
+                ({"USNM_START_FAILURE_LIMIT": ""}, [trusted, settle, put], "must be 1, preview or 0"),
+                ({"USNM_START_FAILURE_LIMIT": "yes"}, [trusted, settle, put], "must be 1, preview or 0"),
+                ({"LIMIT_EXIT": "1"}, [trusted, settle, limit, put], "could not limit")):
+            with self.subTest(extra=extra):
+                r = run(**extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), lines)
+                self.assertIn(said, r.stderr)
+                self.assertEqual(bool(said), "log: " in r.stderr)
         for bad in ("Native-9", "../x", "a/b", "-x"):
             with self.subTest(scope=bad):
                 r = run(BATCH_SCOPE=bad)

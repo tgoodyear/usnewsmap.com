@@ -104,6 +104,26 @@ class Root:
 # to start than the limit. That look has its own tests.
 FIRST_LOOK_PASSES = mock.patch.object(hr, "check_kept_roots", lambda a: None)
 
+# The command as its own process, for the tests whose run is killed: with FIRST_LOOK_PASSES, and
+# with --stall-secs kept for the watch the test names. Any other watch gets a minute, so that a busy
+# machine cannot end the run before it gets to the place where it stalls.
+STALLS = """
+import importlib.util, sys
+held, path = sys.argv.pop(1), sys.argv.pop(1)
+spec = importlib.util.spec_from_file_location("handoff_retention", path)
+hr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hr)
+hr.check_kept_roots = lambda a: None
+watched = hr.watched
+hr.watched = lambda secs, step, what="", until=0.0: watched(secs if what == held else 60, step, what, until)
+sys.exit(hr.main(sys.argv[1:]))
+"""
+
+
+def stalling(held, *argv):
+    """The command line of a run whose --stall-secs holds only for the watch that says `held`."""
+    return [sys.executable, "-I", "-c", STALLS, held, hr.__file__, *argv]
+
 
 class PruneBundles(unittest.TestCase):
     def setUp(self):
@@ -624,7 +644,7 @@ class PruneBundles(unittest.TestCase):
         self.r.write_confirmed()
         fifo = Path(self.tmp.name) / "journal.fifo"
         os.mkfifo(fifo)  # opening it to append waits for a reader that never comes
-        argv = [sys.executable, "-I", hr.__file__, "prune-bundles", "--root", str(self.r.root),
+        argv = [*stalling("", "prune-bundles"), "--root", str(self.r.root),
                 "--confirmed", str(self.r.confirmed_path), "--kept-root", str(self.r.kept),
                 "--journal", str(fifo), "--kept-read-secs", "0.5", "--stall-secs", "1", "--delete"]
         run = subprocess.run(argv, capture_output=True, text=True, timeout=60)
@@ -1145,7 +1165,7 @@ class PruneJobPages(unittest.TestCase):
         self.assertEqual(self.p.run()["pages"], 1)
         fifo = Path(self.tmp.name) / "journal.fifo"
         os.mkfifo(fifo)  # opening it to append waits for a reader that never comes
-        argv = [sys.executable, "-I", hr.__file__, "prune-job-pages", "--root", str(self.p.root),
+        argv = [*stalling(" while it held the locks", "prune-job-pages"), "--root", str(self.p.root),
              "--dispatch-jobs", str(self.p.dispatch), "--archive", str(self.p.archive),
              "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
              "--journal", str(fifo), "--lock-file", str(self.p.step_lock), "--lock-wait-mins", "0",
@@ -1166,17 +1186,16 @@ class PruneJobPages(unittest.TestCase):
         d = self.p.job(1)
         fifo = Path(self.tmp.name) / "journal.fifo"
         os.mkfifo(fifo)  # opening it to append waits for a reader that never comes
-        argv = [sys.executable, "-I", hr.__file__, "prune-job-pages", "--root", str(self.p.root),
+        argv = [*stalling(" while it held the locks", "prune-job-pages"), "--root", str(self.p.root),
              "--dispatch-jobs", str(self.p.dispatch), "--archive", str(self.p.archive),
              "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
              "--journal", str(fifo), "--lock-file", str(self.p.step_lock), "--lock-wait-mins", "0",
              "--kept-read-secs", "0.5", "--stall-secs", "50", "--max-hold-secs", "11",
              "--allow-root-device", "--delete"]
         self.assertEqual(self.p.run()["pages"], 1)
-        started = time.monotonic()
         run = subprocess.run(argv, capture_output=True, text=True, timeout=60)
-        self.assertLess(time.monotonic() - started, 30)
         self.assertEqual(run.returncode, -signal.SIGKILL)
+        # The stall's own watch would say "did nothing for 50 s".
         self.assertIn("reached its time limit while it held the locks", run.stderr)
         self.assertTrue((d / "page").exists())
         with open(self.p.step_lock, "a") as lock:

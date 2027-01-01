@@ -2,7 +2,7 @@
 """Dry run of the paired deu_latf/deu Fraktur pilot (#325) on a frozen manifest. Runs nothing.
 
     plan.py --pages ocr/fraktur-pilot/pages.jsonl --sample ger \\
-        --tesseract-image sha256:<image id> --scans-root /tank/ocr/scans --work-root <new dir> \\
+        --tesseract-image sha256:<image id> --scans-root <scans> --work-root <new dir> \\
         [--variants deu_latf,deu] [--verify-scans] [--commands-out run.sh] [--jobs-out jobs.jsonl]
 
 Prints what the run would be (pages, jobs per variant and decade, scan bytes, the models'

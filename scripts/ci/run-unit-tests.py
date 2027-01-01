@@ -34,16 +34,16 @@ EXCLUDE = {
     "scripts/ops/test_check_version_snapshots.py": "needs fastjsonschema; ci.yml's ops job runs it in its hash-pinned venv",
     "boinc/scripts/test_patch_server_gold_routing.py": "compiles C++ against nlohmann-json3-dev; ci.yml's contrib job installs it",
 }
-# Median seconds over six runs of ci from 15 to 18 December 2026 (the script-timings artifacts),
+# Median seconds over six runs of ci from 15 to 18 December 2026 (each shard's log ends with them),
 # for the modules that took ten seconds or more. The other 168 took 158 seconds between them, so
-# they and new modules weigh 1. The two test_changes modules share the 598 seconds of the one
-# they were, in the proportion of the first run that had both (424 and 119 seconds).
+# they and new modules weigh 1. The two test_changes modules have their times of 1 January 2027 on
+# a busy machine, after changes.sh got cheaper and the first began to run four cases at once.
 WEIGHTS = {
-    "scripts/ci/test_changes_build_inputs.py": 467,
-    "scripts/ci/test_changes.py": 131,
     "boinc/scripts/onprem/test_held_archive.py": 129,
     "boinc/scripts/test_boinc_scripts.py": 128,
     "scripts/azure/test_env_scripts.py": 125,
+    "scripts/ci/test_changes_build_inputs.py": 81,
+    "scripts/ci/test_changes.py": 65,
     "boinc/scripts/onprem/controller/test_controller_units.py": 49,
     "scripts/ci/test_gpu_study_yiddish.py": 34,
     "boinc/scripts/onprem/feed-monitor/test_feed_monitor.py": 28,
@@ -191,9 +191,10 @@ def main(argv=None):
                   "temporary directory outside it (tempfile.TemporaryDirectory()):")
             print("\n".join(f"  {path}" for path in leaked))
             failed.append(("(checkout)", "left untracked files"))
-    print("\nSlowest modules:")
-    for item in sorted(timings, key=lambda item: item["seconds"], reverse=True)[:10]:
-        print(f'{item["seconds"]:8.3f}s {item["file"]}')
+    # Every module, to refresh WEIGHTS from a CI log.
+    print("\nTime per module, slowest first:")
+    for item in sorted(timings, key=lambda item: item["seconds"], reverse=True):
+        print(f'{item["seconds"]:8.3f}s {item["tests"]:4} tests {item["file"]}')
     if args.timings:
         args.timings.write_text(json.dumps(timings, indent=2) + "\n")
     return 1 if failed else 0
