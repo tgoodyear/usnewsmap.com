@@ -913,9 +913,13 @@ impl Server {
         }
 
         let started = Instant::now();
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("spawning {}", server_bin.display()))?;
+        let child = cmd.spawn().with_context(|| {
+            // `gpu::program_not_started` looks for the first words.
+            format!(
+                "llama-server did not start: spawning {}",
+                server_bin.display()
+            )
+        })?;
         shutdown::register(&child);
         control.set_child_pgid(Some(child.id()));
         let mut srv = Self {
@@ -938,10 +942,7 @@ impl Server {
                     }
                     .into());
                 }
-                bail!(
-                    "llama-server exited ({status}) before ready: {}",
-                    startup_failure_excerpt(&log_tail, 512)
-                );
+                bail!(exited_before_ready(status.code(), status, &log_tail));
             }
             if let Ok((200, _)) = http_request(port, "GET", "/health", None, Duration::from_secs(2))
             {
@@ -961,6 +962,20 @@ impl Server {
             }
         }
     }
+}
+
+/// What a `llama-server` that ended while it was loading reports. A crash or a refused model comes
+/// from a program that ran, so only Windows' own loader codes say that it did not start.
+fn exited_before_ready(code: Option<i32>, status: impl std::fmt::Display, log: &str) -> String {
+    let did_not_start = if crate::gpu::windows_did_not_load(code) {
+        "did not start, "
+    } else {
+        ""
+    };
+    format!(
+        "llama-server {did_not_start}exited ({status}) before ready: {}",
+        startup_failure_excerpt(log, 512)
+    )
 }
 
 /// What starting `llama-server` needs besides the binary, kept so a crop's retry can start it again.
@@ -1044,6 +1059,28 @@ impl Llama {
 mod guard_tests {
     use super::*;
     use std::io::Cursor;
+
+    /// Windows ends a program it will not load with a code of its own. Every other early exit comes
+    /// from a program that ran, whatever its log says.
+    #[test]
+    fn only_a_windows_loader_code_says_that_the_server_did_not_start() {
+        let program = |code: u32, log: &str| {
+            let status = format!("exit code: {code:#x}");
+            let said = exited_before_ready(Some(code.cast_signed()), status, log);
+            assert!(said.contains(" before ready: "), "{said}");
+            crate::gpu::program_not_started(&said.to_lowercase())
+        };
+        assert_eq!(program(0xC0E9_0002, ""), Some("blocked"));
+        assert_eq!(program(0xC000_0135, ""), Some("missing"));
+        assert_eq!(program(0xC000_0142, ""), Some("not_started"));
+        let log = "error: failed to open the model (os error 2)";
+        for code in [1, 0xC000_0005, 0xC000_0409] {
+            assert_eq!(program(code, log), None, "{code:#x}");
+        }
+        // Ended by a signal.
+        let said = exited_before_ready(None, "signal: 11 (SIGSEGV)", log);
+        assert_eq!(crate::gpu::program_not_started(&said), None);
+    }
 
     fn event(delta: &str) -> String {
         let v =
