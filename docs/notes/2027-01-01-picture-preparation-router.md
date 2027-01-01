@@ -1,6 +1,8 @@
 # Choosing a picture preparation from the picture: rules, PCA and embeddings
 
-**Status:** measured, not shipped · **Date:** January 2027 · **Measured on:** 7,200 English text blocks, one block per page, from 1,006 newspaper titles, read with Tesseract · **Code:** kept outside the repository, checksums [below](#where-the-numbers-come-from) · **Issues:** none
+**Status:** measured on cut-out text blocks only, not yet on whole pages, not shipped · **Date:** January 2027 · **Measured on:** 7,200 English text blocks, one block per page, from 1,006 newspaper titles, read with Tesseract · **Code:** kept outside the repository, checksums [below](#where-the-numbers-come-from) · **Issues:** none
+
+**Read this first.** Every figure here comes from single text blocks that were cut out before Tesseract saw them. Volunteers' computers and our own read whole pages, where Tesseract has to find the columns itself. We have not yet tested whether any of these results hold there.
 
 ## The question
 
@@ -76,7 +78,7 @@ All figures are changes in character distance from the plain grey reading, in pe
 - The reference is a stored reading of each block by a Claude model, not text checked by people. A separate check of the vote on 852 pictures from 28 pages with human text showed no harm. That is too few pages to rank methods.
 - The router analysis was exploratory. Many cuts and 15 variants were looked at, so small differences between methods are not findings. The gain-kept shares have no intervals.
 - Word positions were measured for the vote, not for the routers.
-- These are text blocks, not whole pages. Typeface was not labelled, so we can't say whether it matters.
+- Typeface was not labelled, so we can't say whether it matters.
 
 ## Where the numbers come from
 
@@ -101,14 +103,22 @@ The scripts, inputs and printed results are kept by the project and are not publ
 
 ## Outcome
 
-We will not route each block to a single form. The plan is to read once in grey, then use a small tree model on the picture measures and that reading's confidence to decide where to add the other four readings and vote. On a full page, preparing the pictures took 11 to 14 seconds, against about 137 seconds for the five readings, so the volunteer's computer can make each prepared picture, read it and throw it away.
+Nothing changes in how pages are read, and nothing is decided until the same forms and the same vote have been tested on whole pages.
 
-An embedding is not worth its cost in this router. It may still help to find kinds of page that the hand measures miss.
+On cut-out blocks, sending each block to one chosen form was clearly weaker than the vote. The best arrangement we found there was to read once in grey, then let a small tree model decide from the picture measures and that reading's confidence where to add the other four readings and vote. An embedding added too little to be worth its cost in that router. It may still help to find kinds of page that the hand measures miss.
+
+Whole pages can go differently for three reasons:
+
+- Tesseract finds the layout again in each prepared picture, so two readings can split the columns in different places. The words are then harder to line up for the vote.
+- Wolf's threshold uses the darkest pixel and the largest contrast of the whole picture. A black border or a photograph can shift it for every column.
+- flat80 uses one letter height for the whole picture, and a page has many.
+
+Time is not the obstacle. On a full page, preparing the pictures took 11 to 14 seconds (6 pages), against about 137 seconds for the five readings (3 pages). The volunteer's computer could make each prepared picture, read it and throw it away.
 
 ## What is left
 
-- Test the vote, and the choice of where to use it, on whole pages.
-- Train the shipped router on new labels, from the agreement between two other readers. This project does not train models on Claude's readings, so the labels used here stay study data.
+- Test the forms and the vote on whole pages first. The choice of where to vote comes after that.
+- If the gain holds, train a router on new labels, from the agreement between two other readers. This project does not train models on Claude's readings, so the labels used here stay study data.
 - Compute paper grey, unevenness and stroke width for stored pages. The stored quality features already include skew, blur, contrast, noise, ink density and line height.
 
-This note would be wrong if the vote's gain shrinks on whole pages, or if the saving from choosing where to vote does not hold with the new labels.
+The findings would not carry over to real pages if the vote's gain shrinks there. The saving from choosing where to vote also has to hold with the new labels.
