@@ -1,6 +1,6 @@
 # Choosing a picture preparation from the picture: rules, PCA and embeddings
 
-**Status:** measured, not shipped · **Date:** January 2027 · **Measured on:** 7,200 English text blocks, one a page, from 1,006 newspaper titles, read with Tesseract · **Code:** none in the repository · **Issues:** none
+**Status:** measured, not shipped · **Date:** January 2027 · **Measured on:** 7,200 English text blocks, one block per page, from 1,006 newspaper titles, read with Tesseract · **Code:** kept outside the repository, checksums [below](#where-the-numbers-come-from) · **Issues:** none
 
 ## The question
 
@@ -27,24 +27,25 @@ We then tried four ways of describing a block:
 - **Patch PCA:** a PCA of 16 × 16 pixel patches, learned without labels and pooled over the block.
 - **DINOv2-small:** a general image embedding, from four crops of 224 pixels at the scan's own size, reduced by PCA.
 
-The learned methods were scored by 10-fold cross-validation, with no newspaper title in both halves.
+The learned methods were scored by 10-fold cross-validation, with all blocks of a newspaper title kept in the same fold.
 
 ## What we measured
 
-All figures are changes in character distance from the plain grey reading, in percentage points; minus is better. Grey itself is at 23.70%. Brackets are 95% intervals over titles.
+All figures are changes in character distance from the plain grey reading, in percentage points. Minus is better. Grey itself is at 23.70%. Brackets are 95% intervals over titles.
 
 **Picking one form for each block**
 
-| Method                                                   | Change                   |
-| -------------------------------------------------------- | ------------------------ |
-| flat80 on every block                                    | +0.85 [+0.27, +1.44]     |
-| Two-cut-off rule (on the 6,200 test blocks)              | −0.71 [−0.95, −0.47]     |
-| Hand measures, PCA 8, linear                             | −0.82 [−1.06, −0.60]     |
-| Patch PCA, trees                                         | −1.10 [−1.35, −0.83]     |
-| Hand measures, trees                                     | −1.34 [−1.62, −1.06]     |
-| DINOv2, PCA 32, trees                                    | −1.34 [−1.58, −1.10]     |
-| Hand measures, patch PCA and DINOv2, two models averaged | −1.51 [−1.77, −1.26]     |
-| **Vote of five on every block, no router**               | **−3.12 [−3.43, −2.83]** |
+| Method                                                            | Change                   |
+| ----------------------------------------------------------------- | ------------------------ |
+| flat80 on every block                                             | +0.85 [+0.27, +1.44]     |
+| Two-cut-off rule (on the 6,200 test blocks)                       | −0.71 [−0.95, −0.47]     |
+| Hand measures, PCA 8, linear                                      | −0.82 [−1.06, −0.60]     |
+| Patch PCA, trees                                                  | −1.10 [−1.35, −0.83]     |
+| Hand measures, trees                                              | −1.34 [−1.62, −1.06]     |
+| DINOv2, PCA 32, trees                                             | −1.34 [−1.58, −1.10]     |
+| Hand measures, patch PCA and DINOv2, two models averaged          | −1.51 [−1.77, −1.26]     |
+| The same, with the grey reading's confidence and word count added | −1.60 [−1.86, −1.34]     |
+| **Vote of five on every block, no router**                        | **−3.12 [−3.43, −2.83]** |
 
 **Choosing which blocks get the five readings**
 
@@ -72,10 +73,31 @@ All figures are changes in character distance from the plain grey reading, in pe
 
 ### What the numbers don't show
 
-- The reference is a stored reading of each block by a Claude model, not text checked by people. A separate check of the vote on 852 pictures from 28 pages with human text showed no harm; that is too few pages to rank methods.
+- The reference is a stored reading of each block by a Claude model, not text checked by people. A separate check of the vote on 852 pictures from 28 pages with human text showed no harm. That is too few pages to rank methods.
 - The router analysis was exploratory. Many cuts and 15 variants were looked at, so small differences between methods are not findings. The gain-kept shares have no intervals.
 - Word positions were measured for the vote, not for the routers.
 - These are text blocks, not whole pages. Typeface was not labelled, so we can't say whether it matters.
+
+## Where the numbers come from
+
+The scripts, inputs and printed results are kept by the project and are not published, because they hold stored model readings or depend on them. These are the first 16 digits of each file's SHA-256, so a copy can be matched to this note.
+
+| File                                         | SHA-256            |
+| -------------------------------------------- | ------------------ |
+| Block list, first 1,000: `screen.jsonl`      | `0ef8e8d0bf70cbbc` |
+| Block list, other 6,200: `confirm.jsonl`     | `defcd8f64efd9a61` |
+| Preparations: `prep.py`                      | `17c1b03d8cbe2f70` |
+| Picture measures, script: `feat.py`          | `6525f49eacb7009c` |
+| Picture measures, values: `feat.clean.jsonl` | `477f96ecaa98fa99` |
+| Distances per block: `e.pkl`                 | `7274ef8e2219abf7` |
+| Groups and routers, script: `analyse.py`     | `e806819b8abfcc74` |
+| Groups and routers, output: `result.txt`     | `6ca75bbfaefe916d` |
+| Rule, script: `rule.py`                      | `83d949e61c1a7e02` |
+| Rule, output: `result-rule.txt`              | `3d8c980bfa6c2d3d` |
+| Embeddings, script: `emb.py`                 | `73e7ca680d22799f` |
+| Embeddings, values: `emb.npz`                | `bc154bcfb73a8a17` |
+| Comparison, script: `embcmp.py`              | `ec68b75214f20778` |
+| Comparison, output: `result-emb.txt`         | `5a4854f0828785f3` |
 
 ## Outcome
 
@@ -86,7 +108,7 @@ An embedding is not worth its cost in this router. It may still help to find kin
 ## What is left
 
 - Test the vote, and the choice of where to use it, on whole pages.
-- Train the shipped router on new labels, from the agreement between two other readers. The labels used here are for study only, because Anthropic's terms forbid using its models' output to train other models.
+- Train the shipped router on new labels, from the agreement between two other readers. This project does not train models on Claude's readings, so the labels used here stay study data.
 - Compute paper grey, unevenness and stroke width for stored pages. The stored quality features already include skew, blur, contrast, noise, ink density and line height.
 
 This note would be wrong if the vote's gain shrinks on whole pages, or if the saving from choosing where to vote does not hold with the new labels.
