@@ -26,7 +26,9 @@ use usnm_ocr_quality::slot::{resolve_slot_file, BoincControl};
 
 pub const ENV_LLAMA_SERVER: &str = "USNM_LLAMA_SERVER";
 
-pub(crate) const LOAD_DEADLINE: Duration = Duration::from_secs(300);
+/// How long `llama-server` may take to load the model. The graphics cards of computers with 8 GB
+/// of memory have needed more than 300 s. Callers keep it within the task's own time limit.
+pub(crate) const LOAD_DEADLINE: Duration = Duration::from_secs(900);
 
 /// The connection to `llama-server` broke before a whole reply arrived: an empty or garbled status
 /// line, a reset or early end, or a reply cut short. The process most likely died, so the crop

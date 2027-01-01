@@ -1,5 +1,8 @@
 //! The per-crop checkpoint a task resumes from.
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use usnm_ocr_contract::qwen::{Engine, Job, Reading, VERSION};
 use usnm_ocr_quality::slot::write_atomic;
 
@@ -33,6 +36,11 @@ pub struct QwenCheckpoint {
     /// The current run's GPU time as last saved, folded into `gpu_ms` when the next run starts.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub run_ms: u64,
+    /// How long the runs of this task have read crops so far, without the time BOINC had it
+    /// suspended: what the job's time limit counts, so a resumed task does not start it again.
+    /// Page mode does not use it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub elapsed_ms: u64,
     /// Notes on those restarts, newest last, for the diagnostics.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restart_log: Vec<String>,
@@ -137,6 +145,35 @@ impl QwenCheckpoint {
     }
 }
 
+/// How often the checkpoint is written while crops finish. The file holds every reading so far,
+/// so a unit of two thousand crops would otherwise write it two thousand times over.
+pub const SAVE_EVERY: Duration = Duration::from_secs(10);
+
+/// Writes the checkpoint at most once per [`SAVE_EVERY`], and when told to.
+#[derive(Debug, Default)]
+pub struct Saver {
+    last: Option<Instant>,
+    unsaved: bool,
+}
+
+impl Saver {
+    /// Something in the checkpoint changed: writes it if the last write is long enough ago.
+    pub fn changed(&mut self, cp: &QwenCheckpoint, work: &Path) {
+        self.unsaved = true;
+        if self.last.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
+            self.flush(cp, work);
+        }
+    }
+
+    /// Writes what has not been written yet. A write that fails is tried again the next time.
+    pub fn flush(&mut self, cp: &QwenCheckpoint, work: &Path) {
+        if self.unsaved {
+            self.unsaved = cp.save(work).is_err();
+            self.last = Some(Instant::now());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +206,7 @@ mod tests {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            elapsed_ms: 0,
             restart_log: vec![],
             crop_errors: errors,
             discarded_tokens: Default::default(),
@@ -194,6 +232,50 @@ mod tests {
         assert!(QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu").is_some());
     }
 
+    #[test]
+    fn crops_finished_in_quick_succession_are_written_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job = crate::test_support::write_qwen_unit(tmp.path());
+        let mut cp = QwenCheckpoint {
+            v: VERSION,
+            job_id: job.id.clone(),
+            engine: job.engine.clone(),
+            model: "m".into(),
+            device: "cpu".into(),
+            readings: vec![reading(&job.crops[0].id)],
+            generation_metadata: Default::default(),
+            temporary_exits: 0,
+            llama_restarts: 0,
+            gpu_ms: 0,
+            run_ms: 0,
+            elapsed_ms: 1,
+            restart_log: vec![],
+            crop_errors: vec![],
+            discarded_tokens: Default::default(),
+        };
+        let saved = || {
+            QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu").map_or(0, |c| c.readings.len())
+        };
+        let mut saver = Saver::default();
+        // Nothing changed, nothing written.
+        saver.flush(&cp, tmp.path());
+        assert_eq!(saved(), 0);
+        saver.changed(&cp, tmp.path());
+        assert_eq!(saved(), 1);
+        cp.readings.push(reading(&job.crops[1].id));
+        saver.changed(&cp, tmp.path());
+        assert_eq!(saved(), 1, "the last write was just now");
+        saver.flush(&cp, tmp.path());
+        assert_eq!(saved(), 2);
+        // Once the interval has passed, a change is written at once.
+        cp.readings.pop();
+        saver.last = Instant::now().checked_sub(SAVE_EVERY);
+        if saver.last.is_some() {
+            saver.changed(&cp, tmp.path());
+            assert_eq!(saved(), 1);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_page_mode_checkpoint_keeps_regions_that_failed_alone_in_any_order() {
@@ -211,6 +293,7 @@ mod tests {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            elapsed_ms: 0,
             restart_log: vec![],
             crop_errors: errors.iter().map(|e| (*e).to_owned()).collect(),
             discarded_tokens: Default::default(),

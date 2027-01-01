@@ -34,6 +34,10 @@ impl Diag {
             let _ = writeln!(self.0, "{body}");
         }
     }
+    /// Bytes written so far; [`Diag::finish`] cuts what passes [`MAX_DIAG`].
+    pub fn used(&self) -> usize {
+        self.0.len()
+    }
     pub fn finish(mut self) -> Vec<u8> {
         let limit = MAX_DIAG - 64;
         if self.0.len() > limit {

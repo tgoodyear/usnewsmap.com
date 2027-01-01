@@ -41,7 +41,7 @@ pub(crate) const ENV_COMPUTE_RESERVE: &str = "USNM_QWEN_COMPUTE_RESERVE_MIB";
 pub(crate) const CTX_PER_SLOT: u32 = 8192;
 const MIB: u64 = 1 << 20;
 /// What readings.json may hold: the contract's limit less room for the header and diag.
-const READINGS_BUDGET: usize = usnm_ocr_contract::qwen::MAX_READINGS - 64 * 1024;
+const READINGS_BUDGET: usize = usnm_ocr_contract::qwen::STAGE_MAX_READINGS - 64 * 1024;
 
 /// The memory model in the slot rule: the slot count that fits.
 ///
@@ -1350,7 +1350,10 @@ mod tests {
             readings: have,
         };
         let size = serde_json::to_vec_pretty(&file).unwrap().len();
-        assert!(size <= usnm_ocr_contract::qwen::MAX_READINGS, "{size}");
+        assert!(
+            size <= usnm_ocr_contract::qwen::STAGE_MAX_READINGS,
+            "{size}"
+        );
         assert!(
             size <= used + 4096,
             "the estimate never undercounts: {size} > {used}"
@@ -1373,6 +1376,7 @@ mod tests {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            elapsed_ms: 0,
             restart_log: vec![],
             crop_errors: vec![],
             discarded_tokens: Default::default(),

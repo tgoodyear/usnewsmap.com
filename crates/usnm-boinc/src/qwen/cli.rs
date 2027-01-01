@@ -49,8 +49,9 @@ pub enum QwenCommands {
         #[arg(long, default_value_t = 1)]
         bundle_size: usize,
         /// Crops a bundle page carries: 1, as before; up to 64 puts consecutive crops of one
-        /// language, group and dataset on a page, so a unit can hold about 250 crops (192 with full pages of 64). Needs
-        /// `--bundle-size` over 1 and a worker that reads job version 2 (pre-cut units).
+        /// language, group and dataset on a page, so a unit can hold up to 2,048 crops. Needs
+        /// `--bundle-size` over 1 and a worker that reads job version 2 (pre-cut units); above
+        /// 256 crops, 512 KiB of job or 4 MiB of readings, one after version 1.23.
         #[arg(long, default_value_t = 1)]
         crops_per_page: usize,
         /// Crops carry no reference text: collect writes readings and coverage, no CER/WER.

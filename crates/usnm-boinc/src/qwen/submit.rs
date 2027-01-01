@@ -1243,7 +1243,7 @@ mod tests {
             (Target::Native2b, 5e12),
             (Target::NativeXiaomi, 5e12),
         ] {
-            for (crops, times) in [(1, 1.0), (32, 1.0), (48, 1.5), (128, 4.0)] {
+            for (crops, times) in [(1, 1.0), (32, 1.0), (48, 1.5), (128, 4.0), (1920, 60.0)] {
                 j.crops = vec![crop.clone(); crops];
                 let limits = target.limits(&j);
                 let number = |s: &str| s.parse::<f64>().unwrap();

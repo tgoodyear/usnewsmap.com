@@ -14,8 +14,18 @@ use usnm_ocr_quality::slot::write_atomic;
 
 /// Restarts of `llama-server`, each followed by another try, before a crop gives up its slot run.
 pub(crate) const MAX_CROP_RETRIES: u32 = 2;
-/// Times one task may ask the client to restart it for a failing crop.
+/// Times one task may ask the client to restart it for a failing crop; a unit of more than
+/// [`CROPS_PER_EXIT_BUDGET`] crops may more often, but never more than this at one crop.
 pub(crate) const MAX_TEMPORARY_EXITS: u32 = 3;
+/// A longer unit meets a card's rare faults more often, and failing it loses every crop read so
+/// far, so it gets [`MAX_TEMPORARY_EXITS`] for each this many crops.
+pub(crate) const CROPS_PER_EXIT_BUDGET: usize = 256;
+
+/// The temporary exits a unit of `crops` crops may take in all.
+pub(crate) fn exit_budget(crops: usize) -> u32 {
+    let parts = crops.div_ceil(CROPS_PER_EXIT_BUDGET).max(1);
+    MAX_TEMPORARY_EXITS.saturating_mul(u32::try_from(parts).unwrap_or(u32::MAX))
+}
 /// How long the client waits before it restarts the task.
 pub(crate) const TEMPORARY_EXIT_DELAY_SECS: u32 = 60;
 
@@ -87,8 +97,14 @@ pub(crate) fn run_crop<S, T>(
 }
 
 /// Writes the file that asks the BOINC client to restart the task after a delay, as
-/// `boinc_temporary_exit()` does; `attempt` is this task's count of such exits, this one included.
-pub(crate) fn write_temporary_exit(work: &Path, attempt: u32, reason: &str) -> anyhow::Result<()> {
+/// `boinc_temporary_exit()` does; `attempt` is this task's count of such exits, this one
+/// included, of the `budget` it has.
+pub(crate) fn write_temporary_exit(
+    work: &Path,
+    attempt: u32,
+    budget: u32,
+    reason: &str,
+) -> anyhow::Result<()> {
     let first_line: String = reason
         .lines()
         .next()
@@ -100,7 +116,7 @@ pub(crate) fn write_temporary_exit(work: &Path, attempt: u32, reason: &str) -> a
     write_atomic(
         &work.join(TEMPORARY_EXIT_FILE),
         format!(
-            "{TEMPORARY_EXIT_DELAY_SECS}\nllama-server connection failed ({attempt}/{MAX_TEMPORARY_EXITS}): {first_line}\n"
+            "{TEMPORARY_EXIT_DELAY_SECS}\nllama-server connection failed ({attempt}/{budget}): {first_line}\n"
         )
         .as_bytes(),
     )
@@ -111,6 +127,13 @@ mod tests {
     use super::*;
     use crate::server::{Deadline, HttpStatus};
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn a_long_unit_gets_more_temporary_exits_and_a_short_one_as_many_as_before() {
+        for (crops, budget) in [(0, 3), (1, 3), (32, 3), (256, 3), (257, 6), (1920, 24)] {
+            assert_eq!(exit_budget(crops), budget, "{crops}");
+        }
+    }
 
     fn status() -> anyhow::Error {
         anyhow::Error::new(HttpStatus("llama-server status 500: boom".into()))
@@ -396,7 +419,13 @@ mod tests {
     #[test]
     fn the_temporary_exit_file_has_the_boinc_format() {
         let tmp = tempfile::tempdir().unwrap();
-        write_temporary_exit(tmp.path(), 2, "c07: malformed HTTP response\nsecond line").unwrap();
+        write_temporary_exit(
+            tmp.path(),
+            2,
+            MAX_TEMPORARY_EXITS,
+            "c07: malformed HTTP response\nsecond line",
+        )
+        .unwrap();
         let file = std::fs::read_to_string(tmp.path().join(TEMPORARY_EXIT_FILE)).unwrap();
         let mut lines = file.lines();
         assert_eq!(lines.next(), Some("60"));

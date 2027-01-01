@@ -509,7 +509,7 @@ class SpoolAccount(unittest.TestCase):
         self.assertRegex(module, r'pub fn units\(root: &Path\) -> PathBuf \{\s*root\.join\("units"\)')
         contract = (REPO / "crates/usnm-ocr-contract/src/qwen.rs").read_text()
         self.assertIn('format!("usnm_qwen_{}", self.id)', contract)
-        self.assertRegex(contract, r"pub const MAX_JOB_JSON: usize = 512 \* 1024;")
+        self.assertRegex(contract, r"pub const MAX_JOB_JSON: usize = 4 \* 1024 \* 1024;")
         collect = (REPO / "crates/usnm-boinc/src/quality/collect.rs").read_text()
         self.assertIn('spool.join(format!("{workunit}__file_{n}"))', collect)
         for marker in tool.GAVE_UP:

@@ -260,7 +260,8 @@ pub enum BundleVerdict {
     /// the unit inconclusive.
     Unit,
     /// Each page on its own (#1435): the pair passes once every page's
-    /// record is written and at least half of the pages agree.
+    /// record is written and at least half of the pages agree. A benchmark pair passes once at
+    /// least half of its crops agree, and leaves no record.
     PageV1,
 }
 
@@ -477,10 +478,15 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         && verdict.is_err()
         && !page_verdicts.is_empty()
         && same_crops(&la, &lb)
-        && pages_settle(agreed_pages, page_verdicts.len())
+        && pages_settle(
+            agreeing_crops(&crops, worded.as_ref(), min_dice),
+            crops.len(),
+        )
     {
-        // A benchmark bundle settles by its pages as any bundle does, in memory: nothing
-        // repacks its disagreeing pages, so it needs no marker.
+        // A benchmark bundle settles as any bundle does, in memory: nothing repacks its
+        // disagreeing pages, so it needs no marker. Its pages only group unrelated crops, so the
+        // crops are counted: with one crop a page that is the same count, and a page of 60 is
+        // not lost to the one crop two cards read differently.
         verdict = Ok(());
         settled_by_pages = true;
     } else if bundle_verdict == BundleVerdict::PageV1
@@ -563,6 +569,24 @@ fn worded_crops<'a>(
         .filter(|c| c.read == (true, true) && !(no_word(a, &c.id) && no_word(b, &c.id)))
         .map(|c| c.id.as_str())
         .collect()
+}
+
+/// How many crops agree by the rule [`qwen::agree_pages`] applies to a page of one crop, and under
+/// `strict-v2` hold a word on either side.
+fn agreeing_crops(
+    crops: &[qwen::CropAgreement],
+    worded: Option<&std::collections::HashSet<&str>>,
+    min_dice: f64,
+) -> usize {
+    crops
+        .iter()
+        .filter(|c| {
+            c.refused.0 == c.refused.1
+                && c.read == (true, true)
+                && c.dice.is_none_or(|d| d >= min_dice)
+                && worded.is_none_or(|w| w.contains(c.id.as_str()))
+        })
+        .count()
 }
 
 /// Under `strict-v2`, a page that agreed only on crops with no word on

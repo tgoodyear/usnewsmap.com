@@ -258,6 +258,140 @@ fn a_restarted_server_that_answers_with_text_finishes_the_unit() {
     assert_eq!(launches(&state), 2);
 }
 
+/// Reads every crop, except that it dies at any request holding the text in `__STATE__/poison`.
+/// Counts its launches and requests.
+const POISON_STUB: &str = r#"#!/usr/bin/env python3
+import http.server, json, os, sys
+state = "__STATE__"
+port = int(sys.argv[sys.argv.index("--port") + 1])
+poison = open(os.path.join(state, "poison"), "rb").read()
+open(os.path.join(state, "log"), "a").write("launch\n")
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers()
+        self.wfile.write(b"ok")
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        open(os.path.join(state, "log"), "a").write("request\n")
+        if poison in body:
+            os._exit(1)
+        if b'"stream":true' in body:
+            ev = {"choices": [{"delta": {"content": "a reading"}, "finish_reason": "stop"}], "usage": {"completion_tokens": 3}}
+            out = ("data: %s\n\ndata: [DONE]\n\n" % json.dumps(ev)).encode()
+            ctype = "text/event-stream"
+        else:
+            out = json.dumps({"choices": [{"message": {"content": "a reading"}, "finish_reason": "stop"}], "usage": {"completion_tokens": 3}}).encode()
+            ctype = "application/json"
+        self.send_response(200); self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(out))); self.send_header("Connection", "close"); self.end_headers()
+        self.wfile.write(out)
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+
+/// 1,920 crops, of which the 1,901st kills the server each time it is sent: the crops before it
+/// are read once, the task restarts three times for it, and the unit then ends without it.
+#[test]
+fn a_unit_of_1920_crops_loses_only_the_crop_that_keeps_killing_the_server() {
+    use base64::Engine as _;
+    const WIDE: usize = 1900;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = crate::test_support::write_precut_unit(&slot, 60, WIDE);
+    assert_eq!(job.crops.len(), 1920);
+    // The start of the wide crop's PNG, which holds its width.
+    let png = crop_png(
+        &image::DynamicImage::new_luma8(41, 24),
+        &Crop {
+            rect: [0, 0, 41, 24],
+            ..job.crops[WIDE].clone()
+        },
+    )
+    .unwrap();
+    let start = base64::engine::general_purpose::STANDARD.encode(&png[..24]);
+    std::fs::write(state.join("poison"), start).unwrap();
+    std::fs::write(
+        slot.join("llama-server"),
+        POISON_STUB.replace("__STATE__", &state.to_string_lossy()),
+    )
+    .unwrap();
+
+    for exit in 1..=MAX_TEMPORARY_EXITS {
+        run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+        let t = std::fs::read_to_string(slot.join(TEMPORARY_EXIT_FILE)).unwrap();
+        assert!(t.contains(&format!("({exit}/24)")), "{t}");
+        let cp = QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu").unwrap();
+        assert_eq!(cp.readings.len(), WIDE, "nothing read is lost");
+        assert!(cp.elapsed_ms > 0);
+    }
+    run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+    assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+    let result: ResultManifest =
+        serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+    assert_eq!(result.outcome, Outcome::Ok);
+    let diag = std::fs::read(slot.join(DIAG_FILE)).unwrap();
+    let readings = result
+        .check(&std::fs::read(slot.join(READINGS_FILE)).unwrap(), &diag)
+        .unwrap();
+    assert_eq!(readings.readings.len(), 1919);
+    assert_eq!(readings.refused, [job.crops[WIDE].id.clone()]);
+    assert_eq!(
+        readings.diag[usnm_ocr_contract::qwen::LOOP_BITS_KEY].len(),
+        480
+    );
+    // The generation records are cut short, not what follows them.
+    let diag = String::from_utf8(diag).unwrap();
+    assert!(diag.contains("more crops left out, no room"));
+    assert!(diag.contains("== llama-server restarts (whole task)"));
+    assert!(!diag.contains("[diagnostics cut at the size limit]"));
+    // Three tries at the crop in each of the four runs, every other crop once.
+    let log = std::fs::read_to_string(state.join("log")).unwrap();
+    assert_eq!(log.matches("request").count(), 1919 + 4 * 3);
+    assert!(!slot.join(CHECKPOINT_FILE).exists());
+}
+
+/// The time limit counts what earlier runs of the task used.
+#[test]
+fn a_resumed_task_goes_on_with_the_time_it_had_left() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = write_qwen_unit(&slot);
+    let cp = |elapsed_ms| QwenCheckpoint {
+        v: VERSION,
+        job_id: job.id.clone(),
+        engine: job.engine.clone(),
+        model: "qwen3-vl-2b-q8".into(),
+        device: "cpu".into(),
+        readings: vec![],
+        generation_metadata: BTreeMap::new(),
+        temporary_exits: 0,
+        llama_restarts: 0,
+        gpu_ms: 0,
+        run_ms: 0,
+        elapsed_ms,
+        restart_log: vec![],
+        crop_errors: vec![],
+        discarded_tokens: BTreeMap::new(),
+    };
+    for (elapsed_ms, outcome) in [(120_000, Outcome::Timeout), (1_000, Outcome::Ok)] {
+        let _ = std::fs::remove_file(state.join("launches"));
+        cp(elapsed_ms).save(&slot).unwrap();
+        run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
+        let result: ResultManifest =
+            serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+        assert_eq!(result.outcome, outcome, "{elapsed_ms}");
+    }
+}
+
 /// Fails its first launch as a server whose port was taken between the client choosing it and
 /// the server binding it does, then runs `llama-server.stub` with the same arguments.
 const PORT_TAKEN_WRAPPER: &str = r#"#!/usr/bin/env python3

@@ -15,7 +15,8 @@ use usnm_ocr_contract::{
     quality::{Input, MAX_SCAN},
     qwen::{
         BundlePage, Crop, Engine, Job, Outcome, Precut, Snippet, MAX_BUNDLE_CROPS,
-        MAX_BUNDLE_PAGES, MAX_CROPS, MAX_JOB_JSON, MAX_READINGS, VERSION,
+        MAX_BUNDLE_PAGES, MAX_CROPS, MAX_DEADLINE_SECS, MAX_JOB_JSON, MAX_READINGS,
+        STAGE_MAX_BUNDLE_CROPS, VERSION,
     },
 };
 use usnm_ocr_quality::align::{align, Op};
@@ -96,9 +97,9 @@ pub struct Options {
     pub bundle_size: usize,
     /// Crops a bundle page carries: 1, as before; more, up to [`MAX_CROPS`], puts consecutive
     /// crops of one language, group and dataset on a page, so a unit can hold more than
-    /// [`MAX_BUNDLE_PAGES`]. [`MAX_READINGS`] ends it near 250 crops, and at 192 with pages
-    /// of 64. Such a unit is pre-cut (#2089) and
-    /// needs a worker that reads job version 2.
+    /// [`MAX_BUNDLE_PAGES`], up to [`MAX_BUNDLE_CROPS`]. Such a unit is pre-cut (#2089) and
+    /// needs a worker that reads job version 2; one past the `STAGE_MAX_*` limits (about 250
+    /// crops) needs an app version after 1.23.
     pub crops_per_page: usize,
     /// Stage crops that carry no reference text (#2309's canary): rows must have no
     /// transcription, and collect writes readings and coverage but no CER/WER.
@@ -255,6 +256,17 @@ fn group(
     Ok(out)
 }
 
+/// A pre-cut unit's deadline: one crop's, once per crop. A unit within the limits of every
+/// released app version keeps the staged units' ceiling; a larger one may run up to
+/// [`MAX_DEADLINE_SECS`].
+fn unit_deadline(per_crop_secs: u32, crops: usize) -> u32 {
+    if crops <= STAGE_MAX_BUNDLE_CROPS {
+        return super::stage::bundle_deadline(per_crop_secs, crops);
+    }
+    let crops = u32::try_from(crops).unwrap_or(u32::MAX);
+    per_crop_secs.saturating_mul(crops).min(MAX_DEADLINE_SECS)
+}
+
 /// The unit that holds `pages`. Pre-cut, its `page.jpg` is the crop files end to end, which is
 /// what the pages' images are too, and a snippet names each.
 fn unit_job(pages: &[Group], blob: Input, precut: bool) -> anyhow::Result<Job> {
@@ -268,7 +280,7 @@ fn unit_job(pages: &[Group], blob: Input, precut: bool) -> anyhow::Result<Job> {
         return Ok(job);
     }
     // The staged time limit is for one crop, as in a unit of one crop a page.
-    let limit = |secs| super::stage::bundle_deadline(secs, job.crops.len());
+    let limit = |secs| unit_deadline(secs, job.crops.len());
     (job.cpu_timeout_secs, job.gpu_timeout_secs) = (
         limit(jobs[0].cpu_timeout_secs),
         limit(jobs[0].gpu_timeout_secs),
@@ -801,9 +813,11 @@ pub fn collect(root: &Path, spool: &Path, out: &Path) -> anyhow::Result<Summary>
                     .collect();
                 ids.sort_unstable();
                 ids.dedup();
+                let known: std::collections::BTreeSet<&str> =
+                    unit.crops.iter().map(|c| c.id.as_str()).collect();
                 ensure!(
                     ids.len() == loaded.readings.readings.len()
-                        && ids.iter().all(|id| unit.crops.iter().any(|c| c.id == *id)),
+                        && ids.iter().all(|id| known.contains(id)),
                     "unexpected readings"
                 );
                 if result.outcome == Outcome::Ok {
@@ -1262,18 +1276,114 @@ mod tests {
     }
 
     #[test]
-    fn a_pre_cut_unit_stops_before_its_readings_could_pass_their_limit() {
+    fn a_pre_cut_unit_ends_at_the_crop_limit() {
         let tmp = tempfile::tempdir().unwrap();
         let mut opts = fixture_n(tmp.path(), MAX_BUNDLE_CROPS + 4);
         opts.bundle_size = MAX_BUNDLE_PAGES;
         opts.crops_per_page = MAX_CROPS;
-        let sizes: Vec<usize> = staged(&opts)
-            .bundles
-            .iter()
-            .map(|b| b.crops.len())
+        let manifest = staged(&opts);
+        let sizes: Vec<usize> = manifest.bundles.iter().map(|b| b.crops.len()).collect();
+        assert_eq!(sizes, [MAX_BUNDLE_CROPS, 4]);
+        // A full unit's longest possible `readings.json` still passes the upload limit.
+        let longest = super::super::stage::longest_readings_len(std::slice::from_ref(
+            &manifest.bundles[0].job,
+        ))
+        .unwrap();
+        assert!(longest <= MAX_READINGS, "{longest}");
+    }
+
+    #[test]
+    fn a_unit_within_the_released_apps_limits_keeps_its_deadline() {
+        for crops in [1, 32, 192, STAGE_MAX_BUNDLE_CROPS] {
+            assert_eq!(
+                unit_deadline(600, crops),
+                crate::qwen::stage::bundle_deadline(600, crops)
+            );
+        }
+        assert_eq!(unit_deadline(60, STAGE_MAX_BUNDLE_CROPS), 14_400);
+        assert_eq!(unit_deadline(60, 400), 24_000);
+        assert_eq!(unit_deadline(60, 1920), MAX_DEADLINE_SECS);
+    }
+
+    /// 32 pages of 60 crops, from staging to scores: what a 20 to 40 minute job holds.
+    #[test]
+    fn a_unit_of_1920_crops_is_staged_opened_validated_and_collected() {
+        use crate::qwen::validate::{compare_with, BundleVerdict, Compare, Rule};
+        const CROPS: usize = 1920;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = fixture_n(tmp.path(), CROPS);
+        opts.bundle_size = MAX_BUNDLE_PAGES;
+        opts.crops_per_page = 60;
+        assert_eq!(stage(&opts).unwrap(), 1);
+        let manifest = staged(&opts);
+        let unit = &manifest.bundles[0];
+        assert_eq!((unit.job.pages.len(), unit.crops.len()), (32, CROPS));
+        assert_eq!(unit.job.gpu_timeout_secs, MAX_DEADLINE_SECS);
+
+        // The worker's reads, with its own limits.
+        let dir = units(&opts.root).join(&unit.job.id);
+        let json = crate::read(&dir.join(crate::qwen::JOB_FILE), MAX_JOB_JSON).unwrap();
+        let job: Job = serde_json::from_slice(&json).unwrap();
+        job.validate().unwrap();
+        let blob = std::fs::read(dir.join(PAGE_FILE)).unwrap();
+        usnm_ocr_quality::qwen_pages::QwenPages::open(&job, &blob).unwrap();
+
+        // `off(i)` says whether the host reads crop `i` unlike the others.
+        let host = |name: &str, off: &dyn Fn(usize) -> bool| {
+            let spool = tmp.path().join(name);
+            std::fs::create_dir(&spool).unwrap();
+            let texts: Vec<(String, String)> = (job.crops.iter().enumerate())
+                .map(|(i, c)| {
+                    let text = if off(i) { "other words" } else { "READ text" };
+                    (c.id.clone(), format!("{text} {i}"))
+                })
+                .collect();
+            spool_result(&spool, &job, Outcome::Ok, &texts);
+            outputs().map(|n| spool.join(format!("{}__file_{n}", job.workunit())))
+        };
+        let judge = |a: &[PathBuf], b: &[PathBuf], rule, bundle_verdict| {
+            compare_with(
+                a,
+                b,
+                Compare {
+                    min_dice: 0.7,
+                    rule,
+                    bundle_verdict,
+                    log: Some(&tmp.path().join("pairs.jsonl")),
+                    pages: Some(&tmp.path().join("pages")),
+                    crop_states: Some(&tmp.path().join("states")),
+                    guard_job: None,
+                },
+            )
+        };
+        let first = host("first", &|_| false);
+        crate::qwen::validate::check(&first, None).unwrap();
+        // The twin reads one crop of every page differently, so no whole page agrees.
+        let twin = host("twin", &|i| i % 60 == 7);
+        let stranger = host("stranger", &|i| i % 60 > 20);
+        for rule in [Rule::StrictV1, Rule::StrictV2] {
+            assert!(judge(&first, &twin, rule, BundleVerdict::Unit).is_err());
+            judge(&first, &twin, rule, BundleVerdict::PageV1).unwrap();
+            judge(&twin, &first, rule, BundleVerdict::PageV1).unwrap();
+            assert!(judge(&first, &stranger, rule, BundleVerdict::PageV1).is_err());
+        }
+        judge(&first, &first, Rule::StrictV1, BundleVerdict::Unit).unwrap();
+        for kept in ["pairs.jsonl", "pages", "states"] {
+            assert!(!tmp.path().join(kept).exists(), "{kept}");
+        }
+
+        let out = tmp.path().join("out");
+        let s = collect(&opts.root, &tmp.path().join("first"), &out).unwrap();
+        assert_eq!((s.expected, s.returned, s.pending), (CROPS, CROPS, 0));
+        let hypotheses = score::read_jsonl(&out.join("hypotheses.jsonl")).unwrap();
+        assert_eq!(hypotheses.len(), CROPS);
+        let of: HashMap<&str, usize> = (unit.crops.iter().enumerate())
+            .map(|(i, c)| (c.as_str(), i))
             .collect();
-        // A fourth page of 64 would make the longest `readings.json` larger than MAX_READINGS.
-        assert_eq!(sizes, [192, 68]);
+        for h in &hypotheses {
+            let i = of[h["crop_id"].as_str().unwrap()];
+            assert_eq!(h["text"], format!("READ text {i}"));
+        }
     }
 
     /// Stages one crop per letter of `sources`, each letter a source with its own 20,000-byte
