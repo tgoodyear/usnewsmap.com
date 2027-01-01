@@ -45,7 +45,7 @@ use sha2::{Digest, Sha256};
 use usnm_congress::fetch::Fetch;
 use usnm_core::ids::PageKey;
 pub use usnm_core::ids::{PSU_BATCH_PREFIX, PSU_SITE};
-use usnm_core::text::{text_status, TextStatus};
+use usnm_core::text::{normalize_ocr, text_status, TextStatus};
 use usnm_store::{ObjectStore, StoreError};
 
 use crate::raw;
@@ -809,7 +809,8 @@ fn own_name(base: &str, version: u16) -> anyhow::Result<String> {
     Ok(format!("{base}_old{:02}_ver{version:02}", 100 - version))
 }
 
-/// The pages in a retained archive, and whether each has usable text.
+/// The pages in a retained archive, and whether each has usable text, judged
+/// as `CuratedRow::from_ocr` does.
 async fn archive_pages(
     store: &dyn ObjectStore,
     m: &raw::Manifest,
@@ -823,7 +824,7 @@ async fn archive_pages(
     let pages = tokio::task::spawn_blocking(move || {
         let mut pages = HashMap::new();
         crate::archive::read_pages_from(reader, |p| {
-            let ok = text_status(&p.text) == TextStatus::Ok;
+            let ok = text_status(&normalize_ocr(&p.text)) == TextStatus::Ok;
             pages.insert(p.key, ok);
             Ok(())
         })?;
@@ -2339,12 +2340,16 @@ mod tests {
         let store = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
         let store = store.as_ref();
         let (p1, p2) = ((1, TEXT), (2, TEXT));
+        let padded = format!("a{}b", " ".repeat(30));
         let mut list = vec![
             stored(store, "psu_pst_cut_ver01", &[p1, p2]).await,
             stored(store, "psu_pst_cut_ver02", &[p1]).await,
             // The newer copy of page 2 has no text.
             stored(store, "psu_pst_blank_ver01", &[p1, p2]).await,
             stored(store, "psu_pst_blank_ver02", &[p1, (2, "")]).await,
+            // It has text, but too little once the spaces are normalized.
+            stored(store, "psu_pst_pad_ver01", &[p1, p2]).await,
+            stored(store, "psu_pst_pad_ver02", &[p1, (2, &padded)]).await,
             // The older one has none either.
             stored(store, "psu_pst_both_ver01", &[p1, (2, "")]).await,
             stored(store, "psu_pst_both_ver02", &[p1, (2, "")]).await,
@@ -2366,6 +2371,8 @@ mod tests {
                 "psu_pst_cut_ver02",
                 "psu_pst_blank_old99_ver01",
                 "psu_pst_blank_ver02",
+                "psu_pst_pad_old99_ver01",
+                "psu_pst_pad_ver02",
                 "psu_pst_both_ver01",
                 "psu_pst_both_ver02",
             ]
