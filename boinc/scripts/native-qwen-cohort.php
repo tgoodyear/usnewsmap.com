@@ -397,6 +397,8 @@ function native_qwen_cohort_validate($workunit, $results, $plan_class, $ordinary
             count($results) !== 0 || intval($workunit->transitioner_flags ?? 0) !== 2
             || intval($workunit->transition_time ?? 0) <= time()
             || intval($workunit->need_validate ?? 0) !== 0
+            // A pin keeps the test hosts' replicas on the version under test (native_qwen_pin_validate).
+            || ($plan_class === "nvidia_cuda_8b" && intval($workunit->app_version_num ?? 0) <= 0)
         ) : count($results) !== 2))) {
         throw new RuntimeException($ordinary_canary
             ? "AMD ordinary canary requires one unassigned, unbound quorum-2 workunit with two unsent replicas"
@@ -406,6 +408,21 @@ function native_qwen_cohort_validate($workunit, $results, $plan_class, $ordinary
         if (intval($result->server_state) !== 2 || intval($result->sent_time) !== 0) {
             throw new RuntimeException("Enable requires two unsent results; use --stop to close any campaign");
         }
+    }
+}
+
+// A targeted CUDA unit is pinned to a version number that only the CUDA class has among the loaded
+// versions: with another class on that number, a test host could read it through that class.
+function native_qwen_pin_validate($workunit, $versions, $plan_class) {
+    $pin = intval($workunit->app_version_num ?? 0);
+    $classes = [];
+    foreach ($versions as $version) {
+        if (intval($version->version_num) === $pin && intval($version->deprecated) === 0) {
+            $classes[] = $version->plan_class;
+        }
+    }
+    if ($pin <= 0 || array_unique($classes) !== [$plan_class]) {
+        throw new RuntimeException("Targeted staging needs app_version_num set to a loaded version that only $plan_class has");
     }
 }
 
@@ -816,6 +833,12 @@ function native_qwen_cohort_main() {
                 native_qwen_cohort_validate($wu, $results,
                     $plan_class === "shared_8b" ? "nvidia_vulkan_8b" : $plan_class, $ordinary_canary,
                     $ordinary_canary ? BoincDb::get()->count("assignment", "workunitid=$current") : 0);
+                // Its assignment rows are added after the window opens, so there are none to count
+                // yet; without them or results BOINC has nothing of this unit to send.
+                if ($plan_class === "nvidia_cuda_8b" && count($results) === 0) {
+                    native_qwen_pin_validate($wu,
+                        BoincAppVersion::enum("appid=".intval($wu->appid)." AND deprecated=0"), $plan_class);
+                }
             }
           }
         };

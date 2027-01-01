@@ -1242,7 +1242,25 @@ native_qwen_cohort_validate($wu, $results, "nvidia_vulkan_8b");
 $wu->transitioner_flags = 2; $wu->transition_time = 2147483647; $wu->need_validate = 0;
 native_qwen_cohort_validate($wu, [], "amd_vulkan_8b");
 // CUDA 8B also takes that targeted staging; no other class does.
+// Its unit must be pinned to a version, which no other class may have.
+$refused = false;
+try { native_qwen_cohort_validate($wu, [], "nvidia_cuda_8b"); }
+catch (RuntimeException $e) { $refused = true; }
+assert($refused);
+$wu->app_version_num = 124;
 native_qwen_cohort_validate($wu, [], "nvidia_cuda_8b");
+$version = fn($num, $class, $deprecated = 0) =>
+    (object)["version_num"=>$num, "plan_class"=>$class, "deprecated"=>$deprecated];
+$cuda = [$version(124, "nvidia_cuda_8b"), $version(124, "nvidia_cuda_8b"), $version(122, "nvidia_vulkan_8b")];
+native_qwen_pin_validate($wu, $cuda, "nvidia_cuda_8b");
+native_qwen_pin_validate($wu, array_merge($cuda, [$version(124, "nvidia_vulkan_8b", 1)]), "nvidia_cuda_8b");
+foreach ([[], [$version(124, "nvidia_cuda_8b", 1)], [$version(122, "nvidia_cuda_8b")],
+          array_merge($cuda, [$version(124, "nvidia_vulkan_8b")])] as $versions) {
+    $refused = false;
+    try { native_qwen_pin_validate($wu, $versions, "nvidia_cuda_8b"); }
+    catch (RuntimeException $e) { $refused = true; }
+    assert($refused);
+}
 foreach (["intel_vulkan_8b", "nvidia_vulkan_8b"] as $class) {
     $refused = false;
     try { native_qwen_cohort_validate($wu, [], $class); }

@@ -278,10 +278,10 @@ stay as they are. A card that both the CUDA class and the Vulkan class admit get
 closing CUDA leaves that card on Vulkan. Open it in three steps, each previewed first:
 
 1. One workunit on project computers. Stage it with `create_work --no_new_results` and
-   `--app_version_num` set to a version that only the CUDA class has. Open the window for it, then
-   add one assignment row per test host. The window takes this staging (no results,
-   `TRANSITION_NO_NEW_RESULTS`, a future transition time) as well as an ordinary pair of unsent
-   results.
+   `--app_version_num` set to a loaded version that only the CUDA class has; the window refuses a
+   unit without that pin. Open the window for it, then add one assignment row per test host. The
+   window takes this staging (no results, `TRANSITION_NO_NEW_RESULTS`, a future transition time) as
+   well as an ordinary pair of unsent results.
 2. Up to ten ordinary workunits for volunteers: `--workunit ID --workunit-end ID`.
 3. All work: `--plan-class nvidia_cuda_8b --general`. Its marker is
    `usnm-nvidia-cuda-general-admission-v1`. Deploy a server image whose `refresh-plan-policy.py`
