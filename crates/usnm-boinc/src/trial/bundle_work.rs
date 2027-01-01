@@ -41,7 +41,7 @@ const SAVE_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 
 /// When the client gave no deadline: how long after the unit's first start it starts new work.
 const NO_DEADLINE_SECS: f64 = 48.0 * 3600.0;
 
-/// The reading that the engine is at.
+/// The reading that the engine is at. While its page is measured first, it has no starts yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Now {
     page: usize,
@@ -383,8 +383,11 @@ fn decoded<T>(
     Ok((width, height, made))
 }
 
-fn measured(scan: (&Path, &Page)) -> anyhow::Result<Measures> {
-    let (.., m) = decoded(scan, prepare::measure)?;
+fn measured(
+    scan: (&Path, &Page),
+    measure: fn(Grey) -> prepare::Measures,
+) -> anyhow::Result<Measures> {
+    let (.., m) = decoded(scan, measure)?;
     Ok(Measures {
         capital: m.capital.height,
         letters: m.capital.parts as u64,
@@ -768,9 +771,17 @@ impl Unit<'_> {
     /// be run again later.
     async fn measure(&mut self, p: usize) -> anyhow::Result<bool> {
         let last = self.last_start(self.job.reading_margin_secs);
+        // From here on the page is under way, also after a stop.
+        self.checkpoint.now = Some(Now {
+            page: p,
+            reading: 0,
+            starts: 0,
+        });
+        self.save()?;
         let (scans, page) = (self.work.join(SCANS_FILE), self.job.pages[p].clone());
+        let measure = self.bench.measure;
         let mut spent = Spent::new(&mut self.checkpoint, self.work);
-        let measure = aside(move || measured((&scans, &page)), last, &mut spent);
+        let measure = aside(move || measured((&scans, &page), measure), last, &mut spent);
         // A label of its own, so that running out of memory here doesn't count against the page.
         let Some(measures) = self.bench.memory.read(&format!("m{p}"), measure).await? else {
             return Ok(false);

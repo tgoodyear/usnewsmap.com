@@ -21,6 +21,7 @@ struct Slot {
     bin: tempfile::TempDir,
     job: Job,
     prepare: fn(Grey, Preparation) -> Option<Vec<u8>>,
+    measure: fn(Grey) -> prepare::Measures,
 }
 
 /// A small JPEG that starts with a comment: the page's number.
@@ -176,6 +177,7 @@ impl Slot {
             bin,
             job,
             prepare: prepare::prepare,
+            measure: prepare::measure,
         }
     }
 
@@ -209,6 +211,7 @@ impl Slot {
             memory,
             check_installed: |_| Ok(()),
             prepare: self.prepare,
+            measure: self.measure,
         };
         unit(self.work(), &read_job(self.work())?, &bench).await
     }
@@ -1316,4 +1319,32 @@ async fn the_time_of_a_preparation_is_saved_while_it_runs_and_when_it_fails() {
     let error = slot.run().await.unwrap_err();
     assert!(format!("{error:#}").contains("no preparation"), "{error:#}");
     assert!(slot.checkpoint().seconds >= 1.0);
+}
+
+#[tokio::test]
+async fn a_page_stopped_while_it_is_measured_is_under_way() {
+    let mut slot = prepared_slot();
+    slot.measure = |page| {
+        std::thread::sleep(Duration::from_secs(2));
+        prepare::measure(page)
+    };
+    let measuring = async {
+        while !slot.work().join(CHECKPOINT_FILE).exists() || slot.checkpoint().now.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        ended = slot.run() => panic!("the page was measured too soon: {ended:?}"),
+        () = measuring => {}
+    }
+    assert!(slot.log().is_empty());
+    assert!(!slot.checkpoint().pages[0].measured);
+
+    // Too late and too much time used for a new page, but not for the next reading.
+    slot.change(|c| c.seconds = f64::from(slot.job.budget_secs));
+    slot.due_in(11.0 * HOUR);
+    slot.run().await.unwrap();
+    let result = slot.result();
+    assert_eq!(summary(&result), [ALL_READ, "deadline: "]);
+    assert!(result.pages[0].measures.is_some());
 }

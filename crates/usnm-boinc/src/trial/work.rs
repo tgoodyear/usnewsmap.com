@@ -45,6 +45,8 @@ pub(super) struct Bench {
     pub(super) check_installed: fn(&boinc::Engine) -> anyhow::Result<()>,
     /// Makes a page's prepared form.
     pub(super) prepare: fn(Grey, Preparation) -> Option<Vec<u8>>,
+    /// Measures a page.
+    pub(super) measure: fn(Grey) -> prepare::Measures,
 }
 
 /// What was measured of one reading, kept also when the reading fails.
@@ -77,6 +79,7 @@ impl Bench {
             memory: Memory::system(work, EngineKind::Tesseract),
             check_installed: worker::check_models,
             prepare: prepare::prepare,
+            measure: prepare::measure,
         })
     }
 
@@ -111,6 +114,7 @@ pub(super) async fn run_as(work: &Path, base: &str, program: PathBuf) -> anyhow:
         memory: Memory::unreadable(work),
         check_installed: |_| Ok(()),
         prepare: prepare::prepare,
+        measure: prepare::measure,
     };
     unit(work, &read_job(work)?, &bench).await
 }
@@ -638,6 +642,7 @@ pub(super) mod tests {
                 memory,
                 check_installed: |_| Ok(()),
                 prepare: prepare::prepare,
+                measure: prepare::measure,
             }
         }
 
