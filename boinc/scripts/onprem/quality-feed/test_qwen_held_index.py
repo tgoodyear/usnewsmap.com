@@ -470,6 +470,80 @@ class ParallelReadTest(unittest.TestCase):
         with mock.patch.object(qwen_submit, "documents", reject_meanwhile):
             self.assertEqual(qwen_submit.walk_held(self.root)[1], {"late"})
 
+    def test_a_page_rejected_in_a_new_directory_while_the_jobs_are_read_is_seen(self):
+        real = qwen_submit.documents
+
+        def reject_meanwhile(job):
+            if "doc_id" not in job or not job["doc_id"].startswith("new-"):  # not while evidence is read
+                self.reject(self.root / "pages/new", "new-page")
+                self.reject(self.root / "units/new", "new-unit")
+            return real(job)
+        with mock.patch.object(qwen_submit, "documents", reject_meanwhile):
+            self.assertEqual(qwen_submit.walk_held(self.root)[1], {"new-page", "new-unit"})
+
+    def test_a_directory_removed_or_replaced_after_its_parent_is_listed_is_skipped(self):
+        expected = qwen_submit.walk_held(self.root)
+        gone, replaced = self.root / "pages/gone", self.root / "pages/replaced"
+        real = os.scandir
+
+        def scandir(directory):
+            if directory == gone:
+                gone.rmdir()
+            elif directory == replaced:
+                replaced.rmdir()
+                replaced.touch()
+            return real(directory)
+        for call in (lambda: qwen_submit.walk_held(self.root), lambda: len(qwen_submit.jobs_once(self.root))):
+            replaced.unlink(missing_ok=True)
+            gone.mkdir()
+            replaced.mkdir()
+            with mock.patch.object(qwen_submit.os, "scandir", scandir):
+                self.assertIn(call(), (expected, 61))
+            self.assertFalse(gone.exists())
+            self.assertTrue(replaced.is_file())
+
+    def test_a_job_removed_after_it_is_found_still_raises(self):
+        path = self.root / "pages/p20/qwen.json"
+        real = qwen_submit.find_jobs
+
+        def find_then_remove(root):
+            found = real(root)
+            path.unlink(missing_ok=True)
+            return found
+        for call in (qwen_submit.walk_held, qwen_submit.jobs_once):
+            write_job(path, "p20")
+            with mock.patch.object(qwen_submit, "find_jobs", find_then_remove), \
+                    self.assertRaises(FileNotFoundError) as raised:
+                call(self.root)
+            self.assertEqual(raised.exception.filename, str(path))
+
+    def test_a_failure_behind_a_slow_read_stops_the_rest(self):
+        release, begun = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def call(n):
+            begun.append(n)
+            if n == 0:
+                release.wait(1)
+                raise OSError("first")
+            raise OSError("later")
+        # The first error in order is raised, though others came sooner.
+        with self.assertRaisesRegex(OSError, "first"):
+            qwen_submit.in_threads(call, range(5000))
+        self.assertLessEqual(len(begun), qwen_submit.READ_THREADS)
+
+    def test_only_a_window_of_items_is_read_past_a_slow_one(self):
+        begun, past_the_slow_one = [], []
+
+        def call(n):
+            begun.append(n)
+            if n == 0:
+                time.sleep(0.5)
+                past_the_slow_one.extend(begun)
+            return n
+        self.assertEqual(qwen_submit.in_threads(call, range(5000)), list(range(5000)))
+        self.assertLessEqual(len(past_the_slow_one), qwen_submit.READ_AHEAD)
+
     def test_work_runs_at_the_same_time_and_stops_at_a_failure(self):
         together = threading.Barrier(qwen_submit.READ_THREADS, timeout=30)
         self.assertEqual(qwen_submit.in_threads(lambda n: (together.wait(), n)[1], range(32)), list(range(32)))

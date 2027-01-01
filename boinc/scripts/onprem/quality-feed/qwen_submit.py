@@ -6,6 +6,7 @@ uses the existing Rust stage/submit commands and shared pinned models, never a n
 quorum, retry identity or manually generated BOINC result.
 """
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
@@ -93,65 +94,88 @@ def jobs(root):
 # The roots are on a network share where each small-file operation is a round trip: read one after
 # another, 50,000 jobs took over 35 minutes on 1 Jan 2027.
 READ_THREADS = 16
+READ_AHEAD = 4 * READ_THREADS  # items handed to the threads beyond the results already taken
 
 
 def in_threads(call, items):
     """`[call(item) for item in items]`, up to READ_THREADS at a time: the same order, and on
-    failure the error of the first item in that order that failed. What has not begun by then, or
-    when a signal ends this run, never begins."""
+    failure the error of the first item in that order that failed. Once one fails, or a signal
+    ends this run, no item after it begins."""
     items = list(items)
     if len(items) < 2:
         return [call(item) for item in items]
+    failures = []
+
+    def attempt(n):
+        if failures and n > min(failures):
+            return None  # never returned to the caller: the failure before it is raised
+        try:
+            return call(items[n])
+        except BaseException:
+            failures.append(n)
+            raise
+
+    results, ahead = [], deque()
     with ThreadPoolExecutor(min(READ_THREADS, len(items))) as pool:
         try:
-            return list(pool.map(call, items))
+            for n in range(len(items)):
+                if len(ahead) == READ_AHEAD:
+                    results.append(ahead.popleft().result())
+                ahead.append(pool.submit(attempt, n))
+            while ahead:
+                results.append(ahead.popleft().result())
+            return results
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
             raise
 
 
+# What permissions hide is skipped, and so is a directory removed or replaced since it was listed.
+SKIPPED = (PermissionError, FileNotFoundError, NotADirectoryError)
+
+
 def look_in(directory):
-    """One directory of `find_jobs`: whether it holds a qwen.json, whether it may hold a too_large
-    marker, and the directories and symlinks in it. What permissions hide is skipped."""
+    """One directory of `find_jobs`: whether it holds a qwen.json, whether it holds a job but no
+    too_large marker, and the directories in it. SKIPPED errors are not raised."""
     job = False
     with contextlib.suppress(PermissionError):
         job = (directory / "qwen.json").exists()
-    marked, folders, links = True, [], []
-    with contextlib.suppress(PermissionError):
+    unmarked, folders = False, []
+    with contextlib.suppress(*SKIPPED):
         with os.scandir(directory) as listing:
             entries = list(listing)
-        # Without a job the marker is looked for again later: a stage may be rejecting the page now.
-        marked = not job or any(entry.name == "too_large" for entry in entries)
+        unmarked = job and all(entry.name != "too_large" for entry in entries)
         for entry in entries:
             if entry.is_dir(follow_symlinks=False):
                 folders.append(directory / entry.name)
-            elif entry.is_symlink():
-                links.append(directory / entry.name)
-    return job, marked, folders, links
+    return job, unmarked, folders
 
 
 def find_jobs(root):
-    """The paths of `sorted(root.glob("**/qwen.json"))`, and the directories two levels down that
-    may hold a too_large marker. Each directory is listed in a thread of its own, a level at a time.
-    As Python 3.11's glob does, `**` enters no symlinked directory, while `*/*/too_large` does."""
-    paths, candidates = [], []
-    level, depth = [root] if root.is_dir() else [], 0
+    """The paths of `sorted(root.glob("**/qwen.json"))`, and the directories seen to hold a job but
+    no too_large marker. Each directory is listed in a thread of its own, a level at a time. As
+    Python 3.11's glob does, `**` enters no symlinked directory."""
+    paths, unmarked = [], set()
+    level = [root] if root.is_dir() else []
     while level:
         below = []
-        for directory, (job, marked, folders, links) in zip(level, in_threads(look_in, level)):
+        for directory, (job, no_marker, folders) in zip(level, in_threads(look_in, level)):
             if job:
                 paths.append(directory / "qwen.json")
-            if depth == 2 and marked:
-                candidates.append(directory)
+            if no_marker:
+                unmarked.add(directory)
             below += folders
-            if depth == 1:
-                candidates += links
-            elif depth == 0:
-                for link in links:
-                    with contextlib.suppress(PermissionError):
-                        candidates += link.glob("*")
-        level, depth = below, depth + 1
-    return sorted(paths), candidates
+        level = below
+    return sorted(paths), unmarked
+
+
+def entries_of(directory):
+    """The paths of `directory.glob("*")`, which enters a symlinked directory. SKIPPED errors are
+    not raised."""
+    with contextlib.suppress(*SKIPPED):
+        if directory.is_dir():
+            return [directory / name for name in os.listdir(directory)]
+    return []
 
 
 def read_job(path):
@@ -245,8 +269,12 @@ def walk_held(root):
         evidence = directory / "rejected-qwen.json"
         return held(evidence) if marked and evidence.exists() else set()
 
-    paths, candidates = find_jobs(root)
+    paths, unmarked = find_jobs(root)
     docs = set().union(*in_threads(held, paths))
+    # Listed only now: staging may have rejected a page in a new directory while the jobs were read.
+    # A directory whose job was read needs no second look, its pages are in `docs`.
+    candidates = [path for found in in_threads(entries_of, entries_of(root)) for path in found
+                  if path not in unmarked]
     return docs, set().union(*in_threads(rejected, candidates))
 
 

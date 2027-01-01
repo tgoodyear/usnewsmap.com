@@ -84,7 +84,7 @@ def archive_signature(archive):
     return {"archive": archive.name, "archive_bytes": info.st_size, "archive_mtime_ns": info.st_mtime_ns}
 
 
-def scan(archive, wanted, out, stop, writing):
+def scan(archive, wanted, out, stop):
     """Cache the `wanted` pages `archive` holds and give them in archive order. Ends early, between
     two members, once `stop` is set."""
     wanted = set(wanted)
@@ -105,9 +105,8 @@ def scan(archive, wanted, out, stop, writing):
                 raise ValueError(f"{doc}: truncated archive ALTO")
             provenance = {**signature, "member": member.name, "doc_id": doc,
                           "sha256": hashlib.sha256(raw).hexdigest()}
-            with writing:  # two archives may hold the same page: its XML and receipt stay a pair
-                atomic(out / (doc + ".xml"), raw)
-                atomic(out / (doc + ".provenance.json"), json.dumps(provenance, sort_keys=True).encode())
+            atomic(out / (doc + ".xml"), raw)
+            atomic(out / (doc + ".provenance.json"), json.dumps(provenance, sort_keys=True).encode())
             wanted.remove(doc)
             found.append(doc)
             if not wanted:
@@ -131,21 +130,43 @@ def extract(pages, archives, out, max_seconds=1800):
     with ThreadPoolExecutor(CHECK_THREADS) as pool:
         cached = dict(zip(checks, pool.map(
             lambda check: is_cached(out, check[1], signatures[check[0]]), checks)))
-    wanted = {archive: [doc for doc in groups[archive] if not cached[archive, doc]] for archive in signatures}
-    stop, writing = threading.Event(), threading.Lock()
-    scans, running = {}, set()
+    stop, failed, admission = threading.Event(), threading.Event(), threading.Lock()
+    wanted, scans, running = {}, {}, set()
+
+    def begin(archive, first):
+        """`scan`, or None if another has failed or the deadline has passed by the time a thread
+        is free. The deadline does not hold back the first archive."""
+        with admission:
+            if failed.is_set() or (not first and time.monotonic() >= deadline):
+                return None
+        try:
+            return scan(archive, wanted[archive], out, stop)
+        except BaseException:
+            with admission:
+                failed.set()
+            raise
+
     with ThreadPoolExecutor(ARCHIVES_AT_ONCE) as pool:
         try:
-            for archive in (archive for archive in signatures if wanted[archive]):
+            for archive in signatures:
+                # Two archives may hold the same page: let the earlier one end, as it may replace
+                # the page's XML and receipt, then check again. The last archive's page is kept.
+                overlapping = [scans[a] for a in scans if not set(wanted[a]).isdisjoint(groups[archive])]
+                if overlapping:
+                    wait(overlapping)
+                    for doc in groups[archive]:
+                        cached[archive, doc] = is_cached(out, doc, signatures[archive])
+                wanted[archive] = [doc for doc in groups[archive] if not cached[archive, doc]]
+                if not wanted[archive]:
+                    continue
                 if len(running) == ARCHIVES_AT_ONCE:
                     _, running = wait(running, return_when=FIRST_COMPLETED)
                 # An archive once begun is read to its end, unless it is the one that fails: its
                 # verified cache survives the next tick. After a failure or the deadline no other
                 # is begun, but the first always is.
-                failed = any(future.done() and future.exception() for future in scans.values())
-                if failed or (scans and time.monotonic() >= deadline):
+                if failed.is_set():
                     break
-                scans[archive] = pool.submit(scan, archive, wanted[archive], out, stop, writing)
+                scans[archive] = pool.submit(begin, archive, not scans)
                 running.add(scans[archive])
             wait(running)
         except BaseException:  # interrupted: leaving the pool would otherwise wait for whole archives
@@ -158,7 +179,7 @@ def extract(pages, archives, out, max_seconds=1800):
             report["missing"].extend(docs)
             continue
         report["cached"].extend(doc for doc in docs if cached[archive, doc])
-        if archive in found:
+        if found.get(archive) is not None:
             report["cached"].extend(found[archive])
             report["missing"].extend(doc for doc in wanted[archive] if doc not in found[archive])
         else:

@@ -2092,6 +2092,97 @@ class ArchiveTest(unittest.TestCase):
             for doc in finished:
                 self.assertTrue(quality.cached_alto(str(out), doc))
 
+    def same_page_archives(self, root):
+        """Three archives that hold the same page with different text, and the request for each."""
+        doc = "sn1_1900-01-02_ed-1_seq-1"
+        for n in (1, 2, 3):
+            with tarfile.open(root / f"xx_b{n}_ver01.tar.bz2", "w:bz2") as packed:
+                info = tarfile.TarInfo("sn1/1900/01/02/ed-1/seq-1/ocr.xml")
+                info.size = 1
+                packed.addfile(info, io.BytesIO(str(n).encode()))
+        return doc, [{"doc_id": doc, "batch": f"xx_b{n}", "batch_version": 1} for n in (1, 2, 3)]
+
+    def test_the_last_archive_holding_a_page_is_the_one_cached(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / "cache"
+            doc, pages = self.same_page_archives(root)
+            real = archive.tarfile.open
+
+            def first_is_slowest(path, mode):
+                time.sleep(0.3 if "xx_b1_" in path.name else 0)
+                return real(path, mode)
+            # The second time the last archive's page is cached already, until the first replaces it.
+            for start in ("empty", "cached"):
+                with self.subTest(start=start), mock.patch.object(archive.tarfile, "open", first_is_slowest):
+                    report = archive.extract(pages, root, out)
+                    self.assertEqual(report, {"cached": [doc] * 3, "missing": [], "pending": []})
+                    self.assertEqual((out / (doc + ".xml")).read_text(), "3")
+                    self.assertEqual(json.loads((out / (doc + ".provenance.json")).read_text())["archive"],
+                                     "xx_b3_ver01.tar.bz2")
+
+    def test_a_cached_page_replaced_before_the_deadline_is_pending(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            doc, pages = self.same_page_archives(root)
+            archive.extract(pages[2:], root, root / "cache")
+            real, now = archive.tarfile.open, [0]
+
+            def past_the_deadline_once_open(path, mode):
+                now[0] = 2
+                return real(path, mode)
+            with mock.patch.object(archive.time, "monotonic", lambda: now[0]), \
+                    mock.patch.object(archive.tarfile, "open", past_the_deadline_once_open):
+                report = archive.extract(pages, root, root / "cache", max_seconds=1)
+            self.assertEqual(report, {"cached": [doc], "missing": [], "pending": [doc] * 2})
+
+    def test_a_thread_free_only_after_a_failure_or_the_deadline_opens_no_archive(self):
+        for failing in (True, False):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                pages = self.packed_archives(root, 3)
+                all_submitted, first_ended = threading.Event(), threading.Event()
+                real, now, opened, submitted = archive.tarfile.open, [0], [], []
+
+                class LatePool(ThreadPoolExecutor):
+                    """Begins the first scan once all three are submitted, the others once it has ended."""
+                    def submit(self, call, *args):
+                        if call.__name__ not in ("scan", "begin"):
+                            return super().submit(call, *args)
+                        submitted.append(args)
+                        first = len(submitted) == 1
+                        if len(submitted) == 3:
+                            all_submitted.set()
+
+                        def run():
+                            if not first:
+                                first_ended.wait(30)
+                                return call(*args)
+                            all_submitted.wait(30)
+                            try:
+                                return call(*args)
+                            finally:
+                                first_ended.set()
+                        return super().submit(run)
+
+                def open_first(path, mode):
+                    opened.append(path.name)
+                    if failing:
+                        raise tarfile.ReadError("damaged")
+                    now[0] = 2
+                    return real(path, mode)
+                with mock.patch.object(archive, "ThreadPoolExecutor", LatePool), \
+                        mock.patch.object(archive.time, "monotonic", lambda: now[0]), \
+                        mock.patch.object(archive.tarfile, "open", open_first):
+                    if failing:
+                        with self.assertRaisesRegex(tarfile.ReadError, "damaged"):
+                            archive.extract(pages, root, root / "cache", max_seconds=1)
+                    else:
+                        self.assertEqual(archive.extract(pages, root, root / "cache", max_seconds=1),
+                                         {"cached": [pages[0]["doc_id"]], "missing": [],
+                                          "pending": [p["doc_id"] for p in pages[1:]]})
+                self.assertEqual(opened, ["xx_b1_ver01.tar.bz2"])
+
     def test_an_interrupt_ends_the_running_scans_between_members(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -2100,9 +2191,9 @@ class ArchiveTest(unittest.TestCase):
             real_atomic, real_scan = archive.atomic, archive.scan
             writing_first, stops = threading.Event(), []
 
-            def scan(path, wanted, out, stop, writing):
+            def scan(path, wanted, out, stop):
                 stops.append(stop)
-                return real_scan(path, wanted, out, stop, writing)
+                return real_scan(path, wanted, out, stop)
 
             def atomic(path, raw):
                 writing_first.set()
