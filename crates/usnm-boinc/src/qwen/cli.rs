@@ -216,7 +216,8 @@ pub enum QwenCommands {
         models_prechecked: bool,
         /// Submit units that app versions up to 1.23 refuse: over 256 crops, 512 KiB of qwen.json
         /// or a time limit of 14,400 s. Without it such a unit stops the submission. Pass it once
-        /// every version that takes the target's batch is newer.
+        /// every version that takes the target's batch is newer. The container targets refuse such
+        /// a unit either way.
         #[arg(long)]
         large_units: bool,
     },

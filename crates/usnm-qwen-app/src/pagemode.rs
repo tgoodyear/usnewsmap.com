@@ -705,7 +705,7 @@ fn worker(sh: &Shared<'_, '_>) {
                     max_tokens,
                     min_tokens,
                     guard,
-                    sh.deadline.saturating_sub(sh.started.elapsed()),
+                    &|| sh.deadline.saturating_sub(sh.started.elapsed()),
                 )
             },
             |(text, tokens, _)| text.trim().is_empty() && *tokens == 0,
@@ -1373,6 +1373,8 @@ mod tests {
             readings: vec![],
             generation_metadata: Default::default(),
             temporary_exits: 0,
+            crop_exits: Default::default(),
+            left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,

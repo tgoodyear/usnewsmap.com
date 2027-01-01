@@ -332,13 +332,14 @@ pub enum Models {
 }
 
 /// What in this unit app versions up to 1.23 refuse, if anything does: they took no more crops,
-/// job bytes or time than the `STAGE_MAX_` limits, which one-page units are still staged to.
+/// job bytes or time than the `STAGE_MAX_` limits, which one-page units are still staged to. The
+/// regions of a page-mode job have a limit of their own, which those versions know.
 fn needs_a_later_app(job: &Job, job_bytes: usize) -> Option<String> {
     use usnm_ocr_contract::qwen::{
         STAGE_MAX_BUNDLE_CROPS, STAGE_MAX_DEADLINE_SECS, STAGE_MAX_JOB_JSON,
     };
     let seconds = job.cpu_timeout_secs.max(job.gpu_timeout_secs);
-    if job.crops.len() > STAGE_MAX_BUNDLE_CROPS {
+    if job.page_mode.is_none() && job.crops.len() > STAGE_MAX_BUNDLE_CROPS {
         Some(format!("{} crops", job.crops.len()))
     } else if job_bytes > STAGE_MAX_JOB_JSON {
         Some(format!("{job_bytes} bytes of {JOB_FILE}"))
@@ -972,6 +973,14 @@ async fn run_selected_with_lock(
         let job: Job = serde_json::from_slice(&job_json)?;
         job.validate()?;
         if let Some(over) = needs_a_later_app(&job, job_json.len()) {
+            // The container worker counts the time limit from the start of each run and fails the
+            // whole unit for one crop its server hangs at, which a long unit would not survive.
+            ensure!(
+                !matches!(opts.target, Target::Container | Target::Container8b),
+                "{} has {over}: the container targets do not take large units. Submit it to a \
+                 native target",
+                job.workunit()
+            );
             ensure!(
                 opts.large_units,
                 "{} has {over}: app versions up to 1.23 refuse it. Pass --large-units once every \
@@ -1217,6 +1226,13 @@ mod tests {
         assert_eq!(needs_a_later_app(&many, 1).as_deref(), Some("257 crops"));
         many.crops.pop();
         assert_eq!(needs_a_later_app(&many, 1), None);
+        // A page-mode job may have up to 1,024 regions in every version.
+        many.crops = vec![small.crops[0].clone(); 1_024];
+        many.page_mode = Some(usnm_ocr_contract::qwen::PageMode {
+            regions: vec![],
+            slots: None,
+        });
+        assert_eq!(needs_a_later_app(&many, 1), None);
 
         let mut slow = small;
         slow.gpu_timeout_secs = 14_402;
@@ -1237,12 +1253,13 @@ mod tests {
             &project.join("bin/create_work"),
             "#!/bin/sh\nprintf '%s\\n' \"$@\" >> args\n",
         );
+        let (small, lock) = small_models(tmp.path());
         let mut opts = Options {
             root,
             project: project.clone(),
             max_units: 1,
-            target: Target::Container,
-            model_dir: None,
+            target: Target::Native2b,
+            model_dir: Some(small.model_dir.unwrap()),
             models: Models::Verify,
             large_units: false,
         };
@@ -1251,7 +1268,15 @@ mod tests {
         assert!(refused.contains("--large-units"), "{refused}");
         assert!(!unit.join("submitting").exists() && !project.join("args").exists());
         opts.large_units = true;
-        assert_eq!(run(&opts).await.unwrap().submitted, 1);
+        // The container worker has none of what a long unit needs, so the option does not help.
+        for target in [Target::Container, Target::Container8b] {
+            opts.target = target;
+            let refused = run(&opts).await.unwrap_err().to_string();
+            assert!(refused.contains("container targets"), "{refused}");
+            assert!(!unit.join("submitting").exists() && !project.join("args").exists());
+        }
+        opts.target = Target::Native2b;
+        assert_eq!(run_with_lock(&opts, &lock).await.unwrap().submitted, 1);
         assert!(unit.join("submitted").is_file() && project.join("args").is_file());
     }
 

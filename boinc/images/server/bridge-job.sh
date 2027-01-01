@@ -130,7 +130,8 @@
 #                               model files that have not changed since are not read again;
 #                               onprem-step.sh runs that step before it takes the step lock)
 #                               [QWEN_LARGE_UNITS=1] (--large-units: also submit units that app
-#                               versions up to 1.23 refuse; without it such a unit stops the step)
+#                               versions up to 1.23 refuse; without it, or with a container
+#                               target, such a unit stops the step)
 #   BRIDGE_STEP=qwen-summary    writes <campaign>/summary.md from <project>/qwen
 #   BRIDGE_STEP=qwen-benchmark-stage QWEN_CROPS=<campaign>/test/crops.jsonl
 #                               QWEN_ENGINE=<campaign>/engine.json [QWEN_MAX=20]

@@ -30,7 +30,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use usnm_ocr_contract::qwen::{
-    self, crops_left_out_allowed, Readings, ResultManifest, MAX_DIAG, MAX_READINGS, MAX_RESULT_JSON,
+    self, crops_left_out_allowed, Readings, ResultManifest, CROPS_PER_LEFT_OUT, MAX_DIAG,
+    MAX_READINGS, MAX_RESULT_JSON,
 };
 
 pub struct Loaded {
@@ -471,6 +472,12 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         }
     }
     let agreed_pages = page_verdicts.iter().filter(|p| p.agree).count();
+    // What a benchmark pair is settled by. The crops both hosts refused are not in `crops`; in a
+    // unit of more crops than the released versions take they count as crops that do not agree.
+    let unit_crops = la.result.crops.max(lb.result.crops) as usize;
+    let long = unit_crops > CROPS_PER_LEFT_OUT;
+    let counted = if long { unit_crops } else { crops.len() };
+    let agreeing = agreeing_crops(&crops, worded.as_ref(), min_dice);
     // Whether this pair settled the bundle by its pages (`page-v1`).
     let mut settled_by_pages = false;
     if benchmark
@@ -478,10 +485,7 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         && verdict.is_err()
         && !page_verdicts.is_empty()
         && (same_crops(&la, &lb) || same_crops_but_few_left_out(&la, &lb))
-        && pages_settle(
-            agreeing_crops(&crops, worded.as_ref(), min_dice),
-            crops.len(),
-        )
+        && pages_settle(agreeing, counted)
     {
         // A benchmark bundle settles as any bundle does, in memory: nothing repacks its
         // disagreeing pages, so it needs no marker. Its pages only group unrelated crops, so the
@@ -505,6 +509,15 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
             // pages, so the unit's rule decides as before.
             Err(e) => eprintln!("unit verdict not written, the unit's rule decides: {e:#}"),
         }
+    }
+    // The rule passes a pair whose few readings agree, however many crops both hosts refused.
+    if benchmark
+        && long
+        && bundle_verdict == BundleVerdict::PageV1
+        && verdict.is_ok()
+        && !pages_settle(agreeing, counted)
+    {
+        verdict = Err(format!("only {agreeing} of {counted} crops agree"));
     }
     if let Some(log) = log {
         let mut line = serde_json::json!({

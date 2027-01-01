@@ -26,6 +26,14 @@ pub struct QwenCheckpoint {
     /// kept failing on one crop. Kept here so it survives those restarts and can be bounded.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub temporary_exits: u32,
+    /// How many of those came at each crop, by its id. The notes in `restart_log` are not a count:
+    /// old ones are dropped. A checkpoint of an app version up to 1.23 has only the notes.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub crop_exits: std::collections::BTreeMap<String, u32>,
+    /// How many of the `crop_errors` are crops of a long unit that the server kept hanging or
+    /// crashing at, which a unit may have only so many of. Refused crops are not counted.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: u32,
     /// How many times this task has restarted `llama-server` to retry a crop.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub llama_restarts: u32,
@@ -137,6 +145,14 @@ impl QwenCheckpoint {
         }
     }
 
+    /// How many times the task has asked to be restarted at the crop `id`.
+    pub fn exits_at(&self, id: &str) -> u32 {
+        let counted = self.crop_exits.get(id).copied().unwrap_or(0);
+        let note = format!("{id}: temporary exit ");
+        let noted = self.restart_log.iter().filter(|n| n.starts_with(&note));
+        counted.max(u32::try_from(noted.count()).unwrap_or(u32::MAX))
+    }
+
     pub fn save(&self, work: &Path) -> anyhow::Result<()> {
         write_atomic(
             &work.join(CHECKPOINT_FILE),
@@ -163,6 +179,14 @@ impl Saver {
         if self.last.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
             self.flush(cp, work);
         }
+    }
+
+    /// [`Self::flush`] at a point where the task may end: the time spent reading is written too,
+    /// even if no crop finished since the last write.
+    pub fn flush_at(&mut self, cp: &mut QwenCheckpoint, work: &Path, elapsed_ms: u64) {
+        self.unsaved |= cp.elapsed_ms != elapsed_ms;
+        cp.elapsed_ms = elapsed_ms;
+        self.flush(cp, work);
     }
 
     /// Writes what has not been written yet. A write that fails is tried again the next time.
@@ -203,6 +227,8 @@ mod tests {
             readings,
             generation_metadata: Default::default(),
             temporary_exits: 0,
+            crop_exits: Default::default(),
+            left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
@@ -245,6 +271,8 @@ mod tests {
             readings: vec![reading(&job.crops[0].id)],
             generation_metadata: Default::default(),
             temporary_exits: 0,
+            crop_exits: Default::default(),
+            left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
@@ -267,6 +295,10 @@ mod tests {
         assert_eq!(saved(), 1, "the last write was just now");
         saver.flush(&cp, tmp.path());
         assert_eq!(saved(), 2);
+        // Where the task may end, the time spent is written even if nothing else changed.
+        saver.flush_at(&mut cp, tmp.path(), 7_000);
+        let load = || QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu").unwrap();
+        assert_eq!(load().elapsed_ms, 7_000);
         // Once the interval has passed, a change is written at once.
         cp.readings.pop();
         saver.last = Instant::now().checked_sub(SAVE_EVERY);
@@ -290,6 +322,8 @@ mod tests {
             readings,
             generation_metadata: Default::default(),
             temporary_exits: 0,
+            crop_exits: Default::default(),
+            left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,

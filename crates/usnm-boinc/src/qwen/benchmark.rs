@@ -1548,7 +1548,27 @@ mod tests {
         let silent = host(&long, "silent", &[], &[7]);
         assert_eq!(judge(&whole, &silent, BundleVerdict::PageV1), [false; 2]);
 
+        // Crops both hosts refused count towards the unit, so what is left has to be half of it,
+        // also where every reading agrees.
+        let most: Vec<usize> = (0..200).collect();
+        let (a, b) = (
+            host(&long, "most-a", &most, &[]),
+            host(&long, "most-b", &most, &[]),
+        );
+        assert_eq!(judge(&a, &b, BundleVerdict::PageV1), [false; 2]);
+        assert_eq!(judge(&a, &b, BundleVerdict::Unit), [true; 2]);
+        let (a, b) = (
+            host(&long, "half-a", &most[..150], &[]),
+            host(&long, "half-b", &most[..150], &[]),
+        );
+        assert_eq!(judge(&a, &b, BundleVerdict::PageV1), [true; 2]);
+
         // A unit within the released versions' limits is judged as before.
+        let (a, b) = (
+            host(&short, "most-a", &most, &[]),
+            host(&short, "most-b", &most, &[]),
+        );
+        assert_eq!(judge(&a, &b, BundleVerdict::PageV1), [true; 2]);
         let whole = host(&short, "whole", &[], &[]);
         let one = host(&short, "one", &[7], &[]);
         assert_eq!(judge(&whole, &whole, BundleVerdict::PageV1), [true; 2]);

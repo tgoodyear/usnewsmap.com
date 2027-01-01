@@ -335,10 +335,7 @@ fn a_long_unit_goes_on_without_a_crop_the_server_hangs_at() {
     let (_tmp, slot, state) = staged("text");
     let job = crate::test_support::write_precut_unit(&slot, 9, WIDE);
     assert_eq!(job.crops.len(), 288);
-    let hang = POISON_STUB
-        .replace("os._exit(1)", "time.sleep(600)")
-        .replace("json, os, sys", "json, os, sys, time");
-    poison(&slot, &state, &job.crops[WIDE], &hang);
+    poison(&slot, &state, &job.crops[WIDE], &hang_stub());
     crate::retry::TEST_CROP_TIME_LIMIT.set(Some(Duration::from_secs(5)));
     let clock = Instant::now();
     run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
@@ -356,7 +353,7 @@ fn a_long_unit_goes_on_without_a_crop_the_server_hangs_at() {
     assert_eq!(log.matches("request").count(), 287 + 2);
 
     // With as many crops left out as the unit may have, the task restarts for it instead.
-    let left_out = QwenCheckpoint {
+    let mut left_out = QwenCheckpoint {
         v: VERSION,
         job_id: job.id.clone(),
         engine: job.engine.clone(),
@@ -365,6 +362,8 @@ fn a_long_unit_goes_on_without_a_crop_the_server_hangs_at() {
         readings: readings.readings[2..WIDE].to_vec(),
         generation_metadata: BTreeMap::new(),
         temporary_exits: 0,
+        crop_exits: Default::default(),
+        left_out: 2,
         llama_restarts: 0,
         gpu_ms: 0,
         run_ms: 0,
@@ -376,10 +375,234 @@ fn a_long_unit_goes_on_without_a_crop_the_server_hangs_at() {
     left_out.save(&slot).unwrap();
     std::fs::remove_file(slot.join(RESULT_FILE)).unwrap();
     run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
-    crate::retry::TEST_CROP_TIME_LIMIT.set(None);
     let t = std::fs::read_to_string(slot.join(TEMPORARY_EXIT_FILE)).unwrap();
     assert!(t.contains("(1/6)"), "{t}");
     assert!(!slot.join(RESULT_FILE).exists());
+
+    // After its three restarts the unit fails: the server would refuse a third crop left out.
+    left_out.temporary_exits = MAX_TEMPORARY_EXITS;
+    left_out.crop_exits = BTreeMap::from([(job.crops[WIDE].id.clone(), MAX_TEMPORARY_EXITS)]);
+    left_out.save(&slot).unwrap();
+    run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+    crate::retry::TEST_CROP_TIME_LIMIT.set(None);
+    let (result, readings, diag) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Failed);
+    assert_eq!(readings.refused.len(), 2);
+    assert!(diag.contains("left out 2 crops of the 2 it may"), "{diag}");
+}
+
+/// A crop that keeps killing the server is left out of a long unit only while the unit may leave
+/// one out. Crops the server refused do not use that up: the other host's server refuses them too.
+#[test]
+fn a_long_unit_fails_rather_than_leave_out_more_crops_than_the_server_allows() {
+    const WIDE: usize = 280;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = crate::test_support::write_precut_unit(&slot, 9, WIDE);
+    poison(&slot, &state, &job.crops[WIDE], POISON_STUB);
+    for (left_out, outcome) in [(2, Outcome::Failed), (1, Outcome::Ok)] {
+        let cp = QwenCheckpoint {
+            v: VERSION,
+            job_id: job.id.clone(),
+            engine: job.engine.clone(),
+            model: "qwen3-vl-2b-q8".into(),
+            device: "cpu".into(),
+            readings: (job.crops[3..WIDE].iter())
+                .map(|c| Reading {
+                    id: c.id.clone(),
+                    ms: 1,
+                    text: "kept reading".into(),
+                    tokens: 2,
+                })
+                .collect(),
+            generation_metadata: BTreeMap::new(),
+            temporary_exits: MAX_TEMPORARY_EXITS,
+            crop_exits: BTreeMap::from([(job.crops[WIDE].id.clone(), MAX_TEMPORARY_EXITS)]),
+            left_out,
+            llama_restarts: 0,
+            gpu_ms: 0,
+            run_ms: 0,
+            elapsed_ms: 0,
+            restart_log: vec![],
+            crop_errors: job.crops[..3].iter().map(|c| c.id.clone()).collect(),
+            discarded_tokens: BTreeMap::new(),
+        };
+        cp.save(&slot).unwrap();
+        run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+        assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+        let (result, readings, diag) = read_result(&slot);
+        assert_eq!(result.outcome, outcome, "{left_out}: {diag}");
+        let failed = outcome == Outcome::Failed;
+        assert_eq!(readings.refused.len(), if failed { 3 } else { 4 });
+        assert_eq!(diag.contains("left out 2 crops of the 2 it may"), failed);
+        for f in [RESULT_FILE, FINISH_FILE] {
+            std::fs::remove_file(slot.join(f)).unwrap();
+        }
+    }
+}
+
+/// The exits at a crop are counted, not read from notes that newer ones push out, and the notes
+/// of a checkpoint that has no count still do.
+#[test]
+fn exits_at_a_crop_are_counted_after_their_notes_are_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let job = write_qwen_unit(tmp.path());
+    let id = job.crops[0].id.as_str();
+    let mut cp = QwenCheckpoint {
+        v: VERSION,
+        job_id: job.id.clone(),
+        engine: job.engine.clone(),
+        model: "m".into(),
+        device: "cpu".into(),
+        readings: vec![],
+        generation_metadata: BTreeMap::new(),
+        temporary_exits: 0,
+        crop_exits: Default::default(),
+        left_out: 0,
+        llama_restarts: 0,
+        gpu_ms: 0,
+        run_ms: 0,
+        elapsed_ms: 0,
+        restart_log: vec![],
+        crop_errors: vec![],
+        discarded_tokens: BTreeMap::new(),
+    };
+    // As an app version up to 1.23 wrote it.
+    cp.log_note(&format!("{id}: temporary exit 1"));
+    cp.temporary_exits = 1;
+    cp.save(tmp.path()).unwrap();
+    let text = std::fs::read_to_string(tmp.path().join(CHECKPOINT_FILE)).unwrap();
+    assert!(!text.contains("crop_exits") && !text.contains("left_out"));
+
+    let broke = anyhow::anyhow!("the connection broke");
+    for _ in 2..=MAX_TEMPORARY_EXITS {
+        let mut cp = QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu").unwrap();
+        let end = give_up(tmp.path(), &mut cp, &mut Diag::new(), id, &broke, 24, 8);
+        assert_eq!(end, GaveUp::Restarting);
+        for n in 0..crate::checkpoint::MAX_RESTART_NOTES {
+            cp.log_note(&format!("{SERVER_START_NOTE}temporary exit {n}"));
+        }
+        cp.save(tmp.path()).unwrap();
+    }
+    let mut cp = QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu").unwrap();
+    assert_eq!(cp.exits_at(id), MAX_TEMPORARY_EXITS);
+    let end = give_up(tmp.path(), &mut cp, &mut Diag::new(), id, &broke, 24, 8);
+    assert_eq!(end, GaveUp::CropAlone);
+}
+
+fn tell(slot: &Path, message: &str) {
+    use usnm_ocr_quality::slot::{write_mmap_channel, MMAP_FILE, PROCESS_CONTROL_REQUEST_OFFSET};
+    write_mmap_channel(
+        &slot.join(MMAP_FILE),
+        PROCESS_CONTROL_REQUEST_OFFSET,
+        message,
+    )
+    .unwrap();
+}
+
+/// Ends the task if the thread that steers it panics, or the test would wait for ever.
+struct QuitOnPanic<'a>(&'a Path);
+
+impl Drop for QuitOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tell(self.0, "<quit/>");
+        }
+    }
+}
+
+/// Waits until `done` holds, for at most 20 seconds.
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let from = Instant::now();
+    while !done() {
+        assert!(from.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// [`POISON_STUB`] that never answers the poison crop instead of dying at it.
+fn hang_stub() -> String {
+    POISON_STUB
+        .replace("os._exit(1)", "time.sleep(600)")
+        .replace("json, os, sys", "json, os, sys, time")
+}
+
+/// BOINC suspends the task while a request hangs: what was read is saved then, and the crop gets
+/// no more time than it had left.
+#[test]
+fn a_suspension_during_a_hung_request_saves_the_readings_and_grants_no_time() {
+    const WIDE: usize = 5;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = crate::test_support::write_precut_unit(&slot, 9, WIDE);
+    poison(&slot, &state, &job.crops[WIDE], &hang_stub());
+    tell(&slot, "<resume/>");
+    let log = || read_state(&state, "log");
+    crate::retry::TEST_CROP_TIME_LIMIT.set(Some(Duration::from_secs(4)));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _quit = QuitOnPanic(&slot);
+            wait_for("the hung request", || {
+                log().matches("request").count() > WIDE
+            });
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(800));
+                tell(&slot, "<suspend/>");
+                wait_for("the readings in the checkpoint", || {
+                    QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu")
+                        .is_some_and(|cp| cp.readings.len() == WIDE && cp.elapsed_ms > 0)
+                });
+                // Longer than the crop's limit: none of it counts.
+                std::thread::sleep(Duration::from_millis(4_500));
+                assert_eq!(log().matches("launch").count(), 1);
+                tell(&slot, "<resume/>");
+            }
+            // 2.4 of the 4 seconds are gone, so the second server follows soon.
+            let resumed = Instant::now();
+            wait_for("the second try", || log().matches("launch").count() > 1);
+            assert!(resumed.elapsed() < Duration::from_millis(3_800));
+        });
+        run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+    });
+    crate::retry::TEST_CROP_TIME_LIMIT.set(None);
+    let (result, readings, _) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Ok);
+    assert_eq!(readings.refused, [job.crops[WIDE].id.clone()]);
+    // The hung crop was asked for twice, whatever the suspensions.
+    assert_eq!(log().matches("request").count(), 287 + 2);
+}
+
+/// A task that BOINC stops keeps the time it spent on a crop it did not finish.
+#[test]
+fn a_task_stopped_during_a_crop_saves_the_time_it_spent_on_it() {
+    const WIDE: usize = 1;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = crate::test_support::write_precut_unit(&slot, 9, WIDE);
+    poison(&slot, &state, &job.crops[WIDE], &hang_stub());
+    tell(&slot, "<resume/>");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            wait_for("the hung request", || {
+                read_state(&state, "log").matches("request").count() > WIDE
+            });
+            std::thread::sleep(Duration::from_millis(2_500));
+            tell(&slot, "<quit/>");
+        });
+        run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+    });
+    let cp = QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu").unwrap();
+    assert_eq!(cp.readings.len(), WIDE);
+    assert!(cp.elapsed_ms >= 2_400, "{}", cp.elapsed_ms);
 }
 
 /// A resumed task whose server does not start asks to be restarted and keeps what it has read,
@@ -420,6 +643,8 @@ fn a_resumed_task_whose_server_does_not_start_keeps_its_readings() {
         }],
         generation_metadata: BTreeMap::new(),
         temporary_exits: 0,
+        crop_exits: Default::default(),
+        left_out: 0,
         llama_restarts: 0,
         gpu_ms: 0,
         run_ms: 0,
@@ -525,6 +750,8 @@ fn a_resumed_task_goes_on_with_the_time_it_had_left() {
         readings: vec![],
         generation_metadata: BTreeMap::new(),
         temporary_exits: 0,
+        crop_exits: Default::default(),
+        left_out: 0,
         llama_restarts: 0,
         gpu_ms: 0,
         run_ms: 0,

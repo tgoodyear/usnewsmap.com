@@ -473,6 +473,7 @@ pub async fn run_selected(
     members: Option<&Path>,
     pack_whole_root: bool,
 ) -> anyhow::Result<Summary> {
+    check_deadlines(opts.cpu_timeout_secs, opts.gpu_timeout_secs)?;
     let bundle_size = if opts.bundle_size == 0 {
         1
     } else {
@@ -752,6 +753,7 @@ pub(super) fn publish(unit: &Path, job: &Job) -> anyhow::Result<bool> {
         "{}: already staged",
         unit.display()
     );
+    check_deadlines(job.cpu_timeout_secs, job.gpu_timeout_secs)?;
     let json = serde_json::to_vec_pretty(job)?;
     if json.len() > STAGE_MAX_JOB_JSON {
         atomic(&unit.join("rejected-qwen.json"), &json)?;
@@ -760,6 +762,19 @@ pub(super) fn publish(unit: &Path, job: &Job) -> anyhow::Result<bool> {
     }
     atomic(&unit.join(JOB_FILE), &json)?;
     Ok(true)
+}
+
+/// Refuses a time limit over [`STAGE_MAX_DEADLINE_SECS`] on either kind of device: the contract
+/// allows more, but app versions up to 1.23 refuse it and `submit` stops at it.
+fn check_deadlines(cpu: u32, gpu: u32) -> anyhow::Result<()> {
+    for (device, secs) in [("CPU", cpu), ("GPU", gpu)] {
+        ensure!(
+            secs <= STAGE_MAX_DEADLINE_SECS,
+            "the {device} time limit of {secs} s is over the {STAGE_MAX_DEADLINE_SECS} s a staged \
+             unit may have"
+        );
+    }
+    Ok(())
 }
 
 /// Marks a staged page `too_large`: its `qwen.json` (`what`) would be `len`
@@ -1110,6 +1125,7 @@ pub fn local_unit(
     timeout_secs: u32,
     max_tokens_per_1000px2: u32,
 ) -> anyhow::Result<Job> {
+    check_deadlines(timeout_secs, timeout_secs)?;
     let bytes = read(image, MAX_SCAN)?;
     let alto = read(alto, MAX_ALTO)?;
     let crops = cut(&bytes, &alto, seed, k)?;
@@ -1911,6 +1927,21 @@ pub(crate) mod tests {
         assert_eq!(j.crops.len(), 2);
         assert!(j.crops[0].loc_text.contains("mayor") || j.crops[1].loc_text.contains("mayor"));
         assert!(tmp.path().join("u/qwen.json").exists());
+        let slow = tmp.path().join("slow");
+        let e = local_unit(
+            &unit.join("page.jpg"),
+            &unit.join("loc.xml"),
+            &slow,
+            engine(),
+            522,
+            4,
+            14_401,
+            4,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("14401 s"), "{e}");
+        assert!(!slow.exists());
         let again = cut(
             &std::fs::read(unit.join("page.jpg")).unwrap(),
             &std::fs::read(unit.join("loc.xml")).unwrap(),
@@ -1955,6 +1986,16 @@ pub(crate) mod tests {
         assert!(evidence.len() > STAGE_MAX_JOB_JSON);
         assert_eq!(serde_json::from_slice::<Job>(&evidence).unwrap(), job);
         assert!(unit.join(TOO_LARGE).exists() && !unit.join(JOB_FILE).exists());
+        // Nor is a job with a longer time limit on either device than a staged unit may have.
+        for (cpu, gpu) in [(14_401, 600), (600, 18_000)] {
+            let mut slow = job.clone();
+            (slow.cpu_timeout_secs, slow.gpu_timeout_secs) = (cpu, gpu);
+            let dir = tmp.path().join(format!("slow-{cpu}"));
+            std::fs::create_dir(&dir).unwrap();
+            let e = publish(&dir, &slow).unwrap_err().to_string();
+            assert!(e.contains(&format!("{} s", cpu.max(gpu))), "{e}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
         // A unit already staged is refused, never written over.
         assert!(publish(&unit, &job).is_err());
         assert_eq!(
@@ -1997,6 +2038,24 @@ pub(crate) mod tests {
             crop_res: Default::default(),
             precut: None,
         };
+        // A time limit no staged unit may have is refused before anything is written.
+        for (cpu, gpu) in [(7200, 18_000), (18_000, 1800)] {
+            let e = run(&Options {
+                cpu_timeout_secs: cpu,
+                gpu_timeout_secs: gpu,
+                quality_root: opts.quality_root.clone(),
+                root: opts.root.clone(),
+                engine: engine(),
+                model: None,
+                page_records: None,
+                ..opts
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("18000 s"), "{e}");
+            assert!(!opts.root.exists());
+        }
         run(&opts).await.unwrap();
         let out = units(&opts.root).join("sn83045462_1890-05-03_ed-1_seq-1");
         let job: Job = serde_json::from_slice(&std::fs::read(out.join(JOB_FILE)).unwrap()).unwrap();
