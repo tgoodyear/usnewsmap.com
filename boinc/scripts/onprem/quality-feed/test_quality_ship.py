@@ -542,6 +542,15 @@ elif "python3" in args and "-" in args:
         self.assertFalse((self.root / "outbox/test/c00001").exists())
         self.assertTrue((self.root / "outbox/test/c00002/READY").exists())
 
+    def test_a_copy_that_fails_is_not_received(self):
+        # An earlier run's copy may still be there, so the check on the server could pass.
+        self.stub("tar", "#!/bin/sh\nexit 3\n")
+        result = self.run_chunks(["c00001"], [])
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertNotIn(("receive", "c00001"), self.steps())
+        self.assertNotIn(("stage", "c00001"), self.steps())
+        self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+
     def test_a_stage_that_fails_waits_for_the_receive_ahead(self):
         self.env["SHIP_TEST_LOCKED_STEP"] = "quality-stage"
         self.env["SHIP_TEST_LOCKED_MESSAGE"] = "error: the step's container ended with status 1"

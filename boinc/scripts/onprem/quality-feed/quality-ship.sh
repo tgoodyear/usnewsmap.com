@@ -265,8 +265,9 @@ receive() {
   local dir=$1 target=$2 chunk inc
   chunk=$(basename "$dir")
   inc="$SHARE/quality/$target/incoming"
-  in_ct mkdir -p "$inc"
-  tar -C "$(dirname "$dir")" -cf - "$chunk" | in_ct tar -x --no-same-owner -C "$inc"
+  # Each step returns its own failure: `receive … || stop` turns errexit off in here.
+  in_ct mkdir -p "$inc" || return "$?"
+  tar -C "$(dirname "$dir")" -cf - "$chunk" | in_ct tar -x --no-same-owner -C "$inc" || return "$?"
   "${SSH[@]}" pct exec "$CT" -- python3 - --campaign "$target" --chunk "$chunk" \
     < "$HERE/quality_receive.py"
 }
