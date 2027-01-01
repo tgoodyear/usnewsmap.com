@@ -631,7 +631,9 @@ def _tick(a):
     # on a small disk (the batch container's is 24 GB) the server's 50 GB floor held every tick back (#2159).
     producer_floor = getattr(a, "min_producer_free_gb", None) or a.min_free_gb
     server_free = min(pool_free, inv["free_bytes"])
-    phase("inventory", fresh_pairs=inv["fresh_pairs"], unresolved_native=inv["unresolved_native"])
+    # ready counts every batch of the app, as the feeder's slots do; the other two are this feed's batch.
+    phase("inventory", ready=inv["ready"], fresh_pairs=inv["fresh_pairs"],
+          unresolved_native=inv["unresolved_native"])
     if server_free < a.min_free_gb * 1024**3 or producer_free < producer_floor * 1024**3:
         print(json.dumps({"status": "storage_backpressure", "pool_free_bytes": int(pool_free),
                           "producer_free_bytes": producer_free}))

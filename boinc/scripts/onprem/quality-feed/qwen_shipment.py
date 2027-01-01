@@ -11,7 +11,8 @@ DOC = r"[a-z0-9]{1,16}_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+"
 NAME = r"[a-z0-9][a-z0-9-]{0,40}"
 # The most a subset feed may ask for; the defaults stay 1000 and 2000. A fresh pair is two ready
 # results and one unresolved unit, so READY_CEILING is what UNRESOLVED_CEILING units can hold.
-# It fits the feeder's queue read for this app several times over (boinc/project/test_config.py).
+# It fits the feeder's queue read for this app (boinc/project/test_config.py), but not its share of
+# the feeder's slots, about 2730: read "Deeper queues" in docs/boinc/apps/quality.md before going past that.
 # Neither makes a shipment larger: SHIPMENT_PAGES bounds each one, so a deep queue fills over many.
 UNRESOLVED_CEILING = 10000
 READY_CEILING = 2 * UNRESOLVED_CEILING

@@ -98,8 +98,8 @@ class DaemonConfig(unittest.TestCase):
         self.assertRegex(shipment, r"(?m)^READY_CEILING = 2 \* UNRESOLVED_CEILING$")
         self.assertGreaterEqual(budgets["usnm_qwen"], 4 * 2 * unresolved)
 
-        # Pinned feeder.cpp weighted_interleave(): purge_stale rotation alone cannot expose
-        # a backlog larger than the app's static cache share to an eligible host request.
+        # Pinned feeder.cpp weighted_interleave(): the app's static cache share is all a host
+        # request can see at once. purge_stale rotation shows a larger backlog a share at a time.
         names = list(weights)
         credit = [1e-100 if weights[name] == 0 else 0.0 for name in names]
         slots = dict.fromkeys(names, 0)
@@ -109,6 +109,16 @@ class DaemonConfig(unittest.TestCase):
             credit[best] -= 1 / weights[names[best]] if weights[names[best]] else math.inf
             slots[names[best]] += 1
         self.assertGreaterEqual(slots["usnm_qwen"], qwen_ready_results)
+        # The ceiling does not fit the share: the 1,800 above is what is always visible. A queue at
+        # the ceiling takes this many shares of purge_stale minutes to be shown once, and a GPU class
+        # that takes one batch may see its jobs in only one of them. docs/boinc/apps/quality.md
+        # (Deeper queues) and app-release.md (Feeder visibility) give these figures; change them together.
+        feeder = next(shlex.split(cmd.text) for cmd in config.findall("./daemons/daemon/cmd")
+                      if cmd.text.startswith("feeder "))
+        purge_minutes = int(feeder[feeder.index("--purge_stale") + 1])
+        self.assertAlmostEqual(slots["usnm_qwen"], 2730, delta=10)  # the declared apps interleave to 2726
+        self.assertEqual([math.ceil(ready / slots["usnm_qwen"]) * purge_minutes
+                          for ready in (qwen_ready_results, 10000, 2 * unresolved)], [5, 20, 40])
         for name, weight in weights.items():
             if weight > 0 and name != "usnm_qwen":
                 with self.subTest(app=name):

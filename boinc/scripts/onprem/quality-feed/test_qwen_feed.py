@@ -2425,15 +2425,20 @@ class SourceTest(unittest.TestCase):
                                           server_host="boinc.example", server_ct=903, prep_ct=902,
                                           outbox=Path(folder), min_free_gb=50, max_ready=1000, max_pending=3,
                                           max_unresolved=2000, reserve_mib=64)
-                inv = {"ready": ready, "fresh_pairs": ready // 2, "unresolved_native": ready // 2,
+                # 9,000 results of other batches: reported, since they share the feeder's slots, not counted.
+                inv = {"ready": ready + 9000, "fresh_pairs": ready // 2, "unresolved_native": ready // 2,
                        "documents": [], "free_bytes": 100 * 1024**3}
                 pool = {"report": [{"lv": [{"lv_size": str(100 * 1024**3), "data_percent": str(pool_pct)}]}]}
                 with mock.patch.object(driver, "remote", side_effect=[json.dumps(inv), json.dumps(pool)]) as remote, \
                         mock.patch.object(driver.shutil, "disk_usage",
                                           return_value=types.SimpleNamespace(free=producer_gb * 1024**3)), \
-                        mock.patch.object(driver, "command", side_effect=AssertionError("preparation started")):
+                        mock.patch.object(driver, "command", side_effect=AssertionError("preparation started")), \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
                     driver.tick(a)
                 self.assertEqual(remote.call_count, 2)
+                line = json.loads(output.getvalue().splitlines()[0])
+                self.assertEqual((line["phase"], line["ready"], line["fresh_pairs"]),
+                                 ("inventory", ready + 9000, ready // 2))
 
     def test_a_full_resolution_campaign_counts_its_own_batch_only(self):
         # A --full-res 8B campaign submits as batch 9 (#2168): its inventory asks for that batch,
