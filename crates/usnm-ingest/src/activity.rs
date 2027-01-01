@@ -299,10 +299,16 @@ mod tests {
         let docs = Arc::new(MemoryDocs::default());
         let r = Reporter::start(State::new(docs.clone()), "run", "o", Step::Titles).await;
         let first = stored(&docs).await["updated_at"].clone();
-        let beat = r.every(Duration::from_millis(10));
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        drop(beat);
-        assert_ne!(stored(&docs).await["updated_at"], first);
+        let _beat = r.every(Duration::from_millis(10));
+        // Wait for the write itself: on a busy machine a fixed pause can end
+        // before the first heartbeat is due.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while stored(&docs).await["updated_at"] == first {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a heartbeat should write the item again");
     }
 
     #[tokio::test]
