@@ -217,3 +217,131 @@ fn gold_mirror_loc_dispatch_never_fetches_secrets_or_submits_work() {
         root.join("local/config.xml")
     );
 }
+
+/// A trial's steps need the pin and the free space, need no JOB_ID, and reach only `trial`.
+#[test]
+fn trial_steps_run_only_the_trial_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let (calls, library) = (root.join("calls"), root.join("lib.sh"));
+    std::fs::write(
+        &library,
+        "PROJ=/nonexistent/proj\nfetch_secrets() { :; }\nrender_config() { :; }\n\
+         log() { echo \"$*\" >&2; }\nfail() { log \"$*\"; exit 1; }\n",
+    )
+    .unwrap();
+    usnm_test_support::write_executable(
+        root.join("bin/usnm-boinc"),
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\n", calls.display()),
+    )
+    .unwrap();
+    let script = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/images/server/bridge-job.sh"),
+    )
+    .unwrap()
+    .replace(
+        ". /usr/local/lib/usnm-boinc/lib.sh",
+        &format!(". '{}'", library.display()),
+    )
+    .replace("[ -e \"$PROJ/.usnm-initialised\" ] ||", "true ||");
+    let wrapper = root.join("bridge-job.sh");
+    std::fs::write(&wrapper, script).unwrap();
+    // The one command the step ran, or what it said when it ran none.
+    let run = |step: &str, env: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(&calls);
+        let out = std::process::Command::new("bash")
+            .arg(&wrapper)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    root.join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("BRIDGE_STEP", step)
+            .env("SHARE_DIR", "/share")
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        match std::fs::read_to_string(&calls) {
+            Ok(ran) => {
+                assert!(out.status.success(), "{said}");
+                Ok(ran)
+            }
+            Err(_) => {
+                assert!(!out.status.success(), "{said}");
+                Err(said)
+            }
+        }
+    };
+    let campaign = ("TRIAL_CAMPAIGN", "one");
+    let version = ("TRIAL_APP_VERSION_NUM", "116");
+    let free = ("TRIAL_MIN_FREE_GIB", "200");
+    let submit = "trial submit --root /share/trial/one --project /nonexistent/proj";
+    assert_eq!(
+        run("trial-submit", &[campaign, version, free]).unwrap(),
+        format!(
+            "{submit} --scans /project/handoff-scans --app-version-num 116 --max-units 24 \
+             --priority 0 --min-free-gib 200\n"
+        )
+    );
+    // The host's kept scans, in every directory it lists.
+    let kept = ("USNM_KEPT_SCANS", "/a:/b");
+    let ran = run("trial-submit", &[campaign, version, free, kept]).unwrap();
+    assert!(ran.contains(" --scans /a:/b --app-version-num "), "{ran}");
+    assert_eq!(
+        run(
+            "trial-submit",
+            &[
+                campaign,
+                version,
+                free,
+                ("TRIAL_MAX", "3"),
+                ("TRIAL_PRIORITY", "-2"),
+                ("TRIAL_TARGET_HOST", "7"),
+                ("TRIAL_SCANS", "/scans"),
+                kept,
+            ],
+        )
+        .unwrap(),
+        format!(
+            "{submit} --scans /scans --app-version-num 116 --max-units 3 --priority -2 \
+             --min-free-gib 200 --target-host 7\n"
+        )
+    );
+    assert_eq!(
+        run("trial-collect", &[campaign, ("TRIAL_SPOOL", "/results/1")]).unwrap(),
+        "trial collect --root /share/trial/one --spool /results/1 --out /share/trial/one/out\n"
+    );
+    for (step, env, says) in [
+        ("trial-submit", vec![version, free], "TRIAL_CAMPAIGN"),
+        (
+            "trial-submit",
+            vec![("TRIAL_CAMPAIGN", "../one"), version, free],
+            "TRIAL_CAMPAIGN",
+        ),
+        (
+            "trial-submit",
+            vec![campaign, free],
+            "TRIAL_APP_VERSION_NUM",
+        ),
+        (
+            "trial-submit",
+            vec![campaign, version],
+            "TRIAL_MIN_FREE_GIB",
+        ),
+        (
+            "trial-submit",
+            vec![campaign, version, free, ("TRIAL_TARGET_HOST", "0")],
+            "TRIAL_TARGET_HOST",
+        ),
+        ("trial-collect", vec![campaign], "TRIAL_SPOOL"),
+        ("trial-other", vec![campaign], "JOB_ID"),
+    ] {
+        let said = run(step, &env).unwrap_err();
+        assert!(said.contains(says), "{step} {env:?}: {said}");
+    }
+}

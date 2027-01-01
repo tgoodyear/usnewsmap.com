@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -54,6 +55,23 @@ class InventoryTests(unittest.TestCase):
     def test_terminal_markers_do_not_require_outputs(self):
         self.write("_error")
         self.assertEqual(self.payload()["jobs"][self.job]["spool"], str(self.spool))
+
+    def test_trial_units_beside_a_checkout_are_passed_over(self):
+        # A trial goes to batch 1, as a version checkout does (docs/boinc/apps/trial-models.md).
+        self.spool = self.results / "1"
+        self.spool.mkdir()
+        for suffix in ("__file_result.json", "__file_text.txt", "__file_layout.xml"):
+            self.write(suffix)
+        before = self.payload()
+        self.assertEqual(before["jobs"], {self.job: {"stage": "submitted", "spool": str(self.spool)}})
+        # One carries the job's own sum after its prefix, the nearest a trial's name can come.
+        for trial in (self.job, "c" * 64):
+            for suffix in ("__file_result.json", "__file_texts.bin", "__file_layouts.bin", "_error"):
+                (self.spool / f"usnm_trial_{trial}{suffix}").write_text("test")
+        self.assertEqual(self.payload()["jobs"], before["jobs"])
+        pattern = re.search("REGEXP '([^']+)'", inventory.QUERY)[1]
+        self.assertTrue(re.search(pattern, "usnm_" + self.job))
+        self.assertIsNone(re.search(pattern, "usnm_trial_" + self.job))
 
     def test_an_exact_only_settle_marker_in_results_0_is_a_failed_spool(self):
         # #2600: the server settles a reserved exact-only job with this marker in results/0.

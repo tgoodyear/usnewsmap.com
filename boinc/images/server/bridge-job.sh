@@ -16,6 +16,17 @@
 #   BRIDGE_STEP=assess-collect  ASSESS_SPOOL=<assimilator results directory>; runs score.py
 #                               and aggregate.py into <campaign>/out
 #
+# Trial readings of new Tesseract models (docs/boinc/apps/trial-models.md), for study only, under
+# $SHARE_DIR/trial/<TRIAL_CAMPAIGN> (same name rule as ASSESS_CAMPAIGN). `usnm-boinc trial stage`
+# writes the campaign first, by hand.
+#   BRIDGE_STEP=trial-submit    TRIAL_APP_VERSION_NUM=<a usnm_ocr version that reads trials>
+#                               TRIAL_MIN_FREE_GIB=<free space to keep in the download tree>
+#                               [TRIAL_MAX=24] [TRIAL_TARGET_HOST=<id>] [TRIAL_PRIORITY=0] (at most 0)
+#                               [TRIAL_SCANS=<directory>[:<directory>...]] (where the campaign's
+#                               scan paths start, default USNM_KEPT_SCANS or
+#                               /project/handoff-scans; only read)
+#   BRIDGE_STEP=trial-collect   TRIAL_SPOOL=<assimilator results directory>, writes <campaign>/out
+#
 # The gold check (#462, docs/boinc/server/gold-check.md#gold-check), under $SHARE_DIR/gold/<GOLD_CAMPAIGN> (one
 # campaign per bundle and engine build; same name rule as ASSESS_CAMPAIGN). Copy the bundle tar
 # to <campaign>/bundle.tar first.
@@ -535,6 +546,11 @@ if [[ "$step" == assess-* ]]; then
   [[ "${ASSESS_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "ASSESS_CAMPAIGN must be 1-41 of [a-z0-9-]"
   ASSESS="$SHARE_DIR/assess/$ASSESS_CAMPAIGN"
 fi
+TRIAL=""
+if [[ "$step" == trial-* ]]; then
+  [[ "${TRIAL_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "TRIAL_CAMPAIGN must be 1-41 of [a-z0-9-]"
+  TRIAL="$SHARE_DIR/trial/$TRIAL_CAMPAIGN"
+fi
 SURYA=""
 if [[ "$step" == surya-* ]]; then
   [[ "${SURYA_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "SURYA_CAMPAIGN must be 1-41 of [a-z0-9-]"
@@ -586,6 +602,8 @@ case "$step" in
     python3 /usr/local/lib/usnm-boinc/assess/aggregate.py --scores "$ASSESS/out/scores.jsonl" \
       --results "$ASSESS/out/results.jsonl" --crash "$ASSESS/out/crash.jsonl" > "$ASSESS/out/tables.md"
     exit 0 ;;
+  trial-collect)
+    exec usnm-boinc trial collect --root "$TRIAL" --spool "${TRIAL_SPOOL:?set TRIAL_SPOOL}" --out "$TRIAL/out" ;;
   surya-benchmark-stage)
     [[ "${SURYA_BENCHMARK_SHA256:-}" =~ ^[a-f0-9]{64}$ ]] || fail "SURYA_BENCHMARK_SHA256 must pin inputs.json"
     exec usnm-boinc surya benchmark-stage --manifest "$SHARE_DIR/surya-inputs/$SURYA_CAMPAIGN/inputs.json" \
@@ -815,7 +833,7 @@ case "$step" in
       --profile "${GOLD_PROFILE:?set GOLD_PROFILE to the calibrated model profile}" \
       --out "$SHARE_DIR/gold/trust.json" ;;
 esac
-if [ "$step" != assess-submit ] && [ "$step" != gold-submit ] && [ "$step" != surya-submit ] &&
+if [ "$step" != assess-submit ] && [ "$step" != trial-submit ] && [ "$step" != gold-submit ] && [ "$step" != surya-submit ] &&
   [ "$step" != quality-submit ] && [ "$step" != qwen-submit ] &&
   [ "$step" != register-apps ] && [ "$step" != work-volume ] && [ "$step" != batch-inventory ] &&
   [ "$step" != wu-terminal ] && [ "$step" != host-eligibility ] && [ "$step" != app-version-outcomes ] &&
@@ -1191,6 +1209,24 @@ case "$step" in
     share_readable "$stamp" "$PROJ/download"
     rm -f "$stamp"
     exit "$rc" ;;
+  trial-submit)
+    [[ "${TRIAL_APP_VERSION_NUM:-}" =~ ^[1-9][0-9]{0,8}$ ]] || fail "TRIAL_APP_VERSION_NUM is a usnm_ocr version_num"
+    [[ "${TRIAL_MIN_FREE_GIB:-}" =~ ^[1-9][0-9]{0,8}$ ]] || fail "TRIAL_MIN_FREE_GIB must be positive"
+    target_args=()
+    if [ -n "${TRIAL_TARGET_HOST:-}" ]; then
+      [[ "$TRIAL_TARGET_HOST" =~ ^[1-9][0-9]*$ ]] || fail "TRIAL_TARGET_HOST must be positive"
+      target_args=(--target-host "$TRIAL_TARGET_HOST")
+    fi
+    stamp="$(mktemp)"
+    rc=0
+    usnm-boinc trial submit --root "$TRIAL" --project "$PROJ" \
+      --scans "${TRIAL_SCANS:-${USNM_KEPT_SCANS:-/project/handoff-scans}}" \
+      --app-version-num "$TRIAL_APP_VERSION_NUM" --max-units "${TRIAL_MAX:-24}" \
+      --priority "${TRIAL_PRIORITY:-0}" --min-free-gib "$TRIAL_MIN_FREE_GIB" \
+      ${target_args[@]+"${target_args[@]}"} || rc=$?
+    share_readable "$stamp" "$PROJ/download" "$PROJ/templates"
+    rm -f "$stamp" "$PROJ/html/cache/f2/server_status.php_job_status" 2>/dev/null || true
+    exit "$rc" ;;
   surya-submit)
     stamp="$(mktemp)"
     rc=0
@@ -1414,5 +1450,5 @@ case "$step" in
   reconcile)
     case "${BRIDGE_FOUND:-}" in present|absent) ;; *) fail "BRIDGE_FOUND must be present or absent" ;; esac
     exec usnm-boinc reconcile --root "$HANDOFF_DIR" --job "$JOB_ID" --found "$BRIDGE_FOUND" ;;
-  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate or recall" ;;
+  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, trial-submit, trial-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate or recall" ;;
 esac
