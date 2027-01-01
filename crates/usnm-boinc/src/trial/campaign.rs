@@ -4,6 +4,7 @@ use crate::{atomic, read};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+use usnm_ocr_contract::boinc::sha256;
 use usnm_ocr_contract::trial::{Control, Engine, Job, Model, Scan, KIND, VERSION};
 
 pub const MANIFEST: &str = "campaign.json";
@@ -86,6 +87,16 @@ impl Campaign {
         atomic(&root.join(MANIFEST), &bytes)
     }
 
+    /// What tells this campaign from any other, also from one staged under the same name: the sum of
+    /// everything but its submits, which are added later.
+    pub fn identity(&self) -> anyhow::Result<String> {
+        let staged = Self {
+            submits: vec![],
+            ..self.clone()
+        };
+        Ok(sha256(&serde_json::to_vec(&staged)?))
+    }
+
     /// The job of one page.
     pub fn job(&self, doc_id: &str, scan: &Scan) -> anyhow::Result<Job> {
         let job = Job {
@@ -111,19 +122,26 @@ pub fn model_path(root: &Path, sha256: &str) -> PathBuf {
     root.join("models").join(format!("{sha256}.traineddata"))
 }
 
-/// The scan at `path` in the first of the scans directories that holds it, with its links followed.
+/// The files at `path` in the scans directories, in the order of these, with their links followed.
 /// A link may lead into another of these directories, such as an older store's, never out of them.
-pub fn find_scan(scans: &[PathBuf], path: &Path) -> anyhow::Result<PathBuf> {
+/// There is at least one.
+pub fn find_scans(scans: &[PathBuf], path: &Path) -> anyhow::Result<Vec<PathBuf>> {
     check_relative(path)?;
     let roots: Vec<PathBuf> = scans
         .iter()
         .filter_map(|dir| dir.canonicalize().ok())
         .collect();
-    roots
+    let found: Vec<PathBuf> = roots
         .iter()
         .filter_map(|root| root.join(path).canonicalize().ok())
-        .find(|file| file.is_file() && roots.iter().any(|root| file.starts_with(root)))
-        .with_context(|| format!("no directory of --scans holds {}", path.display()))
+        .filter(|file| file.is_file() && roots.iter().any(|root| file.starts_with(root)))
+        .collect();
+    ensure!(
+        !found.is_empty(),
+        "no directory of --scans holds {}",
+        path.display()
+    );
+    Ok(found)
 }
 
 /// A scan's path must stay inside the scans directory that holds it.

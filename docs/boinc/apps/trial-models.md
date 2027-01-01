@@ -80,10 +80,14 @@ gets no `usnm_ocr` work in that request. This can happen on each request for as 
 wait to be sent. A unit sent with `TRIAL_TARGET_HOST` is offered to that computer only, so it has no
 effect on others.
 
-Which platforms are live changes with each release, so look before you submit. The project's
-`apps.php` page lists the newest live version of each platform under each app. It leaves out
-versions on hold. The platforms that `usnm_ocr` has there with the version you pin take part: 1.16
-on that page is 116 in `TRIAL_APP_VERSION_NUM`.
+So `trial-submit` sends no unit without a target unless the version you pin is live on every platform
+that has a live container version of `usnm_ocr`. It names the platforms that are missing.
+`TRIAL_ALLOW_MISSING_PLATFORMS=1` sends all the same. With either setting the version must be live
+on one platform at least.
+
+Which platforms are live changes with each release. The project's `apps.php` page lists the newest
+live version of each platform under each app, without the versions on hold. 1.16 on that page is 116
+in `TRIAL_APP_VERSION_NUM`.
 
 ## Before the first trial
 
@@ -100,8 +104,9 @@ on that page is 116 in `TRIAL_APP_VERSION_NUM`.
 5. Release the version on every container platform that has the live version, before any trial
    without a target. When it has to stay on hold on one of them, [that platform's computers can lose
    production work](#platforms). Send trials only with `TRIAL_TARGET_HOST` then. If units without a
-   target are needed all the same, ask for approval of that loss first, keep few units open
-   (`TRIAL_MAX`, `TRIAL_MAX_UNFINISHED`), and watch that the platform's computers still get
+   target are needed all the same, ask for approval of that loss first, then set
+   `TRIAL_ALLOW_MISSING_PLATFORMS=1`, keep few units open (`TRIAL_MAX`, `TRIAL_MAX_UNFINISHED`), and
+   watch that the platform's computers still get
    `usnm_ocr` work. If they don't, [cancel the unsent units](#cancel-a-campaigns-unsent-units).
 6. Check that the database has no workunit in the batch yet. This must print 0:
 
@@ -225,9 +230,11 @@ The step looks for the scans in the directories that the host's `kept-scans` fil
 `/project/handoff-scans` when the host has no such file. `TRIAL_SCANS` names others, separated by
 colons, as the step's container sees them.
 
-A page isn't sent when its scan is gone or is no longer the staged file, or when the download tree
-has a file under the scan's name with other bytes. Nor is it sent when its scan goes missing or
-changes while the step is copying, unless another of the directories has the staged file by then.
+A page is sent from the first directory that has the staged file, also when another one has a changed
+file under the same path. It isn't sent when no directory has the staged file, or when the download
+tree has a file under the scan's or the job's name with other bytes. Nor is it sent when its scan
+goes missing or changes while the step is copying, unless another of the directories has the staged
+file by then.
 The step sends the other pages, prints each such page with the reason, and then fails. Running it
 again tries those pages again. When an error stops the step, it prints what it sent and left out
 until then. The step never replaces a file in the download tree: find out where the one it names
@@ -259,7 +266,11 @@ boinc/scripts/onprem-step.sh --env prod --target bridge --step trial-collect \
 
 It reads `results/7301` and writes `out/<doc id>/<model>.txt` and `.xml` (ALTO) for each reading,
 with `eng` for the control, and `out/index.jsonl` with one line per page. It can be run again as
-more results arrive.
+more results arrive. `out/campaign.sha256` says which campaign the index is of: a campaign that was
+staged again with other pages or models is refused there, and needs an `out` of its own.
+
+A file of a result that is there and can't be read stops the step, and the old index stays. Run it
+again when the disk or mount works.
 
 The index is written at the end. A collection that runs out of time leaves the old one as it was,
 but keeps the readings it has written, and the next one doesn't write them again. For a campaign of

@@ -26,6 +26,8 @@
 #                               /project/handoff-scans; only read)
 #                               [TRIAL_MAX_GB=20] [TRIAL_MIN_FREE_GB=150]
 #                               [TRIAL_MAX_UNFINISHED=1200] (stricter limits only)
+#                               [TRIAL_ALLOW_MISSING_PLATFORMS=1] (send though the version is not
+#                               live on every container platform; needs an approval)
 #   BRIDGE_STEP=trial-collect   reads results/7301, the trials' own batch; writes <campaign>/out
 #
 # The gold check (#462, docs/boinc/server/gold-check.md#gold-check), under $SHARE_DIR/gold/<GOLD_CAMPAIGN> (one
@@ -1200,6 +1202,24 @@ set_fail_for_good() {
   rm -f "$mycnf"
   [ "$rows" = 1 ] || fail "workunit $wu was created but does not have max_error_results 0 (found $rows rows)"
 }
+# Fails unless usnm_ocr version $1 is live on every platform that has a live container version. A
+# computer whose platform lacks the version a trial is pinned to can get no usnm_ocr work at all
+# while such units wait (docs/boinc/apps/trial-models.md#platforms). "Live" is what the feeder
+# loads, as for the native versions in submit_ocr_job.
+trial_platforms() {
+  local num=$1 rows missing
+  [[ $num =~ ^[1-9][0-9]{0,8}$ ]] || fail "not a version number: $num"
+  write_mycnf
+  rows=$(mysql --defaults-extra-file="$mycnf" --ssl --ssl-verify-server-cert \
+    --ssl-ca=/usr/local/share/usnm/mysql-ca.pem --batch --skip-column-names "$DB_NAME" \
+    -e "SELECT MAX(v.version_num = $num), p.name FROM app_version v JOIN app a ON a.id = v.appid JOIN platform p ON p.id = v.platformid WHERE a.name = 'usnm_ocr' AND v.plan_class = 'docker' AND v.deprecated = 0 AND ((a.min_version > 0 AND v.version_num >= a.min_version) OR (a.min_version = 0 AND v.version_num = (SELECT MAX(w.version_num) FROM app_version w WHERE w.appid = v.appid AND w.platformid = v.platformid AND w.plan_class = v.plan_class AND w.deprecated = 0))) GROUP BY p.name ORDER BY p.name") ||
+    fail "could not read the usnm_ocr versions"
+  rm -f "$mycnf"
+  grep -q '^1[[:space:]]' <<<"$rows" || fail "usnm_ocr version $num is live on no platform"
+  missing=$(sed -n 's/^0[[:space:]]*//p' <<<"$rows" | paste -sd, -)
+  [ -z "$missing" ] ||
+    fail "usnm_ocr version $num is not live on $missing, whose computers could get no usnm_ocr work while these units wait: release it there, or send to one computer with TRIAL_TARGET_HOST"
+}
 case "$step" in
   assess-submit)
     assess_mode
@@ -1225,6 +1245,11 @@ case "$step" in
       [[ "$TRIAL_TARGET_HOST" =~ ^[1-9][0-9]*$ ]] || fail "TRIAL_TARGET_HOST must be positive"
       target_args=(--target-host "$TRIAL_TARGET_HOST")
     fi
+    case "${TRIAL_ALLOW_MISSING_PLATFORMS:-0}" in
+      0) [ -n "${TRIAL_TARGET_HOST:-}" ] || trial_platforms "$TRIAL_APP_VERSION_NUM" ;;
+      1) [ -z "${TRIAL_TARGET_HOST:-}" ] || fail "TRIAL_ALLOW_MISSING_PLATFORMS takes no TRIAL_TARGET_HOST" ;;
+      *) fail "TRIAL_ALLOW_MISSING_PLATFORMS must be 0 or 1" ;;
+    esac
     stamp="$(mktemp)"
     rc=0
     usnm-boinc trial submit --root "$TRIAL" --project "$PROJ" \

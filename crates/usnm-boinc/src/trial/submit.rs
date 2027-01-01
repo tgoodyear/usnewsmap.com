@@ -8,7 +8,7 @@
 //! A unit left at `submitting` is skipped until a person checks the server for its workunit name
 //! and either removes the marker (absent) or renames it to `submitted` (present). Either marker
 //! holds the command's arguments.
-use super::campaign::{find_scan, model_path, unit_dir, Campaign, Page, Refused, Submit};
+use super::campaign::{find_scans, model_path, unit_dir, Campaign, Page, Refused, Submit};
 use super::limits::{FreeBytes, Limits};
 use super::JOB_FILE;
 use crate::gold::{prepare, submit as gold};
@@ -18,6 +18,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
+use usnm_ocr_contract::boinc::sha256;
 use usnm_ocr_contract::trial::{
     max_layouts, max_texts, Job, Model, BATCH, LAYOUTS_FILE, MAX_JSON, MAX_RESULT, RESULT_FILE,
     TEXTS_FILE,
@@ -47,8 +48,8 @@ pub struct Summary {
     pub submitted: usize,
     pub already: usize,
     pub uncertain: usize,
-    /// Pages whose scan is gone or is not the staged one, or has another file under its name in the
-    /// download tree. A later run tries them again.
+    /// Pages whose scan is gone or is not the staged one, or whose scan or job has another file under
+    /// its name in the download tree. A later run tries them again.
     pub skipped: Vec<Refused>,
 }
 
@@ -249,38 +250,51 @@ fn staged(source: &Path, sha256: &str, bytes: u64) -> anyhow::Result<prepare::St
     })
 }
 
-/// A page's scan as it was staged.
+/// A page's scan as it was staged, from the first of the scans directories that has it so.
 fn staged_scan(opts: &Options, page: &Page) -> anyhow::Result<(prepare::Staged, PathBuf)> {
-    let source = find_scan(&opts.scans, &page.path)?;
-    Ok((staged(&source, &page.scan.sha256, page.scan.bytes)?, source))
+    let mut others = vec![];
+    for source in find_scans(&opts.scans, &page.path)? {
+        match staged(&source, &page.scan.sha256, page.scan.bytes) {
+            Ok(scan) => return Ok((scan, source)),
+            Err(e) => others.push(format!("{e:#}")),
+        }
+    }
+    bail!(others.join("; "))
 }
 
-/// A page's scan as it was staged, when it can be sent. `there` is its place in the download tree,
-/// which may hold it already. Another file there is for a person to look at.
-fn scan_to_send(
-    opts: &Options,
-    page: &Page,
+/// Whether the download tree has a file at `path`. One that can't be looked up isn't a missing one,
+/// and is no page's own trouble.
+fn exists(path: &Path) -> anyhow::Result<bool> {
+    path.try_exists()
+        .with_context(|| format!("reading {}", path.display()))
+}
+
+/// `there` is the place of `file` in the download tree, and `found` whether that is taken already. A
+/// unit on the server may be of another file there, so that one is for a person to look at.
+fn check_place(
+    what: &str,
+    file: &prepare::Staged,
     there: &Path,
-) -> anyhow::Result<(prepare::Staged, PathBuf)> {
-    let (scan, source) = staged_scan(opts, page)?;
-    if there.exists() {
+    found: bool,
+) -> anyhow::Result<()> {
+    if found {
         let (bytes, _, sum) =
             prepare::md5_sha256(there).with_context(|| format!("reading {}", there.display()))?;
         ensure!(
-            bytes == scan.bytes && sum == scan.sha256,
-            "{} has the scan's name and other bytes; check it and remove it",
+            bytes == file.bytes && sum == file.sha256,
+            "{} has the {what}'s name and other bytes; check it and remove it",
             there.display()
         );
     }
-    Ok((scan, source))
+    Ok(())
 }
 
 /// A page to send, checked against what the campaign records.
 struct Planned {
     page: Page,
     job: Job,
-    /// The job file's bytes.
-    bytes: Vec<u8>,
+    job_source: PathBuf,
+    job_file: prepare::Staged,
     source: PathBuf,
     scan: prepare::Staged,
     /// The places of the job file and the scan in the download tree.
@@ -288,7 +302,7 @@ struct Planned {
     scan_path: PathBuf,
 }
 
-/// The first `max_units` of `due` whose scan can be sent. One bad scan must not keep the
+/// The first `max_units` of `due` whose scan and job can be sent. One bad file must not keep the
 /// other pages from being sent, so those before the last one planned are in `skipped`.
 async fn plan(
     opts: &Options,
@@ -302,23 +316,34 @@ async fn plan(
         if planned.len() == opts.max_units {
             break;
         }
-        let bytes = read(&unit_dir(&opts.root, &page.doc_id).join(JOB_FILE), MAX_JSON)?;
+        let job_source = unit_dir(&opts.root, &page.doc_id).join(JOB_FILE);
+        let bytes = read(&job_source, MAX_JSON)?;
         let job: Job = serde_json::from_slice(&bytes)?;
         ensure!(
             job == campaign.job(&page.doc_id, &page.scan)?,
             "{}: the staged job is not the manifest's",
             page.doc_id
         );
+        let sum = sha256(&bytes);
+        let job_file = staged(&job_source, &sum, bytes.len() as u64)?;
+        let job_path = gold::hier_path(project, &job_physical(&job)?).await?;
         let scan_path = gold::hier_path(project, &scan_physical(&page.scan.sha256)).await?;
-        match scan_to_send(opts, page, &scan_path) {
+        let (scan_found, job_found) = (exists(&scan_path)?, exists(&job_path)?);
+        let to_send = staged_scan(opts, page).and_then(|(scan, source)| {
+            check_place("scan", &scan, &scan_path, scan_found)?;
+            check_place("job", &job_file, &job_path, job_found)?;
+            Ok((scan, source))
+        });
+        match to_send {
             Ok((scan, source)) => planned.push(Planned {
                 page: (*page).clone(),
-                bytes,
+                job,
+                job_source,
+                job_file,
                 source,
                 scan,
-                job_path: gold::hier_path(project, &job_physical(&job)?).await?,
+                job_path,
                 scan_path,
-                job,
             }),
             Err(e) => skipped.push(Refused {
                 doc_id: page.doc_id.clone(),
@@ -385,7 +410,7 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>, summary: &mut Summary) -> 
         .collect();
     for p in &planned {
         files.insert(p.scan_path.clone(), p.scan.bytes);
-        files.insert(p.job_path.clone(), p.bytes.len() as u64);
+        files.insert(p.job_path.clone(), p.job_file.bytes);
     }
     let units: Vec<String> = planned.iter().map(|p| p.page.workunit.clone()).collect();
     // What is still to be written. A file leaves it once it is there, so two pages with the same scan
@@ -405,7 +430,8 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>, summary: &mut Summary) -> 
     for Planned {
         page,
         job,
-        bytes,
+        job_source,
+        job_file,
         source,
         scan,
         job_path,
@@ -434,7 +460,7 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>, summary: &mut Summary) -> 
             }
         }
         new.remove(scan_path);
-        atomic_download(job_path, bytes)?;
+        gold::publish_original(job_path, job_source, job_file)?;
         new.remove(job_path);
         let args = create_work_args(job, opts)?;
         if summary.submitted == 0 {

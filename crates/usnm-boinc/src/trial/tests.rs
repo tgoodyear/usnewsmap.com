@@ -955,6 +955,26 @@ async fn a_scan_that_moves_during_the_submit_is_sent_from_its_new_place() {
     assert_eq!(sent, jpeg("scan 1"));
 }
 
+/// Bytes that changed in one store don't keep a page back that another store has as it was staged.
+#[tokio::test]
+async fn a_scan_with_other_bytes_is_sent_from_the_next_directory() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    std::fs::write(site.path("scans/a/1.jpg"), jpeg("another scan")).unwrap();
+    let mut opts = site.submit("one");
+    let s = send(&opts).await.unwrap();
+    assert_eq!((s.submitted, s.skipped.len()), (0, 1), "{s:?}");
+
+    std::fs::create_dir_all(site.path("more/a")).unwrap();
+    std::fs::write(site.path("more/a/1.jpg"), jpeg("scan 1")).unwrap();
+    opts.scans.push(site.path("more"));
+    let s = send(&opts).await.unwrap();
+    assert_eq!((s.submitted, s.skipped.len()), (1, 0), "{s:?}");
+    let scan = format!("usnm_trial_scan_{}", sha256(&jpeg("scan 1")));
+    let sent = std::fs::read(site.path("project/download").join(scan)).unwrap();
+    assert_eq!(sent, jpeg("scan 1"));
+}
+
 /// A download tree that takes no scan is no page's own trouble.
 #[tokio::test]
 async fn a_good_scan_that_cannot_be_copied_stops_the_submit() {
@@ -1003,6 +1023,29 @@ async fn another_file_under_a_scans_name_keeps_only_that_page_from_being_sent() 
     std::fs::write(site.path("project/download").join(model), "half a model").unwrap();
     assert!(send(&site.submit("two")).await.is_err());
     assert_eq!(site.created().len(), 3);
+}
+
+/// A unit on the server may be of the file that is there, so a job file is not replaced either.
+#[tokio::test]
+async fn another_file_under_a_jobs_name_keeps_only_that_page_from_being_sent() {
+    let site = Site::new(2);
+    stage::run(&site.stage("one")).unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    let name = format!("project/download/{}_json", c.pages[0].workunit);
+    std::fs::write(site.path(&name), "another job").unwrap();
+    let opts = site.submit("one");
+    let s = send(&opts).await.unwrap();
+    assert_eq!((s.submitted, s.skipped.len()), (1, 1), "{s:?}");
+    assert_eq!(s.skipped[0].doc_id, doc(1));
+    let reason = &s.skipped[0].reason;
+    assert!(
+        reason.contains(&name) && reason.contains("has the job's name and other bytes"),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read(site.path(&name)).unwrap(), b"another job");
+    std::fs::remove_file(site.path(&name)).unwrap();
+    let s = send(&opts).await.unwrap();
+    assert_eq!((s.submitted, s.already, s.skipped.len()), (1, 1, 0));
 }
 
 /// What a killed copy leaves takes space too, and its name says that it is a trial's.
@@ -1133,7 +1176,8 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     pages.sort();
-    assert_eq!(pages, ["index.jsonl".to_owned(), doc(1), doc(2)]);
+    let (campaign, index) = ("campaign.sha256".to_owned(), "index.jsonl".to_owned());
+    assert_eq!(pages, [campaign, index, doc(1), doc(2)]);
 }
 
 /// A model whose reading failed has no files, also where an earlier collect left some.
@@ -1329,6 +1373,71 @@ async fn a_campaign_is_not_collected_over_another_one() {
     .to_string();
     assert!(error.contains("is another campaign's"), "{error}");
     assert_eq!(std::fs::read(site.path("out/index.jsonl")).unwrap(), index);
+}
+
+/// A campaign that is staged again under its old name can have other pages. The index would lose
+/// what it says of the first ones.
+#[tokio::test]
+async fn a_campaign_staged_again_with_other_pages_is_not_collected_over_the_first() {
+    let site = Site::new(2);
+    stage::run(&site.stage("one")).unwrap();
+    send(&site.submit("one")).await.unwrap();
+    site.collect("one");
+    let index = std::fs::read(site.path("out/index.jsonl")).unwrap();
+
+    let row = serde_json::json!({"doc_id": doc(2), "scan": "a/2.jpg"});
+    std::fs::write(site.path("pages.jsonl"), format!("{row}\n")).unwrap();
+    let mut again = site.stage("again");
+    again.campaign = "one".into();
+    stage::run(&again).unwrap();
+    let error = |root: &str| {
+        let opts = collect::Options {
+            root: site.path(root),
+            project: site.path("project"),
+            out: site.path("out"),
+        };
+        collect::run(&opts).unwrap_err().to_string()
+    };
+    let says = error("again");
+    assert!(says.contains("is another campaign's"), "{says}");
+
+    // Nor is an index that doesn't say whose it is.
+    std::fs::remove_file(site.path("out/campaign.sha256")).unwrap();
+    let says = error("one");
+    assert!(says.contains("has no campaign.sha256 beside it"), "{says}");
+    assert_eq!(std::fs::read(site.path("out/index.jsonl")).unwrap(), index);
+}
+
+/// A disk that can't be read says nothing of the pages, so the index stays as it was.
+#[tokio::test]
+async fn a_result_that_cannot_be_read_stops_the_collecting() {
+    let site = Site::new(2);
+    stage::run(&site.stage("one")).unwrap();
+    send(&site.submit("one")).await.unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    site.return_page(&c, 1, "eng");
+    site.collect("one");
+    let index = std::fs::read(site.path("out/index.jsonl")).unwrap();
+
+    site.return_page(&c, 2, "eng");
+    let unit = &c.pages[1].workunit;
+    let texts = site.path(&format!("project/results/7301/{unit}__file_{TEXTS_FILE}"));
+    let kept = site.path("texts");
+    std::fs::rename(&texts, &kept).unwrap();
+    let opts = collect::Options {
+        root: site.path("one"),
+        project: site.path("project"),
+        out: site.path("out"),
+    };
+    // A link to itself can't be looked up, by root either.
+    std::os::unix::fs::symlink(&texts, &texts).unwrap();
+    assert!(collect::run(&opts).is_err());
+    std::fs::remove_file(&texts).unwrap();
+    assert_eq!(std::fs::read(site.path("out/index.jsonl")).unwrap(), index);
+
+    std::fs::rename(&kept, &texts).unwrap();
+    let (summary, _) = site.collect("one");
+    assert_eq!((summary.collected, summary.refused), (2, 0));
 }
 
 #[tokio::test]

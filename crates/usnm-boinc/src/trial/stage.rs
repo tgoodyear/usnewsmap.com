@@ -1,7 +1,7 @@
 //! Write a campaign: one job per page, the models, and the manifest. The scans stay where they
 //! are and are only read.
 use super::campaign::{
-    check_relative, find_scan, model_path, unit_dir, Campaign, Page, Refused, MANIFEST,
+    check_relative, find_scans, model_path, unit_dir, Campaign, Page, Refused, MANIFEST,
 };
 use super::{work::locked_sum, JOB_FILE};
 use crate::{atomic, read};
@@ -71,7 +71,7 @@ fn unreadable(scan: &[u8]) -> Option<String> {
 
 /// The scan at `path`, or why its page can't be sent.
 fn usable_scan(scans: &[PathBuf], path: &Path) -> anyhow::Result<Scan> {
-    let bytes = read(&find_scan(scans, path)?, MAX_SCAN)?;
+    let bytes = read(&find_scans(scans, path)?[0], MAX_SCAN)?;
     if let Some(reason) = unreadable(&bytes) {
         bail!(reason);
     }

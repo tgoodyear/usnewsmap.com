@@ -6,6 +6,7 @@
 //!
 //! - `<doc id>/<model>.txt` and `<doc id>/<model>.xml` for each reading, `eng` being the control
 //! - `index.jsonl`: one line for every page of the campaign, whatever became of it
+//! - `campaign.sha256`: which campaign the directory is of, written before anything else
 //!
 //! A page that an earlier run found finished keeps its line when its files are no longer in the
 //! spool, so that the spool can be cleaned up.
@@ -21,6 +22,9 @@ use usnm_ocr_contract::trial::{
     RESULT_FILE, TEXTS_FILE,
 };
 
+/// Holds [`Campaign::identity`] in `--out`.
+const IDENTITY: &str = "campaign.sha256";
+const INDEX: &str = "index.jsonl";
 const OUTPUTS: [&str; 3] = [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE];
 
 /// How long after the last of a unit's files came the assimilator may still be moving the others. It
@@ -72,9 +76,36 @@ impl Summary {
     }
 }
 
+/// Binds `out` to the campaign with its first run. Another campaign's run there would replace the
+/// index and mix the pages' readings, and a name doesn't tell two campaigns apart.
+fn bind(out: &Path, campaign: &Campaign) -> anyhow::Result<()> {
+    let path = out.join(IDENTITY);
+    let identity = campaign.identity()?;
+    match std::fs::read_to_string(&path) {
+        Ok(bound) => ensure!(
+            bound.trim_end() == identity,
+            "{} is another campaign's; use an --out for each",
+            out.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let index = out.join(INDEX);
+            ensure!(
+                !index
+                    .try_exists()
+                    .with_context(|| format!("reading {}", index.display()))?,
+                "{} has no {IDENTITY} beside it that says which campaign it is of; use a new --out",
+                index.display()
+            );
+            atomic(&path, format!("{identity}\n").as_bytes())?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+    Ok(())
+}
+
 /// The lines of the pages that the last run into `out` found finished, by their workunits.
-fn finished(out: &Path, campaign: &str) -> anyhow::Result<HashMap<String, Value>> {
-    let path = out.join("index.jsonl");
+fn finished(out: &Path) -> anyhow::Result<HashMap<String, Value>> {
+    let path = out.join(INDEX);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
@@ -84,12 +115,6 @@ fn finished(out: &Path, campaign: &str) -> anyhow::Result<HashMap<String, Value>
     for line in text.lines() {
         let row: Value =
             serde_json::from_str(line).with_context(|| format!("reading {}", path.display()))?;
-        // Its index would be lost, and its pages' readings mixed with this one's.
-        ensure!(
-            row["campaign"] == campaign,
-            "{} is another campaign's; use an --out for each",
-            path.display()
-        );
         if let (Some("collected" | "refused" | "failed"), Some(wu)) =
             (row["status"].as_str(), row["workunit"].as_str())
         {
@@ -141,6 +166,17 @@ fn incomplete(
     Ok((status, json!({ "reason": reason })))
 }
 
+/// A file of a result, or what is wrong with it. An outer error is trouble in reading it, which
+/// says nothing of the result.
+fn output(path: &Path, max: usize) -> anyhow::Result<anyhow::Result<Vec<u8>>> {
+    match read(path, max) {
+        Err(e) if e.chain().any(|cause| cause.is::<std::io::Error>()) => {
+            Err(e).with_context(|| format!("reading {}", path.display()))
+        }
+        read => Ok(read),
+    }
+}
+
 /// A page's result, checked against its job.
 struct Got {
     result: TrialResult,
@@ -148,12 +184,26 @@ struct Got {
     layouts: Vec<u8>,
 }
 
-fn load(job: &Job, file: impl Fn(&str) -> PathBuf) -> anyhow::Result<Got> {
+/// The page's result, or why it is refused. A refusal is final, so an outer error, as of
+/// [`output`], must stop the run instead.
+fn load(job: &Job, file: impl Fn(&str) -> PathBuf) -> anyhow::Result<anyhow::Result<Got>> {
     let readings = job.readings().count();
+    let result = output(&file(RESULT_FILE), MAX_RESULT)?;
+    let texts = output(&file(TEXTS_FILE), max_texts(readings))?;
+    let layouts = output(&file(LAYOUTS_FILE), max_layouts(readings))?;
+    Ok(check(job, result, texts, layouts))
+}
+
+fn check(
+    job: &Job,
+    result: anyhow::Result<Vec<u8>>,
+    texts: anyhow::Result<Vec<u8>>,
+    layouts: anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<Got> {
     let got = Got {
-        result: serde_json::from_slice(&read(&file(RESULT_FILE), MAX_RESULT)?)?,
-        texts: read(&file(TEXTS_FILE), max_texts(readings))?,
-        layouts: read(&file(LAYOUTS_FILE), max_layouts(readings))?,
+        result: serde_json::from_slice(&result?)?,
+        texts: texts?,
+        layouts: layouts?,
     };
     got.result.check(job, &got.texts, &got.layouts)?;
     for r in &got.result.readings {
@@ -228,21 +278,32 @@ pub(super) fn run_at(opts: &Options, now: SystemTime) -> anyhow::Result<Summary>
         opts.project.display()
     );
     let spool = spool(&opts.project);
-    let mut finished = finished(&opts.out, &campaign.campaign)?;
+    bind(&opts.out, &campaign)?;
+    let mut finished = finished(&opts.out)?;
     let mut summary = Summary::default();
     let mut index = String::new();
     for page in &campaign.pages {
         let unit = unit_dir(&opts.root, &page.doc_id);
         let wu = &page.workunit;
         let file = |name: &str| spool.join(format!("{wu}__file_{name}"));
-        let marked = |what: &str| spool.join(format!("{wu}_{what}")).exists();
-        let there: Vec<&str> = OUTPUTS.into_iter().filter(|n| file(n).exists()).collect();
-        let (status, detail) = if marked("error") {
+        // A file that can't be looked up isn't a missing one.
+        let exists = |path: PathBuf| {
+            path.try_exists()
+                .with_context(|| format!("reading {}", path.display()))
+        };
+        let marked = |what: &str| exists(spool.join(format!("{wu}_{what}")));
+        let mut there = vec![];
+        for name in OUTPUTS {
+            if exists(file(name))? {
+                there.push(name);
+            }
+        }
+        let (status, detail) = if marked("error")? {
             ("failed", json!({ "reason": "error" }))
         // The assimilator moves the files before it marks the unit in the database. One that stops in
         // between does the unit again and leaves `no_output_files` beside a whole result.
         } else if there.len() == OUTPUTS.len() {
-            match load(&campaign.job(&page.doc_id, &page.scan)?, file) {
+            match load(&campaign.job(&page.doc_id, &page.scan)?, file)? {
                 Ok(got) => ("collected", write(&opts.out, page, &got)?),
                 Err(e) => ("refused", json!({ "reason": format!("{e:#}") })),
             }
@@ -251,7 +312,7 @@ pub(super) fn run_at(opts: &Options, now: SystemTime) -> anyhow::Result<Summary>
             summary.count(&row);
             index.push_str(&format!("{row}\n"));
             continue;
-        } else if marked("no_output_files") {
+        } else if marked("no_output_files")? {
             ("failed", json!({ "reason": "no_output_files" }))
         } else if !there.is_empty() {
             incomplete(&there, file, now)?
@@ -287,6 +348,6 @@ pub(super) fn run_at(opts: &Options, now: SystemTime) -> anyhow::Result<Summary>
         });
         index.push_str(&format!("{row}\n"));
     }
-    atomic(&opts.out.join("index.jsonl"), index.as_bytes())?;
+    atomic(&opts.out.join(INDEX), index.as_bytes())?;
     Ok(summary)
 }

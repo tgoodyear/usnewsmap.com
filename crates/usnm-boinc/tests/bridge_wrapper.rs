@@ -227,8 +227,18 @@ fn trial_steps_run_only_the_trial_commands() {
     let (calls, library) = (root.join("calls"), root.join("lib.sh"));
     std::fs::write(
         &library,
-        "PROJ=/nonexistent/proj\nfetch_secrets() { :; }\nrender_config() { :; }\n\
-         log() { echo \"$*\" >&2; }\nfail() { log \"$*\"; exit 1; }\n",
+        format!(
+            "PROJ=/nonexistent/proj\nSECRETS='{}'\nDB_NAME=usnmocr\nfetch_secrets() {{ :; }}\n\
+             render_config() {{ :; }}\nkv_get() {{ echo not-a-password > \"$2\"; }}\n\
+             log() {{ echo \"$*\" >&2; }}\nfail() {{ log \"$*\"; exit 1; }}\n",
+            root.join("secrets").display()
+        ),
+    )
+    .unwrap();
+    // The platforms with a live container version, and whether the asked version is live there.
+    usnm_test_support::write_executable(
+        root.join("bin/mysql"),
+        "#!/bin/sh\n[ -n \"$LIVE\" ] || exit 1\nprintf '%b' \"$LIVE\"\n",
     )
     .unwrap();
     usnm_test_support::write_executable(
@@ -262,6 +272,12 @@ fn trial_steps_run_only_the_trial_commands() {
             )
             .env("BRIDGE_STEP", step)
             .env("SHARE_DIR", "/share")
+            .env("DB_HOST", "db")
+            .env("DB_RUNTIME_USER", "usnm")
+            .env(
+                "LIVE",
+                "1\\tarm64-apple-darwin\\n1\\tx86_64-pc-linux-gnu\\n",
+            )
             .envs(env.iter().copied())
             .output()
             .unwrap();
@@ -313,6 +329,16 @@ fn trial_steps_run_only_the_trial_commands() {
              --max-trial-gb 5 --min-free-gb 200 --max-unfinished 0 --target-host 7\n"
         )
     );
+    // Units without a target need the version on every platform; one computer doesn't, and a
+    // trial can be sent all the same when that is asked for.
+    let partly = (
+        "LIVE",
+        "0\\tarm64-apple-darwin\\n1\\tx86_64-pc-linux-gnu\\n",
+    );
+    let anyway = ("TRIAL_ALLOW_MISSING_PLATFORMS", "1");
+    let target = ("TRIAL_TARGET_HOST", "7");
+    run("trial-submit", &[campaign, version, partly, target]).unwrap();
+    run("trial-submit", &[campaign, version, partly, anyway]).unwrap();
     assert_eq!(
         run("trial-collect", &[campaign]).unwrap(),
         "trial collect --root /share/trial/one --project /nonexistent/proj \
@@ -335,6 +361,38 @@ fn trial_steps_run_only_the_trial_commands() {
             "trial-submit",
             vec![campaign, version, ("TRIAL_TARGET_HOST", "0")],
             "TRIAL_TARGET_HOST",
+        ),
+        (
+            "trial-submit",
+            vec![campaign, version, partly],
+            "116 is not live on arm64-apple-darwin, whose",
+        ),
+        (
+            "trial-submit",
+            vec![
+                campaign,
+                version,
+                (
+                    "LIVE",
+                    "0\\tarm64-apple-darwin\\n0\\tx86_64-pc-linux-gnu\\n",
+                ),
+            ],
+            "live on no platform",
+        ),
+        (
+            "trial-submit",
+            vec![campaign, version, ("LIVE", "")],
+            "could not read the usnm_ocr versions",
+        ),
+        (
+            "trial-submit",
+            vec![campaign, version, anyway, target],
+            "takes no TRIAL_TARGET_HOST",
+        ),
+        (
+            "trial-submit",
+            vec![campaign, version, ("TRIAL_ALLOW_MISSING_PLATFORMS", "yes")],
+            "must be 0 or 1",
         ),
         ("trial-collect", vec![], "TRIAL_CAMPAIGN"),
         ("trial-other", vec![campaign], "JOB_ID"),
