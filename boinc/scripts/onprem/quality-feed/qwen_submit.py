@@ -690,8 +690,8 @@ def staged_units(a, root):
 
 def admission(a, state, root):
     pending, verified, raw = staged_units(a, root)
-    # The host's thin pool backs the share but can't be read in here, so the shipper passes what it
-    # read. Without it, only the filesystems count.
+    # The host's thin pool has the same floor as the filesystems but can't be read in here, so the
+    # shipper passes what it read. Without it, only the filesystems count.
     pool_free = getattr(a, "pool_free_bytes", None)
     free = state["free_bytes"] if pool_free is None else min(state["free_bytes"], pool_free)
     reserve = a.max_pages * a.reserve_mib * 1024**2

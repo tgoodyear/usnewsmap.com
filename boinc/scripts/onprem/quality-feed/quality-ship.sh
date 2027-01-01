@@ -51,8 +51,10 @@
 #     fresh-pair capacity plus the whole READY reservation before transfer (exit 75 defers),
 #     above --min-free-gb or 50 GiB, whichever is more, on the share and on the container host's
 #     thin pool. Only this host can read the pool, so each native qwen_submit.py call gets its free
-#     bytes as --pool-free-bytes. Install that qwen_submit.py on the server before this script: an
-#     older one refuses the argument, and the chunk stays READY.
+#     bytes as --pool-free-bytes. Install order: first the server host's forced-command gate (it
+#     must allow --pool-free-bytes on qwen_submit.py, with values of more than 9 digits), then
+#     qwen_submit.py, then this script. An older gate or an older qwen_submit.py refuses each
+#     of these calls, and the chunks stay READY.
 #  2. Copies the chunk into the BOINC server container's <share>/quality/<campaign>/incoming/<chunk>/ (tar over ssh).
 #  3. Runs quality_receive.py there: every file against SHA256SUMS, every page's scan present
 #     (so quality-stage never falls back to tile.loc.gov), then files the scans and texts.
