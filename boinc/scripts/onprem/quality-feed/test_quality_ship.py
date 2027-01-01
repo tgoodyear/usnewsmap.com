@@ -773,7 +773,7 @@ sed -i.bak 1d {minutes}
                                         SHIP_TEST_VERIFY_FAIL_EXIT=failure, **extra)
                 # Not 75 either, which the service takes for success.
                 self.assertEqual(result.returncode, code, result.stderr)
-                self.assertIn(f"guard-v3: verification failed ({failure})", result.stderr)
+                self.assertIn(f"guard-v3: verification failed ({1 if failure == '75' else failure})", result.stderr)
                 self.assertIn("c00001: guard-v3 has a verification that failed; READY retained", result.stderr)
                 self.assertTrue(owed.exists())
                 self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
@@ -796,6 +796,47 @@ sed -i.bak 1d {minutes}
         self.assertEqual(self.phases(), ["verify", "prepare", "publish", "verify"])
         # The request version comes from the file's name, not from the run's default.
         self.assert_verify(self.submit_calls()[0], "--campaign", "guard-v4", "--prompt-version", "4")
+
+    def test_a_chunk_whose_verify_fails_does_not_block_the_chunks_of_another_root(self):
+        for failure, code in (("3", 3), ("75", 1)):
+            with self.subTest(failure=failure):
+                for name, language in (("c00001", "rus\n"), ("c00002", "rus\n"), ("c00003", "yid\n")):
+                    self.add_chunk(name, language)
+                result = self.ship_held("--max-chunks", "3", SHIP_TEST_VERIFY_FAIL_ROOT="guard-v3",
+                                        SHIP_TEST_VERIFY_FAIL_EXIT=failure)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(f"c00001: native verification failed ({code}); READY retained", result.stderr)
+                self.assertIn("c00002: guard-v3 has a verification that failed; READY retained", result.stderr)
+                self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+                self.assertTrue((self.root / "outbox/test/c00002/READY").exists())
+                self.assertFalse((self.root / "outbox/test/c00003").exists())
+                owed = self.root / "outbox/.qwen-verify-test.guard-v3.3"
+                self.assertTrue(owed.exists())
+                owed.unlink()
+
+    def test_a_subset_shipment_pays_the_owed_verifies_first(self):
+        owed = self.root / "outbox/.qwen-verify-test.test.1"
+        (self.root / "outbox/test").mkdir(parents=True)
+        owed.touch()
+
+        def ship(**env):
+            (self.root / "calls.jsonl").write_text("")
+            return subprocess.run(
+                ["bash", str(HERE / "quality-ship.sh"), "--qwen-subsets", "--campaign", "test",
+                 "--engine-image", "sha256:" + "a" * 64, "--outbox", str(self.root / "outbox"),
+                 "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models",
+                 "--min-producer-free-gb", "50"],
+                env={**self.env, **env}, capture_output=True, text=True, timeout=30)
+
+        result = ship(SHIP_TEST_VERIFY_FAIL_ROOT="test", SHIP_TEST_VERIFY_FAIL_EXIT="75")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.phases(), ["verify"])
+        self.assertTrue(owed.exists())
+        # With the verify paid, qwen_feed.py gets the arguments and the ship lock.
+        result = ship()
+        self.assertEqual(self.phases()[:1], ["verify"])
+        self.assertFalse(owed.exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_the_cpu_path_has_no_native_audit(self):
         self.assertEqual(self.run_ship([], native=False).returncode, 0)

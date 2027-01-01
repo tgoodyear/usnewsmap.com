@@ -90,11 +90,7 @@ usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0" 
 die() { echo "error: $*" >&2; exit 1; }
 log() { echo "quality-ship: $*" >&2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
-for arg in "$@"; do
-  if [ "$arg" = --qwen-subsets ]; then
-    exec python3 "$HERE/qwen_feed.py" --ship-subsets "$@"
-  fi
-done
+ARGS=("$@") SUBSETS=false
 
 CAMPAIGN="" ENGINE="" OUTBOX=/var/lib/usnm-quality-feed/outbox SERVER=${SERVER_HOST:-} CT=${SERVER_CT:-}
 READERS=loc-hist,as,ours-ndlocr,ours-paddle,ours-surya,ours-tesseract
@@ -117,6 +113,8 @@ while [ $# -gt 0 ]; do
     --max-chunks) MAX_CHUNKS=${2:-}; shift 2 ;;
     --min-free-gb) MIN_FREE=${2:-}; shift 2 ;;
     --what-if) WHAT_IF=true; shift ;;
+    --qwen-subsets) SUBSETS=true; shift ;;
+    --min-producer-free-gb) shift 2 ;; # qwen_feed.py --ship-subsets reads it
     --step-window-minutes) STEP_WINDOW=${2:-}; shift 2 ;;
     --qwen-engine-plan) QWEN_PLAN=${2:-}; shift 2 ;;
     --qwen-models) QWEN_MODELS=${2:-}; shift 2 ;;
@@ -381,14 +379,22 @@ owe_verify() {
   OWED="$OWED_PREFIX$1.$2" OWED_NEW=true
   [ ! -e "$OWED" ] || OWED_NEW=false
   : > "$OWED"
+  sync -- "$OWED" "$OUTBOX" # on disk before BOINC has the units, so a crash can't lose it
+}
+# Keeps the rest of ROOT's chunks and held pages back for this run, which then ends with CODE.
+verify_failed() {
+  OWED_FAILED+="$1 "
+  [ "$OWED_RC" -ne 0 ] || OWED_RC=$2
 }
 # A publication that deferred submitted nothing, so it owes nothing. An older file stays.
 owe_nothing_new() { [ "$OWED_NEW" = false ] || rm -f "$OWED"; }
-# verify_root ROOT VERSION [--sample PATH]
+# verify_root ROOT VERSION [--sample PATH]. It never returns 75: the service takes that for a run
+# that only deferred.
 verify_root() {
   local out rc=0
   out=$(verify_on_server --campaign "$1" --prompt-version "$2" "${@:3}") || rc=$?
   [ -z "$out" ] || echo "$out"
+  [ "$rc" -ne 75 ] || rc=1
   [ "$rc" -eq 0 ] || return "$rc"
   if [[ $out =~ \"unsent_units\":\ 0[,}] ]]; then
     rm -f "$OWED_PREFIX$1.$2"
@@ -409,11 +415,16 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ]; then
       rc=$?
       log "$root: verification failed ($rc); nothing ships to it, and the next run repeats it"
       log "$root: if this root is retired, check its units by hand, then delete $owed"
-      OWED_FAILED+="$root "
-      # 75 would say that the run only deferred.
-      [ "$OWED_RC" -ne 0 ] || OWED_RC=$((rc == 75 ? 1 : rc))
+      verify_failed "$root" "$rc"
     fi
   done
+fi
+if $SUBSETS; then
+  # Subset shipments publish to the same roots, so the owed verifies go first here too.
+  [ "$OWED_RC" -eq 0 ] || exit "$OWED_RC"
+  # qwen_feed.py takes the ship lock itself.
+  exec 9>&-
+  exec python3 "$HERE/qwen_feed.py" --ship-subsets "${ARGS[@]}"
 fi
 
 shipped=0 last=""
@@ -538,14 +549,16 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
       exit "$rc"
     fi
     # A failure here keeps the chunk READY. The next run verifies the root first, then the chunk
-    # takes its usual way: nothing is unsent, and this check of its pages runs again.
+    # takes its usual way: nothing is unsent, and this check of its pages runs again. The chunks of
+    # other roots still go in this run.
     log "$chunk: native verification, outside the step lock"
     if verify_root "$target" "$version" --sample "$sample"; then
       :
     else
       rc=$?
       log "$chunk: native verification failed ($rc); READY retained"
-      exit "$rc"
+      verify_failed "$target" "$rc"
+      continue
     fi
   fi
   # The receive ahead ends before the step lock is taken, so it never lengthens a hold, and

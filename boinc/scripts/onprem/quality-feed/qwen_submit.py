@@ -688,7 +688,9 @@ def check_units(a, root, found, verified, whole=True):
     directories of the pending units. Raises on anything to reconcile. Without `whole`, units are
     missing from `found`, so a receipt with no unit there is no error."""
     assert_root_request_version(a, root, found)
-    if list(root.glob("units/*/submitting")):
+    # A verify takes no step lock, so the marker may be that of a publication still running. The
+    # unit counts as unsent there, and the next admission or publication stops on a marker left over.
+    if a.phase != "verify" and list(root.glob("units/*/submitting")):
         raise RuntimeError("Uncertain Qwen submission: reconcile existing markers against BOINC, never replay")
     pending = []
     seen = set()
@@ -1579,6 +1581,10 @@ def main():
             a.pool_free_bytes < 0 or a.transaction or a.inventory or a.phase == "verify"):
         ap.error("--pool-free-bytes: 0 or more bytes, for a native admission only, "
                  "not --transaction, --inventory or --phase verify")
+    if a.phase == "verify" and (a.recipe_inputs or a.source_status or a.retire_parent or a.inventory
+                                or a.preflight or a.transaction or a.held_only):
+        ap.error("--phase verify only audits what was submitted: no --recipe-inputs, --source-status, "
+                 "--retire-parent, --inventory, --preflight, --transaction or --held-only")
     if a.reread_half and a.crop_res != "full":
         ap.error("--reread-half is a full-resolution re-read: it needs --crop-res full")
     if a.recipe_inputs:
@@ -1603,9 +1609,6 @@ def main():
     if a.allow_english and a.prompt_version != XIAOMI_VERSION:
         ap.error("--allow-english is for a Xiaomi-OCR-0 root (--prompt-version 5) only")
     if a.phase == "verify":
-        if a.inventory or a.preflight or a.transaction or a.held_only:
-            ap.error("--phase verify only audits what was submitted: "
-                     "no --inventory, --preflight, --transaction or --held-only")
         if not a.campaign or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", a.campaign):
             ap.error("--phase verify needs --campaign")
         verify(a)

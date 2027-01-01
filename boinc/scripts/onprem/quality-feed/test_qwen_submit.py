@@ -674,7 +674,6 @@ class PublishReadsTest(unittest.TestCase):
     def test_verify_stops_on_anything_to_reconcile(self):
         unit = self.root / "units/bundle-00001-a"
         cases = {
-            "Uncertain Qwen submission": lambda: (self.root / "units/bundle-00004-d/submitting").touch(),
             "Submitted unit bundle-00001-a has no qwen.json": lambda: (unit / "qwen.json").unlink(),
             "Submitted unit bundle-00001-a has an unreadable": lambda: (unit / "qwen.json").write_text("{"),
             "Previously audited Qwen job changed": lambda: (unit / "qwen.json").write_text(
@@ -696,9 +695,18 @@ class PublishReadsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "does not exist"):
             self.run_phase("verify")
 
+    def test_verify_counts_a_unit_that_another_publication_is_sending_as_unsent(self):
+        self.fixture()
+        unsent = self.run_phase("verify")[0][0]["unsent_units"]
+        (self.root / "units/bundle-00004-d/submitting").touch()
+        self.assertEqual(self.run_phase("verify")[0][0]["unsent_units"], unsent)
+        with self.assertRaisesRegex(RuntimeError, "Uncertain Qwen submission"):
+            self.run_phase(*self.PUBLISH)
+
     def test_verify_refuses_the_other_modes(self):
         self.fixture()
-        for extra in (["--preflight"], ["--transaction", "x"], ["--held-only"], ["--inventory"],
+        for extra in (["--recipe-inputs"], ["--source-status"], ["--retire-parent", "x"],
+                      ["--preflight"], ["--transaction", "x"], ["--held-only"], ["--inventory"],
                       ["--pool-free-bytes", "1"], ["--campaign", "../camp"]):
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as err, \
                     self.assertRaises(SystemExit) as stop:
