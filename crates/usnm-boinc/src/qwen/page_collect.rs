@@ -289,11 +289,12 @@ fn finished(spool: &Path, dir: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
     let name = format!("{}__file_{}", job.workunit(), super::RESULT_FILE);
     let result: ResultManifest =
         serde_json::from_slice(&read(&spool.join(name), MAX_RESULT_JSON).ok()?).ok()?;
-    Some(
-        chrono::DateTime::parse_from_rfc3339(&result.completed_at)
-            .ok()?
-            .with_timezone(&chrono::Utc),
-    )
+    completed(&result)
+}
+
+fn completed(result: &ResultManifest) -> Option<chrono::DateTime<chrono::Utc>> {
+    let at = chrono::DateTime::parse_from_rfc3339(&result.completed_at).ok()?;
+    Some(at.with_timezone(&chrono::Utc))
 }
 
 fn is_held_path(p: &Path) -> bool {
@@ -490,6 +491,12 @@ fn loc_alto(quality_root: &Path, doc: &str) -> anyhow::Result<Vec<u8>> {
 /// judged region by region, and writes the rows. Run again, it rewrites the same bytes for
 /// the same inputs.
 pub fn run(opts: &Options) -> anyhow::Result<Summary> {
+    run_with(opts, || {})
+}
+
+/// `run`, with `ordered` called between ordering the units and reading their results: the spool
+/// is live, and a test puts a result there at that moment.
+fn run_with(opts: &Options, ordered: impl FnOnce()) -> anyhow::Result<Summary> {
     ensure!(
         !is_held_path(&opts.held),
         "{}: held pages are never written under ocr-local, ocr-out, ocr-sync or search",
@@ -515,7 +522,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     };
     let opts = &resolved;
     let dir = units(&opts.root);
-    let mut unit_dirs: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+    let unit_dirs: Vec<PathBuf> = match std::fs::read_dir(&dir) {
         Ok(e) => e
             .filter_map(|e| e.ok())
             .map(|e| e.path())
@@ -524,11 +531,16 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e).context("reading the staging root"),
     };
-    // By the time of the result, then by name: when two units read one page, the newest reading is
-    // held last and stays, and `quality_gain.py` takes a page's newest row.
-    unit_dirs.sort_by_cached_key(|dir| (finished(&opts.spool, dir), dir.clone()));
     // The spool as it is before any result is read: what the coverage record can claim (#2407).
     let mut coverage = qwen_coverage::list_page_mode(&opts.root, &opts.spool)?;
+    // By the time of the result, then by name: when two units read one page, the newest reading is
+    // held last and stays, and `quality_gain.py` takes a page's newest row.
+    let mut unit_dirs: Vec<_> = unit_dirs
+        .into_iter()
+        .map(|dir| (finished(&opts.spool, &dir), dir))
+        .collect();
+    unit_dirs.sort();
+    ordered();
     // The units each held page was written from. A page two units read is written twice, and only
     // the last one's text is in the held root. The record accounts for both and lists the page as
     // shared, so the replaced reading can be found in its unit's own files (#1864).
@@ -539,7 +551,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     // One row a page, of the unit whose text stays held.
     let mut pages: BTreeMap<String, PageRow> = BTreeMap::new();
     let mut costs: Vec<CostRow> = Vec::new();
-    for unit in unit_dirs {
+    for (ordered_at, unit) in unit_dirs {
         let job: Job = serde_json::from_slice(&read(&unit.join(JOB_FILE), MAX_JOB_JSON)?)
             .with_context(|| format!("{}", unit.display()))?;
         let Some(page_mode) = &job.page_mode else {
@@ -550,9 +562,16 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         summary.pages += staged.len();
         let canon = canonical(&opts.spool, &job)?;
         let agreeing_shas = agreeing(&opts.crop_states, &job.id)?;
+        // A result that came or changed after the units were ordered may be out of its place, and
+        // an older reading would then replace it. The unit waits for the next run.
+        let (canon, deferred) = match canon {
+            Some(c) if completed(&c.result) != ordered_at => (None, true),
+            c => (c, false),
+        };
         // A unit is settled once it has a canonical result or BOINC gave it up.
-        let gave_up =
-            canon.is_none() && crate::quality::collect::gave_up(&opts.spool, &job.workunit());
+        let gave_up = canon.is_none()
+            && !deferred
+            && crate::quality::collect::gave_up(&opts.spool, &job.workunit());
         // Cost counts every checked result (`--seen`, whose directory names are BOINC's result
         // names: the key the cost table is unique on), and only for a settled unit, so a row's
         // `validated` and `canonical` are final when it is loaded. Without `--seen` there is
@@ -1624,6 +1643,25 @@ mod tests {
                 results
             }]
         );
+        // The first unit's result comes after the units were ordered, when it had none: it waits
+        // for the next run, and the second's older reading does not replace it.
+        let newer = std::fs::read(&late).unwrap();
+        std::fs::remove_file(&late).unwrap();
+        let s = run_with(&w.opts, || std::fs::write(&late, &newer).unwrap()).unwrap();
+        assert_eq!((s.held, s.pending), (1, 1));
+        assert_eq!(kept(), (vec!["2026-11-20T10:00:00Z".to_owned()], false));
+        let record = coverage(&w.opts);
+        assert!(record
+            .units
+            .iter()
+            .all(|u| u.accounted == (u.workunit == again.workunit())));
+        // A result replaced by a newer one after the ordering waits too.
+        result.completed_at = "2026-11-20T09:00:00Z".into();
+        std::fs::write(&late, serde_json::to_vec(&result).unwrap()).unwrap();
+        let s = run_with(&w.opts, || std::fs::write(&late, &newer).unwrap()).unwrap();
+        assert_eq!((s.held, s.pending), (1, 1));
+        assert_eq!(run(&w.opts).unwrap().held, 2);
+        assert_eq!(kept(), (vec!["2026-11-20T11:00:00Z".to_owned()], true));
         // The later unit is refused before it writes: what is held can't be told from a page
         // written over in part, so neither unit is accounted for. The page stays listed.
         result.completed_at = "2026-11-20T09:00:00Z".into();
