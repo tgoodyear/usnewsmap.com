@@ -66,6 +66,7 @@ pub mod scans;
 mod selection;
 pub mod submit;
 pub mod surya;
+pub mod trial;
 pub mod trust;
 pub mod worker;
 

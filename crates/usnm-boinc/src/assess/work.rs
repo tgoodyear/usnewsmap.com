@@ -110,7 +110,7 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
 }
 
 /// The engine process's VmHWM, if /proc has it.
-fn vm_hwm_kib(pid: u32) -> Option<u64> {
+pub(crate) fn vm_hwm_kib(pid: u32) -> Option<u64> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     s.lines()
         .find_map(|l| l.strip_prefix("VmHWM:"))
