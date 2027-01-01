@@ -4423,9 +4423,9 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertTrue(any("--crops " + share + "/qwen/pilot-1/test/crops.jsonl" in c for c in self.calls()))
         self.assertTrue(any("--out " + share + "/qwen/pilot-1/out" in c for c in self.calls()))
 
-        # #983: QWEN_DOC_IDS defaults to legacy and then adds nothing to the command line.
+        # #983: an unset QWEN_DOC_IDS adds nothing, so usnm-boinc picks the spelling.
         for step in ("qwen-benchmark-stage",):
-            for doc_ids, flag in (("", None), ("legacy", None), ("sample", "--doc-ids sample")):
+            for doc_ids, flag in (("", None), ("legacy", "--doc-ids legacy"), ("sample", "--doc-ids sample")):
                 before = len(self.calls())
                 r = subprocess.run(
                     [bridge_copy], cwd=ROOT,
