@@ -3,7 +3,16 @@
 //! reads with the image's own `eng` as the control and then with each model sent with the job.
 //!
 //! None of this makes a production job record, ledger row, scope or trust entry, and nothing in
-//! production reads what it returns: the units have names of their own.
+//! production reads what it returns: the units have names of their own, and only
+//! [`collect::run`] looks for them.
+pub mod campaign;
+pub mod cli;
+pub mod collect;
+pub mod stage;
+pub mod submit;
 pub mod work;
 
 pub use usnm_ocr_contract::trial::JOB_FILE;
+
+#[cfg(all(test, unix))]
+mod tests;

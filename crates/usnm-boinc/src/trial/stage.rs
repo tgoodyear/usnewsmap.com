@@ -1,0 +1,155 @@
+//! Write a campaign: one job per page, the models, and the manifest. The scans stay where they
+//! are and are only read.
+use super::campaign::{
+    check_relative, find_scan, model_path, unit_dir, Campaign, Page, Refused, MANIFEST,
+};
+use super::{work::locked_sum, JOB_FILE};
+use crate::{atomic, read};
+use anyhow::{ensure, Context};
+use serde::Deserialize;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use usnm_ocr_contract::boinc::{is_sha256, sha256, MAX_SCAN};
+use usnm_ocr_contract::trial::{
+    check_campaign, Control, Engine, Model, Scan, CONTROL, MAX_MODEL, VERSION,
+};
+
+const MAX_PAGES_FILE: usize = 64 << 20;
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub root: PathBuf,
+    pub scans: Vec<PathBuf>,
+    pub pages: PathBuf,
+    pub models: Vec<(String, PathBuf)>,
+    pub campaign: String,
+    pub engine_image: String,
+    pub engine_base: String,
+    pub engine_version: String,
+    pub timeout_secs: u32,
+    pub max_pages: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct Summary {
+    pub staged: usize,
+    pub refused: usize,
+}
+
+/// One line of the page list.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    doc_id: String,
+    /// The scan's path under a directory of `--scans`.
+    scan: PathBuf,
+    /// The sum of production's text of the page, to compare the control with.
+    #[serde(default)]
+    production_text_sha256: Option<String>,
+}
+
+pub fn run(opts: &Options) -> anyhow::Result<Summary> {
+    check_campaign(&opts.campaign)?;
+    ensure!(
+        !opts.root.join(MANIFEST).exists(),
+        "{} already holds a campaign; use a fresh root",
+        opts.root.display()
+    );
+    let list = String::from_utf8(read(&opts.pages, MAX_PAGES_FILE)?)?;
+    let rows = list
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, l)| {
+            let row: Row =
+                serde_json::from_str(l).with_context(|| format!("--pages line {}", i + 1))?;
+            check_relative(&row.scan)?;
+            ensure!(
+                row.production_text_sha256.as_deref().is_none_or(is_sha256),
+                "{}: invalid production text checksum",
+                row.doc_id
+            );
+            Ok(row)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    ensure!(!rows.is_empty(), "--pages lists no page");
+    ensure!(
+        rows.len() <= opts.max_pages,
+        "--pages lists {} pages, over --max-pages {}",
+        rows.len(),
+        opts.max_pages
+    );
+    let distinct: BTreeSet<_> = rows.iter().map(|r| &r.doc_id).collect();
+    ensure!(distinct.len() == rows.len(), "--pages lists a page twice");
+
+    let mut models = Vec::new();
+    for (name, path) in &opts.models {
+        let bytes = read(path, MAX_MODEL)?;
+        let sum = sha256(&bytes);
+        atomic(&model_path(&opts.root, &sum), &bytes)?;
+        models.push(Model {
+            name: name.clone(),
+            sha256: sum,
+            bytes: bytes.len() as u64,
+        });
+    }
+    let mut campaign = Campaign {
+        v: VERSION,
+        campaign: opts.campaign.clone(),
+        r#use: "study".into(),
+        staged_at: chrono::Utc::now().to_rfc3339(),
+        engine: Engine {
+            image: opts.engine_image.clone(),
+            base: opts.engine_base.clone(),
+            version: opts.engine_version.clone(),
+            psm: 3,
+            dpi: 300,
+            timeout_secs: opts.timeout_secs,
+        },
+        control: Control {
+            name: CONTROL.into(),
+            sha256: locked_sum(CONTROL)
+                .context("models.lock has no control model")?
+                .to_owned(),
+        },
+        models,
+        pages: vec![],
+        refused: vec![],
+        submits: vec![],
+    };
+    for row in rows {
+        let bytes = find_scan(&opts.scans, &row.scan)
+            .and_then(|file| read(&file, MAX_SCAN))
+            .with_context(|| format!("the scan of {}", row.doc_id))?;
+        // The worker would refuse it on every computer it went to.
+        if let Some(reason) = usnm_ocr_contract::jp2::truncation(&bytes) {
+            campaign.refused.push(Refused {
+                doc_id: row.doc_id,
+                reason: format!("the scan is cut short: {reason}"),
+            });
+            continue;
+        }
+        let scan = Scan {
+            sha256: sha256(&bytes),
+            bytes: bytes.len() as u64,
+        };
+        let job = campaign.job(&row.doc_id, &scan)?;
+        atomic(
+            &unit_dir(&opts.root, &row.doc_id).join(JOB_FILE),
+            &serde_json::to_vec_pretty(&job)?,
+        )?;
+        campaign.pages.push(Page {
+            doc_id: row.doc_id,
+            path: row.scan,
+            scan,
+            production_text_sha256: row.production_text_sha256,
+            workunit: job.workunit()?,
+        });
+    }
+    // Last: a root without it was not staged to the end, and can be staged again.
+    campaign.save(&opts.root)?;
+    Ok(Summary {
+        staged: campaign.pages.len(),
+        refused: campaign.refused.len(),
+    })
+}

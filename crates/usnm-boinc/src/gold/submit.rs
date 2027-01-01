@@ -110,7 +110,7 @@ pub(super) fn verify_file(path: &Path, expected: &prepare::Staged) -> anyhow::Re
     Ok(())
 }
 
-pub(super) fn publish_original(
+pub(crate) fn publish_original(
     destination: &Path,
     source: &Path,
     expected: &prepare::Staged,
@@ -216,7 +216,7 @@ pub fn create_work_args(
     Ok(args)
 }
 
-pub(super) async fn hier_path(project: &Path, physical: &str) -> anyhow::Result<PathBuf> {
+pub(crate) async fn hier_path(project: &Path, physical: &str) -> anyhow::Result<PathBuf> {
     let output = Command::new(project.join("bin/dir_hier_path"))
         .arg(physical)
         .current_dir(project)

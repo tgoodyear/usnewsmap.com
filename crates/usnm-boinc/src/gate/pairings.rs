@@ -737,6 +737,16 @@ mod tests {
         .unwrap()
     }
 
+    /// A trial has no journal record, so it can't say anything of an exporter build.
+    #[test]
+    fn a_refused_trial_unit_is_passed_over() {
+        let root = tempfile::tempdir().unwrap();
+        let trial = format!("usnm_trial_{}", "a".repeat(64));
+        let row = failed_at(7, &trial, 1, "Error: unknown field `kind`");
+        let ((at, _), refusal) = refused(root.path(), row.trim_end()).unwrap();
+        assert!(at == 7 && refusal.is_none());
+    }
+
     #[test]
     fn a_refusal_is_told_from_every_other_failure() {
         for (stderr, expected) in [

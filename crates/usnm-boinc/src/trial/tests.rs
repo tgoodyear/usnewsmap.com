@@ -1,0 +1,592 @@
+//! A campaign from stage to collect against stand-ins for BOINC's own tools, and the wall between
+//! a trial and production.
+use super::{campaign::Campaign, collect, stage, submit, JOB_FILE};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use usnm_ocr_contract::boinc::sha256;
+use usnm_ocr_contract::trial::{
+    FailureClass, Outcome, Reading, Result as TrialResult, Span, LAYOUTS_FILE, RESULT_FILE,
+    TEXTS_FILE, VERSION,
+};
+
+const ALTO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><Description><MeasurementUnit>pixel</MeasurementUnit><sourceImageInformation><fileName>page</fileName></sourceImageInformation></Description><Layout><Page ID="P1" WIDTH="100" HEIGHT="100" PHYSICAL_IMG_NR="1"><PrintSpace HPOS="0" VPOS="0" WIDTH="100" HEIGHT="100"></PrintSpace></Page></Layout></alto>"#;
+
+fn doc(n: usize) -> String {
+    format!("sn00000001_1900-01-0{n}_ed-1_seq-1")
+}
+
+/// The scans, a BOINC project with stand-ins for its tools, and the campaigns beside them.
+struct Site {
+    dir: tempfile::TempDir,
+}
+
+impl Site {
+    /// `scans` pages. The text production has is known of the first only: `eng`.
+    fn new(scans: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let site = Self { dir };
+        for sub in [
+            "scans/a",
+            "project/bin",
+            "project/download",
+            "project/templates",
+            "results/1",
+        ] {
+            std::fs::create_dir_all(site.path(sub)).unwrap();
+        }
+        let mut list = String::new();
+        for n in 1..=scans {
+            std::fs::write(site.path(&format!("scans/a/{n}.jpg")), format!("scan {n}")).unwrap();
+            let mut row = serde_json::json!({"doc_id": doc(n), "scan": format!("a/{n}.jpg")});
+            if n == 1 {
+                row["production_text_sha256"] = sha256(b"eng").into();
+            }
+            list.push_str(&format!("{row}\n"));
+        }
+        std::fs::write(site.path("pages.jsonl"), list).unwrap();
+        for name in ["first", "second"] {
+            std::fs::write(site.path(&format!("{name}.traineddata")), name).unwrap();
+        }
+        let tool = |name: &str, body: &str| {
+            let text = format!("#!/bin/sh\n{body}\n");
+            usnm_test_support::write_executable(site.path("project/bin").join(name), text).unwrap();
+        };
+        tool("dir_hier_path", "echo \"download/$1\"");
+        tool("create_work", "[ ! -e fail ] && echo \"$*\" >> created");
+        site
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn stage(&self, campaign: &str) -> stage::Options {
+        stage::Options {
+            root: self.path(campaign),
+            scans: vec![self.path("scans")],
+            pages: self.path("pages.jsonl"),
+            models: ["first", "second"]
+                .map(|n| (n.to_owned(), self.path(&format!("{n}.traineddata"))))
+                .to_vec(),
+            campaign: campaign.to_owned(),
+            engine_image: format!("sha256:{}", "a".repeat(64)),
+            engine_base: format!("registry.example/tesseract@sha256:{}", "b".repeat(64)),
+            engine_version: "5.5.0".into(),
+            timeout_secs: 1200,
+            max_pages: 5,
+        }
+    }
+
+    fn submit(&self, campaign: &str) -> submit::Options {
+        submit::Options {
+            root: self.path(campaign),
+            scans: vec![self.path("scans")],
+            project: self.path("project"),
+            app_version_num: 116,
+            max_units: 10,
+            target_host: None,
+            priority: 0,
+            min_free_gib: 0,
+        }
+    }
+
+    /// The arguments of each create_work so far.
+    fn created(&self) -> Vec<String> {
+        std::fs::read_to_string(self.path("project/created"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn downloads(&self) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(self.path("project/download"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn collect(&self, campaign: &str) -> (collect::Summary, Vec<serde_json::Value>) {
+        let out = self.path("out");
+        let summary = collect::run(&collect::Options {
+            root: self.path(campaign),
+            spool: self.path("results/1"),
+            out: out.clone(),
+        })
+        .unwrap();
+        let index = std::fs::read_to_string(out.join("index.jsonl")).unwrap();
+        let rows: Vec<serde_json::Value> = index
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(rows.iter().all(|r| r["use"] == "study"));
+        (summary, rows)
+    }
+
+    /// Puts what the worker returns for page `n` into the spool. The second model failed.
+    fn return_page(&self, campaign: &Campaign, n: usize, control: &str) {
+        let page = &campaign.pages[n - 1];
+        let job = campaign.job(&page.doc_id, &page.scan).unwrap();
+        let (mut texts, mut layouts) = (vec![], vec![]);
+        let readings = job
+            .readings()
+            .map(|(name, sum)| Reading {
+                name: name.into(),
+                model_sha256: sum.into(),
+                outcome: match name {
+                    "second" => Outcome::Failed {
+                        class: FailureClass::Exit,
+                        code: Some(1),
+                        signal: None,
+                        detail: None,
+                    },
+                    _ => Outcome::Ok {
+                        text: Span::push(
+                            &mut texts,
+                            if name == "eng" { control } else { name }.as_bytes(),
+                        ),
+                        layout: Span::push(&mut layouts, ALTO.as_bytes()),
+                    },
+                },
+                seconds: Some(70.0),
+                peak_rss_kib: None,
+            })
+            .collect();
+        let result = TrialResult {
+            v: VERSION,
+            job_sha256: job.identity().unwrap(),
+            engine_version: "5.5.0".into(),
+            readings,
+            completed_at: "2026-12-31T00:00:00Z".into(),
+        };
+        let wu = &page.workunit;
+        for (name, bytes) in [
+            (RESULT_FILE, serde_json::to_vec(&result).unwrap()),
+            (TEXTS_FILE, texts),
+            (LAYOUTS_FILE, layouts),
+        ] {
+            std::fs::write(self.path(&format!("results/1/{wu}__file_{name}")), bytes).unwrap();
+        }
+    }
+}
+
+fn has(args: &str, pair: &str) -> bool {
+    format!(" {args} ").contains(&format!(" {pair} "))
+}
+
+#[test]
+fn a_campaign_records_every_input_and_makes_the_same_units_again() {
+    let site = Site::new(2);
+    let s = stage::run(&site.stage("one")).unwrap();
+    assert_eq!((s.staged, s.refused), (2, 0));
+    let c = Campaign::load(&site.path("one")).unwrap();
+    assert_eq!(c.r#use, "study");
+    assert_eq!(c.control.name, "eng");
+    assert_eq!(c.models[1].sha256, sha256(b"second"));
+    assert_eq!(c.pages[0].path, Path::new("a/1.jpg"));
+    assert_eq!(c.pages[0].production_text_sha256, Some(sha256(b"eng")));
+    assert_eq!(c.pages[1].production_text_sha256, None);
+    for p in &c.pages {
+        let written = std::fs::read(site.path("one/units").join(&p.doc_id).join(JOB_FILE)).unwrap();
+        let job: usnm_ocr_contract::trial::Job = serde_json::from_slice(&written).unwrap();
+        assert_eq!(job, c.job(&p.doc_id, &p.scan).unwrap());
+        assert_eq!(job.workunit().unwrap(), p.workunit);
+    }
+    // The campaign can't be written over, and a manifest that was changed is refused.
+    let error = stage::run(&site.stage("one")).unwrap_err().to_string();
+    assert!(error.contains("already holds a campaign"), "{error}");
+    let mut changed = c.clone();
+    changed.models[0].bytes += 1;
+    changed.save(&site.path("one")).unwrap();
+    assert!(Campaign::load(&site.path("one")).is_err());
+}
+
+#[test]
+fn a_page_list_that_cannot_be_sent_is_refused() {
+    let site = Site::new(1);
+    let list = |rows: &[serde_json::Value]| {
+        let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(site.path("pages.jsonl"), text).unwrap();
+        stage::run(&site.stage("one"))
+    };
+    let row = |n: usize, scan: &str| serde_json::json!({"doc_id": doc(n), "scan": scan});
+    for (says, rows) in [
+        ("lists no page", vec![]),
+        ("a page twice", vec![row(1, "a/1.jpg"), row(1, "a/1.jpg")]),
+        ("relative to --scans", vec![row(1, "../pages.jsonl")]),
+        ("relative to --scans", vec![row(1, "/a/1.jpg")]),
+        (
+            "over --max-pages",
+            (1..=6).map(|n| row(n, "a/1.jpg")).collect(),
+        ),
+    ] {
+        let error = format!("{:#}", list(&rows).unwrap_err());
+        assert!(error.contains(says), "{says}: {error}");
+        assert!(!site.path("one/campaign.json").exists());
+    }
+    // A JP2 cut short: a 'jp2c' box that declares 256 bytes and holds 4.
+    let cut = b"\x00\x00\x00\x0cjP  \r\n\x87\n\x00\x00\x01\x00jp2c\xff\x4f\xff\x51";
+    std::fs::write(site.path("scans/a/2.jp2"), cut).unwrap();
+    let s = list(&[row(1, "a/1.jpg"), row(2, "a/2.jp2")]).unwrap();
+    assert_eq!((s.staged, s.refused), (1, 1));
+    let (_, rows) = site.collect("one");
+    assert_eq!(rows[1]["status"], "not_staged");
+    assert_eq!(rows[1]["doc_id"], doc(2));
+}
+
+#[tokio::test]
+async fn units_are_pinned_and_none_is_submitted_twice() {
+    let site = Site::new(3);
+    stage::run(&site.stage("one")).unwrap();
+    let mut opts = site.submit("one");
+    opts.max_units = 2;
+    assert_eq!(submit::run(&opts).await.unwrap().submitted, 2);
+    let s = submit::run(&opts).await.unwrap();
+    assert_eq!((s.submitted, s.already), (1, 2));
+    let s = submit::run(&opts).await.unwrap();
+    assert_eq!((s.submitted, s.already), (0, 3));
+
+    let c = Campaign::load(&site.path("one")).unwrap();
+    let created = site.created();
+    assert_eq!(created.len(), 3);
+    for (args, page) in created.iter().zip(&c.pages) {
+        for pair in [
+            "--appname usnm_ocr",
+            "--batch 1",
+            "--app_version_num 116",
+            "--min_quorum 1",
+            "--target_nresults 1",
+            "--max_success_results 1",
+            "--max_error_results 3",
+            "--max_total_results 4",
+            "--rsc_memory_bound 1610612736",
+            "--rsc_disk_bound 2147483648",
+            "--delay_bound 259200",
+            "--rsc_fpops_est 3e12",
+            "--rsc_fpops_bound 3e14",
+            "--priority 0",
+            "--wu_template templates/usnm_trial_v1_2_in",
+            "--result_template templates/usnm_trial_v1_2_out",
+        ] {
+            assert!(has(args, pair), "{pair}: {args}");
+        }
+        assert!(has(args, &format!("--wu_name {}", page.workunit)));
+        assert!(!args.contains("--target_host"));
+        assert!(
+            args.ends_with(&format!(
+                " {}_json usnm_trial_scan_{} usnm_trial_model_{} usnm_trial_model_{}",
+                page.workunit, page.scan.sha256, c.models[0].sha256, c.models[1].sha256
+            )),
+            "{args}"
+        );
+    }
+    // One entry for each submit that made units, with its settings.
+    assert_eq!(c.submits.len(), 2);
+    assert_eq!(c.submits[0].app_version_num, 116);
+    let unit = site.path("one/units").join(doc(1));
+    let marker = std::fs::read_to_string(unit.join("submitted")).unwrap();
+    let marker: serde_json::Value = serde_json::from_str(&marker).unwrap();
+    assert_eq!(marker["workunit"], c.pages[0].workunit);
+
+    let template = |name: &str| std::fs::read_to_string(site.path("project").join(name)).unwrap();
+    let input = template("templates/usnm_trial_v1_2_in");
+    // The deleter removes only the job; the models also stay on the computer.
+    assert_eq!(input.matches("<no_delete/>").count(), 3);
+    assert_eq!(input.matches("<sticky/>").count(), 2);
+    assert_eq!(input.matches("<copy_file/>").count(), 4);
+    for (n, name) in [JOB_FILE, "page", "model_0", "model_1"].iter().enumerate() {
+        assert!(input.contains(&format!(
+            "<file_number>{n}</file_number><open_name>{name}</open_name>"
+        )));
+    }
+    let output = template("templates/usnm_trial_v1_2_out");
+    for name in [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE] {
+        assert!(output.contains(&format!("<open_name>{name}</open_name>")));
+    }
+    let max = usnm_ocr_contract::trial::max_layouts(3);
+    assert!(output.contains(&format!("<max_nbytes>{max}</max_nbytes>")));
+    // BOINC's daemons and the web server, which run as other users, can read all of it.
+    for dir in ["project/download", "project/templates"] {
+        for file in std::fs::read_dir(site.path(dir)).unwrap() {
+            let file = file.unwrap();
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o444, 0o444, "{:?}", file.path());
+        }
+    }
+}
+
+#[tokio::test]
+async fn units_go_to_one_computer_only_where_the_project_allows_it() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    let mut opts = site.submit("one");
+    opts.target_host = Some(7);
+    let config = |on: u8| {
+        std::fs::write(
+            site.path("project/config.xml"),
+            format!("<boinc><config><enable_assignment>{on}</enable_assignment></config></boinc>"),
+        )
+        .unwrap();
+    };
+    config(0);
+    let error = submit::run(&opts).await.unwrap_err().to_string();
+    assert!(error.contains("enable_assignment"), "{error}");
+    config(1);
+    submit::run(&opts).await.unwrap();
+    assert!(has(&site.created()[0], "--target_host 7"));
+    let c = Campaign::load(&site.path("one")).unwrap();
+    assert_eq!(c.submits[0].target_host, Some(7));
+}
+
+#[tokio::test]
+async fn two_campaigns_share_one_scan_and_one_copy_of_a_model() {
+    let site = Site::new(1);
+    for name in ["one", "two"] {
+        stage::run(&site.stage(name)).unwrap();
+        submit::run(&site.submit(name)).await.unwrap();
+    }
+    assert_eq!(site.created().len(), 2);
+    let names = site.downloads();
+    let count = |prefix: &str| names.iter().filter(|n| n.starts_with(prefix)).count();
+    assert_eq!(count("usnm_trial_scan_"), 1, "{names:?}");
+    assert_eq!(count("usnm_trial_model_"), 2, "{names:?}");
+    // The jobs, one for each campaign.
+    assert_eq!(names.len(), 5, "{names:?}");
+}
+
+#[tokio::test]
+async fn a_submit_that_must_not_start_leaves_nothing() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    let mut full = site.submit("one");
+    full.min_free_gib = u64::MAX;
+    let mut first = site.submit("one");
+    first.priority = 1;
+    let mut unpinned = site.submit("one");
+    unpinned.app_version_num = 0;
+    for (says, opts) in [
+        ("under --min-free-gib", full),
+        ("--priority", first),
+        ("--app-version-num", unpinned),
+    ] {
+        let error = submit::run(&opts).await.unwrap_err().to_string();
+        assert!(error.contains(says), "{says}: {error}");
+        assert!(site.downloads().is_empty() && site.created().is_empty());
+        let c = Campaign::load(&site.path("one")).unwrap();
+        assert!(c.submits.is_empty());
+    }
+    // A scan that changed since the stage is not published.
+    std::fs::write(site.path("scans/a/1.jpg"), "scan X").unwrap();
+    assert!(submit::run(&site.submit("one")).await.is_err());
+    assert!(site.created().is_empty());
+    assert!(!site
+        .downloads()
+        .iter()
+        .any(|n| n.starts_with("usnm_trial_scan_")));
+}
+
+#[tokio::test]
+async fn a_unit_whose_create_work_failed_is_left_for_a_person() {
+    let site = Site::new(2);
+    stage::run(&site.stage("one")).unwrap();
+    std::fs::write(site.path("project/fail"), "").unwrap();
+    let error = submit::run(&site.submit("one"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncertain"), "{error}");
+    std::fs::remove_file(site.path("project/fail")).unwrap();
+    let s = submit::run(&site.submit("one")).await.unwrap();
+    assert_eq!((s.submitted, s.already, s.uncertain), (1, 0, 1));
+    let (summary, rows) = site.collect("one");
+    assert_eq!((summary.not_submitted, summary.pending), (1, 1));
+    assert_eq!(rows[0]["status"], "uncertain");
+    assert_eq!(rows[1]["status"], "pending");
+}
+
+#[tokio::test]
+async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
+    let site = Site::new(5);
+    for name in ["one", "two"] {
+        stage::run(&site.stage(name)).unwrap();
+        submit::run(&site.submit(name)).await.unwrap();
+    }
+    let one = Campaign::load(&site.path("one")).unwrap();
+    let two = Campaign::load(&site.path("two")).unwrap();
+    // Another campaign's result, and a version checkout's page.
+    site.return_page(&two, 5, "eng");
+    let checkout = format!("usnm_{}", "c".repeat(64));
+    for name in ["result.json", "text.txt", "layout.xml"] {
+        std::fs::write(
+            site.path(&format!("results/1/{checkout}__file_{name}")),
+            "x",
+        )
+        .unwrap();
+    }
+    site.return_page(&one, 1, "eng");
+    site.return_page(&one, 2, "eng");
+    // Page 3 has the whole result of page 1.
+    let spool = |page: usize, name: &str| {
+        site.path(&format!(
+            "results/1/{}__file_{name}",
+            one.pages[page - 1].workunit
+        ))
+    };
+    for name in [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE] {
+        std::fs::copy(spool(1, name), spool(3, name)).unwrap();
+    }
+    std::fs::write(
+        site.path(&format!("results/1/{}_error", one.pages[3].workunit)),
+        "",
+    )
+    .unwrap();
+
+    let (summary, rows) = site.collect("one");
+    assert_eq!(
+        summary,
+        collect::Summary {
+            collected: 2,
+            failed_readings: 2,
+            control_differs: 0,
+            refused: 1,
+            failed: 1,
+            pending: 1,
+            not_submitted: 0,
+        }
+    );
+    let status: Vec<_> = rows.iter().map(|r| r["status"].as_str().unwrap()).collect();
+    assert_eq!(
+        status,
+        ["collected", "collected", "refused", "failed", "pending"]
+    );
+    assert_eq!(rows[0]["control"], "eng");
+    assert_eq!(rows[0]["control_is_production_text"], true);
+    // The page list said nothing of the second page's production text.
+    assert!(rows[1]["control_is_production_text"].is_null());
+    assert_eq!(rows[0]["readings"][1]["seconds"], 70.0);
+    assert!(rows[0]["readings"][1]["peak_rss_kib"].is_null());
+    assert!(rows[2]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("of another job"));
+    let out = |name: &str| std::fs::read(site.path("out").join(doc(1)).join(name));
+    assert_eq!(out("eng.txt").unwrap(), b"eng");
+    assert_eq!(out("first.txt").unwrap(), b"first");
+    assert_eq!(out("first.xml").unwrap(), ALTO.as_bytes());
+    assert!(out("second.txt").is_err());
+    let mut pages: Vec<_> = std::fs::read_dir(site.path("out"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    pages.sort();
+    assert_eq!(pages, ["index.jsonl".to_owned(), doc(1), doc(2)]);
+}
+
+#[tokio::test]
+async fn a_control_that_is_not_productions_text_is_reported_and_kept() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    submit::run(&site.submit("one")).await.unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    site.return_page(&c, 1, "eng, but another way");
+    let (summary, rows) = site.collect("one");
+    assert_eq!((summary.collected, summary.control_differs), (1, 1));
+    assert_eq!(rows[0]["control_is_production_text"], false);
+    assert!(site.path("out").join(doc(1)).join("eng.txt").exists());
+}
+
+/// The command line, with each scan in another of the directories it is given, as the host's kept
+/// scans can be.
+#[tokio::test]
+async fn the_command_line_takes_scans_from_several_directories() {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: super::cli::TrialCommands,
+    }
+    let run = |line: String| {
+        let cli = <Cli as clap::Parser>::parse_from(line.split_whitespace());
+        super::cli::run(cli.command)
+    };
+    let site = Site::new(2);
+    std::fs::create_dir_all(site.path("more/a")).unwrap();
+    std::fs::rename(site.path("scans/a/2.jpg"), site.path("more/a/2.jpg")).unwrap();
+    let (dir, sum) = (site.dir.path().display(), "a".repeat(64));
+    let stage = |scans: &str| {
+        format!(
+            "trial stage --root {dir}/one --scans {scans} --pages {dir}/pages.jsonl \
+             --model first={dir}/first.traineddata --campaign one \
+             --engine-image sha256:{sum} --engine-base sha256:{sum}"
+        )
+    };
+    let error = run(stage(&format!("{dir}/scans"))).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("no directory of --scans holds a/2.jpg"),
+        "{error}"
+    );
+    let scans = format!("{dir}/none:{dir}/scans:{dir}/more");
+    run(stage(&scans)).await.unwrap();
+    run(format!(
+        "trial submit --root {dir}/one --project {dir}/project --scans {scans} \
+         --app-version-num 116 --max-units 24 --priority -2 --min-free-gib 0"
+    ))
+    .await
+    .unwrap();
+    let created = site.created();
+    assert_eq!(created.len(), 2);
+    assert!(created.iter().all(|args| has(args, "--priority -2")));
+    run(format!(
+        "trial collect --root {dir}/one --spool {dir}/results/1 --out {dir}/out"
+    ))
+    .await
+    .unwrap();
+    let index = std::fs::read_to_string(site.path("out/index.jsonl")).unwrap();
+    assert_eq!(index.matches("\"pending\"").count(), 2);
+}
+
+/// Production collects a job by its journal record, and a trial never has one.
+#[tokio::test]
+async fn production_collect_refuses_a_trial() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    submit::run(&site.submit("one")).await.unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    site.return_page(&c, 1, "eng");
+    let trust = crate::trust::Trust {
+        hosts: Default::default(),
+        manifest_sha256: Some("b".repeat(64)),
+        scope: None,
+        max_cer: 0.1,
+        policies: vec![],
+        holds: Default::default(),
+        v: crate::trust::TRUST_VERSION,
+    };
+    let store = usnm_store::local::LocalStore::new(site.path("store"));
+    let workunit = c.pages[0].workunit.as_str();
+    let identity = workunit.strip_prefix("usnm_trial_").unwrap();
+    // The campaign's own directory is no journal either.
+    for (root, id, says) in [
+        ("journal", identity, "record.json"),
+        ("one", identity, "record.json"),
+        ("journal", workunit, "invalid job id"),
+    ] {
+        let refused = crate::trust::collect(
+            &site.path(root),
+            &site.path("results/1"),
+            id,
+            &trust,
+            Some(7),
+            &store,
+            &store,
+        )
+        .await
+        .unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains(says), "{root} {id}: {refused}");
+        assert!(!site.path("store").exists() && !site.path(root).join("jobs").exists());
+    }
+}
