@@ -4,7 +4,7 @@ Part of the [operations guide](README.md). This is the checklist for [#1101](htt
 
 Public serving moved on-prem at 02:01:07 UTC on 31 October 2026 ([cutover receipt](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6537903917)). [ADR-0029](../design/adr/0029-onprem-primary-azure-failover.md) keeps Azure as a cold spare behind a health-driven Worker, so ADR-0027's Phase 4 deletions are gone, but these measurements and gates still apply to serving on-prem.
 
-An item is done when it has evidence or a disposition the maintainer has approved. The statuses below are as of **31 December 2026**. M2, M5, M6, M7, M11 and M14 have no newer result in this repository or its issues than the 4 November snapshot. Facts marked "operator's notes" come from the maintenance notes kept outside this repository, and nobody read them back from the host for this update. Earlier results that came from other hardware or other conditions (the HDD benchmark, the dev container's reboot) are listed as context, not as the Phase 2 result.
+An item is done when it has evidence or a disposition the maintainer has approved. The statuses below are as of **31 December 2026**. M2, M5, M6, M7, M11 and M14 have no newer result in this repository or its issues than the 4 November snapshot. G1, G2, G3, G5 and G6 were checked on the serving host on 1 January 2027 (UTC) with read-only commands. Facts marked "operator's notes" are ones the host can't show: they come from the maintenance notes kept outside this repository. Earlier results that came from other hardware or other conditions (the HDD benchmark, the dev container's reboot) are listed as context, not as the Phase 2 result.
 
 ## Categories
 
@@ -37,7 +37,7 @@ Don't commit private addresses, private host names, account ids or tokens with t
 | G3  | Plug-in Intel NIC                                    | Read-only, then owner | Not met: the LAN link still uses the onboard I219-V                                  | Owner                              |
 | G4  | 30 days at 99.0%, fallback answers counted as down   | Read-only             | Not met: the window ended on 30 Nov and the fallback counts weren't exported         | Maintainer: decision               |
 | G5  | Rehearsed reboot                                     | Drill                 | Not met: several restarts since the cutover, none of them rehearsed                  | Maintainer: window                 |
-| G6  | NVMe holds the serving index (ADR-0027 decision 5)   | Read-only + decision  | Not met: the index is now on a SATA SSD, one version                                 | Maintainer: decision               |
+| G6  | NVMe holds the serving index (ADR-0027 decision 5)   | Read-only + decision  | Not met: one version on a SATA SSD, and its copy on HDD is incomplete                | Maintainer: decision, full copy    |
 
 ## Read-only snapshot, 4 November 2026
 
@@ -229,14 +229,14 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** install a UPS that covers the host and the network gear on the path to the internet, with a USB link to the host; install NUT (or the vendor's daemon) and test a clean shutdown in a window.
 - **Evidence:** the model, what it powers, the runtime at the host's load, `upsc` output and the shutdown test.
 - **Compared against:** the [22 October decision](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6354758689), which made a UPS a condition of the move.
-- **Status:** not met. The host showed no UPS software and no UPS on USB on 4 November (snapshot above), and the operator's notes of 30 December say it has no UPS. The owner has to buy and connect one that also covers the network gear.
+- **Status:** not met. The host had no UPS software and no UPS on USB on 4 November (snapshot above), and the same checks gave the same result on 1 January 2027. The owner has to buy and connect one that also covers the network gear.
 
 ### G2. BIOS powers on after a power loss
 
 - **Category:** owner.
 - **Method:** in the BIOS, the setting for restoring after AC power loss; then a test in a window (cut power at the wall, restore it, and watch the host boot unattended).
 - **Evidence:** the setting and the test's time.
-- **Status:** partial. On 31 December 2026 power to the frozen host was cut at the outlet and restored 20 seconds later, and the host booted by itself in about two minutes (operator's notes). That is one good result. The BIOS setting itself isn't recorded, because the OS can't read it, so the owner has to look it up.
+- **Status:** partial. On 31 December 2026 power to the frozen host was cut at the outlet and restored 20 seconds later, and the host booted by itself in about two minutes (operator's notes). The host's journal agrees: it stops at 10:01 UTC without a shutdown record, and the next boot starts at 10:53. That is one good result. The BIOS setting itself isn't recorded, because the OS can't read it, so the owner has to look it up.
 
 ### G3. Plug-in Intel NIC
 
@@ -244,7 +244,7 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Method:** `lspci -nn | grep -i ethernet` and `ethtool -i <iface>`; after the install, move the bridge to the new NIC in a window.
 - **Evidence:** the NIC's model and driver, and the reset count in the kernel log over 30 days.
 - **Compared against:** ADR-0027 decision 10 (the onboard NIC reset every 30 seconds for 6 minutes on 21 October 2026).
-- **Status:** not met. A plug-in four-port Intel card has been in the host since late November, but it carries the links to the other hosts, and the LAN link was still on the onboard I219-V then (operator's notes). The kernel log showed no reset from the cutover to 4 November (snapshot above). It hasn't been read since for this page. The owner has to move the LAN link to a plug-in NIC, in a window.
+- **Status:** not met. On 1 January 2027 the LAN link was still on the onboard I219-V. The host has had a plug-in card since late November, a four-port 10 Gb/s Intel X710, but it only carries the links to the other hosts. The kernel log has no reset of the onboard port from the cutover to 4 November (snapshot above), or from 28 November to 1 January. In the second period its link dropped six times, for 2 to 44 seconds each, the last time on 1 December. The log for the weeks between is no longer on the host. The owner has to move the LAN link to a plug-in NIC, in a window.
 
 ### G4. 30 days at 99.0%, with fallback answers counted as downtime
 
@@ -259,28 +259,32 @@ Each item gives the method, the evidence to record, what it's compared against a
 - **Category:** drill.
 - **Method:** the host reboot runbook in [09 §9.3.1](../design/09-operations-security-cost.md#931-on-prem-serving), in a window, with a DNT synthetic probe on the public hostname across the reboot, as in the ADR-0029 drills. Record the NVMe's unsafe-shutdown count before and after.
 - **Evidence:** the time of the reboot, when the Worker moved to Azure and back, failed requests, `systemctl --failed` in the container, and the readiness checks.
-- **Status:** not met. The host has gone down several times since the cutover, but none was a rehearsed reboot with a probe running, so the failed requests and the return from Azure aren't recorded. The dates are from the operator's notes, in UTC:
+- **Status:** not met. The host has gone down several times since the cutover, but none was a rehearsed reboot with a probe running, so the failed requests and the return from Azure aren't recorded. Times are UTC. The two November dates before the 28th, and every reason given, are from the operator's notes. The rest is from the host's journal, which starts on 28 November:
   - 9 November: two planned power-offs for disk work. Traffic was moved off the host by hand first, and the first Azure answer took 53 seconds.
   - 22 November: a warm reboot hung in the firmware until someone pressed the power button. The drill should shut the host down and power it on instead.
-  - 28 November: a planned power-off for the network card (G3).
-  - 13 December: a restart after a disk controller dropped its disks.
+  - 28 November: a planned power-off for the network card (G3), from 22:09 to 22:26. At 22:48 the host stopped again without a shutdown record, and was back at 22:50.
+  - 30 November: a requested reboot at 16:53. The next boot started at 18:07, 73 minutes after the last log line. The journal doesn't say why it took so long.
+  - 12 December: the host hung. Its journal stops at 20:54 without a shutdown record, and the next boot starts at 21:16.
+  - 13 December: a power-off at 04:35 after a disk controller dropped its disks, and back at 04:38.
   - 25 and 28 December: the host froze and recovered without a restart.
-  - 31 December: the host froze and was power-cycled (G2). The cause isn't known.
+  - 31 December: the host froze and was power-cycled (G2). Its journal has a gap from 10:01 to 10:53. The cause isn't known.
 
   The maintainer has to approve the window. The dev container's [reboot on 30 October](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6513316394) was a container, before the cutover.
 
 ### G6. NVMe for the serving index
 
 - **Category:** read-only, plus a decision.
-- **Evidence:** the snapshot above, and the operator's notes for the changes since.
+- **Evidence:** the snapshot above, and the host's disks and index folders as read on 1 January 2027.
 - **Compared against:** [ADR-0027 decision 5](../design/adr/0027-onprem-serving-behind-cloudflare.md#5-index-on-nvme-previous-version-on-tank) (a 4 TB drive holding two versions).
-- **Status:** not met. The 2 TB drive served the 1.2 TB index from the cutover, with room for one version. The live release, `pages-v20261120-1` ([`/v1/meta`](https://usnewsmap.com/v1/meta), 31 December), is instead served from a larger SATA SSD that works as a cache, with its primary copy on HDD (operator's notes of 4 and 29 December). [#1100](https://github.com/tgoodyear/usnewsmap.com/issues/1100#issuecomment-7703770806), the test of two versions side by side, was closed as overtaken on 14 December, because the installed disk holds one version. ADR-0027 decision 5 still asks for an NVMe drive with two. The maintainer has to accept the present layout and amend the ADR, or buy a larger drive.
+- **Status:** not met. The 2 TB drive served the 1.2 TB index from the cutover, with room for one version. The live release, `pages-v20261120-1` ([`/v1/meta`](https://usnewsmap.com/v1/meta), 31 December), is instead served from a larger SATA SSD, a single disk with no mirror, and the NVMe drive holds no index. [#1100](https://github.com/tgoodyear/usnewsmap.com/issues/1100#issuecomment-7703770806), the test of two versions side by side, was closed as overtaken on 14 December, because the installed disk holds one version. ADR-0027 decision 5 still asks for an NVMe drive with two.
+
+  That decision also counts on a copy on the HDDs, to serve from if the fast disk fails. The copy there is incomplete: it holds 161 of the live index's 392 splits (10.1 of 23.7 million pages) and no metastore file. Its newest split is from 21 November, and the build went on until 22 November. No other complete copy was found on the host, so the live index depends on that one SSD. The Azure spare got the same release on 22 November ([network and tier](search-serving.md#network-and-tier)). The maintainer has to have a full copy made, and either accept the present layout and amend the ADR, or buy a larger drive.
 
 ## Decisions needed
 
 - Speed Brain is still on (M8): keep it, or turn it off as ADR-0027 asks.
 - A read-only Cloudflare token, or dashboard readings, for M3, M8 and M11.
 - Dispositions for M10 and M12 (superseded), and M4's no-connector question under ADR-0029.
-- G6: accept one version on a SATA SSD with its primary copy on HDD and amend ADR-0027 decision 5, or buy a 4 TB NVMe drive.
+- G6: accept one version on a SATA SSD and amend ADR-0027 decision 5, or buy a 4 TB NVMe drive. Either way, a complete copy of the live index has to go on another disk.
 - G4: start a daily export of the Worker's aggregate visitor outcome counts (heartbeat and healthcheck records left out), or change its per-origin counter to leave out the healthcheck hostname and turn it on. Also decide whether the 30-day window restarts from then.
 - A maintenance window for the drills: M1, M4, M5, M6, M7's throughput test and G5.
