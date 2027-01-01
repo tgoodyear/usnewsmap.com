@@ -394,8 +394,9 @@ async fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
 
 /// The units that hold pages of `samples` and aren't submitted, in the samples' order: a unit goes
 /// with the earliest sample it holds a page of. Staging a sample checks and
-/// repairs the bundles named after its pages, so a damaged unit of another chunk never stops a
-/// chunk that was just staged, and waits for its own chunk to be staged again. Submitted units
+/// repairs the bundles named after its pages only, so a damaged unit named after another chunk's
+/// page is left out even when it holds a page of a sample: it stops its own chunk, never one that
+/// was just staged. Submitted units
 /// aren't looked into: reading every job of a campaign takes minutes. `among` limits the search to
 /// these directories, each of which still has to hold a page of a sample. Also returns the
 /// unsubmitted units whose jobs could be read and hold none, by directory name.
@@ -445,7 +446,18 @@ fn units_of_samples(
             .filter_map(|d| order.get(d))
             .min();
         match at {
-            Some(&i) => found.push((i, path)),
+            Some(&i) => {
+                if !order.contains_key(named) && !path.join("submitting").exists() {
+                    if let Err(e) = load_checked(&path) {
+                        eprintln!(
+                            "{}: {e:#}; left for the chunk of {named}, which it is named after",
+                            path.display()
+                        );
+                        continue;
+                    }
+                }
+                found.push((i, path));
+            }
             None => {
                 others += 1;
                 if let (Some(_), Some(before)) = (&job, before) {
@@ -1022,12 +1034,14 @@ mod tests {
             atomic(&unit.join(JOB_FILE), job).unwrap();
             unit
         };
-        let mut job = crate::quality::work::tests::unit(&tmp.path().join(&docs[3]));
-        job.doc_id = docs[1].clone();
-        let job = serde_json::to_vec(&job).unwrap();
         // Named after the sample's page, though its job is damaged: submitting it must fail.
         let named = bundle(0, b"{");
-        let holds = bundle(4, &job);
+        let holds = bundle(4, b"{");
+        let mut job = crate::quality::work::tests::unit(&holds);
+        job.doc_id = docs[1].clone();
+        job.id = job.identity().unwrap();
+        let job = serde_json::to_vec(&job).unwrap();
+        atomic(&holds.join(JOB_FILE), &job).unwrap();
         // Submitted, another chunk's, and another chunk's damaged one.
         let sent = bundle(2, &job);
         atomic(&sent.join("submitted"), b"").unwrap();
@@ -1053,6 +1067,7 @@ mod tests {
             let unit = tmp.path().join(format!("bundle-{n:05}-{}", docs[n]));
             let mut job = crate::quality::work::tests::unit(&unit);
             job.doc_id = holds.into();
+            job.id = job.identity().unwrap();
             atomic(&unit.join(JOB_FILE), &serde_json::to_vec(&job).unwrap()).unwrap();
             unit
         };
@@ -1067,6 +1082,40 @@ mod tests {
             units_of_samples(tmp.path(), &samples, None).unwrap().0,
             vec![both, later]
         );
+    }
+
+    /// A damaged bundle named after a page of chunk B that holds a page of chunk A: staging A
+    /// can't repair it, so it waits for B, where it stops the submission.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_damaged_bundle_named_after_another_chunk_waits_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 3);
+        let a = sample(tmp.path(), "a.jsonl", &[doc(&dirs[0]), doc(&dirs[1])]);
+        let b = sample(tmp.path(), "b.jsonl", &[doc(&dirs[2])]);
+        let crossed = units(&opts.root).join(format!("bundle-00000-{}", doc(&dirs[2])));
+        std::fs::rename(&dirs[1], &crossed).unwrap();
+        let page = crossed.join(crate::quality::PAGE_FILE);
+        let good = std::fs::read(&page).unwrap();
+        atomic(&page, b"cut").unwrap();
+        opts.samples = vec![a.clone()];
+        for (files, submitted) in [(Files::Only, 0), (Files::Prechecked, 1)] {
+            opts.files = files;
+            let s = run(&opts).await.unwrap();
+            assert_eq!((s.submitted, created(&opts)), (submitted, submitted));
+        }
+        opts.samples = vec![a.clone(), b];
+        opts.files = Files::Only;
+        let e = run(&opts).await.unwrap_err();
+        assert!(e.to_string().contains("page.jpg"), "{e:#}");
+        // Whole again, it goes with the chunk whose page it holds.
+        atomic(&page, &good).unwrap();
+        opts.samples = vec![a];
+        for (files, submitted) in [(Files::Only, 0), (Files::Prechecked, 1)] {
+            opts.files = files;
+            assert_eq!(run(&opts).await.unwrap().submitted, submitted);
+        }
+        assert!(crossed.join("submitted").is_file());
     }
 
     #[cfg(unix)]
