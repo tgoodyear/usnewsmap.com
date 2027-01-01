@@ -400,7 +400,7 @@ closure_build_crates() {
 # read_workspace_embeds: what every workspace crate embeds in its binaries with include_str! or
 # include_bytes! (a literal path, relative to the file naming it, in src/, examples/ or build.rs),
 # one FILE//EMBEDDED per line, EMBEDDED as a regular expression. Read once, like the metadata: ten
-# closures overlap, and a scan for each took a third of this script's time. No path from find holds
+# closures overlap, and a scan for each one is slow. No path from find holds
 # "//". Tests and their fixtures are not built. embeds_listed stays false when the scan fails.
 workspace_embeds=
 embeds_listed=false
