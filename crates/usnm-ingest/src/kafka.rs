@@ -1006,7 +1006,10 @@ mod tests {
             .to_string();
         assert!(err.contains("writer lock"), "{err}");
         assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        // Caught up to the last record: the drain's target.
+        // Caught up to the last record: the drain's target. A read that times
+        // out also answers "not yet", so on a busy machine it gets longer than
+        // `watch`'s 50 ms.
+        w.read_timeout = Duration::from_secs(60);
         cp.lock().unwrap()[0] = 999;
         assert!(w.check(&[1_000], &[0], 0, None).await.unwrap());
     }

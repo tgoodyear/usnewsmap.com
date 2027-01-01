@@ -949,11 +949,11 @@ mod tests {
 
     /// A settled writer node for `seal_restarting`: its config has a
     /// `limit_merge` policy with factor 10; every PUT of it is recorded,
-    /// and those after the first fail with `fail_restore`; the second takes 3 s
-    /// with `slow_restore`.
+    /// and those after the first fail with `fail_restore`; the second is never
+    /// answered with `hang_restore`.
     async fn config_node(
         fail_restore: bool,
-        slow_restore: bool,
+        hang_restore: bool,
     ) -> (String, Arc<Mutex<Vec<Value>>>) {
         use axum::http::StatusCode;
         use axum::routing::get;
@@ -992,8 +992,8 @@ mod tests {
                         puts.push(body);
                         puts.len()
                     };
-                    if slow_restore && n == 2 {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    if hang_restore && n == 2 {
+                        std::future::pending::<()>().await;
                     }
                     if fail_restore && n > 1 {
                         StatusCode::INTERNAL_SERVER_ERROR
@@ -1032,6 +1032,18 @@ mod tests {
                     .unwrap()
             })
             .collect()
+    }
+
+    /// Waits until the node was sent `n` configs. The limit is for a config
+    /// that never comes, and leaves room for a busy machine.
+    async fn puts_reach(puts: &Mutex<Vec<Value>>, n: usize) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while factors(puts).len() < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{n} configs should be sent, got {:?}", factors(puts)));
     }
 
     async fn seal_with(restarts: bool, fail_restore: bool) -> (String, Vec<u64>) {
@@ -1089,10 +1101,13 @@ mod tests {
     /// task of its own.
     #[tokio::test]
     async fn a_cancelled_release_puts_the_merge_policy_back() {
-        struct Hang;
+        /// A restart that reports it was asked for, and never returns.
+        #[derive(Default)]
+        struct Hang(tokio::sync::Notify);
         #[async_trait::async_trait]
         impl Restart for Hang {
             async fn restart(&self) -> anyhow::Result<()> {
+                self.0.notify_one();
                 std::future::pending().await
             }
         }
@@ -1103,18 +1118,17 @@ mod tests {
             base: &base,
         };
         let events = NodeEvents::default();
-        let wait = quick();
-        let sealing = seal_restarting(&node, &Hang, "idx", 20, T, &events, &wait, None);
-        assert!(tokio::time::timeout(Duration::from_millis(500), sealing)
-            .await
-            .is_err());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while factors(&puts).len() < 2 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the config was put back");
+        let wait = unhurried();
+        let writer = Hang::default();
+        let sealing = seal_restarting(&node, &writer, "idx", 20, T, &events, &wait, None);
+        // Cancelled once the config is changed: before that there is nothing
+        // to put back.
+        tokio::select! {
+            r = sealing => panic!("the release ended before it was cancelled: {r:?}"),
+            () = writer.0.notified() => {}
+        }
+        assert_eq!(factors(&puts), [FINAL_MERGE_FACTOR]);
+        puts_reach(&puts, 2).await;
         assert_eq!(factors(&puts), [FINAL_MERGE_FACTOR, 10]);
     }
 
@@ -1129,7 +1143,7 @@ mod tests {
             base: &base,
         };
         let events = NodeEvents::default();
-        let wait = quick();
+        let wait = unhurried();
         let sealing = seal_restarting(
             &node,
             &FakeRestart(false),
@@ -1140,17 +1154,23 @@ mod tests {
             &wait,
             None,
         );
-        assert!(tokio::time::timeout(Duration::from_millis(500), sealing)
-            .await
-            .is_err());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while factors(&puts).len() < 3 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the guard put the config back");
+        // Cancelled once the restore's own request is waiting for its answer.
+        tokio::select! {
+            r = sealing => panic!("the release ended before it was cancelled: {r:?}"),
+            () = puts_reach(&puts, 2) => {}
+        }
+        assert_eq!(factors(&puts), [FINAL_MERGE_FACTOR, 10]);
+        puts_reach(&puts, 3).await;
         assert_eq!(factors(&puts), [FINAL_MERGE_FACTOR, 10, 10]);
+    }
+
+    /// [`quick`] for a release the test cancels: on a busy machine it must not
+    /// give up first.
+    fn unhurried() -> MergeWait {
+        MergeWait {
+            timeout: Duration::from_secs(120),
+            ..quick()
+        }
     }
 
     fn quick() -> MergeWait {

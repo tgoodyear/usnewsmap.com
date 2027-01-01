@@ -55,13 +55,23 @@ rather than 93 MB; verify container memory headroom before applying it. With
 that same denominator, `feeder_query_size=196608` meant 8,192 candidates per
 weight-1 app and 131,072 for Qwen. The sizing invariant is that **each
 positive-weight app's rounded query budget covers at least twice the entire
-cache capacity**, Qwen's
-covers at least four times its 1,800-result ready baseline, and Qwen's cache
-share covers that baseline. The query is bounded by the rows that exist: the
-Qwen enumeration returned 624 rows in 3 ms on 28 October. Tests derive the
-budgets and slot shares from `project.xml` weights, so app additions, weight
-changes and cache growth must still satisfy the invariant. That test includes
-declared retired apps conservatively; the live database is authoritative.
+cache capacity**, Qwen's covers at least four times its 1,800-result ready
+baseline, and Qwen's cache share covers that baseline. A Qwen feed can be set
+deeper than the share, up to 20,000 ready results ([Deeper
+queues](quality.md#deeper-queues)). The query budget covers that ceiling more
+than four times, but **the cache share does not**: the slots rotate through such
+a queue a share at a time, about 40 minutes for 20,000 results, and a class that
+takes only one batch can get empty replies for most of that. To keep a deeper
+queue visible at once, re-size the share before raising the target: either
+Qwen's weight or `shmem_work_items`, with `feeder_query_size` raised to keep the
+invariant. At weight 16 of 24, 10,000 Qwen slots need `shmem_work_items` of
+about 15,000, some 1.4 GB of shared memory by the figure above, and a
+`feeder_query_size` of about 720,000. The query is bounded by the rows that
+exist: the Qwen enumeration returned 624 rows in 3 ms on 28 October. Tests
+derive the budgets and slot shares from `project.xml` weights, so app additions,
+weight changes and cache growth must still satisfy the invariant. That test
+includes declared retired apps conservatively; the live database is
+authoritative.
 
 Registering apps with `xadd` does not update an existing app's weight. Apply
 the `app.weight` change in the database and the rendered `feeder_query_size`

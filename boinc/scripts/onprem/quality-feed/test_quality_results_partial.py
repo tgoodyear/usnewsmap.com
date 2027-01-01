@@ -1172,29 +1172,49 @@ class PartialTest(unittest.TestCase):
         self.assertIn(str(self.args.snapshot_dir / "out/pages.parquet"), command)
         self.assertNotIn("delete", command)
 
-    def loader_orphan_case(self, parent_exit=None):
+    def loader_orphan_case(self, parent_exit=None, parent_ignores_term=False):
+        """Runs a loader whose child ignores SIGTERM and commits as soon as it is told to, which is
+        once run_loader has returned. Returns how long run_loader took from when the child was ready."""
         late = self.root / "late-commit"
         ready = self.root / "child-ready"
+        go = self.root / "loader-returned"
         child = (
             "import signal,time;from pathlib import Path;"
             "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
-            f"Path({str(ready)!r}).touch();time.sleep(0.7);"
+            f"Path({str(ready)!r}).touch();until=time.monotonic()+60"
+            f"\nwhile not Path({str(go)!r}).exists() and time.monotonic()<until:time.sleep(0.01)\n"
             f"Path({str(late)!r}).write_text('orphan commit')"
         )
         parent = (
-            "import subprocess,sys,time;from pathlib import Path;"
-            f"subprocess.Popen([sys.executable,'-c',{child!r}]);"
+            "import signal,subprocess,sys,time;from pathlib import Path;"
+            + ("signal.signal(signal.SIGTERM,signal.SIG_IGN);" if parent_ignores_term else "")
+            + f"subprocess.Popen([sys.executable,'-c',{child!r}]);"
             f"p=Path({str(ready)!r});"
             "\nwhile not p.exists():time.sleep(0.01)\n"
             + ("time.sleep(30)" if parent_exit is None else f"sys.exit({parent_exit})")
         )
+        popen, started = subprocess.Popen, []
+
+        def popen_until_ready(*args, **kwargs):
+            # The loader's time limit counts from here: on a busy machine two interpreters can take
+            # longer to start than the whole limit, and then there is no child to leave behind.
+            process = popen(*args, **kwargs)
+            limit = time.monotonic() + 60
+            while not ready.exists() and time.monotonic() < limit:
+                time.sleep(0.01)
+            started.append(time.monotonic())
+            return process
+
         error = subprocess.TimeoutExpired if parent_exit is None else subprocess.CalledProcessError
-        with self.assertRaises(error):
+        with mock.patch.object(partial.subprocess, "Popen", popen_until_ready), self.assertRaises(error):
             partial.run_loader([sys.executable, "-c", parent],
                                timeout=0.3 if parent_exit is None else 5)
+        took = time.monotonic() - started[0]
         self.assertTrue(ready.exists())
+        go.touch()
         time.sleep(0.8)
         self.assertFalse(late.exists())
+        return took
 
     def test_loader_timeout_kills_psql_like_child_after_parent_exits(self):
         self.loader_orphan_case()
@@ -1203,29 +1223,7 @@ class PartialTest(unittest.TestCase):
         self.loader_orphan_case(parent_exit=7)
 
     def test_term_ignoring_loader_is_reaped_before_preparation_kill_grace(self):
-        late = self.root / "late-commit"
-        ready = self.root / "child-ready"
-        child = (
-            "import signal,time;from pathlib import Path;"
-            "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
-            f"Path({str(ready)!r}).touch();time.sleep(2);"
-            f"Path({str(late)!r}).touch()"
-        )
-        parent = (
-            "import signal,subprocess,sys,time;from pathlib import Path;"
-            "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
-            f"subprocess.Popen([sys.executable,'-c',{child!r}]);"
-            f"p=Path({str(ready)!r});"
-            "\nwhile not p.exists():time.sleep(0.01)\n"
-            "time.sleep(30)"
-        )
-        started = time.monotonic()
-        with self.assertRaises(subprocess.TimeoutExpired):
-            partial.run_loader([sys.executable, "-c", parent], timeout=0.3)
-        self.assertLess(time.monotonic() - started, 5)
-        self.assertTrue(ready.exists())
-        time.sleep(2)
-        self.assertFalse(late.exists())
+        self.assertLess(self.loader_orphan_case(parent_ignores_term=True), 5)
 
 
 if __name__ == "__main__":

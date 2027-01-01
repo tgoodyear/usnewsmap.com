@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::admission::Admission;
 use crate::config::{Config, Plan, Refill};
@@ -22,7 +23,7 @@ use crate::pgtests::{page_of, ONE_AT_A_TIME};
 use crate::refill::{settle_plans, step_with, Decision, Live, Refusals, Step};
 use crate::report;
 use crate::scheduler::observe;
-use crate::settings::{self, Settings, Status};
+use crate::settings::{self, hex, Settings, Status};
 use crate::status::{AppCounts, Apps, StatusPage};
 use crate::store;
 
@@ -70,6 +71,8 @@ struct World {
     /// Jobs whose submit has no known end.
     submitting: BTreeSet<String>,
     no_scan: BTreeSet<usize>,
+    /// Pages whose scan is another than their journals have.
+    changed_scan: BTreeSet<usize>,
     cut_short: BTreeSet<usize>,
     /// The generation of each lock record that is held.
     locked: BTreeMap<String, i64>,
@@ -178,10 +181,22 @@ impl World {
     fn push(&self, argv: &[String]) -> Output {
         let mut out = String::new();
         let mut code = 0;
+        let jobs = argv.windows(2).filter(|w| w[0] == "--journaled-scan");
+        let jobs: BTreeMap<&str, &str> = jobs.map(|w| w[1].split_once('=').unwrap()).collect();
+        let there = |n: usize| {
+            let bytes = if self.changed_scan.contains(&n) { 5 } else { 4 };
+            hex(&Sha256::digest(format!("u{n}\ni\ns\n{bytes}\n\n")))
+        };
         for words in argv.windows(2).filter(|w| w[0] == "--keep-page") {
             let n = seq(&words[1]);
             if self.no_scan.contains(&n) {
                 out += &format!("missing {}\n", words[1]);
+                code = 3;
+            } else if jobs
+                .get(words[1].as_str())
+                .is_some_and(|digest| *digest != there(n))
+            {
+                out += &format!("changed {}\n", words[1]);
                 code = 3;
             } else if self.cut_short.contains(&n) {
                 out += &format!("truncated {} no end\n", words[1]);
@@ -299,6 +314,8 @@ impl World {
                         };
                         let record = json!({"plan": self.plan, "stage": stage, "job": {
                             "id": id(*n), "engine": {"image": self.image, "timeout_secs": 60},
+                            "scan": {"url": format!("u{n}"), "iiif_base": "i", "sha256": "s",
+                                "bytes": 4, "md5": null},
                             "message": {"page": page(*n), "batch": "dlc_a", "reason": "bulk"}}});
                         (
                             format!("dispatch/jobs/{}/record.json", id(*n)),
@@ -655,6 +672,13 @@ impl Bench {
         self.fake.world.borrow().submitted.clone()
     }
 
+    /// The plan's line of `usnm-controller report`.
+    async fn report(&self) -> Value {
+        let lines = report::lines(&self.db, 1).await.unwrap();
+        let line = lines.iter().find(|l| l.contains(self.plan())).unwrap();
+        serde_json::from_str(line).unwrap()
+    }
+
     /// Every page went out once, and nothing is left open.
     async fn all_done(&self, pages: impl Iterator<Item = usize>, note: &str) {
         let expected: BTreeMap<String, usize> = pages.map(|n| (id(n), 1)).collect();
@@ -689,6 +713,7 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
     bench.all_done(pages, "").await;
     let result = bench.result().await;
     assert_eq!(result["refill"]["submitted"], 23);
+    assert_eq!(result["refill"]["scans_missing"], 1);
     assert_eq!(result["refill"]["ended"], "dry");
     assert_eq!(result["shadow"], false);
     // Each hold reads all journals once, and each export only those written since.
@@ -723,10 +748,9 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
     assert_eq!(later.len(), 2);
     assert!(later.iter().all(|e| e["seq"].as_i64().unwrap() > last));
 
-    let lines = report::lines(&bench.db, 1).await.unwrap();
-    let line = lines.iter().find(|l| l.contains(bench.plan())).unwrap();
-    let line: Value = serde_json::from_str(line).unwrap();
+    let line = bench.report().await;
     assert_eq!(line["refilled_pages"], 24);
+    assert_eq!(line["scans_missing"], 1);
     for key in [
         "submit_secs_p50",
         "submit_secs_p90",
@@ -1036,11 +1060,15 @@ async fn pg_controller_a_failed_export_loses_nothing() {
         return;
     };
     bench.fake.world.borrow_mut().fail_export = Some(1);
+    bench.fake.world.borrow_mut().no_scan = [3].into();
     bench.step("w1").await;
     bench.expire().await;
     bench.job().await;
     bench.step("w1").await;
-    bench.all_done(1..=PAGES, "").await;
+    bench.all_done((1..=PAGES).filter(|n| *n != 3), "").await;
+    // The first worker gave the page back and then failed. The report has it from the hold (#1698).
+    assert_eq!(bench.result().await["refill"]["scans_missing"], 0);
+    assert_eq!(bench.report().await["scans_missing"], 1);
 }
 
 /// The tick's state with these pages claimed.
@@ -1086,10 +1114,50 @@ async fn pg_controller_a_journal_without_a_scan_keeps_its_claim() {
         world.no_scan = [1].into();
     }
     bench.step("w1").await;
-    assert!(bench.submitted().is_empty());
+    // The other page goes on (#1698).
+    bench.all_done(2..=2, "").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["scans_missing"], 1, "{result}");
     let entries = bench.handover();
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0]["entry"]["page"], page(2));
+
+    // With its scan there again it goes out, by a new worker too.
+    bench.fake.world.borrow_mut().no_scan.clear();
+    bench.job().await;
+    bench.step("w2").await;
+    bench.all_done(1..=2, "").await;
+    assert_eq!(bench.result().await["refill"]["scans_missing"], 0);
+}
+
+#[tokio::test]
+async fn pg_controller_a_journal_goes_out_only_with_the_scan_it_was_made_from() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(bench) = Bench::new(0, Mode::Live, "").await else {
+        return;
+    };
+    claimed_by_the_tick(&bench, &[1, 2, 3]);
+    {
+        let mut world = bench.fake.world.borrow_mut();
+        world.journals = [1, 2].into();
+        world.prepared = [1, 2].into();
+        // Page 3 has no journal, so any scan will do for it.
+        world.changed_scan = [1, 3].into();
+    }
+    bench.step("w1").await;
+    // Another scan would give page 1 a second job (#1698). The others go on.
+    bench.all_done(2..=3, "").await;
+    assert!(!bench.fake.world.borrow().exported.contains(&1));
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["scans_missing"], 1, "{result}");
+    assert_eq!(given_back(&bench), BTreeSet::new());
+
+    // With the job's scan there again it goes out.
+    bench.fake.world.borrow_mut().changed_scan.clear();
+    bench.job().await;
+    bench.step("w2").await;
+    bench.all_done(1..=3, "").await;
+    assert_eq!(bench.result().await["refill"]["scans_missing"], 0);
 }
 
 /// The pages whose claims the worker gave back.

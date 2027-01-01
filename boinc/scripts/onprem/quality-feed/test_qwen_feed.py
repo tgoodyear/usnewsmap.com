@@ -130,6 +130,32 @@ class PublicationRowsPhpTest(unittest.TestCase):
                 with self.subTest(selected=len(selected)):
                     self.assertEqual(submit.publication_rows(project, selected, "usnm_qwen"), {})
 
+    def test_admission_counts_the_queue_without_loading_its_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            (project / "html/inc").mkdir(parents=True)
+            (project / "download").mkdir()
+            (project / "quality").mkdir()
+            (project / "html/inc/boinc_db.inc").write_text("""<?php
+class BoincApp { static function lookup($where) { return (object)["id" => 6, "min_version" => 117]; } }
+class BoincAppVersion { static function enum($where) {
+    return [(object)["plan_class" => "test_8b", "platformid" => "1", "version_num" => "117"]]; } }
+class BoincDb {
+    static function get() { return new BoincDb; }
+    function count($table, $where) {
+        if ($table === "result" && $where === "appid=6 AND server_state=2") return 20000;
+        if ($table === "result" && $where === "appid=6 AND server_state=4") return "31";
+        if ($table === "workunit") return strpos($where, "min_quorum=2") === false ? 10000 : 9000;
+        throw new RuntimeException("unexpected count: $table $where");
+    }
+}
+""")
+            state = submit.inventory(project, project, batch=8)
+        self.assertGreater(state.pop("free_bytes"), 0)
+        self.assertEqual(state, {
+            "ready": 20000, "dispatched": 31, "fresh_pairs": 9000, "unresolved_native": 10000, "min_version": 117,
+            "app_versions": [{"plan_class": "test_8b", "platformid": 1, "version_num": 117}]})
+
     def test_non_object_publication_response_fails_closed(self):
         with mock.patch.object(submit.subprocess, "check_output", return_value="[]"):
             with self.assertRaisesRegex(RuntimeError, "changed publication reconciliation"):
@@ -362,7 +388,8 @@ class SubsetShipmentTest(unittest.TestCase):
             campaign="test", share=self.share, project=self.share / "usnmocr", transaction=identity,
             upload="upload-" + "a" * 32, prompt_version=3, max_pages=100,
             stage_binary=str(self.binary), engine_plan=self.plan, models=self.base / "models",
-            max_ready=1000, max_unresolved=2000, reserve_mib=64, min_free_gb=50)
+            max_ready=self.args.qwen_max_ready, max_unresolved=self.args.max_unresolved, reserve_mib=64,
+            min_free_gb=50)
 
     def remote(self, host, args, data=None, user="root"):
         if "--recipe-inputs" in args:
@@ -924,6 +951,73 @@ class SubsetShipmentTest(unittest.TestCase):
             self.assertEqual(self.ship()[0], 0)
         self.assertEqual(len(self.db["usnm_qwen"]), 54)
 
+    def test_a_deep_target_fills_in_bounded_shipments_and_then_defers(self):
+        # 10,000 ready results are 5,000 pairs: ten full shipments, never one of 5,000.
+        state = {"fresh_pairs": 0, "unresolved_native": 300, "free_bytes": 2**50}
+        limits = {"max_ready": 10000, "max_unresolved": shipment.UNRESOLVED_CEILING}
+        sizes = []
+        while count := shipment.capacity(state, 2**50, **limits):
+            sizes.append(count)
+            state["fresh_pairs"] += count
+            state["unresolved_native"] += count
+        self.assertEqual(sizes, [shipment.SHIPMENT_PAGES] * 10)
+        # Units already running count against the unresolved limit, so they can stop it earlier.
+        state.update(fresh_pairs=4000, unresolved_native=shipment.UNRESOLVED_CEILING - 7)
+        self.assertEqual(shipment.capacity(state, 2**50, **limits), 7)
+        # The disk floor counts the shipment about to go, at any depth.
+        state["unresolved_native"] = 4000
+        floor, page = 50 * 1024**3, 64 * 1024**2
+        self.assertEqual(shipment.capacity(state, floor + 20 * page - 1, **limits), 19)
+        self.assertEqual(shipment.capacity(state, floor + page - 1, **limits), 0)
+
+    def test_a_deep_target_ships_past_the_default_one_and_stops_at_the_floor(self):
+        self.state.update(fresh_pairs=2000, unresolved_native=4000)
+        self.assertEqual(self.ship()[0], 75)  # the default target has long been reached
+        self.assertEqual(self.transfers, [])
+        self.args.qwen_max_ready, self.args.max_unresolved = 10000, 10000
+        self.locked_pool_free = 50 * 1024**3 + 96 * 64 * 1024**2 - 1
+        code, output = self.ship()  # room is gone by the time the step lock is held
+        self.assertEqual(code, 75)
+        self.assertIn('"locked_thin_pool"', output)
+        self.assertEqual(self.db["usnm_qwen"], {})
+        self.locked_pool_free += 1
+        self.assertEqual(self.ship()[0], 0)
+        self.assertEqual(len(self.transfers), 1)  # resumed, not sent again
+        self.assertEqual(len(self.db["usnm_qwen"]), 96)
+
+    def test_both_subset_parsers_take_the_ceiling_and_refuse_more(self):
+        ready, unresolved = shipment.READY_CEILING, shipment.UNRESOLVED_CEILING
+        self.assertEqual(ready, 2 * unresolved)
+        feed = ["qwen_feed.py", "--ship-subsets", "--qwen-subsets", "--campaign", "test", "--server-host", "s",
+                "--server-ct", "903", "--outbox", str(self.outbox), "--engine-image", "sha256:" + "a" * 64,
+                "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models"]
+        server = ["qwen_submit.py", "--share", str(self.share), "--project", str(self.share),
+                  "--campaign", "deep", "--engine-plan", str(self.plan), "--models", str(self.share),
+                  "--transaction", "b" * 64]
+        for values, accepted in (((), True), ((ready, unresolved, 50), True), ((ready + 1, unresolved, 50), False),
+                                 ((ready, unresolved + 1, 50), False), ((ready, unresolved, 49), False)):
+            with self.subTest(values=values):
+                flags = [[]] * 2 if not values else [
+                    [name, str(values[0]), "--max-unresolved", str(values[1]), "--min-free-gb", str(values[2])]
+                    for name in ("--qwen-max-ready", "--max-ready")]
+                with mock.patch.object(sys, "argv", [*feed, *flags[0]]), \
+                        mock.patch.object(driver, "ship_subsets", return_value=0) as ship, \
+                        mock.patch.dict(os.environ), contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        driver.ship_main()
+                    except SystemExit as error:
+                        self.assertEqual(error.code, 2)
+                self.assertEqual(ship.called, accepted)
+                with mock.patch.object(sys, "argv", [*server, *flags[1]]), \
+                        mock.patch.object(submit, "run_transaction") as run, \
+                        mock.patch.object(submit, "inventory", return_value=self.state), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        submit.main()
+                    except SystemExit as error:
+                        self.assertEqual(error.code, 2)
+                self.assertEqual(run.called, accepted)
+
     def test_reservation_and_transfer_membership_reject_boundaries(self):
         self.assertEqual(shipment.capacity(self.state, 100 * 1024**3), 54)
         self.assertEqual(shipment.capacity(self.state, 50 * 1024**3 + 53 * 64 * 1024**2), 53)
@@ -1443,11 +1537,13 @@ class SourceRequestTest(unittest.TestCase):
                 old = {"doc_id": DOC, "batch": "xx_test", "batch_version": 1,
                        "bytes": 12, "sha256": "a" * 64, "damage_rate": 0.9}
                 fresh = {**old, "doc_id": "sn2_1900-01-02_ed-1_seq-3"}
-                for page in ([old, fresh] if later_request else [old]):
+                for age, page in enumerate([old, fresh] if later_request else [old]):
                     spec = source.specification(page["doc_id"], 1, "test")
-                    source.save(root / "requests" / (source.digest(spec) + ".json"),
-                                {"request_id": source.digest(spec), "spec": spec, "pages": [page],
-                                 "pages_sha256": source.digest([page])})
+                    path = root / "requests" / (source.digest(spec) + ".json")
+                    source.save(path, {"request_id": source.digest(spec), "spec": spec, "pages": [page],
+                                       "pages_sha256": source.digest([page])})
+                    # Requests go oldest first; two quick saves can get equal times.
+                    os.utime(path, (1_000_000 + age, 1_000_000 + age))
                 args = types.SimpleNamespace(
                     state=root, outbox=root, campaign="test", prep_ct=902, server_ct=903,
                     server_host="server", archive_host="archive", scan_server="http://scan",
@@ -2092,6 +2188,41 @@ class SourceTest(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
             self.assertIn(error, stderr.getvalue())
 
+    def test_a_held_only_publication_waits_when_the_pool_cannot_take_its_bundles(self):
+        # 1 page's reserve is 64 MiB, but the publication submits every pending bundle.
+        for spare, published in ((1024**2, True), (-1, False)):
+            with self.subTest(spare=spare), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                bundles = ["bundle-00001-a", "bundle-00002-b", "bundle-00003-c"]
+                for doc in bundles:
+                    unit = root / "qwen/qwen-test/units" / doc
+                    unit.mkdir(parents=True)
+                    with open(unit / "page.jpg", "wb") as f:
+                        f.truncate(100 * 1024**2)  # sparse
+                pool = 50 * 1024**3 + 300 * 1024**2 + spare
+                out = io.StringIO()
+                with mock.patch.object(submit, "print", lambda *a, **kw: out.write(f"{a[0]}\n"), create=True), \
+                        self.assertRaises(SystemExit) if not published else contextlib.nullcontext() as caught:
+                    self.legacy_stage(root, "--bundle-size", "8", "--held-only", "--phase", "publish",
+                                      "--pool-free-bytes", str(pool), units=bundles)
+                if published:
+                    self.assertEqual([c[1:3] for c in self._calls], [["qwen", "submit"]])
+                else:
+                    self.assertEqual(caught.exception.code, 75)
+                    decision = json.loads(out.getvalue())
+                    self.assertEqual((decision["status"], decision["reason"], decision["pending_staged_units"]),
+                                     ("deferred", "reserved_input_free_space", 3))
+
+    def test_pool_free_bytes_is_checked(self):
+        for extra in (["--pool-free-bytes", "-1"], ["--pool-free-bytes", "1.5"], ["--pool-free-bytes", ""],
+                      ["--pool-free-bytes", "1", "--transaction", "a" * 64],
+                      ["--pool-free-bytes", "1", "--inventory"]):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as folder, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as caught:
+                self.legacy_stage(Path(folder), *extra)
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("--pool-free-bytes: ", stderr.getvalue())
+
     def test_page_records_reach_the_bundling_stage_only(self):
         # #1435: staging packs a page-v1 verdict's disagreed pages again only when told where the records are.
         with tempfile.TemporaryDirectory() as folder:
@@ -2331,15 +2462,20 @@ class SourceTest(unittest.TestCase):
                                           server_host="boinc.example", server_ct=903, prep_ct=902,
                                           outbox=Path(folder), min_free_gb=50, max_ready=1000, max_pending=3,
                                           max_unresolved=2000, reserve_mib=64)
-                inv = {"ready": ready, "fresh_pairs": ready // 2, "unresolved_native": ready // 2,
+                # 9,000 results of other batches: reported, since they share the feeder's slots, not counted.
+                inv = {"ready": ready + 9000, "fresh_pairs": ready // 2, "unresolved_native": ready // 2,
                        "documents": [], "free_bytes": 100 * 1024**3}
                 pool = {"report": [{"lv": [{"lv_size": str(100 * 1024**3), "data_percent": str(pool_pct)}]}]}
                 with mock.patch.object(driver, "remote", side_effect=[json.dumps(inv), json.dumps(pool)]) as remote, \
                         mock.patch.object(driver.shutil, "disk_usage",
                                           return_value=types.SimpleNamespace(free=producer_gb * 1024**3)), \
-                        mock.patch.object(driver, "command", side_effect=AssertionError("preparation started")):
+                        mock.patch.object(driver, "command", side_effect=AssertionError("preparation started")), \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
                     driver.tick(a)
                 self.assertEqual(remote.call_count, 2)
+                line = json.loads(output.getvalue().splitlines()[0])
+                self.assertEqual((line["phase"], line["ready"], line["fresh_pairs"]),
+                                 ("inventory", ready + 9000, ready // 2))
 
     def test_a_full_resolution_campaign_counts_its_own_batch_only(self):
         # A --full-res 8B campaign submits as batch 9 (#2168): its inventory asks for that batch,
