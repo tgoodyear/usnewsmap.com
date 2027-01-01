@@ -478,15 +478,26 @@ lock_changed() {
   [ "$result" = true ]
 }
 lock_changed_uncached() {
-  local kind=$1 base dir before after; shift
-  case "$range" in *...*) base=$(git merge-base "${range%%...*}" "${range##*...}") ;; *) base=${range%%..*} ;; esac || return 0
-  [ "$(root_settings "$base")" = "$(root_settings HEAD)" ] || return 0
-  dir=$(mktemp -d)
-  git worktree add -q --detach "$dir" "$base" || { rm -rf "$dir"; return 0; }
-  before=$(closure_tree "$kind" "$dir" "$@") || before=
-  git worktree remove --force "$dir"
+  local kind=$1 before after; shift
+  [ -n "$lock_base" ] || open_lock_base
+  [ "$lock_base" = open ] || return 0
+  before=$(closure_tree "$kind" "$lock_base_dir" "$@") || before=
   after=$(closure_tree "$kind" . "$@") || after=
   [ -z "$before" ] || [ -z "$after" ] || [ "$before" != "$after" ]
+}
+# open_lock_base: checks out the base once for every lock_changed, and removes
+# it when the script ends. Sets lock_base to "open", or to "none" when the
+# packages count as changed without a look at them.
+lock_base='' lock_base_dir=''
+open_lock_base() {
+  local base
+  lock_base=none
+  case "$range" in *...*) base=$(git merge-base "${range%%...*}" "${range##*...}") ;; *) base=${range%%..*} ;; esac || return 0
+  [ "$(root_settings "$base")" = "$(root_settings HEAD)" ] || return 0
+  lock_base_dir=$(mktemp -d)
+  git worktree add -q --detach "$lock_base_dir" "$base" || { rm -rf "$lock_base_dir"; return 0; }
+  trap 'git worktree remove --force "$lock_base_dir" || true' EXIT
+  lock_base=open
 }
 # fail_open KIND PART: run PART because what it builds can't be worked out. The
 # build kinds are forced, which the loop below honours for any change; the

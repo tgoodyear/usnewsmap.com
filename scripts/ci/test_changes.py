@@ -1382,6 +1382,8 @@ class BuildInputs(unittest.TestCase):
         self.assertEqual(git(self.repo, "diff", "--name-only"), "Cargo.lock")
         self.assertEqual(host_tree(), before)
         self.assertIn("boinc_native", self.select())
+        # The base it checked out to resolve the old lock file is gone again.
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain").count("worktree "), 1)
 
     @unittest.skipUnless(CARGO, "no cargo")
     def test_a_dependency_bump_under_usnm_boinc_runs_the_boinc_images(self):
