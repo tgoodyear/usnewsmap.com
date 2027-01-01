@@ -4,6 +4,7 @@
 //! Each finished reading is written to the slot and then noted in a checkpoint, both by rename, so
 //! a unit that was stopped goes on with the reading it was at. A page or reading that the computer
 //! gave no time or memory for is returned as not read: only the engine or the model can fail one.
+use super::prepare::{self, Grey};
 use super::stage::unreadable;
 use super::work::{self, engine_spec, failed, one_line, read_page, Bench, Call, Measured};
 use super::BUNDLE_FILE;
@@ -14,15 +15,17 @@ use crate::{atomic_in_slot, read, worker};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::{
+    io::Write as _,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use usnm_ocr_contract::{
     boinc::sha256,
     trial::{FailureClass, Model, Span, LAYOUTS_FILE, MAX_MODEL, RESULT_FILE, TEXTS_FILE},
     trial_bundle::{
-        Job, Outcome, Packed, PageResult, PageState, Reading, Reason, Result as BundleResult,
-        Settings, KIND, MAX_JSON, MAX_LAYOUTS, MAX_RESULT, MAX_TEXTS, SCANS_FILE, VERSION,
+        Job, Measures, Outcome, Packed, PageResult, PageState, Preparation, Prepared, Reading,
+        Reason, Result as BundleResult, Settings, KIND, MAX_JSON, MAX_LAYOUTS, MAX_RESULT,
+        MAX_TEXTS, SCANS_FILE, VERSION,
     },
 };
 use usnm_ocr_worker::engine::{EngineFailure, KilledForMemory};
@@ -49,6 +52,9 @@ struct Now {
 struct Entry {
     /// None until the page is finished.
     end: Option<PageState>,
+    /// Whether the picture was measured, or that failed: it isn't tried again.
+    measured: bool,
+    measures: Option<Measures>,
     /// Each output lies in a file of its own, so it starts at 0 until the unit is put together.
     readings: Vec<Option<Reading>>,
 }
@@ -70,6 +76,8 @@ impl Checkpoint {
     fn new(job: &Job, job_sha256: &str) -> Self {
         let page = Entry {
             end: None,
+            measured: false,
+            measures: None,
             readings: vec![None; job.readings.len()],
         };
         Self {
@@ -197,8 +205,98 @@ struct Unit<'a> {
     /// BOINC's, in seconds since 1970.
     deadline: Option<f64>,
     checkpoint: Checkpoint,
+    /// The last form made, kept while the readings that follow use it.
+    form: Option<Form>,
     /// Why the control failed last in this run.
     control_error: Option<anyhow::Error>,
+}
+
+/// A page's prepared form, as a file on the container's own disk until this is dropped. That disk
+/// is the container's memory, so there is never more than one.
+struct Form {
+    page: usize,
+    preparation: Preparation,
+    file: tempfile::NamedTempFile,
+    made: Prepared,
+}
+
+impl Form {
+    fn make(unit: (&Path, &Job), page: usize, preparation: Preparation) -> anyhow::Result<Self> {
+        let started = Instant::now();
+        let (width, height, pixels) = decoded(unit, page, |grey| {
+            prepare::prepare(grey, preparation).context("no preparation was asked for")
+        })?;
+        let pixels = pixels?;
+        let mut file = tempfile::NamedTempFile::new()?;
+        write!(file, "P5\n{width} {height}\n255\n")
+            .and_then(|()| file.write_all(&pixels))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::StorageFull => anyhow::Error::new(Unprepared::NoRoom),
+                _ => anyhow::Error::new(e).context("writing the prepared page"),
+            })?;
+        Ok(Self {
+            page,
+            preparation,
+            file,
+            made: Prepared {
+                sha256: Prepared::sum(width, height, &pixels),
+                seconds: started.elapsed().as_secs_f64(),
+            },
+        })
+    }
+
+    /// Puts the form at `input` without a second copy of it.
+    fn place(&self, input: &Path) -> anyhow::Result<()> {
+        std::fs::hard_link(self.file.path(), input).context("placing the prepared page")
+    }
+}
+
+/// Why a page could not be prepared. It says nothing of the engine or the model.
+#[derive(Debug, thiserror::Error)]
+enum Unprepared {
+    #[error("the scan could not be decoded: {0}")]
+    Undecoded(String),
+    #[error("no room for the prepared page")]
+    NoRoom,
+}
+
+/// What `then` makes of the grey pixels of page `p`, after the picture's width and height.
+fn decoded<T>(
+    (work, job): (&Path, &Job),
+    p: usize,
+    then: impl FnOnce(Grey) -> T,
+) -> anyhow::Result<(u32, u32, T)> {
+    let page = &job.pages[p];
+    let scan = crate::read_range(&work.join(SCANS_FILE), page.offset, page.bytes)
+        .context("reading the scan")?;
+    // A volunteer's whole unit should not end with a decoder that panics on one scan.
+    let image = std::panic::catch_unwind(|| crate::lines::decode_gray(&scan))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the decoder panicked")))
+        .map_err(|e| Unprepared::Undecoded(format!("{e:#}")))?;
+    drop(scan);
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return Err(Unprepared::Undecoded("it has no pixels".into()).into());
+    }
+    let made = then(Grey {
+        width: width as usize,
+        height: height as usize,
+        pixels: image.as_raw(),
+    });
+    Ok((width, height, made))
+}
+
+fn measured(unit: (&Path, &Job), page: usize) -> anyhow::Result<Measures> {
+    let (.., m) = decoded(unit, page, prepare::measure)?;
+    Ok(Measures {
+        capital: m.capital.height,
+        letters: m.capital.parts as u64,
+        paper: m.paper,
+        unevenness: m.unevenness,
+        ink_share: m.ink_share,
+        contrast: m.contrast,
+        stroke: m.stroke,
+    })
 }
 
 /// Reads what is left of the unit. It also returns without a result, when the client has been
@@ -227,6 +325,7 @@ async fn unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> {
         deadline: init_field(work, "computation_deadline")
             .filter(|d: &f64| d.is_finite() && *d > 0.0),
         checkpoint: resume(work, job)?,
+        form: None,
         control_error: None,
     };
     for page in 0..job.pages.len() {
@@ -368,7 +467,13 @@ impl Unit<'_> {
     }
 
     /// The reading `r` of a page, with what came of it.
-    fn record(&self, r: usize, outcome: Outcome, measured: &Measured) -> anyhow::Result<Reading> {
+    fn record(
+        &self,
+        r: usize,
+        outcome: Outcome,
+        measured: &Measured,
+        preparation: Option<Prepared>,
+    ) -> anyhow::Result<Reading> {
         let of = &self.job.readings[r];
         let (model_sha256, variant) = self.job.of(of).context("no such model or variant")?;
         Ok(Reading {
@@ -382,6 +487,7 @@ impl Unit<'_> {
             seconds: measured.seconds,
             cpu_seconds: measured.cpu_seconds,
             peak_rss_kib: measured.peak_rss_kib,
+            preparation,
         })
     }
 
@@ -395,7 +501,8 @@ impl Unit<'_> {
         }
         for r in 0..self.job.readings.len() {
             if self.checkpoint.pages[page].readings[r].is_none() {
-                let left = self.record(r, Outcome::NotRead { reason }, &Measured::default())?;
+                let outcome = Outcome::NotRead { reason };
+                let left = self.record(r, outcome, &Measured::default(), None)?;
                 self.checkpoint.pages[page].readings[r] = Some(left);
             }
         }
@@ -413,6 +520,7 @@ impl Unit<'_> {
         entry.readings[kept..].fill(None);
         entry.end = Some(state);
         self.checkpoint.now = None;
+        self.form = None;
         self.save()
     }
 
@@ -462,6 +570,9 @@ impl Unit<'_> {
                 self.leave_out(p, reason)?;
                 return Ok(true);
             }
+        }
+        if !self.checkpoint.pages[p].measured && !self.measure(p).await? {
+            return Ok(false);
         }
         for r in 0..self.job.readings.len() {
             let earlier = self.control_error.take();
@@ -547,6 +658,25 @@ impl Unit<'_> {
         }))
     }
 
+    /// Measures a page. One that can't be measured is read all the same. False when the unit must
+    /// be run again later.
+    async fn measure(&mut self, p: usize) -> anyhow::Result<bool> {
+        let started = Instant::now();
+        let measure = async { measured((self.work, self.job), p) };
+        // A label of its own, so that running out of memory here doesn't count against the page.
+        let Some(measures) = self.bench.memory.read(&format!("m{p}"), measure).await? else {
+            return Ok(false);
+        };
+        self.checkpoint.seconds += started.elapsed().as_secs_f64();
+        let entry = &mut self.checkpoint.pages[p];
+        entry.measured = true;
+        entry.measures = measures
+            .inspect_err(|e| eprintln!("usnm trial: page {p} was not measured: {e:#}"))
+            .ok();
+        self.save()?;
+        Ok(true)
+    }
+
     /// What is wrong with the page's scan. A disk that can't be read is an error instead.
     fn bad_scan(&self, p: usize) -> anyhow::Result<Option<String>> {
         let page = &self.job.pages[p];
@@ -571,9 +701,13 @@ impl Unit<'_> {
         let of = &job.readings[r];
         let (_, variant) = job.of(of).context("no such model or variant")?;
         let not_read = |unit: &Self, reason| {
-            unit.record(r, Outcome::NotRead { reason }, &Measured::default())
+            unit.record(r, Outcome::NotRead { reason }, &Measured::default(), None)
                 .map(Some)
         };
+        let preparation = variant.settings.preparation;
+        // Gone before the memory is looked at.
+        self.form
+            .take_if(|f| (f.page, f.preparation) != (p, preparation));
 
         if let Some(reason) = self.no_new_reading() {
             return not_read(self, reason);
@@ -626,14 +760,24 @@ impl Unit<'_> {
             }
             Ok(())
         };
+        let form = &mut self.form;
+        let mut preparing = 0.0;
         let one = async {
-            let place = |input: &Path| place_scan(work, job, p, input);
+            if preparation != Preparation::None && form.is_none() {
+                let new = Form::make((work, job), p, preparation)?;
+                preparing = new.made.seconds;
+                *form = Some(new);
+            }
+            let place = |input: &Path| match form {
+                Some(form) => form.place(input),
+                None => place_scan(work, job, p, input),
+            };
             let out = read_page(&call, place, &mut measured, keep_time).await?;
             keep(work, job, (p, r), &out, sizes)
         };
         let label = format!("p{p}_{}", of.name);
         let read = bench.memory.read(&label, one).await?;
-        self.checkpoint.seconds = before + measured.seconds.unwrap_or(0.0);
+        self.checkpoint.seconds = before + preparing + measured.seconds.unwrap_or(0.0);
         let Some(output) = read else {
             self.save()?;
             return Ok(None);
@@ -660,7 +804,8 @@ impl Unit<'_> {
                 outcome
             }
         };
-        self.record(r, outcome, &measured).map(Some)
+        let made = self.form.as_ref().map(|f| f.made.clone());
+        self.record(r, outcome, &measured, made).map(Some)
     }
 
     /// The control failing wherever it was tried is this computer's or the image's fault, and
@@ -719,6 +864,7 @@ impl Unit<'_> {
                 doc_id: page.doc_id.clone(),
                 r#try: page.r#try,
                 state: entry.end.clone().context("an unfinished page")?,
+                measures: entry.measures.clone(),
                 readings,
             });
         }
@@ -859,6 +1005,12 @@ fn keep(
 fn computers_fault(error: &anyhow::Error, measured: &Measured) -> Option<Reason> {
     if measured.paused_too_long {
         return Some(Reason::Deadline);
+    }
+    match error.downcast_ref::<Unprepared>() {
+        Some(Unprepared::Undecoded(_)) => return Some(Reason::Undecoded),
+        // The form's disk is the container's memory.
+        Some(Unprepared::NoRoom) => return Some(Reason::Memory),
+        None => {}
     }
     if let Some(killed) = error.downcast_ref::<KilledForMemory>() {
         // At the container's own limit it was the model that needed too much.

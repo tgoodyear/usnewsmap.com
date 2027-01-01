@@ -256,14 +256,18 @@ impl Slot {
         (result.engine_seconds, result.completed_at) = (0.0, String::new());
         for r in result.pages.iter_mut().flat_map(|p| &mut p.readings) {
             (r.seconds, r.cpu_seconds, r.peak_rss_kib) = (None, None, None);
+            if let Some(form) = &mut r.preparation {
+                form.seconds = 0.0;
+            }
         }
         (result, self.file(TEXTS_FILE), self.file(LAYOUTS_FILE))
     }
 
     /// "<page> <model> <arguments>" of each start.
     fn log(&self) -> Vec<String> {
-        std::fs::read_to_string(self.bin.path().join("log"))
-            .unwrap_or_default()
+        let log = std::fs::read(self.bin.path().join("log")).unwrap_or_default();
+        // A real scan has no page number, and not always UTF-8 in its place.
+        String::from_utf8_lossy(&log)
             .lines()
             .map(str::to_owned)
             .collect()
@@ -1060,4 +1064,136 @@ async fn production_collect_refuses_a_bundle_of_trials() {
     assert!(serde_json::from_slice::<boinc::ResultManifest>(&result).is_err());
     assert!(serde_json::from_slice::<boinc::bundle::Results>(&result).is_err());
     assert!(serde_json::from_slice::<trial::Result>(&result).is_err());
+}
+
+/// A real JPEG of a dark bar on paper that gets darker to the right.
+fn jpeg() -> Vec<u8> {
+    let page = image::GrayImage::from_fn(90, 70, |x, y| {
+        let bar = (20..26).contains(&x) && (10..50).contains(&y);
+        image::Luma([if bar { 40 } else { 220 - x as u8 }])
+    });
+    let mut file = std::io::Cursor::new(vec![]);
+    page.write_to(&mut file, image::ImageFormat::Jpeg).unwrap();
+    file.into_inner()
+}
+
+/// Two pages, each read plainly, from two forms and from the second form in another way. The text
+/// of a reading is the sum of what the engine was given, which is also kept beside the log.
+fn prepared_slot() -> Slot {
+    let variant = |name, preparation, psm| {
+        let settings = Settings {
+            preparation,
+            psm,
+            ..Settings::production()
+        };
+        Variant::new(name, settings).unwrap()
+    };
+    let variants = vec![
+        Variant::new(PRODUCTION, Settings::production()).unwrap(),
+        variant("flat80", Preparation::Flat80, 3),
+        variant("wolf", Preparation::Wolf, 3),
+        variant("wolf_psm4", Preparation::Wolf, 4),
+    ];
+    let readings = variants
+        .iter()
+        .map(|v| match v.name.as_str() {
+            PRODUCTION => reading("eng", "eng", PRODUCTION),
+            name => reading(name, "eng", name),
+        })
+        .collect();
+    let arms = r#"*) cksum < "$1" > "$2.txt"; cp "$1" "$bin/seen$(($(wc -l < "$bin/log")))" ;;"#;
+    let mut slot = Slot::with(arms, 2, &[], variants, readings);
+    slot.send(0, &jpeg());
+    slot
+}
+
+#[tokio::test]
+async fn a_form_is_read_in_place_of_the_scan_and_its_sum_returned() {
+    let slot = prepared_slot();
+    slot.run().await.unwrap();
+    let result = slot.result();
+    assert_eq!(
+        summary(&result),
+        [ALL_READ, "read: ok undecoded undecoded undecoded"]
+    );
+    let seen = |n: usize| std::fs::read(slot.bin.path().join(format!("seen{n}"))).unwrap();
+    assert_eq!(seen(1), jpeg());
+
+    let grey = crate::lines::decode_gray(&jpeg()).unwrap();
+    let grey = Grey {
+        width: 90,
+        height: 70,
+        pixels: grey.as_raw(),
+    };
+    let readings = &result.pages[0].readings;
+    assert_eq!(readings[0].preparation, None);
+    for (r, form) in [
+        (1, Preparation::Flat80),
+        (2, Preparation::Wolf),
+        (3, Preparation::Wolf),
+    ] {
+        let pixels = prepare::prepare(grey, form).unwrap();
+        assert_eq!(seen(r + 1), [b"P5\n90 70\n255\n", &pixels[..]].concat());
+        let sum = Prepared::sum(90, 70, &pixels);
+        assert_eq!(readings[r].preparation.as_ref().unwrap().sha256, sum);
+    }
+    // Made once for both.
+    assert_eq!(readings[2].preparation, readings[3].preparation);
+
+    let texts = slot.file(TEXTS_FILE);
+    let text = |r: usize| match &readings[r].outcome {
+        Outcome::Ok { text, .. } => text.of(&texts).unwrap().to_vec(),
+        other => panic!("{other:?}"),
+    };
+    assert_ne!(text(0), text(1));
+    assert_ne!(text(1), text(2));
+    assert_eq!(text(2), text(3));
+
+    let measures = result.pages[0].measures.as_ref().unwrap();
+    assert!(measures.paper > 100.0 && measures.ink_share > 0.0);
+    assert_eq!(result.pages[1].measures, None);
+    assert!(result.pages[1].readings[1].preparation.is_none());
+}
+
+#[tokio::test]
+async fn a_unit_stopped_while_it_reads_forms_returns_the_same_bytes() {
+    let whole = prepared_slot();
+    whole.run().await.unwrap();
+    let stopped = prepared_slot();
+    // At each of the four readings of the first page. A start that was stopped counts too.
+    for nth in [1, 3, 5, 7] {
+        stopped.stop_at(nth).await;
+    }
+    stopped.run().await.unwrap();
+    assert_eq!(stopped.returned(), whole.returned());
+}
+
+/// Too little memory to measure or to prepare a page is the computer's matter.
+#[tokio::test]
+async fn work_that_was_killed_too_often_is_left_out() {
+    let slot = prepared_slot();
+    // As the worker leaves it when it was killed whole that many times.
+    std::fs::write(
+        slot.work().join(KILLS_FILE),
+        r#"{"pages":{"m0":3,"p0_wolf":3}}"#,
+    )
+    .unwrap();
+    slot.run().await.unwrap();
+    let result = slot.result();
+    assert_eq!(summary(&result)[0], "read: ok ok killed ok");
+    assert_eq!(result.pages[0].measures, None);
+    assert!(result.pages[0].readings[2].preparation.is_none());
+    assert!(result.pages[0].readings[3].preparation.is_some());
+}
+
+#[test]
+fn a_page_that_could_not_be_prepared_is_not_the_models_fault() {
+    for (error, reason) in [
+        (Unprepared::Undecoded("cut".into()), Reason::Undecoded),
+        (Unprepared::NoRoom, Reason::Memory),
+    ] {
+        let error = anyhow::Error::new(error);
+        let found = computers_fault(&error, &Measured::default());
+        assert_eq!(found, Some(reason));
+    }
 }
