@@ -87,7 +87,9 @@ pub enum Binarisation {
 }
 
 /// Everything a variant can change. Each is a parameter of Tesseract 5.5.0 and none of them makes
-/// it read or write another file.
+/// it read or write another file. Its switches for the dictionaries (`load_system_dawg` and
+/// `load_freq_dawg`) are left out: 5.5.0 doesn't give them to its LSTM recogniser, so they change
+/// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -97,10 +99,6 @@ pub struct Settings {
     pub binarisation: Binarisation,
     /// `invert_threshold`, in thousandths. 0 never looks for light text on dark.
     pub invert_threshold_milli: u32,
-    /// `load_system_dawg` and `load_freq_dawg`. Tesseract 5.5.0 gives neither to its LSTM
-    /// recogniser, so they change nothing with an LSTM model, the only kind the image has.
-    pub system_dictionary: bool,
-    pub frequent_words: bool,
     /// Also return the words with their boxes and confidence.
     pub tsv: bool,
     /// Also return the hOCR, with baselines and letter heights.
@@ -115,8 +113,6 @@ impl Settings {
             dpi: 300,
             binarisation: Binarisation::Otsu,
             invert_threshold_milli: 700,
-            system_dictionary: true,
-            frequent_words: true,
             tsv: false,
             hocr: false,
             hocr_char_boxes: false,
@@ -208,14 +204,12 @@ impl Settings {
         if self.invert_threshold_milli != production.invert_threshold_milli {
             p.push(milli("invert_threshold", self.invert_threshold_milli));
         }
-        for (off, name) in [
-            (!self.system_dictionary, "load_system_dawg=0"),
-            (!self.frequent_words, "load_freq_dawg=0"),
+        for (on, name) in [
             (self.tsv, "tessedit_create_tsv=1"),
             (self.hocr, "tessedit_create_hocr=1"),
             (self.hocr_char_boxes, "hocr_char_boxes=1"),
         ] {
-            if off {
+            if on {
                 p.push(name.to_owned());
             }
         }

@@ -10,8 +10,6 @@ fn sauvola() -> Settings {
             kfactor_milli: 340,
         },
         invert_threshold_milli: 0,
-        system_dictionary: false,
-        frequent_words: false,
         tsv: true,
         hocr: true,
         hocr_char_boxes: true,
@@ -284,7 +282,7 @@ fn settings_outside_their_ranges_are_refused() {
 /// Another language makes the same sum with sorted keys and no spaces.
 #[test]
 fn a_variants_sum_is_that_of_its_canonical_json() {
-    let canonical = r#"{"binarisation":{"sauvola":{"kfactor_milli":340,"window_size_milli":330}},"dpi":400,"frequent_words":false,"hocr":true,"hocr_char_boxes":true,"invert_threshold_milli":0,"psm":4,"system_dictionary":false,"tsv":true}"#;
+    let canonical = r#"{"binarisation":{"sauvola":{"kfactor_milli":340,"window_size_milli":330}},"dpi":400,"hocr":true,"hocr_char_boxes":true,"invert_threshold_milli":0,"psm":4,"tsv":true}"#;
     assert_eq!(sauvola().sha256().unwrap(), sha256(canonical.as_bytes()));
 }
 
@@ -298,8 +296,6 @@ fn a_variant_names_tesseracts_own_parameters() {
             "thresholding_window_size=0.330",
             "thresholding_kfactor=0.340",
             "invert_threshold=0.000",
-            "load_system_dawg=0",
-            "load_freq_dawg=0",
             "tessedit_create_tsv=1",
             "tessedit_create_hocr=1",
             "hocr_char_boxes=1",
