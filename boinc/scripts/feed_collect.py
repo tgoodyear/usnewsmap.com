@@ -2891,6 +2891,46 @@ def own_clients(config):
     return allowed
 
 
+GPU_VENDORS = ("NVIDIA", "ATI", "intel_gpu", "apple_gpu")  # the names client() gives gpu_devices
+
+
+def expected_gpus(config, allowed):
+    """The GPUs own clients must report (#1698): {source name: (host id, [vendor, ...])}, or None.
+
+    Opt-in, as {"<host id>": ["NVIDIA"]}. Only a client with a verified host binding can be listed.
+    """
+    if "expected_gpus" not in config:
+        return None
+    wanted = config["expected_gpus"]
+    sources = {str(host_id): (name, host_id) for name, (_, host_id) in allowed.items() if host_id is not None}
+    if not isinstance(wanted, dict) or not wanted or not set(wanted) <= set(sources):
+        raise ValueError("expected_gpus must name own clients by their bound host id")
+    for gpus in wanted.values():
+        if (not isinstance(gpus, list) or not gpus or any(gpu not in GPU_VENDORS for gpu in gpus)
+                or len(set(gpus)) != len(gpus)):
+            raise ValueError("expected_gpus must list distinct GPU vendors for each host")
+    return {sources[host][0]: (sources[host][1], gpus) for host, gpus in wanted.items()}
+
+
+def unusable_gpus(expected, documents):
+    """What the client documents say about expected_gpus: the hosts that miss one, or what isn't known.
+
+    `gpu_devices` is what BOINC detected at start, so a paused client, a suspended GPU or a
+    preference against GPU work doesn't change it, and it needs no queued GPU task.
+    """
+    missing, hosts, unknown = [], 0, None
+    for name, (host_id, gpus) in expected.items():
+        if name not in documents:
+            unknown = "client_unavailable"
+        elif "gpu_devices" not in documents[name]:
+            unknown = unknown or "not_reported"
+        else:
+            absent = [gpu for gpu in gpus if not documents[name]["gpu_devices"].get(gpu)]
+            missing += [f"host {host_id}: {gpu}" for gpu in absent]
+            hosts += bool(absent)
+    return {"missing": missing, "hosts": hosts, "unknown": unknown}
+
+
 def collect(config):
     # The feeder allocation check is opt-in, so a config without it keeps today's checks.
     guarded = config.get("feeder_allocation", False)
@@ -2959,6 +2999,9 @@ def collect(config):
     if config.get("dbbackup") is not None:
         locations["dbbackup"] = config["dbbackup"]
     allowed = own_clients(config)
+    # Opt-in (#1698): the GPUs own clients must report. Set it only once the dashboard accepts
+    # gpu_unusable.
+    gpus_check = expected_gpus(config, allowed)
     clients = list(allowed)
     locations.update({name: location for name, (location, _) in allowed.items()})
     envelope = paused = None
@@ -3119,6 +3162,8 @@ def collect(config):
         facts["wrapper_stops"] = documents.get("server", {}).get(
             "wrapper_stops", {"status": "unknown", "reason": reason, "until": None, "results": 0, "hosts": 0,
                               "versions": []})
+    if gpus_check is not None:
+        facts["gpu_unusable"] = unusable_gpus(gpus_check, documents)
     if timer_check:
         # The timer's state comes with a tick or with the no-recent-tick envelope a stopped timer
         # leaves. Unsent counts every usnm_ocr result the server source lists as not yet sent.

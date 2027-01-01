@@ -711,6 +711,7 @@ mod tests {
             "controller_cap",
             "general_admission",
             "tick_trend",
+            "gpu_unusable",
         ]
         .map(|code| {
             let mut check = serde_json::json!({
@@ -750,6 +751,9 @@ mod tests {
                 check["state"] = "firing".into();
                 check["reason"] = "handoff_failed".into();
                 check["same_error_in_a_row"] = 0.into();
+            } else if code == "gpu_unusable" {
+                check["state"] = "firing".into();
+                check["missing_gpus"] = serde_json::json!(["host 9: NVIDIA"]);
             } else if code == "usnm_ocr_no_work" {
                 check["state"] = "unknown".into();
                 check["cause"] = "source:server".into();
@@ -770,6 +774,7 @@ mod tests {
         assert!(html.contains("not guaranteed scheduler dispatch"));
         assert!(html.contains("gpu_memory_packing"));
         assert!(html.contains("registry_changed: app IDs 3, 7"));
+        assert!(html.contains("not found by BOINC: host 9: NVIDIA"));
         assert!(html.contains("closed_without_journal: intel_vulkan_8b"));
         assert!(html.contains(
             "dispatch_journals at 96.1% (alert at 85%); +120.5 an hour, 3.2 h to the cap at that rate"

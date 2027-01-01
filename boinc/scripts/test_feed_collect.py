@@ -2492,6 +2492,72 @@ class BoincDb {
             with self.subTest(clients=clients), self.assertRaises(ValueError):
                 C.own_clients({"clients": clients})
 
+    def test_expected_gpus_is_opt_in_and_names_bound_own_clients(self):
+        docs = self.documents()
+        docs["/ten"] = dict(docs["/own"], host_id=10)
+        for path in ("/own", "/ten"):
+            docs[path].pop("gpu_devices", None)
+        config = {name: "/" + name for name in ("server", "controller", "backlog")}
+        config["clients"] = [{"location": "/own", "host_id": 9}, {"location": "/ten", "host_id": 10}]
+        watched = config | {"expected_gpus": {"9": ["NVIDIA", "intel_gpu"]}}
+        healthy = {"missing": [], "hosts": 0, "unknown": None}
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            # A source that doesn't send its devices is unknown, never a fault.
+            self.assertEqual(C.collect(watched)["gpu_unusable"], healthy | {"unknown": "not_reported"})
+            docs["/own"]["gpu_devices"] = {"NVIDIA": 1, "intel_gpu": 1}
+            self.assertEqual(C.collect(watched)["gpu_unusable"], healthy)
+            # Without the key nothing changes, also when a GPU is gone.
+            for devices, missing in (({"intel_gpu": 1}, ["host 9: NVIDIA"]),
+                                     ({"NVIDIA": 0, "intel_gpu": 1}, ["host 9: NVIDIA"]),
+                                     ({}, ["host 9: NVIDIA", "host 9: intel_gpu"])):
+                docs["/own"]["gpu_devices"] = devices
+                with self.subTest(devices=devices):
+                    facts = C.collect(watched)
+                    self.assertEqual(facts.pop("gpu_unusable"), {"missing": missing, "hosts": 1, "unknown": None})
+                    self.assertEqual(facts, C.collect(config))
+            # Another host that can't be judged doesn't hide the fault, and alone it is unknown.
+            both = config | {"expected_gpus": {"9": ["NVIDIA"], "10": ["NVIDIA"]}}
+            del docs["/ten"]
+            self.assertEqual(C.collect(both)["gpu_unusable"],
+                             {"missing": ["host 9: NVIDIA"], "hosts": 1, "unknown": "client_unavailable"})
+            docs["/own"]["gpu_devices"] = {"NVIDIA": 1}
+            self.assertEqual(C.collect(both)["gpu_unusable"], healthy | {"unknown": "client_unavailable"})
+            # A stale document, or one from another host, is no evidence either.
+            docs["/own"]["gpu_devices"] = {}
+            one = config | {"expected_gpus": {"9": ["NVIDIA"]}}
+            for change in ({"observed_at": NOW - 3600}, {"host_id": 12}):
+                with self.subTest(change=change), patch.dict(docs, {"/own": docs["/own"] | change}):
+                    self.assertEqual(C.collect(one)["gpu_unusable"], healthy | {"unknown": "client_unavailable"})
+            for value in (None, True, [], {}, {"11": ["NVIDIA"]}, {9: ["NVIDIA"]}, {"9": []}, {"9": "NVIDIA"},
+                          {"9": ["nvidia"]}, {"9": ["NVIDIA", "NVIDIA"]}, {"9": [["NVIDIA"]]}):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "expected_gpus"):
+                    C.collect(config | {"expected_gpus": value})
+            with self.assertRaisesRegex(ValueError, "expected_gpus"):  # no verified binding
+                C.collect(config | {"clients": ["/own"], "expected_gpus": {"9": ["NVIDIA"]}})
+
+    def test_only_a_gpu_the_client_does_not_detect_is_unusable(self):
+        # 10 Nov: a restarted client found no usable GPU and its GPU tasks waited for it.
+        expected = {"client_0": (9, ["intel_gpu"])}
+        with client_rpc_fixture() as (root, port, answers, _):
+            base, status = answers["get_state"], answers["get_cc_status"]
+            gone = re.sub(r"<coprocs>.*?</coprocs>", "<coprocs></coprocs>", base, flags=re.S)
+            self.assertNotEqual(gone, base)
+            lost = queued_task("", "<coproc_missing/>") + "</client_state>"
+            paused = status.replace(">0</task_suspend_reason", ">1</task_suspend_reason")
+            for state, cc_status, missing in (
+                    (base, status, []),
+                    (base, paused, []),
+                    (base, status.replace(">0</gpu_suspend_reason", ">1</gpu_suspend_reason"), []),
+                    (base.replace("</hostid>", "</hostid><no_rsc_pref>intel_gpu</no_rsc_pref>"), status, []),
+                    (base.replace("</hostid>", "</hostid><no_rsc_config>intel_gpu</no_rsc_config>"), status, []),
+                    (gone, status, ["host 9: intel_gpu"]),
+                    (gone, paused, ["host 9: intel_gpu"]),
+                    (gone.replace("</client_state>", lost), status, ["host 9: intel_gpu"])):
+                answers["get_state"], answers["get_cc_status"] = state, cc_status
+                with self.subTest(state=state, status=cc_status):
+                    self.assertEqual(C.unusable_gpus(expected, {"client_0": C.client(root, port)})["missing"], missing)
+
     def unproven_documents(self):
         """Host 9 proven, host 10 (the GPU host on 10 Nov) busy with tasks it can't count (#1698)."""
         docs = self.documents()
