@@ -623,6 +623,17 @@ class DispatchTests(DispatchFixture):
         self.assertIn(page_key(1), self.state_now()["claims"])
         self.assertTrue(any("passed over 1 claimed pages" in str(line.get("message", "")) for line in errors))
 
+    def test_a_page_with_two_first_jobs_is_passed_over_and_the_rest_archived(self):
+        # #1698: a tick passes over the page, so the archive does too, and leaves both journals and
+        # the claim for an operator.
+        self.put_journal(journal(40, page_key(1), "reserved"), time.time() - 10 * DAY)
+        code, receipt, errors = self.apply()
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual((receipt["pages"], receipt["jobs"]), (3, 4))
+        self.assertEqual(self.jobs_in_container() & {job_id(n) for n in (1, 2, 3, 20, 30, 40)}, {job_id(1), job_id(40)})
+        self.assertIn(page_key(1), self.state_now()["claims"])
+        self.assertTrue(any("passed over 1 claimed pages" in str(line.get("message", "")) for line in errors))
+
     def test_an_own_journal_with_another_image_still_refuses_beside_a_conflict(self):
         # Passing over a conflict doesn't pass over the plan's own corruption, as a tick doesn't.
         self.put_journal(journal(40, page_key(1), "reserved", plan="native-feed-9"), time.time() - 10 * DAY)

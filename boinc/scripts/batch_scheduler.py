@@ -3462,6 +3462,10 @@ def reread_past_jobs(config, records, deadline_retries=None):
     return past
 
 
+class JournalFault(ValueError):
+    """One page's own journals don't name one current job: an operator has to put them right."""
+
+
 def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None,
                   sibling_deadline_retries=None):
     """Each allocated page's current journal: its one root, or its last reviewed retry
@@ -3476,6 +3480,11 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
     scope or an archived run (`archived_run`); `settled_by` then names one of those jobs. That page's work is done and owned there: a held page's queue message comes back
     after its lease and a live plan claims it again, which is no fault (10 Nov). The plan's own
     journals of that page are checked all the same.
+
+    A page whose own journals name no single current job (two first jobs, a retry chain that
+    branches or breaks) is refused too. With `conflicts` it is a conflict instead (#1698), never
+    `settled_elsewhere`, whatever another plan's journal of it says, with the reason as `fault`.
+    An image this plan doesn't allow still stops the plan.
 
     `abandoned` (#2146 part 2, with `conflicts`) is a test of another plan's journal: one it
     passes is an abandoned reservation this plan supersedes (`abandoned_reservation`), so a page
@@ -3515,37 +3524,49 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         by_page.setdefault(page, []).append(record)
     owned, images = {}, worker_pins(config)
     for page, history in by_page.items():
-        roots = [record for record in history if not record.get("retry")]
-        chain = roots
-        if len(roots) > 1 and deadline_retries:
-            roots = deadline_retried(page, roots, deadline_retries)
-        require(len(roots) == 1, "multiple jobs for one allocated page; reconcile before feeding")
-        # A deadline retry's dead-lettered roots are the plan's too.
-        for record in chain:
-            require(record["job"]["engine"]["image"] in images,
+        try:
+            roots = [record for record in history if not record.get("retry")]
+            chain = roots
+            if len(roots) > 1 and deadline_retries:
+                roots = deadline_retried(page, roots, deadline_retries)
+            if len(roots) != 1:
+                raise JournalFault("multiple jobs for one allocated page; reconcile before feeding")
+            # A deadline retry's dead-lettered roots are the plan's too.
+            for record in chain:
+                require(record["job"]["engine"]["image"] in images,
+                        "plan already exists with a different allocation/image; operator migration required")
+            current = roots[0]
+            remaining = [record for record in history if record.get("retry")]
+            while remaining:
+                children = [record for record in remaining
+                            if record["retry"].get("previous_job") == current["job"]["id"]]
+                if len(children) != 1 or current["stage"] != "failed":
+                    raise JournalFault("invalid or branching reviewed retry lineage")
+                child = children[0]
+                job, parent = child["job"], current["job"]
+                if not (job.get("v") == 2 and job.get("retry_of") == parent["id"]
+                        and type(job.get("attempt")) is int
+                        and job["attempt"] == parent.get("attempt", 0) + 1
+                        and child["retry"].get("previous_attempt") == parent.get("attempt", 0)
+                        and type(child["retry"].get("app_version_num")) is int
+                        and child["retry"]["app_version_num"] > 0
+                        and job["message"].get("language") == parent["message"].get("language")
+                        and job["message"].get("reason") == parent["message"].get("reason")
+                        and job["engine"]["image"].startswith("sha256:")
+                        and ID.fullmatch(job["engine"]["image"][7:])):
+                    raise JournalFault("invalid reviewed retry lineage")
+                remaining.remove(child)
+                current = child
+        except JournalFault as fault:
+            if conflicts is None:
+                raise
+            require(all(record["job"]["engine"]["image"] in images for record in chain),
                     "plan already exists with a different allocation/image; operator migration required")
-        current = roots[0]
-        remaining = [record for record in history if record.get("retry")]
-        while remaining:
-            children = [record for record in remaining
-                        if record["retry"].get("previous_job") == current["job"]["id"]]
-            require(len(children) == 1 and current["stage"] == "failed",
-                    "invalid or branching reviewed retry lineage")
-            child = children[0]
-            job, parent = child["job"], current["job"]
-            require(job.get("v") == 2 and job.get("retry_of") == parent["id"]
-                    and type(job.get("attempt")) is int
-                    and job["attempt"] == parent.get("attempt", 0) + 1
-                    and child["retry"].get("previous_attempt") == parent.get("attempt", 0)
-                    and type(child["retry"].get("app_version_num")) is int
-                    and child["retry"]["app_version_num"] > 0
-                    and job["message"].get("language") == parent["message"].get("language")
-                    and job["message"].get("reason") == parent["message"].get("reason")
-                    and job["engine"]["image"].startswith("sha256:")
-                    and ID.fullmatch(job["engine"]["image"][7:]),
-                    "invalid reviewed retry lineage")
-            remaining.remove(child)
-            current = child
+            # An operator's to repair, like a conflict with another plan (#1698). Another plan's
+            # finished journal of the page must not settle it and hide the fault.
+            conflicts[page] = {"plans": sorted({str(record["plan"])[:64] for record in foreign_records.pop(page, ())}),
+                               "own": None, "settled_elsewhere": False, "fault": str(fault)}
+            continue
         owned[page] = current
     for page, others in foreign_records.items():
         # Superseded only when every other plan's journal of the page is an abandoned
@@ -3643,6 +3664,8 @@ def stand_down(owned, conflicts, state, server_jobs):
         if record is None:
             # No journal of its own yet: a lost claim gets no new work either.
             entry = conflicts.get(page)
+            if entry and "fault" in entry:
+                continue
             conflicts[page] = {"plans": entry["plans"] if entry else [], "own": None,
                                "settled_elsewhere": True, "stood_down": True}
             pages.append(page)
@@ -7240,9 +7263,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 print(json.dumps({
                     "event": "boinc_batch_ownership_conflict", "schema_version": 1, "plan": config["plan"],
                     "pages": [{"page": page, "other_plans": conflicts[page]["plans"],
-                               "own_stage": (conflicts[page]["own"] or {}).get("stage")} for page in fresh],
-                    "message": "passed over: another plan's journal is for these claimed pages; "
-                               "reconcile with archive_history.py reconcile (#1685)"},
+                               "own_stage": (conflicts[page]["own"] or {}).get("stage"),
+                               **({"fault": conflicts[page]["fault"]} if "fault" in conflicts[page] else {})}
+                              for page in fresh],
+                    "message": "passed over: another plan's journal is for these claimed pages; reconcile with "
+                               "archive_history.py reconcile (#1685). A page with a `fault` has journals of "
+                               "this plan that name no single current job: repair those first (#1698)"},
                     sort_keys=True), file=sys.stderr, flush=True)
             except (OSError, ValueError):
                 pass
@@ -8542,7 +8568,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     disputed = sorted(page for page, entry in conflicts.items() if not entry["settled_elsewhere"])
     if disputed:
         alerts.append({"code": "ownership_conflict", "pages": len(disputed),
-                       "first": [{"page": page, "other_plans": conflicts[page]["plans"]}
+                       "first": [{"page": page, "other_plans": conflicts[page]["plans"],
+                                  **({"fault": conflicts[page]["fault"]} if "fault" in conflicts[page] else {})}
                                  for page in disputed[:5]]})
     lasting = lasting_claim_conflicts(state, now, int(config.get("lease_hours") or 24))
     if lasting:

@@ -5683,13 +5683,77 @@ class QueueModeTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaisesRegex(ValueError, "migration"):
                 self.tick()
-        mine["job"]["engine"]["image"] = own["job"]["engine"]["image"]
+
+    def two_first_jobs(self):
+        """One tick with pages 1 and 2 on BOINC, then a second first job for page 1."""
+        self.tick()
+        mine, other = (next(row for row in self.fake.rows if row["job"]["message"]["page"] == message(n)["page"])
+                       for n in (1, 2))
         twin = copy.deepcopy(mine)
-        twin["job"]["id"] = "e" * 64
+        twin["job"]["id"], twin["stage"] = "e" * 64, "reserved"
         self.fake.rows.append(twin)
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(ValueError, "multiple jobs"):
-                self.tick()
+        self.fake.actions.clear()
+        return mine, other, twin
+
+    def quiet_tick(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            event = self.tick()
+        return event, [json.loads(line) for line in err.getvalue().splitlines()
+                       if '"boinc_batch_ownership_conflict"' in line]
+
+    def test_a_page_with_two_first_jobs_is_passed_over_until_it_is_repaired(self):
+        # #1698: it used to stop the whole plan, so no other page was collected either.
+        page = message(1)["page"]
+        mine, other, twin = self.two_first_jobs()
+        for record in (mine, other):
+            self.fake.jobs[record["job"]["id"]]["spool"] = "/project/usnmocr/results/batch1"
+        event, logged = self.quiet_tick()
+        self.assertEqual([a for a in self.fake.actions if a[0] == "collect"], [("collect", other["job"]["id"])])
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[2]])
+        self.assertNotIn(("submit", twin["job"]["id"]), self.fake.actions)
+        self.assertIn(page, self.state["claims"])
+        self.assertEqual(event["ownership_conflicts"], 1)
+        fault = "multiple jobs for one allocated page; reconcile before feeding"
+        self.assertEqual([alert["first"] for alert in event["alerts"] if alert["code"] == "ownership_conflict"],
+                         [[{"page": page, "other_plans": [], "fault": fault}]])
+        self.assertEqual([line["pages"] for line in logged],
+                         [[{"page": page, "other_plans": [], "own_stage": None, "fault": fault}]])
+        self.fake.rows.remove(twin)
+        self.fake.actions.clear()
+        event, logged = self.quiet_tick()
+        self.assertEqual((event["ownership_conflicts"], logged), (0, []))
+        self.assertIn(("collect", mine["job"]["id"]), self.fake.actions)
+
+    def test_another_plans_reading_or_a_lost_lease_does_not_hide_a_journal_fault(self):
+        self.two_first_jobs()
+        self.fake.rows.append(self.foreign(1, "published"))
+        event, _ = self.quiet_tick()
+        self.assertEqual((event["ownership_conflicts"], event["settled_elsewhere"]), (1, 0))
+        self.state["claims"][message(1)["page"]]["lease_lost"] = {"at": NOW, "why": "not_held"}
+        event, _ = self.quiet_tick()
+        self.assertEqual((event["ownership_conflicts"], event["stood_down"]), (1, 0))
+
+    def test_a_second_first_job_with_another_image_still_stops_the_plan(self):
+        _, _, twin = self.two_first_jobs()
+        twin["job"]["engine"]["image"] = "sha256:" + "b" * 64
+        with self.assertRaisesRegex(ValueError, "migration"):
+            self.quiet_tick()
+
+    def test_a_journal_fault_is_refused_without_conflicts_and_a_broken_retry_chain_is_one(self):
+        mine, _, twin = self.two_first_jobs()
+        config = {**self.config, "pages": [mine["job"]["message"]]}
+        child = copy.deepcopy(mine)
+        child["job"]["id"] = "d" * 64
+        child["retry"] = {"previous_job": mine["job"]["id"]}
+        for rows, fault in (([mine, twin], "multiple jobs"), ([mine, child], "branching reviewed retry lineage"),
+                            ([{**mine, "stage": "failed"}, child], "invalid reviewed retry lineage")):
+            with self.subTest(fault):
+                with self.assertRaisesRegex(ValueError, fault):
+                    batch.owned_records(config, rows)
+                conflicts = {}
+                self.assertEqual(batch.owned_records(config, rows, None, conflicts), {})
+                self.assertIn(fault, conflicts[mine["job"]["message"]["page"]]["fault"])
 
     def test_other_work_in_line_shrinks_the_claim(self):
         self.fake.other = 3
