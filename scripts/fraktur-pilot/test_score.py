@@ -1,15 +1,29 @@
 """The Fraktur pilot's decision rule and its weighted estimates, on made-up calls."""
 
+import argparse
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
-_spec = importlib.util.spec_from_file_location("fraktur_score", HERE / "score.py")
-score = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(score)
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(f"fraktur_{name}", HERE / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+score = load("score")
+# read_pages imports score by its plain name, which other tests may use for another file.
+with mock.patch.dict(sys.modules, {"score": score}):
+    read_pages = load("read_pages")
 
 
 def probs(**kw):
@@ -101,6 +115,65 @@ class Readings(unittest.TestCase):
         # A reading without words has the field, but no score.
         qe = {("p", "deu"): {"lm_oov": None}, ("p", "deu_latf"): {"oov": 0.2}}
         self.assertEqual(score.qe_missing(rows, qe), [("p", "deu_latf")])
+
+    def test_labels_of_both_formats(self):
+        published = Path(__file__).parents[2] / "ocr/fraktur-pilot/results/look.tsv"
+        with open(published, encoding="utf-8") as f:
+            labels = score.read_labels(f)
+        self.assertEqual((labels[1], labels[3], sorted(labels)), ("black", "roman", list(range(1, len(labels) + 1))))
+        self.assertEqual(score.read_labels(["1\tblack\n", "\n", "2 no text\n"]), {1: "black", 2: "no text"})
+
+
+class ReadPages(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def read(self, outcome, timeout=10):
+        """run_ocr on one page with a Tesseract that ends with `outcome`: (the error or None, its arguments)."""
+        commands = []
+
+        def run(command, **_):
+            commands.append(command)
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, outcome, "", "Failed loading language" if outcome else "")
+
+        a = argparse.Namespace(out=self.tmp, scans="/scans", tessdata="/models", timeout=timeout)
+        page = {"doc_id": "p", "scan_path": "p.jp2"}
+        with mock.patch.object(read_pages, "decode"), mock.patch.object(read_pages.subprocess, "run", run), \
+                mock.patch.object(read_pages.time, "time", side_effect=[0, timeout]):
+            try:
+                read_pages.run_ocr((page, "Fraktur", a))
+            except RuntimeError as e:
+                return str(e), commands
+        return None, commands
+
+    def test_a_failed_reading_is_reported_and_tried_again(self):
+        error, _ = self.read(1)
+        self.assertIn("p Fraktur: 1 Failed loading language", error)
+        meta = json.loads((self.tmp / "ocr/p/Fraktur.json").read_text())
+        self.assertEqual((meta["status"], meta["stderr"]), (1, "Failed loading language"))
+        error, commands = self.read(0)
+        self.assertEqual((error, len(commands)), (None, 1))
+        self.assertEqual(self.read(0), (None, []), "a good reading is kept")
+
+    def test_a_timeout_is_reported_until_a_longer_one_is_given(self):
+        self.assertIn("timeout", self.read("timeout")[0])
+        error, commands = self.read(0)
+        self.assertIn("passed 10 s in an earlier run", error)
+        self.assertEqual(commands, [])
+        self.assertEqual(self.read(0, timeout=20)[0], None)
+
+    def test_models_are_looked_for_where_tessdata_best_has_them(self):
+        (self.tmp / "script").mkdir()
+        for name in ("dan", "script/Fraktur"):
+            (self.tmp / f"{name}.traineddata").touch()
+        self.assertEqual(read_pages.missing_models(self.tmp, ["dan", "Fraktur", "dan"]), [])
+        self.assertEqual(read_pages.missing_models(self.tmp, ["osd"]), ["osd.traineddata"])
+        _, commands = self.read(0)
+        self.assertEqual(commands[0][commands[0].index("-l") + 1], "script/Fraktur")
 
 
 class Estimates(unittest.TestCase):

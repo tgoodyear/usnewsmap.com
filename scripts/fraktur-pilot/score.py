@@ -373,6 +373,17 @@ def draw_look(rows):
     return sorted(out, key=lambda x: key("sheet", x["doc_id"]))
 
 
+def read_labels(lines):
+    """Window number to label, from two columns (number, label) or from the published look.tsv, which has
+    a header and more columns."""
+    lines = [line.strip() for line in lines if line.strip()]
+    head = lines[0].split("\t")
+    if head[0] == "number":
+        rows = (dict(zip(head, line.split("\t"), strict=True)) for line in lines[1:])
+        return {int(r["number"]): r["label"] for r in rows}
+    return {int(n): t for n, t in (line.split(None, 1) for line in lines)}
+
+
 def compare_look(rows, look, labels):
     """Each signal and the combined call against the labels, as counts."""
     by = {r["doc_id"]: r for r in rows}
@@ -486,7 +497,8 @@ def main():
     if a.qe:
         with open(a.qe, encoding="utf-8") as f:
             for r in map(json.loads, f):
-                qe[r["doc_id"], r["model"]] = r["qe"]
+                # The qe example leaves the field out when it has no table for the language.
+                qe[r["doc_id"], r["model"]] = r.get("qe")
     lex = {s: lexicon(s) for s in READERS}
     rows = [page_row(p, a.work, lex[p["sample"]], qe) for p in pages]
     missing = sum(r is None for r in rows)
@@ -501,7 +513,7 @@ def main():
     out = report(rows)
     if a.labels:
         with open(a.labels, encoding="utf-8") as f:
-            labels = {int(n): t for n, t in (line.split() for line in f if line.strip())}
+            labels = read_labels(f)
         out["look"] = compare_look(rows, json.loads(Path(a.look).read_text(encoding="utf-8")), labels)
     Path(a.results).write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     write_table(rows, a.table)

@@ -8,7 +8,12 @@
 
 --what ocr reads each page with its language's roman model and with Fraktur models (READERS),
 `--psm 3 --dpi 300` as plan.py does, and keeps the text, the words with their confidence and
-boxes (TSV), the exit status and the seconds.
+boxes (TSV), the exit status and the seconds. --tessdata is a directory laid out like Tesseract's
+tessdata_best, with `script/Fraktur.traineddata` in its subdirectory. The command stops before the
+first page if a model is missing. A reading that fails is listed with Tesseract's last message, makes
+the command exit with 1 and is tried again by the next run. Its exit status stays in --out, and
+score.py counts it as a reading without a vote. A page past --timeout is tried again only with a
+longer one.
 
 --what image cuts the same windows from each page (score.windows) and asks two questions of each
 that use no reading: Tesseract's script detector (`--psm 0`, which names Fraktur or Latin), and
@@ -38,6 +43,19 @@ import score
 READERS = score.READERS
 # DenseNet input: 224-pixel patches, a 3 x 3 grid over each window.
 PATCH, PATCHES = 224, 3
+# Where tessdata_best keeps a model that isn't at its root.
+MODEL_PATHS = {"Fraktur": "script/Fraktur"}
+
+
+def model_path(model):
+    return MODEL_PATHS.get(model, model)
+
+
+def missing_models(tessdata, models):
+    """The model files that --tessdata lacks. Without osd.traineddata the script detector would fail on
+    every window, which looks the same as a window with too little text."""
+    files = [f"{model_path(m)}.traineddata" for m in sorted(set(models))]
+    return [f for f in files if not (Path(tessdata) / f).is_file()]
 
 
 def verify(page, scans):
@@ -60,21 +78,28 @@ def run_ocr(job):
     meta = d / f"{model}.json"
     if meta.exists():
         before = json.loads(meta.read_text())
-        if before["status"] != "timeout" or before["seconds"] >= a.timeout:
+        if before["status"] == 0:
             return 0
+        if before["status"] == "timeout" and before["seconds"] >= a.timeout:
+            raise RuntimeError(f"{page['doc_id']} {model}: passed {a.timeout} s in an earlier run")
+    error = ""
     with tempfile.NamedTemporaryFile(suffix=".png", dir="/dev/shm") as f:
         decode(Path(a.scans) / page["scan_path"]).save(f.name, compress_level=1)
         t = time.time()
         try:
-            status = subprocess.run(
-                ["tesseract", f.name, str(d / model), "-l", model, "--psm", "3", "--dpi", "300",
+            p = subprocess.run(
+                ["tesseract", f.name, str(d / model), "-l", model_path(model), "--psm", "3", "--dpi", "300",
                  "--tessdata-dir", a.tessdata, "txt", "tsv"],
                 env={**os.environ, "OMP_THREAD_LIMIT": "1"}, stdin=subprocess.DEVNULL, capture_output=True,
-                timeout=a.timeout).returncode
+                text=True, errors="replace", timeout=a.timeout)
+            status, error = p.returncode, p.stderr.strip()[-500:]
         except subprocess.TimeoutExpired:
             status = "timeout"
     meta.write_text(json.dumps({"doc_id": page["doc_id"], "model": model, "status": status,
-                                "seconds": round(time.time() - t, 1)}))
+                                "seconds": round(time.time() - t, 1),
+                                **({"stderr": error} if status else {})}))
+    if status:
+        raise RuntimeError(f"{page['doc_id']} {model}: {status} {error[-100:]}")
     return 1
 
 
@@ -170,6 +195,8 @@ def main():
                     help="seconds for one reading; a longer one than before tries the timed-out pages again")
     ap.add_argument("--limit", type=int, help="the first N jobs only")
     a = ap.parse_args()
+    if a.what in ("ocr", "image") and not a.tessdata:
+        ap.error("--tessdata is needed")
     with open(a.pages, encoding="utf-8") as f:
         pages = [json.loads(line) for line in f]
     if a.what == "verify":
@@ -178,6 +205,9 @@ def main():
         raise SystemExit(1 if bad else 0)
     if a.what == "sheets":
         return sheets(pages, a)
+    models = [m for p in pages for m in READERS[p["sample"]]] if a.what == "ocr" else ["osd"]
+    if lacking := missing_models(a.tessdata, models):
+        raise SystemExit(f"--tessdata has no {', '.join(lacking)}")
     # Hash order, so a partial run is spread over samples and decades; a page's readers stay together.
     pages.sort(key=lambda p: p["selection_key"])
     fn, jobs = ((run_ocr, [(p, m, a) for p in pages for m in READERS[p["sample"]]]) if a.what == "ocr"
