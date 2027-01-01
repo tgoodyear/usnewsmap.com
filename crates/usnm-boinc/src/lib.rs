@@ -64,6 +64,7 @@ pub mod retry;
 pub mod scan_share;
 pub mod scans;
 mod selection;
+pub mod settle;
 pub mod start_failures;
 pub mod submit;
 pub mod surya;

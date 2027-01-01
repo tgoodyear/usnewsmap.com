@@ -7,7 +7,7 @@
 use clap::{Parser, Subcommand};
 use usnm_boinc::{
     assess, claim, cli::job, cli::migrate, cloud, controller_retry, gate, gold, handoff,
-    host_trust, ndlocr, quality, qwen, readings, recall, start_failures, surya, trial,
+    host_trust, ndlocr, quality, qwen, readings, recall, settle, start_failures, surya, trial,
 };
 
 #[derive(Parser)]
@@ -64,6 +64,11 @@ enum Commands {
     PsuStage(job::PsuStageArgs),
     /// Reconcile an uncertain submission after checking the server for its workunit name.
     Reconcile(job::ReconcileArgs),
+    /// Mark the uncertain submissions an inventory names as submitted when BOINC's database has
+    /// their workunit. One whose workunit is missing is left until a person names it with
+    /// --absent. Prints one JSON line for each; changes the journals only with --apply
+    /// (docs/boinc/server/batch-scheduler.md).
+    SettleSubmitting(settle::SettleArgs),
     /// Read stock batch_collect_assimilator's spool and publish native ALTO/Parquet: one job
     /// (--root, --spool, --job), or a group of jobs in one process (--jobs).
     Collect(job::CollectArgs),
@@ -181,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::PsuStage(args) => job::psu_stage(args),
         Commands::LineCrops(args) => job::line_crops(args).await,
         Commands::Reconcile(args) => job::reconcile(args),
+        Commands::SettleSubmitting(args) => settle::settle(args).await,
         Commands::Collect(args) => job::collect(args).await,
         Commands::RejectOutput(args) => job::reject_output(args),
         Commands::GoldStage(args) => gold::cli::gold_stage(args).await,

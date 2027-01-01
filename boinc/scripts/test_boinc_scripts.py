@@ -3526,7 +3526,13 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, f"exact-only {'1' * 64}\n")
         self.assertFalse(os.path.exists(self.log + ".sql"))
-        # Nor does one the server's checks refused.
+        # #1698: a submit that fails leaves the row as create_work made it, if it did; settling
+        # the submit looks for that.
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        self.assertEqual(run(RETRY_TARGET_HOST="9").returncode, 1)
+        self.assertFalse(os.path.exists(self.log + ".sql"))
+        # A job the server's checks refused has no row either.
         with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
             f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\nprintf "refused %s\\n" "$JOB_ID"\n')
         r = run(RETRY_TARGET_HOST="9")
@@ -3557,7 +3563,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             os.makedirs(d)
         with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
             f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n'
-                    '[ "$1" != start-failures ] || exit "${LIMIT_EXIT:-0}"\n')
+                    '[ "$1" != start-failures ] || exit "${LIMIT_EXIT:-0}"\n'
+                    'if [ "$1" = settle-submitting ]; then\n'
+                    '  [ -s "$5" ] || exit 9\n  echo "settled line"\n  exit "${SETTLE_EXIT:-0}"\nfi\n')
         os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
         with open(os.path.join(templates, "batch-inventory.py"), "w") as f:
             f.write("import json, sys\nargs = sys.argv[1:]\n"
@@ -3572,7 +3580,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                   "if true; then :\n" + block + "fi\n")
         env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
                "TEMPLATES": templates, "HANDOFF_DIR": handoff, "HANDOFF_URL": "/handoff-state",
-               "BATCH_NONCE": "c" * 32, "SHARE_DIR": "/share"}
+               "BATCH_NONCE": "c" * 32, "SHARE_DIR": "/share",
+               # Its own cases are at the end.
+               "USNM_SETTLE_SUBMITTING": "0"}
 
         def run(**extra):
             open(self.log, "w").close()
@@ -3653,6 +3663,32 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                     self.assertEqual(f.read().splitlines(), lines)
                 self.assertIn(said, r.stderr)
                 self.assertEqual(bool(said), "log: " in r.stderr)
+        # #1698: the uncertain submits are settled once the inventory that names them is written,
+        # and before it is put. On unless bridge.env says otherwise; a failure is only logged.
+        del env["USNM_SETTLE_SUBMITTING"]
+        uncertain = (f"settle-submitting --root {handoff} --inventory {handoff}/scheduler/inventory.json"
+                     " --mysql-defaults-file /dev/null --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem"
+                     " --database usnmocr")
+        before = [trusted, settle, limit]
+        for extra, lines in (({}, [*before, uncertain + " --apply", put]),
+                             ({"USNM_SETTLE_SUBMITTING": "1"}, [*before, uncertain + " --apply", put]),
+                             ({"USNM_SETTLE_SUBMITTING": "preview"}, [*before, uncertain, put]),
+                             ({"SETTLE_EXIT": "1"}, [*before, uncertain + " --apply", put])):
+            with self.subTest(extra=extra):
+                r = run(**extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), lines)
+                self.assertIn("settled line", r.stderr)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual("could not settle the uncertain submits" in r.stderr, "SETTLE_EXIT" in extra)
+        for value in ("", "off", "true", "2"):
+            with self.subTest(settle=value):
+                r = run(USNM_SETTLE_SUBMITTING=value)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), [*before, put])
+                self.assertIn("USNM_SETTLE_SUBMITTING must be 1, preview or 0", r.stderr)
         for bad in ("Native-9", "../x", "a/b", "-x"):
             with self.subTest(scope=bad):
                 r = run(BATCH_SCOPE=bad)
@@ -3660,6 +3696,50 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertIn("BATCH_SCOPE is a plan name", r.stderr)
                 with open(self.log) as f:
                     self.assertEqual(f.read(), "")
+
+    def test_bridge_settle_absent_takes_one_named_workunit(self):
+        # #1698: a person names the workunit, and the step takes an inventory of its own first.
+        text = open(BRIDGE_JOB_SCRIPT).read()
+        condition = text.split('if [ "$step" = work-volume ]', 1)[1].split("; then", 1)[0]
+        self.assertIn('[ "$step" = settle-absent ]', condition)
+        block = text.split('  elif [ "$step" = settle-absent ]; then\n', 1)[1].split("  elif ", 1)[0]
+        bindir = os.path.join(self.tmp, "absent-bin")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/sh\n[ -s "$5" ] || exit 9\nprintf "%s\\n" "$*" | sed "s|$5|INVENTORY|" >> "$STUB_LOG"\n'
+                    'exit "${SETTLE_EXIT:-0}"\n')
+        os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
+        with open(os.path.join(bindir, "batch-inventory.py"), "w") as f:
+            f.write("import re, sys\nargs = sys.argv[1:]\n"
+                    "assert re.fullmatch('[0-9a-f]{32}', args[args.index('--nonce') + 1])\n"
+                    "open(args[args.index('--out') + 1], 'w').write('{}')\n")
+        script = 'fail() { echo "error: $*" >&2; exit 1; }\nmycnf=/c\nDB_NAME=d\nPROJ=/p\nHANDOFF_DIR=/h\n' + block
+
+        def run(**extra):
+            open(self.log, "w").close()
+            env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
+                   "TEMPLATES": bindir, **extra}
+            r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, capture_output=True, text=True)
+            with open(self.log) as f:
+                return r, f.read().splitlines()
+
+        base = ("settle-submitting --root /h --inventory INVENTORY --mysql-defaults-file /c "
+                "--mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database d --absent ")
+        for name in ("usnm_" + "a" * 64, "usnm_ocrb_" + "b" * 64):
+            for extra, more in (({}, ""), ({"ABSENT_APPLY": "0"}, ""), ({"ABSENT_APPLY": "1"}, " --apply")):
+                with self.subTest(name=name, extra=extra):
+                    r, calls = run(ABSENT_WORKUNIT=name, **extra)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(calls, [base + name + more])
+        # A refusal ends the step with an error.
+        self.assertEqual(run(ABSENT_WORKUNIT="usnm_" + "a" * 64, SETTLE_EXIT="1")[0].returncode, 1)
+        for extra in ({}, {"ABSENT_WORKUNIT": "a" * 64}, {"ABSENT_WORKUNIT": "usnm_" + "a" * 64 + ",usnm_" + "b" * 64},
+                      {"ABSENT_WORKUNIT": "usnm_" + "a" * 64, "ABSENT_APPLY": "yes"}):
+            with self.subTest(extra=extra):
+                r, calls = run(**extra)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("ABSENT_", r.stderr)
+                self.assertEqual(calls, [])
 
     def test_bridge_wu_terminal_reads_the_database_and_writes_one_proof(self):
         # #1938: the step names its workunits and nonce, reads only, and puts one file.

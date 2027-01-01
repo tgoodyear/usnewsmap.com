@@ -231,6 +231,15 @@
 #                               gets one task of that version a day (#2891): usnm-boinc
 #                               start-failures (USNM_START_FAILURE_LIMIT=1 in bridge.env applies
 #                               it, unset or preview only prints, 0 skips it)
+#                               After the inventory, usnm-boinc settle-submitting marks the jobs
+#                               a stopped submit left uncertain as submitted, if the database has
+#                               their workunit (#1698; USNM_SETTLE_SUBMITTING=0 in bridge.env skips it,
+#                               preview only prints)
+#   BRIDGE_STEP=settle-absent   ABSENT_WORKUNIT=usnm_<job id>|usnm_ocrb_<bundle id>: an uncertain
+#                               submit whose workunit a person has checked was never made
+#                               (batch-scheduler.md lists the checks). Prints what it would do;
+#                               ABSENT_APPLY=1 puts its jobs back to reserved. An operator on the
+#                               host runs it, never the controller
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -864,7 +873,7 @@ if [ "$step" != assess-submit ] && [ "$step" != trial-submit ] && [ "$step" != g
   [ "$step" != wu-terminal ] && [ "$step" != host-eligibility ] && [ "$step" != app-version-outcomes ] &&
   [ "$step" != gold-onboard ] && [ "$step" != gold-promote ] && [ "$step" != gold-collect ] &&
   [ "$step" != native-spot ] && [ "$step" != container-spot ] &&
-  [ "$step" != gate ] && [ "$step" != recall ]; then
+  [ "$step" != gate ] && [ "$step" != recall ] && [ "$step" != settle-absent ]; then
   : "${JOB_ID:?set JOB_ID}" "${HANDOFF_DIR:?}"
   [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]+$ ]] || fail "JOB_ID has characters outside [A-Za-z0-9_-]"
 fi
@@ -1001,7 +1010,8 @@ if [ "$step" = gate ]; then
   esac
 fi
 if [ "$step" = work-volume ] || [ "$step" = batch-inventory ] || [ "$step" = wu-terminal ] ||
-  [ "$step" = host-eligibility ] || [ "$step" = app-version-outcomes ] || [ "$step" = recall ]; then
+  [ "$step" = host-eligibility ] || [ "$step" = app-version-outcomes ] || [ "$step" = recall ] ||
+  [ "$step" = settle-absent ]; then
   write_mycnf
   if [ "$step" = wu-terminal ]; then
     validate_handoff_location
@@ -1101,7 +1111,43 @@ PY
       --root "$HANDOFF_DIR" --results "$PROJ/results" --nonce "$BATCH_NONCE" \
       --out "$out/inventory.json" ${trusted_args[@]+"${trusted_args[@]}"}
     rm -f "$trusted"
+    # A submit that stopped part way leaves its jobs `submitting`, and no plan takes new work
+    # until that is settled (#1698). The inventory just written names them. Those whose workunit
+    # the database has become submitted, which the next inventory then has; the others are left
+    # for a person (settle-absent). USNM_SETTLE_SUBMITTING in bridge.env: unset or 1 applies,
+    # preview only prints what it would do, 0 skips the step. Any other value is logged and skips
+    # the step. A failure here never stops the inventory.
+    settle=${USNM_SETTLE_SUBMITTING-1}
+    case "$settle" in
+      1) settle_args=(--apply) ;;
+      preview) settle_args=() ;;
+      0) settle=skip ;;
+      *) log "USNM_SETTLE_SUBMITTING must be 1, preview or 0; the step is skipped"
+         settle=skip ;;
+    esac
+    if [ "$settle" != skip ]; then
+      timeout 120 usnm-boinc settle-submitting --root "$HANDOFF_DIR" --inventory "$out/inventory.json" \
+        --mysql-defaults-file "$mycnf" --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem \
+        --database "$DB_NAME" ${settle_args[@]+"${settle_args[@]}"} >&2 ||
+        log "could not settle the uncertain submits; the inventory carries on"
+    fi
     usnm-boinc handoff put --from "$out" --to-url "$HANDOFF_URL" --prefix "$(report_prefix)"
+  elif [ "$step" = settle-absent ]; then
+    [[ "${ABSENT_WORKUNIT:-}" =~ ^usnm_(ocrb_)?[0-9a-f]{64}$ ]] ||
+      fail "ABSENT_WORKUNIT is usnm_<job id> or usnm_ocrb_<bundle id>"
+    absent_args=()
+    case "${ABSENT_APPLY:-0}" in
+      0) ;; 1) absent_args+=(--apply) ;; *) fail "ABSENT_APPLY is 0 or 1" ;;
+    esac
+    # An inventory of its own, so output that came in since the last one counts.
+    absent_dir=$(mktemp -d)
+    python3 "$TEMPLATES/batch-inventory.py" --mysql-defaults-file "$mycnf" --database "$DB_NAME" \
+      --root "${HANDOFF_DIR:?}" --results "$PROJ/results" \
+      --nonce "$(python3 -c 'import secrets; print(secrets.token_hex(16))')" --out "$absent_dir/inventory.json"
+    usnm-boinc settle-submitting --root "$HANDOFF_DIR" --inventory "$absent_dir/inventory.json" \
+      --mysql-defaults-file "$mycnf" --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem \
+      --database "$DB_NAME" --absent "$ABSENT_WORKUNIT" ${absent_args[@]+"${absent_args[@]}"}
+    rm -rf "$absent_dir"
   elif [ "$step" = host-eligibility ]; then
     # Read-only (app-release.md, "Held versions"): which recently seen hosts could be sent each of
     # ELIGIBILITY_APP's versions (default usnm_qwen), over ELIGIBILITY_DAYS (default 7).
@@ -1541,5 +1587,5 @@ case "$step" in
   reconcile)
     case "${BRIDGE_FOUND:-}" in present|absent) ;; *) fail "BRIDGE_FOUND must be present or absent" ;; esac
     exec usnm-boinc reconcile --root "$HANDOFF_DIR" --job "$JOB_ID" --found "$BRIDGE_FOUND" ;;
-  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, trial-submit, trial-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-models, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate or recall" ;;
+  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, trial-submit, trial-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-models, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate, recall or settle-absent" ;;
 esac

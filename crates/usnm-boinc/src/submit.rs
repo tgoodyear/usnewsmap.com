@@ -838,7 +838,17 @@ pub fn reconcile(root: &Path, id: &str, present: bool) -> anyhow::Result<()> {
             "only uncertain submissions or server-recovered terminal jobs can be reconciled"
         );
     }
-    for record in &mut members {
+    record_outcome(root, &mut members, present)
+}
+
+/// Writes what became of one workunit's uncertain submission to its jobs' journals. The caller
+/// holds the root's lock and knows whether the workunit exists.
+pub(crate) fn record_outcome(
+    root: &Path,
+    members: &mut [crate::Record],
+    present: bool,
+) -> anyhow::Result<()> {
+    for record in members {
         record.stage = if present {
             Stage::Submitted
         } else {
@@ -855,7 +865,7 @@ pub fn reconcile(root: &Path, id: &str, present: bool) -> anyhow::Result<()> {
 
 /// Native OCR units (#1780): always for one host, and only one trust admits.
 #[cfg(all(test, unix))]
-mod native_tests {
+pub(crate) mod native_tests {
     use super::*;
     use crate::bundle::submit::tests::Server;
     use crate::bundle::work::tests::job;
@@ -1158,6 +1168,34 @@ mod native_tests {
         // 1 and the bridge step sets the workunit row to 0 afterwards.
         assert!(calls[0].contains("--max_error_results 1 "), "{}", calls[0]);
         assert_eq!(stage(&s, &ids[0]), Stage::Submitted);
+    }
+
+    /// A native unit's submit that stops in `create_work`: the page, which is left `submitting`,
+    /// and the `--max_error_results` the unit was made with.
+    pub(crate) async fn stopped() -> (Server, String, String) {
+        let (s, ids) = Server::new(&[1]);
+        let trust = trust(&s.root, &[13]);
+        std::fs::write(s.project.join("config.xml"), ASSIGNMENT).unwrap();
+        publish(&s, "1.0", &job(1).engine.image);
+        s.tool(true);
+        submit_native(
+            &s.root,
+            &s.project,
+            &ids[0],
+            None,
+            Some(13),
+            &trust,
+            &builds(),
+            &[100],
+        )
+        .await
+        .unwrap_err();
+        let calls = s.calls();
+        assert_eq!(calls.len(), 1);
+        let mut args = calls[0].split(' ');
+        args.find(|arg| *arg == "--max_error_results").unwrap();
+        let created_with = args.next().unwrap().to_owned();
+        (s, ids[0].clone(), created_with)
     }
 
     #[tokio::test]

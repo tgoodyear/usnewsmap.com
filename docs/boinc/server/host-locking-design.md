@@ -126,7 +126,7 @@ In one critical section of well under a second, a plan reads the latest inventor
 
 1. Its owner's lease is fenced (the existing generation check), so a late write is refused.
 2. The owner's running steps are drained. An ssh step whose fence has expired still finishes its `create_work`, so this waits for the step's own timeout.
-3. The owner's `Submitting` records are reconciled.
+3. The owner's `Submitting` records are reconciled. The inventory step does this an hour after their last write for those whose workunit exists, and leaves the others to a person ([A submit that stopped part way](batch-scheduler.md#a-submit-that-stopped-part-way-1698)).
 
 Until all three are done, the reservation stays charged in full.
 
