@@ -37,8 +37,10 @@
 # --journaled-scan (#1698) is for a --keep-page page that has a job already. The job's id comes from its
 # scan, so an export of other bytes would make a second job for the page. <digest> is the sha256 of the
 # scan's url, iiif_base, sha256, size and md5 (empty if it has none) as the job has them, one a line
-# with a newline after each. When the file or its sidecar says anything else, the page is not pushed, its
-# staged copy stays as it is, and it is named as `changed <page>`, with exit 3 as for a missing page.
+# with a newline after each. Of the page's files (keep/, then buffer/, each .jp2, then .jpg) the first
+# that is that scan, with a sidecar that says so, is pushed. When none is, the page is not pushed, its
+# staged copy stays as it is, and it is named as `changed <page>`, with exit 3 as for a missing page. What
+# is staged or sent is a copy that was checked itself (stage_scans.py).
 #
 # --to-onprem (#1116) sends the --keep-page scans to the BOINC host instead of the container: a
 # tar of copies, named keep/<that path>.<ext> with their sidecars, piped to the controller's step
@@ -127,6 +129,7 @@ for j in ${JOURNALED[@]+"${JOURNALED[@]}"}; do
     die "--journaled-scan ${BASH_REMATCH[1]} is not a --keep-page page"
   digests[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
 done
+stager="$(dirname "${BASH_SOURCE[0]}")/stage_scans.py" candidates=()
 # A page the fetcher filed under keep/ (or, failing that, buffer/) is pushed under its keep/ name.
 for p in ${KEEP_PAGES[@]+"${KEEP_PAGES[@]}"}; do
   [[ $p =~ ^[a-z]{2,10}_[A-Za-z0-9_]+/[A-Za-z0-9_-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]+/[0-9]+$ ]] ||
@@ -135,7 +138,10 @@ for p in ${KEEP_PAGES[@]+"${KEEP_PAGES[@]}"}; do
   for set in keep buffer; do
     for ext in jp2 jpg; do
       f="$SCANS_ROOT/$set/$p.$ext"
-      if [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$f.json" ]; then found=$f name=keep/$p.$ext; break 2; fi
+      [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$f.json" ] || continue
+      [ -n "$found" ] || found=$f name=keep/$p.$ext
+      [ -n "${digests[$p]-}" ] || break 2
+      candidates+=("$p"$'\t'"${digests[$p]}"$'\t'"$f")
     done
   done
   if [ -n "$found" ]; then found_pages+=("$p" "$found" "$name"); else missing+=("$p"); fi
@@ -155,33 +161,31 @@ for p in ${missing[@]+"${missing[@]}"}; do
 done
 [ ${#missing[@]} -le "$MAX_MISSING" ] ||
   die "${#missing[@]} of ${#KEEP_PAGES[@]} scans are missing, more than $MAX_MISSING: is the whole scan store there?"
-# Before anything is staged or sent: a page whose job was made from another scan is left out.
-if [ ${#digests[@]} -gt 0 ]; then
-  args=() kept=()
+# Before anything is staged or sent: a page whose job was made from a scan that is not here is left out.
+if [ ${#candidates[@]} -gt 0 ]; then
+  out=$(printf '%s\n' "${candidates[@]}" | python3 "$stager" --match) || die "can't compare the scans with their jobs"
+  declare -A matched=()
+  while IFS=$'\t' read -r p f; do [ -z "$p" ] || matched[$p]=$f; done <<< "$out"
+  if [ ${#matched[@]} -gt 0 ] && [ -z "$ONPREM_STAGE" ] && ! $WHAT_IF; then
+    # The cache can get another scan before this one is sent, so what is sent is a checked copy.
+    checked=$(mktemp -d)
+    trap 'rm -rf "$checked" ${tree:+"$tree"}' EXIT
+    out=$(for p in "${!matched[@]}"; do
+      printf '%s\tkeep/%s\tjournaled=%s\n' "${matched[$p]}" "$p.${matched[$p]##*.}" "${digests[$p]}"
+    done | python3 "$stager" --stage "$checked" --no-prune) || die "can't copy the scans that have jobs"
+    for p in "${!matched[@]}"; do matched[$p]="$checked/keep/$p.${matched[$p]##*.}"; done
+    while read -r _ name; do [ -z "$name" ] || { p=${name#keep/} && unset "matched[${p%.*}]"; }; done <<< "$out"
+  fi
+  kept=()
   for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
     p=${found_pages[i]}
-    if [ -n "${digests[$p]-}" ]; then args+=("$p" "${found_pages[i + 1]}" "${digests[$p]}"); fi
-  done
-  out=$(python3 -I -c '
-import hashlib, json, sys
-args = sys.argv[1:]
-for page, path, journaled in zip(args[::3], args[1::3], args[2::3]):
-    with open(path, "rb") as f:
-        data = f.read()
-    with open(path + ".json", "rb") as f:
-        side = f.read()
-    try:
-        side = json.loads(side)
-        fields = [side["loc_url"], side["iiif_base"], side["sha256"], side["bytes"], side.get("md5") or ""]
-        same = (hashlib.sha256("".join(f"{field}\n" for field in fields).encode()).hexdigest() == journaled
-                and (hashlib.sha256(data).hexdigest(), len(data)) == (side["sha256"], side["bytes"]))
-    except (ValueError, KeyError, TypeError, AttributeError):
-        same = False
-    print("same" if same else "changed", page)
-' ${args[@]+"${args[@]}"}) || die "can't compare the scans with their jobs"
-  for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
-    p=${found_pages[i]}
-    if [[ $'\n'$out$'\n' == *$'\n'"changed $p"$'\n'* ]]; then changed+=("$p"); else kept+=("${found_pages[@]:i:3}"); fi
+    if [ -z "${digests[$p]-}" ]; then
+      kept+=("${found_pages[@]:i:3}")
+    elif [ -n "${matched[$p]-}" ]; then
+      kept+=("$p" "${matched[$p]}" "keep/$p.${matched[$p]##*.}")
+    else
+      changed+=("$p")
+    fi
   done
   found_pages=(${kept[@]+"${kept[@]}"})
 fi
@@ -271,14 +275,26 @@ if $TO_ONPREM && [ -n "$ONPREM_STAGE" ]; then
     if $WHAT_IF; then
       echo "would stage $((${#staged[@]} / 2)) scans in $ONPREM_STAGE"
     else
-      {
-        for ((i = 0; i < ${#staged[@]}; i += 2)); do printf '%s\t%s\n' "${staged[i]}" "${staged[i + 1]}"; done
+      # stage_line <scan> <name> [<tab>in-place]
+      stage_line() {
+        local p=${2#keep/} digest=""
+        p=${p%.*}
+        [ -z "${digests[$p]-}" ] || digest=$'\t'journaled=${digests[$p]}
+        printf '%s\t%s%s%s\n' "$1" "$2" "${3-}" "$digest"
+      }
+      out=$({
+        for ((i = 0; i < ${#staged[@]}; i += 2)); do stage_line "${staged[i]}" "${staged[i + 1]}"; done
         for ((i = 0; i < ${#unstaged[@]}; i += 2)); do
-          printf '%s\t%s\tin-place\n' "${unstaged[i]}" "${unstaged[i + 1]}"
+          stage_line "${unstaged[i]}" "${unstaged[i + 1]}" $'\tin-place'
         done
-      } |
-        python3 "$(dirname "${BASH_SOURCE[0]}")/stage_scans.py" --stage "$ONPREM_STAGE" ||
-        die "the scans were not all staged in $ONPREM_STAGE"
+      } | python3 "$stager" --stage "$ONPREM_STAGE") || die "the scans were not all staged in $ONPREM_STAGE"
+      # `changed <name>` for one that was replaced in the cache after the check above.
+      kept=()
+      for name in "${pushed[@]}"; do
+        p=${name#keep/}
+        if [[ $'\n'$out$'\n' == *$'\n'"changed $name"$'\n'* ]]; then changed+=("${p%.*}"); else kept+=("$name"); fi
+      done
+      pushed=(${kept[@]+"${kept[@]}"})
     fi
   fi
   for name in ${pushed[@]+"${pushed[@]}"}; do echo "pushed $name"; done
@@ -292,7 +308,7 @@ if $TO_ONPREM; then
   if [ ${#staged[@]} -gt 0 ]; then
     # Links named as the host files them; tar -h archives the files they point to.
     tree=$(mktemp -d)
-    trap 'rm -rf "$tree"' EXIT
+    trap 'rm -rf "$tree" ${checked:+"$checked"}' EXIT
     for ((i = 0; i < ${#staged[@]}; i += 2)); do
       file=${staged[i]} name=${staged[i + 1]}
       mkdir -p "$tree/$(dirname "$name")"
