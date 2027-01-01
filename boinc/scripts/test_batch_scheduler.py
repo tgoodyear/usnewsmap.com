@@ -10083,6 +10083,7 @@ class QueueTransportTests(unittest.TestCase):
 
     def test_a_scan_store_that_is_not_there_stops_the_export(self):
         t, pages = self.queue_transport()
+        t.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))  # it gets a failure receipt
         refused = subprocess.CompletedProcess([], 1, "", "error: the scan store holds no scans: is it mounted?")
         with patch.object(batch.subprocess, "run", return_value=refused), patch.object(t, "step") as step:
             with self.assertRaises(RuntimeError):

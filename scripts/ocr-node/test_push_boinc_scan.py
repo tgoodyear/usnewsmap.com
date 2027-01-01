@@ -87,6 +87,9 @@ class PushKeepPage(unittest.TestCase):
         (self.root / "keep").mkdir(parents=True)
         (self.root / "buffer").mkdir()
         self.assert_stopped(self.run_push(page), "holds no scans")
+        # Nor does a folder without a scan in it count as one.
+        (self.root / f"keep/{page}").parent.mkdir(parents=True)
+        self.assert_stopped(self.run_push(page), "holds no scans")
         self.scan("nbu_gage/sn1/1890-05-03/1/8", "jp2")
         r = self.run_push(page)
         self.assertEqual((r.returncode, r.stdout), (3, f"missing {page}\n"), r.stderr)

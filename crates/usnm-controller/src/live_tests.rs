@@ -655,6 +655,13 @@ impl Bench {
         self.fake.world.borrow().submitted.clone()
     }
 
+    /// The plan's line of `usnm-controller report`.
+    async fn report(&self) -> Value {
+        let lines = report::lines(&self.db, 1).await.unwrap();
+        let line = lines.iter().find(|l| l.contains(self.plan())).unwrap();
+        serde_json::from_str(line).unwrap()
+    }
+
     /// Every page went out once, and nothing is left open.
     async fn all_done(&self, pages: impl Iterator<Item = usize>, note: &str) {
         let expected: BTreeMap<String, usize> = pages.map(|n| (id(n), 1)).collect();
@@ -724,9 +731,7 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
     assert_eq!(later.len(), 2);
     assert!(later.iter().all(|e| e["seq"].as_i64().unwrap() > last));
 
-    let lines = report::lines(&bench.db, 1).await.unwrap();
-    let line = lines.iter().find(|l| l.contains(bench.plan())).unwrap();
-    let line: Value = serde_json::from_str(line).unwrap();
+    let line = bench.report().await;
     assert_eq!(line["refilled_pages"], 24);
     assert_eq!(line["scans_missing"], 1);
     for key in [
@@ -1038,11 +1043,15 @@ async fn pg_controller_a_failed_export_loses_nothing() {
         return;
     };
     bench.fake.world.borrow_mut().fail_export = Some(1);
+    bench.fake.world.borrow_mut().no_scan = [3].into();
     bench.step("w1").await;
     bench.expire().await;
     bench.job().await;
     bench.step("w1").await;
-    bench.all_done(1..=PAGES, "").await;
+    bench.all_done((1..=PAGES).filter(|n| *n != 3), "").await;
+    // The first worker gave the page back and then failed. The report has it from the hold (#1698).
+    assert_eq!(bench.result().await["refill"]["scans_missing"], 0);
+    assert_eq!(bench.report().await["scans_missing"], 1);
 }
 
 /// The tick's state with these pages claimed.

@@ -112,11 +112,6 @@ if $TO_ONPREM; then
   [ ${#SCANS[@]} -eq 0 ] || die "--to-onprem takes --keep-page pages only"
   [[ $ONPREM_ENV =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "--onprem-env is an environment name"
 fi
-# An unmounted store leaves an empty directory or none, and every page would look missing.
-if [ ${#KEEP_PAGES[@]} -gt 0 ] &&
-  [ -z "$(find -L "$SCANS_ROOT/keep" "$SCANS_ROOT/buffer" -mindepth 1 -maxdepth 1 -print -quit 2> /dev/null)" ]; then
-  die "the scan store $SCANS_ROOT holds no scans: is it mounted?"
-fi
 # A page the fetcher filed under keep/ (or, failing that, buffer/) is pushed under its keep/ name.
 for p in ${KEEP_PAGES[@]+"${KEEP_PAGES[@]}"}; do
   [[ $p =~ ^[a-z]{2,10}_[A-Za-z0-9_]+/[A-Za-z0-9_-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]+/[0-9]+$ ]] ||
@@ -130,6 +125,13 @@ for p in ${KEEP_PAGES[@]+"${KEEP_PAGES[@]}"}; do
   done
   if [ -n "$found" ]; then found_pages+=("$p" "$found" "$name"); else missing+=("$p"); fi
 done
+# An unmounted store leaves no directory, or empty ones, and every page would look missing. This reads
+# no further than the first scan.
+if [ ${#missing[@]} -gt 0 ] && [ ${#found_pages[@]} -eq 0 ] &&
+  [ -z "$(find -L "$SCANS_ROOT/keep" "$SCANS_ROOT/buffer" -type f \( -name '*.jp2' -o -name '*.jpg' \) \
+    -print -quit 2> /dev/null)" ]; then
+  die "the scan store $SCANS_ROOT holds no scans: is it mounted?"
+fi
 for p in ${missing[@]+"${missing[@]}"}; do
   for set in keep buffer; do
     f="$SCANS_ROOT/$set/${p%%/*}"

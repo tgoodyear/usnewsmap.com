@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS usnm_controller.refill_holds (
   host_lock_secs float8,
   reading_secs   float8
 );
+-- Pages it set aside because the scan store did not have their scans (#1698).
+ALTER TABLE usnm_controller.refill_holds
+  ADD COLUMN IF NOT EXISTS scans_missing integer NOT NULL DEFAULT 0 CHECK (scans_missing >= 0);
 CREATE INDEX IF NOT EXISTS refill_holds_started ON usnm_controller.refill_holds (started_at);
 
 -- Pages exported and submitted together. submit_started_at and jobs are written before the first

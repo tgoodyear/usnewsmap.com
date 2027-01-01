@@ -12,7 +12,9 @@ use crate::db::Db;
 /// `submit_secs` is the time from the start of a low period to the first submit for it, over the
 /// periods that began in that time. `pages_per_hour` is over the time spent in holds, their waits
 /// included, and `lock_wait_secs` is a hold's waits for its three locks together. `open_slices`
-/// have a submit whose end is not recorded.
+/// have a submit whose end is not recorded. `scans_missing` counts the pages set aside because the
+/// scan store did not have their scans (#1698), once for each run of a job that looked for them. It is
+/// read through `to_jsonb` because refill.sql may not have been run again since the column was added.
 const REFILLS: &str = "
     WITH h AS (
       SELECT *, extract(epoch FROM ended_at - started_at)::float8 AS secs,
@@ -34,6 +36,7 @@ const REFILLS: &str = "
       WHERE p.started_at > now() - make_interval(days => $1) GROUP BY p.id
     )
     SELECT h.plan, json_build_object('holds', count(*),
+      'scans_missing', sum((to_jsonb(h) ->> 'scans_missing')::bigint),
       'refilled_pages', coalesce((SELECT pages FROM s WHERE s.plan = h.plan), 0),
       'open_slices', coalesce((SELECT open FROM s WHERE s.plan = h.plan), 0),
       'pages_per_hour', (SELECT timed FROM s WHERE s.plan = h.plan) * 3600
@@ -66,15 +69,6 @@ const REFUSALS: &str = "
       'kept_refused_jobs', coalesce(kept, 0), 'last_refusal', reason,
       'refusals_paused', coalesce(paused, false))
     FROM counts FULL JOIN last USING (plan) WHERE counts.plan IS NOT NULL OR paused";
-
-/// Pages that refill jobs set aside because the scan store did not have their scans (#1698). A page
-/// counts once for each job that looked for it.
-const SCANS_MISSING: &str = "
-    SELECT plan, json_build_object('scans_missing',
-      sum((result #>> '{refill,scans_missing}')::bigint))
-    FROM usnm_controller.jobs WHERE kind = 'refill' AND state = 'done'
-      AND updated_at > now() - make_interval(days => $1)
-    GROUP BY plan HAVING sum((result #>> '{refill,scans_missing}')::bigint) > 0";
 
 /// One JSON object per plan with a low period or a hold in the last `days`.
 ///
@@ -124,7 +118,6 @@ pub async fn lines(db: &Db, days: u16) -> anyhow::Result<Vec<String>> {
             .iter()
             .chain(&t.query(REFILLS, &[&i32::from(days)]).await?)
             .chain(&refusals)
-            .chain(&t.query(SCANS_MISSING, &[&i32::from(days)]).await?)
         {
             let Value::Object(found) = row.get(1) else {
                 continue;

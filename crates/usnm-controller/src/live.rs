@@ -1346,6 +1346,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         let root = work.settings.controller.scans_root.trim_end_matches('/');
         let mut entries = Vec::new();
         let mut lost = None;
+        let mut missing = 0;
         for (page, counted, claim) in asked {
             let mut entry = Entry {
                 page: page.clone(),
@@ -1375,7 +1376,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 // The page has a journal, so its claim must not be given up. Without its scan it
                 // waits for a later hold, which looks again, and the others go on (#1698).
                 Scan::Missing if counted => {
-                    self.scan_missing(&page, "its journal and its claim are kept");
+                    missing += self.scan_missing(&page, "its journal and its claim are kept");
                     continue;
                 }
                 _ if counted => {
@@ -1383,7 +1384,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                     continue;
                 }
                 Scan::Missing => {
-                    self.scan_missing(&page, "its claim is given back");
+                    missing += self.scan_missing(&page, "its claim is given back");
                     entry.release = true;
                     made.gone += 1;
                 }
@@ -1393,6 +1394,9 @@ impl<'a, R: Runner> Worker<'a, R> {
                 }
             }
             entries.push(entry);
+        }
+        if missing > 0 {
+            store::scans_missing(self.db, work.hold, missing).await?;
         }
         self.record(work, entries, false).await?;
         // Before the export: a tick that finds the new journals finds their claims too.
@@ -1407,11 +1411,14 @@ impl<'a, R: Runner> Worker<'a, R> {
     }
 
     /// Nothing is fetched again for it: the page goes out once the scan store has the scan.
-    fn scan_missing(&self, page: &str, kept: &str) {
-        if self.missing.borrow_mut().insert(page.to_owned()) {
+    /// Returns how many pages to add to the count: none if this worker has it already.
+    fn scan_missing(&self, page: &str, kept: &str) -> i32 {
+        let new = self.missing.borrow_mut().insert(page.to_owned());
+        if new {
             let plan = self.plan.plan.as_str();
             tracing::warn!(plan, page, kept, "the scan store has no scan for the page");
         }
+        new.into()
     }
 
     async fn send(
