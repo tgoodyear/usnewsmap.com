@@ -274,7 +274,7 @@ bounded fresh-pair window (`--workunit ID --fresh-pair --admit-until UNIX`) stil
 opening one replaces general admission with that window's bounds.
 
 `nvidia_cuda_8b` (#2314) has a window of its own, so it opens and closes while the Vulkan classes
-stay as they are. A card both admit gets whichever version the scheduler expects to be faster, and
+stay as they are. A card that both the CUDA class and the Vulkan class admit gets whichever version the scheduler expects to be faster, and
 closing CUDA leaves that card on Vulkan. Open it in three steps, each previewed first:
 
 1. One workunit on project computers. Stage it with `create_work --no_new_results` and
