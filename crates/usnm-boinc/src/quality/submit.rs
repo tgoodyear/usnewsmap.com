@@ -66,6 +66,9 @@ const MAX_COPIED_JSON: usize = 64 * 1024;
 #[derive(Debug, Serialize, Deserialize)]
 struct Copied {
     v: u32,
+    /// The project the copies were made for. Another one has a download tree of its own, also when
+    /// one's folder lies inside the other's.
+    project: PathBuf,
     workunit: String,
     files: Vec<CopiedFile>,
 }
@@ -328,6 +331,7 @@ async fn copy_files(project: &Path, unit: &Path) -> anyhow::Result<Job> {
     }
     let record = Copied {
         v: COPIED_VERSION,
+        project: project.to_owned(),
         workunit: job.workunit(),
         files,
     };
@@ -346,6 +350,7 @@ fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
     job.validate().ok()?;
     let names = physical_names(&job);
     let unchanged = record.v == COPIED_VERSION
+        && record.project == project
         && record.workunit == job.workunit()
         && record.files.len() == names.len()
         && record
@@ -355,7 +360,6 @@ fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
             .all(|(f, (physical, file))| {
                 f.file == *file
                     && f.physical == *physical
-                    && f.path.starts_with(project)
                     && stamp(&unit.join(file)).is_ok_and(|s| s == f.source)
                     && crate::public_download(&f.path).is_ok()
                     && stamp(&f.path).is_ok_and(|s| s == f.copy)
@@ -646,6 +650,29 @@ mod tests {
         let s = run(&opts).await.unwrap();
         assert_eq!((s.copied, s.submitted, created(&opts)), (3, 4, 4));
         assert_eq!(std::fs::read(&replaced).unwrap(), good);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copies_made_for_a_project_inside_this_one_are_not_taken_for_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 1);
+        let parent = opts.project.clone();
+        let child = parent.join("child");
+        std::fs::create_dir(&child).unwrap();
+        for tool in ["dir_hier_path", "create_work"] {
+            crate::bundle::submit::tests::executable(
+                &child.join("bin").join(tool),
+                &std::fs::read_to_string(parent.join("bin").join(tool)).unwrap(),
+            );
+        }
+        opts.project = child;
+        assert_eq!(run(&opts).await.unwrap().copied, 1);
+        opts.project = parent;
+        opts.files = Files::Prechecked;
+        let s = run(&opts).await.unwrap();
+        assert_eq!((s.copied, s.submitted, created(&opts)), (1, 1, 1));
+        assert!(download(&opts, &dirs[0], crate::quality::PAGE_FILE).is_file());
     }
 
     #[cfg(unix)]
