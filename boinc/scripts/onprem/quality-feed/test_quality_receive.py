@@ -108,6 +108,36 @@ class ReceiveTest(unittest.TestCase):
         self.assertEqual(out.getvalue().strip(),
                          f"/project/quality/{CAMPAIGN}/incoming/c00002/sample.jsonl\teng,fra\t2")
 
+    def test_another_chunks_unsubmitted_bundle_defers_the_cleanup_until_it_is_submitted(self):
+        def bundle(named, page, submitted):
+            unit = self.camp / "units" / f"bundle-00000-{named}"
+            unit.mkdir()
+            (unit / "quality.json").write_text(json.dumps({"doc_id": page}))
+            if submitted:
+                (unit / "submitted").touch()
+            return unit
+
+        def after_submit():
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                qr.main(["--campaign", CAMPAIGN, "--chunk", "c00002", "--share", str(self.share), "--after-submit"])
+
+        (self.other_chunk / "sample.jsonl").write_text(json.dumps({"doc_id": OLD_DOC}) + "\n")
+        own = bundle(NEW_DOCS[0], NEW_DOCS[0], False)
+        other = bundle(OLD_DOC, NEW_DOCS[1], False)
+        # Its own bundle not submitted is an error, whatever the other waits for.
+        with self.assertRaises(SystemExit) as stopped:
+            after_submit()
+        self.assertIn("no submitted marker; nothing freed", str(stopped.exception.code))
+        (own / "submitted").touch()
+        with self.assertRaises(SystemExit) as stopped:
+            after_submit()
+        self.assertEqual(stopped.exception.code, 3)
+        self.assertTrue(self.inc.is_dir())
+        (other / "submitted").touch()
+        after_submit()
+        self.assertFalse(self.inc.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

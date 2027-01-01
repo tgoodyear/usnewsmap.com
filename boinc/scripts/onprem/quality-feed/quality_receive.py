@@ -19,6 +19,8 @@ bridge container (/project/...) and its languages, tab-separated, for the stage 
 and texts, the per-page units' page.jpg, loc.xml and texts.json (their quality.json stays, so
 staging never takes the page again), and incoming/<chunk>. The bundle units keep their files
 (qwen stage cuts crops from them) and submit has copied them into the download tree.
+Status 3: a bundle named after another chunk's page holds a page of this one and isn't submitted
+yet. Nothing is freed, and the same call works once that chunk has gone out.
 """
 import argparse
 import hashlib
@@ -31,6 +33,7 @@ import sys
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 CHUNK_RE = re.compile(r"^c[0-9]{5}$")
 DOC_RE = re.compile(r"^[a-z0-9]+_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+$")
+WAITS = 3
 OWNER = 1000  # boincadm, as the rest of the project tree
 
 
@@ -88,8 +91,13 @@ def after_submit(camp, inc):
                 print(f"{n}: quality.json can't be read ({e})", file=sys.stderr)
                 members = []
             if not os.path.exists(os.path.join(b, "submitted")):
-                if named_doc(n) in wanted or wanted.intersection(members):
+                if named_doc(n) in wanted:
                     fail(f"{n} has no submitted marker; nothing freed")
+                # Staging the chunk it is named after repairs it, and may need this chunk's scans.
+                if wanted.intersection(members):
+                    print(f"{n} has no submitted marker and is another chunk's; nothing freed yet",
+                          file=sys.stderr)
+                    sys.exit(WAITS)
                 continue
             covered.update(members)
         left = [d for d in docs if d not in covered

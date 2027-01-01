@@ -114,6 +114,9 @@ elif "/project/ops/qwen-feed/qwen_submit.py" in args:
 elif "python3" in args and "-" in args:
     sys.stdin.read()
     if "--after-submit" in args:
+        # c00001 waits until so many submissions were made.
+        if "c00001" in args and (root / "submits").stat().st_size < int(os.environ.get("SHIP_TEST_FREE_AFTER", "0")):
+            sys.exit(3)
         print("freed 0 bytes")
     else:
         campaign = args[args.index("--campaign") + 1]
@@ -669,6 +672,24 @@ esac
         self.assertEqual(self.chunks_of("submit"), [["c00001"], ["c00001"]])
         self.assertEqual([s for s in self.steps() if s[0] == "free"], [("free", "c00001")])
         self.assertEqual(self.left(), ["c00002"])
+
+    def test_a_chunk_that_cannot_be_freed_yet_never_holds_back_the_chunk_it_waits_for(self):
+        self.env["SHIP_TEST_FREE_AFTER"] = "2"
+        # It doesn't count towards --max-chunks, or a limit of one would never reach the other.
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "1"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.chunks_of("submit"), [["c00001"], ["c00002"]])
+        self.assertEqual([s for s in self.steps() if s[0] == "free"],
+                         [("free", "c00001"), ("free", "c00001"), ("free", "c00002")])
+        self.assertEqual(self.left(), [])
+        self.assertIn("shipped 2 chunk(s)", result.stderr)
+
+    def test_a_chunk_still_not_freed_at_the_end_keeps_ready_and_fails_the_run(self):
+        self.env["SHIP_TEST_FREE_AFTER"] = "9"
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.left(), ["c00001"])
+        self.assertIn("error: c00001: pages in another chunk's bundle", result.stderr)
 
     def submits(self):
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]

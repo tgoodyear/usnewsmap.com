@@ -378,6 +378,9 @@ trap 'receive_ahead_done; rm -f "$AHEAD_OUT" "$AHEAD_OUT.err"' EXIT
 
 # The chunks staged in this run and not submitted yet, and the most jobs they still have to make.
 STAGED=() STAGED_JOBS=0 STAGED_SAMPLES=()
+# Submitted chunks (campaign/chunk) whose copies can't be freed yet: a later chunk's damaged bundle
+# holds a page of theirs. They stay READY, and are tried again after each later submission.
+UNFREED=()
 # Checks the files of chunk $chunk's jobs and copies them into the download tree, with no lock held.
 # Nothing is submitted, so a run that stops here goes on from what was copied. $1: at most so many
 # jobs. Prints how many jobs the chunk and the chunks staged before it have left to submit together:
@@ -397,7 +400,7 @@ copy_files() {
 # Submits every staged chunk in one hold of the step lock, waiting up to $1 seconds for it, then
 # frees their copies and takes them out of the outbox. Status 75: the lock stayed held.
 submit_staged() {
-  local c freed rc=0
+  local c freed rc=0 waiting
   [ "${#STAGED[@]}" -gt 0 ] || return 0
   # The receive ahead ends before the step lock is taken, so it never lengthens a hold, and
   # before a chunk frees its copies, so a page both chunks hold keeps its scan.
@@ -423,9 +426,18 @@ submit_staged() {
     "${STAGED_SAMPLES[*]}" --max-units "$STAGED_JOBS" \
     --root "/project/quality/$target" --project /project/usnmocr || rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
-  for c in "${STAGED[@]}"; do
-    freed=$("${SSH[@]}" pct exec "$CT" -- python3 - --campaign "$target" --chunk "$c" --after-submit \
-      < "$HERE/quality_receive.py") || exit "$?"
+  waiting=(${UNFREED[@]+"${UNFREED[@]}"} "${STAGED[@]/#/$target/}") UNFREED=()
+  for c in "${waiting[@]}"; do
+    rc=0
+    freed=$("${SSH[@]}" pct exec "$CT" -- python3 - --campaign "${c%/*}" --chunk "${c##*/}" --after-submit \
+      < "$HERE/quality_receive.py") || rc=$?
+    if [ "$rc" -eq 3 ]; then
+      log "${c##*/}: submitted, but a later chunk's bundle holds a page of it; READY retained until that one is submitted"
+      UNFREED+=("$c")
+      continue
+    fi
+    [ "$rc" -eq 0 ] || exit "$rc"
+    c=${c##*/}
     rm -rf "${OUTBOX:?}/$CAMPAIGN/$c" || exit "$?"
     log "$c: submitted, $freed on the server, and removed from the outbox"
     shipped=$((shipped + 1))
@@ -607,6 +619,10 @@ while [ "$((shipped + ${#STAGED[@]}))" -lt "$MAX_CHUNKS" ]; do
 done
 submit_or_exit
 log "shipped $shipped chunk(s)"
+if [ "${#UNFREED[@]}" -gt 0 ]; then
+  log "error: ${UNFREED[*]##*/}: pages in another chunk's bundle that isn't submitted; the next run tries again"
+  exit 1
+fi
 # With bundles and no chunk this run, publish held pages whose hold has run out (#1435), so a
 # feed that stops sending chunks doesn't leave them waiting. Admission counts every held page.
 # Only inside a step window (it never waits for one), and only when a page is held or a staged

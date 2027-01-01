@@ -398,9 +398,11 @@ async fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
 /// page is left out even when it holds a page of a sample: it stops its own chunk, never one that
 /// was just staged. Submitted units
 /// aren't looked into: reading every job of a campaign takes minutes. `among` limits the search to
-/// these directories, each of which still has to hold a page of a sample. Also returns the
+/// these directories, each of which still has to hold a page of a sample. A unit whose files were
+/// copied and haven't changed since isn't read through again: the step lock may be held. Also returns the
 /// unsubmitted units whose jobs could be read and hold none, by directory name.
-fn units_of_samples(
+async fn units_of_samples(
+    project: &Path,
     dir: &Path,
     samples: &[PathBuf],
     among: Option<Vec<PathBuf>>,
@@ -447,7 +449,10 @@ fn units_of_samples(
             .min();
         match at {
             Some(&i) => {
-                if !order.contains_key(named) && !path.join("submitting").exists() {
+                if !order.contains_key(named)
+                    && !path.join("submitting").exists()
+                    && copied_unchanged(project, &path).await.is_none()
+                {
                     if let Err(e) = load_checked(&path) {
                         eprintln!(
                             "{}: {e:#}; left for the chunk of {named}, which it is named after",
@@ -556,7 +561,7 @@ pub async fn run_selected(
             Files::Prechecked => recorded_selection(&opts.root, &dir, &opts.samples),
             Files::Copy | Files::Only => None,
         };
-        let (found, others) = units_of_samples(&dir, &opts.samples, among)?;
+        let (found, others) = units_of_samples(&project, &dir, &opts.samples, among).await?;
         if opts.files == Files::Only {
             record_selection(&opts.root, &opts.samples, &found, others)?;
         }
@@ -1022,8 +1027,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_sample_finds_its_bundles_by_name_and_by_page() {
+    #[tokio::test]
+    async fn a_sample_finds_its_bundles_by_name_and_by_page() {
         let tmp = tempfile::tempdir().unwrap();
         let docs: Vec<String> = (1..=5)
             .map(|n| format!("sn1_1900-01-01_ed-1_seq-{n}"))
@@ -1048,17 +1053,29 @@ mod tests {
         bundle(3, b"{");
         let wanted = sample(tmp.path(), "sample.jsonl", &[&docs[0], &docs[1]]);
         assert_eq!(
-            units_of_samples(tmp.path(), &[wanted], None).unwrap().0,
+            units_of_samples(tmp.path(), tmp.path(), &[wanted], None)
+                .await
+                .unwrap()
+                .0,
             vec![named, holds]
         );
         let empty = sample(tmp.path(), "empty.jsonl", &[]);
-        assert!(units_of_samples(tmp.path(), &[empty], None).is_err());
-        assert!(units_of_samples(tmp.path(), &[tmp.path().join("none.jsonl")], None).is_err());
+        assert!(units_of_samples(tmp.path(), tmp.path(), &[empty], None)
+            .await
+            .is_err());
+        assert!(units_of_samples(
+            tmp.path(),
+            tmp.path(),
+            &[tmp.path().join("none.jsonl")],
+            None
+        )
+        .await
+        .is_err());
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_bundle_goes_with_the_earliest_sample_it_holds_a_page_of() {
+    #[tokio::test]
+    async fn a_bundle_goes_with_the_earliest_sample_it_holds_a_page_of() {
         let tmp = tempfile::tempdir().unwrap();
         let docs: Vec<String> = (1..=3)
             .map(|n| format!("sn1_1900-01-01_ed-1_seq-{n}"))
@@ -1079,9 +1096,37 @@ mod tests {
             sample(tmp.path(), "second.jsonl", &[&docs[0], &docs[1]]),
         ];
         assert_eq!(
-            units_of_samples(tmp.path(), &samples, None).unwrap().0,
+            units_of_samples(tmp.path(), tmp.path(), &samples, None)
+                .await
+                .unwrap()
+                .0,
             vec![both, later]
         );
+    }
+
+    /// Under the lock, a copied bundle named after another chunk's page isn't read through again:
+    /// its bytes change here behind an unchanged stamp, and only reading them would show that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unchanged_bundle_named_after_another_chunk_is_not_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 1);
+        let crossed = units(&opts.root).join("bundle-00000-sn9_1900-01-01_ed-1_seq-9");
+        std::fs::rename(&dirs[0], &crossed).unwrap();
+        opts.samples = vec![sample(tmp.path(), "a.jsonl", &[doc(&dirs[0])])];
+        assert_eq!(run(&opts).await.unwrap().copied, 1);
+        let page = crossed.join(crate::quality::PAGE_FILE);
+        let before = stamp(&page).unwrap();
+        let modified = std::fs::metadata(&page).unwrap().modified().unwrap();
+        std::fs::write(&page, vec![0; before.bytes as usize]).unwrap();
+        let file = std::fs::File::options().write(true).open(&page).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert!(stamp(&page).unwrap() == before);
+        assert!(load_checked(&crossed).is_err());
+        opts.files = Files::Prechecked;
+        let s = run(&opts).await.unwrap();
+        assert_eq!((s.copied, s.submitted, created(&opts)), (0, 1, 1));
     }
 
     /// A damaged bundle named after a page of chunk B that holds a page of chunk A: staging A
