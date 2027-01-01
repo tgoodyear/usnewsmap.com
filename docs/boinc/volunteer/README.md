@@ -66,7 +66,7 @@ To amortize BOINC scheduler/upload overhead and keep `llama-server` model weight
 
 The project ships two kinds of BOINC app versions:
 
-- **Native apps** (`usnm_quality` on CPU, and `usnm_qwen` on GPU or multi-thread CPU): signed platform executables that the stock BOINC client runs directly in the task slot with no container runtime required.
+- **Native apps** (`usnm_quality` on CPU, and `usnm_qwen` on GPU or multi-thread CPU): programs for your operating system that the stock BOINC client runs directly in the task slot with no container runtime required. They carry BOINC's signature, which your BOINC client checks. The Windows programs have no signature that Windows itself knows, so Windows can [refuse to start them](#a-program-that-does-not-start-on-windows).
 - **Container apps** (`usnm_ocr`, `usnm_assess`, `usnm_gold`, `usnm_surya`, and the `usnm_qwen` container fallback on Linux): signed `docker_wrapper` app versions that run a pinned OCI worker image inside rootless Podman (or Docker).
 
 Choose the section below for your operating system (`Linux`, `macOS`, or `Windows`).
@@ -702,6 +702,18 @@ Success: a task moves from downloading to running to uploaded, and the event log
 - **Upload fails.** An upload error is not a completed acceptance test even if the scheduler receives a completion report. Preserve a local result when diagnosing, stop requesting new tasks, and report the upload-server message to the project operator.
 - **Tasks fail after a while.** A page may need more than 1536 MiB, or the engine may have crashed. Either is a failed task, which the project sees ([boinc/allocation-and-recovery.md](../server/allocation-and-recovery.md#allocation-and-recovery)). If every task fails, detach and report it.
 - **Gold downloads fail.** Make sure your network allows the BOINC project's download server. The 14 October production reports predate the project mirror and only establish that publisher-sourced inputs passed the worker's hash checks; they do not establish mirror or sticky-cache acceptance. See the [live acceptance record](../server/gold-check.md#live-acceptance-record-and-remaining-checks).
+
+### A program that does not start on Windows
+
+A task that fails within a second may have one of these two messages. To see it, open the task from your account page's **Tasks** list. Windows writes the sentence in your computer's language, so look for the number.
+
+**`(0x11c7)`: "An Application Control policy has blocked this file."** Windows did not let our program run. Windows 11 has a feature called Smart App Control that only starts programs Microsoft knows or that have a signature Windows trusts. Our programs don't have such a signature. A rule set by a workplace or school can give the same message. Nothing is wrong with your computer, and you didn't do anything wrong.
+
+**`(0x2)`: "The system cannot find the file specified", or `file missing`.** The program was downloaded, but its file was gone when the task should have started. Antivirus software that moved the file away would explain this, though we have not confirmed it on any computer. Your antivirus program's history shows whether it did.
+
+In both cases, leave your security settings as they are. You don't need to do anything in BOINC either. The project sees these failures. When three in a row come in within a day, it can limit your computer to about one task a day for that program, to find out whether it starts now. The limit is set at the project's next check, so tasks that were already sent may still fail, and now and then a few more can arrive. Your computer can still get work for other programs, and a new version of the blocked one is tried afresh. If Windows blocks all our programs, your computer will have little or no work from us. You can leave the project attached, or remove it like any other project.
+
+A message that no usable GPU was found is something else. Our main program did start, but it found no GPU it could use, or the part that looks for one did not work. See the GPU requirements for your system above.
 
 ## Detach
 

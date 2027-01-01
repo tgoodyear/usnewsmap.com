@@ -1448,6 +1448,51 @@ mod tests {
                 assert!(report.contains(&line), "{report}");
             }
             assert!(!report.contains("lists no hardware"), "{report}");
+            let facts = failure_report(&result, report.as_bytes());
+            let facts: serde_json::Value =
+                serde_json::from_str(facts.strip_prefix("USNM_QWEN_FAILURE ").unwrap()).unwrap();
+            let program = script.is_none().then_some("not_started");
+            assert_eq!(facts["program"].as_str(), program, "{report}");
+        }
+    }
+
+    /// A CPU or CUDA task lists no devices, so it finds out when it starts the server to read with.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_cannot_start_fails_the_unit_and_the_report_says_so() {
+        for (script, program) in [
+            // No such interpreter: the system cannot find the file (os error 2).
+            ("#!/nonexistent/sh\n", Some("missing")),
+            ("#!/bin/sh\nexit 1\n", None),
+            ("#!/bin/sh\nkill -SEGV $$\n", None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let slot = tmp.path();
+            write_qwen_unit(slot);
+            std::fs::write(
+                slot.join("init_data.xml"),
+                "<app_init_data><plan_class>mt</plan_class></app_init_data>",
+            )
+            .unwrap();
+            std::fs::write(slot.join("Qwen3-VL-2B-Instruct-Q8_0.gguf"), FAKE_GGUF).unwrap();
+            std::fs::write(
+                slot.join("mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf"),
+                FAKE_MMPROJ,
+            )
+            .unwrap();
+            let server = slot.join("llama-server");
+            let _ = std::fs::remove_file(&server);
+            usnm_test_support::write_executable(&server, script).unwrap();
+            run_slot_with(slot, None, None).unwrap();
+            let result: ResultManifest =
+                serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+            assert_eq!(result.outcome, Outcome::Failed);
+            let report = diag_block(&std::fs::read(slot.join(DIAG_FILE)).unwrap());
+            assert!(report.contains("== llama-server start failed"), "{report}");
+            let facts = failure_report(&result, report.as_bytes());
+            let facts: serde_json::Value =
+                serde_json::from_str(facts.strip_prefix("USNM_QWEN_FAILURE ").unwrap()).unwrap();
+            assert_eq!(facts["program"].as_str(), program, "{report}");
         }
     }
 
@@ -1527,6 +1572,8 @@ mod tests {
             for fact in ["cuda_error", "runtime_exited"] {
                 assert_eq!(facts[fact], false, "{fact}: {diag}");
             }
+            // `nvidia-smi` belongs to the driver, so its failure is no program of ours missing.
+            assert!(facts["program"].is_null(), "{diag}");
         }
     }
 

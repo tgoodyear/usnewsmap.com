@@ -213,9 +213,13 @@
 #                               (USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=0 in bridge.env skips it,
 #                               preview only prints, USNM_SINGLE_PAGE_TIMEOUT_TRIES=1 or 2
 #                               gives fewer tries)
-#                               After it, usnm-boinc settle-submitting marks the jobs a stopped
-#                               submit left uncertain as submitted, if the database has their
-#                               workunit (#1698; USNM_SETTLE_SUBMITTING=0 in bridge.env skips it,
+#                               Then a computer that blocks or has lost an app version's program
+#                               gets one task of that version a day (#2891): usnm-boinc
+#                               start-failures (USNM_START_FAILURE_LIMIT=1 in bridge.env applies
+#                               it, unset or preview only prints, 0 skips it)
+#                               After the inventory, usnm-boinc settle-submitting marks the jobs
+#                               a stopped submit left uncertain as submitted, if the database has
+#                               their workunit (#1698; USNM_SETTLE_SUBMITTING=0 in bridge.env skips it,
 #                               preview only prints)
 #   BRIDGE_STEP=settle-absent   ABSENT_WORKUNIT=usnm_<job id>|usnm_ocrb_<bundle id>: an uncertain
 #                               submit whose workunit a person has checked was never made
@@ -1062,6 +1066,26 @@ PY
         ${set_aside_args[@]+"${set_aside_args[@]}"} >&2 ||
         log "could not set aside the timed out single pages; the inventory carries on"
     fi
+    # A computer that blocks or has lost an app version's program gets one task of it a day
+    # (#2891). USNM_START_FAILURE_LIMIT in bridge.env: 1 applies, unset or preview only prints
+    # what it would do, 0 skips the step. Any other value is logged and skips the step. A failure
+    # here never stops the inventory.
+    limit=${USNM_START_FAILURE_LIMIT-preview}
+    case "$limit" in
+      1) limit_args=(--apply) ;;
+      preview) limit_args=() ;;
+      0) ;;
+      *) log "USNM_START_FAILURE_LIMIT must be 1, preview or 0; the step is skipped"
+         limit=0 ;;
+    esac
+    if [ "$limit" != 0 ]; then
+      # The command starts nothing after 90 s and the server ends what it started. The outer limit
+      # is for a command that cannot stop.
+      timeout 120 usnm-boinc start-failures --mysql-defaults-file "$mycnf" \
+        --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database "$DB_NAME" \
+        ${limit_args[@]+"${limit_args[@]}"} >&2 ||
+        log "could not limit the computers that cannot start a program; the inventory carries on"
+    fi
     python3 "$TEMPLATES/batch-inventory.py" --mysql-defaults-file "$mycnf" --database "$DB_NAME" \
       --root "$HANDOFF_DIR" --results "$PROJ/results" --nonce "$BATCH_NONCE" \
       --out "$out/inventory.json" ${trusted_args[@]+"${trusted_args[@]}"}
@@ -1069,9 +1093,9 @@ PY
     # A submit that stopped part way leaves its jobs `submitting`, and no plan takes new work
     # until that is settled (#1698). The inventory just written names them. Those whose workunit
     # the database has become submitted, which the next inventory then has; the others are left
-    # for a person (settle-absent). USNM_SETTLE_SUBMITTING in bridge.env: unset or 1 applies, preview only
-    # prints what it would do, 0 skips the step. Any other value is logged and skips the step. A
-    # failure here never stops the inventory.
+    # for a person (settle-absent). USNM_SETTLE_SUBMITTING in bridge.env: unset or 1 applies,
+    # preview only prints what it would do, 0 skips the step. Any other value is logged and skips
+    # the step. A failure here never stops the inventory.
     settle=${USNM_SETTLE_SUBMITTING-1}
     case "$settle" in
       1) settle_args=(--apply) ;;
