@@ -11,6 +11,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -1287,7 +1288,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(C, "controller", return_value={"ok": True}) as controller, \
                 tempfile.TemporaryDirectory() as folder:
             self.assertEqual(C.main(["controller", "--output", str(Path(folder) / "controller.json")]), 0)
-        controller.assert_called_once_with("usnm-boinc-priority-controller@main.service", ())
+        controller.assert_called_once_with("usnm-boinc-priority-controller@main.service", (), fresh_s=900)
 
     def test_archive_runs_are_each_archive_units_latest_run_without_its_name(self):
         # #835: main's archive, a native plan's and a hand-run one. Monotonic 5000 is NOW.
@@ -1769,6 +1770,26 @@ class MaintenanceTests(unittest.TestCase):
 
 
 class CollectionTests(unittest.TestCase):
+    def test_trials_are_neither_queued_work_nor_a_sign_of_a_submit(self):
+        # Trials of new Tesseract models run in usnm_ocr in batch 7301. The two reads in SQLite.
+        apps, units = (re.search(r"\$%s = rows\(\"(.*?)\"(?:, \d+)?\);" % name, C.PHP, re.S)[1]
+                       for name in ("apps", "units"))
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+CREATE TABLE app (id INTEGER, name TEXT, min_version INTEGER);
+CREATE TABLE workunit (id INTEGER, appid INTEGER, batch INTEGER, create_time INTEGER, app_version_num INTEGER,
+ hr_class INTEGER, rsc_memory_bound REAL, rsc_disk_bound REAL, canonical_resultid INTEGER, error_mask INTEGER);
+CREATE TABLE result (workunitid INTEGER, hostid INTEGER, server_state INTEGER, sent_time INTEGER, outcome INTEGER);
+CREATE TABLE assignment (workunitid INTEGER);
+INSERT INTO app VALUES (1, 'usnm_ocr', 0), (6, 'usnm_qwen', 117);
+INSERT INTO workunit VALUES (10, 1, 0, 100, 0, 0, 1, 1, 0, 0), (11, 1, 1, 110, 0, 0, 1, 1, 0, 0),
+ (12, 1, 7301, 900, 115, 0, 1, 1, 0, 0);
+INSERT INTO result VALUES (10, 0, 2, 0, 0), (11, 0, 2, 0, 0), (12, 0, 2, 0, 0);
+""")
+            self.assertEqual(sorted(db.execute(apps)), [("usnm_ocr", 1, 0, 110), ("usnm_qwen", 6, 117, 0)])
+            units = units.replace("JSON_ARRAYAGG", "json_group_array")
+            self.assertEqual([row[:3] for row in db.execute(units)], [("usnm_ocr", 10, 0), ("usnm_ocr", 11, 1)])
+
     def test_inventory_counts_assignments_in_one_pass(self):
         # assignment has no index on workunitid: a subquery per unsent workunit reads the whole
         # table each time, and the read passed its 5 s limit as the queue grew (8 Dec 2026).
@@ -4018,6 +4039,47 @@ class PlanTickTests(unittest.TestCase):
         with patch.object(C, "run", side_effect=OSError):
             self.assertEqual(C.plan_window(self.DRAIN), C.PLAN_FALLBACK_WINDOW_S)
 
+    def live_document(self, timer, age, at=NOW):
+        """What the controller source writes when the live plan's newest tick ended `age` seconds ago."""
+        units = {self.MAIN: {"events": [(at - age, self.tick())], "timer": timer}}
+        host = self.host(units)
+
+        def run(argv, **kwargs):
+            if argv[0] == "systemctl" and argv[1] == "show" and "ActiveState" in argv:
+                return b"LoadState=loaded\nActiveState=active\n"
+            return host(argv, **kwargs)
+
+        with patch.object(C, "run", side_effect=run), patch.object(C.time, "time", return_value=at), \
+                patch.object(C, "MAINTENANCE_MARKER", Path("/nonexistent/marker")), \
+                tempfile.TemporaryDirectory() as folder, contextlib.redirect_stderr(io.StringIO()):
+            output = Path(folder) / "controller.json"
+            code = C.main(["controller", "--unit", self.MAIN, "--output", str(output)])
+            return code, json.loads(output.read_text())
+
+    def test_the_live_plans_limit_follows_its_timer(self):
+        # #1698: with ticks set further apart than 15 minutes, a planned wait read as no recent tick.
+        for timer, window in ((TIMER_5MIN, 900), (TIMER_30MIN, 3900), ("", 900)):
+            with self.subTest(timer=timer):
+                code, document = self.live_document(timer, window)
+                self.assertEqual((code, document["tick"]["ok"], document["tick_window_s"]), (0, True, window))
+                C.fresh(document, NOW, "controller")
+                if window > 900:
+                    # The evaluator reads the document up to MAX_AGE later.
+                    C.fresh(document, NOW + C.MAX_AGE, "controller")
+                code, document = self.live_document(timer, window + 1)
+                self.assertEqual((code, document["error"]), (1, C.NO_RECENT_TICK))
+
+    def test_the_evaluator_bounds_the_live_plans_limit(self):
+        tick = {"ok": True, "seconds": 5, "finished_at": NOW - 1000}
+        document = {"schema_version": 1, "source": "controller", "observed_at": NOW, "tick": tick}
+        C.fresh({**document, "tick_window_s": 3900}, NOW, "controller")
+        # A source from before the field keeps the fixed 15 minutes.
+        with self.assertRaises(ValueError):
+            C.fresh(document, NOW, "controller")
+        for window in (899, 6901, 3900.0, True, None, "3900"):
+            with self.subTest(window=window), self.assertRaises(ValueError):
+                C.fresh({**document, "tick_window_s": window}, NOW, "controller")
+
     def test_a_tick_waiting_on_the_tick_lock_is_not_a_hang_and_a_slow_one_is_not_a_failure(self):
         running = {"events": [(NOW - 5000, self.tick())], "status": {
             "SubState": "running", "ExecMainStartTimestampMonotonic": 1000000000, "ExecMainExitTimestampMonotonic": 0}}
@@ -4192,11 +4254,11 @@ class PausedAndReasonTests(unittest.TestCase):
                     + "".join(f"InvocationID={value}\n" for value in invocation)).encode()
         return run
 
-    def paused(self, units, timers, marker=None, maintenance=()):
+    def paused(self, units, timers, marker=None, maintenance=(), monotonic=5000):
         unit = "usnm-boinc-priority-controller@main.service"
         with patch.object(C, "run", side_effect=self.systemd(units, timers)), \
                 patch.object(C.time, "time", return_value=NOW), \
-                patch.object(C.time, "clock_gettime", return_value=5000), \
+                patch.object(C.time, "clock_gettime", return_value=monotonic), \
                 patch.object(C, "MAINTENANCE_MARKER", marker or Path("/nonexistent/marker")):
             return C.paused_by(maintenance, unit)
 
@@ -4244,6 +4306,61 @@ class PausedAndReasonTests(unittest.TestCase):
         self.assertEqual(self.paused({}, {main: "inactive", other: "inactive"}), C.PAUSED_TIMERS)
         self.assertIsNone(self.paused({}, {main: "inactive", other: "active"}))
         self.assertIsNone(self.paused({}, {}))
+
+    def test_a_unit_that_never_finishes_stops_pausing_after_the_longest_pause(self):
+        # #1698: it used to hide a missing tick for as long as it ran.
+        main = "usnm-boinc-priority-controller@main.timer"
+        unit = "usnm-boinc-held-archive@main.service"
+        listed = "usnm-boinc-held-archive.service"
+        longest = C.MAINTENANCE_PAUSE_MAX_S
+        for name, maintenance in ((unit, ()), (listed, (listed,))):
+            for timer in ("active", "inactive"):
+                for seconds, pausing in ((longest, name), (longest + 1, None)):
+                    with self.subTest(name=name, timer=timer, seconds=seconds):
+                        running = {name: ("start", 1000 * 10**6, 0)}
+                        # The unit's own stopped timers must not take the pause's place.
+                        self.assertEqual(self.paused(running, {main: timer}, maintenance=maintenance,
+                                                     monotonic=1000 + seconds), pausing)
+        # Another unit's own short pause still counts beside it, and so does the marker file.
+        both = {listed: ("start", 1000 * 10**6, 0), unit: ("start", (1000 + longest) * 10**6, 0)}
+        self.assertEqual(self.paused(both, {main: "inactive"}, maintenance=(listed,),
+                                     monotonic=1060 + longest), unit)
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "maintenance"
+            marker.write_text("")
+            os.utime(marker, (NOW - 60, NOW - 60))
+            self.assertEqual(self.paused({listed: ("start", 1000 * 10**6, 0)}, {main: "inactive"}, marker,
+                                         (listed,), monotonic=1001 + longest), C.PAUSED_MARKER)
+        # Once it ends, the controller gets its 15 minutes to tick again.
+        ended = {listed: ("dead", 1000 * 10**6, (1060 + longest) * 10**6)}
+        self.assertEqual(self.paused(ended, {main: "active"}, maintenance=(listed,),
+                                     monotonic=1100 + longest), listed)
+
+    def test_a_unit_that_is_stopping_still_pauses_until_its_process_exits(self):
+        # systemd stops an archive at four hours and gives it 15 minutes to end. It used to count as
+        # no run in that time, so the timers it had stopped took the overlong pause's place.
+        main = {"usnm-boinc-priority-controller@main.timer": "inactive"}
+        unit = "usnm-boinc-held-archive@main.service"
+        longest = C.MAINTENANCE_PAUSE_MAX_S
+        for state in ("stop-sigterm", "stop-sigkill", "final-sigterm"):
+            for seconds, pausing in ((600, unit), (longest + 1, None)):
+                with self.subTest(state=state, seconds=seconds):
+                    self.assertEqual(self.paused({unit: (state, 1000 * 10**6, 0)}, main,
+                                                 monotonic=1000 + seconds), pausing)
+            with self.subTest(state=state, exited=True):  # only its other processes are left
+                ended = {unit: (state, 1000 * 10**6, (1000 + longest) * 10**6)}
+                self.assertEqual(self.paused(ended, main, monotonic=1060 + longest), unit)
+
+    def test_an_unfinished_pause_a_run_recorded_has_the_same_limit(self):
+        timers = {"usnm-boinc-priority-controller@main.timer": "active"}
+        unit, run, longest = "usnm-boinc-held-archive@main.service", "a" * 32, C.MAINTENANCE_PAUSE_MAX_S
+        for seconds, pausing in ((longest, unit), (longest + 1, None)):
+            with self.subTest(seconds=seconds), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(C, "ARCHIVE_PAUSES_DIR", Path(folder)):
+                (Path(folder) / run).write_text(f"{NOW - 30000} {NOW - 29000}\n{NOW - seconds}\n")
+                # The run itself is older than the limit: only its open pause is measured.
+                self.assertEqual(self.paused({unit: ("start", 1000 * 10**6, 0, run)}, timers,
+                                             monotonic=32000), pausing)
 
     def test_maintenance_marker_pauses_while_fresh(self):
         with tempfile.TemporaryDirectory() as folder:

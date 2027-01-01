@@ -16,6 +16,20 @@
 #   BRIDGE_STEP=assess-collect  ASSESS_SPOOL=<assimilator results directory>; runs score.py
 #                               and aggregate.py into <campaign>/out
 #
+# Trial readings of new Tesseract models (docs/boinc/apps/trial-models.md), for study only, under
+# $SHARE_DIR/trial/<TRIAL_CAMPAIGN> (same name rule as ASSESS_CAMPAIGN). `usnm-boinc trial stage`
+# writes the campaign first, by hand.
+#   BRIDGE_STEP=trial-submit    TRIAL_APP_VERSION_NUM=<a usnm_ocr version that reads trials>
+#                               [TRIAL_MAX=24] [TRIAL_TARGET_HOST=<id>] [TRIAL_PRIORITY=0] (at most 0)
+#                               [TRIAL_SCANS=<directory>[:<directory>...]] (where the campaign's
+#                               scan paths start, default USNM_KEPT_SCANS or
+#                               /project/handoff-scans; only read)
+#                               [TRIAL_MAX_GB=20] [TRIAL_MIN_FREE_GB=150]
+#                               [TRIAL_MAX_UNFINISHED=1200] (stricter limits only)
+#                               [TRIAL_ALLOW_MISSING_PLATFORMS=1] (send though the version is not
+#                               live on every container platform; needs an approval)
+#   BRIDGE_STEP=trial-collect   reads results/7301, the trials' own batch; writes <campaign>/out
+#
 # The gold check (#462, docs/boinc/server/gold-check.md#gold-check), under $SHARE_DIR/gold/<GOLD_CAMPAIGN> (one
 # campaign per bundle and engine build; same name rule as ASSESS_CAMPAIGN). Copy the bundle tar
 # to <campaign>/bundle.tar first.
@@ -217,6 +231,15 @@
 #                               gets one task of that version a day (#2891): usnm-boinc
 #                               start-failures (USNM_START_FAILURE_LIMIT=1 in bridge.env applies
 #                               it, unset or preview only prints, 0 skips it)
+#                               After the inventory, usnm-boinc settle-submitting marks the jobs
+#                               a stopped submit left uncertain as submitted, if the database has
+#                               their workunit (#1698; USNM_SETTLE_SUBMITTING=0 in bridge.env skips it,
+#                               preview only prints)
+#   BRIDGE_STEP=settle-absent   ABSENT_WORKUNIT=usnm_<job id>|usnm_ocrb_<bundle id>: an uncertain
+#                               submit whose workunit a person has checked was never made
+#                               (batch-scheduler.md lists the checks). Prints what it would do;
+#                               ABSENT_APPLY=1 puts its jobs back to reserved. An operator on the
+#                               host runs it, never the controller
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -545,6 +568,11 @@ if [[ "$step" == assess-* ]]; then
   [[ "${ASSESS_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "ASSESS_CAMPAIGN must be 1-41 of [a-z0-9-]"
   ASSESS="$SHARE_DIR/assess/$ASSESS_CAMPAIGN"
 fi
+TRIAL=""
+if [[ "$step" == trial-* ]]; then
+  [[ "${TRIAL_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "TRIAL_CAMPAIGN must be 1-41 of [a-z0-9-]"
+  TRIAL="$SHARE_DIR/trial/$TRIAL_CAMPAIGN"
+fi
 SURYA=""
 if [[ "$step" == surya-* ]]; then
   [[ "${SURYA_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "SURYA_CAMPAIGN must be 1-41 of [a-z0-9-]"
@@ -596,6 +624,8 @@ case "$step" in
     python3 /usr/local/lib/usnm-boinc/assess/aggregate.py --scores "$ASSESS/out/scores.jsonl" \
       --results "$ASSESS/out/results.jsonl" --crash "$ASSESS/out/crash.jsonl" > "$ASSESS/out/tables.md"
     exit 0 ;;
+  trial-collect)
+    exec usnm-boinc trial collect --root "$TRIAL" --project "$PROJ" --out "$TRIAL/out" ;;
   surya-benchmark-stage)
     [[ "${SURYA_BENCHMARK_SHA256:-}" =~ ^[a-f0-9]{64}$ ]] || fail "SURYA_BENCHMARK_SHA256 must pin inputs.json"
     exec usnm-boinc surya benchmark-stage --manifest "$SHARE_DIR/surya-inputs/$SURYA_CAMPAIGN/inputs.json" \
@@ -837,13 +867,13 @@ case "$step" in
       --profile "${GOLD_PROFILE:?set GOLD_PROFILE to the calibrated model profile}" \
       --out "$SHARE_DIR/gold/trust.json" ;;
 esac
-if [ "$step" != assess-submit ] && [ "$step" != gold-submit ] && [ "$step" != surya-submit ] &&
+if [ "$step" != assess-submit ] && [ "$step" != trial-submit ] && [ "$step" != gold-submit ] && [ "$step" != surya-submit ] &&
   [ "$step" != quality-submit ] && [ "$step" != qwen-submit ] &&
   [ "$step" != register-apps ] && [ "$step" != work-volume ] && [ "$step" != batch-inventory ] &&
   [ "$step" != wu-terminal ] && [ "$step" != host-eligibility ] && [ "$step" != app-version-outcomes ] &&
   [ "$step" != gold-onboard ] && [ "$step" != gold-promote ] && [ "$step" != gold-collect ] &&
   [ "$step" != native-spot ] && [ "$step" != container-spot ] &&
-  [ "$step" != gate ] && [ "$step" != recall ]; then
+  [ "$step" != gate ] && [ "$step" != recall ] && [ "$step" != settle-absent ]; then
   : "${JOB_ID:?set JOB_ID}" "${HANDOFF_DIR:?}"
   [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]+$ ]] || fail "JOB_ID has characters outside [A-Za-z0-9_-]"
 fi
@@ -980,7 +1010,8 @@ if [ "$step" = gate ]; then
   esac
 fi
 if [ "$step" = work-volume ] || [ "$step" = batch-inventory ] || [ "$step" = wu-terminal ] ||
-  [ "$step" = host-eligibility ] || [ "$step" = app-version-outcomes ] || [ "$step" = recall ]; then
+  [ "$step" = host-eligibility ] || [ "$step" = app-version-outcomes ] || [ "$step" = recall ] ||
+  [ "$step" = settle-absent ]; then
   write_mycnf
   if [ "$step" = wu-terminal ]; then
     validate_handoff_location
@@ -1080,7 +1111,43 @@ PY
       --root "$HANDOFF_DIR" --results "$PROJ/results" --nonce "$BATCH_NONCE" \
       --out "$out/inventory.json" ${trusted_args[@]+"${trusted_args[@]}"}
     rm -f "$trusted"
+    # A submit that stopped part way leaves its jobs `submitting`, and no plan takes new work
+    # until that is settled (#1698). The inventory just written names them. Those whose workunit
+    # the database has become submitted, which the next inventory then has; the others are left
+    # for a person (settle-absent). USNM_SETTLE_SUBMITTING in bridge.env: unset or 1 applies,
+    # preview only prints what it would do, 0 skips the step. Any other value is logged and skips
+    # the step. A failure here never stops the inventory.
+    settle=${USNM_SETTLE_SUBMITTING-1}
+    case "$settle" in
+      1) settle_args=(--apply) ;;
+      preview) settle_args=() ;;
+      0) settle=skip ;;
+      *) log "USNM_SETTLE_SUBMITTING must be 1, preview or 0; the step is skipped"
+         settle=skip ;;
+    esac
+    if [ "$settle" != skip ]; then
+      timeout 120 usnm-boinc settle-submitting --root "$HANDOFF_DIR" --inventory "$out/inventory.json" \
+        --mysql-defaults-file "$mycnf" --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem \
+        --database "$DB_NAME" ${settle_args[@]+"${settle_args[@]}"} >&2 ||
+        log "could not settle the uncertain submits; the inventory carries on"
+    fi
     usnm-boinc handoff put --from "$out" --to-url "$HANDOFF_URL" --prefix "$(report_prefix)"
+  elif [ "$step" = settle-absent ]; then
+    [[ "${ABSENT_WORKUNIT:-}" =~ ^usnm_(ocrb_)?[0-9a-f]{64}$ ]] ||
+      fail "ABSENT_WORKUNIT is usnm_<job id> or usnm_ocrb_<bundle id>"
+    absent_args=()
+    case "${ABSENT_APPLY:-0}" in
+      0) ;; 1) absent_args+=(--apply) ;; *) fail "ABSENT_APPLY is 0 or 1" ;;
+    esac
+    # An inventory of its own, so output that came in since the last one counts.
+    absent_dir=$(mktemp -d)
+    python3 "$TEMPLATES/batch-inventory.py" --mysql-defaults-file "$mycnf" --database "$DB_NAME" \
+      --root "${HANDOFF_DIR:?}" --results "$PROJ/results" \
+      --nonce "$(python3 -c 'import secrets; print(secrets.token_hex(16))')" --out "$absent_dir/inventory.json"
+    usnm-boinc settle-submitting --root "$HANDOFF_DIR" --inventory "$absent_dir/inventory.json" \
+      --mysql-defaults-file "$mycnf" --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem \
+      --database "$DB_NAME" --absent "$ABSENT_WORKUNIT" ${absent_args[@]+"${absent_args[@]}"}
+    rm -rf "$absent_dir"
   elif [ "$step" = host-eligibility ]; then
     # Read-only (app-release.md, "Held versions"): which recently seen hosts could be sent each of
     # ELIGIBILITY_APP's versions (default usnm_qwen), over ELIGIBILITY_DAYS (default 7).
@@ -1223,6 +1290,26 @@ set_fail_for_good() {
   rm -f "$mycnf"
   [ "$rows" = 1 ] || fail "workunit $wu was created but does not have max_error_results 0 (found $rows rows)"
 }
+# Fails unless usnm_ocr version $1 is live: with $2 "every", on every platform that has a live
+# container version; with "any", on one of them at least, since else no computer could run the units. A
+# computer whose platform lacks the version a trial is pinned to can get no usnm_ocr work at all
+# while such units wait (docs/boinc/apps/trial-models.md#platforms). "Live" is what the feeder
+# loads, as for the native versions in submit_ocr_job.
+trial_platforms() {
+  local num=$1 need=$2 rows missing
+  [[ $num =~ ^[1-9][0-9]{0,8}$ ]] || fail "not a version number: $num"
+  write_mycnf
+  rows=$(mysql --defaults-extra-file="$mycnf" --ssl --ssl-verify-server-cert \
+    --ssl-ca=/usr/local/share/usnm/mysql-ca.pem --batch --skip-column-names "$DB_NAME" \
+    -e "SELECT MAX(v.version_num = $num), p.name FROM app_version v JOIN app a ON a.id = v.appid JOIN platform p ON p.id = v.platformid WHERE a.name = 'usnm_ocr' AND v.plan_class = 'docker' AND v.deprecated = 0 AND ((a.min_version > 0 AND v.version_num >= a.min_version) OR (a.min_version = 0 AND v.version_num = (SELECT MAX(w.version_num) FROM app_version w WHERE w.appid = v.appid AND w.platformid = v.platformid AND w.plan_class = v.plan_class AND w.deprecated = 0))) GROUP BY p.name ORDER BY p.name") ||
+    fail "could not read the usnm_ocr versions"
+  rm -f "$mycnf"
+  grep -q '^1[[:space:]]' <<<"$rows" || fail "usnm_ocr version $num is live on no platform"
+  [ "$need" = every ] || return 0
+  missing=$(sed -n 's/^0[[:space:]]*//p' <<<"$rows" | paste -sd, -)
+  [ -z "$missing" ] ||
+    fail "usnm_ocr version $num is not live on $missing, whose computers could get no usnm_ocr work while these units wait: release it there, or send to one computer with TRIAL_TARGET_HOST"
+}
 case "$step" in
   assess-submit)
     assess_mode
@@ -1232,6 +1319,40 @@ case "$step" in
       --max-units "${ASSESS_MAX:-500}" || rc=$?
     share_readable "$stamp" "$PROJ/download"
     rm -f "$stamp"
+    exit "$rc" ;;
+  trial-submit)
+    [[ "${TRIAL_APP_VERSION_NUM:-}" =~ ^[1-9][0-9]{0,8}$ ]] || fail "TRIAL_APP_VERSION_NUM is a usnm_ocr version_num"
+    limit_args=()
+    for limit in TRIAL_MAX_GB:--max-trial-gb TRIAL_MIN_FREE_GB:--min-free-gb TRIAL_MAX_UNFINISHED:--max-unfinished; do
+      name="${limit%%:*}"
+      value="${!name:-}"
+      [ -n "$value" ] || continue
+      [[ "$value" =~ ^[0-9]{1,9}$ ]] || fail "$name must be a whole number"
+      limit_args+=("${limit#*:}" "$value")
+    done
+    target_args=()
+    if [ -n "${TRIAL_TARGET_HOST:-}" ]; then
+      [[ "$TRIAL_TARGET_HOST" =~ ^[1-9][0-9]*$ ]] || fail "TRIAL_TARGET_HOST must be positive"
+      target_args=(--target-host "$TRIAL_TARGET_HOST")
+    fi
+    case "${TRIAL_ALLOW_MISSING_PLATFORMS:-0}" in
+      0) need=every ;;
+      1) need=any
+         [ -z "${TRIAL_TARGET_HOST:-}" ] || fail "TRIAL_ALLOW_MISSING_PLATFORMS takes no TRIAL_TARGET_HOST" ;;
+      *) fail "TRIAL_ALLOW_MISSING_PLATFORMS must be 0 or 1" ;;
+    esac
+    # Units for one computer are offered to no other, so the other platforms don't matter.
+    [ -z "${TRIAL_TARGET_HOST:-}" ] || need=any
+    trial_platforms "$TRIAL_APP_VERSION_NUM" "$need"
+    stamp="$(mktemp)"
+    rc=0
+    usnm-boinc trial submit --root "$TRIAL" --project "$PROJ" \
+      --scans "${TRIAL_SCANS:-${USNM_KEPT_SCANS:-/project/handoff-scans}}" \
+      --app-version-num "$TRIAL_APP_VERSION_NUM" --max-units "${TRIAL_MAX:-24}" \
+      --priority "${TRIAL_PRIORITY:-0}" ${limit_args[@]+"${limit_args[@]}"} \
+      ${target_args[@]+"${target_args[@]}"} || rc=$?
+    share_readable "$stamp" "$PROJ/download" "$PROJ/templates"
+    rm -f "$stamp" "$PROJ/html/cache/f2/server_status.php_job_status" 2>/dev/null || true
     exit "$rc" ;;
   surya-submit)
     stamp="$(mktemp)"
@@ -1466,5 +1587,5 @@ case "$step" in
   reconcile)
     case "${BRIDGE_FOUND:-}" in present|absent) ;; *) fail "BRIDGE_FOUND must be present or absent" ;; esac
     exec usnm-boinc reconcile --root "$HANDOFF_DIR" --job "$JOB_ID" --found "$BRIDGE_FOUND" ;;
-  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-models, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate or recall" ;;
+  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, trial-submit, trial-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-models, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate, recall or settle-absent" ;;
 esac

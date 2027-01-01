@@ -64,9 +64,11 @@ pub mod retry;
 pub mod scan_share;
 pub mod scans;
 mod selection;
+pub mod settle;
 pub mod start_failures;
 pub mod submit;
 pub mod surya;
+pub mod trial;
 pub mod trust;
 pub mod worker;
 
@@ -202,16 +204,25 @@ pub(crate) fn public_dirs(dir: &Path) -> anyhow::Result<()> {
 pub(crate) fn slot_readable(file: &File) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let set = file.set_permissions(std::fs::Permissions::from_mode(0o644));
-    accept_refusal(file, set)
+    accept_refusal(file, 0o644, set)
 }
 
-/// Turns a refused change to 0644 into success if the file already grants all of it. Any other
-/// result is returned as it is.
+/// As [`slot_readable`], for a directory in the slot that any user must be able to empty (0777).
 #[cfg(unix)]
-fn accept_refusal(file: &File, set: std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn slot_removable(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = File::open(dir)?;
+    let set = dir.set_permissions(std::fs::Permissions::from_mode(0o777));
+    accept_refusal(&dir, 0o777, set)
+}
+
+/// Turns a refused change to the mode `wanted` into success if the file or directory already
+/// grants all of it. Any other result is returned as it is.
+#[cfg(unix)]
+fn accept_refusal(file: &File, wanted: u32, set: std::io::Result<()>) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     if matches!(&set, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
-        && file.metadata()?.permissions().mode() & 0o644 == 0o644
+        && file.metadata()?.permissions().mode() & wanted == wanted
     {
         return Ok(());
     }
@@ -3798,7 +3809,7 @@ mod scan_group_tests {
 
 #[cfg(all(test, unix))]
 mod slot_mode_tests {
-    use super::{accept_refusal, atomic_in_slot};
+    use super::{accept_refusal, atomic_in_slot, slot_removable};
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -3808,7 +3819,7 @@ mod slot_mode_tests {
         let after = |has: u32, refusal: ErrorKind| {
             file.set_permissions(std::fs::Permissions::from_mode(has))
                 .unwrap();
-            accept_refusal(&file, Err(Error::from(refusal)))
+            accept_refusal(&file, 0o644, Err(Error::from(refusal)))
         };
         // 0777 is what a Windows folder shows under WSL.
         after(0o777, ErrorKind::PermissionDenied).unwrap();
@@ -3820,6 +3831,31 @@ mod slot_mode_tests {
         // Any other failure stands, whatever the mode.
         let e = after(0o777, ErrorKind::ReadOnlyFilesystem).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::ReadOnlyFilesystem);
+    }
+
+    #[test]
+    fn a_refused_change_of_a_directory_passes_only_if_any_user_can_already_empty_it() {
+        let slot = tempfile::tempdir().unwrap();
+        let dir = std::fs::File::open(slot.path()).unwrap();
+        let after = |has: u32, refusal: ErrorKind| {
+            dir.set_permissions(std::fs::Permissions::from_mode(has))
+                .unwrap();
+            accept_refusal(&dir, 0o777, Err(Error::from(refusal)))
+        };
+        after(0o777, ErrorKind::PermissionDenied).unwrap();
+        for short in [0o755, 0o775] {
+            let e = after(short, ErrorKind::PermissionDenied).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        }
+        let e = after(0o777, ErrorKind::ReadOnlyFilesystem).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ReadOnlyFilesystem);
+
+        after(0o755, ErrorKind::PermissionDenied).unwrap_err();
+        slot_removable(slot.path()).unwrap();
+        let has = slot.path().metadata().unwrap().permissions().mode();
+        assert_eq!(has & 0o777, 0o777);
+        let e = slot_removable(&slot.path().join("none")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
     }
 
     #[test]

@@ -159,7 +159,9 @@ class BoincDb {
         $r = new UsnmResult;
         $r->rows = array_values(array_map(fn($row) => (array)$row,
             array_filter(usnm_state()->unsent, fn($row) => $row->appid === intval($m[1]))));
-        $r->rows = array_map(fn($row) => ["n" => strval($row["n"]), "c" => strval($row["c"])], $r->rows);
+        $trials = preg_match('/w\.batch=([0-9]+) AS trial/', $q, $b) ? intval($b[1]) : -1;
+        $r->rows = array_map(fn($row) => ["n" => strval($row["n"]), "c" => strval($row["c"]),
+            "trial" => ($row["batch"] ?? 1) === $trials ? "1" : "0"], $r->rows);
         return $r;
     }
 }
@@ -293,6 +295,33 @@ class AppVersionHold(unittest.TestCase):
         self.assertIn("in progress, awaiting validation, a retry or assimilation", held.stderr)
         self.assertEqual(self.deprecated(85), 0)
         self.assertEqual(self.hold("--app-version", "85", "--action", "hold", "--accept-stranded", apply=True).returncode, 0)
+
+    def test_trials_never_keep_a_version_from_being_held(self):
+        # release-window.py holds a bad version again without --accept-stranded. Trials of new
+        # Tesseract models (batch 7301) pinned to it are reported and don't refuse the hold.
+        released = next(v for v in self.state["versions"] if v["id"] == 85)
+        released["deprecated"] = 0
+        self.state["unsent"] = [{"appid": 1, "n": 107, "c": 24, "batch": 7301}]
+        self.save()
+        preview = self.hold("--app-version", "85", "--action", "hold")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        record = json.loads(preview.stdout)
+        self.assertEqual((record["stranded_workunits"], record["stranded_platforms"], record["stranded_trial_workunits"]),
+                         ({}, [], {"107": 24}))
+        held = self.hold("--app-version", "85", "--action", "hold", apply=True)
+        self.assertEqual(held.returncode, 0, held.stderr)
+        self.assertEqual(self.deprecated(85), 1)
+        self.assertEqual(json.loads(self.journals()[0].read_text())["stranded_trial_workunits"], {"107": 24})
+        # Production's units pinned to the same version still refuse, and only they are counted.
+        released["deprecated"] = 0
+        self.state["unsent"].append({"appid": 1, "n": 107, "c": 3, "batch": 12})
+        self.save()
+        refused = self.hold("--app-version", "85", "--action", "hold", apply=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("unfinished workunits pinned to version 107", refused.stderr)
+        record = json.loads(refused.stdout)
+        self.assertEqual((record["stranded_workunits"], record["stranded_trial_workunits"]), ({"107": 3}, {"107": 24}))
+        self.assertEqual(self.deprecated(85), 0)
 
     def test_gold_release_needs_the_running_servers_binding(self):
         self.assertEqual(self.hold("--app-version", "88", "--action", "release", apply=True).returncode, 0)

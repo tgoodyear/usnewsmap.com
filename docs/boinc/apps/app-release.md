@@ -874,7 +874,9 @@ the version again at once on the first client error, validate error or invalid r
 than `--validated` results have validated after `--max-hours`. With `--validated` valid results it
 ends, leaving the version released, but only once that qualification is journaled; if the entry
 can't be written it holds again. Every action and poll goes to
-`/root/release-window/release-window-av<ID>-<time>.jsonl`. A read after the deadline can't qualify:
+`/root/release-window/release-window-av<ID>-<time>.jsonl`. When a hold leaves unfinished trial units
+pinned to the version, stderr and the journal say how many, and they have to be
+[cancelled](trial-models.md#stop-a-trial). A read after the deadline can't qualify:
 expiry is checked first. Any other exit after the release (Ctrl-C, SIGTERM, SIGHUP, a failed command
 or a journal write failure) holds the version again before the tool exits, and that hold doesn't
 depend on the journal; the print-only run returns at once. Exit status: 0 qualified, 2 held on a
@@ -960,6 +962,8 @@ podman exec usnm-boinc-server php /usr/local/lib/usnm-boinc/app-version-hold.php
   awaiting validation or a retry), `need_validate` set, or not yet assimilated. A result that
   fails or times out gets a replacement, which needs the pinned version loaded. Wait for them
   to finish, set `min_version` first, or pass `--accept-stranded`.
+  Units of a [model trial](trial-models.md#stop-a-trial) never make it refuse. It prints how
+  many the change strands as `stranded_trial_workunits`.
 - A `usnm_gold` release also needs `/usr/local/lib/usnm-boinc/gold-engine-platforms.json` (or
   `--gold-bindings FILE`) to bind the worker that the version's `Dockerfile` pins on its
   platform.

@@ -165,6 +165,10 @@ class SshHandoffTests(unittest.TestCase):
         box = self.handoff()
         live = peak = 0
         counter = threading.Lock()
+        over = threading.Event()
+        # Each session stays open until `parallel` of them are. Then it gives one more a moment to
+        # open: a busy machine can only miss one too many, never see one that isn't there.
+        together = threading.Barrier(box.parallel, timeout=60)
         real = self.host.__call__
 
         def slow(argv, stdin, timeout):
@@ -172,8 +176,11 @@ class SshHandoffTests(unittest.TestCase):
             with counter:
                 live += 1
                 peak = max(peak, live)
-            time.sleep(0.02)
+                if live > box.parallel:
+                    over.set()
             try:
+                together.wait()
+                over.wait(0.5)
                 return real(argv, stdin, timeout)
             finally:
                 with counter:
@@ -183,8 +190,7 @@ class SshHandoffTests(unittest.TestCase):
         # Six callers, each reading in its own chunks: as handoff_step's jobs do.
         with mock.patch.object(S, "READ_MANY_NAMES", 1), concurrent.futures.ThreadPoolExecutor(6) as pool:
             list(pool.map(lambda n: box.get_many([(f"spool/{JOB}/g{i}", 1) for i in (n, n + 6)]), range(6)))
-        self.assertGreater(peak, 1)
-        self.assertLessEqual(peak, box.parallel)
+        self.assertEqual(peak, box.parallel)
 
     def test_a_damaged_get_many_is_refused(self):
         box = self.handoff()

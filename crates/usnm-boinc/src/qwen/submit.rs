@@ -74,6 +74,8 @@ impl Target {
     /// source `NOTICE.txt` as the last input): its project-relative path and the
     /// bytes `submit` installs there. The native ones keep the sticky model
     /// inputs of their plain template, so a benchmark unit stages the same files.
+    /// The GPU ones leave out the plain template's estimate and bound, which
+    /// `limits` passes to `create_work` for the crops in the unit.
     pub fn benchmark_template(self) -> (&'static str, &'static [u8]) {
         match self {
             Self::Container | Self::Container8b => (
@@ -342,13 +344,31 @@ pub const FPOPS_BOUND: &str = "1e16";
 
 /// A unit's estimate and bound: [`FPOPS_EST`] and [`FPOPS_BOUND`] per page,
 /// so a bundle's runtime estimate and the client's work buffer scale with
-/// the pages in it.
+/// the pages in it. A benchmark unit counts its crops: each was a page until
+/// `benchmark-stage --crops-per-page` put several on one.
 pub fn fpops(job: &Job) -> (String, String) {
-    let pages = job.pages.len().max(1);
+    let pages = if job.input.source.starts_with("benchmark:") {
+        job.crops.len().max(1)
+    } else {
+        job.pages.len().max(1)
+    };
     if pages == 1 {
         return (FPOPS_EST.into(), FPOPS_BOUND.into());
     }
     (format!("{pages}e13"), format!("{pages}e16"))
+}
+
+/// Crops in a full benchmark unit before `benchmark-stage --crops-per-page`.
+const BENCHMARK_UNIT_CROPS: u64 = 32;
+
+/// A GPU benchmark unit's estimate and bound: `unit_est` and 1e16 for up to
+/// [`BENCHMARK_UNIT_CROPS`] crops, and in proportion above that. BOINC's record of each
+/// computer's speed is elapsed time over this estimate, so a unit of the usual size keeps
+/// the estimate that record was made with.
+fn gpu_benchmark_fpops(job: &Job, unit_est: u64) -> (String, String) {
+    let crops = (job.crops.len() as u64).max(BENCHMARK_UNIT_CROPS);
+    let scaled = |unit: u64| (unit / BENCHMARK_UNIT_CROPS * crops).to_string();
+    (scaled(unit_est), scaled(10_000_000_000_000_000))
 }
 
 /// One crop through Xiaomi-OCR-0 on the CPU, in units of 1e11 operations. 32
@@ -366,8 +386,25 @@ struct Limits {
 }
 
 impl Target {
+    /// The estimate of a benchmark unit of up to [`BENCHMARK_UNIT_CROPS`] crops on the
+    /// native GPU targets.
+    fn gpu_benchmark_est(self) -> Option<u64> {
+        match self {
+            Self::Native8b | Self::Native8bFull => Some(10_000_000_000_000),
+            Self::Native2b | Self::NativeXiaomi | Self::NativeXiaomiPage => Some(5_000_000_000_000),
+            Self::Container | Self::Container8b | Self::NativeXiaomiCpu => None,
+        }
+    }
+
     fn limits(self, job: &Job) -> Limits {
-        let (fpops_est, fpops_bound) = fpops(job);
+        // `create_work` lets a template's limits replace its options. The plain native GPU
+        // templates name all of theirs; the benchmark ones leave these two to the options.
+        let (fpops_est, fpops_bound) = match self.gpu_benchmark_est() {
+            Some(est) if job.input.source.starts_with("benchmark:") => {
+                gpu_benchmark_fpops(job, est)
+            }
+            _ => fpops(job),
+        };
         match self {
             // A CPU unit's time follows its crops, and a page's crops vary; the bound stays a
             // page's. A home computer that is on for part of the day gets a week.
@@ -1180,6 +1217,44 @@ mod tests {
         }
     }
 
+    /// A GPU benchmark unit of up to 32 crops keeps the estimate and bound its template used
+    /// to fix, a larger one scales them, and no template overrides what is passed.
+    #[test]
+    fn a_large_gpu_benchmark_unit_scales_its_estimate_and_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unit = tmp.path().join("q");
+        crate::quality::work::tests::unit(&unit);
+        let mut j = super::super::stage::local_unit(
+            &unit.join("page.jpg"),
+            &unit.join("loc.xml"),
+            &tmp.path().join("u"),
+            super::super::stage::tests::engine(),
+            1,
+            4,
+            600,
+            400,
+        )
+        .unwrap();
+        j.input.source = format!("benchmark:{}", "0".repeat(64));
+        let crop = j.crops[0].clone();
+        for (target, est) in [
+            (Target::Native8b, 1e13),
+            (Target::Native8bFull, 1e13),
+            (Target::Native2b, 5e12),
+            (Target::NativeXiaomi, 5e12),
+        ] {
+            for (crops, times) in [(1, 1.0), (32, 1.0), (48, 1.5), (128, 4.0)] {
+                j.crops = vec![crop.clone(); crops];
+                let limits = target.limits(&j);
+                let number = |s: &str| s.parse::<f64>().unwrap();
+                assert_eq!(number(&limits.fpops_est), est * times, "{target:?} {crops}");
+                assert_eq!(number(&limits.fpops_bound), 1e16 * times);
+            }
+            let template = std::str::from_utf8(target.benchmark_template().1).unwrap();
+            assert!(!template.contains("rsc_fpops"), "{target:?}");
+        }
+    }
+
     /// A benchmark unit at a request version the container worker refuses (the loop
     /// guard's 3) goes to the native targets only, with its own template per target.
     #[test]
@@ -1284,10 +1359,11 @@ mod tests {
                         .join(Path::new(target.wu_template()).file_name().unwrap()),
                 )
                 .unwrap();
-                for line in plain
-                    .lines()
-                    .filter(|l| l.contains("<rsc_") || l.contains("quorum"))
-                {
+                // The estimate and its bound depend on the crops in the unit,
+                // so create_work is given them and the template has neither.
+                for line in plain.lines().filter(|l| {
+                    (l.contains("<rsc_") && !l.contains("<rsc_fpops_")) || l.contains("quorum")
+                }) {
                     assert!(text.contains(line), "{path}: {line}");
                 }
             }
@@ -1460,22 +1536,24 @@ mod tests {
             ]
         );
         // `create_work` lets a template's limits replace its options, so the CPU templates are
-        // the GPU ones without them.
+        // the GPU ones without them, and the GPU benchmark ones leave out the two that follow
+        // the crops.
         let read = |name: &str| {
             let apps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/apps");
             std::fs::read_to_string(apps.join(name)).unwrap()
         };
         let is_limit =
             |l: &&str| l.trim().starts_with("<rsc_") || l.trim().starts_with("<delay_bound>");
-        for (gpu, cpu) in [
-            ("usnm_qwen_x08_in", "usnm_qwen_x08_cpu_in"),
+        for (gpu, cpu, limits) in [
+            ("usnm_qwen_x08_in", "usnm_qwen_x08_cpu_in", 5),
             (
                 "usnm_qwen_x08_benchmark_in",
                 "usnm_qwen_x08_cpu_benchmark_in",
+                3,
             ),
         ] {
             let (gpu, cpu) = (read(gpu), read(cpu));
-            assert_eq!(gpu.lines().filter(is_limit).count(), 5);
+            assert_eq!(gpu.lines().filter(is_limit).count(), limits);
             assert!(cpu.lines().eq(gpu.lines().filter(|l| !is_limit(l))));
         }
         for limit in ["fpops_est", "fpops_bound", "memory_bound", "disk_bound"] {

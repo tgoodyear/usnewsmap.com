@@ -44,13 +44,18 @@ def run(argv, seconds, payload=None):
             os.killpg(process.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             process.kill()
+        # Not communicate() again: a signal can interrupt it before it has set itself up, and the
+        # second call then fails with an AttributeError that hides why the command was stopped.
         try:
-            process.communicate(timeout=1)
+            process.wait(timeout=1)
         except subprocess.TimeoutExpired:
-            # Even a descendant that escaped the group cannot block teardown.
-            for stream in (process.stdin, process.stdout, process.stderr):
-                if stream is not None:
-                    stream.close()
+            pass
+        # Closed unread: even a descendant that escaped the group cannot block teardown.
+        for stream in (process.stdin, process.stdout, process.stderr):
+            try:
+                stream.close()
+            except OSError:  # input that the killed command never took
+                pass
         raise
     if process.returncode == BUSY:
         raise TransportBusy(f'{Path(argv[0]).name} busy (exit {BUSY}); output suppressed')

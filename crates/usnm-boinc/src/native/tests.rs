@@ -170,6 +170,7 @@ fn another_apps_unit_is_refused() {
         crate::quality::JOB_FILE,
         crate::qwen::JOB_FILE,
         crate::ndlocr::JOB_FILE,
+        crate::trial::JOB_FILE,
     ] {
         let dir = tempfile::tempdir().unwrap();
         write_page(dir.path(), &build.image);
