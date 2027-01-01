@@ -289,6 +289,14 @@ closing CUDA leaves that card on Vulkan. Open it in three steps, each previewed 
 
 `--plan-class nvidia_cuda_8b --stop --apply` closes it alone, in any of the three.
 
+The automatic refill ([Intel GPU](intel-gpu.md#persistent-finite-nvidiaintel-refill)) runs its own
+installed copies of `qwen-auto-cohort.py` and this helper, which a server image rollout does not
+replace. A copy from before CUDA had its own window stops with an error while CUDA is open, unless
+the refill owns no window (`"status": "no-owned-window"`). If it owns one, do this before opening
+CUDA: stop its timer, install both reviewed files, set `HELPER_SHA256` to
+the new helper, pin the changed settings again with `usnm-qwen-window-renew --print-pin`, run one tick
+without `--apply`, and start the timer again. The new copy reads the state the old one saved.
+
 `intel_vulkan_8b`, like `shared_8b`, takes a range of up to ten workunits (`--workunit-end`).
 With both, the automatic refill keeps an Intel-only window beside NVIDIA's general admission
 ([Intel GPU](intel-gpu.md#persistent-finite-nvidiaintel-refill)).
