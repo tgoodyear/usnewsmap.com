@@ -13,13 +13,13 @@ that on and undo it).
 
 This is the route for one page (#469) when the scan cache, the services that reserve and
 publish work (Cosmos, the lake, `ocr-out`) and the BOINC server share no filesystem. One
-blob container, `boinc-handoff`, sits between them. Nothing reads `/tank/ocr` except the scan
+blob container, `boinc-handoff`, sits between them. Nothing reads the scan store except the scan
 fetcher, and nothing asks LoC for a page again: the scan-fetch container stays the only LoC
 fetcher, and volunteers download the page from our project server.
 
 | Who                                                                 | Runs                                                                                                                               | Reads                                                                 | Writes                                                                   |
 | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Scan-fetch container (Arc identity)                                 | `scripts/ocr-node/push-boinc-scan.sh` (az only)                                                                                    | `/tank/ocr/scans`, `/tank/ocr/manifests`                              | `scans/`, `manifests/`                                                   |
+| Scan-fetch container (Arc identity)                                 | `scripts/ocr-node/push-boinc-scan.sh` (az only)                                                                                    | `<scans>`, `<manifests>`                                              | `scans/`, `manifests/`                                                   |
 | Hand-off steps (on-prem since 6 Nov 2026; until then the Azure job) | `handoff-job.sh`: `export`, later `collect --trust`; `claim` and `release` for [queue-fed work](batch-scheduler.md#queue-fed-work) | `scans/`, `manifests/`, `spool/`, `gold/`, `claims/`, the work queues | `dispatch/`, `claims/`, Cosmos lease, ledger, `ocr-out`, the work queues |
 | BOINC bridge step, on-prem host (`usnm-boinc-step`)                 | `submit-remote`, later `spool-out`                                                                                                 | `dispatch/jobs/<id>/`                                                 | `spool/<id>/`, `gold/trust.json`                                         |
 
@@ -93,12 +93,13 @@ archive's firewall) `scan-archive.bicep`'s.
 
 ### Runbook
 
+`<scans>` and `<manifests>` stand for the scan and manifest roots. The real paths are in the private operations repository.
 On the scan-fetch container, signed in with `az login --identity --allow-no-subscriptions`:
 
 ```sh
 scripts/ocr-node/push-boinc-scan.sh --account stusnmoffapzy \
-  --scan /tank/ocr/scans/keep/<batch>/<lccn>/<date>/<ed>/<seq>.jp2 \
-  --manifest /tank/ocr/manifests/<version>/manifest.parquet
+  --scan <scans>/keep/<batch>/<lccn>/<date>/<ed>/<seq>.jp2 \
+  --manifest <manifests>/<version>/manifest.parquet
 ```
 
 Then, from the operator's machine, the hand-off job's export. It prints the job id in its
@@ -156,8 +157,8 @@ work](batch-scheduler.md#queue-fed-work).
 ### The scan fetcher's identity (scan-fetch container)
 
 The scan fetcher (deployed by infrastructure tooling) holds the prefetch
-manifest and the scans under `/tank/ocr` and pushes them with `push-boinc-scan.sh`. It is an
-unprivileged Debian 12 LXC; the Azure Connected Machine agent runs in it like on a VM. Its
+manifest and the scans and pushes them with `push-boinc-scan.sh`. It is an
+unprivileged Debian 12 container; the Azure Connected Machine agent runs in it like on a VM. Its
 Arc machine, `usnm-ocr-node5-arcs-prod` in the environment's group, gives it a
 system-assigned identity. It is not an OCR worker and is not in the nodes' Entra group, so
 it has none of the queue grants.
@@ -172,7 +173,7 @@ Its grants go to the object id in the private setting `USNM_BOINC_HANDOFF_RUNNER
 Until the hand-off job existed, `export` and `collect` ran here too, with Cosmos, ledger,
 reference and `ocr-out` grants (#514); the job took those over and they are gone.
 
-Set up once, from the operator's machine and the Proxmox host, after the BOINC stack is
+Set up once, from the operator's machine and the storage host, after the BOINC stack is
 deployed (with `"server": "azure"`, the workspace grant needs `usnm-boinc-log-<env>` to exist):
 
 ```sh
@@ -214,7 +215,7 @@ Do not install another list-refresh producer alongside this follower.
 
 Retire the exhausted legacy services without deleting their scripts, lists,
 completion ledgers or cached blobs. The local converter in the scan-fetch
-container is already disabled. For the remote converter on the laptop **host**,
+container is already disabled. For the remote converter on the other LAN **host**,
 first verify it is inactive, retain its unit and enablement receipt, then:
 
 ```sh
@@ -274,9 +275,9 @@ pages in `/var/lib/usnm-quality-jpeg-cache/done-l-q75-r2.txt`. The exchange acco
 pages 30 days after they are written (`expire-boinc-handoff-quality-jpeg`, #915), so a wave
 must bundle a page within 30 days of its conversion or the runner converts the master again. `usnm-quality-jpeg-cache.service`
 runs it under a dynamic user in the `himds` group, for the Arc token. It runs at low CPU
-and I/O priority, so the prefetcher and the scan server go first. The scan-fetch container has 6 cores and
-8 GiB for it (`WORKERS=6`), from 19 October 2026: with 2 cores it converted about 1.1
-pages a second, slower than the runner used pages, and with 6 about 2.9. This keeps the
+and I/O priority, so the prefetcher and the scan server go first. It has run with `WORKERS=6`
+since 19 October 2026. With fewer cores it converted about 1.1
+pages a second, slower than the runner used pages, and with six workers about 2.9. This keeps the
 work on the storage host rather than adding vCPUs to the runner's job.
 
 The Pillow 13 upgrade uses recipe `l-q75-r2` and a recipe-specific completion
@@ -295,7 +296,7 @@ extract into a fresh directory, not over the old Pillow installation.
 # cache stays ahead of the runner. Copy the list, the script and the unit into the scan-fetch container's
 # /root (pct push).
 # damage.txt: az storage blob list on the lake's curated container, --prefix audit/damage/v2/.
-# keep-files.txt: in the scan-fetch container, cd /tank/ocr/scans && find keep -type f (all formats: JPEG-only
+# keep-files.txt: in the scan-fetch container, cd <scans> && find keep -type f (all formats: JPEG-only
 # batches still take their turn in the rotation; only JPEG2000 pages are listed).
 scripts/ocr-node/quality-jpeg-list.py --manifest wave9_manifest.parquet --out pages.txt \
   --damage-index damage.txt --keep-files keep-files.txt \
@@ -317,7 +318,7 @@ journalctl -fu usnm-quality-jpeg-cache
 ```
 
 Another LAN host with idle CPU can convert too, reading masters from the scan server
-(`--scan-server`, `usnm-quality-jpeg-cache-remote.service`) rather than `/tank`. It needs
+(`--scan-server`, `usnm-quality-jpeg-cache-remote.service`) rather than local storage. It needs
 three things. The first is its Arc machine identity in the on-prem hosts' group,
 `usnm-onprem-grp-<env>` (`USNM_ONPREM_GROUP`, `scripts/ocr-node/group.sh --kind onprem`),
 which has the hand-off writer role (list, read, create; no delete). Not the OCR nodes'

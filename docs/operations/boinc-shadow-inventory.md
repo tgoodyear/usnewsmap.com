@@ -1,7 +1,7 @@
 # Shadow science-pipeline inventory
 
 Initial implementation for #1334, following the architecture in
-[home-infra PR #90](https://github.com/tgoodyear/home-infra/pull/90).
+the private operations repository.
 This is a read-only reconciliation boundary, **not** a new feeder, authoritative
 science ledger, Temporal deployment or permission to submit more work.
 
@@ -71,4 +71,4 @@ retaining observation provenance and distinguishing observations from reservatio
 A shadow Temporal workflow can then reconcile the same campaign without native
 submission capability. Production adoption needs reviewed schema/roles,
 capacity/restore tests, separate writer ownership and explicit rollout gates.
-No NVMe or host shutdown is required for this metadata-only slice.
+No hardware change or host shutdown is required for this metadata-only slice.

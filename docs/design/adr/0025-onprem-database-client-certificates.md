@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (proposed 2026-10; #1705). In use by the OCR queue database (#967).
 - **Date:** 2026-10
-- **Relates to:** ADR-0009, ADR-0024; #967, #972, #955; home-infra `scripts/lab/queue-ct.sh`
+- **Relates to:** ADR-0009, ADR-0024; #967, #972, #955; the queue container's script in the private operations repository (`<queue script>` below)
 
 ## Context
 
@@ -10,7 +10,7 @@
 strings or stored secrets. It was written for clients of Azure services.
 
 The OCR work queues are moving from Azure Storage Queues to PostgreSQL with pgmq in an on-prem
-container, `usnm-queue` (#967). Its clients are on-prem too: the BOINC claim and collect steps,
+container of its own (#967). Its clients are on-prem too: the BOINC claim and collect steps,
 ingest's producers and the OCR dashboard. On-prem PostgreSQL can't check an Entra token without
 an Azure-hosted login flow, and nothing on-prem accepts inbound connections from Azure. Passwords
 would be stored secrets with no scope beyond the role.
@@ -32,7 +32,7 @@ else:
 3. **TLS 1.3 only.** Clients verify the server certificate against the CA (`sslrootcert`;
    `usnm-store` verifies the host name).
 4. **Client keys stay on the host that uses them**, with the key file root-only (mode 0600). They
-   are copied from the database container to that host through the Proxmox host (`pct pull`,
+   are copied from the database container to that host through the host that holds the containers (`pct pull`,
    `pct push`), never through a workstation, the repository or Key Vault. Certificates last 825
    days.
 
@@ -54,9 +54,9 @@ on-prem database for serving (#955) uses the same model with its own CA and role
   If the CA key is exposed, make a new CA, reissue every certificate, and restart PostgreSQL to
   load the new CA (a restart ends every session).
 
-- Renewal is manual, before the 825 days run out: `queue-ct.sh --issue-client --role <name>`, then
+- Renewal is manual, before the 825 days run out: `<queue script> --issue-client --role <name>`, then
   copy the new certificate and key to the client and restart it.
-- The CA key is in the container's nightly Proxmox Backup Server backups (home-infra #55). Anyone
+- The CA key is in the container's nightly backups. Anyone
   who can restore those can issue certificates, but they can already open the container as
   root.
 - Every new client needs a role, a grant in `setup.sql` and a row in `test_roles.sql`. CI fails if

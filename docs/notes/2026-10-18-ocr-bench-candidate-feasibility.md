@@ -1,6 +1,6 @@
 # OCR candidate feasibility notes — 2026-10-18
 
-This is the independent feasibility portion of [#812](https://github.com/tgoodyear/usnewsmap.com/issues/812). It does not implement or reproduce #810's refreshed-LoC paired protocol. The adapter from #810's merged PR [#816](https://github.com/tgoodyear/usnewsmap.com/pull/816) is available, but #810 reports no verified scan/reference overlap yet, so no paired refreshed-LoC score is possible. No paid resources were used; the bounded CHURRO trial used the already-owned GPU on the storage host under #794 coordination.
+This is the independent feasibility portion of [#812](https://github.com/tgoodyear/usnewsmap.com/issues/812). It does not implement or reproduce #810's refreshed-LoC paired protocol. The adapter from #810's merged PR [#816](https://github.com/tgoodyear/usnewsmap.com/pull/816) is available, but #810 reports no verified scan/reference overlap yet, so no paired refreshed-LoC score is possible. No paid resources were used; the bounded CHURRO trial used the already-owned GPU under #794 coordination.
 
 ## Inputs and machine
 

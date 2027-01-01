@@ -48,7 +48,7 @@ The same fetch can run on an OCR node instead of as `usnm-sset-caj-<env>`, to sp
 1. **Settings.** `USNM_SERIALSET_ONPREM=true` in `infra/env/<env>.json` (through a pull request), and the node's Arc identity's object id in the private setting `USNM_SERIALSET_RUNNER`. The lake's firewall takes its addresses from `USNM_OCR_NODE_IPS`, which the exchange account already uses; check it still holds the home IP (`curl -s https://api.ipify.org` on a node).
 
    ```sh
-   az resource show -g rg-usnm-prod -n usnm-ocr-node3-arcs-prod --resource-type Microsoft.HybridCompute/machines --query identity.principalId -o tsv
+   az resource show -g rg-usnm-prod -n <arc-machine> --resource-type Microsoft.HybridCompute/machines --query identity.principalId -o tsv
    scripts/azure/settings.sh --env prod --key USNM_SERIALSET_RUNNER --value <object id>
    scripts/azure/provision.sh --env prod --what-if   # the policy step adds the lake; the stack adds the IP rule and the grant
    scripts/azure/provision.sh --env prod

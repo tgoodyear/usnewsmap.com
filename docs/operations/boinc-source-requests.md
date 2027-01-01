@@ -135,7 +135,7 @@ Transfer the reviewed proofs to a native maintenance directory, coordinate with
 the existing publication owner and install under the existing bridge mutex:
 
 ```sh
-# On the Proxmox host that holds the BOINC server container (`<onprem-ct>` is its ID), with the proofs already at this explicit container-visible path:
+# On the host that runs the BOINC server container (`<onprem-ct>` is its ID), with the proofs already at this explicit container-visible path:
 pct exec <onprem-ct> -- flock -x -w 120 /run/usnm-boinc-step.lock \
   podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_provenance.py \
   install --input /project/ops/qwen-feed/maintenance/source-recovery/verified.json \

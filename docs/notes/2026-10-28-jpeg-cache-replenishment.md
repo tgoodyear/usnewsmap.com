@@ -2,8 +2,8 @@
 
 For [#911](https://github.com/tgoodyear/usnewsmap.com/issues/911).
 This is implemented and exercised offline, **not installed or accepted on the
-two retained converters**. The enabled, exhausted remote converter on the
-laptop host is not the active quality follower, which is the preparation container. That follower's full
+two retained converters**. The enabled, exhausted remote converter
+is not the active quality follower, which is the preparation container. That follower's full
 index/set reloads do not satisfy this issue's corpus-scale bound.
 
 ## Implementation
