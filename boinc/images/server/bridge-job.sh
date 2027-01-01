@@ -213,6 +213,10 @@
 #                               (USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=0 in bridge.env skips it,
 #                               preview only prints, USNM_SINGLE_PAGE_TIMEOUT_TRIES=1 or 2
 #                               gives fewer tries)
+#                               Then a computer that blocks or has lost an app version's program
+#                               gets one task of that version a day (#2891): usnm-boinc
+#                               start-failures (USNM_START_FAILURE_LIMIT=1 in bridge.env applies
+#                               it, unset or preview only prints, 0 skips it)
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -1051,6 +1055,26 @@ PY
         --journal "$SHARE_DIR/maintenance/single-page-timeouts.jsonl" \
         ${set_aside_args[@]+"${set_aside_args[@]}"} >&2 ||
         log "could not set aside the timed out single pages; the inventory carries on"
+    fi
+    # A computer that blocks or has lost an app version's program gets one task of it a day
+    # (#2891). USNM_START_FAILURE_LIMIT in bridge.env: 1 applies, unset or preview only prints
+    # what it would do, 0 skips the step. Any other value is logged and skips the step. A failure
+    # here never stops the inventory.
+    limit=${USNM_START_FAILURE_LIMIT-preview}
+    case "$limit" in
+      1) limit_args=(--apply) ;;
+      preview) limit_args=() ;;
+      0) ;;
+      *) log "USNM_START_FAILURE_LIMIT must be 1, preview or 0; the step is skipped"
+         limit=0 ;;
+    esac
+    if [ "$limit" != 0 ]; then
+      # The command starts nothing after 90 s and the server ends what it started. The outer limit
+      # is for a command that cannot stop.
+      timeout 120 usnm-boinc start-failures --mysql-defaults-file "$mycnf" \
+        --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database "$DB_NAME" \
+        ${limit_args[@]+"${limit_args[@]}"} >&2 ||
+        log "could not limit the computers that cannot start a program; the inventory carries on"
     fi
     python3 "$TEMPLATES/batch-inventory.py" --mysql-defaults-file "$mycnf" --database "$DB_NAME" \
       --root "$HANDOFF_DIR" --results "$PROJ/results" --nonce "$BATCH_NONCE" \

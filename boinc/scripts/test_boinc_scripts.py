@@ -3540,7 +3540,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         for d in (bindir, templates, handoff):
             os.makedirs(d)
         with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
-            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n')
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n'
+                    '[ "$1" != start-failures ] || exit "${LIMIT_EXIT:-0}"\n')
         os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
         with open(os.path.join(templates, "batch-inventory.py"), "w") as f:
             f.write("import json, sys\nargs = sys.argv[1:]\n"
@@ -3566,6 +3567,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         trusted = "host-trust native-trusted --trust /share/gold/trust.json"
         settle = ("settle --mysql-defaults-file /dev/null --database usnmocr --handoff " + handoff +
                   " --deadline-secs 120 --tries 3 --journal /share/maintenance/single-page-timeouts.jsonl")
+        # #2891: then the computers that cannot start a program, in preview unless bridge.env says 1.
+        limit = ("start-failures --mysql-defaults-file /dev/null"
+                 " --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database usnmocr")
         r = run(BATCH_SCOPE="native-feed-9")
         self.assertEqual(r.returncode, 0, r.stderr)
         scoped = os.path.join(handoff, "scheduler-plans", "native-feed-9")
@@ -3574,22 +3578,22 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(handoff, "scheduler", "inventory.json")))
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, settle + " --apply",
+                             [trusted, settle + " --apply", limit,
                               f"handoff put --from {scoped} --to-url /handoff-state --prefix scheduler/plans/native-feed-9"])
         r = run()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.exists(os.path.join(handoff, "scheduler", "inventory.json")))
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, settle + " --apply",
+                             [trusted, settle + " --apply", limit,
                               f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"])
         # The switch in bridge.env: preview writes nothing, 0 skips the step. A failed step is
         # logged and the inventory is still written.
         put = f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"
-        for extra, lines in (({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "preview"}, [trusted, settle, put]),
-                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "0"}, [trusted, put]),
-                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "1"}, [trusted, settle + " --apply", put]),
-                             ({"SET_ASIDE_EXIT": "1"}, [trusted, settle + " --apply", put])):
+        for extra, lines in (({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "preview"}, [trusted, settle, limit, put]),
+                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "0"}, [trusted, limit, put]),
+                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "1"}, [trusted, settle + " --apply", limit, put]),
+                             ({"SET_ASIDE_EXIT": "1"}, [trusted, settle + " --apply", limit, put])):
             with self.subTest(extra=extra):
                 r = run(**extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -3602,21 +3606,37 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 r = run(USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=value)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(self.log) as f:
-                    self.assertEqual(f.read().splitlines(), [trusted, put])
+                    self.assertEqual(f.read().splitlines(), [trusted, limit, put])
                 self.assertIn("must be 1, preview or 0", r.stderr)
         # The number of tries is 1 to 3, and any other value skips the step too.
         r = run(USNM_SINGLE_PAGE_TIMEOUT_TRIES="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, settle.replace("--tries 3", "--tries 1") + " --apply", put])
+                             [trusted, settle.replace("--tries 3", "--tries 1") + " --apply", limit, put])
         for value in ("", "0", "4", "three"):
             with self.subTest(tries=value):
                 r = run(USNM_SINGLE_PAGE_TIMEOUT_TRIES=value)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(self.log) as f:
-                    self.assertEqual(f.read().splitlines(), [trusted, put])
+                    self.assertEqual(f.read().splitlines(), [trusted, limit, put])
                 self.assertIn("must be 1, 2 or 3", r.stderr)
+        # The switch of the start failures: unset is a preview.
+        settle += " --apply"
+        for extra, lines, said in (
+                ({"USNM_START_FAILURE_LIMIT": "preview"}, [trusted, settle, limit, put], ""),
+                ({"USNM_START_FAILURE_LIMIT": "1"}, [trusted, settle, limit + " --apply", put], ""),
+                ({"USNM_START_FAILURE_LIMIT": "0"}, [trusted, settle, put], ""),
+                ({"USNM_START_FAILURE_LIMIT": ""}, [trusted, settle, put], "must be 1, preview or 0"),
+                ({"USNM_START_FAILURE_LIMIT": "yes"}, [trusted, settle, put], "must be 1, preview or 0"),
+                ({"LIMIT_EXIT": "1"}, [trusted, settle, limit, put], "could not limit")):
+            with self.subTest(extra=extra):
+                r = run(**extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), lines)
+                self.assertIn(said, r.stderr)
+                self.assertEqual(bool(said), "log: " in r.stderr)
         for bad in ("Native-9", "../x", "a/b", "-x"):
             with self.subTest(scope=bad):
                 r = run(BATCH_SCOPE=bad)

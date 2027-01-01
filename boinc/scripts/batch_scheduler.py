@@ -3521,7 +3521,8 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
 
     A page whose own journals name no single current job (two first jobs, a retry chain that
     branches or breaks) is refused too. With `conflicts` it is a conflict instead (#1698), never
-    `settled_elsewhere`, whatever another plan's journal of it says, with the reason as `fault`.
+    `settled_elsewhere`, whatever another plan's journal of it says, with the reason as `fault` and
+    this plan's journals of the page, all of them, as `journals`.
     An image this plan doesn't allow still stops the plan.
 
     `abandoned` (#2146 part 2, with `conflicts`) is a test of another plan's journal: one it
@@ -3603,7 +3604,7 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
             # An operator's to repair, like a conflict with another plan (#1698). Another plan's
             # finished journal of the page must not settle it and hide the fault.
             conflicts[page] = {"plans": sorted({str(record["plan"])[:64] for record in foreign_records.pop(page, ())}),
-                               "own": None, "settled_elsewhere": False, "fault": str(fault)}
+                               "own": None, "settled_elsewhere": False, "fault": str(fault), "journals": history}
             continue
         owned[page] = current
     for page, others in foreign_records.items():
@@ -5286,10 +5287,15 @@ NATIVE_COLLECT_PAUSE = ("collect left a native result unpublished", "a native re
 
 
 def pause_journals(owned, conflicts):
-    """This plan's own journals the native pause counts (#2326): `owned`, plus the own journal of
-    each page passed over for another plan's journal (`conflicts`, #1685), which a tick never
-    collects, so a result held in one keeps the pause until it is settled."""
-    return {**{page: entry["own"] for page, entry in conflicts.items() if entry["own"] is not None}, **owned}
+    """This plan's own journals the native pause counts (#2326), as a list: `owned`, plus the own
+    journal of each page passed over for another plan's journal (`conflicts`, #1685) and every
+    journal of a page whose own journals name no single job (`fault`, #1698). A tick collects
+    neither of these two, so a result held in one keeps the pause until it is settled."""
+    records = list(owned.values())
+    for page, entry in conflicts.items():
+        if page not in owned:
+            records += entry.get("journals") or ([entry["own"]] if entry["own"] is not None else [])
+    return records
 
 
 def native_pause_from_collect(paused):
@@ -7788,11 +7794,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         collected = {job_id for job_id, _ in to_collect}
         # A page passed over for another plan's journal (#1685) is not in `owned`, but its own
         # journal still holds a result: it counts here, or the pause could clear on it (#2326).
-        unsettled = {record["job"]["id"] for record in pause_journals(owned, conflicts).values()
+        unsettled = {record["job"]["id"] for record in pause_journals(owned, conflicts)
                      if not settled(record)}
         unpublished = sorted(unsettled & (collected | set(state.get("native_unpublished", []))))
         state["native_unpublished"] = unpublished
-        kept = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts).values()
+        kept = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts)
                       if kept_by_policy(record))
         if collect_error is not None and not collected & set(unpublished):
             raise collect_error
@@ -7863,7 +7869,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if not count:
                 records = read_records()
                 owned = own(records)
-            still = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts).values()
+            still = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts)
                            if kept_by_policy(record)
                            or (not settled(record) and record["job"]["id"] in state["native_unpublished"]))
             if not still:
