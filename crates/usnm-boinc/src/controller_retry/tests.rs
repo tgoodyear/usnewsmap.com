@@ -1854,10 +1854,54 @@ async fn a_list_reports_each_job_and_a_refusal_stops_none_of_the_others() {
             "exact-identity: 1 jobs, 1 checked, 0 refused".to_owned(),
         ]
     );
+}
 
-    // The list is for this reason only.
-    let other = fx.request(None);
-    assert!(run_list(&jobs, &other, &stores, |_| ()).await.is_err());
+#[tokio::test]
+async fn a_slow_class_list_proves_each_job_in_the_database() {
+    let fx = Fx::new().await;
+    fx.put_live().await;
+    let stores = fx.stores(true);
+    // The first has no journal, so it is refused.
+    let jobs = ["0".repeat(64), fx.id().to_owned()];
+    let request = fx.request(None);
+
+    // A proof too old for one job is too old for the list: nothing is made.
+    let old = Utc::now() - chrono::Duration::seconds(MAX_PROOF_AGE_SECS + 60);
+    fx.put_proof(NONCE, old, 2, 0).await;
+    let refused = run_list(&jobs, &request, &stores, |_| ()).await.unwrap();
+    assert_eq!(refused, 2);
+
+    // So is a job the database has a canonical result for.
+    fx.put_proof(NONCE, Utc::now(), 2, 7).await;
+    let refused = run_list(&jobs, &request, &stores, |_| ()).await.unwrap();
+    assert_eq!(refused, 2);
+
+    fx.put_proof(NONCE, Utc::now(), 2, 0).await;
+    let mut said = Vec::new();
+    let refused = run_list(&jobs, &request, &stores, |line| said.push(line))
+        .await
+        .unwrap();
+    assert_eq!(refused, 1);
+    assert_eq!(said[0], format!("refused {}", jobs[0]));
+    let Outcome::Prepared { child, exported } = fx.run(&request).await.unwrap() else {
+        panic!("expected a prepared child");
+    };
+    assert!(!exported);
+    assert_eq!(said[1], format!("retried {} {child}", jobs[1]));
+    assert_eq!(said[2], "slow-class: 2 jobs, 1 retried, 1 refused");
+    let record: Record = serde_json::from_slice(
+        &fx.handoff
+            .get(&format!("dispatch/jobs/{child}/record.json"))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.job.engine.timeout_secs, 3600);
+    assert_eq!(
+        record.retry.unwrap().provenance.unwrap().reason,
+        Reason::SlowClass
+    );
 }
 
 #[tokio::test]

@@ -1028,9 +1028,10 @@ pub struct ControllerRetryArgs {
     /// The failed parent's job id.
     #[arg(long, required_unless_present = "jobs", conflicts_with = "jobs")]
     job: Option<String>,
-    /// Comma-separated parents, for exact-identity only (#2600): each is checked and retried on
-    /// its own, and a refusal stops none of the others. Prints a line per job (`checked <id>`,
-    /// `retried <id> <child>` or `refused <id>`) and a count, and fails if any was refused.
+    /// Comma-separated parents, all retried for one reason with the same settings: each is checked
+    /// and retried on its own, and a refusal stops none of the others. Prints a line per job
+    /// (`checked <id>`, `retried <id> <child>` or `refused <id>`) and a count, and fails if any was
+    /// refused.
     #[arg(long, value_delimiter = ',')]
     jobs: Vec<String>,
     /// An archive or evidence copy of the parent's journal (and page), when the live hand-off
@@ -1119,8 +1120,9 @@ pub async fn controller_retry(args: ControllerRetryArgs) -> anyhow::Result<()> {
         let refused = run_list(&args.jobs, &request, &stores, |line| println!("{line}")).await?;
         ensure!(
             refused == 0,
-            "{refused} of {} exact-identity jobs refused; see above",
-            args.jobs.len()
+            "{refused} of {} {} jobs refused; see above",
+            args.jobs.len(),
+            args.reason.as_str()
         );
         return Ok(());
     }
@@ -1137,17 +1139,14 @@ pub async fn controller_retry(args: ControllerRetryArgs) -> anyhow::Result<()> {
 }
 
 /// Retries each of `jobs` with `base`'s settings, all against one ledger. A refusal is reported and
-/// stops none of the others. Returns how many were refused.
+/// stops none of the others. Returns how many were refused. The database proof is read and its age
+/// checked for each job, so a list that outlasts it has its last jobs refused, not retried on it.
 async fn run_list(
     jobs: &[String],
     base: &Request<'_>,
     stores: &Stores<'_>,
     mut say: impl FnMut(String),
 ) -> anyhow::Result<usize> {
-    ensure!(
-        base.reason == Reason::ExactIdentity,
-        "--jobs is for --reason exact-identity"
-    );
     let mut tracked = Tracked::default();
     let mut refused = 0;
     for id in jobs {
@@ -1173,7 +1172,8 @@ async fn run_list(
         }
     }
     say(format!(
-        "exact-identity: {} jobs, {} {}, {refused} refused",
+        "{}: {} jobs, {} {}, {refused} refused",
+        base.reason.as_str(),
         jobs.len(),
         jobs.len() - refused,
         if base.dry_run { "checked" } else { "retried" },
