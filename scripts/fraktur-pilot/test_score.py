@@ -166,6 +166,12 @@ class ReadPages(unittest.TestCase):
         self.assertEqual(commands, [])
         self.assertEqual(self.read(0, timeout=20)[0], None)
 
+    def test_a_folder_with_only_models_still_gives_text_and_tsv(self):
+        _, [command] = self.read(0)
+        # Nothing after the folder may be a config file, because the folder may have none.
+        self.assertEqual(command[command.index("/models") + 1:],
+                         ["-c", "tessedit_create_txt=1", "-c", "tessedit_create_tsv=1"])
+
     def test_models_are_looked_for_where_tessdata_best_has_them(self):
         (self.tmp / "script").mkdir()
         for name in ("dan", "script/Fraktur"):

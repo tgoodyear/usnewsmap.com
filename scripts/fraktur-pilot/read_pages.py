@@ -41,6 +41,9 @@ import score
 
 # Each sample's roman model first, then its Fraktur reader, then any second Fraktur reader.
 READERS = score.READERS
+# The text and TSV outputs, set by name. The short forms `txt` and `tsv` are config files that Tesseract
+# looks for in --tessdata, and without them it writes no TSV and still exits with 0.
+OUTPUTS = ("-c", "tessedit_create_txt=1", "-c", "tessedit_create_tsv=1")
 # DenseNet input: 224-pixel patches, a 3 x 3 grid over each window.
 PATCH, PATCHES = 224, 3
 # Where tessdata_best keeps a model that isn't at its root.
@@ -89,7 +92,7 @@ def run_ocr(job):
         try:
             p = subprocess.run(
                 ["tesseract", f.name, str(d / model), "-l", model_path(model), "--psm", "3", "--dpi", "300",
-                 "--tessdata-dir", a.tessdata, "txt", "tsv"],
+                 "--tessdata-dir", a.tessdata, *OUTPUTS],
                 env={**os.environ, "OMP_THREAD_LIMIT": "1"}, stdin=subprocess.DEVNULL, capture_output=True,
                 text=True, errors="replace", timeout=a.timeout)
             status, error = p.returncode, p.stderr.strip()[-500:]
