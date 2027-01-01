@@ -13,8 +13,9 @@ use crate::db::Db;
 /// periods that began in that time. `pages_per_hour` is over the time spent in holds, their waits
 /// included, and `lock_wait_secs` is a hold's waits for its three locks together. `open_slices`
 /// have a submit whose end is not recorded. `scans_missing` counts the pages set aside because the
-/// scan store did not have their scans (#1698), once for each run of a job that looked for them. It is
-/// read through `to_jsonb` because refill.sql may not have been run again since the column was added.
+/// scan store did not have their scans, or had others than their jobs were made from (#1698), once for
+/// each run of a job that looked for them. It is read through `to_jsonb` because refill.sql may not have
+/// been run again since the column was added.
 const REFILLS: &str = "
     WITH h AS (
       SELECT *, extract(epoch FROM ended_at - started_at)::float8 AS secs,

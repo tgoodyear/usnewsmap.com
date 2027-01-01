@@ -41,7 +41,8 @@ class PushKeepPage(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         fetched = data if fetched is None else fetched
-        side = {"bytes": len(fetched), "sha256": hashlib.sha256(fetched).hexdigest(), "format": "jpeg"}
+        side = {"bytes": len(fetched), "sha256": hashlib.sha256(fetched).hexdigest(), "format": "jpeg",
+                "loc_url": f"https://tile.example/{page}", "iiif_base": f"https://tile.example/iiif/{page}"}
         if ext == "jp2":
             side.update(format="jp2", md5=hashlib.md5(fetched, usedforsecurity=False).hexdigest())
         Path(f"{path}.json").write_text(json.dumps(side))
@@ -659,6 +660,56 @@ class PushKeepPage(unittest.TestCase):
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", data=bytes.fromhex(JP2_VECTORS["complete: one tile"]["hex"]))
         r = self.run_push("nbu_gage/sn1/1890-05-03/1/7", extra=["--skip-truncated"])
         self.assertEqual((r.returncode, r.stdout.splitlines()), (0, ["pushed keep/nbu_gage/sn1/1890-05-03/1/7.jp2"]))
+
+    def journaled(self, page, **other):
+        """--journaled-scan for the job made from the scan that `page` has now."""
+        side = {**json.loads(next(self.root.glob(f"*/{page}.*.json")).read_text()), **other}
+        fields = [side["loc_url"], side["iiif_base"], side["sha256"], side["bytes"], side.get("md5") or ""]
+        digest = hashlib.sha256("".join(f"{field}\n" for field in fields).encode()).hexdigest()
+        return ["--journaled-scan", f"{page}={digest}"]
+
+    def test_a_scan_that_is_not_the_jobs_replaces_no_staged_copy(self):
+        # #1698: the page's job was made from the scan that is staged.
+        page, other = "nbu_gage/sn1/1890-05-03/1/7", "nbu_gage/sn1/1890-05-03/1/8"
+        for n in (page, other):
+            self.scan(n, "jp2")
+        job = self.journaled(page)
+        pushed = [f"pushed keep/{page}.jp2", f"pushed keep/{other}.jp2"]
+        for _ in range(2):  # the same scan is staged again
+            stage, r = self.stage_push(page, other, extra=job)
+            self.assertEqual((r.returncode, r.stdout.splitlines()), (0, pushed), r.stderr)
+        staged = stage / f"keep/{page}.jp2"
+        before = staged.stat()
+        self.scan(page, "jp2", data=b"another")
+        sidecar = self.root / f"keep/{page}.jp2.json"
+        cases = {"another scan": sidecar.read_text()}
+        self.scan(page, "jp2", data=b"another", fetched=b"scan")
+        cases["another file beside the job's sidecar"] = sidecar.read_text()
+        for name, side in cases.items():
+            with self.subTest(name):
+                sidecar.write_text(side)
+                stage, r = self.stage_push(page, other, extra=job)
+                self.assertEqual((r.returncode, r.stdout.splitlines()), (3, [pushed[1], f"changed {page}"]), r.stderr)
+        self.scan(page, "jp2")
+        good = json.loads(sidecar.read_text())
+        for name, side in (("another address", json.dumps({**good, "loc_url": "https://tile.example/other"})),
+                           ("a sidecar that can't be read", "{")):
+            with self.subTest(name):
+                sidecar.write_text(side)
+                stage, r = self.stage_push(page, other, extra=job)
+                self.assertEqual((r.returncode, r.stdout.splitlines()), (3, [pushed[1], f"changed {page}"]), r.stderr)
+        self.assertEqual(staged.read_bytes(), b"scan")
+        self.assertEqual((staged.stat().st_ino, staged.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        # Nothing is uploaded either, and a page alone is no sign of a store that is gone.
+        r = self.run_push(page, extra=job)
+        self.assertEqual((r.returncode, r.stdout), (3, f"changed {page}\n"), r.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_a_journaled_scan_is_one_of_the_pages(self):
+        page = "nbu_gage/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2")
+        for value, why in ((f"{page}=abc", "is <page>=<sha256>"), (f"{page}9={'a' * 64}", "is not a --keep-page page")):
+            self.assert_stopped(self.run_push(page, extra=["--journaled-scan", value]), why)
 
     def test_refuses_a_path_that_is_not_a_page(self):
         for bad in ("../x/y/1890-05-03/1/7", "nbu_gage/sn1/1890-05-03/1", "NBU/sn1/1890-05-03/1/7"):

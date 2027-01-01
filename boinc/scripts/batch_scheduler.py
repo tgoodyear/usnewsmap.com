@@ -1498,6 +1498,13 @@ class Admission:
                 self._file = None
 
 
+def scan_digest(scan):
+    """What a job's id takes from its scan, as push-boinc-scan.sh --journaled-scan compares it with the
+    scan that is there now."""
+    fields = [scan["url"], scan["iiif_base"], scan["sha256"], scan["bytes"], scan.get("md5") or ""]
+    return hashlib.sha256("".join(f"{field}\n" for field in fields).encode()).hexdigest()
+
+
 def renew_entry(doc_id, message, claimed_at):
     """One claim in the list a renew step takes."""
     return f"{doc_id}:{message}" + (f":{claimed_at}" if claimed_at else "")
@@ -1512,8 +1519,9 @@ class Transport:
                  renew_batch=None,
                  collect_worker=False):
         self.config = config
-        # Of this tick (#1698): the scans that a push found, and those that it did not.
-        self.pushed_now, self.scans_missing = set(), set()
+        # Of this tick (#1698): the scans that a push found, those that it did not, and those that are
+        # not the ones their pages' jobs were made from.
+        self.pushed_now, self.scans_missing, self.scans_changed = set(), set(), set()
         # --refill-worker: this plan's journals may move while the host reads them too.
         self.refill_worker = refill_worker
         # --collect-worker: so may they while the collect worker publishes.
@@ -2578,7 +2586,9 @@ class Transport:
         each execution then reads only its own pages' journals, and a multi-batch one names each
         journal's page (HANDOFF_JOB_PAGES) so each base batch's run reads only its own. A page whose
         scan the push no longer finds is not exported either, and the others are (#1698): it is in
-        `export_gone` after the call, for the caller to settle (settle_export_gone)."""
+        `export_gone` after the call, for the caller to settle (settle_export_gone). So is a page that
+        has a job (`journaled_scan`) made from another scan than the one there now: nothing of it is
+        staged."""
         queue = self.config.get("source") == "queue"
         self.export_gone = set()
         truncated_pages = {}
@@ -2604,7 +2614,10 @@ class Transport:
             if stale:
                 # Checked as a first push is (#1457): a scan that was cut short, or became so
                 # after its first push, is not sent again.
-                found, missing, truncated = self.push_pages(stale)
+                journaled = {page["scan_base"]: page["journaled_scan"] for page in pages
+                             if page.get("journaled_scan") and page.get("scan_base") in stale}
+                found, missing, truncated = self.push_pages(
+                    stale, **({"journaled": journaled} if journaled else {}))
                 self.export_gone = {page["page"] for page in pages if page.get("scan_base") in missing}
                 pages = [page for page in pages if page["page"] not in self.export_gone]
                 truncated_pages = {page["page"]: truncated[page["scan_base"]] for page in pages
@@ -2877,12 +2890,15 @@ class Transport:
                 pass
         return summary["claims"]
 
-    def push_pages(self, bases, skip_truncated=None):
+    def push_pages(self, bases, skip_truncated=None, journaled=None):
         """push_page_step for each STEP_IDS of `bases`, merged: one push run stays well inside
-        its timeout however many pages a tick handles."""
-        found, missing, truncated = {}, [], {}
+        its timeout however many pages a tick handles. `journaled` has the scan_digest of the bases
+        whose page has a job: one that is another scan now counts as missing, and is in
+        `scans_changed`."""
+        found, missing, truncated, changed = {}, [], {}, set()
         for group in chunks(bases):
-            f, m, t = self.push_page_step(group, skip_truncated)
+            f, m, t, c = self.push_page_step(group, skip_truncated, journaled)
+            changed.update(c)
             found.update(f)
             missing += m
             truncated.update(t)
@@ -2893,28 +2909,40 @@ class Transport:
                        "pages": len(missing), "first": sorted(missing)[:50],
                        "message": "the kept scan is not in the scan store: these pages are left out and the "
                                   "others go on; nothing is fetched again"})
-        return found, missing, truncated
+        if changed:
+            self.scans_changed.update(changed)
+            log_event({"event": "boinc_batch_scans_changed", "schema_version": 1, "plan": self.config["plan"],
+                       "pages": len(changed), "first": sorted(changed)[:50],
+                       "message": "the kept scan is not the one the page's prepared job was made from: these "
+                                  "pages are left out, their staged copies are not replaced, and the others go on"})
+        return found, missing + sorted(changed), truncated
 
     @timed("push")
-    def push_page_step(self, bases, skip_truncated=None):
+    def push_page_step(self, bases, skip_truncated=None, journaled=None):
         """Push the cached scans of claimed pages, finding each one's format on the scan server.
         Returns ({base: path under scans/}, [bases with no cached scan], {base: why its JP2 is
-        cut short at LoC}); the last is empty unless the JP2s are checked (skip_truncated)."""
+        cut short at LoC}, [bases that are not the scan in `journaled`]); the third is empty unless the
+        JP2s are checked (skip_truncated)."""
         check = self.skip_truncated if skip_truncated is None else skip_truncated
         argv = self.push_args(skip_truncated=check)
         for base in bases:
             # The script names a page by where the fetcher files it under keep/, without "keep/".
             require(base.startswith("keep/"), "claimed scan is not under keep/")
             argv += ["--keep-page", base[len("keep/"):]]
+        for base in bases:
+            if base in (journaled or {}):
+                argv += ["--journaled-scan", f"{base[len('keep/'):]}={journaled[base]}"]
         route = "onprem" if "--to-onprem" in argv else "azure"
         output = self.run(argv, "cached scan push", ok=(0, 3), execution_route=f"{route}/scans")
-        pushed, missing, truncated = {}, [], {}
+        pushed, missing, truncated, changed = {}, [], {}, []
         for line in output.splitlines():
             kind, _, value = line.partition(" ")
             if kind == "pushed":
                 pushed[value] = value
             elif kind == "missing":
                 missing.append("keep/" + value)
+            elif kind == "changed":
+                changed.append("keep/" + value)
             elif kind == "truncated" and check:
                 page, _, reason = value.partition(" ")
                 truncated["keep/" + page] = reason
@@ -2923,15 +2951,17 @@ class Transport:
             match = [rel for rel in pushed if rel.startswith(f"{base}.")]
             if match:
                 found[base] = match[0]
-        require(set(found) | set(missing) | set(truncated) == set(bases)
-                and len(found) + len(missing) + len(truncated) == len(bases),
+        require(set(found) | set(missing) | set(truncated) | set(changed) == set(bases)
+                and len(found) + len(missing) + len(truncated) + len(changed) == len(bases),
                 "scan push did not account for every claimed page")
         counts = self.timings.scan_pages.setdefault(route, {"pushed": 0, "missing": 0})
         counts["pushed"] += len(found)
         counts["missing"] += len(missing)
         if truncated:
             counts["source_truncated"] = counts.get("source_truncated", 0) + len(truncated)
-        return found, missing, truncated
+        if changed:
+            counts["changed"] = counts.get("changed", 0) + len(changed)
+        return found, missing, truncated, changed
 
     @timed("release")
     def release(self, claims):
@@ -4314,9 +4344,10 @@ class QueueFeed:
         """Extend the leases of the claims this plan still holds (#2146), so a page held past
         its lease (its scan is slow to come, the export waits) doesn't come back to the queue for
         another plan to claim. A claim is renewed when its page's journal here (`journals`: page
-        -> this plan's current journal) isn't settled, or it has none yet, and more than half
-        of its lease has gone; a claim recorded without its lease is due. At most renew_quota a
-        tick, those whose lease ends first, in steps of renew_batch, or fewer when
+        -> this plan's current journal) isn't settled, or it has none yet, or only the one that its
+        deadline retry is to replace, and more than half of its lease has gone; a claim recorded
+        without its lease is due. At most renew_quota a tick, those whose lease ends first, in
+        steps of renew_batch, or fewer when
         their list would be longer than RENEW_LIST_CHARS. A failed renewal is logged and the tick
         goes on; a claim no longer held is marked `lease_lost` and logged, and nothing is deleted."""
         renew = getattr(self.transport, "renew", None)
@@ -4332,9 +4363,14 @@ class QueueFeed:
             # The message of a rebuilt failed job (`archived_failed`) has no outcome yet: its claim
             # is kept until an operator settles it, or the message would come back every lease. Nor
             # has a failed job's until its dead letter went (#1698): the step needs the claim held.
-            unlettered = (journal is not None and journal["stage"] == "failed"
-                          and journal["job"]["id"] not in self.state.get("dead_lettered", {}))
-            if journal is not None and settled(journal) and not journal.get("archived_failed") and not unlettered:
+            # Nor has the newer message of a deadline retry that no export has built a job for yet: its
+            # scan may be missing for longer than the lease (#1698).
+            failed = journal["job"]["id"] if journal is not None and journal["stage"] == "failed" else None
+            unlettered = failed is not None and failed not in self.state.get("dead_lettered", {})
+            unexported = (failed is not None and claim.get("supersedes") == failed
+                          and "export_truncated" not in claim)
+            if (journal is not None and settled(journal) and not journal.get("archived_failed")
+                    and not unlettered and not unexported):
                 continue
             start, until = claim.get("lease_from"), claim.get("lease_until")
             if type(start) is int and type(until) is int and now < start + (until - start) / 2:
@@ -4551,11 +4587,11 @@ class QueueFeed:
             self.persist()
 
     def settle_export_gone(self, gone, selected, journaled=None):
-        """Pages that an export left out because the push no longer finds their scans (#1698): given
-        back as a first push's are (fill), and dropped from `selected` so they aren't waited for. A
-        page with a journal (a prepared one, or a deadline retry's failed one) keeps its claim and
-        its allocation, which the journal's ownership check needs. The next tick looks for its scan
-        again, so it goes out once the scan is back."""
+        """Pages that an export left out because the push no longer finds their scans, or finds others
+        than their jobs were made from (#1698): given back as a first push's are (fill), and dropped
+        from `selected` so they aren't waited for. A page with a journal (a prepared one, or a deadline
+        retry's failed one) keeps its claim and its allocation, which the journal's ownership check
+        needs. The next tick looks for its scan again, so it goes out once the scan is back."""
         gone = [page for page in gone if page not in (journaled or {})]
         if not gone:
             return
@@ -8224,11 +8260,16 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # retry adds its own, a bundle one for all its pages), so the pages a tick exports
             # bound the journals it adds by the room left under the mark, counted under the lock.
             export = export[:min(refill, journal_room())]
-            # A page left `prepared` is exported again as the job it was: with its own worker.
+            # A page left `prepared` is exported again as the job it was: with its own worker, and from
+            # the scan it was made from (#1698).
             by_image = {}
             for page in export:
                 left = owned.get(page["page"])
-                image = left["job"]["engine"]["image"] if left and left["stage"] == "prepared" else config["image"]
+                image = config["image"]
+                if left and left["stage"] == "prepared":
+                    image = left["job"]["engine"]["image"]
+                    if left["job"].get("scan"):
+                        page = dict(page, journaled_scan=scan_digest(left["job"]["scan"]))
                 by_image.setdefault(image, []).append(page)
             # An export step: WIDE_STEP_IDS pages and journals of one image.
             groups = [(image, group) for image, pages in by_image.items() for group in chunks(pages, WIDE_STEP_IDS)]
@@ -8584,6 +8625,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     scans_missing = sorted(getattr(transport, "scans_missing", ()))
     if scans_missing:
         alerts.append({"code": "scan_missing", "pages": len(scans_missing), "first": scans_missing[:5]})
+    scans_changed = sorted(getattr(transport, "scans_changed", ()))
+    if scans_changed:
+        alerts.append({"code": "scan_changed", "pages": len(scans_changed), "first": scans_changed[:5]})
     lasting = lasting_claim_conflicts(state, now, int(config.get("lease_hours") or 24))
     if lasting:
         alerts.append({"code": "claim_conflict", "pages": lasting})
@@ -8643,6 +8687,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "claim_conflicts": lasting,
         "dead_letters_failed": len(unlettered),
         "scans_missing": len(scans_missing),
+        "scans_changed": len(scans_changed),
         "settled_elsewhere": len(conflicts) - len(disputed),
         "superseded_reservations": len(superseded),
         "stood_down": sum(1 for entry in conflicts.values() if entry.get("stood_down")),

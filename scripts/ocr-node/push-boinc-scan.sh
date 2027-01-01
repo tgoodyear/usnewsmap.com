@@ -9,7 +9,7 @@
 #     [--scan ...] [--manifest /tank/ocr/manifests/<version>/manifest.parquet]
 #     [--scans-root /tank/ocr/scans] [--manifests-root /tank/ocr/manifests] [--what-if]
 #   push-boinc-scan.sh --account <exchange account> --keep-page <batch>/<lccn>/<date>/<edition>/<seq> ...
-#     [--skip-truncated]
+#     [--skip-truncated] [--journaled-scan <page>=<digest> ...]
 #
 # --keep-page names a page by where the fetcher files it (keep/<that path>.jp2 or .jpg), for
 # pages that came off the work queues, whose scan format nobody has said. The fetcher's buffer
@@ -33,6 +33,12 @@
 # <reason>` instead, with exit 3 as for a missing page, so the caller can keep it from OCR. Only
 # a JP2 that is what its sidecar records (size, sha256, the bag's md5) is judged: a copy damaged
 # here is pushed as before, with a warning, and export's own check against the sidecar stops it.
+#
+# --journaled-scan (#1698) is for a --keep-page page that has a job already. The job's id comes from its
+# scan, so an export of other bytes would make a second job for the page. <digest> is the sha256 of the
+# scan's url, iiif_base, sha256, size and md5 (empty if it has none) as the job has them, one a line
+# with a newline after each. When the file or its sidecar says anything else, the page is not pushed, its
+# staged copy stays as it is, and it is named as `changed <page>`, with exit 3 as for a missing page.
 #
 # --to-onprem (#1116) sends the --keep-page scans to the BOINC host instead of the container: a
 # tar of copies, named keep/<that path>.<ext> with their sidecars, piped to the controller's step
@@ -66,6 +72,7 @@ set -euo pipefail
 usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0" >&2; exit 2; }
 ACCOUNT="" MANIFEST="" SCANS_ROOT=/tank/ocr/scans MANIFESTS_ROOT=/tank/ocr/manifests WHAT_IF=false
 SCANS=() KEEP_PAGES=() TO_ONPREM=false ONPREM_ENV=prod STEP_CMD=() SKIP_TRUNCATED=false ONPREM_STAGE="" IN_PLACE=()
+JOURNALED=()
 while [ $# -gt 0 ]; do
   case $1 in
     --account) [ $# -ge 2 ] || usage; ACCOUNT=$2; shift 2 ;;
@@ -81,6 +88,7 @@ while [ $# -gt 0 ]; do
     --onprem-stage) [ $# -ge 2 ] || usage; ONPREM_STAGE=${2%/}; shift 2 ;;
     --in-place) [ $# -ge 2 ] || usage; IN_PLACE+=("${2%/}"); shift 2 ;;
     --skip-truncated) SKIP_TRUNCATED=true; shift ;;
+    --journaled-scan) [ $# -ge 2 ] || usage; JOURNALED+=("$2"); shift 2 ;;
     -h | --help) usage ;;
     *) echo "error: unknown argument: $1" >&2; usage ;;
   esac
@@ -94,7 +102,7 @@ CONTAINER=boinc-handoff
 # Blob names are /-separated segments of [A-Za-z0-9._-], starting with a letter or digit
 # (usnm_store::validate_path), so the hand-off job can copy them.
 segments='^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$'
-uploads=() missing=() staged=() unstaged=() pushed=() found_pages=() truncated=()
+uploads=() missing=() staged=() unstaged=() pushed=() found_pages=() truncated=() changed=()
 [ -z "$ONPREM_STAGE" ] || $TO_ONPREM || die "--onprem-stage goes with --to-onprem"
 [ ${#IN_PLACE[@]} -eq 0 ] || [ -n "$ONPREM_STAGE" ] || die "--in-place goes with --onprem-stage"
 for dir in ${IN_PLACE[@]+"${IN_PLACE[@]}"}; do
@@ -112,6 +120,13 @@ if $TO_ONPREM; then
   [ ${#SCANS[@]} -eq 0 ] || die "--to-onprem takes --keep-page pages only"
   [[ $ONPREM_ENV =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "--onprem-env is an environment name"
 fi
+declare -A digests=()
+for j in ${JOURNALED[@]+"${JOURNALED[@]}"}; do
+  [[ $j =~ ^([^=]+)=([0-9a-f]{64})$ ]] || die "--journaled-scan is <page>=<sha256>"
+  [[ " ${KEEP_PAGES[*]-} " == *" ${BASH_REMATCH[1]} "* ]] ||
+    die "--journaled-scan ${BASH_REMATCH[1]} is not a --keep-page page"
+  digests[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+done
 # A page the fetcher filed under keep/ (or, failing that, buffer/) is pushed under its keep/ name.
 for p in ${KEEP_PAGES[@]+"${KEEP_PAGES[@]}"}; do
   [[ $p =~ ^[a-z]{2,10}_[A-Za-z0-9_]+/[A-Za-z0-9_-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]+/[0-9]+$ ]] ||
@@ -140,6 +155,36 @@ for p in ${missing[@]+"${missing[@]}"}; do
 done
 [ ${#missing[@]} -le "$MAX_MISSING" ] ||
   die "${#missing[@]} of ${#KEEP_PAGES[@]} scans are missing, more than $MAX_MISSING: is the whole scan store there?"
+# Before anything is staged or sent: a page whose job was made from another scan is left out.
+if [ ${#digests[@]} -gt 0 ]; then
+  args=() kept=()
+  for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
+    p=${found_pages[i]}
+    if [ -n "${digests[$p]-}" ]; then args+=("$p" "${found_pages[i + 1]}" "${digests[$p]}"); fi
+  done
+  out=$(python3 -I -c '
+import hashlib, json, sys
+args = sys.argv[1:]
+for page, path, journaled in zip(args[::3], args[1::3], args[2::3]):
+    with open(path, "rb") as f:
+        data = f.read()
+    with open(path + ".json", "rb") as f:
+        side = f.read()
+    try:
+        side = json.loads(side)
+        fields = [side["loc_url"], side["iiif_base"], side["sha256"], side["bytes"], side.get("md5") or ""]
+        same = (hashlib.sha256("".join(f"{field}\n" for field in fields).encode()).hexdigest() == journaled
+                and (hashlib.sha256(data).hexdigest(), len(data)) == (side["sha256"], side["bytes"]))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        same = False
+    print("same" if same else "changed", page)
+' ${args[@]+"${args[@]}"}) || die "can't compare the scans with their jobs"
+  for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
+    p=${found_pages[i]}
+    if [[ $'\n'$out$'\n' == *$'\n'"changed $p"$'\n'* ]]; then changed+=("$p"); else kept+=("${found_pages[@]:i:3}"); fi
+  done
+  found_pages=(${kept[@]+"${kept[@]}"})
+fi
 # One line a JP2, in order: `ok`, or `truncated` and a tab and why.
 checks=()
 if $SKIP_TRUNCATED; then
@@ -239,7 +284,8 @@ if $TO_ONPREM && [ -n "$ONPREM_STAGE" ]; then
   for name in ${pushed[@]+"${pushed[@]}"}; do echo "pushed $name"; done
   for p in ${missing[@]+"${missing[@]}"}; do echo "missing $p"; done
   for t in ${truncated[@]+"${truncated[@]}"}; do echo "truncated $t"; done
-  [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] || exit 3
+  for p in ${changed[@]+"${changed[@]}"}; do echo "changed $p"; done
+  [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] && [ ${#changed[@]} -eq 0 ] || exit 3
   exit 0
 fi
 if $TO_ONPREM; then
@@ -264,7 +310,8 @@ if $TO_ONPREM; then
   fi
   for p in ${missing[@]+"${missing[@]}"}; do echo "missing $p"; done
   for t in ${truncated[@]+"${truncated[@]}"}; do echo "truncated $t"; done
-  [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] || exit 3
+  for p in ${changed[@]+"${changed[@]}"}; do echo "changed $p"; done
+  [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] && [ ${#changed[@]} -eq 0 ] || exit 3
   exit 0
 fi
 for s in ${SCANS[@]+"${SCANS[@]}"}; do
@@ -303,4 +350,5 @@ for ((i = 0; i < ${#uploads[@]}; i += 2)); do
 done
 for p in ${missing[@]+"${missing[@]}"}; do echo "missing $p"; done
 for t in ${truncated[@]+"${truncated[@]}"}; do echo "truncated $t"; done
-[ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] || exit 3
+for p in ${changed[@]+"${changed[@]}"}; do echo "changed $p"; done
+[ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] && [ ${#changed[@]} -eq 0 ] || exit 3
