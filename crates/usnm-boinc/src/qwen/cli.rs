@@ -198,12 +198,14 @@ pub enum QwenCommands {
         target: crate::qwen::submit::Target,
         #[arg(long)]
         model_dir: Option<PathBuf>,
-        /// Stage and verify the shared model files against weights.lock, submit nothing, and exit.
-        /// It takes no step lock; run it before the submission that does.
+        /// Stage and verify the shared model files against weights.lock, record the check in the
+        /// root, submit nothing, and exit. It takes no step lock; run it before the submission
+        /// that does.
         #[arg(long, conflicts_with = "models_prechecked")]
         models_only: bool,
-        /// The model files were verified by an earlier `--models-only` run: accept a staged file of
-        /// its source's size instead of hashing several GiB again, and fail on one that is missing.
+        /// The model files were verified by an earlier `--models-only` run on this root: accept a
+        /// staged file that has not changed since instead of hashing several GiB again, hash one
+        /// that has, and fail on one that is missing or wrong.
         #[arg(long)]
         models_prechecked: bool,
     },

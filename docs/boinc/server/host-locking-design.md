@@ -52,7 +52,7 @@ Three things follow:
 
 **`usnm-boinc-step.lock`**, always exclusive. It is taken by:
 
-- `onprem-step.sh` for every `bridge:*` step except `quality-stage`, `spool-out` and `batch-inventory`. That covers `submit-remote`, `gold-onboard`, `gold-promote`, `native-spot`, `container-spot` and `register-apps`.
+- `onprem-step.sh` for every `bridge:*` step except `quality-stage`, `qwen-models`, `spool-out` and `batch-inventory`. That covers `submit-remote`, `gold-onboard`, `gold-promote`, `native-spot`, `container-spot` and `register-apps`.
 - The quality feed: `quality-ship.sh`, `qwen_shipment.py`, `qwen_feed.py`, `quality_results*.py` and `qe_loc_server.sh`.
 - `usnm-qwen-cohort-auto.service`, `onprem_artifacts.py` and `onprem_acceptance.py`.
 - The archive bridge (`archive_history.py bridge`).
@@ -83,6 +83,8 @@ Hold times: Qwen ships and quality collects hold it for 5–17 minutes (from the
 Hold times: export is 69 s at the median, collect 75 s (p90 209 s), claim 39 s. These are shared holds, so the plans' hand-off steps already overlap one another.
 
 **`usnm-boinc-stage.lock`** is used by `bridge:quality-stage` only.
+
+**`usnm-boinc-models.lock`** is used by `bridge:qwen-models` only, the check of the shared model files that a native `qwen-submit` runs before it takes the step lock. It keeps two checks from reading the same files at once. Nothing depends on it for safety.
 
 ### Locks on the controller host
 

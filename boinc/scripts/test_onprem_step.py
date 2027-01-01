@@ -1537,6 +1537,93 @@ class OnpremStep(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("handoff-image is not sha256", done.stderr)
 
+    QWEN_SUBMIT = ("--env", "prod", "--step", "qwen-submit", "--wait-mins", "2",
+                   "--var", "QWEN_CAMPAIGN=x08-probe", "--var", "QWEN_MAX=250")
+
+    def run_qwen_submit(self, *extra, models="exit 0"):
+        """(the run, its steps in order), each step as (name, is the step lock free, its settings)
+        seen from inside the step's container. `models` is what the qwen-models container does."""
+        import shlex
+
+        bin_dir, run_dir = Path(self.conf.name, "bin"), Path(self.conf.name, "run")
+        for directory in (bin_dir, run_dir):
+            directory.mkdir(exist_ok=True)
+        steps = Path(self.conf.name, "steps")
+        steps.write_text("")
+        flock, lock = shlex.quote(shutil.which("flock")), shlex.quote(str(run_dir / "usnm-boinc-step.lock"))
+        podman = bin_dir / "podman"
+        podman.write_text(
+            "#!/usr/bin/env bash\n"
+            "while [ $# -gt 0 ]; do [ \"$1\" != --env-file ] || envfile=$2; shift; done\n"
+            "step=$(sed -n 's/^BRIDGE_STEP=//p' \"$envfile\")\n"
+            f"if {flock} -n {lock} true; then free=free; else free=held; fi\n"
+            f"echo \"$step $free $(grep ^QWEN_ \"$envfile\" | tr '\\n' ' ')\" >> {shlex.quote(str(steps))}\n"
+            f"[ \"$step\" != qwen-models ] || {{ {models}; }}\n")
+        podman.chmod(0o755)
+        env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "USNM_BOINC_CONF": self.conf.name,
+               "USNM_BOINC_STEP_RUN": str(run_dir),
+               "USNM_BOINC_LOCK_LOG": str(Path(self.conf.name, "locks.jsonl"))}
+        done = subprocess.run(["bash", str(SCRIPT), *self.QWEN_SUBMIT, *extra],
+                              env=env, capture_output=True, text=True, timeout=30)
+        seen = [line.split(maxsplit=2) for line in steps.read_text().splitlines()]
+        return done, [(step, free, settings.split()) for step, free, settings in seen]
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_a_native_qwen_submit_checks_the_models_before_it_takes_the_step_lock(self):
+        target = ("--var", "QWEN_TARGET=native-xiaomi")
+        settings = ["QWEN_CAMPAIGN=x08-probe", "QWEN_MAX=250", "QWEN_TARGET=native-xiaomi"]
+        done, steps = self.run_qwen_submit(*target)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(steps, [("qwen-models", "free", settings),
+                                 ("qwen-submit", "held", [*settings, "QWEN_MODELS_PRECHECKED=1"])])
+        # The caller reads one name, the submission's.
+        self.assertRegex(done.stdout, r"\Ausnm-boinc-step-\S+-qwen-submit\n\Z")
+        self.assertEqual([(e["phase"], e["lock"]) for e in self.lock_events()],
+                         [("acquired", "usnm-boinc-models.lock"), ("released", "usnm-boinc-models.lock"),
+                          ("acquired", "usnm-boinc-step.lock"), ("released", "usnm-boinc-step.lock")])
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_a_failed_model_check_leaves_it_to_the_submission(self):
+        # So does a server image from before the step, which refuses its name.
+        done, steps = self.run_qwen_submit("--var", "QWEN_TARGET=native-8b", models="exit 1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("were not checked before the step lock", done.stderr)
+        self.assertEqual([step for step, _, _ in steps], ["qwen-models", "qwen-submit"])
+        self.assertFalse([s for s in steps[1][2] if s.startswith("QWEN_MODELS")], steps)
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_the_model_check_waits_for_no_step_and_uses_up_the_submissions_time(self):
+        import fcntl
+
+        run_dir = Path(self.conf.name, "run")
+        run_dir.mkdir()
+        with (run_dir / "usnm-boinc-step.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            done, steps = self.run_qwen_submit("--var", "QWEN_TARGET=native-xiaomi")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("another bridge step is running", done.stderr)
+            self.assertEqual([step for step, _, _ in steps], ["qwen-models"])
+        done, _ = self.run_qwen_submit("--var", "QWEN_TARGET=native-xiaomi", models="sleep 2.1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        left = int(re.search(r"running qwen-submit as \S+ for up to (\d+) seconds", done.stderr)[1])
+        self.assertLessEqual(left, 118)
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_a_container_qwen_submit_has_no_models_to_check(self):
+        for extra in ((), ("--var", "QWEN_TARGET=container-8b")):
+            with self.subTest(extra=extra):
+                done, steps = self.run_qwen_submit(*extra)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual([step for step, _, _ in steps], ["qwen-submit"])
+                self.assertFalse([s for s in steps[0][2] if s.startswith("QWEN_MODELS")], steps)
+
+    def test_what_if_names_the_model_check(self):
+        done = self.run_step(*self.QWEN_SUBMIT, "--var", "QWEN_TARGET=native-xiaomi", "--what-if")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("would first run the step qwen-models", done.stdout)
+        done = self.run_step(*self.QWEN_SUBMIT, "--what-if")
+        self.assertNotIn("qwen-models", done.stdout)
+
     def test_stage_image_applies_to_quality_stage_only(self):
         image = "sha256:" + "c" * 64
         stage = Path(self.conf.name, "stage-image")

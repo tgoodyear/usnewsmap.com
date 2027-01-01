@@ -256,6 +256,51 @@ class GoldOnboardShare(unittest.TestCase):
         self.assertEqual(self.run_tail("[]", 3), (["[]", "rc=3"], True))
 
 
+class QwenSubmit(unittest.TestCase):
+    """bridge-job.sh's two Qwen submission steps, with a usnm-boinc that prints its arguments."""
+
+    def arm(self, step):
+        text = (HERE / "bridge-job.sh").read_text()
+        start = text.index(f"\n  {step})\n") + 1
+        return text[start:text.index(" ;;\n  ", text.index("usnm-boinc qwen submit", start)) + 3]
+
+    def run_step(self, step, status=0, **env):
+        with tempfile.TemporaryDirectory(prefix="qwen-submit-") as directory:
+            directory = Path(directory)
+            stub = directory / "usnm-boinc"
+            stub.write_text(f"#!/bin/sh\necho \"$*\"\nexit {status}\n")
+            stub.chmod(0o755)
+            script = ("set -euo pipefail\n"
+                      'fail() { echo "$*" >&2; exit 64; }\n'
+                      'share_readable() { shift; echo "walked $*"; }\n'
+                      f"PROJ=/p\nQWEN=/q\ncase {step} in\n" + self.arm(step) + "\nesac\n")
+            base = {k: v for k, v in os.environ.items() if not k.startswith("QWEN_")}
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env={**base, **env, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}"})
+            return done.returncode, done.stdout.splitlines(), done.stderr
+
+    def test_the_model_step_submits_nothing(self):
+        self.assertEqual(self.run_step("qwen-models", QWEN_TARGET="native-xiaomi")[:2],
+                         (0, ["qwen submit --root /q --project /p --target native-xiaomi --models-only"]))
+        self.assertEqual(self.run_step("qwen-models", status=3)[0], 3)
+
+    def test_submission_skips_the_model_hashing_only_when_told_they_were_checked(self):
+        submit = "qwen submit --root /q --project /p --target native-xiaomi --max-units 250"
+        for env, extra in (({}, ""), ({"QWEN_MODELS_PRECHECKED": "0"}, ""),
+                           ({"QWEN_MODELS_PRECHECKED": "1"}, " --models-prechecked")):
+            with self.subTest(env=env):
+                code, out, _ = self.run_step("qwen-submit", QWEN_TARGET="native-xiaomi", QWEN_MAX="250", **env)
+                # The templates are made readable afterwards; the download tree is not walked.
+                self.assertEqual((code, out), (0, [submit + extra, "walked /p/templates"]))
+        code, out, err = self.run_step("qwen-submit", QWEN_MODELS_PRECHECKED="yes")
+        self.assertEqual((code, out), (64, []))
+        self.assertIn("must be 0 or 1", err)
+
+    def test_a_failed_submission_still_shares_the_templates_and_fails(self):
+        code, out, _ = self.run_step("qwen-submit", status=3)
+        self.assertEqual((code, out[-1]), (3, "walked /p/templates"))
+
+
 class ShareReadable(unittest.TestCase):
     """bridge-job.sh's share_readable (#2387): it opens up what a step created since the stamp.
     The download tree is searched from its top level only; other trees are walked whole."""
