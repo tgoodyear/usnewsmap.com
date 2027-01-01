@@ -521,6 +521,8 @@ pub enum Reason {
     CutOff,
 }
 
+// A unit has at most 90 of these.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Outcome {

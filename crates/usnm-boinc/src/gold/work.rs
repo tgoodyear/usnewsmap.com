@@ -16,10 +16,15 @@ const OUTPUTS: [&str; 2] = [RESULT_FILE, "fraction_done"];
 
 /// The host id the client wrote into the slot's `init_data.xml`, if it is there.
 pub fn host_id(work: &Path) -> Option<u64> {
+    init_field(work, "hostid")
+}
+
+/// The value of `<name>` in the slot's `init_data.xml`, if it is there and is one.
+pub(crate) fn init_field<T: std::str::FromStr>(work: &Path, name: &str) -> Option<T> {
     let s = std::fs::read_to_string(work.join("init_data.xml")).ok()?;
-    let start = s.find("<hostid>")? + "<hostid>".len();
-    let end = start + s[start..].find("</hostid>")?;
-    s[start..end].trim().parse().ok()
+    let (_, rest) = s.split_once(&format!("<{name}>"))?;
+    let (value, _) = rest.split_once(&format!("</{name}>"))?;
+    value.trim().parse().ok()
 }
 
 pub(crate) fn sha256_file(p: &Path, max: u64) -> anyhow::Result<(u64, String)> {
