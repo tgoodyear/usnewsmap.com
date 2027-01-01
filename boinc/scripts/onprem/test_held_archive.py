@@ -139,6 +139,12 @@ import hashlib, io, json, os, sys, tarfile
 args = sys.argv[1:]
 open(os.environ["FAKE_LOG"], "a").write("step " + " ".join(args) + "\n")
 import time
+def sleep(secs):
+    if "FAKE_CLOCK" in os.environ and float(secs):
+        import subprocess
+        subprocess.run(["sleep", secs], check=True)  # the fake one, which moves the run's clock
+    else:
+        time.sleep(float(secs))
 if args[args.index("--step") + 1] == "lock-wait":
     # The wait for the bridge step locks (#2118): no tar, and what a plan's tick would see meanwhile.
     import subprocess
@@ -148,9 +154,9 @@ if args[args.index("--step") + 1] == "lock-wait":
     open(os.environ["FAKE_LOG"], "a").write("lock-wait: timer %s, archive lock %s, gap file %s, queued %s\n" % (
         open(os.environ["FAKE_TIMER"]).read().strip(), "free" if free else "held",
         "present" if os.path.exists(lock + ".gap") else "absent", ",".join(queued)))
-    time.sleep(float(os.environ.get("FAKE_LOCK_WAIT_SLEEP", "0")))
+    sleep(os.environ.get("FAKE_LOCK_WAIT_SLEEP", "0"))
     if os.path.exists(lock + ".gap"):
-        time.sleep(float(os.environ.get("FAKE_LOCK_WAIT_GAP_SLEEP", "0")))
+        sleep(os.environ.get("FAKE_LOCK_WAIT_GAP_SLEEP", "0"))
     sys.exit(1 if os.environ.get("FAKE_LOCK_WAIT_FAILS") else 0)
 if os.environ.get("FAKE_BRIDGE_PROBE"):
     # What the plans' ticks would see while the bridge step runs (--alongside).
@@ -161,7 +167,7 @@ if os.environ.get("FAKE_BRIDGE_PROBE"):
     open(os.environ["FAKE_LOG"], "a").write("bridge: timer %s, archive lock %s, tick lock %s, run lock %s, gap file %s\n" % (
         open(os.environ["FAKE_TIMER"]).read().strip(), state(lock), state(os.environ["FAKE_BRIDGE_PROBE"]),
         state(lock + ".run"), "present" if os.path.exists(lock + ".gap") else "absent"))
-time.sleep(float(os.environ.get("FAKE_BRIDGE_SLEEP", "0")))
+sleep(os.environ.get("FAKE_BRIDGE_SLEEP", "0"))
 if os.environ.get("FAKE_BRIDGE_FAILS"):
     sys.exit(1)
 files = {}
@@ -237,7 +243,7 @@ case "$1" in
       [ -z "$FAKE_TICK_STOP" ] || echo inactive > "$FAKE_TIMER"  # by an operator, while the tick runs
       if [ -n "$FAKE_TICK_SLEEP" ]; then
         trap 'kill $p 2> /dev/null; exit 143' TERM
-        sleep "$FAKE_TICK_SLEEP" & p=$!
+        "${FAKE_TICK_SLEEP_CMD:-sleep}" "$FAKE_TICK_SLEEP" & p=$!
         wait $p
         trap - TERM
       fi
@@ -287,7 +293,7 @@ class HeldArchive(unittest.TestCase):
         return subprocess.run(
             ["bash", str(SCRIPT), "--config", str(root / "config.json"), "--state-dir", str(root / "state"),
              "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--wait-mins", "1", *extra],
-            env=environment, capture_output=True, text=True, timeout=60)
+            env=environment, capture_output=True, text=True, timeout=300)  # only for a run that hangs
 
     def controlled_clock(self, start):
         """Settings for a run whose SECONDS starts at `start` and moves only by what the run and the
@@ -295,13 +301,22 @@ class HeldArchive(unittest.TestCase):
         clock = self.root / "clock"
         clock.write_text(f"{start}\n")
         (self.root / "bin/sleep").write_text(
-            f'#!/bin/sh\nread -r now < "{clock}"\necho $((now + $1)) > "{clock}"\n')
+            f'#!/bin/sh\nread -r now < "{clock}"\necho $((now + $1)) > "{clock}.$$"\n'
+            f'mv "{clock}.$$" "{clock}"\n')
         (self.root / "bin/sleep").chmod(0o755)
         # Unset, SECONDS becomes a plain variable. The trap reads the clock before every command, in
         # functions and subshells too, so a fake that sleeps in a $(...) moves the run's clock.
         (self.root / "clock.sh").write_text(
-            f"unset SECONDS\nset -o functrace\ntrap 'read -r SECONDS < \"{clock}\"' DEBUG\n")
-        return {"BASH_ENV": str(self.root / "clock.sh")}
+            f"unset SECONDS\nSECONDS={start} CLOCK_READ={start}\nset -o functrace\n"
+            # A SECONDS that the script has set itself since the last look is the clock's new time.
+            f"trap '[ \"$SECONDS\" = \"$CLOCK_READ\" ] || echo \"$SECONDS\" > \"{clock}\"; "
+            f"read -r SECONDS < \"{clock}\"; CLOCK_READ=$SECONDS' DEBUG\n")
+        return {"BASH_ENV": str(self.root / "clock.sh"), "FAKE_CLOCK": str(clock)}
+
+    def move_clock(self, now):
+        """Sets a controlled clock, whole for a run that reads it meanwhile."""
+        (self.root / "clock.new").write_text(f"{now}\n")
+        (self.root / "clock.new").replace(self.root / "clock")
 
     def log(self):
         return (self.root / "log").read_text().splitlines()
@@ -740,8 +755,8 @@ class HeldArchive(unittest.TestCase):
     def test_copy_beside_bridge_is_cut_short_to_keep_the_next_batchs_place(self):
         # 85 s are left. The 75 s reserve and the 4 s and more of a batch end the wait before the copy's own limit does.
         done = self.run_archive("--alongside", "--short-pause", "--copy-beside-bridge", "--max-batches", "2",
-                                "--max-minutes", "2", "--batch-mins", "0", SECONDS="35", FAKE_PRE_COPY_SLEEP="beside 60",
-                                FAKE_PRE_COPY_ENDS="1", FAKE_BRIDGE_SLEEP="4")
+                                "--max-minutes", "2", "--batch-mins", "0", FAKE_PRE_COPY_SLEEP="beside 60",
+                                FAKE_PRE_COPY_ENDS="1", FAKE_BRIDGE_SLEEP="4", **self.controlled_clock(35))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
         self.assertIn("was ended to leave time for the next batch", done.stderr)
@@ -822,7 +837,7 @@ class HeldArchive(unittest.TestCase):
 
     def test_alongside_a_later_tick_is_not_waited_out_as_the_started_one(self):
         done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", "--max-batches", "2",
-                                SECONDS="30", FAKE_JOB_LOOKS="1000", FAKE_JOB_CHANGES="1")
+                                FAKE_JOB_LOOKS="1000", FAKE_JOB_CHANGES="1", **self.controlled_clock(30))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.order(), ["pause", "dispatch", "resume", "bridge"] * 2)
 
@@ -914,19 +929,20 @@ class HeldArchive(unittest.TestCase):
 
     def test_alongside_a_tick_that_spends_the_budget_is_followed_by_no_pause(self):
         done = self.run_archive("--alongside", "--max-minutes", "2", "--batch-mins", "1", "--pre-batch-tick",
-                                SECONDS="50", FAKE_TICK_SLEEP="12")
+                                FAKE_TICK_SLEEP="12", **self.controlled_clock(50))
         self.assert_ended_on_budget(done, [])
 
     def test_alongside_a_pause_that_spends_the_budget_ends_at_once(self):
         ticks = {"FAKE_OWN_TICK": "2", "FAKE_OWN_TICK_N": str(self.root / "own")}
         # The plan's own tick outlasts the timer by 10 s: the 1-minute estimate no longer fits.
-        done = self.run_archive("--alongside", "--max-minutes", "2", "--batch-mins", "1", SECONDS="52", **ticks)
+        done = self.run_archive("--alongside", "--max-minutes", "2", "--batch-mins", "1", **ticks,
+                                **self.controlled_clock(52))
         self.assert_ended_on_budget(done, ["pause", "resume"])
 
     def test_alongside_a_later_pause_that_spends_the_budget_ends_at_once(self):
         ticks = {"FAKE_OWN_TICK": "2", "FAKE_OWN_TICK_N": str(self.root / "own"), "FAKE_OWN_TICK_AFTER_APPLY": "1"}
-        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", SECONDS="30",
-                                FAKE_BRIDGE_SLEEP="12", **ticks)
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0",
+                                FAKE_BRIDGE_SLEEP="12", **ticks, **self.controlled_clock(30))
         self.assert_ended_on_budget(done, ["pause", "dispatch", "resume", "bridge", "pause", "resume"])
 
     INVOCATION = "0123456789abcdef0123456789abcdef"
@@ -1381,23 +1397,25 @@ exec {shutil.which("mv")} "$@"
         # With time for the estimate, the first runs; its measured 1 s then replaces the 2-minute
         # estimate, so the rest follow.
         (self.root / "left").write_text("5")
-        done = self.run_archive("--max-batches", "5", "--max-minutes", "5", "--batch-mins", "2", SECONDS="177",
-                                FAKE_BRIDGE_SLEEP="1")
+        done = self.run_archive("--max-batches", "5", "--max-minutes", "5", "--batch-mins", "2",
+                                FAKE_BRIDGE_SLEEP="1", **self.controlled_clock(177))
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002", "0003", "0004", "0005"])
 
     def test_max_minutes_checks_the_budget_after_the_first_tick(self):
         (self.root / "left").write_text("5")
         # 50 s old, a 1-minute estimate fits in 2; the tick takes 12 s, and then it no longer does.
         done = self.run_archive("--max-batches", "5", "--max-minutes", "2", "--batch-mins", "1", "--pre-batch-tick",
-                                SECONDS="50", FAKE_TICK_SLEEP="12")
+                                FAKE_TICK_SLEEP="12", **self.controlled_clock(50))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.summary(done)["batches"], [])
 
     def test_a_pre_batch_tick_still_running_when_the_budget_ends_fails_the_run_and_resumes(self):
         (self.root / "left").write_text("5")
         # 3 s of the budget are left: the tick is waited for that long, not a minute, and no batch starts.
+        # The tick's own sleep is a real one, for the limit to cut short.
         done = self.run_archive("--max-batches", "5", "--max-minutes", "1", "--batch-mins", "0", "--pre-batch-tick",
-                                SECONDS="57", FAKE_TICK_SLEEP="30")
+                                FAKE_TICK_SLEEP="30", FAKE_TICK_SLEEP_CMD=shutil.which("sleep"),
+                                **self.controlled_clock(57))
         self.assertNotEqual(done.returncode, 0)
         self.assertIn('"timed_out": true', done.stdout)
         self.assertEqual([line for line in self.log() if line.startswith("tool ") and "--apply" in line], [])
@@ -1418,7 +1436,7 @@ exec {shutil.which("mv")} "$@"
         (self.root / "left").write_text("5")
         # Batch 1 takes 6 s (the bridge sleeps); at 56 s of 60 another 6 s does not fit, though 0 minutes were guessed.
         done = self.run_archive("--max-batches", "5", "--max-minutes", "1", "--batch-mins", "0",
-                                SECONDS="50", FAKE_BRIDGE_SLEEP="6")
+                                FAKE_BRIDGE_SLEEP="6", **self.controlled_clock(50))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.summary(done)["batches"], ["0001"])
 
@@ -1626,8 +1644,9 @@ exec {shutil.which("mv")} "$@"
         # The gap's tick is running on the first look and ends 12 s into the gap, past the minute (50 s old
         # at the start), so no batch follows and the run ends well, with the controller running.
         done = self.run_archive("--max-batches", "5", "--max-minutes", "1", "--gap-mins", "1", "--batch-mins", "0",
-                                SECONDS="50", FAKE_GAP_TICK="inactive", FAKE_GAP_TICK_N=str(self.root / "n"),
-                                FAKE_GAP_TICK_SLEEP="12", USNM_HELD_ARCHIVE_TICK_START_SECS="1")
+                                FAKE_GAP_TICK="inactive", FAKE_GAP_TICK_N=str(self.root / "n"),
+                                FAKE_GAP_TICK_SLEEP="12", USNM_HELD_ARCHIVE_TICK_START_SECS="1",
+                                **self.controlled_clock(50))
         self.assertEqual(done.returncode, 0, done.stderr)
         summary = json.loads([line for line in done.stdout.splitlines() if line.startswith("{")][-1])
         self.assertEqual((summary["batches"], summary["budget_ended"]), (["0001"], True))
@@ -2126,7 +2145,7 @@ exec {shutil.which("mv")} "$@"
         # 30 s of a 1 minute budget are left: 0 whole minutes, so the host tries the locks once
         # (it is not asked to wait a minute the budget does not have).
         done = self.run_archive("--bridge-lock-wait-mins", "2", "--max-minutes", "1", "--batch-mins", "0",
-                                SECONDS="30")
+                                **self.controlled_clock(30))
         self.assertEqual(done.returncode, 0, done.stderr)
         log = self.log()
         self.assertEqual(log.count(self.LOCK_WAIT + "0 --wait-mins 1"), 1, log)
@@ -2138,14 +2157,14 @@ exec {shutil.which("mv")} "$@"
     def test_time_queued_behind_another_archive_does_not_shorten_the_bridge_lock_wait(self):
         lock = self.root / "lock"
         holder = self.hold_lock(f"{lock}.run")
-        # The clock starts 2 s early so a slow start can't cost the whole minute this test reads.
         run = self.start_archive("--lock-wait-mins", "1", "--bridge-lock-wait-mins", "2", "--wait-mins", "2",
-                                 "--max-minutes", "2", "--batch-mins", "0", SECONDS="-2")
+                                 "--max-minutes", "2", "--batch-mins", "0", **self.controlled_clock(0))
         head = self.wait_for_output(run, '"waiting": true')
-        time.sleep(3.5)
+        self.move_clock(4)  # in the queue
         self.end_group(holder)
         done = self.finish(run, head)
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('"waiting": false, "waited_seconds": 4}', head + done.stdout)
         # The run's budget has not started: the whole 2 minutes, not what the queue left of them.
         log = self.log()
         self.assertEqual(log.count(self.LOCK_WAIT + "2 --wait-mins 3"), 1, log)
@@ -2155,7 +2174,7 @@ exec {shutil.which("mv")} "$@"
         invocation = "0123456789abcdef0123456789abcdef"
         # 2 s of the budget are left and the host answers after 3.
         done = self.run_archive("--bridge-lock-wait-mins", "2", "--max-minutes", "1", "--batch-mins", "0",
-                                SECONDS="58", FAKE_LOCK_WAIT_SLEEP="3", INVOCATION_ID=invocation)
+                                FAKE_LOCK_WAIT_SLEEP="3", INVOCATION_ID=invocation, **self.controlled_clock(58))
         self.assertEqual(done.returncode, 0, done.stderr)
         summary = self.summary(done)
         self.assertEqual((summary["batches"], summary["budget_ended"]), ([], True))
@@ -2173,8 +2192,8 @@ exec {shutil.which("mv")} "$@"
         # 12 s of the budget are left at the start; the host answers at once before the first pause
         # and after 12 s in the gap, past the minute.
         done = self.run_archive("--bridge-lock-wait-mins", "2", "--max-batches", "5", "--max-minutes", "1",
-                                "--gap-mins", "1", "--batch-mins", "0", SECONDS="48",
-                                FAKE_LOCK_WAIT_GAP_SLEEP="12", USNM_HELD_ARCHIVE_TICK_START_SECS="1")
+                                "--gap-mins", "1", "--batch-mins", "0", FAKE_LOCK_WAIT_GAP_SLEEP="12",
+                                USNM_HELD_ARCHIVE_TICK_START_SECS="1", **self.controlled_clock(48))
         self.assertEqual(done.returncode, 0, done.stderr)
         summary = self.summary(done)
         self.assertEqual((summary["batches"], summary["budget_ended"]), (["0001"], True))
