@@ -37,6 +37,9 @@ PLAN_CHECK_PREFIX = "plan_"        # plan_discovery and plan_tick:<id>, kept out
 PLAN_STATES_SEEN = ("active", "paused", "draining", "drained", "idle", "unknown")
 # The controller's own signals (#1698), opt-in with "controller_signals": true in the config.
 CONTROLLER_SIGNAL_CHECKS = ("controller_cap", "ownership_conflict", "controller_progress", "tick_trend")
+# What waits on the controller's ticks, so a pause excuses it. dead_letter_growth is on only when the
+# config sets "dead_letters_a_day", the pages dead-lettered in 24 hours that it fires over.
+CONTROLLER_TICK_CHECKS = ("controller_tick", *CONTROLLER_SIGNAL_CHECKS, "dead_letter_growth")
 SIGNAL_FIELDS = ("caps", "ownership_conflicts", "progress", "tick_p90_s")  # feed_collect.SIGNAL_FIELDS
 CAP_FIRE_PERCENT = 92              # of any lifetime cap the controller warns about (it warns past 80); above the
                                    # journal soft cap's default high mark (batch_scheduler JOURNAL_HIGH_PERCENT, 90),
@@ -159,8 +162,7 @@ DEPENDS = (
     ("server", ("qwen_refill_window", "usnm_ocr_no_work", "usnm_qwen_no_work", "cpu_shortage",
                 "gpu_shortage", "feeder_allocation", "general_admission", "handoff_r2_copy",
                 "main_timer_stopped", "server_root_disk", "wrapper_stops")),
-    ("controller", ("controller_tick", "plan_discovery", "main_timer_stopped", "archive_timer_stopped")
-     + CONTROLLER_SIGNAL_CHECKS),
+    ("controller", ("plan_discovery", "main_timer_stopped", "archive_timer_stopped") + CONTROLLER_TICK_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
     ("clients", ("cpu_shortage", "gpu_shortage")),
     ("dbbackup", DB_CHECKS),
@@ -457,7 +459,7 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
             measurements["cause"] = cause(code)
         if state == "unknown" and (named or cause(code) in held_names):
             measurements.update(excused=True, maintenance_until=maintenance["until"])
-        if state == "unknown" and excused and code in ("controller_tick", *CONTROLLER_SIGNAL_CHECKS):
+        if state == "unknown" and excused and code in CONTROLLER_TICK_CHECKS:
             # Paused on purpose in a rotation: still unknown, but no alert row (#1687, #1698).
             measurements["excused"] = True
         conditions[code] = {"active": condition is True, "since": since, "generation": generation}
@@ -537,6 +539,11 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
           sticky=repeats is not None and repeats >= STICKY_FAILURES)
     if facts.get("controller_signals"):
         controller_signals(check, tick, now)
+    limit = facts.get("dead_letters_a_day")
+    if limit is not None:
+        letters = None if tick is None else tick.get("dead_letters_last_day")
+        check("dead_letter_growth", None if letters is None else letters > limit, results=letters,
+              reason="not_reported" if tick is not None and letters is None else None)
     plan_checks(check, facts, now)
     if facts.get("dbbackup_checks"):
         db_checks(check, facts.get("dbbackup"), now)
@@ -572,7 +579,7 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
               reason=admission["reason"], plan_classes=admission["plan_classes"])
     errors = [e for e in facts.get("errors", []) if not (excused and e == "controller")]
     unknown = errors or [c["code"] for c in checks if c["state"] == "unknown"
-                         and not (excused and c["code"] in ("controller_tick", *CONTROLLER_SIGNAL_CHECKS))]
+                         and not (excused and c["code"] in CONTROLLER_TICK_CHECKS)]
     # What a cause row in the alert doesn't already name: the alert sends collection only for these.
     # A held check sends no row, so it names nothing for the alert.
     causes = {c["cause"] for c in checks if "cause" in c and "maintenance_until" not in c}
@@ -630,7 +637,7 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
     # Each fault's own time, window or not. A window that opens during an outage, or names other
     # checks than the last one, starts from the longest of the faults it doesn't hold.
     faults = {*errors, *(c["code"] for c in checks if c["state"] == "unknown" and "cause" not in c
-                         and not (excused and c["code"] in ("controller_tick", *CONTROLLER_SIGNAL_CHECKS))),
+                         and not (excused and c["code"] in CONTROLLER_TICK_CHECKS)),
               *(() if continuous else ("reset",))}
     timed = previous.get("collection_faults")
     timed = timed if isinstance(timed, dict) else None

@@ -8630,6 +8630,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "ownership_conflicts": len(disputed) + lasting,
         "claim_conflicts": lasting,
         "dead_letters_failed": len(unlettered),
+        # Pages dead-lettered in the last 24 hours: jobs that failed for good and scans cut short (#1698).
+        "dead_letters_last_day": sum(at > now - 86400 for at in (
+            *state.get("dead_lettered", {}).values(),
+            *(entry.get("at", 0) for entry in state.get("source_truncated", {}).values()))),
         "settled_elsewhere": len(conflicts) - len(disputed),
         "superseded_reservations": len(superseded),
         "stood_down": sum(1 for entry in conflicts.values() if entry.get("stood_down")),
