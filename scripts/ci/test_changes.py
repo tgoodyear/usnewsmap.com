@@ -5,12 +5,15 @@ changes.sh on it as a push. The lock-file cases resolve packages with cargo
 (the registry index, over the network), so they skip without it.
 """
 
+import atexit
+import functools
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -158,32 +161,56 @@ def require_cargo(test: unittest.TestCase) -> None:
         test.skipTest("cargo is not on PATH (try ~/.cargo/bin): changes.sh would fail open")
 
 
+def commit_all(repo: Path, message: str) -> str:
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+        "commit", "-q", "--allow-empty", "-m", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+@functools.lru_cache(maxsize=None)
+def make_scratch_clone() -> Path:
+    tmp = Path(tempfile.mkdtemp())
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
+    repo = tmp / "repo"
+    # One commit, as CI checks out: no test reads older ones.
+    subprocess.run(["git", "clone", "-q", "--depth", "1", ROOT.as_uri(), str(repo)], check=True)
+    # The working tree's changes.sh and Cargo manifests, committed or not.
+    for rel in ["scripts/ci/changes.sh", ".github/workflows/ci.yml",
+                "Cargo.toml", "Cargo.lock"]:
+        shutil.copy(ROOT / rel, repo / rel)
+    for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
+        rel_dir = manifest.parent.relative_to(ROOT)
+        if (repo / rel_dir).exists():
+            shutil.copy(manifest, repo / manifest.relative_to(ROOT))
+        else:
+            shutil.copytree(manifest.parent, repo / rel_dir)
+    commit_all(repo, "this changes.sh")
+    return repo
+
+
+SCRATCH_CLONE = threading.Lock()
+
+
+def scratch_clone() -> Path:
+    """The clone every test starts from, made once: a test copies it and never writes to it."""
+    with SCRATCH_CLONE:  # BuildInputs runs its cases on several threads
+        return make_scratch_clone()
+
+
 class Quickwit(unittest.TestCase):
     def setUp(self):
         require_cargo(self)
+        source = scratch_clone()
         self.tmp = Path(tempfile.mkdtemp())
         self.repo = self.tmp / "repo"
-        subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(ROOT), str(self.repo)], check=True)
-        # The working tree's changes.sh and Cargo manifests, committed or not.
-        for rel in ["scripts/ci/changes.sh", ".github/workflows/ci.yml",
-                    "Cargo.toml", "Cargo.lock"]:
-            shutil.copy(ROOT / rel, self.repo / rel)
-        for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
-            rel_dir = manifest.parent.relative_to(ROOT)
-            if (self.repo / rel_dir).exists():
-                shutil.copy(manifest, self.repo / manifest.relative_to(ROOT))
-            else:
-                shutil.copytree(manifest.parent, self.repo / rel_dir)
-        self.commit("this changes.sh")
+        subprocess.run(["cp", "-a", str(source), str(self.repo)], check=True)
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
     def commit(self, message: str) -> str:
-        git(self.repo, "add", "-A")
-        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
-            "commit", "-q", "--allow-empty", "-m", message)
-        return git(self.repo, "rev-parse", "HEAD")
+        return commit_all(self.repo, message)
 
     def outputs(self) -> dict:
         before = git(self.repo, "rev-parse", "HEAD")
@@ -307,6 +334,73 @@ class Quickwit(unittest.TestCase):
         flags = self.outputs()
         self.assertTrue(flags["quickwit_pipeline"])
         self.assertTrue(flags["quickwit_parity"])
+
+
+class Has(unittest.TestCase):
+    """changes.sh's `has` matches a short list in bash and leaves a long one to grep."""
+
+    setUp, tearDown, commit, touch, outputs = (Quickwit.setUp, Quickwit.tearDown,
+                                               Quickwit.commit, Quickwit.touch, Quickwit.outputs)
+
+    def function(self) -> str:
+        script = (ROOT / "scripts/ci/changes.sh").read_text()
+        return re.search(r"(?ms)^has\(\) \{\n.*?^\}\n", script)[0]
+
+    def test_bash_and_grep_agree_on_every_expression(self):
+        # Every expression a run asks about, from a copy of the script that writes them down. The
+        # change matches hardly any, so the run asks them all, and as a push it asks for the BOINC
+        # images too.
+        asked = self.tmp / "asked"
+        script = self.repo / "scripts/ci/changes.sh"
+        script.write_text(script.read_text().replace(
+            "has() {\n", f"has() {{\n  printf '%s\\0' \"$2\" >> '{asked}'\n", 1))
+        self.commit("write the expressions down")
+        self.change = lambda: self.touch("edge/check/new.js")
+        self.outputs()
+        expressions = sorted(set(asked.read_text().split("\0")[:-1]))
+        self.assertGreater(len(expressions), 50)
+        paths = git(ROOT, "ls-files").splitlines()
+        # Every file takes minutes, so some of those each expression matches and one in 20 of all.
+        cases = []
+        for expression in expressions:
+            found = subprocess.run(["grep", "-E", "--", expression], input="\n".join(paths) + "\n",
+                                   capture_output=True, text=True)
+            self.assertIn(found.returncode, (0, 1), found.stderr)
+            matched = found.stdout.splitlines()
+            tried = sorted({*matched[:10], *matched[-10:], *paths[::20]})
+            cases.append((expression, tried, sorted(set(tried) & set(matched))))
+        self.assertGreater(sum(bool(matched) for *_, matched in cases), 40)
+        loop = self.function() + """
+while IFS= read -r -d '' expression && IFS= read -r -d '' count; do
+  for ((i = 0; i < count; i++)); do
+    IFS= read -r -d '' path
+    if has "$path" "$expression"; then printf '%s\\0' "$path"; fi
+  done
+  printf '\\0'
+done
+"""
+        text = "".join("\0".join([expression, str(len(tried)), *tried]) + "\0"
+                       for expression, tried, _ in cases)
+        answered = subprocess.run(["bash", "-c", loop], input=text, capture_output=True, text=True, check=True)
+        answers = iter(answered.stdout.split("\0"))
+        for expression, _, matched in cases:
+            with self.subTest(expression=expression):
+                self.assertEqual(list(iter(lambda: next(answers), "")), matched)
+
+    def test_a_short_and_a_long_list_get_the_same_answers(self):
+        def has(lines, expression):
+            return subprocess.run(["bash", "-euo", "pipefail", "-c", self.function() + 'if has "$1" "$2"; then exit 0; '
+                                   "else exit 7; fi", "bash", "\n".join(lines), expression]).returncode == 0
+        filler = [f"docs/filler/{n}.txt" for n in range(100)]
+        for more in ([], filler):
+            with self.subTest(lines=len(more) + 3):
+                lines = ["web/a.ts", "crates/b c.rs", "back\\slash", *more]
+                for expression in ["^web/", "^(nothing/|crates/)", r"c\.rs$", r"k\\s"]:
+                    self.assertTrue(has(lines, expression), expression)
+                # Each line is matched alone: ^ and $ are its ends.
+                for expression in ["^a", "ts.crates", r"web/a$", "WEB"]:
+                    self.assertFalse(has(lines, expression), expression)
+        self.assertFalse(has([], "."))
 
 
 class BoincPages(unittest.TestCase):
