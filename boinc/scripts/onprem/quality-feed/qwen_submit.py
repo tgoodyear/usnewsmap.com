@@ -6,6 +6,7 @@ uses the existing Rust stage/submit commands and shared pinned models, never a n
 quorum, retry identity or manually generated BOINC result.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
 import hashlib
@@ -89,32 +90,96 @@ def jobs(root):
         yield path, json.loads(path.read_text())
 
 
+# The roots are on a network share where each small-file operation is a round trip: read one after
+# another, 50,000 jobs took over 35 minutes on 1 Jan 2027.
+READ_THREADS = 16
+
+
+def in_threads(call, items):
+    """`[call(item) for item in items]`, up to READ_THREADS at a time: the same order, and on
+    failure the error of the first item in that order that failed. What has not begun by then, or
+    when a signal ends this run, never begins."""
+    items = list(items)
+    if len(items) < 2:
+        return [call(item) for item in items]
+    with ThreadPoolExecutor(min(READ_THREADS, len(items))) as pool:
+        try:
+            return list(pool.map(call, items))
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+
+
+def look_in(directory):
+    """One directory of `find_jobs`: whether it holds a qwen.json, whether it may hold a too_large
+    marker, and the directories and symlinks in it. What permissions hide is skipped."""
+    job = False
+    with contextlib.suppress(PermissionError):
+        job = (directory / "qwen.json").exists()
+    marked, folders, links = True, [], []
+    with contextlib.suppress(PermissionError):
+        with os.scandir(directory) as listing:
+            entries = list(listing)
+        # Without a job the marker is looked for again later: a stage may be rejecting the page now.
+        marked = not job or any(entry.name == "too_large" for entry in entries)
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                folders.append(directory / entry.name)
+            elif entry.is_symlink():
+                links.append(directory / entry.name)
+    return job, marked, folders, links
+
+
+def find_jobs(root):
+    """The paths of `sorted(root.glob("**/qwen.json"))`, and the directories two levels down that
+    may hold a too_large marker. Each directory is listed in a thread of its own, a level at a time.
+    As Python 3.11's glob does, `**` enters no symlinked directory, while `*/*/too_large` does."""
+    paths, candidates = [], []
+    level, depth = [root] if root.is_dir() else [], 0
+    while level:
+        below = []
+        for directory, (job, marked, folders, links) in zip(level, in_threads(look_in, level)):
+            if job:
+                paths.append(directory / "qwen.json")
+            if depth == 2 and marked:
+                candidates.append(directory)
+            below += folders
+            if depth == 1:
+                candidates += links
+            elif depth == 0:
+                for link in links:
+                    with contextlib.suppress(PermissionError):
+                        candidates += link.glob("*")
+        level, depth = below, depth + 1
+    return sorted(paths), candidates
+
+
+def read_job(path):
+    raw = path.read_bytes()
+    return path, raw, json.loads(raw.decode())
+
+
 def read_jobs(paths):
     """(path, bytes, job) of each job file: one open and one read a job, for a caller that would
     otherwise read the same file again to check or hash it (#2387)."""
-    found = []
-    for path in paths:
-        raw = path.read_bytes()
-        found.append((path, raw, json.loads(raw.decode())))
-    return found
+    return in_threads(read_job, paths)
 
 
 def jobs_once(root):
-    return read_jobs(sorted(root.glob("**/qwen.json")))
+    return read_jobs(find_jobs(root)[0])
 
 
 def submitted_jobs(root):
     """`read_jobs` of the root's submitted units. Each must have a readable qwen.json."""
-    found = []
-    for marker in sorted((root / "units").glob("*/submitted")):
+    def read(marker):
         unit = marker.parent
         try:
-            found += read_jobs([unit / "qwen.json"])
+            return read_job(unit / "qwen.json")
         except FileNotFoundError as error:
             raise RuntimeError(f"Submitted unit {unit.name} has no qwen.json") from error
         except ValueError as error:
             raise RuntimeError(f"Submitted unit {unit.name} has an unreadable qwen.json: {error}") from error
-    return found
+    return in_threads(read, sorted((root / "units").glob("*/submitted")))
 
 
 def documents(job):
@@ -169,15 +234,20 @@ def held_signature(root):
 
 def walk_held(root):
     """The pages `root` holds, read from its jobs, and those it rejected as too large."""
-    docs = set()
-    for _, job in jobs(root):
-        docs.update(documents(job))
-    too_large = set()
-    for marker in root.glob("*/*/too_large"):
-        evidence = marker.parent / "rejected-qwen.json"
-        if evidence.exists():
-            too_large.update(documents(json.loads(evidence.read_text())))
-    return docs, too_large
+    def held(path):
+        return documents(json.loads(path.read_text()))
+
+    def rejected(directory):
+        try:
+            marked = (directory / "too_large").exists()
+        except PermissionError:
+            marked = False
+        evidence = directory / "rejected-qwen.json"
+        return held(evidence) if marked and evidence.exists() else set()
+
+    paths, candidates = find_jobs(root)
+    docs = set().union(*in_threads(held, paths))
+    return docs, set().union(*in_threads(rejected, candidates))
 
 
 UNREADABLE = object()  # a generation that exists but can't be read, or is empty: never cache

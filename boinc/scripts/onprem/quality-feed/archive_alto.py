@@ -7,6 +7,7 @@ Only named regular XML members are read; nothing is extracted as a filesystem pa
 Missing pages are reported, not replaced with empty ALTO.
 """
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import datetime as dt
 import hashlib
 import json
@@ -15,11 +16,14 @@ from pathlib import Path
 import re
 import sys
 import tarfile
+import threading
 import time
 
 DOC = re.compile(r"^[a-z0-9]+_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+$")
 BATCH = re.compile(r"^[a-z]+_[a-zA-Z0-9]+$")
 MAX_ALTO = 32 * 1024 * 1024
+CHECK_THREADS = 8  # cached pages checked at the same time
+ARCHIVES_AT_ONCE = 3  # each scan decompresses on a core of its own
 ARCHIVE = re.compile(r"^[a-z]+_[a-zA-Z0-9]+_ver(?:0[1-9]|[1-9][0-9])\.tar\.bz2$")
 
 
@@ -63,6 +67,58 @@ def atomic(path, raw):
     tmp.replace(path)
 
 
+def is_cached(out, doc, signature):
+    """Whether `doc`'s ALTO is already in `out`, unchanged, from the archive `signature` names."""
+    receipt = out / (doc + ".provenance.json")
+    xml = out / (doc + ".xml")
+    if not (receipt.exists() and xml.exists()):
+        return False
+    previous = json.loads(receipt.read_text())
+    return (all(previous.get(k) == v for k, v in signature.items())
+            and previous.get("doc_id") == doc
+            and hashlib.sha256(xml.read_bytes()).hexdigest() == previous.get("sha256"))
+
+
+def archive_signature(archive):
+    info = archive.stat()
+    return {"archive": archive.name, "archive_bytes": info.st_size, "archive_mtime_ns": info.st_mtime_ns}
+
+
+def scan(archive, wanted, out, stop, writing):
+    """Cache the `wanted` pages `archive` holds and give them in archive order. Ends early, between
+    two members, once `stop` is set, and sets it when it fails, so that no other scan goes on."""
+    wanted = set(wanted)
+    found = []
+    try:
+        signature = archive_signature(archive)
+        with tarfile.open(archive, "r|bz2") as packed:
+            for member in packed:
+                if stop.is_set():
+                    break
+                doc = member_doc(member.name)
+                if doc not in wanted:
+                    continue
+                if not member.isfile() or not 0 < member.size <= MAX_ALTO:
+                    raise ValueError(f"{archive.name}: invalid ALTO member {member.name}")
+                with packed.extractfile(member) as f:
+                    raw = f.read(MAX_ALTO + 1)
+                if len(raw) != member.size:
+                    raise ValueError(f"{doc}: truncated archive ALTO")
+                provenance = {**signature, "member": member.name, "doc_id": doc,
+                              "sha256": hashlib.sha256(raw).hexdigest()}
+                with writing:  # two archives may hold the same page: its XML and receipt stay a pair
+                    atomic(out / (doc + ".xml"), raw)
+                    atomic(out / (doc + ".provenance.json"), json.dumps(provenance, sort_keys=True).encode())
+                wanted.remove(doc)
+                found.append(doc)
+                if not wanted:
+                    break
+    except BaseException:
+        stop.set()
+        raise
+    return found
+
+
 def extract(pages, archives, out, max_seconds=1800):
     out.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max_seconds
@@ -72,52 +128,43 @@ def extract(pages, archives, out, max_seconds=1800):
         if not DOC.fullmatch(doc) or not BATCH.fullmatch(batch) or not 1 <= version <= 99:
             raise ValueError("invalid archive page identity")
         groups.setdefault((batch, version), set()).add(doc)
+    groups = {archives / f"{batch}_ver{version:02d}.tar.bz2": sorted(docs)
+              for (batch, version), docs in sorted(groups.items())}
+    signatures = {archive: archive_signature(archive) for archive in groups if archive.is_file()}
+    checks = [(archive, doc) for archive in signatures for doc in groups[archive]]
+    with ThreadPoolExecutor(CHECK_THREADS) as pool:
+        cached = dict(zip(checks, pool.map(
+            lambda check: is_cached(out, check[1], signatures[check[0]]), checks)))
+    wanted = {archive: [doc for doc in groups[archive] if not cached[archive, doc]] for archive in signatures}
+    stop, writing = threading.Event(), threading.Lock()
+    scans, running = {}, set()
+    with ThreadPoolExecutor(ARCHIVES_AT_ONCE) as pool:
+        try:
+            for archive in (archive for archive in signatures if wanted[archive]):
+                if len(running) == ARCHIVES_AT_ONCE:
+                    _, running = wait(running, return_when=FIRST_COMPLETED)
+                # The first archive is always read to its end: its verified cache survives the next
+                # tick. After the deadline no other is begun.
+                if stop.is_set() or (scans and time.monotonic() >= deadline):
+                    break
+                scans[archive] = pool.submit(scan, archive, wanted[archive], out, stop, writing)
+                running.add(scans[archive])
+            wait(running)
+        except BaseException:
+            stop.set()
+            raise
+    found = {archive: future.result() for archive, future in scans.items()}  # raises a scan's error
     report = {"cached": [], "missing": [], "pending": []}
-    scanned = False
-    for (batch, version), docs in sorted(groups.items()):
-        archive = archives / f"{batch}_ver{version:02d}.tar.bz2"
-        if not archive.is_file():
-            report["missing"].extend(sorted(docs))
+    for archive, docs in groups.items():
+        if archive not in signatures:
+            report["missing"].extend(docs)
             continue
-        signature = {"archive": archive.name, "archive_bytes": archive.stat().st_size,
-                     "archive_mtime_ns": archive.stat().st_mtime_ns}
-        wanted = set(docs)
-        for doc in sorted(docs):
-            receipt = out / (doc + ".provenance.json")
-            xml = out / (doc + ".xml")
-            if receipt.exists() and xml.exists():
-                previous = json.loads(receipt.read_text())
-                if (all(previous.get(k) == v for k, v in signature.items())
-                        and previous.get("doc_id") == doc
-                        and hashlib.sha256(xml.read_bytes()).hexdigest() == previous.get("sha256")):
-                    wanted.remove(doc)
-                    report["cached"].append(doc)
-        if wanted:
-            # Finish one archive before yielding; its verified cache survives the next tick.
-            if scanned and time.monotonic() >= deadline:
-                report["pending"].extend(sorted(wanted))
-                continue
-            scanned = True
-            with tarfile.open(archive, "r|bz2") as packed:
-                for member in packed:
-                    doc = member_doc(member.name)
-                    if doc not in wanted:
-                        continue
-                    if not member.isfile() or not 0 < member.size <= MAX_ALTO:
-                        raise ValueError(f"{archive.name}: invalid ALTO member {member.name}")
-                    with packed.extractfile(member) as f:
-                        raw = f.read(MAX_ALTO + 1)
-                    if len(raw) != member.size:
-                        raise ValueError(f"{doc}: truncated archive ALTO")
-                    provenance = {**signature, "member": member.name, "doc_id": doc,
-                                  "sha256": hashlib.sha256(raw).hexdigest()}
-                    atomic(out / (doc + ".xml"), raw)
-                    atomic(out / (doc + ".provenance.json"), json.dumps(provenance, sort_keys=True).encode())
-                    wanted.remove(doc)
-                    report["cached"].append(doc)
-                    if not wanted:
-                        break
-        report["missing"].extend(sorted(wanted))
+        report["cached"].extend(doc for doc in docs if cached[archive, doc])
+        if archive in found:
+            report["cached"].extend(found[archive])
+            report["missing"].extend(doc for doc in wanted[archive] if doc not in found[archive])
+        else:
+            report["pending"].extend(wanted[archive])
     return report
 
 
@@ -127,7 +174,7 @@ def main():
     ap.add_argument("--archives", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--max-seconds", type=int, default=1800,
-                    help="Yield between archives after this budget; always finish at least one.")
+                    help="Begin no archive after this budget; those begun, at least one, are finished.")
     args = ap.parse_args()
     if args.max_seconds < 1:
         ap.error("--max-seconds must be positive")
