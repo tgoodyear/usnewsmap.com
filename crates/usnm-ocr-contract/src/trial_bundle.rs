@@ -284,6 +284,8 @@ pub struct Job {
     pub variants: Vec<Variant>,
     /// The readings of each page, in their order. The first is the control's.
     pub readings: Vec<JobReading>,
+    /// Whether to return the [`Measures`] of each page.
+    pub measure_pages: bool,
     /// The engine time after which no new page is started.
     pub budget_secs: u32,
     /// How long before BOINC's deadline the last new page may start.
@@ -684,7 +686,8 @@ pub struct PageResult {
     /// The job's.
     pub r#try: u32,
     pub state: PageState,
-    /// None when the page was not loaded, or could not be decoded or measured.
+    /// None when the job asks for none, or when the page was not loaded, or could not be decoded or
+    /// measured.
     pub measures: Option<Measures>,
     pub readings: Vec<Reading>,
 }
@@ -802,6 +805,7 @@ impl PageResult {
                 !matches!(self.state, PageState::BadScan { .. }),
                 "a bad scan has no measures"
             );
+            ensure!(job.measure_pages, "measures that the job did not ask for");
             measures.check()?;
         }
         if let Some(control) = self.readings.first() {

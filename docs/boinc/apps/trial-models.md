@@ -131,8 +131,9 @@ the same `preparation` next to each other in the job. They then share one form, 
 
 ### Measures of a page
 
-Each page also has `measures` of its grey scan, made once before the readings. They are null when
-the page was not loaded, or could not be decoded or measured. The page is read all the same.
+With `measure_pages` in the job, each page also has `measures` of its grey scan, made once before the
+readings. They are null when the page was not loaded, or could not be decoded or measured. The page
+is read all the same.
 
 | Measure      | What it is                                                                                  |
 | ------------ | ------------------------------------------------------------------------------------------- |

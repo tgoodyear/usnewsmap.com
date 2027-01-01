@@ -571,7 +571,8 @@ impl Unit<'_> {
                 return Ok(true);
             }
         }
-        if !self.checkpoint.pages[p].measured && !self.measure(p).await? {
+        let unmeasured = self.job.measure_pages && !self.checkpoint.pages[p].measured;
+        if unmeasured && !self.measure(p).await? {
             return Ok(false);
         }
         for r in 0..self.job.readings.len() {

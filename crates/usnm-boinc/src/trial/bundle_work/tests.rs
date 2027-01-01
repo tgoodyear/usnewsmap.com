@@ -165,6 +165,7 @@ impl Slot {
             models,
             variants,
             readings,
+            measure_pages: true,
             budget_secs: 21_600,
             page_margin_secs: 43_200,
             reading_margin_secs: 14_400,
@@ -1109,7 +1110,9 @@ fn prepared_slot() -> Slot {
 
 #[tokio::test]
 async fn a_form_is_read_in_place_of_the_scan_and_its_sum_returned() {
-    let slot = prepared_slot();
+    let mut slot = prepared_slot();
+    // The engine reads this one, and our decoder does not.
+    slot.send(1, b"\xff\xd8\xff\xd9");
     slot.run().await.unwrap();
     let result = slot.result();
     assert_eq!(
@@ -1153,6 +1156,16 @@ async fn a_form_is_read_in_place_of_the_scan_and_its_sum_returned() {
     assert!(measures.paper > 100.0 && measures.ink_share > 0.0);
     assert_eq!(result.pages[1].measures, None);
     assert!(result.pages[1].readings[1].preparation.is_none());
+}
+
+#[tokio::test]
+async fn pages_are_measured_only_when_the_job_asks() {
+    let mut slot = prepared_slot();
+    slot.job.measure_pages = false;
+    slot.run().await.unwrap();
+    let result = slot.result();
+    assert!(result.pages.iter().all(|p| p.measures.is_none()));
+    assert_eq!(result.pages[0].state, PageState::Read);
 }
 
 #[tokio::test]

@@ -69,6 +69,7 @@ fn job() -> Job {
             reading("first", "first", PRODUCTION),
             reading("eng_sauvola", "eng", "sauvola"),
         ],
+        measure_pages: true,
         budget_secs: 21_600,
         page_margin_secs: 43_200,
         reading_margin_secs: 14_400,
@@ -583,6 +584,12 @@ fn a_result_round_trips_and_is_checked_against_its_job() {
         let error = format!("{:#}", r.check(&j).unwrap_err());
         assert!(error.contains(says), "{says}: {error}");
     }
+    let mut unasked = j.clone();
+    unasked.measure_pages = false;
+    let mut other = r.clone();
+    other.job_sha256 = unasked.identity().unwrap();
+    let error = format!("{:#}", other.check(&unasked).unwrap_err());
+    assert!(error.contains("did not ask"), "{error}");
     let mut more = texts.clone();
     more.push(b'x');
     assert!(r.check_bytes(&more, &layouts).is_err());
@@ -607,7 +614,7 @@ fn a_preparation_changes_the_sum_and_is_no_parameter_of_tesseract() {
             ..Settings::production()
         };
         s.validate().unwrap();
-        assert!(s.parameters().is_empty());
+        assert_eq!(s.parameters(), Settings::production().parameters());
         assert_eq!(serde_json::to_value(&s).unwrap()["preparation"], name);
         assert!(sums.insert(s.sha256().unwrap()));
     }
