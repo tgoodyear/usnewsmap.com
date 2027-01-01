@@ -730,7 +730,7 @@ def run(args):
                 output |= {"starved_hosts": starved, "window_held_seconds": held}
             if not capacity:
                 return output | {"status": "bounded-gpu-inflight-buffer-full"}
-            skipped, remembered = [], []
+            skipped, remembered, in_cuda = [], [], []
             # Workunit -> exclusion_key of units already fully bound and found out of cohort.
             # Later ticks pass them over without re-reading every page while that key holds.
             known = {key: value for key, value in state.get("out_of_cohort", {}).items()
@@ -742,6 +742,7 @@ def run(args):
                 # binding failure still stops the tick.
                 unit = int(row["unit"]["id"])
                 if cuda and cuda[0] <= unit <= cuda[1]:
+                    in_cuda.append(unit)
                     return False
                 key = exclusion_key(project, row, *by_wu[unit], bundles)
                 if key is not None and known.get(str(unit)) == key:
@@ -770,10 +771,13 @@ def run(args):
                     persist(state_path, state)
             if skipped:
                 output |= {"out_of_cohort_skipped": skipped, "out_of_cohort_remembered": remembered}
+            if in_cuda:
+                output |= {"cuda_window_skipped": in_cuda}
             if not selected:
-                if skipped and page:
-                    # Every fresh unit in this page is out of cohort and never becomes admissible:
-                    # move past it so later in-cohort work is reached.
+                if (skipped or in_cuda) and page:
+                    # Every fresh unit in this page is out of cohort, or belongs to the CUDA window:
+                    # move past it so later in-cohort work is reached. The scan comes back to this
+                    # page, so units of a CUDA window that has closed since are seen again.
                     state["scan_after"] = page[-1]
                     if args.apply:
                         persist(state_path, state)

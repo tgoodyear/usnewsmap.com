@@ -1201,6 +1201,24 @@ class BoincDb {static $q=0;static function get(){return new self();}
         self.assertEqual(R.policy_window(self.policy.read_bytes())[0], [2, 1])
 
     @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
+    def test_a_scan_page_wholly_inside_a_cuda_window_advances_the_cursor(self):
+        self.database["versions"].append(
+            {"id": 91, "version_num": 100, "platformid": 1, "plan_class": "nvidia_cuda_8b"})
+        last = max(int(row["unit"]["id"]) for row in self.rows)
+        with patch.dict(R.REQUEST_MIN_APP, {version: 105 for version in R.REQUEST_MIN_APP}), \
+                patch.object(R, "read_database", return_value=self.database):
+            self.cuda_bounds(100, last)
+            self.args.initial_policy_sha256 = R.sha(self.policy.read_bytes())
+            receipt = R.run(self.args)
+        self.assertEqual(receipt["status"], "no-fresh-verified-pairs")
+        self.assertEqual(receipt["cuda_window_skipped"], list(range(100, last + 1)))
+        self.assertNotIn("out_of_cohort_skipped", receipt)
+        state = json.loads((self.project / "ops-issue-559/qwen-auto-cohort/state.json").read_bytes())
+        self.assertEqual((state["scan_after"], state["admitted"]), (last, []))
+        # The window can move or close, so its units are not remembered as unusable.
+        self.assertFalse(state.get("out_of_cohort"))
+
+    @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
     def test_state_saved_while_cuda_was_managed_is_still_owned(self):
         original_persist = R.persist
         def interrupt(path, value, **kw):
