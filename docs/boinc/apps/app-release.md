@@ -437,8 +437,11 @@ approval rule and the closed class above apply here too. A bundle ran twice on W
 2060 SUPER on 31 December 2026, outside the BOINC client. Each run read 25 of 25 crops, with 3 of
 7,187 characters different from the Windows Vulkan bundle's readings, at a peak of 7,035 MiB of GPU
 memory. The project's validator accepts those CUDA and Vulkan readings as a pair
-([note](../../notes/2026-12-31-qwen-cuda-vulkan-validation.md)). No task has gone through a BOINC
-client on Windows with it yet:
+([note](../../notes/2026-12-31-qwen-cuda-vulkan-validation.md)). On 1 January 2027 one
+task went through a BOINC client on each platform. Both read 32 of 32 crops on CUDA,
+passed the checker and agreed with each other: 40 of 18,056 characters differed. The first two tries
+on Windows failed because the model did not load within the app's 300-second limit on a computer
+with 8 GB of memory. With 12 GB it loaded in 8 seconds:
 
 ```sh
 python3 boinc/scripts/qwen_vulkan_bundle.py build-windows-cuda \
