@@ -4,6 +4,7 @@
 //! Each finished reading is written to the slot and then noted in a checkpoint, both by rename, so
 //! a unit that was stopped goes on with the reading it was at. A page or reading that the computer
 //! gave no time or memory for is returned as not read: only the engine or the model can fail one.
+use super::stage::unreadable;
 use super::work::{self, engine_spec, failed, one_line, read_page, Bench, Call, Measured};
 use super::BUNDLE_FILE;
 use crate::gold::work::{host_id, init_field, sha256_file};
@@ -17,7 +18,7 @@ use std::{
 };
 use usnm_ocr_contract::{
     boinc::sha256,
-    trial::{Model, Span, LAYOUTS_FILE, MAX_MODEL, RESULT_FILE, TEXTS_FILE},
+    trial::{FailureClass, Model, Span, LAYOUTS_FILE, MAX_MODEL, RESULT_FILE, TEXTS_FILE},
     trial_bundle::{
         Job, Outcome, Packed, PageResult, PageState, Reading, Reason, Result as BundleResult,
         Settings, KIND, MAX_JSON, MAX_LAYOUTS, MAX_RESULT, MAX_TEXTS, SCANS_FILE, VERSION,
@@ -354,6 +355,50 @@ impl Unit<'_> {
         }
     }
 
+    /// Why no new reading may be started now.
+    fn no_new_reading(&self) -> Option<Reason> {
+        if self.checkpoint.full() {
+            Some(Reason::OutputCap)
+        } else if self.too_late(self.job.reading_margin_secs) {
+            Some(Reason::Deadline)
+        } else {
+            None
+        }
+    }
+
+    /// The reading `r` of a page, with what came of it.
+    fn record(&self, r: usize, outcome: Outcome, measured: &Measured) -> anyhow::Result<Reading> {
+        let of = &self.job.readings[r];
+        let (model_sha256, variant) = self.job.of(of).context("no such model or variant")?;
+        Ok(Reading {
+            name: of.name.clone(),
+            model: of.model.clone(),
+            model_sha256: model_sha256.to_owned(),
+            variant: of.variant.clone(),
+            // Of what the engine is given, not what the job says of it.
+            variant_sha256: variant.settings.sha256()?,
+            outcome,
+            seconds: measured.seconds,
+            cpu_seconds: measured.cpu_seconds,
+            peak_rss_kib: measured.peak_rss_kib,
+        })
+    }
+
+    /// Ends a page without the readings it still lacks. Those that are finished are returned,
+    /// unless the control is not one of them.
+    fn leave_out(&mut self, page: usize, reason: Reason) -> anyhow::Result<()> {
+        if self.checkpoint.pages[page].readings[0].is_none() {
+            return self.end(page, PageState::NotRead { reason });
+        }
+        for r in 0..self.job.readings.len() {
+            if self.checkpoint.pages[page].readings[r].is_none() {
+                let left = self.record(r, Outcome::NotRead { reason }, &Measured::default())?;
+                self.checkpoint.pages[page].readings[r] = Some(left);
+            }
+        }
+        self.end(page, PageState::Read)
+    }
+
     fn end(&mut self, page: usize, state: PageState) -> anyhow::Result<()> {
         let entry = &mut self.checkpoint.pages[page];
         // What the state says is there, in case a reading had to be done again.
@@ -376,15 +421,44 @@ impl Unit<'_> {
         }
         let under_way = entry.readings.iter().any(Option::is_some)
             || self.checkpoint.now.as_ref().is_some_and(|n| n.page == p);
-        if !under_way {
-            if let Some(reason) = self.no_new_page() {
-                self.end(p, PageState::NotRead { reason })?;
+        let stop = if under_way {
+            self.no_new_reading()
+        } else {
+            self.no_new_page()
+        };
+        if let Some(reason) = stop {
+            self.leave_out(p, reason)?;
+            return Ok(true);
+        }
+        // The check holds the whole scan in memory. No reading has this label: theirs go on with
+        // an underscore.
+        let label = format!("p{p}");
+        match self.bench.memory.gate_page(&label)? {
+            Room::Enough => {}
+            Room::Later => return Ok(false),
+            Room::Short => {
+                self.leave_out(p, Reason::Memory)?;
                 return Ok(true);
             }
         }
-        if let Some(detail) = self.bad_scan(p)? {
-            self.end(p, PageState::BadScan { detail })?;
-            return Ok(true);
+        let check = async { self.bad_scan(p) };
+        let Some(checked) = self.bench.memory.read(&label, check).await? else {
+            return Ok(false);
+        };
+        match checked {
+            Ok(None) => {}
+            Ok(Some(detail)) => {
+                self.end(p, PageState::BadScan { detail })?;
+                return Ok(true);
+            }
+            Err(e) => {
+                let Some(reason) = computers_fault(&e, &Measured::default()) else {
+                    return Err(e);
+                };
+                eprintln!("usnm trial: page {p}: {e:#}");
+                self.leave_out(p, reason)?;
+                return Ok(true);
+            }
         }
         for r in 0..self.job.readings.len() {
             if self.checkpoint.pages[p].readings[r].is_some() {
@@ -427,49 +501,33 @@ impl Unit<'_> {
         if sha256(&scan) != page.sha256 {
             return Ok(Some("input scan checksum mismatch".into()));
         }
-        Ok(worker::check_complete(&scan)
-            .err()
-            .map(|e| one_line(&format!("{e:#}"))))
+        Ok(unreadable(&scan).map(|reason| one_line(&reason)))
     }
 
     /// Reads one page with one model and variant. None when the unit must be run again later.
     async fn reading(&mut self, p: usize, r: usize) -> anyhow::Result<Option<Reading>> {
         let job = self.job;
         let of = &job.readings[r];
-        let (model_sha256, variant) = job.of(of).context("no such model or variant")?;
-        let reading = |outcome, measured: &Measured| {
-            Ok(Some(Reading {
-                name: of.name.clone(),
-                model: of.model.clone(),
-                model_sha256: model_sha256.to_owned(),
-                variant: of.variant.clone(),
-                // Of what the engine is given below, not what the job says of it.
-                variant_sha256: variant.settings.sha256()?,
-                outcome,
-                seconds: measured.seconds,
-                cpu_seconds: measured.cpu_seconds,
-                peak_rss_kib: measured.peak_rss_kib,
-            }))
+        let (_, variant) = job.of(of).context("no such model or variant")?;
+        let not_read = |unit: &Self, reason| {
+            unit.record(r, Outcome::NotRead { reason }, &Measured::default())
+                .map(Some)
         };
-        let not_read = |reason| reading(Outcome::NotRead { reason }, &Measured::default());
 
-        if self.checkpoint.full() {
-            return not_read(Reason::OutputCap);
-        }
-        if self.too_late(job.reading_margin_secs) {
-            return not_read(Reason::Deadline);
+        if let Some(reason) = self.no_new_reading() {
+            return not_read(self, reason);
         }
         let starts = match &self.checkpoint.now {
             Some(now) if (now.page, now.reading) == (p, r) => now.starts,
             _ => 0,
         };
         if starts >= MAX_STARTS {
-            return not_read(Reason::CutOff);
+            return not_read(self, Reason::CutOff);
         }
         match self.bench.memory.gate_page(&format!("p{p}"))? {
             Room::Enough => {}
             Room::Later => return Ok(None),
-            Room::Short => return not_read(Reason::Memory),
+            Room::Short => return not_read(self, Reason::Memory),
         }
         self.checkpoint.now = Some(Now {
             page: p,
@@ -541,24 +599,24 @@ impl Unit<'_> {
                 outcome
             }
         };
-        reading(outcome, &measured)
+        self.record(r, outcome, &measured).map(Some)
     }
 
     /// The control failing wherever it was tried is this computer's or the image's fault, and
-    /// another computer may do better. A page with a bad scan says nothing of that.
+    /// another computer may do better. A page with a bad scan, or one that was not read, says
+    /// nothing of that.
     fn refuse_if_the_control_never_read(&mut self) -> anyhow::Result<()> {
         let ends = || self.checkpoint.pages.iter().filter_map(|p| p.end.as_ref());
         let failed = ends().any(|e| *e == PageState::ControlFailed);
-        let other = ends().any(|e| matches!(e, PageState::Read | PageState::NotRead { .. }));
-        if !failed || other {
+        let read = ends().any(|e| *e == PageState::Read);
+        if !failed || read {
             return Ok(());
         }
         let error = self.control_error.take().unwrap_or_else(|| {
             // It failed before the last stop.
-            let last = self.checkpoint.readings().last().map(|r| &r.outcome);
-            anyhow::anyhow!("{last:?}")
+            saved_failure(self.checkpoint.readings().last().map(|r| &r.outcome))
         });
-        Err(error.context("the control reading failed on every page"))
+        Err(error.context("the control reading failed on every page it was tried on"))
     }
 
     /// Writes the results from the finished readings. Their files stay, so a container killed
@@ -628,6 +686,35 @@ impl Unit<'_> {
         atomic_in_slot(&self.work.join(LAYOUTS_FILE), &layouts)?;
         atomic_in_slot(&self.work.join(RESULT_FILE), &json)
     }
+}
+
+/// The error of a reading that failed in an earlier run, with the engine's failure as it was then.
+fn saved_failure(outcome: Option<&Outcome>) -> anyhow::Error {
+    let Some(Outcome::Failed {
+        class,
+        code,
+        signal,
+        detail,
+    }) = outcome
+    else {
+        return anyhow::anyhow!("no failure was saved");
+    };
+    let class = match class {
+        FailureClass::Exit => "exit",
+        FailureClass::Signal => "signal",
+        FailureClass::Timeout => "timeout",
+        FailureClass::Memory => "memory",
+        // The engine ended well, so this is no failure of its own in the first run either.
+        FailureClass::Output => {
+            return anyhow::anyhow!(detail.clone().unwrap_or_else(|| "no usable output".into()))
+        }
+    };
+    anyhow::Error::new(EngineFailure {
+        class: class.into(),
+        exit_status: *code,
+        signal: *signal,
+        stderr_tail: detail.clone(),
+    })
 }
 
 /// Copies the scan of page `p` to `input`.

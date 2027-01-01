@@ -1,5 +1,7 @@
 use super::*;
-use crate::memgate::{tests::vm_with, Memory, TEMPORARY_EXIT_FILE, WRAPPER_SUSPENDED_FILE};
+use crate::memgate::{
+    tests::vm_with, Memory, KILLS_FILE, MAX_PAGE_WAITS, TEMPORARY_EXIT_FILE, WRAPPER_SUSPENDED_FILE,
+};
 use crate::trial::work::tests::ALTO;
 use std::os::unix::fs::PermissionsExt as _;
 use usnm_ocr_contract::{
@@ -20,8 +22,10 @@ struct Slot {
     job: Job,
 }
 
+/// As much of a JPEG as the worker looks at, with the page's number after the signature.
 fn scan(page: usize) -> Vec<u8> {
-    format!("scan {page}").into_bytes()
+    let page = format!("{page} scan");
+    [b"\xff\xd8\xff", page.as_bytes(), b"\xff\xd9"].concat()
 }
 
 fn reading(name: &str, model: &str, variant: &str) -> JobReading {
@@ -90,7 +94,7 @@ impl Slot {
                  --list-langs) printf 'List of available languages (1):\\neng\\n'; exit ;;\n\
                  esac\n\
                  bin='{bin}'\n\
-                 page=$(tail -c 1 \"$1\")\n\
+                 page=$(head -c 4 \"$1\" | tail -c 1)\n\
                  echo \"$page $4 $*\" >> \"$bin/log\"\n\
                  [ \"$(wc -l < \"$bin/log\")\" -eq \"$(cat \"$bin/hang\" 2>/dev/null || echo 0)\" ] && exec sleep 60\n\
                  case \"$page $4 $*\" in {arms} esac\n\
@@ -160,6 +164,23 @@ impl Slot {
             reading_margin_secs: 14_400,
         };
         Self { dir, bin, job }
+    }
+
+    /// Sends `scan` as the page `n`, with the job's sums to match.
+    fn send(&mut self, n: usize, scan: &[u8]) {
+        let mut scans = self.file(SCANS_FILE);
+        let page = &mut self.job.pages[n];
+        let (start, old) = (page.offset as usize, page.bytes as usize);
+        scans.splice(start..start + old, scan.iter().copied());
+        (page.bytes, page.sha256) = (scan.len() as u64, sha256(scan));
+        for later in &mut self.job.pages[n + 1..] {
+            later.offset = later.offset - old as u64 + scan.len() as u64;
+        }
+        self.job.scans = Scan {
+            sha256: sha256(&scans),
+            bytes: scans.len() as u64,
+        };
+        std::fs::write(self.work().join(SCANS_FILE), scans).unwrap();
     }
 
     fn work(&self) -> &Path {
@@ -517,10 +538,71 @@ async fn a_control_that_fails_on_every_page_fails_the_unit() {
     assert_eq!(slot.log().len(), 2);
     assert!(!slot.has_result());
     // Also when that is only known from before a stop.
-    let says = format!("{:#}", slot.run().await.unwrap_err());
+    let again = slot.run().await.unwrap_err();
+    let says = format!("{again:#}");
     assert!(says.contains("on every page") && says.contains("broken"));
+    assert_eq!(EngineFailure::from_error(&again), Some(failure));
     assert_eq!(slot.log().len(), 2);
     assert!(!slot.has_result());
+}
+
+/// A page that was not read doesn't show that this computer can read one.
+#[tokio::test]
+async fn a_control_that_fails_wherever_it_was_tried_fails_the_unit() {
+    let slot = Slot::new("*\" eng \"*) echo broken >&2; exit 3 ;;");
+    slot.due_in(96.0 * HOUR);
+    // The first page fails, and the second is under way.
+    slot.stop_at(2).await;
+    slot.due_in(-1.0);
+    let error = slot.run().await.unwrap_err();
+    let ends: Vec<_> = slot.checkpoint().pages.into_iter().map(|p| p.end).collect();
+    let skipped = Some(PageState::NotRead {
+        reason: Reason::Deadline,
+    });
+    let failed = Some(PageState::ControlFailed);
+    assert_eq!(ends, [failed, skipped.clone(), skipped]);
+    let failure = EngineFailure::from_error(&error).unwrap();
+    assert_eq!(failure.exit_status, Some(3));
+    assert!(!slot.has_result());
+
+    // With none tried there is no failure to report.
+    let slot = Slot::new("");
+    slot.due_in(-1.0);
+    slot.run().await.unwrap();
+    assert_eq!(summary(&slot.result()), ["deadline: "; 3]);
+}
+
+#[test]
+fn a_saved_failure_keeps_its_class_status_and_signal() {
+    for (class, name, code, signal) in [
+        (FailureClass::Exit, "exit", Some(3), None),
+        (FailureClass::Signal, "signal", Some(139), Some(11)),
+        (FailureClass::Timeout, "timeout", None, None),
+        (FailureClass::Memory, "memory", None, Some(9)),
+    ] {
+        let outcome = Outcome::Failed {
+            class,
+            code,
+            signal,
+            detail: Some("said".into()),
+        };
+        let error = saved_failure(Some(&outcome)).context("on every page");
+        let failure = EngineFailure::from_error(&error).unwrap();
+        assert_eq!(failure.class, name);
+        assert_eq!((failure.exit_status, failure.signal), (code, signal));
+        assert_eq!(failure.stderr_tail.as_deref(), Some("said"));
+        assert_eq!(EngineFailure::last_in(&failure.line()), Some(failure));
+    }
+    // The engine ended well, so there is no failure of its own to report.
+    let outcome = Outcome::Failed {
+        class: FailureClass::Output,
+        code: None,
+        signal: None,
+        detail: Some("page.xml: missing".into()),
+    };
+    let error = saved_failure(Some(&outcome));
+    assert!(error.to_string().contains("page.xml: missing"));
+    assert_eq!(EngineFailure::from_error(&error), None);
 }
 
 #[tokio::test]
@@ -570,6 +652,27 @@ async fn a_scan_that_is_not_the_jobs_is_left_out() {
     std::fs::write(slot.work().join(SCANS_FILE), "").unwrap();
     slot.run().await.unwrap();
     assert_eq!(summary(&slot.result()), ["bad_scan: "; 3]);
+}
+
+/// A decoder pads the rest of a cut-short JPEG, so its readings would look whole.
+#[tokio::test]
+async fn a_scan_cut_short_before_it_was_sent_is_left_out() {
+    let mut slot = Slot::new("");
+    let whole = scan(1);
+    slot.send(1, &whole[..whole.len() - 1]);
+    // Padding after the marker is not part of the image.
+    slot.send(2, &[&scan(2)[..], &[0; 3]].concat());
+    slot.run().await.unwrap();
+    let result = slot.result();
+    assert_eq!(summary(&result), [ALL_READ, "bad_scan: ", ALL_READ]);
+    let PageState::BadScan { detail } = &result.pages[1].state else {
+        panic!("{result:?}");
+    };
+    assert_eq!(
+        detail,
+        "the scan is cut short: the JPEG has no end-of-image marker"
+    );
+    assert_eq!(slot.log().len(), 8);
 }
 
 #[tokio::test]
@@ -640,7 +743,7 @@ async fn a_long_unit_keeps_what_it_read_when_memory_runs_short() {
     let slot = Slot::new("\"1 eng \"*tsv*) echo 'MemAvailable:   1000 kB' > \"$bin/meminfo\" ;;");
     let memory = vm_with(slot.work(), slot.bin.path(), 8000);
     // The third page waits, and is left out in the end.
-    for _ in 0..crate::memgate::MAX_PAGE_WAITS {
+    for _ in 0..MAX_PAGE_WAITS {
         slot.run_in(memory.clone()).await.unwrap();
         assert!(!slot.has_result());
         assert_eq!(slot.log().len(), 8);
@@ -649,6 +752,42 @@ async fn a_long_unit_keeps_what_it_read_when_memory_runs_short() {
     slot.run_in(memory).await.unwrap();
     assert_eq!(slot.log().len(), 8);
     assert_eq!(summary(&slot.result()), [ALL_READ, ALL_READ, "memory: "]);
+}
+
+/// Memory runs short, or the worker is killed, while the scan of a page under way is checked.
+#[tokio::test]
+async fn a_scan_check_without_memory_keeps_the_pages_finished_readings() {
+    let slot = Slot::new("\"1 first \"*) echo 'MemAvailable:   1000 kB' > \"$bin/meminfo\" ;;");
+    let memory = vm_with(slot.work(), slot.bin.path(), 8000);
+    for _ in 0..MAX_PAGE_WAITS {
+        slot.run_in(memory.clone()).await.unwrap();
+        assert!(!slot.has_result());
+        std::fs::remove_file(slot.work().join(TEMPORARY_EXIT_FILE)).unwrap();
+    }
+    // The last page may wait too, until it also is left out.
+    for _ in 0..MAX_PAGE_WAITS {
+        slot.run_in(memory.clone()).await.unwrap();
+        assert!(!slot.has_result());
+        std::fs::remove_file(slot.work().join(TEMPORARY_EXIT_FILE)).unwrap();
+    }
+    slot.run_in(memory).await.unwrap();
+    let expected = [ALL_READ, "read: ok ok memory memory", "memory: "];
+    assert_eq!(summary(&slot.result()), expected);
+    assert_eq!(slot.log().len(), 6);
+
+    let slot = Slot::new("");
+    slot.stop_at(7).await;
+    // As many kills during the check as a page may have.
+    std::fs::write(
+        slot.work().join(KILLS_FILE),
+        r#"{"pages":{"p1":3,"p2":2},"reading":"p2"}"#,
+    )
+    .unwrap();
+    std::fs::remove_file(slot.work().join(WRAPPER_SUSPENDED_FILE)).unwrap();
+    slot.run().await.unwrap();
+    let expected = [ALL_READ, "read: ok ok killed killed", "killed: "];
+    assert_eq!(summary(&slot.result()), expected);
+    assert_eq!(slot.log().len(), 7);
 }
 
 /// The page's text and layout of each reading.
