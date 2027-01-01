@@ -1604,7 +1604,7 @@ def main():
         stage_root(a, root, quality, new_pages)
     if a.phase == "prepare":
         # The shared model files are hashed here, outside the step lock; publication only checks
-        # that they are staged.
+        # that they have not changed since.
         with whole_step():
             subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
                             "--target", target, "--model-dir", str(a.models), "--models-only"], check=True)

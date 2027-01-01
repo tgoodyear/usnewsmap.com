@@ -256,6 +256,76 @@ class GoldOnboardShare(unittest.TestCase):
         self.assertEqual(self.run_tail("[]", 3), (["[]", "rc=3"], True))
 
 
+class QwenSubmit(unittest.TestCase):
+    """bridge-job.sh's two Qwen submission steps, with a usnm-boinc that prints its arguments."""
+
+    def arm(self, step):
+        text = (HERE / "bridge-job.sh").read_text()
+        start = text.index(f"\n  {step})\n") + 1
+        return text[start:text.index(" ;;\n  ", text.index("usnm-boinc qwen submit", start)) + 3]
+
+    def run_step(self, step, status=0, config_link=True, **env):
+        with tempfile.TemporaryDirectory(prefix="qwen-submit-") as directory:
+            directory = Path(directory)
+            stub = directory / "usnm-boinc"
+            # As dir_hier_path does for the model files, --models-only needs a config.xml.
+            stub.write_text("#!/bin/sh\n"
+                            "case $* in *--models-only) grep -q '<uldl_dir_fanout>1024<' \"$PROJ/config.xml\" || exit 9 ;; esac\n"
+                            f"echo \"$*\"\nexit {status}\n")
+            stub.chmod(0o755)
+            # A fresh container: the project's link leads to a file that is not there yet.
+            project, secrets, templates = (directory / name for name in ("p", "secrets", "templates"))
+            project.mkdir()
+            templates.mkdir()
+            if config_link:
+                (project / "config.xml").symlink_to(secrets / "config.xml")
+            for source in (HERE / "gold-mirror-config.py", PROJECT_XML.with_name("config.xml.template")):
+                shutil.copy(source, templates)
+            script = ("set -euo pipefail\n"
+                      'log() { echo "$*" >&2; }\n'
+                      'fail() { echo "$*" >&2; exit 64; }\n'
+                      'share_readable() { shift; echo "walked $*"; }\n'
+                      f"export PROJ='{project}'\nSECRETS='{secrets}'\nTEMPLATES='{templates}'\n"
+                      f"QWEN=/q\ncase {step} in\n" + self.arm(step) + "\nesac\n")
+            base = {k: v for k, v in os.environ.items() if not k.startswith("QWEN_")}
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env={**base, **env, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}"})
+            return done.returncode, done.stdout.replace(str(project), "/p").splitlines(), done.stderr
+
+    def test_the_model_step_submits_nothing(self):
+        self.assertEqual(self.run_step("qwen-models", QWEN_TARGET="native-xiaomi")[:2],
+                         (0, ["qwen submit --root /q --project /p --target native-xiaomi --models-only"]))
+
+    def test_a_failed_model_check_is_told_apart_from_a_refused_step(self):
+        # onprem-step.sh takes 1, which fail() ends with, for an image that has no such step.
+        for status in (1, 2, 101):
+            with self.subTest(status=status):
+                code, _, err = self.run_step("qwen-models", status=status)
+                self.assertEqual(code, 65)
+                self.assertIn(f"the model check failed with status {status}", err)
+
+    def test_a_model_check_without_its_configuration_is_a_failed_check(self):
+        code, out, err = self.run_step("qwen-models", config_link=False)
+        self.assertEqual((code, out), (65, []))
+        self.assertIn("could not set up config.xml", err)
+
+    def test_submission_skips_the_model_hashing_only_when_told_they_were_checked(self):
+        submit = "qwen submit --root /q --project /p --target native-xiaomi --max-units 250"
+        for env, extra in (({}, ""), ({"QWEN_MODELS_PRECHECKED": "0"}, ""),
+                           ({"QWEN_MODELS_PRECHECKED": "1"}, " --models-prechecked")):
+            with self.subTest(env=env):
+                code, out, _ = self.run_step("qwen-submit", QWEN_TARGET="native-xiaomi", QWEN_MAX="250", **env)
+                # The templates are made readable afterwards; the download tree is not walked.
+                self.assertEqual((code, out), (0, [submit + extra, "walked /p/templates"]))
+        code, out, err = self.run_step("qwen-submit", QWEN_MODELS_PRECHECKED="yes")
+        self.assertEqual((code, out), (64, []))
+        self.assertIn("must be 0 or 1", err)
+
+    def test_a_failed_submission_still_shares_the_templates_and_fails(self):
+        code, out, _ = self.run_step("qwen-submit", status=3)
+        self.assertEqual((code, out[-1]), (3, "walked /p/templates"))
+
+
 class ShareReadable(unittest.TestCase):
     """bridge-job.sh's share_readable (#2387): it opens up what a step created since the stamp.
     The download tree is searched from its top level only; other trees are walked whole."""
