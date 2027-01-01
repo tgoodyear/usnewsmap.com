@@ -70,7 +70,7 @@ class SpoolArchive(unittest.TestCase):
         path.write_text("")
         self.age(path, days_ago)
 
-    def cover(self, *names, accounted=lambda workunit: True):
+    def cover(self, *names, accounted=lambda workunit: True, shared={}):
         """Each campaign's coverage record as a collect that listed the spool now would write it."""
         for name in names or self.roots:
             root, table = self.roots[name]
@@ -82,11 +82,11 @@ class SpoolArchive(unittest.TestCase):
                 if files:
                     units.append({"workunit": workunit, "spool": 0, "state": "result", "excluded": False,
                                   "pages": 1, "pages_joined": 1, "accounted": accounted(workunit), "files": files})
-            record = {"schema": 1, "campaign": name, "listed_at": "2026-12-01T00:00:00Z",
+            record = {"schema": 2, "campaign": name, "listed_at": "2026-12-01T00:00:00Z",
                       "listed_at_unix": 1796083200, "qwen_root": str(root), "spools": [str(self.spool)],
                       "tables": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                                  for path in sorted(table.parent.glob("*.parquet"))},
-                      "counts": {}, "units": units}
+                      "counts": {}, "units": units, "shared_pages": shared.get(name, [])}
             table.with_name("qwen-coverage.json").write_text(json.dumps(record))
 
     def campaigns(self, *names):
@@ -164,6 +164,44 @@ class SpoolArchive(unittest.TestCase):
             self.assertEqual(digest, tool.sha256_file(files / name))
         receipt = json.loads((self.target / "receipt.json").read_text())
         self.assertEqual((receipt["files"], receipt["bytes"]), (10, sum(len(data) for data in before.values())))
+
+    def shared_spool(self):
+        """More pages two units read than a report's sample holds, each with both results."""
+        self.quiet_spool()
+        results = [f"usnm_qwen_{job_id(number)}" for number in (1, 2)]
+        pages = [{"doc_id": f"page-{number:02}", "staged": 2, "results": results}
+                 for number in range(tool.counted.SAMPLE + 2)]
+        self.cover(shared={"first": pages})
+        return pages
+
+    def listed(self):
+        return json.loads((self.target / "shared-pages.json").read_text())["campaigns"]
+
+    def test_both_units_of_a_shared_page_are_archived_and_every_such_page_is_listed(self):
+        pages = self.shared_spool()
+        before = self.tree(self.spool)
+        code, report = self.archive()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["campaigns"][str(self.roots["first"][0])]["coverage"]["shared_pages"],
+                         {"count": len(pages), "sample": pages[:tool.counted.SAMPLE]})
+        self.assertFalse(self.target.exists())
+        code, report = self.archive("--expect-files", "10", "--apply")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.tree(self.target / "files"), before)
+        self.assertEqual(self.listed(), {str(self.roots["first"][0]): pages, str(self.roots["second"][0]): []})
+
+    def test_the_list_of_shared_pages_is_there_before_the_first_removal(self):
+        pages = self.shared_spool()
+        stopped, removed = self.stop_after(0)
+        with stopped, self.assertRaises(KeyboardInterrupt):
+            self.archive("--expect-files", "10", "--apply")
+        self.assertEqual(removed, [])
+        self.assertEqual(self.listed()[str(self.roots["first"][0])], pages)
+        # The resume keeps the plan's list, whatever a later collect published.
+        self.cover()
+        code, report = self.archive("--expect-files", "10", "--apply")
+        self.assertEqual((code, report.get("applied")), (0, True), report)
+        self.assertEqual(self.listed()[str(self.roots["first"][0])], pages)
 
     def test_apply_needs_the_file_count_of_the_dry_run(self):
         self.quiet_spool()
@@ -416,7 +454,8 @@ class SpoolArchive(unittest.TestCase):
 
         with mock.patch.object(tool, "write_json", probe):
             self.assertEqual(self.archive("--expect-files", "10", "--apply")[0], 0)
-        self.assertEqual(seen, [("intent.json", "held"), ("manifest.json", "held"), ("receipt.json", "held")])
+        self.assertEqual(seen, [(name, "held") for name in ("shared-pages.json", "intent.json", "manifest.json",
+                                                         "receipt.json")])
         # Released once the run ends.
         self.hold_lock()
 

@@ -514,9 +514,10 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     unit_dirs.sort();
     // The spool as it is before any result is read: what the coverage record can claim (#2407).
     let mut coverage = qwen_coverage::list_page_mode(&opts.root, &opts.spool)?;
-    // The unit whose text the held page has. A page two units read is written twice, and only
-    // the last one's text is in the held root.
-    let mut held_from: BTreeMap<String, String> = BTreeMap::new();
+    // The units each held page was written from. A page two units read is written twice, and only
+    // the last one's text is in the held root. The record accounts for both and lists the page as
+    // shared, so the replaced reading can be found in its unit's own files (#1864).
+    let mut held_from: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // The checked results are listed once, not for each unit.
     let seen = opts.seen.as_deref().map(Seen::scan).transpose()?;
     let mut summary = Summary::default();
@@ -603,7 +604,10 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
                 Ok(row) => {
                     summary.held += 1;
                     summary.accepted += usize::from(row.accepted);
-                    held_from.insert(p.doc_id.to_owned(), job.workunit());
+                    held_from
+                        .entry(p.doc_id.to_owned())
+                        .or_default()
+                        .push(job.workunit());
                     pages.push(row);
                 }
                 Err(e) => {
@@ -618,8 +622,10 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     }
     pages.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
     costs.sort_by(|a, b| (&a.doc_id, &a.result_name).cmp(&(&b.doc_id, &b.result_name)));
-    for (doc, workunit) in &held_from {
-        coverage.joined_from(workunit, doc);
+    for (doc, workunits) in &held_from {
+        for workunit in workunits {
+            coverage.joined_from(workunit, doc);
+        }
     }
     let mut tables = BTreeMap::new();
     for (name, bytes) in [
@@ -1515,7 +1521,7 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_whose_held_page_another_unit_wrote_over_is_not_accounted_for() {
+    fn two_units_that_read_one_page_are_both_accounted_for_and_the_page_is_listed() {
         let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
         let w = world(&all, &all);
         // The same page staged again under other limits: another job, with its own result and
@@ -1563,15 +1569,30 @@ mod tests {
             .unwrap();
         }
         assert_eq!(run(&w.opts).unwrap().held, 2);
-        let accounted: BTreeMap<String, bool> = coverage(&w.opts)
-            .units
-            .into_iter()
-            .map(|u| (u.workunit, u.accounted))
-            .collect();
+        let record = coverage(&w.opts);
+        assert_eq!(record.units.len(), 2);
+        assert!(record.units.iter().all(|u| u.accounted));
+        let mut results = vec![w.job.workunit(), again.workunit()];
+        results.sort();
         assert_eq!(
-            accounted,
-            BTreeMap::from([(w.job.workunit(), false), (again.workunit(), true)])
+            record.shared_pages,
+            [qwen_coverage::SharedPage {
+                doc_id: DOC.into(),
+                staged: 2,
+                results
+            }]
         );
+        // The later unit is refused before it writes: what is held can't be told from a page
+        // written over in part, so neither unit is accounted for. The page stays listed.
+        let prov = second.join(PROVENANCE_FILE);
+        let mut changed: PageProvenance =
+            serde_json::from_slice(&std::fs::read(&prov).unwrap()).unwrap();
+        changed.loc_alto_sha256 = sha256(b"another ALTO");
+        std::fs::write(&prov, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert_eq!(run(&w.opts).unwrap().refused, 1);
+        let record = coverage(&w.opts);
+        assert!(record.units.iter().all(|u| !u.accounted));
+        assert_eq!(record.shared_pages.len(), 1);
     }
 
     #[test]

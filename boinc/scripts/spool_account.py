@@ -59,7 +59,7 @@ MIN_QUIET_DAYS = 30
 DAY = 86400
 # crates/usnm-boinc/src/quality/qwen_coverage.rs: FILE, SCHEMA and the tables a record names.
 COVERAGE_FILE = "qwen-coverage.json"
-COVERAGE_SCHEMA = 1
+COVERAGE_SCHEMA = 2
 PAGES_TABLE = "pages.parquet"
 # crates/usnm-boinc/src/qwen/page_collect.rs: OCR_OUTPUTS_FILE, the table of a page-collect record.
 PAGE_MODE_TABLE = "ocr_outputs.jsonl"
@@ -158,8 +158,9 @@ class NoRecord(RuntimeError):
 
 def read_coverage(table, root, spool, recorded_paths=()):
     """The files the coverage record beside `table` covers in `spool`, and those it lists
-    without covering them: two dicts of name to (bytes, mtime_ns), and when the run listed
-    the spool. `recorded_paths` maps the record's directories to this host's (`here`).
+    without covering them: two dicts of name to (bytes, mtime_ns), when the run listed the
+    spool, and the pages more than one staged unit reads, where a unit of this spool has a
+    result for one. The tables hold one unit's reading of such a page at most. `recorded_paths` maps the record's directories to this host's (`here`).
     Raises NoRecord with the reason when the record can't be used."""
     path = table.with_name(COVERAGE_FILE)
     if not path.is_file():
@@ -186,13 +187,14 @@ def read_coverage(table, root, spool, recorded_paths=()):
                     or sha256_file(beside) != digest:
                 raise NoRecord(f"{path} is not the record of the {name} beside it, so it covers nothing")
         spools = [here(path, recorded_paths) for path in spools]
-        covered, listed = {}, {}
+        covered, listed, here_units = {}, {}, set()
         for unit in units:
             index = unit["spool"]
             if not (isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(spools)):
                 raise ValueError("a unit names a spool the record does not list")
             if spools[index] != str(spool):
                 continue
+            here_units.add(unit["workunit"])
             into = covered if unit["accounted"] is True else listed
             for entry in unit["files"]:
                 size, mtime = entry["bytes"], entry["mtime_ns"]
@@ -203,7 +205,15 @@ def read_coverage(table, root, spool, recorded_paths=()):
                 if not match or match[1] != unit["workunit"]:
                     raise ValueError(f"unit {unit['workunit']} lists {entry['name']}, which is not one of its files")
                 into[entry["name"]] = (size, mtime)
-        return covered, listed, record.get("listed_at")
+        shared = []
+        for page in record["shared_pages"]:
+            doc_id, staged, results = page["doc_id"], page["staged"], page["results"]
+            if not (isinstance(doc_id, str) and type(staged) is int and isinstance(results, list)
+                    and all(isinstance(workunit, str) for workunit in results)):
+                raise ValueError("a shared page has the wrong type")
+            if here_units.intersection(results):
+                shared.append({"doc_id": doc_id, "staged": staged, "results": results})
+        return covered, listed, record.get("listed_at"), shared
     except (ValueError, KeyError, TypeError) as error:
         raise NoRecord(f"{path} can't be read as a coverage record ({error})") from error
     except OSError as error:
@@ -264,7 +274,7 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS, recorded_paths
         coverage = None
         if files_of[root] and published is not None:
             try:
-                covered, listed, listed_at = read_coverage(table, root, spool, recorded_paths)
+                covered, listed, listed_at, shared = read_coverage(table, root, spool, recorded_paths)
             except NoRecord as missing:
                 coverage = {"record": None, "reason": str(missing)}
             else:
@@ -279,7 +289,8 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS, recorded_paths
                             "covered": len(files_of[root]) - len(changed) - len(unaccounted) - len(unlisted),
                             "not_listed": {"count": len(unlisted), "sample": unlisted[:SAMPLE]},
                             "changed_since": {"count": len(changed), "sample": changed[:SAMPLE]},
-                            "unit_not_accounted": {"count": len(unaccounted), "sample": unaccounted[:SAMPLE]}}
+                            "unit_not_accounted": {"count": len(unaccounted), "sample": unaccounted[:SAMPLE]},
+                            "shared_pages": {"count": len(shared), "sample": shared[:SAMPLE]}}
         row = {"staged_units": len(staged[root]), "units_in_spool": len(in_spool), "files": len(files_of[root]),
                "staged_without_files": len(staged[root]) - len(in_spool),
                "newest": None if newest[root] is None else iso(newest[root] / 1e9),
