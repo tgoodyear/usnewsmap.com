@@ -208,7 +208,7 @@ The maintainer chose these on 24 October 2026. Decision 6 waits for a Phase 2 te
 
 ## Measurements
 
-Before the gates that need them. The [Phase 2 checklist](../../operations/onprem-serving-phase2.md) maps each one, and the gates moved from #955, to its method, evidence and status (#1101). On 1 January 2027 the maintainer closed that checklist. Two items (M9 and M13) were answered, and three went to their own issues: the UPS (#2899), the second copy of the index (#2900) and the log test (#2901). The other 15 are waived, whether they were open, partly done or superseded:
+Before the gates that need them. The [Phase 2 checklist](../../operations/onprem-serving-phase2.md) maps each one, and the gates moved from #955, to its method, evidence and status (#1101). On 1 January 2027 the maintainer closed that checklist. Two items (M9 and M13) were answered, and three went to their own issues: the UPS (#2899), the second copy of the index (#2900) and the log test (#2901). The other 15 are waived, whether they were open, partly done or superseded, and the checklist's Status column names them. These were the measurements asked for:
 
 - cold-search latency on the NVMe, idle, during a rebuild and during a publish, against p95 ≤ 2 seconds (09 §9.1), with the same scripts run against Azure on the same day. The evidence that `file://` beats Blob comes from SSD-backed NFS, not from this host;
 - time to first byte, asset load and LCP, today and through the tunnel, from several regions;
