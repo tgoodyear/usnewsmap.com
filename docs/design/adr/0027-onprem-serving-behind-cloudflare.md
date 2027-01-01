@@ -208,9 +208,9 @@ The maintainer chose these on 24 October 2026. Decision 6 waits for a Phase 2 te
 
 ## Measurements
 
-Before the gates that need them. The [Phase 2 checklist](../../operations/onprem-serving-phase2.md) maps each one, and the gates moved from #955, to its method, evidence and status (#1101). On 1 January 2027 the maintainer closed that checklist. Two items (M9 and M13) were answered, and three went to their own issues: the UPS (#2899), the second copy of the index (#2900) and the log test (#2901). The other 15 are waived, whether they were open, partly done or superseded, and the checklist's Status column names them. These were the measurements asked for:
+Before the gates that need them. On 1 January 2027 the maintainer closed this list (#1101). Two items were answered, two that concern the server are tracked privately, and the log test goes on in #2901. The rest are waived, which means nobody has to measure or meet them any more. It does not mean that they passed. These were the measurements asked for:
 
-- cold-search latency on the NVMe, idle, during a rebuild and during a publish, against p95 ≤ 2 seconds (09 §9.1), with the same scripts run against Azure on the same day. The evidence that `file://` beats Blob comes from SSD-backed NFS, not from this host;
+- cold-search latency, idle, during a rebuild and during a publish, against p95 ≤ 2 seconds (09 §9.1), with the same scripts run against Azure on the same day. The evidence that `file://` beats Blob comes from SSD-backed NFS, not from this host;
 - time to first byte, asset load and LCP, today and through the tunnel, from several regions;
 - 30 days of traffic (requests a day, peak requests a second, bytes) against the Workers Free limit and the uplink;
 - a cold-cache browser load through the fallback Worker with the tunnel down, what a Worker receives when the tunnel has no connectors, and the `X-Forwarded-For` order at Container Apps ingress behind a Worker;
@@ -218,7 +218,6 @@ Before the gates that need them. The [Phase 2 checklist](../../operations/onprem
 - whether a forced upstream failure at `cloudflared` or Caddy puts a marked search or the client IP in any retained log;
 - sustained upstream throughput (ADR-0022 records the uplink as 1 Gbps symmetric), and whether the home IP is static;
 - the current zone settings;
-- whether the M.2 slot shares lanes with SATA ports on the storage host's board (all six SATA ports are in use);
 - Azure's renewal lead time for the three certificates;
 - whether Security Analytics or Security Events store the query string;
 - the share of the lake's Hot reads that is the index;
