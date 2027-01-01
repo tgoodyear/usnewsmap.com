@@ -35,8 +35,9 @@
 #
 # The hand-off steps are the other exception: they take a lock of their own, because they touch
 # Azure storage, Cosmos and the queues only, and the controller, their one caller, runs one at a
-# time, and so do spool-out and batch-inventory, the controller's two bridge steps that only read
-# the project and the database and write only the hand-off container. So a long collect doesn't
+# time, and so do spool-out and batch-inventory, the controller's two bridge steps that create no
+# workunits. They read the project and the database and write the hand-off container, and the
+# hand-off root's own lock covers the few job records they change. So a long collect doesn't
 # keep submits and publishing waiting, and an hour's native publication, which holds the step lock
 # for 10 minutes, doesn't fail a tick after the lock wait.
 #

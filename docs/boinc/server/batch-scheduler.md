@@ -692,6 +692,31 @@ The Tesseract page deadline (`engine.timeout_secs`, export `--timeout-secs`) def
 
 **A failed page no longer fails the collect step (#2518).** `usnm-boinc collect` still ends with an error for a page whose workunit failed for good, after it has marked the journal `failed`. It now ends with status 10 for that case alone. The hand-off job's collect of one job writes the journal back and exits 10. A journal that can't be written back exits 1 instead. With `JOB_IDS` such a job is counted as handled: the step logs `collect recorded a terminal failure for <job>` for each and `collect recorded N of M jobs as failed for good` at the end, and exits 0 when nothing else failed. Any other failure of a job (a transfer, an unreadable result, a journal not written back) is still logged as `collect failed for <job>` and fails the step. The controller settles a failed page from its journal in the same tick, as before: a dead letter with `--dead-letter-failed`, and without it the tick stops and names the page. A second collect of the same job ends the same way and changes nothing. Before this, the step failed for such a page, and the controller went on only when it could prove from the journals and the step's output that nothing else had failed. On 18 December 2026 two ticks of the main plan ended at `handoff/collect failed` with one failed page each. Why that proof did not hold in those ticks has not been found.
 
+### A submit that stopped part way (#1698)
+
+A submit writes `submitting` to a job's journal on the BOINC server before it runs `create_work`. If it stops before it can write the end, nobody knows from the journal whether the workunit was made, and no plan takes new work while such a job is open. The bridge's `batch-inventory` step settles it. Once the inventory is written, `usnm-boinc settle-submitting` looks at the jobs the inventory lists as `submitting`, and asks the BOINC database for their workunit by its unique name (`usnm_<job id>`, or `usnm_ocrb_<bundle id>` for a bundle). That name is fixed before `create_work` runs. The next inventory then has the settled stage, and the controller goes on by itself.
+
+| Found                                                                   | The job becomes                                              |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------ |
+| The workunit exists                                                     | `submitted`, and is collected as any other                   |
+| No workunit, and the last write of the journal is 1 hour to 14 days ago | `reserved`, out of its bundle, and can be submitted again    |
+| Anything else (the list below), or the database can't be read           | nothing changes, and the step prints the workunit and reason |
+
+It never acts while a submit could still make the workunit:
+
+- It takes the hand-off root's lock, which a submit holds from before it writes `submitting` until `create_work` has ended. If the lock is held, it changes nothing in that run. It reads the journals again under the lock.
+- It waits until an hour after the last write of the journal. The controllers stop a submit step after 35 minutes at most.
+
+These are left for a person, who checks BOINC and uses the bridge step `reconcile` (`BRIDGE_FOUND=present` or `absent`):
+
+- There is no workunit, but the journal is 14 days old or older. `db_purge` deletes finished workunits after 30 days, so an old one may have existed.
+- There is no workunit, but the job has output, or another page of its bundle is past `submitting`.
+- The workunit was made for one host and was never assigned to it. `create_work` writes the two one after the other, and without the second no computer is given the work.
+- The job is a retry, whose submit also holds a native reservation.
+- The bundle's page list can't be read.
+
+Each workunit gives one JSON line in the step's log, with `event` `boinc_uncertain_submit`, `action` (`submitted`, `reserved` or `left`), the jobs, the age and the reason. `USNM_SETTLE_SUBMITTING` in the BOINC host's `bridge.env` is the switch: unset or `1` applies, `preview` prints `would be submitted` or `would be reserved` and changes nothing, `0` skips the step. Any other value is logged and skips the step. If the step fails, the bridge logs it and the inventory is sent as usual.
+
 ### A single page that runs past the Tesseract limit (#2518)
 
 A page that runs past the Tesseract limit in a bundle goes back to the queue and is submitted alone ([Partial failure](../apps/ocr-bundles.md#the-server)). Alone it can run past the limit again. A single-page unit gets three tries at the limit, and is then set aside. BOINC fails a unit when its errors exceed `max_error_results`, which is 3, so without this step a page could hold a core for the whole limit four times.
@@ -832,7 +857,7 @@ Nothing settled is ever discarded: another plan's published or scope-held journa
 **The 25 Nov native-feed-8 page** (`sn82014138/1860-03-21/ed-1/seq-3`) is the reached-BOINC case: a reserved root with a bridge journal, from a plan retired without a timer. Settle it by letting native-feed-8 collect it:
 
 1. On the BOINC host, read the job's bridge journal: `jq -r .stage /srv/usnm-boinc/project/handoff/jobs/<job id>/record.json` (the job id is in `boinc_batch_ownership_conflict`'s journal, or `archive_history.py reconcile`'s dry run under `skipped.reserved_with_bridge_journal`).
-2. If it is `submitting` (an uncertain submission), check BOINC for workunit `usnm_<job id>` (`usnm-boinc status`) and record what you find with the bridge step `reconcile` (`BRIDGE_FOUND=present` or `absent`), as for any uncertain submission.
+2. If it is `submitting` (an uncertain submission), the `batch-inventory` step settles it after an hour ([A submit that stopped part way](#a-submit-that-stopped-part-way-1698)). If the step's log says it was left, check BOINC for workunit `usnm_<job id>` (`usnm-boinc status`) and record what you find with the bridge step `reconcile` (`BRIDGE_FOUND=present` or `absent`), as for any uncertain submission.
 3. With every plan running, start one tick of the plan by hand with its flags file and `--drain`: `systemctl start usnm-boinc-priority-controller@native-feed-8.service` (its unit reads `boinc-priority-controller.native-feed-8.flags`; add `--drain` there first if it isn't). A `submitted` job is collected when its result is in; `absent` puts the job back to `reserved`, which the draining tick never submits, and `reconcile --kind unsubmitted` then gives it back.
 4. Check the live plans' next ticks: `ownership_conflicts` 0, `settled_elsewhere` (or the page exported by its claimant).
 
@@ -971,7 +996,7 @@ python3 -m unittest -v boinc/scripts/test_batch_scheduler.py \
 
 For a new plan: run one approved `--apply` tick, check reservations, host IDs, trust, published ALTO and Parquet and `ocr-sync`, confirm a second tick duplicates nothing, then schedule it with its own [per-plan unit](#per-plan-ticks-1690) and enable its archive timer, `usnm-boinc-held-archive@PLAN.timer` ([Archive units for the other plans](#archive-units-for-the-other-plans-2052)).
 
-State and journals are durable recovery state. After a crash the lease stays held: stop the schedule, inspect executions and journals, reconcile `submitting` jobs, and only once the former owner is confirmed stopped may the serialized operator break the stale `scheduler/controller.lock` lease. Never delete journals, reset state or break a live lease. A missing reply doesn't mean `create_work` failed.
+State and journals are durable recovery state. After a crash the lease stays held: stop the schedule, inspect executions and journals, reconcile the `submitting` jobs that [the inventory step](#a-submit-that-stopped-part-way-1698) left, and only once the former owner is confirmed stopped may the serialized operator break the stale `scheduler/controller.lock` lease. Never delete journals, reset state or break a live lease. A missing reply doesn't mean `create_work` failed.
 
 The inventory fails closed above 10,000 journals (`USNM_MAX_JOURNALS` in `bridge.env`; [Raising the journal cap](#raising-the-journal-cap)), the spool cap (default 100,000 entries, `USNM_MAX_SPOOL_ENTRIES` in the BOINC host's `bridge.env`, 1 to 1,000,000, reported as `spool_entries_limit`, #1864; see [Spool lookup](#spool-lookup-2008)) or the workunit cap (default 50,000, `USNM_MAX_EXISTING_WORKUNITS` in the BOINC host's `bridge.env`, 1 to 600,000, reported as `existing_jobs_limit`; older server images: 10,000). BOINC keeps workunits `delete_delay_hours` (168) after they finish (#1483). The cap covers rows (`existing_workunits`) and pages (`existing_jobs`); the 80% warning uses the larger.
 

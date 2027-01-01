@@ -213,6 +213,10 @@
 #                               (USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=0 in bridge.env skips it,
 #                               preview only prints, USNM_SINGLE_PAGE_TIMEOUT_TRIES=1 or 2
 #                               gives fewer tries)
+#                               After it, usnm-boinc settle-submitting settles the jobs a stopped
+#                               submit left uncertain, by their workunit's name in the database
+#                               (#1698; USNM_SETTLE_SUBMITTING=0 in bridge.env skips it, preview
+#                               only prints)
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -1056,6 +1060,26 @@ PY
       --root "$HANDOFF_DIR" --results "$PROJ/results" --nonce "$BATCH_NONCE" \
       --out "$out/inventory.json" ${trusted_args[@]+"${trusted_args[@]}"}
     rm -f "$trusted"
+    # A submit that stopped part way leaves its jobs `submitting`, and no plan takes new work
+    # until that is settled (#1698). The inventory just written names them, and the workunit's
+    # name says in the database whether the submit went through; the next inventory then has the
+    # settled stage. USNM_SETTLE_SUBMITTING in bridge.env: unset or 1 applies, preview only
+    # prints what it would do, 0 skips the step. Any other value is logged and skips the step. A
+    # failure here never stops the inventory.
+    settle=${USNM_SETTLE_SUBMITTING-1}
+    case "$settle" in
+      1) settle_args=(--apply) ;;
+      preview) settle_args=() ;;
+      0) settle=skip ;;
+      *) log "USNM_SETTLE_SUBMITTING must be 1, preview or 0; the step is skipped"
+         settle=skip ;;
+    esac
+    if [ "$settle" != skip ]; then
+      timeout 120 usnm-boinc settle-submitting --root "$HANDOFF_DIR" --inventory "$out/inventory.json" \
+        --mysql-defaults-file "$mycnf" --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem \
+        --database "$DB_NAME" ${settle_args[@]+"${settle_args[@]}"} >&2 ||
+        log "could not settle the uncertain submits; the inventory carries on"
+    fi
     usnm-boinc handoff put --from "$out" --to-url "$HANDOFF_URL" --prefix "$(report_prefix)"
   elif [ "$step" = host-eligibility ]; then
     # Read-only (app-release.md, "Held versions"): which recently seen hosts could be sent each of

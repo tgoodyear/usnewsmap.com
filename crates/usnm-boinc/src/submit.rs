@@ -838,7 +838,17 @@ pub fn reconcile(root: &Path, id: &str, present: bool) -> anyhow::Result<()> {
             "only uncertain submissions or server-recovered terminal jobs can be reconciled"
         );
     }
-    for record in &mut members {
+    record_outcome(root, &mut members, present)
+}
+
+/// Writes what became of one workunit's uncertain submission to its jobs' journals. The caller
+/// holds the root's lock and knows whether the workunit exists.
+pub(crate) fn record_outcome(
+    root: &Path,
+    members: &mut [crate::Record],
+    present: bool,
+) -> anyhow::Result<()> {
+    for record in members {
         record.stage = if present {
             Stage::Submitted
         } else {
@@ -855,7 +865,7 @@ pub fn reconcile(root: &Path, id: &str, present: bool) -> anyhow::Result<()> {
 
 /// Native OCR units (#1780): always for one host, and only one trust admits.
 #[cfg(all(test, unix))]
-mod native_tests {
+pub(crate) mod native_tests {
     use super::*;
     use crate::bundle::submit::tests::Server;
     use crate::bundle::work::tests::job;

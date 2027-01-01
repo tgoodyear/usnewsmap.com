@@ -3540,7 +3540,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         for d in (bindir, templates, handoff):
             os.makedirs(d)
         with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
-            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n')
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n'
+                    'if [ "$1" = settle-submitting ]; then\n'
+                    '  [ -s "$5" ] || exit 9\n  echo "settled line"\n  exit "${SETTLE_EXIT:-0}"\nfi\n')
         os.chmod(os.path.join(bindir, "usnm-boinc"), 0o755)
         with open(os.path.join(templates, "batch-inventory.py"), "w") as f:
             f.write("import json, sys\nargs = sys.argv[1:]\n"
@@ -3555,7 +3557,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                   "if true; then :\n" + block + "fi\n")
         env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
                "TEMPLATES": templates, "HANDOFF_DIR": handoff, "HANDOFF_URL": "/handoff-state",
-               "BATCH_NONCE": "c" * 32, "SHARE_DIR": "/share"}
+               "BATCH_NONCE": "c" * 32, "SHARE_DIR": "/share",
+               # Its own cases are at the end.
+               "USNM_SETTLE_SUBMITTING": "0"}
 
         def run(**extra):
             open(self.log, "w").close()
@@ -3617,6 +3621,32 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 with open(self.log) as f:
                     self.assertEqual(f.read().splitlines(), [trusted, put])
                 self.assertIn("must be 1, 2 or 3", r.stderr)
+        # #1698: the uncertain submits are settled once the inventory that names them is written,
+        # and before it is put. On unless bridge.env says otherwise; a failure is only logged.
+        del env["USNM_SETTLE_SUBMITTING"]
+        uncertain = (f"settle-submitting --root {handoff} --inventory {handoff}/scheduler/inventory.json"
+                     " --mysql-defaults-file /dev/null --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem"
+                     " --database usnmocr")
+        before = [trusted, settle + " --apply"]
+        for extra, lines in (({}, [*before, uncertain + " --apply", put]),
+                             ({"USNM_SETTLE_SUBMITTING": "1"}, [*before, uncertain + " --apply", put]),
+                             ({"USNM_SETTLE_SUBMITTING": "preview"}, [*before, uncertain, put]),
+                             ({"SETTLE_EXIT": "1"}, [*before, uncertain + " --apply", put])):
+            with self.subTest(extra=extra):
+                r = run(**extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), lines)
+                self.assertIn("settled line", r.stderr)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual("could not settle the uncertain submits" in r.stderr, "SETTLE_EXIT" in extra)
+        for value in ("", "off", "true", "2"):
+            with self.subTest(settle=value):
+                r = run(USNM_SETTLE_SUBMITTING=value)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), [*before, put])
+                self.assertIn("USNM_SETTLE_SUBMITTING must be 1, preview or 0", r.stderr)
         for bad in ("Native-9", "../x", "a/b", "-x"):
             with self.subTest(scope=bad):
                 r = run(BATCH_SCOPE=bad)
