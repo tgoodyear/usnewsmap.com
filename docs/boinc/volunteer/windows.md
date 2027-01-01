@@ -109,6 +109,10 @@ task that downloads, runs and uploads is a success; its validation shows under
 If the GPU is not listed in the Event Log at startup, update the GPU driver
 and check that BOINC was not installed as a service.
 
+If every task fails within a second, Windows or your antivirus software may have
+stopped our program. Leave your security settings as they are. The full reference
+explains [the two messages](README.md#a-program-that-does-not-start-on-windows).
+
 ## 5. Pause, stop or leave
 
 - **Pause:** Manager's **Activity** menu, or the project's **Suspend** button.

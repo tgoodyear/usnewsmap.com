@@ -700,6 +700,21 @@ The transitioner reads a unit and writes its results in two steps. If it read a 
 
 The tests are `boinc/images/server/test_single_page_timeouts.py`. With `USNM_WORK_VOLUME_MYSQL_PORT` set they also run both statements on a MySQL server.
 
+### A computer that cannot start an app version (#2891)
+
+Windows can refuse to start one of our programs (error `0x11c7`), or its file can be gone (error `0x2`, then `Task file ... : file missing`). Every task of that app version then fails within a second. BOINC's own quota does not stop this: `max_jobs_per_day` starts at `daily_result_quota`, 50,000, and each failure takes off 1. The [technical note](../../notes/2027-01-01-programs-that-do-not-start.md) has the figures.
+
+`usnm-boinc start-failures` runs in the bridge's `batch-inventory` step, before the inventory is written. For each pair of computer and app version whose last report was a failure it reads the three newest finished results. When all three say that the program was blocked or missing, it sets the pair's `max_jobs_per_day` to 1.
+
+- BOINC then sends the computer one task of that version a day, whatever its number of CPUs or GPUs. That task is the trial: when the program starts again, each success doubles the number, up to 50,000.
+- Other app versions have their own row and go out as before. A new app version starts with the whole quota, so a release that Windows accepts reaches the computer at once.
+- One or two failures change nothing. A success, an invalid result or any other error among the three newest changes nothing either, and neither does a start failure with another number.
+- The reason comes from the number or the fixed text, never from the message, which Windows writes in the computer's language. It is the same classification as `job_reason` in the [readings table](readings-table.md), so the step and the table agree. A GPU task whose main program runs but whose `llama-server` was blocked or is missing counts too, from the first `usnm_qwen` version that reports `program` in its failure line.
+- Tasks that were sent before the step ran still go out and fail: up to 6 at a time for a GPU app.
+- `USNM_START_FAILURE_LIMIT` in the BOINC host's `bridge.env` is the switch: `1` applies, unset or `preview` prints what would be limited and writes nothing, `0` skips the step. Any other value is logged and skips the step. If the step fails, the bridge logs it and still writes the inventory.
+- Each limit is one JSON line in the step's log with the host id, the app version's id and the reason, and the last line has the counts.
+- To undo one limit, set the row's `max_jobs_per_day` to 0. BOINC replaces 0 with the whole quota on the computer's next request. Set the switch to `0` first, or the next run sets the limit again.
+
 ### How the engine ended on a failed page (#1869)
 
 A worker ends a failed unit's stderr with one `usnm_engine_failure {json}` line ([A page that is too slow](../apps/native-ocr.md#a-page-that-is-too-slow-1919)). With `USNM_RECORD_ENGINE_FAILURE=1` in the BOINC host's `bridge.env`, `spool-out` reads the failed result from the BOINC database, for a page's own unit (`usnm_<job id>`) whose spool has an `_error` or `_no_output_files` marker:

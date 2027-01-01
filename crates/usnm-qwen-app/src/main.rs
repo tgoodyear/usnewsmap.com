@@ -1448,6 +1448,11 @@ mod tests {
                 assert!(report.contains(&line), "{report}");
             }
             assert!(!report.contains("lists no hardware"), "{report}");
+            let facts = failure_report(&result, report.as_bytes());
+            let facts: serde_json::Value =
+                serde_json::from_str(facts.strip_prefix("USNM_QWEN_FAILURE ").unwrap()).unwrap();
+            let program = script.is_none().then_some("not_started");
+            assert_eq!(facts["program"].as_str(), program, "{report}");
         }
     }
 
@@ -1527,6 +1532,8 @@ mod tests {
             for fact in ["cuda_error", "runtime_exited"] {
                 assert_eq!(facts[fact], false, "{fact}: {diag}");
             }
+            // `nvidia-smi` belongs to the driver, so its failure is no program of ours missing.
+            assert!(facts["program"].is_null(), "{diag}");
         }
     }
 

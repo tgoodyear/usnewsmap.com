@@ -61,6 +61,8 @@ An export is read once, so `--withhold` must name a study's work before its expo
 | `regions`, `region_boxes`                          | The regions the job gave, in the scan's pixels. Null for a page the reader divides itself                                                                                                                                                               |
 | `export`                                           | The number in the name of the export the row came from                                                                                                                                                                                                  |
 
+Three of the words say why a program did not do its work on a computer. `program_blocked` means that Windows refused to start it (error `0x11c7`). `program_missing` means that its file was gone. `no_usable_gpu` means that it ran and found no GPU it could use. `start` is any other failure to start. For a `usnm_qwen` GPU task the first two also cover `llama-server`, the program that lists the GPUs, when the app version reports `program` in its failure line. An older version gives `no_usable_gpu` there. Rows from before these words were added have `start` for both, until a run with `--from-scratch`.
+
 An `ok` attempt ran to its end. BOINC may still have judged it invalid, which `validate_state` shows, and it says nothing about how good its text is.
 
 No text from a volunteer's computer is kept, only the fixed word in `job_reason`. The table has host ids and no names or user ids. LoC's words, which some page lists carry, are left out too.

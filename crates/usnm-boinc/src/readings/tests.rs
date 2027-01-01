@@ -557,6 +557,46 @@ fn a_reason_is_a_fixed_word() {
 }
 
 #[test]
+fn a_start_failure_says_whether_the_program_was_blocked_or_missing() {
+    // The client's texts, as `db_purge` writes them and as the database holds them.
+    for (said, word) in [
+        (
+            "CreateProcess() failed - En programkontrollpolicy har blokkert denne filen.&#13;&#10; (0x11c7)",
+            "program_blocked",
+        ),
+        (
+            "CreateProcess() failed - Das System kann die angegebene Datei nicht finden.\r\n (0x2)",
+            "program_missing",
+        ),
+        (
+            "Task file usnm_qwen_1.22_windows_x86_64_nvidia_vulkan_8b.exe: file missing",
+            "program_missing",
+        ),
+        // An input file says nothing about the program, and neither does another number.
+        ("Task file 0f3a_qwen_json: file missing", "start"),
+        ("CreateProcess() failed - (0x20)", "start"),
+        ("CreateProcess() failed - Access is denied. (0x5)", "start"),
+        ("", "start"),
+    ] {
+        for log in [
+            format!("<message>\ncouldn't start app: {said}</message>"),
+            format!("&lt;message>&#10;couldn't start app: {said}&lt;/message>"),
+        ] {
+            assert_eq!(
+                purged::reason("client_error", Some(-185), &log),
+                Some(word),
+                "{log}"
+            );
+        }
+    }
+    // A program that started has other codes.
+    assert_eq!(
+        purged::reason("client_error", Some(1), "CreateProcess() failed - (0x11c7)"),
+        Some("unknown")
+    );
+}
+
+#[test]
 fn the_line_a_worker_writes_about_its_failure_comes_first() {
     let why = |log: &str| purged::reason("client_error", Some(1), log);
     // As `db_purge` writes a log: on one line, with `<` and `&` escaped.
@@ -591,6 +631,26 @@ fn the_line_a_worker_writes_about_its_failure_comes_first() {
     for (json, log, word) in [
         (r#"{"outcome":"timeout"}"#, "ErrorDeviceLost", "timed_out"),
         (r#"{"outcome":"no_gpu"}"#, "", "no_usable_gpu"),
+        (
+            r#"{"outcome":"no_gpu","program":null}"#,
+            "",
+            "no_usable_gpu",
+        ),
+        (
+            r#"{"outcome":"no_gpu","program":"blocked"}"#,
+            "",
+            "program_blocked",
+        ),
+        (
+            r#"{"outcome":"no_gpu","program":"missing"}"#,
+            "",
+            "program_missing",
+        ),
+        (
+            r#"{"outcome":"no_gpu","program":"not_started"}"#,
+            "",
+            "start",
+        ),
         (
             r#"{"outcome":"unit_error","model_pin_refused":true}"#,
             "",
