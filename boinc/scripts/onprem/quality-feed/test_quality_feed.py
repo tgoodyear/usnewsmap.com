@@ -195,8 +195,9 @@ class FeedTest(unittest.TestCase):
             "a page in no readable unit": ([(doc, [doc], True), (bundle, None, True)], "in no submitted unit"),
             "its own, damaged": ([(f"bundle-00001-{doc}", [doc, second], True), (f"bundle-00005-{second}", None, False)],
                                  "no submitted marker"),
+            # Exit code 3 says another chunk's bundle holds it, so the shipper tries again later.
             "another's, not submitted": ([(doc, [doc], True), (second, [second], True), (bundle, [other, doc], False)],
-                                         "no submitted marker"),
+                                         "3"),
         }
         for name, (units, error) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as d:
@@ -212,8 +213,13 @@ class FeedTest(unittest.TestCase):
                     if submitted:
                         (camp / "units" / unit / "submitted").write_text("wu\n")
                 args = ["--campaign", "v1-test", "--chunk", "c00001", "--share", d, "--after-submit"]
-                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    if error:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                    if error == "3":
+                        with self.assertRaises(SystemExit) as e:
+                            receive.main(args)
+                        self.assertEqual(e.exception.code, 3)
+                        self.assertIn("no submitted marker", err.getvalue())
+                    elif error:
                         with self.assertRaises(SystemExit) as e:
                             receive.main(args)
                         self.assertIn(error, str(e.exception))
