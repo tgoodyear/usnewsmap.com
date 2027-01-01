@@ -8548,11 +8548,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if lasting:
         alerts.append({"code": "claim_conflict", "pages": lasting})
     # Failed for good and not dead-lettered: the step failed for the job, or the tick had no tries left.
-    # A job known to have failed stays reported when another plan's journal of its page shows up, though
-    # it is no longer tried: the page is then an operator's to reconcile.
+    # Another plan's journal of the page doesn't hide such a job, though it is no longer tried: the page
+    # is then an operator's to reconcile. That holds for a job this plan never tried or saw fail before.
+    tracked = {*state.get("dead_letter_failures", {}), *state.get("dead_letter_deferred", ())}
     known = {page: entry["own"] for page, entry in conflicts.items() if entry["own"] is not None
-             and entry["own"]["job"]["id"] in {*state.get("dead_letter_failures", {}),
-                                               *state.get("dead_letter_deferred", ())}}
+             and (dead_letter_failed or entry["own"]["job"]["id"] in tracked)}
     unlettered = sorted((record["job"]["id"], page) for page, record in {**known, **owned}.items()
                         if record["stage"] == "failed" and record["job"]["id"] not in state.get("dead_lettered", {}))
     if unlettered:

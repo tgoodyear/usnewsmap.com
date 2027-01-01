@@ -4452,6 +4452,28 @@ class QueueModeTests(unittest.TestCase):
         self.assertIn(good, self.state["dead_lettered"])
         self.assertEqual((event["dead_letters_failed"], self.state["dead_letter_deferred"]), (1, []))
 
+    def test_a_failed_job_seen_first_with_another_plans_journal_of_its_page_is_reported(self):
+        bad, good = self.two_failed_pages()
+        self.fail_dead_letters(set())
+        row, = [row for row in self.fake.rows if row["job"]["id"] == bad]
+        other = copy.deepcopy(row)
+        other.update(plan="plan-b", stage="submitted")
+        other["job"]["id"] = "b" * 64
+        self.fake.rows.append(other)
+        for later in (0, 60):
+            before = len(self.fake.actions)
+            event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW + later, dead_letter_failed=True)
+            self.assertNotIn(bad, [job for step in self.letters(before) for job in step])
+            self.assertEqual(event["dead_letters_failed"], 1)
+            alert, = [a for a in event["alerts"] if a["code"] == "dead_letter_failed"]
+            self.assertEqual([entry["job"] for entry in alert["first"]], [bad])
+        self.assertEqual(list(self.state["dead_lettered"]), [good])
+        # The page is this plan's alone again: the job is tried, and the report ends.
+        self.fake.rows.remove(other)
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW + 120, dead_letter_failed=True)
+        self.assertIn(bad, self.state["dead_lettered"])
+        self.assertEqual(event["dead_letters_failed"], 0)
+
     def test_a_dead_letter_that_went_while_the_lock_was_lost_is_not_recorded(self):
         failed = self.two_failed_pages()
         self.fail_dead_letters(set())

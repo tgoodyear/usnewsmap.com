@@ -1026,28 +1026,27 @@ fn dead_letter_receipt_path(claim: &Claim) -> String {
     )
 }
 
-/// Send a claim's dead letter unless its receipt says that it went. The receipt says `sending`
+/// Send a dead letter unless its receipt at `path` says that it went. The receipt says `sending`
 /// before the send, so a step that dies in between can't send a second copy: the next try stops,
 /// and an operator looks whether the letter is there. The inner error is a letter that went
-/// without its receipt saying so.
-async fn send_dead_letter(
+/// without its receipt saying so. `what` names the page or job in errors.
+pub(crate) async fn send_dead_letter(
     handoff: &dyn ObjectStore,
     queue: &dyn Queue,
-    claim: &Claim,
+    path: &str,
     letter: &DeadLetter,
-    doc_id: &str,
+    what: &str,
 ) -> anyhow::Result<anyhow::Result<()>> {
     const JSON: &str = "application/json";
-    let path = dead_letter_receipt_path(claim);
     let body = |state| -> anyhow::Result<Vec<u8>> {
         let letter = serde_json::to_value(letter)?;
         Ok(serde_json::to_vec_pretty(&LetterReceipt { state, letter })?)
     };
     let sending = body(LetterState::Sending)?;
-    let earlier = match handoff.get(&path).await? {
+    let earlier = match handoff.get(path).await? {
         Some(bytes) => {
             let receipt: LetterReceipt = serde_json::from_slice(&bytes)
-                .with_context(|| format!("the dead-letter receipt {path} for {doc_id}"))?;
+                .with_context(|| format!("the dead-letter receipt {path} for {what}"))?;
             Some(receipt.state)
         }
         None => None,
@@ -1056,24 +1055,24 @@ async fn send_dead_letter(
         Some(LetterState::Sent) => return Ok(Ok(())),
         Some(LetterState::Sending) => false,
         Some(LetterState::Failed) => {
-            handoff.put(&path, sending, JSON).await?;
+            handoff.put(path, sending, JSON).await?;
             true
         }
-        None => handoff.put_new(&path, sending, JSON).await?,
+        None => handoff.put_new(path, sending, JSON).await?,
     };
     ensure!(
         ours,
-        "the dead letter for {doc_id} may have been sent already: {path} says `sending`; look for \
+        "the dead letter for {what} may have been sent already: {path} says `sending`; look for \
          it, then set the state to `sent` or `failed`"
     );
     if let Err(e) = queue.send(DEADLETTER, &letter.encode()).await {
-        if let Err(receipt) = handoff.put(&path, body(LetterState::Failed)?, JSON).await {
+        if let Err(receipt) = handoff.put(path, body(LetterState::Failed)?, JSON).await {
             bail!("{e}; that it was not sent was not recorded: {receipt}");
         }
         return Err(e);
     }
     let sent = body(LetterState::Sent)?;
-    Ok(handoff.put(&path, sent, JSON).await.map_err(Into::into))
+    Ok(handoff.put(path, sent, JSON).await.map_err(Into::into))
 }
 
 async fn dead_letter_claim(
@@ -1114,7 +1113,8 @@ async fn dead_letter_claim(
         .map_err(|e| anyhow::anyhow!("{e} for {doc_id}"))?;
     // A retry whose first try sent the letter and could not delete the message must not send it
     // again: `ocr-sync` would record each copy as an outcome of its own.
-    let recorded = send_dead_letter(handoff, queue, &claim, &letter, doc_id).await?;
+    let receipt = dead_letter_receipt_path(&claim);
+    let recorded = send_dead_letter(handoff, queue, &receipt, &letter, doc_id).await?;
     let done = match queue.delete(&claim.received()).await {
         Ok(()) => DeadLettered::Done,
         Err(e) if e.downcast_ref::<LeaseLost>().is_some() => DeadLettered::LeaseLost,
