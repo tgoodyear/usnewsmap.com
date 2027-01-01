@@ -134,19 +134,42 @@ project's own computers, one computer for each kind of processor:
 ```sh
 boinc/scripts/onprem-step.sh --env prod --target bridge --step trial-submit \
   --var TRIAL_CAMPAIGN=news-models-1 --var TRIAL_APP_VERSION_NUM=VERSION \
-  --var TRIAL_MIN_FREE_GIB=GIB --var TRIAL_MAX=3 --var TRIAL_TARGET_HOST=HOST --wait-mins 30
+  --var TRIAL_MAX=3 --var TRIAL_TARGET_HOST=HOST --wait-mins 30
 ```
 
 Compare the control with production's text, and look at the seconds and the peak memory of each
 reading. A large float model may need more memory than the 1536 MiB the unit declares.
 
 Then send at most 24 units without a target, and check that at least 2 computers returned some.
-After that, send chunks of about 500. Before each chunk, check the free space of the download tree
-and that production's queue and completed count haven't fallen. Production's refill doesn't count
-trial units, but the computers that read them do less production work meanwhile.
+After that, send chunks of about 500. Before each chunk, check that production's queue and completed
+count haven't fallen. Production's refill doesn't count trial units, but the computers that read
+them do less production work meanwhile.
 
-The step refuses to start when the download tree has less than `TRIAL_MIN_FREE_GIB` free.
 `TRIAL_PRIORITY` can't be above 0, the priority of the bulk work.
+
+#### Limits
+
+Before it copies anything, the step adds up what it is about to send. It sends nothing at all when
+one of these would be passed:
+
+| Limit                                                            | Value  | Stricter with          |
+| ---------------------------------------------------------------- | ------ | ---------------------- |
+| trial files in the download tree, from every campaign, with this | 20 GB  | `TRIAL_MAX_GB`         |
+| free space that the copy must leave there                        | 150 GB | `TRIAL_MIN_FREE_GB`    |
+| unfinished trial units, from every campaign, with this           | 1,200  | `TRIAL_MAX_UNFINISHED` |
+
+A GB is 1,000,000,000 bytes. A variable can only make its limit stricter: a looser value is refused.
+The step also checks the free space again before each page, because other work uses the same disk.
+
+The counts come from files, not from BOINC's database:
+
+- A trial file is any file in the download tree whose name starts with `usnm_trial_`. A scan or a
+  model that is there already isn't counted twice.
+- A unit is unfinished when its job file, `usnm_trial_<sha256>_json`, is in the download tree, or
+  this campaign has a marker for it, and `results/7301` has no file of it. The assimilator writes
+  one for each unit that ends, also for one that failed or was cancelled.
+
+#### Scans
 
 The step looks for the scans in the directories that the host's `kept-scans` file lists, or in
 `/project/handoff-scans` when the host has no such file. `TRIAL_SCANS` names others, separated by
@@ -178,8 +201,9 @@ boinc/scripts/onprem-step.sh --env prod --target bridge --step trial-collect \
   --var TRIAL_CAMPAIGN=news-models-1 --wait-mins 30
 ```
 
-It reads `results/7301` and writes `out/<doc id>/<model>.txt` and `.xml` (ALTO) for each reading, with `eng` for the control,
-and `out/index.jsonl` with one line per page. It can be run again as more results arrive.
+It reads `results/7301` and writes `out/<doc id>/<model>.txt` and `.xml` (ALTO) for each reading,
+with `eng` for the control, and `out/index.jsonl` with one line per page. It can be run again as
+more results arrive.
 
 | Status          | Meaning                                                                     |
 | --------------- | --------------------------------------------------------------------------- |
@@ -214,8 +238,10 @@ The project's `file_deleter` runs with `--preserve_wu_files`, so it removes none
 files. Each computer also keeps the models it was sent, for its later units.
 
 When a campaign is collected and none of its units is unfinished, its `usnm_trial_<sha256>_json`
-files can go. Its `usnm_trial_scan_<sha256>` and `usnm_trial_model_<sha256>` files can go when no
-unfinished unit of **any** campaign uses them. Ask for approval first.
+files can go. Keep its files in `results/7301` until then, and for as long as the campaign has pages
+to send: without them [the step](#limits) takes its finished units for unfinished ones. Its
+`usnm_trial_scan_<sha256>` and `usnm_trial_model_<sha256>` files can go when no unfinished unit of
+**any** campaign uses them. Ask for approval first.
 
 ## Stop a trial
 

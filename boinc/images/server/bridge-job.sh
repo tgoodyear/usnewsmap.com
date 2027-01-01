@@ -20,11 +20,12 @@
 # $SHARE_DIR/trial/<TRIAL_CAMPAIGN> (same name rule as ASSESS_CAMPAIGN). `usnm-boinc trial stage`
 # writes the campaign first, by hand.
 #   BRIDGE_STEP=trial-submit    TRIAL_APP_VERSION_NUM=<a usnm_ocr version that reads trials>
-#                               TRIAL_MIN_FREE_GIB=<free space to keep in the download tree>
 #                               [TRIAL_MAX=24] [TRIAL_TARGET_HOST=<id>] [TRIAL_PRIORITY=0] (at most 0)
 #                               [TRIAL_SCANS=<directory>[:<directory>...]] (where the campaign's
 #                               scan paths start, default USNM_KEPT_SCANS or
 #                               /project/handoff-scans; only read)
+#                               [TRIAL_MAX_GB=20] [TRIAL_MIN_FREE_GB=150]
+#                               [TRIAL_MAX_UNFINISHED=1200] (stricter limits only)
 #   BRIDGE_STEP=trial-collect   reads results/7301, the trials' own batch; writes <campaign>/out
 #
 # The gold check (#462, docs/boinc/server/gold-check.md#gold-check), under $SHARE_DIR/gold/<GOLD_CAMPAIGN> (one
@@ -1211,7 +1212,14 @@ case "$step" in
     exit "$rc" ;;
   trial-submit)
     [[ "${TRIAL_APP_VERSION_NUM:-}" =~ ^[1-9][0-9]{0,8}$ ]] || fail "TRIAL_APP_VERSION_NUM is a usnm_ocr version_num"
-    [[ "${TRIAL_MIN_FREE_GIB:-}" =~ ^[1-9][0-9]{0,8}$ ]] || fail "TRIAL_MIN_FREE_GIB must be positive"
+    limit_args=()
+    for limit in TRIAL_MAX_GB:--max-trial-gb TRIAL_MIN_FREE_GB:--min-free-gb TRIAL_MAX_UNFINISHED:--max-unfinished; do
+      name="${limit%%:*}"
+      value="${!name:-}"
+      [ -n "$value" ] || continue
+      [[ "$value" =~ ^[0-9]{1,9}$ ]] || fail "$name must be a whole number"
+      limit_args+=("${limit#*:}" "$value")
+    done
     target_args=()
     if [ -n "${TRIAL_TARGET_HOST:-}" ]; then
       [[ "$TRIAL_TARGET_HOST" =~ ^[1-9][0-9]*$ ]] || fail "TRIAL_TARGET_HOST must be positive"
@@ -1222,7 +1230,7 @@ case "$step" in
     usnm-boinc trial submit --root "$TRIAL" --project "$PROJ" \
       --scans "${TRIAL_SCANS:-${USNM_KEPT_SCANS:-/project/handoff-scans}}" \
       --app-version-num "$TRIAL_APP_VERSION_NUM" --max-units "${TRIAL_MAX:-24}" \
-      --priority "${TRIAL_PRIORITY:-0}" --min-free-gib "$TRIAL_MIN_FREE_GIB" \
+      --priority "${TRIAL_PRIORITY:-0}" ${limit_args[@]+"${limit_args[@]}"} \
       ${target_args[@]+"${target_args[@]}"} || rc=$?
     share_readable "$stamp" "$PROJ/download" "$PROJ/templates"
     rm -f "$stamp" "$PROJ/html/cache/f2/server_status.php_job_status" 2>/dev/null || true

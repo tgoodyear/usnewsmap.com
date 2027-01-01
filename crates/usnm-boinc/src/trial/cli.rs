@@ -1,5 +1,6 @@
 //! The `usnm-boinc trial` command line: its clap definitions and the dispatch to this module's
 //! stages. `main.rs` only names the group.
+use super::limits::{FreeBytes, Limits, GB, MAX_TRIAL_BYTES, MAX_UNFINISHED, MIN_FREE_BYTES};
 use clap::Subcommand;
 use std::path::PathBuf;
 
@@ -59,9 +60,15 @@ pub enum TrialCommands {
         /// The workunits' priority, at most the bulk's 0.
         #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
         priority: i32,
-        /// Stop when the download filesystem has less free space than this.
-        #[arg(long)]
-        min_free_gib: u64,
+        /// The most that all trial files in the download tree may take, in GB. At most 20.
+        #[arg(long, default_value_t = MAX_TRIAL_BYTES / GB)]
+        max_trial_gb: u64,
+        /// What the download filesystem keeps free after the copy, in GB. At least 150.
+        #[arg(long, default_value_t = MIN_FREE_BYTES / GB)]
+        min_free_gb: u64,
+        /// The most trial units without a result, those of every campaign. At most 1200.
+        #[arg(long, default_value_t = MAX_UNFINISHED)]
+        max_unfinished: usize,
     },
     /// Copy a campaign's results out of the assimilator's spool, for study only.
     Collect {
@@ -82,6 +89,11 @@ fn model(s: &str) -> Result<(String, PathBuf), String> {
 }
 
 pub async fn run(command: TrialCommands) -> anyhow::Result<()> {
+    run_with(command, &usnm_ocr_worker::disk::free_bytes).await
+}
+
+/// [`run`], with the free space a submit sees from `free`.
+pub(super) async fn run_with(command: TrialCommands, free: FreeBytes<'_>) -> anyhow::Result<()> {
     use crate::trial as x;
     match command {
         TrialCommands::Stage {
@@ -118,9 +130,11 @@ pub async fn run(command: TrialCommands) -> anyhow::Result<()> {
             max_units,
             target_host,
             priority,
-            min_free_gib,
+            max_trial_gb,
+            min_free_gb,
+            max_unfinished,
         } => {
-            let s = x::submit::run(&x::submit::Options {
+            let opts = x::submit::Options {
                 root,
                 scans,
                 project,
@@ -128,9 +142,9 @@ pub async fn run(command: TrialCommands) -> anyhow::Result<()> {
                 max_units,
                 target_host,
                 priority,
-                min_free_gib,
-            })
-            .await?;
+                limits: Limits::new(max_trial_gb, min_free_gb, max_unfinished)?,
+            };
+            let s = x::submit::run(&opts, free).await?;
             eprintln!("{s:?}");
             anyhow::ensure!(
                 s.skipped.is_empty(),

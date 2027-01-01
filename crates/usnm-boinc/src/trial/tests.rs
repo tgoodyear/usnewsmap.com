@@ -1,5 +1,6 @@
 //! A campaign from stage to collect against stand-ins for BOINC's own tools, and the wall between
 //! a trial and production.
+use super::limits::{Limits, GB, MAX_TRIAL_BYTES, MAX_UNFINISHED, MIN_FREE_BYTES};
 use super::{campaign::Campaign, collect, stage, submit, JOB_FILE};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -89,8 +90,38 @@ impl Site {
             max_units: 10,
             target_host: None,
             priority: 0,
-            min_free_gib: 0,
+            limits: Limits::default(),
         }
+    }
+
+    /// Every file of the project and of a campaign.
+    fn files(&self, campaign: &str) -> Vec<PathBuf> {
+        let mut dirs = vec![self.path("project"), self.path(campaign)];
+        let mut files = vec![];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// The bytes that the first submit of page `n` puts in the download tree.
+    fn new_bytes(&self, campaign: &str, n: usize) -> u64 {
+        let c = Campaign::load(&self.path(campaign)).unwrap();
+        let job = self
+            .path(campaign)
+            .join("units")
+            .join(doc(n))
+            .join(JOB_FILE);
+        let models: u64 = c.models.iter().map(|m| m.bytes).sum();
+        models + c.pages[n - 1].scan.bytes + std::fs::metadata(job).unwrap().len()
     }
 
     /// The arguments of each create_work so far.
@@ -178,6 +209,11 @@ impl Site {
             .unwrap();
         }
     }
+}
+
+/// Submits to a disk with room for anything.
+async fn send(opts: &submit::Options) -> anyhow::Result<submit::Summary> {
+    submit::run(opts, &|_| Ok(u64::MAX)).await
 }
 
 fn has(args: &str, pair: &str) -> bool {
@@ -275,10 +311,10 @@ async fn units_are_pinned_and_none_is_submitted_twice() {
     stage::run(&site.stage("one")).unwrap();
     let mut opts = site.submit("one");
     opts.max_units = 2;
-    assert_eq!(submit::run(&opts).await.unwrap().submitted, 2);
-    let s = submit::run(&opts).await.unwrap();
+    assert_eq!(send(&opts).await.unwrap().submitted, 2);
+    let s = send(&opts).await.unwrap();
     assert_eq!((s.submitted, s.already), (1, 2));
-    let s = submit::run(&opts).await.unwrap();
+    let s = send(&opts).await.unwrap();
     assert_eq!((s.submitted, s.already), (0, 3));
 
     let c = Campaign::load(&site.path("one")).unwrap();
@@ -364,10 +400,10 @@ async fn units_go_to_one_computer_only_where_the_project_allows_it() {
         .unwrap();
     };
     config(0);
-    let error = submit::run(&opts).await.unwrap_err().to_string();
+    let error = send(&opts).await.unwrap_err().to_string();
     assert!(error.contains("enable_assignment"), "{error}");
     config(1);
-    submit::run(&opts).await.unwrap();
+    send(&opts).await.unwrap();
     assert!(has(&site.created()[0], "--target_host 7"));
     let c = Campaign::load(&site.path("one")).unwrap();
     assert_eq!(c.submits[0].target_host, Some(7));
@@ -378,7 +414,7 @@ async fn two_campaigns_share_one_scan_and_one_copy_of_a_model() {
     let site = Site::new(1);
     for name in ["one", "two"] {
         stage::run(&site.stage(name)).unwrap();
-        submit::run(&site.submit(name)).await.unwrap();
+        send(&site.submit(name)).await.unwrap();
     }
     assert_eq!(site.created().len(), 2);
     let names = site.downloads();
@@ -393,18 +429,12 @@ async fn two_campaigns_share_one_scan_and_one_copy_of_a_model() {
 async fn a_submit_that_must_not_start_leaves_nothing() {
     let site = Site::new(1);
     stage::run(&site.stage("one")).unwrap();
-    let mut full = site.submit("one");
-    full.min_free_gib = u64::MAX;
     let mut first = site.submit("one");
     first.priority = 1;
     let mut unpinned = site.submit("one");
     unpinned.app_version_num = 0;
-    for (says, opts) in [
-        ("under --min-free-gib", full),
-        ("--priority", first),
-        ("--app-version-num", unpinned),
-    ] {
-        let error = submit::run(&opts).await.unwrap_err().to_string();
+    for (says, opts) in [("--priority", first), ("--app-version-num", unpinned)] {
+        let error = send(&opts).await.unwrap_err().to_string();
         assert!(error.contains(says), "{says}: {error}");
         assert!(site.downloads().is_empty() && site.created().is_empty());
         let c = Campaign::load(&site.path("one")).unwrap();
@@ -412,11 +442,168 @@ async fn a_submit_that_must_not_start_leaves_nothing() {
     }
     // Without a single page to send, there is no submit to record.
     std::fs::write(site.path("scans/a/1.jpg"), "scan X").unwrap();
-    let s = submit::run(&site.submit("one")).await.unwrap();
+    let s = send(&site.submit("one")).await.unwrap();
     assert_eq!((s.submitted, s.skipped.len()), (0, 1));
     assert!(site.created().is_empty());
     let c = Campaign::load(&site.path("one")).unwrap();
     assert!(c.submits.is_empty());
+}
+
+/// The step says what the trial files would take with this submit, and stops over 20 GB.
+#[tokio::test]
+async fn a_submit_that_would_put_too_much_in_the_download_tree_copies_nothing() {
+    let site = Site::new(2);
+    stage::run(&site.stage("one")).unwrap();
+    let new = site.new_bytes("one", 1);
+    // Left by earlier submits, in the two places BOINC puts a file.
+    std::fs::create_dir(site.path("project/download/3f")).unwrap();
+    let sized = |name: &str, bytes: u64| {
+        let file = std::fs::File::create(site.path("project/download").join(name)).unwrap();
+        file.set_len(bytes).unwrap();
+    };
+    let (scan, model) = ("d".repeat(64), "e".repeat(64));
+    sized(&format!("usnm_trial_model_{model}"), 5 * GB);
+    sized("another_apps_file", 40 * GB);
+    let scan = format!("3f/usnm_trial_scan_{scan}");
+    sized(&scan, MAX_TRIAL_BYTES - 5 * GB - new + 1);
+    let before = site.files("one");
+    let mut opts = site.submit("one");
+    opts.max_units = 1;
+    let error = send(&opts).await.unwrap_err().to_string();
+    assert!(error.contains("would be 20000000001 bytes"), "{error}");
+    assert_eq!(site.files("one"), before);
+
+    sized(&scan, MAX_TRIAL_BYTES - 5 * GB - new);
+    assert_eq!(send(&opts).await.unwrap().submitted, 1);
+    // The tree is full now, and the models that are there already count once.
+    let job = site.new_bytes("one", 2);
+    let models = "firstsecond".len() as u64;
+    let error = send(&opts).await.unwrap_err().to_string();
+    assert!(error.contains(&format!("{} new", job - models)), "{error}");
+    // A stricter limit holds too.
+    sized(&scan, 0);
+    opts.limits = Limits::new(5, 150, 1200).unwrap();
+    let error = send(&opts).await.unwrap_err().to_string();
+    assert!(error.contains("over the limit of 5000000000"), "{error}");
+    opts.limits = Limits::new(6, 150, 1200).unwrap();
+    assert_eq!(send(&opts).await.unwrap().submitted, 1);
+}
+
+#[tokio::test]
+async fn a_submit_that_would_leave_too_little_free_space_copies_nothing() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    let new = site.new_bytes("one", 1);
+    let before = site.files("one");
+    let opts = site.submit("one");
+    for free in [0, MIN_FREE_BYTES, MIN_FREE_BYTES + new - 1] {
+        let error = submit::run(&opts, &|_| Ok(free)).await.unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("would leave less than 150000000000"),
+            "{error}"
+        );
+        assert_eq!(site.files("one"), before);
+    }
+    let mut strict = site.submit("one");
+    strict.limits = Limits::new(20, 151, 1200).unwrap();
+    let free = MIN_FREE_BYTES + new;
+    assert!(submit::run(&strict, &|_| Ok(free)).await.is_err());
+    // The free space that can't be read isn't taken for enough.
+    let unknown = |_: &Path| Err(std::io::Error::other("no answer"));
+    assert!(submit::run(&opts, &unknown).await.is_err());
+    assert_eq!(site.files("one"), before);
+    let s = submit::run(&opts, &|_| Ok(free)).await.unwrap();
+    assert_eq!(s.submitted, 1);
+}
+
+/// Something else may fill the disk while the step copies.
+#[tokio::test]
+async fn a_disk_that_fills_up_meanwhile_stops_the_pages_that_are_left() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let site = Site::new(3);
+    stage::run(&site.stage("one")).unwrap();
+    // The check of the whole, then one for each page.
+    let asked = AtomicUsize::new(0);
+    let free = |_: &Path| {
+        let full = asked.fetch_add(1, Ordering::Relaxed) >= 2;
+        Ok(if full { MIN_FREE_BYTES } else { u64::MAX })
+    };
+    let error = submit::run(&site.submit("one"), &free).await.unwrap_err();
+    assert!(error.to_string().contains("would leave less"), "{error}");
+    assert_eq!(site.created().len(), 1);
+    let s = send(&site.submit("one")).await.unwrap();
+    assert_eq!((s.submitted, s.already, s.uncertain), (2, 1, 0));
+}
+
+#[tokio::test]
+async fn a_submit_that_would_leave_too_many_units_unfinished_copies_nothing() {
+    let site = Site::new(3);
+    stage::run(&site.stage("one")).unwrap();
+    // The units of other campaigns are seen by their job files: 1,199 without a result, and 40
+    // that have one or failed.
+    std::fs::create_dir(site.path("project/download/3f")).unwrap();
+    for n in 0..MAX_UNFINISHED + 39 {
+        let unit = format!("usnm_trial_{n:064x}");
+        let dir = if n % 2 == 0 { "" } else { "3f/" };
+        std::fs::write(
+            site.path(&format!("project/download/{dir}{unit}_json")),
+            "{}",
+        )
+        .unwrap();
+        if n < 40 {
+            let end = if n % 2 == 0 {
+                "__file_trial_result.json"
+            } else {
+                "_error"
+            };
+            std::fs::write(site.path(&format!("project/results/7301/{unit}{end}")), "").unwrap();
+        }
+    }
+    let before = site.files("one");
+    let mut opts = site.submit("one");
+    opts.max_units = 2;
+    let error = send(&opts).await.unwrap_err().to_string();
+    assert!(
+        error.contains("1201 trial units would be unfinished (1199 are now)"),
+        "{error}"
+    );
+    assert_eq!(site.files("one"), before);
+    opts.max_units = 1;
+    assert_eq!(send(&opts).await.unwrap().submitted, 1);
+
+    // The campaign's own unit counts by its marker, also when its job file is gone.
+    let c = Campaign::load(&site.path("one")).unwrap();
+    let job = format!("project/download/{}_json", c.pages[0].workunit);
+    std::fs::remove_file(site.path(&job)).unwrap();
+    let error = send(&opts).await.unwrap_err().to_string();
+    assert!(error.contains("(1200 are now)"), "{error}");
+    assert_eq!(site.created().len(), 1);
+    // Its result makes room for one more.
+    site.return_page(&c, 1, "eng");
+    assert_eq!(send(&opts).await.unwrap().submitted, 1);
+    assert!(send(&opts).await.is_err());
+}
+
+#[test]
+fn the_limits_can_be_made_stricter_and_never_looser() {
+    assert_eq!(Limits::new(20, 150, 1200).unwrap(), Limits::default());
+    assert!(Limits::new(0, 10_000, 0).is_ok());
+    for (gb, free, units) in [
+        (21, 150, 1200),
+        (20, 149, 1200),
+        (20, 150, 1201),
+        (u64::MAX, 150, 1200),
+        (20, u64::MAX, 1200),
+    ] {
+        assert!(Limits::new(gb, free, units).is_err());
+    }
+    // Nor by a caller that fills in the fields itself.
+    let loose = Limits {
+        min_free_bytes: MIN_FREE_BYTES - 1,
+        ..Limits::default()
+    };
+    assert!(loose.check().is_err());
 }
 
 /// A scan that is gone or changed since the stage is not published, and the other pages are sent.
@@ -428,7 +615,7 @@ async fn a_bad_scan_keeps_only_its_own_page_from_being_sent() {
     std::fs::write(site.path("scans/a/3.jpg"), "scan X").unwrap();
     let mut opts = site.submit("one");
     opts.max_units = 2;
-    let s = submit::run(&opts).await.unwrap();
+    let s = send(&opts).await.unwrap();
     assert_eq!(s.submitted, 2);
     let skipped: Vec<_> = s.skipped.iter().map(|r| r.doc_id.clone()).collect();
     assert_eq!(skipped, [doc(1), doc(3)]);
@@ -453,7 +640,7 @@ async fn a_bad_scan_keeps_only_its_own_page_from_being_sent() {
         std::fs::write(site.path(&format!("scans/a/{n}.jpg")), format!("scan {n}")).unwrap();
     }
     opts.max_units = 10;
-    let s = submit::run(&opts).await.unwrap();
+    let s = send(&opts).await.unwrap();
     assert_eq!((s.submitted, s.already, s.skipped.len()), (3, 2, 0));
     assert_eq!(scans(), 5);
 }
@@ -463,13 +650,10 @@ async fn a_unit_whose_create_work_failed_is_left_for_a_person() {
     let site = Site::new(2);
     stage::run(&site.stage("one")).unwrap();
     std::fs::write(site.path("project/fail"), "").unwrap();
-    let error = submit::run(&site.submit("one"))
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = send(&site.submit("one")).await.unwrap_err().to_string();
     assert!(error.contains("uncertain"), "{error}");
     std::fs::remove_file(site.path("project/fail")).unwrap();
-    let s = submit::run(&site.submit("one")).await.unwrap();
+    let s = send(&site.submit("one")).await.unwrap();
     assert_eq!((s.submitted, s.already, s.uncertain), (1, 0, 1));
     let (summary, rows) = site.collect("one");
     assert_eq!((summary.not_submitted, summary.pending), (1, 1));
@@ -482,7 +666,7 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
     let site = Site::new(5);
     for name in ["one", "two"] {
         stage::run(&site.stage(name)).unwrap();
-        submit::run(&site.submit(name)).await.unwrap();
+        send(&site.submit(name)).await.unwrap();
     }
     let one = Campaign::load(&site.path("one")).unwrap();
     let two = Campaign::load(&site.path("two")).unwrap();
@@ -571,7 +755,7 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
 async fn a_control_that_is_not_productions_text_is_reported_and_kept() {
     let site = Site::new(1);
     stage::run(&site.stage("one")).unwrap();
-    submit::run(&site.submit("one")).await.unwrap();
+    send(&site.submit("one")).await.unwrap();
     let c = Campaign::load(&site.path("one")).unwrap();
     site.return_page(&c, 1, "eng, but another way");
     let (summary, rows) = site.collect("one");
@@ -591,7 +775,7 @@ async fn the_command_line_takes_scans_from_several_directories() {
     }
     let run = |line: String| {
         let cli = <Cli as clap::Parser>::parse_from(line.split_whitespace());
-        super::cli::run(cli.command)
+        super::cli::run_with(cli.command, &|_| Ok(u64::MAX))
     };
     let site = Site::new(2);
     std::fs::create_dir_all(site.path("more/a")).unwrap();
@@ -617,9 +801,30 @@ async fn the_command_line_takes_scans_from_several_directories() {
     let submit = |scans: &str| {
         format!(
             "trial submit --root {dir}/one --project {dir}/project --scans {scans} \
-             --app-version-num 116 --max-units 24 --priority -2 --min-free-gib 0"
+             --app-version-num 116 --max-units 24 --priority -2"
         )
     };
+    // The limits can't be raised.
+    for (looser, says) in [
+        ("--max-trial-gb 21", "--max-trial-gb can't be above 20"),
+        ("--min-free-gb 149", "--min-free-gb can't be below 150"),
+        (
+            "--max-unfinished 1201",
+            "--max-unfinished can't be above 1200",
+        ),
+    ] {
+        let error = run(format!("{} {looser}", submit(&scans)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), says);
+    }
+    let strict = format!(
+        "{} --max-trial-gb 1 --min-free-gb 500 --max-unfinished 0",
+        submit(&scans)
+    );
+    let error = run(strict).await.unwrap_err().to_string();
+    assert!(error.contains("over the limit of 0"), "{error}");
+    assert!(site.created().is_empty());
     // A page without its scan fails the command, but not the other pages.
     let error = run(submit(&format!("{dir}/scans"))).await.unwrap_err();
     assert!(error.to_string().contains("1 page(s) not sent"));
@@ -642,7 +847,7 @@ async fn the_command_line_takes_scans_from_several_directories() {
 async fn production_collect_refuses_a_trial() {
     let site = Site::new(1);
     stage::run(&site.stage("one")).unwrap();
-    submit::run(&site.submit("one")).await.unwrap();
+    send(&site.submit("one")).await.unwrap();
     let c = Campaign::load(&site.path("one")).unwrap();
     site.return_page(&c, 1, "eng");
     let trust = crate::trust::Trust {

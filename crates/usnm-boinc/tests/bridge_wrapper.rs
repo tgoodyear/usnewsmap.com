@@ -279,18 +279,17 @@ fn trial_steps_run_only_the_trial_commands() {
     };
     let campaign = ("TRIAL_CAMPAIGN", "one");
     let version = ("TRIAL_APP_VERSION_NUM", "116");
-    let free = ("TRIAL_MIN_FREE_GIB", "200");
     let submit = "trial submit --root /share/trial/one --project /nonexistent/proj";
     assert_eq!(
-        run("trial-submit", &[campaign, version, free]).unwrap(),
+        run("trial-submit", &[campaign, version]).unwrap(),
         format!(
             "{submit} --scans /project/handoff-scans --app-version-num 116 --max-units 24 \
-             --priority 0 --min-free-gib 200\n"
+             --priority 0\n"
         )
     );
     // The host's kept scans, in every directory it lists.
     let kept = ("USNM_KEPT_SCANS", "/a:/b");
-    let ran = run("trial-submit", &[campaign, version, free, kept]).unwrap();
+    let ran = run("trial-submit", &[campaign, version, kept]).unwrap();
     assert!(ran.contains(" --scans /a:/b --app-version-num "), "{ran}");
     assert_eq!(
         run(
@@ -298,18 +297,20 @@ fn trial_steps_run_only_the_trial_commands() {
             &[
                 campaign,
                 version,
-                free,
                 ("TRIAL_MAX", "3"),
                 ("TRIAL_PRIORITY", "-2"),
                 ("TRIAL_TARGET_HOST", "7"),
                 ("TRIAL_SCANS", "/scans"),
+                ("TRIAL_MAX_GB", "5"),
+                ("TRIAL_MIN_FREE_GB", "200"),
+                ("TRIAL_MAX_UNFINISHED", "0"),
                 kept,
             ],
         )
         .unwrap(),
         format!(
             "{submit} --scans /scans --app-version-num 116 --max-units 3 --priority -2 \
-             --min-free-gib 200 --target-host 7\n"
+             --max-trial-gb 5 --min-free-gb 200 --max-unfinished 0 --target-host 7\n"
         )
     );
     assert_eq!(
@@ -318,25 +319,21 @@ fn trial_steps_run_only_the_trial_commands() {
          --out /share/trial/one/out\n"
     );
     for (step, env, says) in [
-        ("trial-submit", vec![version, free], "TRIAL_CAMPAIGN"),
+        ("trial-submit", vec![version], "TRIAL_CAMPAIGN"),
         (
             "trial-submit",
-            vec![("TRIAL_CAMPAIGN", "../one"), version, free],
+            vec![("TRIAL_CAMPAIGN", "../one"), version],
             "TRIAL_CAMPAIGN",
         ),
+        ("trial-submit", vec![campaign], "TRIAL_APP_VERSION_NUM"),
         (
             "trial-submit",
-            vec![campaign, free],
-            "TRIAL_APP_VERSION_NUM",
+            vec![campaign, version, ("TRIAL_MIN_FREE_GB", "150G")],
+            "TRIAL_MIN_FREE_GB",
         ),
         (
             "trial-submit",
-            vec![campaign, version],
-            "TRIAL_MIN_FREE_GIB",
-        ),
-        (
-            "trial-submit",
-            vec![campaign, version, free, ("TRIAL_TARGET_HOST", "0")],
+            vec![campaign, version, ("TRIAL_TARGET_HOST", "0")],
             "TRIAL_TARGET_HOST",
         ),
         ("trial-collect", vec![], "TRIAL_CAMPAIGN"),
