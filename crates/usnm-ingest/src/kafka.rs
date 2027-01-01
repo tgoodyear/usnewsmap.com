@@ -960,8 +960,8 @@ mod tests {
             "idx",
             Some(restart as Arc<dyn Restart>),
             max_lag,
-            Duration::from_millis(150),
-            Duration::from_millis(300),
+            Duration::from_secs(60),
+            Duration::from_secs(120),
             Duration::from_millis(10),
             Duration::from_millis(50),
         )
@@ -975,11 +975,19 @@ mod tests {
         w
     }
 
+    /// The pause between two looks: 20 s go by on the watch's clock and none
+    /// on the machine's, so a machine that freezes doesn't look like a stall.
+    fn pause(w: &mut Watch) {
+        for moved in &mut w.moved {
+            *moved -= Duration::from_secs(20);
+        }
+    }
+
     /// The producer's loop, without Kafka: `earliest` stays as given.
     async fn keep_up(w: &mut Watch, ends: &[i64], earliest: &[i64]) -> anyhow::Result<()> {
         let target = w.max_lag;
         while !w.check(ends, earliest, target, None).await? {
-            tokio::time::sleep(w.poll).await;
+            pause(w);
         }
         Ok(())
     }
@@ -1009,8 +1017,6 @@ mod tests {
         let base = checkpoint_node(Arc::clone(&cp)).await;
         let restarts = Arc::new(Counted::default());
         let mut w = patient(&base, Arc::clone(&restarts), 500);
-        // The index is behind here, not stalled, however slow the looks are.
-        w.stall = Duration::from_secs(60);
         // 1,800 records behind: it waits.
         for _ in 0..3 {
             assert!(!w.check(&[1_000, 1_000], &[0, 0], 500, None).await.unwrap());
@@ -1099,7 +1105,7 @@ mod tests {
         // A lag limit no backlog reaches: only the stall rules act.
         let mut w = patient(&base, Arc::clone(&restarts), 10_000_000);
         let mut err = None;
-        for _ in 0..200 {
+        for _ in 0..20 {
             // Partition 1 has moved at every look.
             cp.lock().unwrap()[1] += 1;
             match w.check(&[1_000_000, 1_000_000], &[0, 0], 0, None).await {
@@ -1107,7 +1113,7 @@ mod tests {
                     err = Some(e.to_string());
                     break;
                 }
-                Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Ok(_) => pause(&mut w),
             }
         }
         let err = err.expect("partition 0 never moved, so the watch must give up");
