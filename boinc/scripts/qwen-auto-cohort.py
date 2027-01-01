@@ -18,7 +18,9 @@ import xml.etree.ElementTree as ET
 PHP_TIMEOUT = 15
 CHECK_TIMEOUT = 10
 CLASSES = ("intel_vulkan_8b", "nvidia_vulkan_8b")
-MANAGED = (*CLASSES, "nvidia_cuda_2b", "nvidia_cuda_8b", "docker_nvidia_cuda_8b")
+MANAGED = (*CLASSES, "nvidia_cuda_2b", "docker_nvidia_cuda_8b")
+# Classes that left MANAGED for a window of their own. State saved before then still names them.
+RETIRED_MANAGED = ("nvidia_cuda_8b",)
 ENGINE = {
     "image": "sha256:a25da41a10f266e5c2d02206bf9f0e40b54d476609f85d70a72e4e11792d0efe",
     "llama": "sha256:d962a8228c42c84583150e809d654f9ec995cdf9f4e02e37365293642210a309",
@@ -64,10 +66,10 @@ EXTRA_LANGUAGES = ()
 # The first app version that reads each request version.
 REQUEST_MIN_APP = {1: 0, 2: 115, 3: 117, 4: 117}
 # Classes this controller does not open: with no workunit bounds they take any unsent replica.
-# nvidia_vulkan_8b and nvidia_vulkan_6gb_8b are ones only while generally admitted; bounded,
-# they have min_wu_id.
+# nvidia_vulkan_8b, nvidia_vulkan_6gb_8b and nvidia_cuda_8b are ones only while generally
+# admitted; bounded, they have min_wu_id.
 UNBOUNDED_READERS = ("amd_vulkan_8b", "apple_gpu_8b", "nvidia_vulkan_8b", "intel_vulkan_8b",
-                     "nvidia_vulkan_6gb_8b")
+                     "nvidia_vulkan_6gb_8b", "nvidia_cuda_8b")
 # The helper's explicit marker: NVIDIA takes any Qwen work and this controller refills Intel alone.
 NVIDIA_GENERAL_MARKER = "usnm-nvidia-general-admission-v1"
 # With Intel's marker too (the helper requires NVIDIA's first), this controller owns no window.
@@ -109,7 +111,7 @@ def policy_window(payload):
         require((low, high) == (2, 1) or 2 <= low <= high and high - low < 10, "Not a finite pilot")
         ranges.append([low, high])
     require(all(value == ranges[0] for value in ranges), "Different NVIDIA/Intel windows: another operator owns admission")
-    for name in ("nvidia_cuda_2b", "nvidia_cuda_8b", "docker_nvidia_cuda_8b"):
+    for name in ("nvidia_cuda_2b", "docker_nvidia_cuda_8b"):
         node = classes[name]
         require(node.findtext("min_wu_id") == "2" and node.findtext("max_wu_id") == "1",
                 "Another managed GPU pilot is active")
@@ -152,6 +154,29 @@ def unreadable_by_open_classes(payload, versions, minimum, prompt_version):
     take a replica this controller admitted and return a unit error, so admission closes first."""
     return [row for row in open_reader_versions(payload, versions, minimum)
             if row[2] < REQUEST_MIN_APP[prompt_version]]
+
+
+def cuda_window_unreadable(payload, versions, minimum, prompt_version):
+    """(the bounded nvidia_cuda_8b window, its dispatchable versions that cannot read the request
+    version), or (None, []) with nothing to keep out. That window is opened by hand for any workunit
+    ids, so it can hold units this controller admits; unbounded, the class is an open reader."""
+    node = ET.fromstring(payload).find("plan_class[name='nvidia_cuda_8b']")
+    if node is None or node.find("min_wu_id") is None:
+        return None, []
+    low, high = (int(node.findtext(tag)) for tag in ("min_wu_id", "max_wu_id"))
+    old = [list(row) for row in dispatchable(versions, minimum)
+           if row[0] == "nvidia_cuda_8b" and row[2] < REQUEST_MIN_APP[prompt_version]]
+    return ([low, high], old) if old and low <= high else (None, [])
+
+
+def without_retired_classes(state):
+    """State as this version writes it: the classes it no longer manages dropped from each saved
+    scope, everything else unchanged."""
+    pending = state.get("pending") or {}
+    for scope in (state["resource_gates"], pending.get("before_scope"), pending.get("after_scope")):
+        for name in RETIRED_MANAGED:
+            (scope or {}).pop(name, None)
+    return state
 
 
 def class_scope(payload, without_bounds=False):
@@ -564,7 +589,7 @@ def run(args):
         state_path = root / "state.json"
         require(not state_path.is_symlink(), "Symlinked state")
         if state_path.exists():
-            state = json.loads(state_path.read_bytes())
+            state = without_retired_classes(json.loads(state_path.read_bytes()))
             require(state["controller"] == args.controller, "Another controller owns state")
             require(state["resource_gates"] == class_scope(policy, without_bounds=True),
                     "Reviewed GPU resource gates changed: refuse automatic adoption")
@@ -658,6 +683,9 @@ def run(args):
             minimum = int(database["app"].get("min_version") or 0)
             request = max((version for _, version in args.campaigns), key=REQUEST_MIN_APP.__getitem__)
             unreadable = unreadable_by_open_classes(policy, database["versions"], minimum, request)
+            cuda, old_cuda = cuda_window_unreadable(policy, database["versions"], minimum, request)
+            if cuda and window != [2, 1] and cuda[0] <= window[1] and window[0] <= cuda[1]:
+                unreadable = unreadable + old_cuda
             output["open_classes_that_cannot_read_request"] = unreadable
             release = int(time.time()) >= args.enabled_until or not all(allowed.values()) or bool(unreadable)
             if nvidia_general:
@@ -702,7 +730,7 @@ def run(args):
                 output |= {"starved_hosts": starved, "window_held_seconds": held}
             if not capacity:
                 return output | {"status": "bounded-gpu-inflight-buffer-full"}
-            skipped, remembered = [], []
+            skipped, remembered, in_cuda = [], [], []
             # Workunit -> exclusion_key of units already fully bound and found out of cohort.
             # Later ticks pass them over without re-reading every page while that key holds.
             known = {key: value for key, value in state.get("out_of_cohort", {}).items()
@@ -713,6 +741,9 @@ def run(args):
                 # Only a language outside the reviewed cohort is passed over; every other
                 # binding failure still stops the tick.
                 unit = int(row["unit"]["id"])
+                if cuda and cuda[0] <= unit <= cuda[1]:
+                    in_cuda.append(unit)
+                    return False
                 key = exclusion_key(project, row, *by_wu[unit], bundles)
                 if key is not None and known.get(str(unit)) == key:
                     skipped.append(unit)
@@ -740,10 +771,13 @@ def run(args):
                     persist(state_path, state)
             if skipped:
                 output |= {"out_of_cohort_skipped": skipped, "out_of_cohort_remembered": remembered}
+            if in_cuda:
+                output |= {"cuda_window_skipped": in_cuda}
             if not selected:
-                if skipped and page:
-                    # Every fresh unit in this page is out of cohort and never becomes admissible:
-                    # move past it so later in-cohort work is reached.
+                if (skipped or in_cuda) and page:
+                    # Every fresh unit in this page is out of cohort, or belongs to the CUDA window:
+                    # move past it so later in-cohort work is reached. The scan comes back to this
+                    # page, so units of a CUDA window that has closed since are seen again.
                     state["scan_after"] = page[-1]
                     if args.apply:
                         persist(state_path, state)

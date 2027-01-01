@@ -1151,6 +1151,99 @@ class BoincDb {static $q=0;static function get(){return new self();}
         self.assertEqual(R.open_reader_versions(payload, [{**small, "version_num": 118}], 0),
                          [["nvidia_vulkan_6gb_8b", 1, 118]])
 
+    def test_cuda_window_is_not_this_controllers_and_general_cuda_is_an_open_reader(self):
+        cuda = {"id": 91, "version_num": 116, "platformid": 1, "plan_class": "nvidia_cuda_8b"}
+        root = ET.fromstring(self.policy.read_bytes())
+        node = root.find("plan_class[name='nvidia_cuda_8b']")
+        before = R.policy_window(ET.tostring(root)), R.class_scope(ET.tostring(root))
+        node.find("min_wu_id").text, node.find("max_wu_id").text = "300", "309"
+        self.assertEqual((R.policy_window(ET.tostring(root)), R.class_scope(ET.tostring(root))), before)
+        self.assertEqual(R.unreadable_by_open_classes(ET.tostring(root), [cuda], 0, 3), [])
+        for tag in ("min_wu_id", "max_wu_id"):
+            node.remove(node.find(tag))
+        self.assertEqual(R.policy_window(ET.tostring(root)), before[0])
+        self.assertEqual(R.unreadable_by_open_classes(ET.tostring(root), [cuda], 0, 3),
+                         [["nvidia_cuda_8b", 1, 116]])
+
+    def cuda_bounds(self, low, high):
+        root = ET.fromstring(self.policy.read_bytes(),
+                             parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+        node = root.find("plan_class[name='nvidia_cuda_8b']")
+        node.find("min_wu_id").text, node.find("max_wu_id").text = str(low), str(high)
+        self.policy.write_bytes(ET.tostring(root))
+
+    def test_only_an_overlapping_cuda_window_of_an_old_version_is_kept_out(self):
+        cuda = {"id": 91, "version_num": 116, "platformid": 1, "plan_class": "nvidia_cuda_8b"}
+        check = lambda versions, request: R.cuda_window_unreadable(
+            self.policy.read_bytes(), versions, 0, request)
+        self.assertEqual(check([cuda], 3), (None, []))
+        self.cuda_bounds(300, 309)
+        self.assertEqual(check([cuda], 3), ([300, 309], [["nvidia_cuda_8b", 1, 116]]))
+        self.assertEqual(check([cuda], 2), (None, []))
+        self.assertEqual(check([{**cuda, "version_num": 124}], 3), (None, []))
+
+    @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
+    def test_a_cuda_window_that_cannot_read_the_request_keeps_its_units_out(self):
+        cuda = {"id": 91, "version_num": 100, "platformid": 1, "plan_class": "nvidia_cuda_8b"}
+        self.database["versions"].append(cuda)
+        with patch.dict(R.REQUEST_MIN_APP, {version: 105 for version in R.REQUEST_MIN_APP}), \
+                patch.object(R, "read_database", return_value=self.database):
+            # Its units are passed over, the rest are admitted.
+            self.cuda_bounds(100, 100)
+            self.args.initial_policy_sha256 = R.sha(self.policy.read_bytes())
+            self.assertEqual(R.run(self.args)["status"], "refilled-finite-window")
+            self.assertEqual(R.policy_window(self.policy.read_bytes())[0], [101, 101])
+            # Opened over the units already admitted, it closes this controller's window.
+            self.cuda_bounds(101, 101)
+            receipt = R.run(self.args)
+        self.assertEqual(receipt["status"], "closed-expired-budget-or-release-change")
+        self.assertEqual(receipt["open_classes_that_cannot_read_request"], [["nvidia_cuda_8b", 1, 100]])
+        self.assertEqual(R.policy_window(self.policy.read_bytes())[0], [2, 1])
+
+    @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
+    def test_a_scan_page_wholly_inside_a_cuda_window_advances_the_cursor(self):
+        self.database["versions"].append(
+            {"id": 91, "version_num": 100, "platformid": 1, "plan_class": "nvidia_cuda_8b"})
+        last = max(int(row["unit"]["id"]) for row in self.rows)
+        with patch.dict(R.REQUEST_MIN_APP, {version: 105 for version in R.REQUEST_MIN_APP}), \
+                patch.object(R, "read_database", return_value=self.database):
+            self.cuda_bounds(100, last)
+            self.args.initial_policy_sha256 = R.sha(self.policy.read_bytes())
+            receipt = R.run(self.args)
+        self.assertEqual(receipt["status"], "no-fresh-verified-pairs")
+        self.assertEqual(receipt["cuda_window_skipped"], list(range(100, last + 1)))
+        self.assertNotIn("out_of_cohort_skipped", receipt)
+        state = json.loads((self.project / "ops-issue-559/qwen-auto-cohort/state.json").read_bytes())
+        self.assertEqual((state["scan_after"], state["admitted"]), (last, []))
+        # The window can move or close, so its units are not remembered as unusable.
+        self.assertFalse(state.get("out_of_cohort"))
+
+    @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
+    def test_state_saved_while_cuda_was_managed_is_still_owned(self):
+        original_persist = R.persist
+        def interrupt(path, value, **kw):
+            if path.name == "state.json" and value["window"] == [100, 101] and "pending" not in value:
+                raise OSError("observer lost after atomic policy publication")
+            original_persist(path, value, **kw)
+        with patch.object(R, "read_database", return_value=self.database), \
+                patch.object(R, "persist", side_effect=interrupt), self.assertRaises(OSError):
+            R.run(self.args)
+        path = self.project / "ops-issue-559/qwen-auto-cohort/state.json"
+        state = json.loads(path.read_bytes())
+        for scope in (state["resource_gates"], state["pending"]["before_scope"], state["pending"]["after_scope"]):
+            scope["nvidia_cuda_8b"] = "0" * 64
+        path.write_text(json.dumps(state))
+        recovered = R.run(self.args)
+        self.assertEqual(recovered["status"], "reconciled-exact-published-intent")
+        self.assertEqual(recovered["admitted_unique"], 2)
+        saved = json.loads(path.read_bytes())
+        self.assertNotIn("nvidia_cuda_8b", saved["resource_gates"])
+        # The gates still managed are checked as before.
+        saved["resource_gates"] = {**saved["resource_gates"], "nvidia_cuda_8b": "0" * 64, "intel_vulkan_8b": "0" * 64}
+        path.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, "resource gates changed"):
+            R.run(self.args)
+
     def campaign_rows(self, *specs):
         rows, audits = [], {}
         for number, language, campaign, version in specs:
