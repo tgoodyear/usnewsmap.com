@@ -23,10 +23,19 @@ const query = "/?q=%22cross+of+gold%22&bucket=month&from=1896-06-01&to=1896-12-3
 
 test("States paint timing does not count a draw on an invisible map canvas", async ({ page }) => {
   await page.goto(query);
-  await expect(page.locator("#search-overlay")).toHaveCSS("opacity", "1");
+  // Before the map draws: nothing here needs the points to show first.
   const gate = await page.addStyleTag({ content: ".maplibregl-canvas { opacity: 0 !important; }" });
   await page.getByRole("combobox", { name: "Map layer" }).selectOption("states");
   await page.waitForFunction(() => performance.getEntriesByName("usnm-states-first-draw").length > 0);
+  // A visible draw counts as painted two frames later. Allow more, or a paint counted in error is missed.
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        let frames = 10;
+        const next = () => (frames-- > 0 ? requestAnimationFrame(next) : resolve());
+        next();
+      }),
+  );
   expect(await page.evaluate(() => performance.getEntriesByName("usnm-states-first-paint").length)).toBe(0);
   await gate.evaluate((element) => element.parentNode?.removeChild(element));
   await page.waitForFunction(() => performance.getEntriesByName("usnm-states-first-paint").length > 0);

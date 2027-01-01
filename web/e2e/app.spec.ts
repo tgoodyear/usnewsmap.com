@@ -90,16 +90,6 @@ const exampleCards = (page: Page) => page.locator("ul.examples a.example");
 /** The button under the examples that adds more of them. */
 const showMore = (page: Page) => page.getByRole("button", { name: "Show more examples" });
 
-/** Show more examples until the card named `name` shows. */
-async function findExample(page: Page, name: RegExp) {
-  const card = exampleCards(page).filter({ hasText: name });
-  // 3, then 10 more at a time, cover 100 examples in 10 presses; allow for a longer list.
-  for (let i = 0; i < 30 && (await card.count()) === 0 && (await showMore(page).count()) > 0; i++) {
-    await showMore(page).click();
-  }
-  return card;
-}
-
 test("the home page shows three examples, and adds more on request", async ({ page }) => {
   await page.goto("/");
   const cards = exampleCards(page);
@@ -166,8 +156,10 @@ test("example search maps, plays, drills down and keeps a permalink", async ({ p
   await expect(page.getByRole("note")).toContainText("synthetic");
   await expectAccessible(page);
 
-  await (await findExample(page, /Cross of Gold, 1896/)).click();
-  await expect(page).toHaveURL(/\/examples\/cross-of-gold/);
+  // By its address: the cards are in a random order, and this one could take 30 presses of "Show more examples"
+  // to reach. The tests above click cards.
+  await page.goto("/examples/cross-of-gold");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Cross of Gold, 1896");
   await expect(page.locator(".summary")).toContainText("6 places");
 
   // Keyboard playback: Home goes to the first week, where nothing has matched yet.
@@ -828,47 +820,56 @@ test("the toolbar's buttons stay put whichever measure is chosen", async ({ page
   await page.goto("/?q=convention&bucket=month");
   const measure = page.getByRole("group", { name: "Measure" });
   await expect(measure).toBeVisible();
-  const where = async () =>
-    JSON.stringify(
-      await Promise.all(
-        [
-          page.getByRole("button", { name: "Map", exact: true }),
-          measure.getByRole("button", { name: "Pages" }),
-          page.getByRole("button", { name: "Share" }),
-        ].map(async (b) => {
-          const box = (await b.boundingBox())!;
-          return [Math.round(box.x), Math.round(box.y)];
+  // Everything checked about the toolbar, read in one call: a call for each button and option took
+  // longer than the test's 30 s on a loaded runner, for 21 combinations of width and measure.
+  const look = () =>
+    page.locator(".toolbar").evaluate((toolbar) => {
+      const controls = [...toolbar.querySelectorAll<HTMLElement>("button, select")];
+      const options = toolbar.querySelector(".toolbar__options")!;
+      const named = (name: string) => controls.find((e) => e.textContent?.trim() === name)!;
+      return {
+        pressed: toolbar.querySelector("[aria-label='Measure'] [aria-pressed='true']")?.textContent,
+        // A button's text, or the text of a select's label.
+        options: [...options.querySelectorAll("button, select")].map((e) =>
+          e instanceof HTMLSelectElement ? e.labels[0]?.firstElementChild?.textContent : e.textContent,
+        ),
+        empty: options.childNodes.length === 0,
+        where: ["Map", "Pages", "Share"].map((name) => {
+          const { x, y } = named(name).getBoundingClientRect();
+          return [name, Math.round(x), Math.round(y)];
         }),
-      ),
-    );
-  // Both sides of the 1100 px switch between the one-row and stacked toolbars, and between; then phones.
-  for (const width of [1440, 1100, 1099, 900, 641, 390, 320]) {
-    await page.setViewportSize({ width, height: 900 });
-    await measure.getByRole("button", { name: "Pages" }).click();
-    const first = await where();
-    for (const m of ["Relative rate", "Median date", "Pages"]) {
-      await measure.getByRole("button", { name: m }).click();
-      await expect(measure.getByRole("button", { name: m })).toHaveAttribute("aria-pressed", "true");
-      // Each measure's own options: the CSV button, nothing, or the map layer.
-      const options = page.locator(".toolbar__options");
-      if (m === "Relative rate") {
-        await expect(options.getByRole("button", { name: "Download CSV" })).toHaveText(
-          width <= 640 ? "CSV" : "Download CSV",
-        );
-      } else if (m === "Median date") {
-        await expect(options).toBeEmpty();
-      } else {
-        await expect(options.getByLabel("Map layer")).toBeVisible();
-      }
-      expect(await where(), `${width} px, ${m}`).toBe(first);
-      // Tab goes through the toolbar in the order it reads: top to bottom, then left to right.
-      const order = await page.locator(".toolbar button, .toolbar select").evaluateAll((els) =>
-        els.map((e) => {
+        order: controls.map((e) => {
           const r = e.getBoundingClientRect();
           // Rows by their middle: the small info button sits lower than its neighbours' tops.
           return [Math.round((r.top + r.height / 2) / 12), Math.round(r.left)];
         }),
-      );
+      };
+    });
+  // Choose a measure, and read the toolbar once the measure's own options show.
+  const choose = async (m: string, options: string[]) => {
+    await measure.getByRole("button", { name: m }).click();
+    let seen!: Awaited<ReturnType<typeof look>>;
+    await expect
+      .poll(async () => {
+        seen = await look();
+        return { pressed: seen.pressed, options: seen.options, empty: seen.empty };
+      })
+      .toEqual({ pressed: m, options, empty: options.length === 0 });
+    return seen;
+  };
+  // Both sides of the 1100 px switch between the one-row and stacked toolbars, and between; then phones.
+  for (const width of [1440, 1100, 1099, 900, 641, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    const first = await choose("Pages", ["Map layer"]);
+    // Each measure's own options: the CSV button, nothing, or the map layer.
+    for (const [m, options] of [
+      ["Relative rate", [width <= 640 ? "CSV" : "Download CSV"]],
+      ["Median date", []],
+      ["Pages", ["Map layer"]],
+    ] as [string, string[]][]) {
+      const { where, order } = await choose(m, options);
+      expect(where, `${width} px, ${m}`).toEqual(first.where);
+      // Tab goes through the toolbar in the order it reads: top to bottom, then left to right.
       const sorted = [...order].sort((a, b) => a[0]! - b[0]! || a[1]! - b[1]!);
       expect(order, `${width} px, ${m}, reading order`).toEqual(sorted);
       // Phones: the view, the measure's options and Share in one row, over the measures.
