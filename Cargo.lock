@@ -4007,6 +4007,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "flate2",
  "parquet",
  "schemars",
  "serde",
