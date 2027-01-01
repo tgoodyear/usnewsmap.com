@@ -81,7 +81,11 @@ test("a list that still shows the routes from before the deploy is read again", 
   const deployed = routes();
   const calls = api(t, deployed, { replacedReads: 6 });
   const waits = [];
-  await failOpen("token", "usnewsmap.com", "usnm-fallback", { sleep: async (ms) => waits.push(ms) });
+  const lines = [];
+  await failOpen("token", "usnewsmap.com", "usnm-fallback", { sleep: async (ms) => waits.push(ms), log: (line) => lines.push(line) });
+  assert.equal(lines.length, 7);
+  assert.equal(lines[5], "routes list, read 6: 0 of 2 fail closed");
+  assert.equal(lines[6], "routes list, read 7: 1 of 2 fail closed");
   assert.deepEqual(calls.filter((c) => c.startsWith("PUT")), ["PUT /zones/z1/workers/routes/a"]);
   assert.equal(deployed[0].request_limit_fail_open, true);
   assert.deepEqual(waits, Array(6).fill(5000));

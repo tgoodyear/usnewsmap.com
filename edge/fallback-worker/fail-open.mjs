@@ -26,7 +26,7 @@ async function call(token, method, path, body) {
 }
 
 /** Sets `script`'s routes in `zone` to fail open; returns their patterns, read back. */
-export async function failOpen(token, zone, script, { attempts = 6, delayMs = 2000, settleReads = 7, settleMs = 5000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+export async function failOpen(token, zone, script, { attempts = 6, delayMs = 2000, settleReads = 7, settleMs = 5000, log = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const zones = await call(token, "GET", `/zones?name=${encodeURIComponent(zone)}`);
   if (zones.length !== 1) throw new Error(`zone ${zone}: found ${zones.length}`);
   const routesPath = `/zones/${zones[0].id}/workers/routes`;
@@ -36,7 +36,9 @@ export async function failOpen(token, zone, script, { attempts = 6, delayMs = 20
   for (let read = 1; read <= settleReads; read++) {
     mine = (await call(token, "GET", routesPath)).filter((r) => r.script === script);
     if (mine.length === 0) throw new Error(`no routes for ${script} in ${zone}`);
-    if (mine.some((r) => r.request_limit_fail_open !== true)) break;
+    const closedNow = mine.filter((r) => r.request_limit_fail_open !== true).length;
+    log(`routes list, read ${read}: ${closedNow} of ${mine.length} fail closed`);
+    if (closedNow) break;
     if (read < settleReads) await sleep(settleMs);
   }
   for (const r of mine.filter((r) => r.request_limit_fail_open !== true)) {
@@ -69,7 +71,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     process.exit(2);
   }
   try {
-    const patterns = await failOpen(token, values.zone, values.script);
+    const patterns = await failOpen(token, values.zone, values.script, { log: console.log });
     console.log(`fail open: ${patterns.join(", ")}`);
   } catch (error) {
     console.error(`error: ${error.message}`);
