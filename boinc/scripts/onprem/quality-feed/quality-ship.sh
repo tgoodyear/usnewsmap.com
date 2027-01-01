@@ -401,13 +401,14 @@ trap finish EXIT
 # verify finds the root in order with nothing unsent. While a unit is unsent the file stays: an
 # earlier run's publication may still be running on the server, or waiting there for the step lock,
 # and may send that unit after the verify listed the units.
+# The file names every campaign that published since the last such verify, one a line.
 # What remains: that publication, still waiting once the file is gone, could send units that a
 # later run staged and then deferred. The root's next verify audits them.
 OWED_PREFIX="$OUTBOX/.qwen-verify-"
 owe_verify() {
   OWED="$OWED_PREFIX$1.$2" OWED_NEW=true
   [ ! -e "$OWED" ] || OWED_NEW=false
-  echo "$CAMPAIGN" > "$OWED"
+  grep -qxF -- "$CAMPAIGN" "$OWED" 2>/dev/null || echo "$CAMPAIGN" >> "$OWED"
   sync -- "$OWED" "$OUTBOX" # on disk before BOINC has the units, so a crash can't lose it
 }
 # Keeps the rest of ROOT's chunks and held pages back for this run, which then ends with CODE.
@@ -440,7 +441,7 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ]; then
     [[ ${owed#"$OWED_PREFIX"} =~ ^([a-z0-9][a-z0-9-]{0,40})\.([1-5])$ ]] || continue
     root=${BASH_REMATCH[1]} version=${BASH_REMATCH[2]}
     if [[ $ROOTS_HELD != *" $root "* ]]; then
-      { [ "$(cat "$owed" 2>/dev/null)" = "$CAMPAIGN" ] && lock_root "$root" && [ -e "$owed" ]; } || continue
+      { grep -qxF -- "$CAMPAIGN" "$owed" 2>/dev/null && lock_root "$root" && [ -e "$owed" ]; } || continue
     fi
     log "$root: an earlier publication has no verification yet; verifying"
     if verify_root "$root" "$version"; then

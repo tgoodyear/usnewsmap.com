@@ -553,6 +553,9 @@ def ship_main():
     ap.add_argument("--what-if", action="store_true")
     ap.add_argument("--ship-lock-fd", type=int, help="quality-ship.sh's open descriptor of the campaign's ship lock")
     a = ap.parse_args()
+    # quality-ship.sh pays the owed verifies and locks the roots; a run without it would skip both.
+    if a.ship_lock_fd is None:
+        ap.error("--ship-lock-fd is missing: start a subset shipment with quality-ship.sh --qwen-subsets")
     if not a.server_host:
         ap.error("the BOINC server's host is not set: pass --server-host or set SERVER_HOST")
     if a.server_ct is None:

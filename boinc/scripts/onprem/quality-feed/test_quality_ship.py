@@ -893,6 +893,24 @@ for name in (".qwen-ship-test.lock", ".qwen-root-test.lock"):
         self.assertTrue(foreign.exists())
         self.assertFalse(left.exists())
 
+    def test_every_campaign_that_published_to_a_root_owes_its_verify(self):
+        outbox = self.root / "outbox"
+        owed = outbox / ".qwen-verify-guard-v3.3"
+        self.add_chunk("c00001", "rus\n")
+        owed.write_text("other\n")
+        # This campaign's publication stops part of the way, twice: it is named once, beside the other.
+        for _ in range(2):
+            result = self.ship_held(SHIP_TEST_PUBLISH_EXIT="255", SHIP_TEST_UNSENT="1")
+            self.assertEqual(result.returncode, 255, result.stderr)
+            self.assertEqual(owed.read_text(), "other\ntest\n")
+        # Either one verifies the root later, also when it no longer ships there.
+        moved = outbox / ".qwen-verify-old-root.3"
+        moved.write_text("test\nother\n")
+        self.assertEqual(self.ship_held("--what-if").returncode, 0)
+        self.assertTrue(moved.exists())
+        self.ship_held()
+        self.assertFalse(moved.exists())
+
     def test_the_producer_floor_needs_a_subset_shipment(self):
         for args in (["--min-producer-free-gb", "50"], ["--min-producer-free-gb", "x"], ["--min-producer-free-gb"]):
             with self.subTest(args=args):

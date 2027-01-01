@@ -990,7 +990,7 @@ class SubsetShipmentTest(unittest.TestCase):
         self.assertEqual(ready, 2 * unresolved)
         feed = ["qwen_feed.py", "--ship-subsets", "--qwen-subsets", "--campaign", "test", "--server-host", "s",
                 "--server-ct", "903", "--outbox", str(self.outbox), "--engine-image", "sha256:" + "a" * 64,
-                "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models"]
+                "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models", "--ship-lock-fd", "9"]
         server = ["qwen_submit.py", "--share", str(self.share), "--project", str(self.share),
                   "--campaign", "deep", "--engine-plan", str(self.plan), "--models", str(self.share),
                   "--transaction", "b" * 64]
@@ -1017,6 +1017,19 @@ class SubsetShipmentTest(unittest.TestCase):
                     except SystemExit as error:
                         self.assertEqual(error.code, 2)
                 self.assertEqual(run.called, accepted)
+
+    def test_a_subset_shipment_starts_only_from_the_shipper(self):
+        # quality-ship.sh pays the owed verifies and holds the roots' locks; its open lock shows it did.
+        argv = ["qwen_feed.py", "--ship-subsets", "--qwen-subsets", "--campaign", "test", "--server-host", "s",
+                "--server-ct", "903", "--outbox", str(self.outbox), "--engine-image", "sha256:" + "a" * 64,
+                "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models"]
+        errors = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(driver, "ship_subsets") as ship, \
+                contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as stopped:
+            driver.ship_main()
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("quality-ship.sh --qwen-subsets", errors.getvalue())
+        ship.assert_not_called()
 
     def test_reservation_and_transfer_membership_reject_boundaries(self):
         self.assertEqual(shipment.capacity(self.state, 100 * 1024**3), 54)
@@ -2073,6 +2086,20 @@ class SourceTest(unittest.TestCase):
                 submit.assert_processed(root, sample)
                 for name in files:
                     (unit / name).unlink()
+
+    def test_a_page_sent_after_the_audit_listed_the_units_is_not_processed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sample = root / "sample.jsonl"
+            sample.write_text(json.dumps({"doc_id": DOC}) + "\n")
+            unit = root / "units" / DOC
+            unit.mkdir(parents=True)
+            (unit / "qwen.json").write_text(json.dumps({"id": DOC, "doc_id": DOC}))
+            (unit / "submitted").touch()
+            with self.assertRaisesRegex(RuntimeError, "retain READY"):
+                submit.assert_processed(root, sample, [])
+            submit.assert_processed(root, sample, [(None, None, {"id": DOC, "doc_id": DOC})])
+            submit.assert_processed(root, sample)
 
     def test_a_held_page_is_processed_while_it_waits_for_a_bundle(self):
         # #1435: qwen stage holds an under-filled last bundle's pages under pages/, marked "held".

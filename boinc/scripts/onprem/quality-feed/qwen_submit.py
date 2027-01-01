@@ -570,14 +570,15 @@ echo json_encode($rows);
 
 def assert_processed(root, sample, found=None):
     """`found` is the root's submitted units as `submitted_jobs(root)` gave them, when the caller
-    has them."""
+    has them. Then a submitted page must be in one of those: one sent since has not been audited."""
     bundled = None
+    audited = None if found is None else set().union(*(documents(job) for _, _, job in found))
     for line in sample.read_text().splitlines():
         doc = json.loads(line)["doc_id"]
         if not re.fullmatch(r"[a-z0-9]+_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+", doc):
             raise RuntimeError("Invalid source document identity")
         unit = root / "units" / doc
-        if (unit / "qwen.json").exists() and (unit / "submitted").exists():
+        if (unit / "qwen.json").exists() and (unit / "submitted").exists() and (audited is None or doc in audited):
             continue
         if (unit / "no_crops").exists():
             continue
