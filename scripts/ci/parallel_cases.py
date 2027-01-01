@@ -48,6 +48,9 @@ class ParallelSuite(unittest.TestSuite):
     """A flat suite of cases without setUpClass or setUpModule, which it would not call."""
 
     def run(self, result, debug=False):
+        # With unittest -f, nothing may start after a failure, so the cases run one at a time.
+        if getattr(result, "failfast", False):
+            return super().run(result, debug)
         cases = list(self)
         pool = ThreadPoolExecutor(workers())
         try:

@@ -73,6 +73,15 @@ class Parallel(unittest.TestCase):
         self.assertFalse(serial["ok"])
         self.assertEqual(self.summary(parallel_cases.ParallelSuite), serial)
 
+    def test_failfast_starts_no_case_after_a_failure(self):
+        for first, last in (("test_failure", "test_pass"), ("test_subtests", "test_pass")):
+            with self.subTest(first=first):
+                case, ran = outcomes()
+                result = unittest.TestResult()
+                result.failfast = True
+                parallel_cases.ParallelSuite([case(first), case(last)]).run(result)
+                self.assertEqual((ran, result.testsRun, len(result.failures)), ([first], 1, 1))
+
     def test_cases_run_at_the_same_time(self):
         together = threading.Barrier(2, timeout=60)
 
