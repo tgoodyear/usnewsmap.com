@@ -100,7 +100,7 @@ const DIAG_HEAD_BYTES: usize = 2048;
 /// `Program Files (x86)`), so a path opened by a quote runs to the closing quote, and an
 /// unquoted one runs through the last chunk on its line that has a path separator. This errs
 /// toward redacting too much.
-fn redact_paths(text: &str) -> String {
+pub(crate) fn redact_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         out.push_str(&redact_line(line));

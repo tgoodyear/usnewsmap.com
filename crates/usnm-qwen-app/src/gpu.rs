@@ -1,7 +1,7 @@
 //! GPU detection: which device BOINC assigned this task, and how much memory it has free.
 use crate::{
     boinc::tag,
-    report::redacted_tail,
+    report::{redact_paths, redacted_tail},
     server::{find_llama_server, library_env},
 };
 use std::{
@@ -13,6 +13,8 @@ use std::{
 use usnm_ocr_contract::{qwen::Job, surya::Host};
 use usnm_ocr_quality::slot::{resolve_slot_file, Diag};
 
+/// Runs a short command: whether it succeeded, and its output, which ends with the exit status
+/// when it did not.
 fn quick(program: &str, args: &[&str], deadline: Duration) -> Result<(bool, String), String> {
     let mut child = Command::new(program)
         .args(args)
@@ -42,6 +44,9 @@ fn quick(program: &str, args: &[&str], deadline: Duration) -> Result<(bool, Stri
     if !err.trim().is_empty() {
         text.push_str("\n[stderr]\n");
         text.push_str(&err);
+    }
+    if !out.status.success() {
+        let _ = write!(text, "\n[{}]", out.status);
     }
     Ok((out.status.success(), text))
 }
@@ -127,6 +132,8 @@ pub(crate) const DEVICE_PROBE_DEADLINE: Duration = crate::server::LOAD_DEADLINE;
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_PROBE_DEADLINE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    /// The program that detection runs as `nvidia-smi`.
+    pub(crate) static TEST_NVIDIA_SMI: std::cell::RefCell<String> = std::cell::RefCell::new("nvidia-smi".into());
 }
 
 const PROBE_TIMEOUT: &str = "GPU device probe: no answer in";
@@ -159,6 +166,42 @@ fn device_probe(cmd: &mut Command, server_bin: &Path) -> Result<std::process::Ou
     device_probe_within(cmd, server_bin, deadline)
 }
 
+/// NTSTATUS codes with which Windows ends a program whose libraries are missing, broken or
+/// blocked, before any of the program's own code runs. Such a program prints nothing.
+const WINDOWS_LOADER_CODES: [u32; 7] = [
+    0xC000_007B, // STATUS_INVALID_IMAGE_FORMAT
+    0xC000_0135, // STATUS_DLL_NOT_FOUND
+    0xC000_0138, // STATUS_ORDINAL_NOT_FOUND
+    0xC000_0139, // STATUS_ENTRYPOINT_NOT_FOUND
+    0xC000_0142, // STATUS_DLL_INIT_FAILED
+    0xC000_0428, // STATUS_INVALID_IMAGE_HASH
+    0xC0E9_0002, // STATUS_SYSTEM_INTEGRITY_POLICY_VIOLATION
+];
+
+/// What a probe that ended unsuccessfully reports. The exit status always comes with it: a
+/// program that Windows stopped, or that crashed, often leaves stderr empty. `code` is
+/// `status.code()`, and `status` prints an NTSTATUS code in hex on Windows and the signal on Unix.
+fn probe_failure(
+    program: &str,
+    code: Option<i32>,
+    status: impl std::fmt::Display,
+    stderr: &str,
+) -> String {
+    let not_started = code.is_some_and(|c| WINDOWS_LOADER_CODES.contains(&c.cast_unsigned()));
+    let ended = if not_started {
+        format!("{program} did not start, {status}")
+    } else {
+        status.to_string()
+    };
+    let said = redacted_tail(stderr.trim(), 1024);
+    let said = if said.is_empty() {
+        "no error output"
+    } else {
+        &said
+    };
+    format!("GPU device probe failed ({ended}): {said}")
+}
+
 fn device_probe_within(
     cmd: &mut Command,
     server_bin: &Path,
@@ -170,9 +213,15 @@ fn device_probe_within(
     if let Some((var, value)) = library_env(server_bin) {
         cmd.env(var, value);
     }
+    // The AMD helper runs through here too, so the name comes from the command.
+    let program = Path::new(cmd.get_program())
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("{}: {e}", server_bin.display()))?;
+        .map_err(|e| format!("{program} did not start: {e}"))?;
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -188,26 +237,38 @@ fn device_probe_within(
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(format!(
-            "GPU device probe failed: {}",
-            redacted_tail(&String::from_utf8_lossy(&out.stderr), 1024)
+        return Err(probe_failure(
+            &program,
+            out.status.code(),
+            out.status,
+            &String::from_utf8_lossy(&out.stderr),
         ));
     }
     Ok(out)
 }
 
+fn nvidia_smi(args: &[&str]) -> Result<(bool, String), String> {
+    #[cfg(test)]
+    let program = TEST_NVIDIA_SMI.with_borrow(String::clone);
+    #[cfg(not(test))]
+    let program = String::from("nvidia-smi");
+    quick(&program, args, Duration::from_secs(10))
+}
+
+/// What an `nvidia-smi` run said, paths redacted: its output, or the error that kept it from
+/// starting or answering, which names the program itself.
+fn smi_answer(run: &Result<(bool, String), String>) -> String {
+    match run {
+        Ok((_, text)) => format!("nvidia-smi: {}", redacted_tail(text.trim(), 512)),
+        Err(e) => redacted_tail(e, 512),
+    }
+}
+
 /// What the NVIDIA driver itself says when Vulkan lists none of its GPUs. After an update without
 /// a restart, `nvidia-smi` reports that the driver and library versions differ.
 fn nvidia_driver_facts() -> String {
-    let smi = match quick(
-        "nvidia-smi",
-        &["--query-gpu=name,driver_version", "--format=csv,noheader"],
-        Duration::from_secs(10),
-    ) {
-        Ok((_, text)) => redacted_tail(text.trim(), 512),
-        Err(e) => redacted_tail(&e, 512),
-    };
-    let mut facts = format!("nvidia-smi: {smi}\n");
+    let smi = nvidia_smi(&["--query-gpu=name,driver_version", "--format=csv,noheader"]);
+    let mut facts = format!("{}\n", smi_answer(&smi));
     if cfg!(target_os = "linux") {
         let loaded = std::fs::read_to_string("/sys/module/nvidia/version").unwrap_or_default();
         let _ = writeln!(facts, "loaded nvidia kernel module: {}", loaded.trim());
@@ -277,6 +338,9 @@ fn assigned_amd_device(work: &Path, host: &Host, list: &str) -> Result<VulkanDev
 /// Why a Vulkan unit can't run on this host, if it can't: no hardware device, or less free
 /// device memory than the job's largest model needs (#786).
 pub(crate) fn vulkan_refusal(gpu: &GpuState, job: &Job) -> Option<String> {
+    if let Some(error) = &gpu.probe_error {
+        return Some(format!("Vulkan plan class assigned, but {error}"));
+    }
     if gpu.vulkan_device.is_none() {
         return Some(
             "Vulkan plan class assigned, but llama-server lists no hardware Vulkan device"
@@ -361,6 +425,10 @@ pub(crate) struct GpuState {
     /// The NVIDIA Vulkan 2B class: one reviewed 2B model and at least [`NVIDIA_2B_FREE_MIB`] free.
     pub(crate) nvidia_2b: bool,
     pub(crate) device_label: String,
+    /// Why the GPU could not be looked up, paths redacted, as the end of "... plan class assigned,
+    /// but": `llama-server` or `nvidia-smi` gave no list, or the assigned AMD GPU was not
+    /// identified. `None` when the lookup worked, whatever it found.
+    pub(crate) probe_error: Option<String>,
     /// The device probe hit its deadline without answering, so the GPU is unknown, not absent.
     pub(crate) probe_timed_out: bool,
     /// BOINC assigned an NVIDIA or AMD GPU and the listing worked, but that GPU is not in it.
@@ -385,6 +453,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             cpu_projector: false,
             nvidia_2b: false,
             device_label: "cpu".into(),
+            probe_error: None,
             probe_timed_out: false,
             driver_missing: false,
         };
@@ -405,6 +474,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
         };
         let mut probe_timeout = false;
         let mut driver_missing = false;
+        let mut probe_error = None;
         let (vulkan_device, free_mb) = match &devices {
             Ok(text) => {
                 let _ = writeln!(body, "llama-server --list-devices:\n{}", text.trim());
@@ -424,6 +494,10 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
                             probe_timeout = probe_timed_out(&error);
                             driver_missing = error.contains(AMD_GPU_GONE);
                             let _ = writeln!(body, "AMD PCI identity mapping refused: {error}");
+                            probe_error = Some(format!(
+                                "the assigned AMD GPU was not identified: {}",
+                                redact_paths(&error)
+                            ));
                             None
                         }
                     }
@@ -450,6 +524,10 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             Err(e) => {
                 probe_timeout = probe_timed_out(e);
                 let _ = writeln!(body, "listing Vulkan devices failed: {e}");
+                probe_error = Some(format!(
+                    "llama-server gave no device list: {}",
+                    redact_paths(e)
+                ));
                 (None, None)
             }
         };
@@ -484,20 +562,18 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             cpu_projector,
             nvidia_2b,
             device_label: "vulkan".into(),
+            probe_error,
             probe_timed_out: probe_timeout,
             driver_missing,
         };
     }
 
     // Check NVIDIA via nvidia-smi.
-    if let Ok((true, out)) = quick(
-        "nvidia-smi",
-        &[
-            "--query-gpu=index,name,memory.total,memory.free,memory.used,driver_version",
-            "--format=csv,noheader,nounits",
-        ],
-        Duration::from_secs(10),
-    ) {
+    let smi = nvidia_smi(&[
+        "--query-gpu=index,name,memory.total,memory.free,memory.used,driver_version",
+        "--format=csv,noheader,nounits",
+    ]);
+    if let Ok((true, out)) = &smi {
         let _ = writeln!(body, "nvidia-smi:\n{}", out.trim());
         let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
         if !lines.is_empty() {
@@ -530,6 +606,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
                     cpu_projector: false,
                     nvidia_2b: false,
                     device_label: "cuda".into(),
+                    probe_error: None,
                     probe_timed_out: false,
                     driver_missing: false,
                 };
@@ -554,11 +631,18 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             cpu_projector: false,
             nvidia_2b: false,
             device_label: "metal".into(),
+            probe_error: None,
             probe_timed_out: false,
             driver_missing: false,
         };
     }
 
+    // Only a CUDA class needs `nvidia-smi`. A Mac, for example, has none, and that is no fault.
+    let probe_error = (plan.contains("cuda") && !matches!(smi, Ok((true, _))))
+        .then(|| format!("listing NVIDIA GPUs failed: {}", smi_answer(&smi)));
+    if let Some(error) = &probe_error {
+        let _ = writeln!(body, "{error}");
+    }
     let _ = writeln!(body, "running on CPU");
     diag.section("gpu", &body, 1024);
     GpuState {
@@ -571,6 +655,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
         cpu_projector: false,
         nvidia_2b: false,
         device_label: "cpu".into(),
+        probe_error,
         probe_timed_out: false,
         driver_missing: false,
     }
@@ -673,6 +758,150 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(DEVICE_PROBE_DEADLINE > Duration::from_secs(65));
         assert!(DEVICE_PROBE_DEADLINE <= crate::server::LOAD_DEADLINE);
+    }
+
+    #[test]
+    fn a_failed_probe_names_its_exit_status_and_says_when_windows_never_started_it() {
+        let failure = |code: u32, status: &str, stderr: &str| {
+            probe_failure("llama-server.exe", Some(code.cast_signed()), status, stderr)
+        };
+        // As std prints them on Windows: hex from 0x80000000 up, decimal below.
+        for code in WINDOWS_LOADER_CODES {
+            let status = format!("exit code: {code:#x}");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::ExitStatusExt as _;
+                let real = std::process::ExitStatus::from_raw(code);
+                assert_eq!(real.to_string(), status);
+                assert_eq!(real.code(), Some(code.cast_signed()));
+            }
+            assert_eq!(
+                failure(code, &status, " \r\n"),
+                format!(
+                    "GPU device probe failed (llama-server.exe did not start, {status}): \
+                     no error output"
+                )
+            );
+        }
+        // An access violation comes from a program that ran.
+        assert_eq!(
+            failure(0xC000_0005, "exit code: 0xc0000005", ""),
+            "GPU device probe failed (exit code: 0xc0000005): no error output"
+        );
+        assert_eq!(
+            failure(1, "exit code: 1", "no backend\r\n"),
+            "GPU device probe failed (exit code: 1): no backend"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_fails_reports_its_exit_status_signal_or_start_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("llama-server");
+        let probe = || {
+            device_probe_within(&mut Command::new(&bin), &bin, Duration::from_secs(10)).unwrap_err()
+        };
+        for (script, expected) in [
+            (
+                "exit 3",
+                "GPU device probe failed (exit status: 3): no error output",
+            ),
+            (
+                "kill -KILL $$",
+                "GPU device probe failed (signal: 9 (SIGKILL)): no error output",
+            ),
+            (
+                "echo 'no backend in /home/alice/boinc/x' >&2; exit 1",
+                "GPU device probe failed (exit status: 1): no backend in .../x",
+            ),
+        ] {
+            usnm_test_support::write_executable(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+            let error = probe();
+            assert_eq!(error, expected);
+            assert!(!probe_timed_out(&error));
+        }
+        // Not executable, so it cannot be started at all.
+        std::fs::remove_file(&bin).unwrap();
+        std::fs::write(&bin, "").unwrap();
+        let error = probe();
+        assert!(
+            error.starts_with("llama-server did not start: ") && error.contains("os error 13"),
+            "{error}"
+        );
+        assert!(!probe_timed_out(&error));
+    }
+
+    /// The helper runs through the same probe as `llama-server`, which works here and must not be
+    /// blamed.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_amd_helper_is_named_and_is_the_reason_for_refusing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = tmp.path();
+        let job = write_qwen_unit(slot);
+        std::fs::write(slot.join("init_data.xml"), "<app_init_data><plan_class>amd_vulkan_8b</plan_class><gpu_type>ATI</gpu_type><gpu_device_num>0</gpu_device_num><gpu_opencl_dev_index>0</gpu_opencl_dev_index></app_init_data>").unwrap();
+        fake_llama_server(
+            slot,
+            "  Vulkan0: AMD Radeon RX 9070 XT (16384 MiB, 15000 MiB free)",
+        );
+        let refusal = || {
+            let mut host = Host::default();
+            let mut diag = Diag::new();
+            boinc_info(slot, &mut host, &mut diag);
+            vulkan_refusal(&detect_gpu(slot, &mut host, &mut diag), &job).unwrap()
+        };
+        let refused = "Vulkan plan class assigned, but the assigned AMD GPU was not identified: ";
+        let helper = slot.join("usnm-amd-device-map");
+        // Not executable, so it cannot be started at all.
+        std::fs::write(&helper, "").unwrap();
+        let reason = refusal();
+        assert!(
+            reason.starts_with(&format!("{refused}usnm-amd-device-map did not start: ")),
+            "{reason}"
+        );
+        usnm_test_support::write_executable(
+            &helper,
+            "#!/bin/sh\necho 'no OpenCL in /home/alice/boinc/x' >&2\nexit 5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(),
+            format!("{refused}GPU device probe failed (exit status: 5): no OpenCL in .../x")
+        );
+    }
+
+    #[test]
+    fn a_missing_engine_is_reported_without_the_slot_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = tmp.path();
+        let mut host = Host {
+            plan_class: Some("intel_vulkan_8b".into()),
+            ..Host::default()
+        };
+        let error = detect_gpu(slot, &mut host, &mut Diag::new())
+            .probe_error
+            .unwrap();
+        let name = slot.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            error,
+            format!(
+                "llama-server gave no device list: llama-server binary not found in slot \
+                 .../{name} or USNM_LLAMA_SERVER"
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_quick_command_ends_its_output_with_the_exit_status() {
+        let run = |script| quick("sh", &["-c", script], Duration::from_secs(10)).unwrap();
+        assert_eq!(run("exit 9"), (false, "\n[exit status: 9]".into()));
+        assert_eq!(
+            run("echo mismatch; exit 18"),
+            (false, "mismatch\n\n[exit status: 18]".into())
+        );
+        assert_eq!(run("echo fine"), (true, "fine\n".into()));
     }
 
     #[cfg(unix)]

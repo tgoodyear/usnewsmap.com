@@ -262,7 +262,9 @@ replaced it.
 - **No CPU fallback.** With no hardware Vulkan device, or less free device memory than the model
   needs (7,000 MiB), the unit ends `no_gpu` with the reason in `diag.txt` and reads nothing.
 - **Slow device probe.** The listing has a 300 s deadline. A probe that answers without a usable
-  device ends `no_gpu` at once. A probe that does not answer in time is a cold driver load, not a
+  device ends `no_gpu` at once. So does a probe that fails, for example because Windows blocked
+  `llama-server` or one of its libraries. `diag.txt` then gives the exit status, or the error that
+  kept the program from starting. A probe that does not answer in time is a cold driver load, not a
   missing GPU: on the RTX 2060 SUPER host the same signed listing took 242 s cold and 9.4 s warm
   under heavy disk load (#1252). The app then writes BOINC's `boinc_temporary_exit` file and
   exits without finishing, as `boinc_temporary_exit()` does. The client restarts the same task
