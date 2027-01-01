@@ -176,7 +176,6 @@ pub async fn run_with(opts: &Options, src: &crate::scans::Sources) -> anyhow::Re
     let pages = pages_of(opts)?;
     let units_dir = units(&opts.root);
     std::fs::create_dir_all(&units_dir)?;
-    let changes = UnitChanges::begin(&opts.root)?;
     let page_dir = if bundle_size > 1 {
         let p = opts.root.join("pages");
         std::fs::create_dir_all(&p)?;
@@ -307,54 +306,7 @@ pub async fn run_with(opts: &Options, src: &crate::scans::Sources) -> anyhow::Re
             existing_bundles,
         )?;
     }
-    changes.done()?;
     Ok(summary)
-}
-
-/// In the campaign's root: which change of its units was the last, so submission can tell that
-/// none came after it looked ([`settled_generation`]).
-const GENERATION_FILE: &str = "staging.json";
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Generation {
-    /// Different for every change.
-    id: String,
-    /// False while the units may still change, and after a run that stopped part way.
-    settled: bool,
-}
-
-/// A run that adds, rewrites or removes units of a campaign. It gives the campaign a new
-/// generation before the first change and another one after the last, so a search of the units that
-/// overlaps it, also when two runs overlap, never sees the same settled generation on both sides.
-pub(super) struct UnitChanges(PathBuf);
-
-impl UnitChanges {
-    pub(super) fn begin(root: &Path) -> anyhow::Result<Self> {
-        write_generation(root, false)?;
-        Ok(Self(root.to_owned()))
-    }
-
-    pub(super) fn done(self) -> anyhow::Result<()> {
-        write_generation(&self.0, true)
-    }
-}
-
-fn write_generation(root: &Path, settled: bool) -> anyhow::Result<()> {
-    static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let id = format!("{}-{}-{n}", now.as_nanos(), std::process::id());
-    atomic(
-        &root.join(GENERATION_FILE),
-        &serde_json::to_vec(&Generation { id, settled })?,
-    )
-}
-
-/// The campaign's generation, unless its units may be changing or it has none.
-pub(super) fn settled_generation(root: &Path) -> Option<String> {
-    let bytes = read(&root.join(GENERATION_FILE), 4096).ok()?;
-    let generation: Generation = serde_json::from_slice(&bytes).ok()?;
-    generation.settled.then_some(generation.id)
 }
 
 /// Why an already staged page unit must be staged again, or `None` to keep
