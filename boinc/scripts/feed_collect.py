@@ -216,11 +216,12 @@ PLAN_UNIT = re.compile(r"(?P<base>usnm-boinc-(?:priority-controller@|native-feed
 MAX_PLANS = 32
 # The plans' share of one source run: the unit's limit is 75 s and the live plan's read comes first.
 PLAN_BUDGET_S = 25
-# A plan's tick counts while it is younger than twice the timer's cadence plus five minutes, at least
-# 15 minutes (the live plan's window) and at most 6900 s (the journal read covers two hours). The
-# cadence is the timer's OnUnitInactiveSec or OnUnitActiveSec; with neither readable (an OnCalendar
-# timer, no timer) the window is PLAN_FALLBACK_WINDOW_S, 65 minutes: long enough for a 30-minute
-# timer, at the cost of an all-clear that comes up to an hour late on a faster one.
+# A tick counts while it is younger than twice its timer's cadence plus five minutes, at least
+# 15 minutes (the live plan's window when its cadence can't be read) and at most 6900 s (the journal
+# read covers two hours). The cadence is the timer's OnUnitInactiveSec or OnUnitActiveSec; with
+# neither readable (an OnCalendar timer, no timer) another plan's window is PLAN_FALLBACK_WINDOW_S,
+# 65 minutes: long enough for a 30-minute timer, at the cost of an all-clear that comes up to an hour
+# late on a faster one.
 PLAN_MIN_WINDOW_S = 900
 PLAN_MAX_WINDOW_S = 6900
 PLAN_FALLBACK_WINDOW_S = 3900
@@ -648,7 +649,14 @@ def valid(document, now, kind):
             raise SourceFailed(document["error"])
         raise ValueError("source unavailable")
     if kind == "controller":
-        validate_tick(document["tick"], now)
+        # Absent from a source older than #1698: the fixed 15 minutes.
+        window = PLAN_MIN_WINDOW_S
+        if "tick_window_s" in document:
+            window = document["tick_window_s"]
+            if type(window) is not int or not PLAN_MIN_WINDOW_S <= window <= PLAN_MAX_WINDOW_S:
+                raise ValueError("invalid tick window")
+            window += MAX_AGE  # the document ages too
+        validate_tick(document["tick"], now, window)
         if "plans" in document:
             validate_plans(document["plans"], now)
         if "plans_error" in document and document["plans_error"] != PLANS_ERROR:
@@ -1726,13 +1734,14 @@ def controller(unit, maintenance=(), fresh_s=900):
     #1690): every plan ticks in a unit of its own, so a draining or native plan's failed ticks
     never count towards the live plan's failed_in_a_row.
 
-    `fresh_s` is how old a tick may be and still count (a plan on a slow timer, #1690). A finished
-    tick is a good run however long it took: a slow one is tick_trend's, and plans queue behind each
-    other for the tick lock for up to 30 minutes.
+    `fresh_s` is how old a tick may be and still count (tick_window: a plan on a slow timer, #1690).
+    A finished tick is a good run however long it took: a slow one is tick_trend's, and plans queue
+    behind each other for the tick lock for up to 30 minutes.
 
     `maintenance` are units that pause the controller to do its upkeep, such as the daily
-    held-page archive (#835): their failures count as the controller's, and while one runs, or
-    for 15 minutes after it ends, a tick that is overdue because of the pause isn't unknown."""
+    held-page archive (#835): their failures count as the controller's, and while one runs (for up
+    to MAINTENANCE_PAUSE_MAX_S), or for 15 minutes after it ends, a tick that is overdue because of
+    the pause isn't unknown."""
     units = (unit, *maintenance)
     if not all(re.fullmatch(r"[a-zA-Z0-9@_.-]+\.service", u) for u in units) or len(set(units)) != len(units):
         raise ValueError("invalid unit")
@@ -1955,6 +1964,10 @@ FAILURE_EVIDENCE_S = NO_SUCCESS_S + 900
 # on reboot, so a forgotten marker cannot pause them for good; it counts for MAINTENANCE_MARKER_S.
 MAINTENANCE_MARKER = Path("/run/usnm-controller-maintenance")
 MAINTENANCE_MARKER_S = 4 * 3600
+# How long one unfinished pause by a maintenance or archive unit counts (#1698): a unit that hangs must
+# not silence the checks for as long as it runs. The archive units' own limit (TimeoutStartSec) is the
+# same four hours; a unit started by hand has none.
+MAINTENANCE_PAUSE_MAX_S = 4 * 3600
 CONTROLLER_TIMER_GLOB = "usnm-boinc-priority-controller@*.timer"
 PAUSED_TIMERS = "controller_timers_stopped"
 PAUSED_MARKER = "maintenance_marker"
@@ -1968,12 +1981,15 @@ def _unit_status(unit):
     ]).decode().splitlines() if "=" in line)
 
 
-def _pausing_or_just_did(unit):
-    """Whether the unit's latest run pauses the controller now or stopped doing so under 15 minutes
-    ago, by the pauses it recorded or, without a valid record, by the whole run (_unit_runs)."""
+def _pausing(unit):
+    """Whether the unit's latest run pauses the controller, by the pauses it recorded or, without a
+    valid record, by the whole run (_unit_runs): "paused" when it does now or did under 15 minutes
+    ago, "overlong" when it has for more than MAINTENANCE_PAUSE_MAX_S without an end, else None."""
     runs, _ = _unit_runs(unit)
     now = int(time.time())
-    return any(end is None or 0 <= now - end <= 900 for _, end, *_ in runs)
+    if any(end is None and now - start > MAINTENANCE_PAUSE_MAX_S for start, end, *_ in runs):
+        return "overlong"
+    return "paused" if any(end is None or 0 <= now - end <= 900 for _, end, *_ in runs) else None
 
 
 def _controller_timers_stopped(unit):
@@ -2043,19 +2059,27 @@ def validate_archive_timers(record, now):
 def paused_by(maintenance, unit=None):
     """What pauses the controller on purpose, else None: the first maintenance unit that is running,
     or ended under 15 minutes ago (for a run that recorded its pauses, one of those: _unit_runs); a
-    per-plan held-archive unit (usnm-boinc-held-archive@<plan>) in the same state; a maintenance marker file (MAINTENANCE_MARKER); or every controller tick timer
-    stopped (a deploy)."""
+    per-plan held-archive unit (usnm-boinc-held-archive@<plan>) in the same state; a maintenance
+    marker file (MAINTENANCE_MARKER); or every controller tick timer stopped (a deploy).
+
+    A unit that has paused the controller for over MAINTENANCE_PAUSE_MAX_S no longer counts, and
+    while one is in that state stopped timers don't either: such a unit is what stopped them."""
+    overlong = False
     for name in maintenance:
-        if _pausing_or_just_did(name):
+        pausing = _pausing(name)
+        if pausing == "paused":
             return name
+        overlong |= pausing == "overlong"
     try:
         listed = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--no-pager",
                       *ARCHIVE_UNIT_GLOBS]).decode().splitlines()
         for line in listed:
             fields = line.split()
-            if (fields and ARCHIVE_UNIT.fullmatch(fields[0]) and fields[0] not in maintenance
-                    and _pausing_or_just_did(fields[0])):
-                return fields[0]
+            if fields and ARCHIVE_UNIT.fullmatch(fields[0]) and fields[0] not in maintenance:
+                pausing = _pausing(fields[0])
+                if pausing == "paused":
+                    return fields[0]
+                overlong |= pausing == "overlong"
     except Exception:
         pass
     try:
@@ -2064,7 +2088,7 @@ def paused_by(maintenance, unit=None):
     except OSError:
         pass
     try:
-        if _controller_timers_stopped(unit):
+        if not overlong and _controller_timers_stopped(unit):
             return PAUSED_TIMERS
     except Exception:
         pass
@@ -2231,12 +2255,18 @@ def plan_recovery(unit, window):
     return int(max(60, min(recovery, window - 60)))
 
 
-def plan_window(unit):
-    """How old a plan's tick may be and still count (see PLAN_FALLBACK_WINDOW_S)."""
+def tick_window(unit, fallback):
+    """How old a tick of `unit` may be and still count: twice its timer's cadence plus five minutes,
+    from PLAN_MIN_WINDOW_S to PLAN_MAX_WINDOW_S, or `fallback` when the cadence can't be read."""
     cadence = timer_cadence(unit)
     if cadence is None:
-        return PLAN_FALLBACK_WINDOW_S
+        return fallback
     return int(min(PLAN_MAX_WINDOW_S, max(PLAN_MIN_WINDOW_S, 2 * cadence + 300)))
+
+
+def plan_window(unit):
+    """How old a plan's tick may be and still count (see PLAN_FALLBACK_WINDOW_S)."""
+    return tick_window(unit, PLAN_FALLBACK_WINDOW_S)
 
 
 def plan_journal(unit, now):
@@ -3280,7 +3310,11 @@ def main(argv=None):
                     result["archive_timers"] = archive_timers()
                 except Exception:
                     pass
-            result["tick"] = controller(args.unit, tuple(args.maintenance_unit))
+            # The live plan's ticks may be set further apart than its 15-minute window (#1698), so the
+            # limit follows its timer. The evaluator judges the tick by the same limit.
+            window = tick_window(args.unit, PLAN_MIN_WINDOW_S)
+            result["tick"] = controller(args.unit, tuple(args.maintenance_unit), fresh_s=window)
+            result["tick_window_s"] = window
             if args.discover_plans:
                 # Their own try: no plan's trouble may replace the live plan's observation.
                 try:
