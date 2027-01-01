@@ -137,8 +137,8 @@ boinc/scripts/onprem-step.sh --env prod --target bridge --step trial-submit \
   --var TRIAL_MAX=3 --var TRIAL_TARGET_HOST=HOST --wait-mins 30
 ```
 
-Compare the control with production's text, and look at the seconds and the peak memory of each
-reading. A large float model may need more memory than the 1536 MiB the unit declares.
+Compare the control with production's text, and look at the seconds, the processor time and the peak
+memory of each reading. A large float model may need more memory than the 1536 MiB the unit declares.
 
 Then send at most 24 units without a target, and check that at least 2 computers returned some.
 After that, send chunks of about 500. Before each chunk, check that production's queue and completed
@@ -226,7 +226,11 @@ What the numbers of a reading mean:
   seconds. Computers differ, so compare models only within a page.
 - `peak_rss_kib` is the highest memory use seen. The worker looks about 10 times a second, so the
   true peak can be higher.
-- Either is `null` when it isn't known. It is never 0.
+- `cpu_seconds` is the processor time, user and system together, that the engine's own process used,
+  to a hundredth of a second. A pause adds nothing to it, and other work on the computer adds little.
+  Computers still differ in speed.
+- Each is `null` when it isn't known. It is never 0. `cpu_seconds` is known only on Linux, which
+  every job container runs.
 
 A unit that is stopped and started again begins at the control. With five readings at about 70
 seconds each, that is up to 6 minutes of work lost.

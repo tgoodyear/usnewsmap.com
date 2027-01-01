@@ -185,6 +185,7 @@ impl Site {
                     },
                 },
                 seconds: Some(70.0),
+                cpu_seconds: (name != "second").then_some(65.5),
                 peak_rss_kib: None,
             })
             .collect();
@@ -733,6 +734,12 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
     // The page list said nothing of the second page's production text.
     assert!(rows[1]["control_is_production_text"].is_null());
     assert_eq!(rows[0]["readings"][1]["seconds"], 70.0);
+    assert_eq!(rows[0]["readings"][1]["cpu_seconds"], 65.5);
+    // Not known is there as null, and not left out.
+    assert_eq!(
+        rows[0]["readings"][2].get("cpu_seconds"),
+        Some(&serde_json::Value::Null)
+    );
     assert!(rows[0]["readings"][1]["peak_rss_kib"].is_null());
     assert!(rows[2]["reason"]
         .as_str()

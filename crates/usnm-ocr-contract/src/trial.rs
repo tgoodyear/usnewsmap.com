@@ -282,6 +282,9 @@ pub struct Reading {
     /// How long the engine ran. Each time the computer pauses the task adds at most a few seconds.
     /// `None` when it is not known.
     pub seconds: Option<f64>,
+    /// The processor time, user and system, of the engine's own process, from the kernel's figures
+    /// when it ended. `None` when it is not known.
+    pub cpu_seconds: Option<f64>,
     /// The highest `VmHWM` of the engine seen while it ran. It is looked at about 10 times a
     /// second, so the true peak can be higher. `None` when it was never seen.
     pub peak_rss_kib: Option<u64>,
@@ -327,7 +330,10 @@ impl Result {
         let (mut text_end, mut layout_end) = (0, 0);
         for (i, r) in self.readings.iter().enumerate() {
             ensure!(
-                r.seconds.is_none_or(|s| s.is_finite() && s > 0.0)
+                [r.seconds, r.cpu_seconds]
+                    .into_iter()
+                    .flatten()
+                    .all(|s| s.is_finite() && s > 0.0)
                     && r.peak_rss_kib.is_none_or(|k| k > 0),
                 "{}: an unknown time or peak must be null",
                 r.name
@@ -556,6 +562,7 @@ mod tests {
                     }
                 },
                 seconds: Some(1.5),
+                cpu_seconds: Some(1.25),
                 peak_rss_kib: None,
             })
             .collect();
@@ -580,7 +587,7 @@ mod tests {
         let mut other = j.clone();
         other.models[1].sha256 = "0".repeat(64);
         assert!(r.check(&other, &texts, &layouts).is_err());
-        let bad: [fn(&mut Result, &mut Vec<u8>); 10] = [
+        let bad: [fn(&mut Result, &mut Vec<u8>); 12] = [
             |r, _| r.readings.swap(1, 2),
             |r, _| r.readings[2].model_sha256 = "0".repeat(64),
             |r, _| {
@@ -588,6 +595,8 @@ mod tests {
             },
             |r, _| r.readings[0].outcome = r.readings[1].outcome.clone(),
             |r, _| r.readings[0].seconds = Some(0.0),
+            |r, _| r.readings[0].cpu_seconds = Some(0.0),
+            |r, _| r.readings[0].cpu_seconds = Some(f64::NAN),
             |r, _| r.readings[0].peak_rss_kib = Some(0),
             |r, _| r.engine_version = "5.4.0".into(),
             |r, _| r.engine_base = format!("sha256:{}", "0".repeat(64)),

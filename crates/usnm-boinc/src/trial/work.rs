@@ -8,7 +8,8 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::process::Command;
+use tokio::io::AsyncReadExt as _;
+use tokio::process::{Child, Command};
 use usnm_ocr_contract::{
     boinc::{self, sha256, MAX_ALTO, MAX_SCAN, MAX_TEXT},
     trial::{
@@ -25,6 +26,8 @@ const FRACTION_FILE: &str = "fraction_done";
 const TESSDATA: &str = "tessdata";
 /// How often a running engine's memory is looked at.
 const SAMPLE: Duration = Duration::from_millis(100);
+/// How long an engine that was killed for its time may take to end.
+const KILLED: Duration = Duration::from_secs(5);
 
 /// What a unit is read with. Tests put their own in place of the image's.
 struct Bench {
@@ -40,6 +43,7 @@ struct Bench {
 #[derive(Debug, Default)]
 struct Measured {
     seconds: Option<f64>,
+    cpu_seconds: Option<f64>,
     peak_rss_kib: Option<u64>,
 }
 
@@ -122,6 +126,7 @@ async fn read_unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> 
             model_sha256: model_sha256.to_owned(),
             outcome,
             seconds: measured.seconds,
+            cpu_seconds: measured.cpu_seconds,
             peak_rss_kib: measured.peak_rss_kib,
         });
         // Short of 1 until the results are written.
@@ -253,7 +258,7 @@ async fn read_page(
         worker::read_timeout(job.engine.timeout_secs),
         worker::read_wall_limit(),
     );
-    let child = cmd.spawn().context("starting tesseract")?;
+    let mut child = cmd.spawn().context("starting tesseract")?;
     let pid = child.id();
     #[cfg(target_os = "linux")]
     if let Some(pid) = pid {
@@ -261,8 +266,15 @@ async fn read_page(
         // the engine and not this worker.
         let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "1000");
     }
+    let mut stderr = child.stderr.take().context("tesseract has no stderr")?;
+    let mut said = vec![];
     let ended = {
-        let read = clock.within(child.wait_with_output());
+        let read = clock.within(async {
+            tokio::try_join!(
+                wait(&mut child, &mut measured.cpu_seconds),
+                stderr.read_to_end(&mut said)
+            )
+        });
         tokio::pin!(read);
         let mut sample = tokio::time::interval(SAMPLE);
         sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -276,14 +288,25 @@ async fn read_page(
         }
     };
     measured.seconds = Some(clock.running().as_secs_f64()).filter(|s| *s > 0.0);
-    let ended = ended
-        .map_err(|over| ReadFailed::error("timeout", "engine_timeout", over.to_string()))?
-        .context("waiting for tesseract")?;
-    if !ended.status.success() {
-        let stderr = String::from_utf8_lossy(&ended.stderr);
+    let (status, _) = match ended {
+        Ok(ended) => ended.context("waiting for tesseract")?,
+        Err(over) => {
+            // Its figures can be read once it has ended.
+            let _ = child.start_kill();
+            let killed = wait(&mut child, &mut measured.cpu_seconds);
+            let _ = tokio::time::timeout(KILLED, killed).await;
+            return Err(ReadFailed::error(
+                "timeout",
+                "engine_timeout",
+                over.to_string(),
+            ));
+        }
+    };
+    if !status.success() {
+        let said = String::from_utf8_lossy(&said);
         return Err(anyhow::Error::new(Exited {
-            status: ended.status,
-            stderr: engine::tail(&stderr, engine::FAILURE_TAIL_CHARS),
+            status,
+            stderr: engine::tail(&said, engine::FAILURE_TAIL_CHARS),
         }));
     }
     let output = |file: &str, max| {
@@ -297,6 +320,52 @@ async fn read_page(
     usnm_alto::check(&layout, &usnm_alto::Limits::default())
         .map_err(|e| BadOutput(format!("the ALTO is not valid: {e:#}")))?;
     Ok((text, layout))
+}
+
+/// Waits until the engine has ended, and notes the processor time it used.
+async fn wait(
+    child: &mut Child,
+    cpu_seconds: &mut Option<f64>,
+) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(target_os = "linux")]
+    {
+        *cpu_seconds = cpu_at_end(child).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpu_seconds;
+    child.wait().await
+}
+
+/// Waits until the engine has ended, and returns the processor time it used, none when that can't
+/// be known.
+///
+/// Waiting for a process the usual way also discards its figures, and getting them in the same call
+/// (`wait4`) is unsafe. So this leaves the ended process to be waited for, and reads what the
+/// kernel still keeps of it. Those are the same figures, in hundredths of a second, and of no other
+/// process.
+#[cfg(target_os = "linux")]
+async fn cpu_at_end(child: &Child) -> Option<f64> {
+    use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+    use tokio::signal::unix::{signal, SignalKind};
+    let pid = Pid::from_raw(i32::try_from(child.id()?).ok()?)?;
+    // From before the first look, so that an end between two looks is not missed.
+    let mut ended = signal(SignalKind::child()).ok()?;
+    let look = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    while waitid(WaitId::Pid(pid), look).ok()?.is_none() {
+        ended.recv().await?;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero())).ok()?;
+    Some(cpu_ticks(&stat)? as f64 / rustix::param::clock_ticks_per_second() as f64)
+}
+
+/// The user and system time in a `/proc/<pid>/stat`, none when it is too short to show.
+#[cfg(target_os = "linux")]
+fn cpu_ticks(stat: &str) -> Option<u64> {
+    // The program's name is in brackets and can hold spaces and brackets.
+    let (_, fields) = stat.rsplit_once(')')?;
+    let mut times = fields.split_whitespace().skip(11).map(str::parse::<u64>);
+    let (user, system) = (times.next()?.ok()?, times.next()?.ok()?);
+    Some(user + system).filter(|ticks| *ticks > 0)
 }
 
 /// The most memory the engine has used so far. For a moment after its start, a new process still
@@ -676,7 +745,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reading_over_its_limit_is_recorded_as_a_timeout() {
-        let mut slot = Slot::new(":", "exec sleep 60", ":");
+        let mut slot = Slot::new(":", "while :; do :; done", ":");
         slot.job.engine.timeout_secs = 1;
         slot.run().await.unwrap();
         let reading = &slot.result().readings[1];
@@ -695,6 +764,59 @@ mod tests {
                 < crate::assess::work::vm_hwm_kib(std::process::id()).unwrap(),
             "{reading:?}"
         );
+        // What it used until it was stopped, which on a busy computer can be less than the limit.
+        #[cfg(target_os = "linux")]
+        assert!(reading.cpu_seconds.is_some_and(|s| s > 0.0), "{reading:?}");
+    }
+
+    /// Each reading has the processor time of its own engine: not the time that passed, not what
+    /// the reading before it used, and not what this process did meanwhile.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn each_reading_has_its_own_engines_processor_time() {
+        // Runs in the shell itself until the kernel has counted this many ticks for it.
+        let burn = |ticks: u32| {
+            format!(
+                "used() {{ [ $((${{14}} + ${{15}})) -ge {ticks} ]; }}; \
+                 until read -r s < /proc/$$/stat && used $s; do \
+                 i=0; while [ $i -lt 500 ]; do i=$((i+1)); done; done"
+            )
+        };
+        let mut slot = Slot::new(&burn(60), "sleep 1", &burn(25));
+        slot.job.engine.timeout_secs = 300;
+        slot.run().await.unwrap();
+        let readings = slot.result().readings;
+        let tick = 1.0 / rustix::param::clock_ticks_per_second() as f64;
+        for (reading, ticks) in [(&readings[0], 60.0), (&readings[2], 25.0)] {
+            let cpu = reading.cpu_seconds.unwrap();
+            assert!(
+                cpu >= ticks * tick && cpu < (ticks + 15.0) * tick,
+                "{ticks}: {reading:?}"
+            );
+        }
+        // A wait is not processor time, and too little of that to show is not written as 0.
+        let waited = &readings[1];
+        assert!(waited.seconds.unwrap() >= 1.0, "{waited:?}");
+        assert!(
+            waited
+                .cpu_seconds
+                .is_none_or(|s| s > 0.0 && s < 15.0 * tick),
+            "{waited:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn processor_time_that_is_not_known_is_none() {
+        let stat = |name: &str, user: &str, system: &str| {
+            format!("12 ({name}) Z 1 2 3 4 5 6 7 8 9 10 {user} {system} 99 98 20 0")
+        };
+        assert_eq!(cpu_ticks(&stat("tesseract", "70", "5")), Some(75));
+        assert_eq!(cpu_ticks(&stat("a) S 1 (b", "70", "5")), Some(75));
+        assert_eq!(cpu_ticks(&stat("tesseract", "0", "0")), None);
+        assert_eq!(cpu_ticks(&stat("tesseract", "-", "5")), None);
+        assert_eq!(cpu_ticks("12 (tesseract) Z 1 2 3"), None);
+        assert_eq!(cpu_ticks(""), None);
     }
 
     #[cfg(target_os = "linux")]
