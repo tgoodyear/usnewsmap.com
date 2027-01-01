@@ -49,7 +49,10 @@
 #     server_status.php?xml=1), or while the BOINC server container's
 #     project tree has less than --min-free-gb free. Native Qwen instead preflights strict
 #     fresh-pair capacity plus the whole READY reservation before transfer (exit 75 defers),
-#     above --min-free-gb or 50 GiB, whichever is more.
+#     above --min-free-gb or 50 GiB, whichever is more, on the share and on the container host's
+#     thin pool. Only this host can read the pool, so each native qwen_submit.py call gets its free
+#     bytes as --pool-free-bytes. Install that qwen_submit.py on the server before this script: an
+#     older one refuses the argument, and the chunk stays READY.
 #  2. Copies the chunk into the BOINC server container's <share>/quality/<campaign>/incoming/<chunk>/ (tar over ssh).
 #  3. Runs quality_receive.py there: every file against SHA256SUMS, every page's scan present
 #     (so quality-stage never falls back to tile.loc.gov), then files the scans and texts.
@@ -171,10 +174,11 @@ if [ -n "$QWEN_PLAN" ]; then
   exec 9>"$OUTBOX/.qwen-ship-$CAMPAIGN.lock"
   flock -n 9 || exit 75
 fi
-# The same queue limits and floor go to every admission. The server's floor is never under its
-# own default of 50 GiB, and it counts the chunk's reservation on top, which free_space_for doesn't.
-LIMITS=(--max-ready "$QWEN_MAX_READY" --max-unresolved "$MAX_UNRESOLVED"
-  --min-free-gb "$((10#$MIN_FREE > 50 ? 10#$MIN_FREE : 50))")
+# The native floor, in GiB, for the share and the thin pool: never under the server's own default
+# of 50. A reservation is counted on top of it, which free_space_for's plain --min-free-gb isn't.
+NATIVE_FLOOR=$((10#$MIN_FREE > 50 ? 10#$MIN_FREE : 50))
+# The same queue limits and floor go to every admission.
+LIMITS=(--max-ready "$QWEN_MAX_READY" --max-unresolved "$MAX_UNRESOLVED" --min-free-gb "$NATIVE_FLOOR")
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 "root@$SERVER")
 in_ct() {
   local quoted
@@ -291,16 +295,20 @@ free_space_for() {
   fi
 }
 # Whether the container host's thin pool keeps the floor after 64 MiB for each of $1 pages of $2.
+# Sets POOL_FREE, which the next qwen_submit.py call takes as --pool-free-bytes: its admission also
+# counts the held pages and the files of every unit a publication would send, which this can't see.
 # Only the host can read the pool, and the step lock is taken inside the container, so this is
 # never read under the lock here (qwen_shipment.py's locked_transaction does that for subsets).
+POOL_FREE=""
 pool_room_for() {
-  local pool need
-  pool=$("${SSH[@]}" lvs --reportformat json --units b --nosuffix -o lv_size,data_percent pve/data |
+  local need
+  POOL_FREE=$("${SSH[@]}" lvs --reportformat json --units b --nosuffix -o lv_size,data_percent pve/data |
     python3 -c 'import json,sys; p=json.load(sys.stdin)["report"][0]["lv"][0]; print(int(float(p["lv_size"])*(1-float(p["data_percent"])/100)))') ||
     die "couldn't read the thin pool's free space"
-  need=$((MIN_FREE * 1024**3 + $1 * 64 * 1024**2))
-  if [ "$pool" -lt "$need" ]; then
-    log "thin pool has $pool bytes free, needs $need including per-page reservation; $2 waits"
+  [[ $POOL_FREE =~ ^[0-9]+$ ]] || die "couldn't read the thin pool's free space"
+  need=$((NATIVE_FLOOR * 1024**3 + $1 * 64 * 1024**2))
+  if [ "$POOL_FREE" -lt "$need" ]; then
+    log "thin pool has $POOL_FREE bytes free, needs $need including per-page reservation; $2 waits"
     return 1
   fi
 }
@@ -376,7 +384,7 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
     pool_room_for "$pages" "$chunk" || exit 0
     if in_ct podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
       --preflight --campaign "$target" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS" \
-      --max-pages "$pages" "${LIMITS[@]}" --prompt-version "$version" \
+      --max-pages "$pages" "${LIMITS[@]}" --pool-free-bytes "$POOL_FREE" --prompt-version "$version" \
       ${bundle:+--bundle-size "$bundle"} ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half} ${eng[@]+"${eng[@]}"}; then
       :
     else
@@ -421,10 +429,13 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
     # before cleanup; failures leave the original READY chunk and receipts intact.
     # Admission, staging and the shared models' checksums need no step lock, so they run first
     # (phase prepare); the lock covers only admission again and create_work (phase publish).
+    # Each phase gets a pool read of its own, as the transfer and the staging before it use space.
+    pool_room_for "$pages" "$chunk" ||
+      { log "$chunk: native staging deferred; READY retained; no acknowledgement"; exit 75; }
     log "$chunk: native staging, outside the step lock"
     if prepare_on_server \
       --campaign "$target" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS" \
-      --sample "$sample" --max-pages "$n" "${LIMITS[@]}" --prompt-version "$version" \
+      --sample "$sample" --max-pages "$n" "${LIMITS[@]}" --pool-free-bytes "$POOL_FREE" --prompt-version "$version" \
       ${bundle:+--bundle-size "$bundle"} ${bundle:+${PAGE_RECORDS:+--page-records "$PAGE_RECORDS"}} \
       ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half} ${eng[@]+"${eng[@]}"}; then
       :
@@ -440,7 +451,7 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
       'echo "quality-ship: native project mutex acquired" >&2; exec "$@"' sh \
       podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
       --campaign "$target" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS" \
-      --sample "$sample" --max-pages "$n" "${LIMITS[@]}" --prompt-version "$version" \
+      --sample "$sample" --max-pages "$n" "${LIMITS[@]}" --pool-free-bytes "$POOL_FREE" --prompt-version "$version" \
       ${bundle:+--bundle-size "$bundle"} ${bundle:+${PAGE_RECORDS:+--page-records "$PAGE_RECORDS"}} \
       ${SUBMIT_BINARY:+--submit-binary "$SUBMIT_BINARY"} ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half} \
       ${eng[@]+"${eng[@]}"} --phase publish; then
@@ -492,7 +503,9 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "
     --bundle-size "$QWEN_BUNDLE" ${PAGE_RECORDS:+--page-records "$PAGE_RECORDS"}
     ${SUBMIT_BINARY:+--submit-binary "$SUBMIT_BINARY"} ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half}
     ${ENGLISH[@]+"${ENGLISH[@]}"} --held-only)
-  if prepare_on_server "${held_args[@]}"; then
+  # One page is only the least a publication can need: admission counts what is really pending.
+  pool_room_for 1 "held pages" || { log "held pages: staging deferred"; exit 75; }
+  if prepare_on_server "${held_args[@]}" --pool-free-bytes "$POOL_FREE"; then
     :
   else
     rc=$?
@@ -502,7 +515,7 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "
   ready_to_publish 1 "held pages" || { log "held pages: publication deferred"; exit 75; }
   if in_ct flock -w "$LOCK_WAIT" -E 75 /run/usnm-boinc-step.lock \
     podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
-    "${held_args[@]}" --phase publish; then
+    "${held_args[@]}" --pool-free-bytes "$POOL_FREE" --phase publish; then
     :
   else
     rc=$?

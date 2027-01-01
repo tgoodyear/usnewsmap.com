@@ -720,20 +720,49 @@ sed -i.bak 1d {minutes}
         self.assertFalse(any("tar" in call or "/project/ops/qwen-feed/qwen_submit.py" in call
                              for call in calls))
 
+    def test_thin_pool_keeps_the_native_floor_whatever_min_free_gb_says(self):
+        # The share's floor is the greater of 50 GiB and --min-free-gb, so the pool's is too.
+        page = 64 * 1024**2
+        for extra, free, ships in (([], 45 * 1024**3, False), (["--min-free-gb", "40"], 45 * 1024**3, False),
+                                   (["--min-free-gb", "40"], 50 * 1024**3 + page - 1, False),
+                                   (["--min-free-gb", "040"], 50 * 1024**3 + page, True),
+                                   (["--min-free-gb", "60"], 60 * 1024**3 + page - 1, False)):
+            with self.subTest(extra=extra, free=free):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.env["SHIP_TEST_POOL_FREE_BYTES"] = str(free)
+                result = self.run_ship(extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("including per-page reservation" in result.stderr, not ships)
+                self.assertEqual(len(self.native_calls()), 3 if ships else 0)
+
+    def test_every_admission_gets_the_pool_read_just_before_it(self):
+        sizes = [str(n * 1024**3) for n in (300, 250, 200)]
+        self.env["SHIP_TEST_POOL_FREE_BYTES"] = ",".join(sizes)
+        result = self.run_ship([])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.native_calls()
+        self.assertEqual(["--preflight" in c for c in calls], [True, False, False])
+        self.assertEqual([c[c.index("--pool-free-bytes") + 1] for c in calls], sizes)
+
     def test_a_pool_that_shrinks_after_the_transfer_publishes_nothing(self):
         short = str(50 * 1024**3 + 1024**2)
-        for second, code, message in ((short, 75, "native publication deferred; READY retained"),
-                                      ("unreadable", 1, "couldn't read the thin pool's free space")):
-            with self.subTest(second=second):
+        enough = str(100 * 1024**3)
+        unread = "couldn't read the thin pool's free space"
+        for later, last, code, message in (
+                (short, "--preflight", 75, "native staging deferred; READY retained"),
+                ("unreadable", "--preflight", 1, unread),
+                (f"{enough},{short}", "prepare", 75, "native publication deferred; READY retained"),
+                (f"{enough},unreadable", "prepare", 1, unread)):
+            with self.subTest(later=later):
                 (self.root / "calls.jsonl").unlink(missing_ok=True)
-                self.env["SHIP_TEST_POOL_FREE_BYTES"] = f"{100 * 1024**3},{second}"
+                self.env["SHIP_TEST_POOL_FREE_BYTES"] = f"{enough},{later}"
                 result = self.run_ship(["--min-free-gb", "50"])
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
                 calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
                 self.assertTrue(any("tar" in c for c in calls))
-                self.assertIn("prepare", self.native_calls()[-1])
+                self.assertIn(last, self.native_calls()[-1])
                 self.assertFalse(any("publish" in c or "--max-units" in c or "--after-submit" in c
                                      or "/run/usnm-boinc-step.lock" in c for c in calls))
         # The next run stops at the first read, and its held-page pass doesn't publish the staged units.
@@ -746,16 +775,27 @@ sed -i.bak 1d {minutes}
 
     def test_held_pages_wait_for_the_thin_pool(self):
         (self.root / "outbox/test").mkdir(parents=True)
-        self.env.update(SHIP_TEST_POOL_FREE_BYTES=str(40 * 1024**3), SHIP_TEST_HELD_EXIT="0")
-        result = subprocess.run(
-            ["bash", str(HERE / "quality-ship.sh"), "--campaign", "test",
-             "--engine-image", "sha256:" + "a" * 64, "--outbox", str(self.root / "outbox"),
-             "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models",
-             *self.GUARDED, "--qwen-bundle-size", "32"],
-            env=self.env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 75, result.stderr)
-        self.assertIn("held pages: publication deferred", result.stderr)
-        self.assertEqual([c[c.index("--phase") + 1] for c in self.native_calls()], ["prepare"])
+        short, enough, less = (str(n * 1024**3) for n in (45, 100, 90))
+        for sizes, code, message, phases in (
+                (short, 75, "held pages: staging deferred", []),
+                (f"{enough},{short}", 75, "held pages: publication deferred", ["prepare"]),
+                (f"{enough},{less}", 0, "", ["prepare", "publish"])):
+            with self.subTest(sizes=sizes):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.env.update(SHIP_TEST_POOL_FREE_BYTES=sizes, SHIP_TEST_HELD_EXIT="0")
+                result = subprocess.run(
+                    ["bash", str(HERE / "quality-ship.sh"), "--campaign", "test",
+                     "--engine-image", "sha256:" + "a" * 64, "--outbox", str(self.root / "outbox"),
+                     "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models",
+                     *self.GUARDED, "--qwen-bundle-size", "32"],
+                    env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(message, result.stderr)
+                calls = self.native_calls()
+                self.assertEqual([c[c.index("--phase") + 1] for c in calls], phases)
+                # Admission needs the pool's size: one page's room says nothing of the pending bundles.
+                self.assertEqual([c[c.index("--pool-free-bytes") + 1] for c in calls],
+                                 sizes.split(",")[:len(phases)])
 
     def test_native_shipping_does_not_wait_for_unrelated_global_replicas(self):
         self.env["SHIP_TEST_READY"] = "5000"

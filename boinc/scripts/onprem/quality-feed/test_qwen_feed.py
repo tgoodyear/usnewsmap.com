@@ -2188,6 +2188,41 @@ class SourceTest(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
             self.assertIn(error, stderr.getvalue())
 
+    def test_a_held_only_publication_waits_when_the_pool_cannot_take_its_bundles(self):
+        # 1 page's reserve is 64 MiB, but the publication submits every pending bundle.
+        for spare, published in ((1024**2, True), (-1, False)):
+            with self.subTest(spare=spare), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                bundles = ["bundle-00001-a", "bundle-00002-b", "bundle-00003-c"]
+                for doc in bundles:
+                    unit = root / "qwen/qwen-test/units" / doc
+                    unit.mkdir(parents=True)
+                    with open(unit / "page.jpg", "wb") as f:
+                        f.truncate(100 * 1024**2)  # sparse
+                pool = 50 * 1024**3 + 300 * 1024**2 + spare
+                out = io.StringIO()
+                with mock.patch.object(submit, "print", lambda *a, **kw: out.write(f"{a[0]}\n"), create=True), \
+                        self.assertRaises(SystemExit) if not published else contextlib.nullcontext() as caught:
+                    self.legacy_stage(root, "--bundle-size", "8", "--held-only", "--phase", "publish",
+                                      "--pool-free-bytes", str(pool), units=bundles)
+                if published:
+                    self.assertEqual([c[1:3] for c in self._calls], [["qwen", "submit"]])
+                else:
+                    self.assertEqual(caught.exception.code, 75)
+                    decision = json.loads(out.getvalue())
+                    self.assertEqual((decision["status"], decision["reason"], decision["pending_staged_units"]),
+                                     ("deferred", "reserved_input_free_space", 3))
+
+    def test_pool_free_bytes_is_checked(self):
+        for extra in (["--pool-free-bytes", "-1"], ["--pool-free-bytes", "1.5"], ["--pool-free-bytes", ""],
+                      ["--pool-free-bytes", "1", "--transaction", "a" * 64],
+                      ["--pool-free-bytes", "1", "--inventory"]):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as folder, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as caught:
+                self.legacy_stage(Path(folder), *extra)
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("--pool-free-bytes: ", stderr.getvalue())
+
     def test_page_records_reach_the_bundling_stage_only(self):
         # #1435: staging packs a page-v1 verdict's disagreed pages again only when told where the records are.
         with tempfile.TemporaryDirectory() as folder:

@@ -690,6 +690,10 @@ def staged_units(a, root):
 
 def admission(a, state, root):
     pending, verified, raw = staged_units(a, root)
+    # The host's thin pool backs the share but can't be read in here, so the shipper passes what it
+    # read. Without it, only the filesystems count.
+    pool_free = getattr(a, "pool_free_bytes", None)
+    free = state["free_bytes"] if pool_free is None else min(state["free_bytes"], pool_free)
     reserve = a.max_pages * a.reserve_mib * 1024**2
     if a.phase == "publish":
         # The submission copies each unit's files, and a bundle's strip can be far larger than one
@@ -703,7 +707,7 @@ def admission(a, state, root):
         reason = "fresh_original_watermark"
     elif state["unresolved_native"] + a.max_pages > a.max_unresolved:
         reason = "unresolved_native_ceiling"
-    elif state["free_bytes"] - reserve < a.min_free_gb * 1024**3:
+    elif free - reserve < a.min_free_gb * 1024**3:
         reason = "reserved_input_free_space"
     decision = {
         "status": "deferred" if reason else "admitted",
@@ -711,7 +715,7 @@ def admission(a, state, root):
         "campaign": a.campaign, "reason": reason, "reserve_pages": a.max_pages,
         "fresh_pairs": state["fresh_pairs"], "max_ready_replicas": a.max_ready,
         "unresolved_native": state["unresolved_native"], "max_unresolved": a.max_unresolved,
-        "free_bytes": state["free_bytes"], "reserve_mib_per_page": a.reserve_mib,
+        "free_bytes": state["free_bytes"], "pool_free_bytes": pool_free, "reserve_mib_per_page": a.reserve_mib,
         "reserve_bytes": reserve,
         "min_free_gb": a.min_free_gb, "pending_staged_units": len(pending),
         "audit_total": len(verified), "prompt_version": a.prompt_version,
@@ -1490,7 +1494,15 @@ def main():
     ap.add_argument("--reserve-mib", type=int, default=64,
                     help="Conservative incremental bytes per new page on every backing filesystem")
     ap.add_argument("--min-free-gb", type=int, default=50)
+    ap.add_argument("--pool-free-bytes", type=int,
+                    help="Free bytes of the host's thin pool, which only the host can read: admission "
+                         "uses the lower of this and the filesystems' free space. Without it, the "
+                         "filesystems' alone. Never with --transaction, whose caller checks the pool "
+                         "under the lock")
     a = ap.parse_args()
+    if a.pool_free_bytes is not None and (a.pool_free_bytes < 0 or a.transaction or a.inventory):
+        ap.error("--pool-free-bytes: 0 or more bytes, for a native admission only, "
+                 "not --transaction or --inventory")
     if a.reread_half and a.crop_res != "full":
         ap.error("--reread-half is a full-resolution re-read: it needs --crop-res full")
     if a.recipe_inputs:
