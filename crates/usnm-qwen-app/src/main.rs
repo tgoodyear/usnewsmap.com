@@ -70,6 +70,10 @@ use usnm_ocr_quality::{
 
 pub const JOB_FILE: &str = "qwen.json";
 pub const READINGS_FILE: &str = "readings.json";
+/// The most of a skip reason that `diag.txt` keeps. A section keeps the start of its text, and a
+/// failed device probe puts what the program said last, or its exit status, at the end. So this is
+/// more than the longest reason: 1,024 bytes of error output and the words before it.
+const MAX_SKIP_REASON: usize = 1536;
 
 fn main() -> anyhow::Result<()> {
     if run_slot_reporting(Path::new(".")).is_err() {
@@ -318,7 +322,7 @@ pub fn run_slot_with(
                 .then(|| vulkan_refusal(&gpu, &l.job))
                 .flatten();
             if let Some(reason) = vulkan_refused {
-                diag.section("skipped", &reason, 256);
+                diag.section("skipped", &reason, MAX_SKIP_REASON);
                 empty_result(
                     l.job.id.clone(),
                     l.job.engine.clone(),
@@ -331,7 +335,7 @@ pub fn run_slot_with(
                 let error = gpu.probe_error.as_deref();
                 let error = error.unwrap_or("nvidia-smi sees no GPU");
                 let reason = format!("CUDA plan class assigned, but {error}");
-                diag.section("skipped", &reason, 256);
+                diag.section("skipped", &reason, MAX_SKIP_REASON);
                 empty_result(
                     l.job.id.clone(),
                     l.job.engine.clone(),
@@ -1398,7 +1402,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_engine_that_cannot_list_devices_ends_no_gpu_and_the_report_says_why() {
+        // Almost all the error output a probe keeps. Its last line has to reach the report.
+        let lines = "ggml_vulkan: a driver file that did not load\n".repeat(22);
+        let long_script = format!("#!/bin/sh\nprintf '%s' '{lines}the cause' >&2\nexit 3\n");
+        let long = format!("GPU device probe failed (exit status: 3): {lines}the cause\n");
         for (script, reason) in [
+            (Some(long_script.as_str()), long.as_str()),
             (None, "llama-server did not start: "),
             (
                 Some("#!/bin/sh\nexit 3\n"),
@@ -1447,7 +1456,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_cuda_task_says_whether_nvidia_smi_failed_or_saw_no_gpu() {
+        // One line for each of five GPUs, then the exit status, which must not be cut off.
+        let lines = "Unable to determine the device handle for GPU: Unknown Error\n".repeat(5);
+        let long_script = format!("printf '%s' '{lines}'; exit 15");
+        let long = format!("listing NVIDIA GPUs failed: nvidia-smi: {lines}\n[exit status: 15]\n");
         for (script, said, runtime_missing) in [
+            (Some(long_script.as_str()), long.as_str(), false),
             (
                 Some("echo 'Failed to initialize NVML: Driver/library version mismatch'; exit 18"),
                 "listing NVIDIA GPUs failed: nvidia-smi: Failed to initialize NVML: \
