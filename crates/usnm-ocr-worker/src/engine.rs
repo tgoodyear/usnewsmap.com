@@ -185,8 +185,10 @@ pub fn exited_136(e: &anyhow::Error) -> bool {
 /// How the engine ended a page it failed (#1869): a fixed class, the exit status or signal behind
 /// it, and the end of the engine's own stderr. The BOINC workers print it as the last line of
 /// their stderr ([`EngineFailure::line`]), where it survives the truncation of `stderr_out`, and
-/// the bridge's journal record can carry it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// the bridge's journal record can carry it. It is also an error, for a worker that saved a failure
+/// and returns it after a restart.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
+#[error("tesseract failed ({class}): {}", .stderr_tail.as_deref().unwrap_or("it said nothing"))]
 #[serde(deny_unknown_fields)]
 pub struct EngineFailure {
     /// `exit`, `signal`, `timeout` or `memory` from a worker; `no_output` is the server's, for a
@@ -227,6 +229,9 @@ impl EngineFailure {
     /// [`exited_cpu_limit`] does.
     pub fn from_error(error: &anyhow::Error) -> Option<Self> {
         error.chain().find_map(|cause| {
+            if let Some(saved) = cause.downcast_ref::<Self>() {
+                return Some(saved.clone());
+            }
             if let Some(exited) = cause.downcast_ref::<Exited>() {
                 return Some(Self::from_exited(exited));
             }

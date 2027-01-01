@@ -53,7 +53,7 @@ struct Row {
 }
 
 /// Why no OCR worker could read all of a scan. Production's scans are JP2s and JPEGs.
-fn unreadable(scan: &[u8]) -> Option<String> {
+pub(super) fn unreadable(scan: &[u8]) -> Option<String> {
     if scan.is_empty() {
         return Some("the scan is empty".into());
     }

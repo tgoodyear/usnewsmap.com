@@ -107,6 +107,15 @@ pub fn read(path: &Path, max: usize) -> anyhow::Result<Vec<u8>> {
     ensure!(bytes.len() <= max, "file over size limit");
     Ok(bytes)
 }
+/// `bytes` bytes of a regular file, from `offset` on.
+pub(crate) fn read_range(path: &Path, offset: u64, bytes: u64) -> anyhow::Result<Vec<u8>> {
+    use std::io::Seek as _;
+    let mut file = open_regular(path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut range = vec![0; usize::try_from(bytes)?];
+    file.read_exact(&mut range)?;
+    Ok(range)
+}
 /// As [`read`], for a file the BOINC client may have placed behind a symlink.
 #[cfg(any(
     target_os = "linux",

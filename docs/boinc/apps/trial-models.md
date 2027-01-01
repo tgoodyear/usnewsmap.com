@@ -67,6 +67,37 @@ Some numbers still include trials, because they are about all the work computers
 page's totals for the whole project, credit, and the activity reports (`work-volume.py`, the pipeline
 and work summary pages, and the weekly export).
 
+### Units with several pages
+
+The worker can also read `trial_bundle.json`: one unit with up to 32 pages, each read by `eng` with
+production's settings first and then by up to eight other combinations of a model and a variant. A
+variant is a named set of the engine's settings. No command stages, submits or collects such a unit
+yet. Workers from before this format fail one without a reading, and a slot that holds both kinds of
+job is refused.
+
+The types and limits are in `crates/usnm-ocr-contract/src/trial_bundle.rs`. The result says how each
+page ended:
+
+| Page             | Why                                                                                  |
+| ---------------- | ------------------------------------------------------------------------------------ |
+| `read`           | `eng` read it. Each other reading is `ok`, `failed` or `not_read`                    |
+| `control_failed` | `eng` failed on it, so nothing else was read                                         |
+| `bad_scan`       | the scan is not the one the job names, is cut short, or is damaged                   |
+| `not_read`       | the budget, the deadline, the output limit, memory, a kill, or three starts ended it |
+
+Only `failed` says something about a model. `not_read` says that the computer had no time or memory
+for it, and the page can be sent again. The unit fails when `eng` failed wherever it was tried, also
+when other pages were not read.
+
+The worker judges a scan as `trial stage` does, so a JPEG without an end-of-image marker at its end
+is a `bad_scan`. When `eng` fails on a page, the worker also tries to decode the scan, and a damaged
+scan is a `bad_scan` too. A scan that is only too large for the worker's decoder, or uses a feature
+the decoder lacks, stays `control_failed`. It checks for free memory before it loads a scan. When a
+page runs out of time or memory after `eng` has read it, the finished readings are returned and the
+rest are `not_read`.
+
+A unit that is stopped goes on with the reading it was at.
+
 ### Platforms
 
 A trial reaches only the platforms where a `usnm_ocr` version that can read `trial.json` is live.

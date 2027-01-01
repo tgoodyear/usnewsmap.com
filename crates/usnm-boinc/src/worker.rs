@@ -28,8 +28,13 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     if work.join(crate::ndlocr::JOB_FILE).exists() {
         return crate::ndlocr::work(&work).await;
     }
+    let bundle = work.join(crate::trial::BUNDLE_FILE).exists();
     if work.join(crate::trial::JOB_FILE).exists() {
+        ensure!(!bundle, "the slot holds two kinds of trial");
         return crate::trial::work::run(&work).await;
+    }
+    if bundle {
+        return crate::trial::bundle_work::run(&work).await;
     }
     if work
         .join(usnm_ocr_contract::boinc::bundle::JOB_FILE)
@@ -360,6 +365,14 @@ mod tests {
         std::fs::write(slot.path().join(crate::trial::JOB_FILE), job.to_string()).unwrap();
         let error = run(slot.path()).await.unwrap_err().to_string();
         assert!(error.contains("unsupported trial job version"), "{error}");
+        // Two trials are neither.
+        std::fs::write(slot.path().join(crate::trial::BUNDLE_FILE), "{}").unwrap();
+        let error = run(slot.path()).await.unwrap_err().to_string();
+        assert!(error.contains("two kinds of trial"), "{error}");
+        // A bundle alone goes to its own reader.
+        std::fs::remove_file(slot.path().join(crate::trial::JOB_FILE)).unwrap();
+        let error = run(slot.path()).await.unwrap_err().to_string();
+        assert!(error.contains("missing field `v`"), "{error}");
     }
 
     /// Reads every page with one ALTO and one set of read options.

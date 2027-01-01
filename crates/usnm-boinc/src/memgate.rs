@@ -60,6 +60,12 @@ pub const MAX_PAGE_KILLS: u32 = 3;
 /// After this many kills in one task none is retried. With [`MAX_DEFERS`] that is at most 50
 /// temporary exits, half of what the client allows.
 pub const MAX_KILLS: u32 = 30;
+/// A page of a unit whose waits are counted by page waits this many times, and the whole task
+/// [`MAX_WAITS`] times. With [`MAX_KILLS`] that is at most 80 temporary exits.
+pub const MAX_PAGE_WAITS: u32 = 10;
+pub const MAX_WAITS: u32 = 50;
+/// Whose memory ran out, when it was the container's alone: trying again would end the same way.
+pub(crate) const OWN_LIMIT: &str = "over the container's own limit";
 /// [`Memory::read`]'s names for finding a bundle's engine and for writing its outputs. Neither
 /// is a page's fault: killed too often, it is tried once more without a request.
 pub const SETUP: &str = "setup";
@@ -70,7 +76,7 @@ const WRAPPER_STOPPED_FILE: &str = "usnm_wrapper_stopped";
 /// Left by our `docker_wrapper` when it killed the container because BOINC suspended or quit and
 /// nothing else stopped the work (`boinc/scripts/patch-wrapper-suspend.py`). It counts nowhere: a
 /// volunteer may suspend as often as they like.
-const WRAPPER_SUSPENDED_FILE: &str = "usnm_wrapper_suspended";
+pub(crate) const WRAPPER_SUSPENDED_FILE: &str = "usnm_wrapper_suspended";
 /// What a [`WRAPPER_STOPPED_FILE`] stop is counted under: towards [`MAX_KILLS`], and not against a page.
 const WRAPPER: &str = "wrapper";
 /// How often a read looks whether its request is still in the slot.
@@ -191,6 +197,16 @@ pub fn headroom(s: &Sources) -> Option<Headroom> {
         cgroup,
         meminfo,
     })
+}
+
+/// What [`Memory::gate_page`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    Enough,
+    /// The client has been asked to run the task again later: the worker must return at once.
+    Later,
+    /// Too little, and the page has waited often enough.
+    Short,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -361,6 +377,9 @@ struct Kills {
     boot: Option<String>,
     #[serde(default)]
     pages: BTreeMap<String, u32>,
+    /// How often each page has waited for memory ([`Memory::gate_page`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waits: BTreeMap<String, u32>,
 }
 
 impl Kills {
@@ -453,6 +472,40 @@ impl Memory {
         )
     }
 
+    /// [`Memory::gate_next`] with the waits counted by page, for a unit that can return without
+    /// some of its readings. So a page that waited in vain is left out instead of started into a
+    /// full machine, and a long unit's early waits don't use up its later pages'.
+    pub fn gate_page(&self, page: &str) -> anyhow::Result<Room> {
+        let mut kills = Kills::load(&self.work);
+        // From here on a kill would end the unit, and its finished readings with it.
+        if kills.total() >= MAX_KILLS {
+            eprintln!("usnm memory check: killed {MAX_KILLS} times, page {page} is left out");
+            return Ok(Room::Short);
+        }
+        let free = match meminfo_available(&self.sources) {
+            Some(bytes) if bytes < self.required => mib(bytes),
+            _ => return Ok(Room::Enough),
+        };
+        let (waits, all) = (
+            kills.waits.get(page).copied().unwrap_or(0),
+            kills.waits.values().sum::<u32>(),
+        );
+        let figures = format!("{free}MiB free, needs {}MiB", mib(self.required));
+        if waits >= MAX_PAGE_WAITS || all >= MAX_WAITS {
+            eprintln!("usnm memory check: {figures}, page {page} is left out");
+            return Ok(Room::Short);
+        }
+        kills.waits.insert(page.to_owned(), waits + 1);
+        kills.save(&self.work)?;
+        let secs = retry_secs();
+        eprintln!(
+            "usnm memory check: {figures}; page {page} waits {secs}s ({}/{MAX_PAGE_WAITS})",
+            waits + 1
+        );
+        temporary_exit(&self.work, secs, "not enough free memory to read a page")?;
+        Ok(Room::Later)
+    }
+
     /// Runs `read`, the reading of the page `page`, [`SETUP`] or [`ASSEMBLY`]. `None` means the
     /// engine was killed, the client has been asked to retry the task later, and the worker must
     /// return at once without recording the page. Otherwise the read's own result, where a kill
@@ -518,7 +571,7 @@ impl Memory {
         };
         let by = killed_by(before, kill_counts(&self.sources));
         let error = match by {
-            KilledBy::ContainerLimit => out_of_memory("over the container's own limit", error),
+            KilledBy::ContainerLimit => out_of_memory(OWN_LIMIT, error),
             KilledBy::Machine => out_of_memory("the machine or VM ran out", error),
             KilledBy::Memory => out_of_memory("the container's or the machine's", error),
             KilledBy::Unknown => error,
@@ -821,6 +874,34 @@ pub(crate) mod tests {
             required: required_bytes(usnm_ocr_worker::engine::EngineKind::Tesseract),
             ask_first: true,
         }
+    }
+
+    /// Waits and kills are counted apart, and a page's don't use up another's.
+    #[test]
+    fn a_page_that_waited_too_often_is_left_out_and_the_next_one_may_wait() {
+        let (figures, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let memory = vm_with(work.path(), figures.path(), 100);
+        for page in 0..MAX_WAITS / MAX_PAGE_WAITS {
+            for _ in 0..MAX_PAGE_WAITS {
+                let room = memory.gate_page(&format!("p{page}")).unwrap();
+                assert_eq!(room, Room::Later);
+                fs::remove_file(work.path().join(TEMPORARY_EXIT_FILE)).unwrap();
+            }
+            let room = memory.gate_page(&format!("p{page}")).unwrap();
+            assert_eq!(room, Room::Short);
+        }
+        // The task's own limit.
+        assert_eq!(memory.gate_page("new").unwrap(), Room::Short);
+        assert!(!work.path().join(TEMPORARY_EXIT_FILE).exists());
+        // Short only while it is.
+        meminfo(figures.path(), 8000 * 1024);
+        assert_eq!(memory.gate_page("new").unwrap(), Room::Enough);
+        let mut kills = Kills::load(work.path());
+        for _ in 0..MAX_KILLS {
+            kills.add("other");
+        }
+        kills.save(work.path()).unwrap();
+        assert_eq!(memory.gate_page("new").unwrap(), Room::Short);
     }
 
     fn events(figures: &Path, oom: u64, oom_kill: u64) {

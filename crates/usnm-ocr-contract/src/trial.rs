@@ -130,6 +130,86 @@ pub fn check_model_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What every trial job says of its engine, whatever its format.
+pub(crate) fn check_engine(image: &str, bases: &[String], version: &str) -> anyhow::Result<()> {
+    ensure!(
+        image.strip_prefix("sha256:").is_some_and(is_sha256),
+        "engine image must be a full digest"
+    );
+    ensure!(
+        (1..=MAX_BASES).contains(&bases.len()),
+        "a trial names 1 to {MAX_BASES} engine bases"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for base in bases {
+        ensure!(
+            base.rsplit_once("sha256:")
+                .is_some_and(|(_, d)| is_sha256(d))
+                && base.len() <= 256
+                && !base.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "engine base must be pinned by full digest"
+        );
+        ensure!(seen.insert(base), "engine base {base} is named twice");
+    }
+    ensure!(
+        (1..=64).contains(&version.len())
+            && !version.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "invalid engine version"
+    );
+    Ok(())
+}
+
+/// The deadline of one reading.
+pub(crate) fn check_timeout(secs: u32) -> anyhow::Result<()> {
+    ensure!((1..=3600).contains(&secs), "invalid page deadline");
+    Ok(())
+}
+
+/// The models sent with a job, apart from how many there may be.
+pub(crate) fn check_models(models: &[Model]) -> anyhow::Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for m in models {
+        check_model_name(&m.name)?;
+        ensure!(seen.insert(&m.name), "model {} is named twice", m.name);
+        ensure!(is_sha256(&m.sha256), "invalid checksum of model {}", m.name);
+        ensure!(
+            (1..=MAX_MODEL as u64).contains(&m.bytes),
+            "invalid size of model {}",
+            m.name
+        );
+    }
+    Ok(())
+}
+
+/// What was measured of the reading `name`.
+pub(crate) fn check_figures(
+    name: &str,
+    seconds: Option<f64>,
+    cpu_seconds: Option<f64>,
+    peak_rss_kib: Option<u64>,
+) -> anyhow::Result<()> {
+    ensure!(
+        [seconds, cpu_seconds]
+            .into_iter()
+            .flatten()
+            .all(|s| s.is_finite() && s > 0.0)
+            && peak_rss_kib.is_none_or(|k| k > 0),
+        "{name}: an unknown time or peak must be null"
+    );
+    Ok(())
+}
+
+/// What a failure keeps of the cause.
+pub(crate) fn check_detail(name: &str, detail: Option<&String>) -> anyhow::Result<()> {
+    ensure!(
+        detail.is_none_or(|d| {
+            d.chars().count() <= MAX_DETAIL_CHARS && !d.chars().any(char::is_control)
+        }),
+        "{name}: invalid failure detail"
+    );
+    Ok(())
+}
+
 impl Job {
     /// The sha256 of the whole job: another scan, model, engine or campaign is another job.
     pub fn identity(&self) -> anyhow::Result<String> {
@@ -158,41 +238,12 @@ impl Job {
             "invalid scan size"
         );
         let e = &self.engine;
-        ensure!(
-            e.image.strip_prefix("sha256:").is_some_and(is_sha256),
-            "engine image must be a full digest"
-        );
-        ensure!(
-            (1..=MAX_BASES).contains(&e.bases.len()),
-            "a trial names 1 to {MAX_BASES} engine bases"
-        );
-        let mut seen = std::collections::BTreeSet::new();
-        for base in &e.bases {
-            ensure!(
-                base.rsplit_once("sha256:")
-                    .is_some_and(|(_, d)| is_sha256(d))
-                    && base.len() <= 256
-                    && !base.chars().any(|c| c.is_control() || c.is_whitespace()),
-                "engine base must be pinned by full digest"
-            );
-            ensure!(seen.insert(base), "engine base {base} is named twice");
-        }
-        ensure!(
-            (1..=64).contains(&e.version.len())
-                && !e
-                    .version
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace()),
-            "invalid engine version"
-        );
+        check_engine(&e.image, &e.bases, &e.version)?;
         ensure!(
             e.psm == 3 && e.dpi == 300,
             "a trial uses the production profile: PSM 3, DPI 300"
         );
-        ensure!(
-            (1..=3600).contains(&e.timeout_secs),
-            "invalid page deadline"
-        );
+        check_timeout(e.timeout_secs)?;
         ensure!(
             self.control.name == CONTROL && is_sha256(&self.control.sha256),
             "the control must be {CONTROL} with its checksum"
@@ -201,18 +252,7 @@ impl Job {
             (1..=MAX_MODELS).contains(&self.models.len()),
             "a trial sends 1 to {MAX_MODELS} models"
         );
-        let mut seen = std::collections::BTreeSet::new();
-        for m in &self.models {
-            check_model_name(&m.name)?;
-            ensure!(seen.insert(&m.name), "model {} is named twice", m.name);
-            ensure!(is_sha256(&m.sha256), "invalid checksum of model {}", m.name);
-            ensure!(
-                (1..=MAX_MODEL as u64).contains(&m.bytes),
-                "invalid size of model {}",
-                m.name
-            );
-        }
-        Ok(())
+        check_models(&self.models)
     }
 }
 
@@ -337,15 +377,7 @@ impl Result {
         );
         let (mut text_end, mut layout_end) = (0, 0);
         for (i, r) in self.readings.iter().enumerate() {
-            ensure!(
-                [r.seconds, r.cpu_seconds]
-                    .into_iter()
-                    .flatten()
-                    .all(|s| s.is_finite() && s > 0.0)
-                    && r.peak_rss_kib.is_none_or(|k| k > 0),
-                "{}: an unknown time or peak must be null",
-                r.name
-            );
+            check_figures(&r.name, r.seconds, r.cpu_seconds, r.peak_rss_kib)?;
             match &r.outcome {
                 Outcome::Ok { text, layout } => {
                     ensure!(
@@ -368,14 +400,7 @@ impl Result {
                 }
                 Outcome::Failed { detail, .. } => {
                     ensure!(i > 0, "a result needs its control reading");
-                    ensure!(
-                        detail.as_ref().is_none_or(|d| {
-                            d.chars().count() <= MAX_DETAIL_CHARS
-                                && !d.chars().any(char::is_control)
-                        }),
-                        "{}: invalid failure detail",
-                        r.name
-                    );
+                    check_detail(&r.name, detail.as_ref())?;
                 }
             }
         }

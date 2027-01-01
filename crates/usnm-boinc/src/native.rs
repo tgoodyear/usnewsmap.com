@@ -281,6 +281,7 @@ fn read_unit(work: &Path) -> anyhow::Result<Unit> {
         crate::qwen::JOB_FILE,
         crate::ndlocr::JOB_FILE,
         crate::trial::JOB_FILE,
+        crate::trial::BUNDLE_FILE,
     ] {
         ensure!(
             !work.join(other).exists(),
