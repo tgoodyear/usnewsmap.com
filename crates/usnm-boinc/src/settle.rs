@@ -375,11 +375,14 @@ fn units_sql(names: &[&String]) -> anyhow::Result<String> {
         .map(|n| format!("'{n}'"))
         .collect::<Vec<_>>()
         .join(",");
+    // assignment has no index on workunitid, so its rows are counted in one pass and joined, as in
+    // feed_collect.py. A subquery would read the whole table again for every workunit.
     Ok(format!(
         "SELECT w.name, w.transitioner_flags, \
          (SELECT COUNT(*) FROM result r WHERE r.workunitid=w.id), \
-         (SELECT COUNT(*) FROM assignment a WHERE a.workunitid=w.id), \
-         w.max_error_results FROM workunit w WHERE w.name IN ({names}); SELECT '{END}'"
+         IFNULL(x.n,0), w.max_error_results FROM workunit w \
+         LEFT JOIN (SELECT workunitid, COUNT(*) AS n FROM assignment GROUP BY workunitid) x \
+         ON x.workunitid=w.id WHERE w.name IN ({names}); SELECT '{END}'"
     ))
 }
 
@@ -918,6 +921,17 @@ mod tests {
         assert_eq!(lines[0]["action"], "left");
         assert_eq!(lines[0]["workunit"], json!(name));
         assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
+    }
+
+    #[test]
+    fn assignments_are_counted_in_one_pass() {
+        let sql = units_sql(&[&wu("a"), &wu("b")]).unwrap();
+        assert!(sql.contains(
+            "LEFT JOIN (SELECT workunitid, COUNT(*) AS n FROM assignment GROUP BY workunitid) x"
+        ));
+        assert_eq!(sql.matches("FROM assignment").count(), 1);
+        assert!(!sql.contains("FROM assignment a WHERE"));
+        assert!(sql.contains("IN ('usnm_a','usnm_b')"));
     }
 
     #[test]
