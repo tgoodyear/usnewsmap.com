@@ -1130,23 +1130,30 @@ class OnpremStep(unittest.TestCase):
         done = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=30)
         return done, captured.read_text() if captured.exists() else None
 
+    def stopped_clock(self, lock_takes=0):
+        """Settings for a run whose SECONDS moves only by `lock_takes` for each lock taken. The real
+        one moves on whenever a second boundary passes, however short the step."""
+        clock = Path(self.conf.name, "clock.sh")
+        clock.write_text("unset SECONDS  # it loses its special meaning and becomes a plain variable\nSECONDS=0\n"
+                         "flock() { local code=0; command flock \"$@\" || code=$?; "
+                         f"SECONDS=$((SECONDS + {lock_takes})); return \"$code\"; }}\n")
+        return {"BASH_ENV": str(clock)}
+
     def test_lock_wait_is_opt_in_and_consumes_the_existing_deadline(self):
         args = ("--env", "prod", "--step", "submit", "--wait-mins", "1")
         done, _ = self.run_for_real(*args)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(Path(self.conf.name, "flock-args").read_text().splitlines(), ["-n", "9"])
-        done, _ = self.run_for_real(*args, lock_wait="2", flock_script="sleep 1.1\nexit 0\n")
+        done, _ = self.run_for_real(*args, lock_wait="2", extra_env=self.stopped_clock(lock_takes=1))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(Path(self.conf.name, "flock-args").read_text().splitlines(), ["-w", "2", "9"])
         argv = Path(self.conf.name, "podman-args").read_text().splitlines()
-        timeout = int(argv[argv.index("--timeout") + 1])
-        self.assertGreater(timeout, 0)
-        self.assertLessEqual(timeout, 59)
+        self.assertEqual(argv[argv.index("--timeout") + 1], "59")
 
     def test_a_steps_own_lock_wait_replaces_the_hosts_and_is_bounded(self):
         # 20 minutes' wait inside a 50-minute budget, with the host's setting at 300.
         args = ("--env", "prod", "--step", "submit-remote", "--wait-mins", "50", "--lock-wait-secs", "1200")
-        done, _ = self.run_for_real(*args, lock_wait="300")
+        done, _ = self.run_for_real(*args, lock_wait="300", extra_env=self.stopped_clock())
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(Path(self.conf.name, "flock-args").read_text().splitlines(), ["-w", "1200", "9"])
         # 0 means no wait at all, whatever the host's setting says.
