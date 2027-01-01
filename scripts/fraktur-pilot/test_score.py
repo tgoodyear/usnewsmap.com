@@ -1,7 +1,9 @@
 """The Fraktur pilot's decision rule and its weighted estimates, on made-up calls."""
 
 import importlib.util
+import json
 from pathlib import Path
+import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -65,6 +67,40 @@ class Pages(unittest.TestCase):
     def test_folding(self):
         self.assertEqual(score.words_of("Waſſer über 3 Føroyar", False), ["wasser", "über", "føroyar"])
         self.assertEqual(score.words_of("på ærø įžanga žmonės", True), ["pa", "aero", "izanga", "zmones"])
+
+
+
+class Readings(unittest.TestCase):
+    def readers(self, status):
+        """The readers' calls for a page of two windows where only deu_latf finds words, with deu's exit status."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ocr, image = Path(tmp) / "ocr" / "p", Path(tmp) / "image"
+            ocr.mkdir(parents=True)
+            image.mkdir()
+            head = "level\tleft\ttop\twidth\theight\tconf\ttext\n"
+            words = "".join(f"5\t{10 * i}\t10\t8\t8\t90\tunser\n" for i in range(20))
+            for m, code, text in (("deu", status, ""), ("deu_latf", 0, words)):
+                (ocr / f"{m}.json").write_text(json.dumps({"status": code, "seconds": 1}), encoding="utf-8")
+                if code == 0:
+                    (ocr / f"{m}.tsv").write_text(head + text, encoding="utf-8")
+            one = {"box": [0, 0, 1000, 1000], "osd": "Fraktur", "typegroup": None}
+            (image / "p.json").write_text(json.dumps({"windows": [one, one]}), encoding="utf-8")
+            keys = {"doc_id": "p", "sample": "ger", "decade": 1880, "lccn": "a", "stratum": "a", "weight": 1.0,
+                    "whole": False}
+            return score.page_row(keys, tmp, {"unser"}, {})["windows"]["readers"]
+
+    def test_a_failed_reading_casts_no_vote(self):
+        self.assertEqual(self.readers(0), ["black", "black"])
+        self.assertEqual(self.readers(1), [None, None])
+
+    def test_report_needs_every_german_qe_record(self):
+        rows = [{"doc_id": "p", "sample": "ger", "ok_deu": True, "ok_deu_latf": True},
+                {"doc_id": "q", "sample": "ger", "ok_deu": False, "ok_deu_latf": True},
+                {"doc_id": "r", "sample": "dan", "ok_dan": True, "ok_frak2021": True}]
+        self.assertEqual(score.qe_missing(rows, {}), [("p", "deu"), ("p", "deu_latf")])
+        # A reading without words has the field, but no score.
+        qe = {("p", "deu"): {"lm_oov": None}, ("p", "deu_latf"): {"oov": 0.2}}
+        self.assertEqual(score.qe_missing(rows, qe), [("p", "deu_latf")])
 
 
 class Estimates(unittest.TestCase):

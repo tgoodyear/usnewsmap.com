@@ -290,6 +290,15 @@ def measure(words, lex, strip):
     return {"known": known, "words": len(ws), "oov": 1 - known / len(ws) if ws else None}
 
 
+def qe_missing(rows, qe):
+    """The German readings that succeeded in pairs and have no qe record with an lm_oov field. Without
+    this check the gain rule would quietly fall back to the out-of-list share. The field may be empty,
+    because a reading without words has no score."""
+    models = READERS["ger"]
+    return [(r["doc_id"], m) for r in rows if r["sample"] == "ger" and all(r[f"ok_{x}"] for x in models)
+            for m in models if "lm_oov" not in (qe.get((r["doc_id"], m)) or {})]
+
+
 def page_row(page, work, lex, qe):
     """Every call and count for one page, or None while one of its readings is missing."""
     strip = page["sample"] != "ger"
@@ -310,12 +319,13 @@ def page_row(page, work, lex, qe):
         row[f"known_{m}"] = got["known"]
         row[f"conf_{m}"] = round(sum(w[2] for w in words[m]) / len(words[m]), 2) if words[m] else None
     native, fraktur = models[0], models[1]
+    both = row[f"ok_{native}"] and row[f"ok_{fraktur}"]
     calls = defaultdict(list)
     for w in json.loads(image.read_text(encoding="utf-8"))["windows"]:
         x0, y0, x1, y1 = w["box"]
         n = {m: measure([t for x, y, _, t in words[m] if x0 <= x < x1 and y0 <= y < y1], lex, strip)["known"]
              for m in (native, fraktur)}
-        s = (call_osd(w["osd"]), call_typegroup(w["typegroup"]), call_readers(n[fraktur], n[native]))
+        s = (call_osd(w["osd"]), call_typegroup(w["typegroup"]), call_readers(n[fraktur], n[native]) if both else None)
         for name, c in zip(("osd", "typegroup", "readers"), s):
             calls[name].append(c)
         calls["type"].append(call_window(s))
@@ -485,6 +495,9 @@ def main():
     if a.command == "look":
         Path(a.out).write_text(json.dumps(draw_look(rows), indent=1) + "\n", encoding="utf-8")
         return
+    lacking = qe_missing(rows, qe)
+    if lacking:
+        raise SystemExit(f"{len(lacking)} German readings have no qe record (--qe), the first is {lacking[0]}")
     out = report(rows)
     if a.labels:
         with open(a.labels, encoding="utf-8") as f:
