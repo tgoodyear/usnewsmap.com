@@ -30,7 +30,7 @@ This document set evaluates the legacy system ([`tgoodyear/usnewsmap`](https://g
 
 The [technical notes](../notes/README.md) are dated write-ups of the work, with its measurements; they record what was true at the time, while these documents describe how the system stands now.
 
-Documents 15 and 16, the on-prem cold-storage plan and the `tank` disk replacement and scan staging plan, were dated plans and are now notes: [2026-10-18 Moving cold storage on-prem](../notes/2026-10-18-onprem-cold-storage.md) and [2026-10-19 `tank` replacement and scan access](../notes/2026-10-19-tank-replacement-and-scan-access.md). [ADR-0022](adr/0022-onprem-cold-storage.md) and [ADR-0023](adr/0023-onprem-scan-access.md) record their decisions.
+Documents 15 and 16, the on-prem cold-storage plan and the scan staging plan, were dated plans and are now notes: [2026-10-18 Moving cold storage on-prem](../notes/2026-10-18-onprem-cold-storage.md) and [2026-10-19 Scan access for the BOINC bridge](../notes/2026-10-19-scan-access.md). [ADR-0022](adr/0022-onprem-cold-storage.md) and [ADR-0023](adr/0023-onprem-scan-access.md) record their decisions.
 
 ## Executive summary
 

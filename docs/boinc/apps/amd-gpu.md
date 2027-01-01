@@ -24,7 +24,7 @@ and after a dry run: `amd_vulkan_8b` has no workunit bounds, and compatible host
 receive eligible accelerator-only work through normal BOINC scheduling without
 per-volunteer cohorts or manual host approval. Promotion removed only AMD workunit
 bounds, not GPU, memory or validation checks. It came after the pause in
-[home-infra#81](https://github.com/tgoodyear/home-infra/issues/81), which followed
+an issue in the private operations repository, which followed
 signed Windows 1.10/110 failing before inference on an actual RX 9070 XT.
 
 The acceptance evidence is one ordinary canary. On workunit 23296 (30 October),
@@ -417,7 +417,7 @@ owned ceiling, or removes it and closes that AMD window when expired. Other
 cohort operations refuse to open competing windows while the lease is present.
 The normal peer is then free to run; all candidate capture, generation metrics,
 independent validation and image-grounded quality acceptance remain required.
-Assignment alone does not resolve home-infra#81 or authorize general admission.
+Assignment alone does not resolve that private issue or authorize general admission.
 
 #### Inconclusive canary: one-replica tiebreaker
 

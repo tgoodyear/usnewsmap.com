@@ -65,7 +65,7 @@ The tiers are those of 13 §13.7.2 and ADR-0016, as of the licence decisions of 
 | docTR | 1.1.0, torch 2.12.1 CPU | `db_resnet50` + `parseq-multilingual` | worst-english, control, german, czech, polish | 2 |
 | Surya | surya-ocr 0.22.1 on llama.cpp server | Tiled pages | worst-english, serbian, russian, german; 2 pages each | 2 |
 
-Node 1 is a VM on the NUC (Intel i5-4250U, 2 cores, 4 threads). Node 2 is a VM on the storage host (Intel i7-7700K, 8 vCPUs, 40 GiB). Both run AlmaLinux 9.8.
+Node 1 is a VM on an Intel i5-4250U (2 cores, 4 threads). Node 2 is a VM on an Intel i7-7700K (8 vCPUs, 40 GiB). Both run AlmaLinux 9.8.
 
 **Scoring.** Node 1's results were copied to node 2, and `score.py` ran there on 11 October at 2:07 PM ET, in a `python:3.12-slim` container with wordfreq 3.1.1 and lxml 6.1.3 (`data/run-score.sh`), using `ocr/ja-ocr/quality.py` as of 5ced3c6. It ran again on 12 October at 7:07 AM ET with `score.py`'s fix to the "LoC, same pages" baseline and `dedup.py` (`data/run-score-r2.sh`, `data/pip-freeze.txt`). `scores.jsonl`, `alto.jsonl` and `timing.jsonl` came out byte for byte the same, and only three German baselines in `summary.json` changed. For each page, it scores LoC's text and each engine's text in the group's language:
 
@@ -279,7 +279,7 @@ The prefetch fetches full-size scans for both its sets, as posted on #368: a ful
 - **No CER.** The damage metric counts near-misses of frequent words. It doesn't measure accuracy against a transcription, and an engine that drops text can score well on it, as American Stories shows. The plan's CER on hand-transcribed crops (13 §13.9) needs crops that haven't been made.
 - **Small samples.** 5 to 15 pages per group, 2 per group for Surya, and 1 or 2 pages per Tesseract variant in the timing pass. One page can move a median by a few hundredths.
 - **Licences changed after the first draft.** The tiers here follow the decisions of 11 October (#373, #377), which came after this report was first drafted.
-- **The NUC's power cutouts.** The NUC lost power while NDNP Open OCR was running on node 1. The cause turned out to be a schedule set on the Kasa smart plug the NUC is plugged into, and the schedule has since been removed. 10 of 25 pages were done, and the run resumed at 9:07 AM ET on 11 October. `run.py` skips pages that have a result, so the page that was running when the power went was read again from the start. The results have 25 rows, one per page, all `ok`, with no duplicates, and all 25 ALTO files validate. Tesseract had finished on node 1 before the cutouts.
+- **Node 1's power cutouts.** Node 1 lost power while NDNP Open OCR was running on it. The cause has since been removed. 10 of 25 pages were done, and the run resumed at 9:07 AM ET on 11 October. `run.py` skips pages that have a result, so the page that was running when the power went was read again from the start. The results have 25 rows, one per page, all `ok`, with no duplicates, and all 25 ALTO files validate. Tesseract had finished on node 1 before the cutouts.
 - **docTR's restart.** docTR started on node 2 with 3 containers of 8 threads each, which pushed the load to about 17 on 8 vCPUs. It was restarted at 2:22 AM ET with 4 containers of 2 threads each. 34 of its 60 results, including all 8 timeouts, are from the first run. The timed-out pages weren't rerun (see Next round). Its timing pass ran alone on the node with 8 threads.
 - **Memory was measured inside each container,** summed over its processes, with up to 4 containers running at once for some engines. Production would measure from the cgroup (13 §13.6.6).
 - **AlmaLinux, not RHEL.** Both nodes run AlmaLinux 9.8. The longer-term target is RHEL 10. The engines run in containers with their own userland, so the host OS probably matters little to these numbers, but nothing ran on RHEL to confirm that.
@@ -295,4 +295,4 @@ The prefetch fetches full-size scans for both its sets, as posted on #368: a ful
 - `data/run-score.sh`, `data/run-score-r2.sh` and `data/pip-freeze.txt`: how the scoring ran.
 - `dedup.py`: docTR's scores without the words its tiling kept twice, in `data/doctr-dedup.jsonl` and `data/doctr-dedup.md`.
 
-The full survey directories from both nodes (sample pages, LoC's ALTO and text, engine outputs, logs and these scores) are on the storage host at `/tank/ocr-survey/2026-10-11/`, with a `SHA256SUMS` manifest computed on each node and checked against the copy.
+The full survey directories from both nodes (sample pages, LoC's ALTO and text, engine outputs, logs and these scores) are on the storage host, with a `SHA256SUMS` manifest computed on each node and checked against the copy.

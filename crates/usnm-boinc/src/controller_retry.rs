@@ -23,6 +23,8 @@ use usnm_store::ObjectStore;
 /// Where the `wu-terminal` bridge step writes the BOINC database's answer, in the hand-off
 /// container.
 pub const WU_PROOF_PATH: &str = "scheduler/wu-terminal.json";
+/// The largest answer read: a hundred workunits, the most one step asks for, take about 16 KiB.
+const MAX_PROOF_BYTES: usize = 64 * 1024;
 /// The oldest a database answer may be.
 const MAX_PROOF_AGE_SECS: i64 = 3600;
 /// How far ahead of this host's clock one may be.
@@ -683,7 +685,7 @@ async fn proof_terminal(
         format!("no {WU_PROOF_PATH} in the hand-off: run the wu-terminal bridge step first")
     })?;
     ensure!(
-        proof_bytes.len() <= boinc::MAX_JSON,
+        proof_bytes.len() <= MAX_PROOF_BYTES,
         "the proof is too large"
     );
     let proof: WuProof = serde_json::from_slice(&proof_bytes)?;
@@ -1028,9 +1030,10 @@ pub struct ControllerRetryArgs {
     /// The failed parent's job id.
     #[arg(long, required_unless_present = "jobs", conflicts_with = "jobs")]
     job: Option<String>,
-    /// Comma-separated parents, for exact-identity only (#2600): each is checked and retried on
-    /// its own, and a refusal stops none of the others. Prints a line per job (`checked <id>`,
-    /// `retried <id> <child>` or `refused <id>`) and a count, and fails if any was refused.
+    /// Comma-separated parents, all retried for one reason with the same settings: each is checked
+    /// and retried on its own, and a refusal stops none of the others. Prints a line per job
+    /// (`checked <id>`, `retried <id> <child>` or `refused <id>`) and a count, and fails if any was
+    /// refused.
     #[arg(long, value_delimiter = ',')]
     jobs: Vec<String>,
     /// An archive or evidence copy of the parent's journal (and page), when the live hand-off
@@ -1119,8 +1122,9 @@ pub async fn controller_retry(args: ControllerRetryArgs) -> anyhow::Result<()> {
         let refused = run_list(&args.jobs, &request, &stores, |line| println!("{line}")).await?;
         ensure!(
             refused == 0,
-            "{refused} of {} exact-identity jobs refused; see above",
-            args.jobs.len()
+            "{refused} of {} {} jobs refused; see above",
+            args.jobs.len(),
+            args.reason.as_str()
         );
         return Ok(());
     }
@@ -1137,17 +1141,14 @@ pub async fn controller_retry(args: ControllerRetryArgs) -> anyhow::Result<()> {
 }
 
 /// Retries each of `jobs` with `base`'s settings, all against one ledger. A refusal is reported and
-/// stops none of the others. Returns how many were refused.
+/// stops none of the others. Returns how many were refused. The database proof is read and its age
+/// checked for each job, so a list that outlasts it has its last jobs refused, not retried on it.
 async fn run_list(
     jobs: &[String],
     base: &Request<'_>,
     stores: &Stores<'_>,
     mut say: impl FnMut(String),
 ) -> anyhow::Result<usize> {
-    ensure!(
-        base.reason == Reason::ExactIdentity,
-        "--jobs is for --reason exact-identity"
-    );
     let mut tracked = Tracked::default();
     let mut refused = 0;
     for id in jobs {
@@ -1173,7 +1174,8 @@ async fn run_list(
         }
     }
     say(format!(
-        "exact-identity: {} jobs, {} {}, {refused} refused",
+        "{}: {} jobs, {} {}, {refused} refused",
+        base.reason.as_str(),
         jobs.len(),
         jobs.len() - refused,
         if base.dry_run { "checked" } else { "retried" },

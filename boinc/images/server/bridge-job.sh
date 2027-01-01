@@ -112,8 +112,9 @@
 #   BRIDGE_STEP=qwen-summary    writes <campaign>/summary.md from <project>/qwen
 #   BRIDGE_STEP=qwen-benchmark-stage QWEN_CROPS=<campaign>/test/crops.jsonl
 #                               QWEN_ENGINE=<campaign>/engine.json [QWEN_MAX=20]
-#                               [QWEN_DOC_IDS=legacy|sample] (default legacy; sample names each crop
-#                               by its dataset sample id and needs a new QWEN_CAMPAIGN, #983)
+#                               [QWEN_DOC_IDS=legacy|sample] (unset: a new QWEN_CAMPAIGN names each
+#                               crop by its dataset sample id, and an existing one keeps the
+#                               spelling it was staged with, #983)
 #                               [QWEN_PROMPT_VERSION=<n>] (--prompt-version; default 1)
 #                               [QWEN_MODEL=<engine's one model>] (--model; pins every job to it)
 #                               [QWEN_BUNDLE_SIZE=<1-32>] (--bundle-size; default 1, a unit per crop)
@@ -553,13 +554,14 @@ if [[ "$step" == qwen-* ]]; then
   [[ "${QWEN_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "QWEN_CAMPAIGN must be 1-41 of [a-z0-9-]"
   QWEN="$SHARE_DIR/qwen/$QWEN_CAMPAIGN"
 fi
-# QWEN_DOC_IDS picks how benchmark staging spells each crop's doc_id (#983). The default,
-# legacy, adds no argument, so the command line is the one staged before the setting existed.
+# QWEN_DOC_IDS picks how benchmark staging spells each crop's doc_id (#983). Unset adds no
+# argument: usnm-boinc then writes sample ids (ADR-0026) for a new campaign and keeps an existing
+# campaign's own spelling.
 doc_ids_args=()
 qwen_doc_ids_args() {
-  case "${QWEN_DOC_IDS:-legacy}" in
-    legacy) ;;
-    sample) doc_ids_args=(--doc-ids sample) ;;
+  case "${QWEN_DOC_IDS:-}" in
+    "") ;;
+    legacy|sample) doc_ids_args=(--doc-ids "$QWEN_DOC_IDS") ;;
     *) fail "QWEN_DOC_IDS must be legacy or sample" ;;
   esac
 }
