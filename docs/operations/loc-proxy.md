@@ -72,10 +72,10 @@ From the science coordinator, 10 December 2026:
 
 ## Still to do
 
-- Deploy the proxy next to the existing LoC clients so it shares their
-  budget file.
-- Block direct loc.gov traffic from development machines once their
-  scripts use the proxy or the queue, with a day's notice to science.
+The proxy has run on the page fetchers' budget since 12 December 2026.
+Direct connections to LoC from the development containers have been blocked
+and logged since 20 December 2026 (#2140). What is left:
+
 - Point the science scripts at the proxy.
 - Share budget state between the pacer file and the #1413 fetch queue,
   then move scan prefetch onto the fetch queue and add the daily byte
