@@ -455,6 +455,10 @@ export default function MapView(props: Props) {
                   getPosition: (p) => p.position,
                   getWeight: (p) => p.value,
                   radiusPixels: 40,
+                  // The layer finds its largest weight by drawing one point per texel, so the default
+                  // 2048 draws 4.2 million for each new set of weights, which blocked the page for over
+                  // 30 s on a busy computer without a GPU. A texel covers 2 px, so 1024 looks the same on maps up to 2048 px wide.
+                  weightsTextureSize: 1024,
                 }),
               ]
             : [

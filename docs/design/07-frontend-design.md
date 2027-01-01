@@ -140,7 +140,10 @@ retain the original 489/547 ms cold failures and dependency-level reproduction.
 The native follow-up measures actual state-colour pixels in composited browser
 frames: five unique-shader selection runs took 124–145 ms and five direct-URL
 runs 238–263 ms on M1/Chromium/Metal. Direct States entry defers constructing
-the unused deck overlay until a different layer needs it. The 5,000-place gate
+the unused deck overlay until a different layer needs it. Heat's weight texture
+is 1,024 texels wide, half of deck.gl's default: the layer finds its largest
+weight by drawing one point per texel, which blocks the page on a computer
+without a GPU. The 5,000-place gate
 now asserts the measured maximum, not just the p95: five isolated 2,000-frame
 runs passed below 0.1 ms; concurrent and GC runs still exceeded 2 ms and remain
 recorded failures. These are fixture- and hardware-specific results, not
