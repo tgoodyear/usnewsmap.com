@@ -342,29 +342,36 @@ async fn copy_files(project: &Path, unit: &Path) -> anyhow::Result<Job> {
 /// The unit's job when [`copy_files`] recorded this very job and neither the unit's files nor the
 /// copies in the download tree changed since; `None` when the unit must be checked and copied.
 /// A stamp doesn't show a copy's mode, so copies that lost their public access get it back here.
-fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
+/// The server says where each copy belongs. A record that names another place is not used, and no
+/// file's access changes before its stamp was found to match.
+async fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
     let record = read(&unit.join(COPIED_FILE), MAX_COPIED_JSON).ok()?;
     let record: Copied = serde_json::from_slice(&record).ok()?;
     let job = read(&unit.join(JOB_FILE), MAX_JOB_JSON).ok()?;
     let job: Job = serde_json::from_slice(&job).ok()?;
     job.validate().ok()?;
     let names = physical_names(&job);
-    let unchanged = record.v == COPIED_VERSION
-        && record.project == project
-        && record.workunit == job.workunit()
-        && record.files.len() == names.len()
-        && record
-            .files
-            .iter()
-            .zip(&names)
-            .all(|(f, (physical, file))| {
-                f.file == *file
-                    && f.physical == *physical
-                    && stamp(&unit.join(file)).is_ok_and(|s| s == f.source)
-                    && crate::public_download(&f.path).is_ok()
-                    && stamp(&f.path).is_ok_and(|s| s == f.copy)
-            });
-    unchanged.then_some(job)
+    if record.v != COPIED_VERSION
+        || record.project != project
+        || record.workunit != job.workunit()
+        || record.files.len() != names.len()
+    {
+        return None;
+    }
+    let same = |path: &Path, recorded: &Stamp| stamp(path).is_ok_and(|s| s == *recorded);
+    for (f, (physical, file)) in record.files.iter().zip(&names) {
+        if f.file != *file || f.physical != *physical || !same(&unit.join(file), &f.source) {
+            return None;
+        }
+        let copy = crate::assess::submit::download_path(project, physical)
+            .await
+            .ok()?;
+        if f.path != copy || !same(&copy, &f.copy) {
+            return None;
+        }
+        crate::public_download(&copy).ok()?;
+    }
+    Some(job)
 }
 
 /// The units that hold pages of `samples` and aren't submitted, in the samples' order: a unit goes
@@ -457,7 +464,7 @@ pub async fn run_selected(
         }
         let job = match opts.files {
             Files::Copy => load_checked(&unit)?,
-            Files::Only | Files::Prechecked => match copied_unchanged(&project, &unit) {
+            Files::Only | Files::Prechecked => match copied_unchanged(&project, &unit).await {
                 Some(job) => job,
                 None => {
                     if opts.files == Files::Prechecked {
@@ -704,6 +711,38 @@ mod tests {
             assert_eq!(run(&opts).await.unwrap().copied, copied);
             assert_eq!((mode(&page), mode(&fanout)), (0o664, 0o2755));
             assert!(stamp(&page).unwrap() == first);
+        }
+        assert_eq!(created(&opts), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_record_that_names_another_file_changes_nothing_about_that_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 1);
+        run(&opts).await.unwrap();
+        let private = tmp.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        let other = private.join("notes");
+        atomic(&other, b"not for the web server").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        for (path, m) in [(&other, 0o600), (&private, 0o700)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+        let path = dirs[0].join(COPIED_FILE);
+        let good = read(&path, MAX_COPIED_JSON).unwrap();
+        // With the copy's own stamp, and with one that matches the other file.
+        for (files, stamped) in [(Files::Only, false), (Files::Prechecked, true)] {
+            let mut record: Copied = serde_json::from_slice(&good).unwrap();
+            record.files[0].path = other.clone();
+            if stamped {
+                record.files[0].copy = stamp(&other).unwrap();
+            }
+            atomic(&path, &serde_json::to_vec(&record).unwrap()).unwrap();
+            opts.files = files;
+            assert_eq!(run(&opts).await.unwrap().copied, 1);
+            assert_eq!((mode(&other), mode(&private)), (0o600, 0o700));
         }
         assert_eq!(created(&opts), 1);
     }
