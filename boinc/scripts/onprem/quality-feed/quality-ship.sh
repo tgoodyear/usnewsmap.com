@@ -10,6 +10,8 @@
 #     --server-ct: that container's id, else SERVER_CT. One of each is required)
 #     [--readers loc-hist,as,ours-ndlocr,ours-paddle,ours-surya,ours-tesseract]
 #     [--bundle-size 500] [--max-unsent 300] [--max-chunks 1] [--min-free-gb 40] [--what-if]
+#     [--submit-chunks 1] (how many staged chunks one hold of the step lock may submit; not for
+#     native Qwen)
 #     [--qwen-engine-plan /project/.../plan.json --qwen-models /project/.../models]
 #     [--qwen-max-ready 1000] (fresh native original replicas, not retry replicas)
 #     [--max-unresolved 2000] (native units without a result yet, running ones included, at most
@@ -70,8 +72,13 @@
 #  2. Copies the chunk into the BOINC server container's <share>/quality/<campaign>/incoming/<chunk>/ (tar over ssh).
 #  3. Runs quality_receive.py there: every file against SHA256SUMS, every page's scan present
 #     (so quality-stage never falls back to tile.loc.gov), then files the scans and texts.
-#  4. usnm-boinc-step quality-stage with QUALITY_SCANS_DIR, then `usnm-boinc quality submit` in
-#     the server container, under the step lock.
+#  4. usnm-boinc-step quality-stage with QUALITY_SCANS_DIR, then in the server container
+#     `usnm-boinc quality submit --files-only`, which checks the jobs' files and copies them into
+#     the download tree with no lock, then `quality submit --files-prechecked` under the step
+#     lock, which makes sure nothing changed and creates the jobs. Both take only the units that
+#     hold the chunk's pages (--sample), the ones its staging checks and repairs, so a damaged unit
+#     of another chunk never stops it. A server image without these flags does it all in one
+#     `quality submit` of the whole campaign under the lock, one chunk at a time.
 #  5. quality_receive.py --after-submit frees the server's copies it no longer needs (the
 #     received scans and texts, the per-page units' images), then the chunk leaves the
 #     outbox, so the feeder makes the next one.
@@ -79,6 +86,15 @@
 # stages, outside both locks, and that receive ends before this chunk's submit takes the step
 # lock, so the lock is held no longer than before. A run goes on while chunks are READY, so
 # the timer's interval only matters once the outbox is empty.
+# With --submit-chunks N, a staged chunk waits a minute for the step lock while another is READY.
+# If the lock stays held, the next chunk is staged too, and one hold then submits them all; with N
+# staged, or nothing more to stage, it waits as long as ever. Staged chunks count towards
+# --max-unsent, two results for each job --files-only found left to submit (it is given every
+# staged chunk's sample, so a job with pages of two chunks counts once). A later chunk that
+# fails to be received, staged or copied never holds back the staged ones: they are submitted
+# before the run ends with that failure, also when the lock stays held and they wait for the next
+# run. If a submission itself fails, the run ends with its status, all its chunks stay READY and
+# the next run stages them again first.
 # A step that fails leaves the chunk in the outbox for the next run; staging and submitting
 # skip what is already done, and staging checks what it staged before against its hashes, so
 # a chunk a crash left half-received or half-staged is received and staged again, never
@@ -97,7 +113,7 @@ ARGS=("$@") SUBSETS=false PRODUCER_FREE=""
 
 CAMPAIGN="" ENGINE="" OUTBOX=/var/lib/usnm-quality-feed/outbox SERVER=${SERVER_HOST:-} CT=${SERVER_CT:-}
 READERS=loc-hist,as,ours-ndlocr,ours-paddle,ours-surya,ours-tesseract
-BUNDLE=500 MAX_UNSENT=300 MAX_CHUNKS=1 MIN_FREE=40 WHAT_IF=false
+BUNDLE=500 MAX_UNSENT=300 MAX_CHUNKS=1 MIN_FREE=40 WHAT_IF=false SUBMIT_CHUNKS=1
 SHARE=/srv/usnm-boinc/project STEP=/usr/local/sbin/usnm-boinc-step
 QWEN_PLAN="" QWEN_MODELS="" QWEN_MAX_READY=1000 MAX_UNRESOLVED=2000 STEP_WINDOW=0
 PROMPT=1 QWEN_ROOT="" YIDDISH_ROOT="" YIDDISH_PROMPT=4 SUBMIT_BINARY="" STAGE_BINARY="" CROP_RULE="" CROP_RES="" REREAD="" QWEN_BUNDLE="" PAGE_RECORDS=""
@@ -114,6 +130,7 @@ while [ $# -gt 0 ]; do
     --bundle-size) BUNDLE=${2:-}; shift 2 ;;
     --max-unsent) MAX_UNSENT=${2:-}; shift 2 ;;
     --max-chunks) MAX_CHUNKS=${2:-}; shift 2 ;;
+    --submit-chunks) SUBMIT_CHUNKS=${2:-}; shift 2 ;;
     --min-free-gb) MIN_FREE=${2:-}; shift 2 ;;
     --what-if) WHAT_IF=true; shift ;;
     --qwen-subsets) SUBSETS=true; shift ;;
@@ -152,6 +169,8 @@ done
 [[ $READERS =~ ^[a-z0-9_,-]+$ ]] || die "--readers: comma-separated reader names"
 [[ $BUNDLE =~ ^[0-9]+$ && $MAX_UNSENT =~ ^[0-9]+$ && $MAX_CHUNKS =~ ^[0-9]+$ && $CT =~ ^[0-9]+$ && $MIN_FREE =~ ^[0-9]+$ ]] ||
   die "--bundle-size, --max-unsent, --max-chunks, --min-free-gb and --server-ct: numbers"
+[[ $SUBMIT_CHUNKS =~ ^[1-9][0-9]{0,2}$ ]] || die "--submit-chunks: 1 to 999"
+[ "$SUBMIT_CHUNKS" -eq 1 ] || [ -z "$QWEN_PLAN" ] || die "--submit-chunks: not with --qwen-engine-plan"
 [[ $SERVER =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "--server-host: a host name"
 [ -z "$PRODUCER_FREE" ] || $SUBSETS || die "--min-producer-free-gb: with --qwen-subsets only"
 [[ $QWEN_MAX_READY =~ ^[1-9][0-9]*$ ]] || die "--qwen-max-ready: a positive integer"
@@ -262,7 +281,7 @@ wait_for_step_window() {
 }
 # One bridge step, waiting its turn: the step that holds its lock may run for a while, and the
 # priority controller's steps come every few minutes. Tries for up to 30 minutes, then defers
-# to the next run (exit 75) rather than waiting into the service's timeout.
+# to the next run (status 75) rather than waiting into the service's timeout.
 run_step() {
   local i err
   err="$OUTBOX/.step-$CAMPAIGN-$$.err"
@@ -278,7 +297,7 @@ run_step() {
   done
   rm -f "$err"
   log "$2: the lock stayed held for 30 minutes; READY retained"
-  exit 75
+  return 75
 }
 
 # Copies chunk DIR into the BOINC server container's incoming/ for TARGET and runs quality_receive.py there, which
@@ -287,8 +306,9 @@ receive() {
   local dir=$1 target=$2 chunk inc
   chunk=$(basename "$dir")
   inc="$SHARE/quality/$target/incoming"
-  in_ct mkdir -p "$inc"
-  tar -C "$(dirname "$dir")" -cf - "$chunk" | in_ct tar -x --no-same-owner -C "$inc"
+  # Each step returns its own failure: `receive … || stop` turns errexit off in here.
+  in_ct mkdir -p "$inc" || return "$?"
+  tar -C "$(dirname "$dir")" -cf - "$chunk" | in_ct tar -x --no-same-owner -C "$inc" || return "$?"
   "${SSH[@]}" pct exec "$CT" -- python3 - --campaign "$target" --chunk "$chunk" \
     < "$HERE/quality_receive.py"
 }
@@ -303,8 +323,9 @@ next_ready() {
     return 0
   done
 }
-# Whether usnm_quality has room for chunk $1: unsent results and the BOINC server container's free space. Sets
-# UNSENT. Native Qwen has its own checks below.
+# Whether usnm_quality has room for chunk $1: unsent results, with the two per job of the chunks
+# staged but not submitted yet, and the BOINC server container's free space. Status 1 is no room,
+# 2 that it couldn't be read. Sets UNSENT. Native Qwen has its own checks below.
 room_for() {
   UNSENT=$(curl -fsS --max-time 30 -A usnewsmap-quality-ship/1 "$STATUS_URL" |
     python3 -c '
@@ -320,7 +341,11 @@ if not count.isascii() or not count.isdecimal():
     raise SystemExit("Invalid usnm_quality unsent count in server status")
 print(count)
 ')
-  [[ $UNSENT =~ ^[0-9]+$ ]] || die "couldn't read usnm_quality's unsent count"
+  if ! [[ $UNSENT =~ ^[0-9]+$ ]]; then
+    log "error: couldn't read usnm_quality's unsent count"
+    return 2
+  fi
+  UNSENT=$((UNSENT + 2 * STAGED_JOBS))
   if [ "$UNSENT" -gt "$MAX_UNSENT" ]; then
     log "usnm_quality has $UNSENT results unsent (over $MAX_UNSENT); $1 waits"
     return 1
@@ -331,7 +356,10 @@ free_space_for() {
   local free
   free=$(in_ct df --output=avail -B1G "$SHARE" "$SHARE/quality" "$SHARE/usnmocr/download" |
     tail -n +2 | sort -n | head -1 | tr -d ' G')
-  [[ $free =~ ^[0-9]+$ ]] || die "couldn't read CT $CT's free space"
+  if ! [[ $free =~ ^[0-9]+$ ]]; then
+    log "error: couldn't read CT $CT's free space"
+    return 2
+  fi
   if [ "$free" -lt "$MIN_FREE" ]; then
     log "CT $CT has $free GB free (under $MIN_FREE); $1 waits"
     return 1
@@ -461,15 +489,104 @@ if $SUBSETS; then
   exec python3 "$HERE/qwen_feed.py" --ship-subsets "${ARGS[@]}" --ship-lock-fd 9
 fi
 
+# The chunks staged in this run and not submitted yet, and the most jobs they still have to make.
+STAGED=() STAGED_JOBS=0 STAGED_SAMPLES=()
+# Submitted chunks (campaign/chunk) whose copies can't be freed yet: a later chunk's damaged bundle
+# holds a page of theirs. They stay READY, and are tried again after each later submission.
+UNFREED=()
+# Checks the files of chunk $chunk's jobs and copies them into the download tree, with no lock held.
+# Nothing is submitted, so a run that stops here goes on from what was copied. $1: at most so many
+# jobs. Prints how many jobs the chunk and the chunks staged before it have left to submit together:
+# a job can hold pages of several of them, and counts once. Those chunks' files aren't copied again.
+# Status 64: the server image can't, and copies the files while it submits.
+copy_files() {
+  local s args=()
+  for s in ${STAGED_SAMPLES[@]+"${STAGED_SAMPLES[@]}"} "$sample"; do args+=(--sample "$s"); done
+  # shellcheck disable=SC2016  # expanded in the container
+  in_ct podman exec usnm-boinc-server timeout --signal=TERM --kill-after=30s 30m sh -c \
+    'case "$(usnm-boinc quality submit --help)" in
+      *--files-only*) exec usnm-boinc quality submit "$@" --files-only ;;
+      *) exit 64 ;;
+    esac' sh \
+    --root "/project/quality/$target" --project /project/usnmocr --max-units "$1" "${args[@]}"
+}
+# Submits every staged chunk in one hold of the step lock, waiting up to $1 seconds for it, then
+# frees their copies and takes them out of the outbox. Status 75: the lock stayed held.
+submit_staged() {
+  local c freed rc=0 waiting
+  [ "${#STAGED[@]}" -gt 0 ] || return 0
+  # The receive ahead ends before the step lock is taken, so it never lengthens a hold, and
+  # before a chunk frees its copies, so a page both chunks hold keeps its scan.
+  receive_ahead_done
+  log "${STAGED[*]}: submission waiting for the step lock"
+  # The status page caches its counts for a minute; the controller's next tick reads the queue
+  # these units joined, as after the bridge step. --help reads nothing, so asking for it here
+  # costs no time and can't disagree with the image that submits. The samples' paths hold no
+  # spaces (checked when the chunk was received), so they go as one argument. The count of jobs, the
+  # two arguments after it, is from before the lock. It bounds an image that submits the whole
+  # campaign; with the samples named, every job of theirs goes, also one staged or repaired since.
+  # shellcheck disable=SC2016  # expanded in the container
+  in_ct flock -w "$1" -E 75 /run/usnm-boinc-step.lock podman exec usnm-boinc-server \
+    timeout --signal=TERM --kill-after=30s 30m sh -c \
+    'samples=$1; shift
+    case "$(usnm-boinc quality submit --help)" in
+      *--files-prechecked*)
+        shift 2
+        for s in $samples; do set -- "$@" --sample "$s"; done
+        set -- "$@" --max-units 1000000 --files-prechecked ;;
+    esac
+    usnm-boinc quality submit "$@" && rm -f /project/usnmocr/html/cache/f2/server_status.php_job_status' sh \
+    "${STAGED_SAMPLES[*]}" --max-units "$STAGED_JOBS" \
+    --root "/project/quality/$target" --project /project/usnmocr || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  waiting=(${UNFREED[@]+"${UNFREED[@]}"} "${STAGED[@]/#/$target/}") UNFREED=()
+  for c in "${waiting[@]}"; do
+    rc=0
+    freed=$("${SSH[@]}" pct exec "$CT" -- python3 - --campaign "${c%/*}" --chunk "${c##*/}" --after-submit \
+      < "$HERE/quality_receive.py") || rc=$?
+    if [ "$rc" -eq 3 ]; then
+      log "${c##*/}: submitted, but a later chunk's bundle holds a page of it; READY retained until that one is submitted"
+      UNFREED+=("$c")
+      continue
+    fi
+    [ "$rc" -eq 0 ] || exit "$rc"
+    c=${c##*/}
+    rm -rf "${OUTBOX:?}/$CAMPAIGN/$c" || exit "$?"
+    log "$c: submitted, $freed on the server, and removed from the outbox"
+    shipped=$((shipped + 1))
+  done
+  STAGED=() STAGED_JOBS=0 STAGED_SAMPLES=()
+}
+# As submit_staged, with the long wait; ends the run if it can't submit. $1: the status to end with
+# when the lock stayed held, else 75.
+submit_or_exit() {
+  local rc=0
+  submit_staged 1800 || rc=$?
+  if [ "$rc" -eq 75 ]; then
+    log "${STAGED[*]}: the lock stayed held for 30 minutes; READY retained"
+    rc=${1:-75}
+  fi
+  [ "$rc" -eq 0 ] || exit "$rc"
+}
+# Ends the run with status $1 after a chunk failed, once the chunks staged before it are submitted:
+# the next run would meet the same failure first, and they would never go out. The service takes 75
+# for a success, so a held lock must not hide that failure; a failed submission has its own status.
+stop() {
+  submit_or_exit "$1"
+  exit "$1"
+}
+
 shipped=0 last=""
-while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
+while [ "$((shipped + ${#STAGED[@]}))" -lt "$MAX_CHUNKS" ]; do
   chunk=$(next_ready "$last")
   [ -n "$chunk" ] || break
   last=$chunk dir="$OUTBOX/$CAMPAIGN/$chunk"
-  [ ! -f "$OUTBOX/.qwen-transactions/$CAMPAIGN/$chunk/parent.json" ] ||
-    die "$chunk: frozen subset parent exists; resume with --qwen-subsets, never whole-chunk replay"
+  if [ -f "$OUTBOX/.qwen-transactions/$CAMPAIGN/$chunk/parent.json" ]; then
+    log "error: $chunk: frozen subset parent exists; resume with --qwen-subsets, never whole-chunk replay"
+    stop 1
+  fi
   pages=$(cat "$dir/READY")
-  target=$CAMPAIGN version=1 bundle=""
+  target=$CAMPAIGN version=1 bundle="" rc=0
   if [ -n "$QWEN_PLAN" ]; then
     [[ $pages =~ ^[1-9][0-9]*$ && $pages -le 490 ]] || die "$chunk: invalid bounded READY page count"
     target=$QWEN_ROOT version=$PROMPT bundle=$QWEN_BUNDLE
@@ -494,10 +611,12 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
   [ "$version" != 5 ] || eng=(${ENGLISH[@]+"${ENGLISH[@]}"})
   UNSENT=native-fresh-pair-gated
   if [ -z "$QWEN_PLAN" ]; then
-    room_for "$chunk" || break
+    room_for "$chunk" || rc=$?
   else
-    free_space_for "$chunk" || break
+    free_space_for "$chunk" || rc=$?
   fi
+  [ "$rc" -ne 1 ] || break
+  [ "$rc" -eq 0 ] || stop 1
   if [ -n "$QWEN_PLAN" ]; then
     # Ends the run: the held-page pass below would publish what an earlier run staged of this chunk.
     pool_room_for "$pages" "$chunk" ||
@@ -524,14 +643,16 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
     out=$(cat "$AHEAD_OUT")
     AHEAD=""
   else
-    out=$(receive "$dir" "$target")
+    out=$(receive "$dir" "$target") || stop "$?"
   fi
   IFS=$'\t' read -r sample langs n <<< "$out"
-  [[ $sample =~ ^/project/quality/$target/incoming/$chunk/sample.jsonl$ && $langs =~ ^[a-z,]+$ && $n =~ ^[0-9]+$ ]] ||
-    die "$chunk: unexpected receive output: $out"
+  if ! [[ $sample =~ ^/project/quality/$target/incoming/$chunk/sample.jsonl$ && $langs =~ ^[a-z,]+$ && $n =~ ^[0-9]+$ ]]; then
+    log "error: $chunk: unexpected receive output: $out"
+    stop 1
+  fi
   log "$chunk: received $n pages ($langs); staging"
   # Receive the next chunk while this one stages: CPU path only, and only with room for it.
-  if [ -z "$QWEN_PLAN" ] && [ $((shipped + 1)) -lt "$MAX_CHUNKS" ]; then
+  if [ -z "$QWEN_PLAN" ] && [ $((shipped + ${#STAGED[@]} + 1)) -lt "$MAX_CHUNKS" ]; then
     ahead=$(next_ready "$chunk")
     if [ -n "$ahead" ] && free_space_for "$ahead"; then
       log "$ahead: receiving while $chunk stages"
@@ -542,7 +663,7 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
     --var "QUALITY_CAMPAIGN=$target" --var "QUALITY_SAMPLE=$sample" --var "QUALITY_GROUP=$target" \
     --var "QUALITY_SCANS_DIR=/project/quality/$target/scans" --var "QUALITY_READERS=$READERS" \
     --var "QUALITY_ENGINE_IMAGE=$ENGINE" --var "QUALITY_LANGS=$langs" \
-    --var "QUALITY_BUNDLE_SIZE=$BUNDLE" --var "QUALITY_MAX=$((n + 10))" --wait-mins 45
+    --var "QUALITY_BUNDLE_SIZE=$BUNDLE" --var "QUALITY_MAX=$((n + 10))" --wait-mins 45 || stop "$?"
   log "$chunk: staged; submitting"
   if [ -n "$QWEN_PLAN" ]; then
     # Native admission, shared models, scientific identities and DB quorum are checked
@@ -595,30 +716,43 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
       continue
     fi
   fi
-  # The receive ahead ends before the step lock is taken, so it never lengthens a hold, and
-  # before this chunk frees its copies, so a page both chunks hold keeps its scan.
-  receive_ahead_done
-  log "$chunk: submission waiting for the step lock"
-  # The status page caches its counts for a minute; the controller's next tick reads the queue
-  # these units joined, as after the bridge step.
-  if in_ct flock -w 1800 -E 75 /run/usnm-boinc-step.lock podman exec usnm-boinc-server \
-    timeout --signal=TERM --kill-after=30s 30m sh -c \
-    'usnm-boinc quality submit "$@" && rm -f /project/usnmocr/html/cache/f2/server_status.php_job_status' sh \
-    --root "/project/quality/$target" --project /project/usnmocr \
-    --max-units "$(((n + BUNDLE - 1) / BUNDLE + 5))"; then
-    :
-  else
-    rc=$?
-    [ "$rc" -ne 75 ] || log "$chunk: the lock stayed held for 30 minutes; READY retained"
-    exit "$rc"
+  # Packing may split a chunk further than --bundle-size does, so this is only for a submission
+  # that no count came before.
+  jobs=$((STAGED_JOBS + (n + BUNDLE - 1) / BUNDLE + 5))
+  if [ -z "$QWEN_PLAN" ]; then
+    log "$chunk: copying its files to the download tree, outside the step lock"
+    # Each job holds at least one of the chunk's pages.
+    counted=$(copy_files "$((STAGED_JOBS + n))") || rc=$?
+    if [ "$rc" -eq 64 ]; then
+      # Such an image submits the whole campaign, so no other chunk may be staged before it does.
+      log "this server image copies the files while it submits; one chunk a submission"
+      SUBMIT_CHUNKS=1
+    elif [ "$rc" -ne 0 ]; then
+      stop "$rc"
+    elif ! [[ $counted =~ ^[0-9]+$ ]]; then
+      log "error: $chunk: unexpected count of jobs to submit: $counted"
+      stop 1
+    else
+      jobs=$counted
+    fi
   fi
-  freed=$("${SSH[@]}" pct exec "$CT" -- python3 - --campaign "$target" --chunk "$chunk" --after-submit \
-    < "$HERE/quality_receive.py")
-  rm -rf "$dir"
-  log "$chunk: submitted, $freed on the server, and removed from the outbox"
-  shipped=$((shipped + 1))
+  STAGED+=("$chunk") STAGED_JOBS=$jobs STAGED_SAMPLES+=("$sample")
+  if [ "${#STAGED[@]}" -lt "$SUBMIT_CHUNKS" ] && [ $((shipped + ${#STAGED[@]})) -lt "$MAX_CHUNKS" ] &&
+    [ -n "$(next_ready "$chunk")" ]; then
+    rc=0
+    submit_staged 60 || rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ] || exit "$rc"
+    [ "$rc" -ne 75 ] || log "the step lock is held; ${STAGED[*]}: submitted with the next chunk"
+  else
+    submit_or_exit
+  fi
 done
+submit_or_exit
 log "shipped $shipped chunk(s)"
+if [ "${#UNFREED[@]}" -gt 0 ]; then
+  log "error: ${UNFREED[*]##*/}: pages in another chunk's bundle that isn't submitted; the next run tries again"
+  exit 1
+fi
 # With bundles and no chunk this run, publish held pages whose hold has run out (#1435), so a
 # feed that stops sending chunks doesn't leave them waiting. Admission counts every held page.
 # Only inside a step window (it never waits for one), and only when a page is held or a staged

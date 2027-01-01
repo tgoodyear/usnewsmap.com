@@ -153,6 +153,23 @@ pub(crate) fn atomic_download(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     atomic_with_permissions(path, bytes, permissions)
 }
 
+/// Gives a download file that is there already, and its directory, the access [`atomic_download`]
+/// gives a new one: both gain any missing bits of 0644 and 0755, and the file's bytes, inode and
+/// modification time stay.
+pub(crate) fn public_download(path: &Path) -> anyhow::Result<()> {
+    public_dirs(path.parent().context("no parent directory")?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = open_regular(path)?;
+        let mode = file.metadata()?.permissions().mode() & 0o7777;
+        if mode & 0o644 != 0o644 {
+            file.set_permissions(std::fs::Permissions::from_mode(mode | 0o644))?;
+        }
+    }
+    Ok(())
+}
+
 /// Creates missing directories as exactly 0755 whatever the umask, so the
 /// web-server identity can traverse new download fan-out directories. Existing
 /// directories, including ones made by a concurrent caller, gain any missing

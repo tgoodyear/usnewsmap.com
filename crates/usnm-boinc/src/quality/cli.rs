@@ -114,12 +114,26 @@ pub enum QualityCommands {
         /// Ordered JSON array of source doc_ids; never publish unrelated pending jobs.
         #[arg(long)]
         members: Option<PathBuf>,
+        /// Only the units that hold pages of this staging sample (JSONL), which are the ones
+        /// staging it checks and repairs. Give it again for each further sample. Without it, every
+        /// staged unit of the root.
+        #[arg(long, conflicts_with = "members")]
+        sample: Vec<PathBuf>,
         #[arg(long)]
         root: PathBuf,
         #[arg(long)]
         project: PathBuf,
         #[arg(long, default_value_t = 100)]
         max_units: usize,
+        /// Check every staged unit's files and copy them into the download tree, submit nothing,
+        /// and exit. It needs no step lock; run it before the submission that does. --max-units
+        /// bounds the units it copies. Prints how many units are left to submit, copied or not.
+        #[arg(long, conflicts_with = "files_prechecked")]
+        files_only: bool,
+        /// Submit what an earlier `--files-only` run copied: a unit whose files are unchanged since
+        /// goes straight to create_work, any other is checked and copied first.
+        #[arg(long)]
+        files_prechecked: bool,
     },
     /// Write a unit from local files, to check a host or the image without LoC or BOINC.
     LocalUnit {
@@ -559,17 +573,29 @@ pub async fn run(command: QualityCommands) -> anyhow::Result<()> {
             root,
             project,
             max_units,
+            sample,
+            files_only,
+            files_prechecked,
         } => {
             let s = x::submit::run_selected(
                 &x::submit::Options {
                     root,
                     project,
                     max_units,
+                    samples: sample,
+                    files: match (files_only, files_prechecked) {
+                        (true, _) => x::submit::Files::Only,
+                        (false, true) => x::submit::Files::Prechecked,
+                        (false, false) => x::submit::Files::Copy,
+                    },
                 },
                 members.as_deref(),
             )
             .await?;
             eprintln!("{s:?}");
+            if files_only {
+                println!("{}", s.pending);
+            }
         }
         QualityCommands::LocalUnit {
             page,
