@@ -90,6 +90,7 @@ STAGED_META_DIR = f"{WAVE9_ROOT}/staged_meta"
 BATCH_INDEX_DIR = f"{WAVE9_ROOT}/batch_index"
 LOCKS_DIR = f"{WAVE9_ROOT}/locks"
 LOCAL_LOCKS_DIR = "/tmp/w9_local_locks"
+LOCAL_WORK_DIR = "/tmp"
 FW_DIR = f"{WAVE9_ROOT}/function-words"
 PLACES_PATH = f"{WAVE9_ROOT}/places.txt"
 SHARED_MANIFEST = f"{WAVE9_ROOT}/wave9_manifest.parquet"
@@ -1964,7 +1965,7 @@ def process_shard(shard_idx):
     my_batches = [b for i, b in enumerate(all_batches) if (i % NUM_SHARDS) == shard_idx]
     tier0_target_pages = sum(b[2] for b in my_batches if b[3] == 0)
 
-    work_dir = f"/tmp/w9-s{shard_idx}"
+    work_dir = f"{LOCAL_WORK_DIR}/w9-s{shard_idx}"
     scans_dir = f"{work_dir}/scans"
     texts_dir = f"{work_dir}/texts"
     stage_dir = f"{work_dir}/stage"
