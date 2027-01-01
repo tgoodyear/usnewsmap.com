@@ -10,6 +10,7 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use usnm_ocr_contract::boinc::{is_sha256, sha256, MAX_SCAN};
+use usnm_ocr_contract::jp2;
 use usnm_ocr_contract::trial::{
     check_campaign, Control, Engine, Model, Scan, CONTROL, MAX_MODEL, VERSION,
 };
@@ -48,13 +49,28 @@ struct Row {
     production_text_sha256: Option<String>,
 }
 
+/// Why no OCR worker could read all of a scan. Production's scans are JP2s and JPEGs.
+fn unreadable(scan: &[u8]) -> Option<String> {
+    if scan.is_empty() {
+        return Some("the scan is empty".into());
+    }
+    if jp2::is_jp2(scan) {
+        return jp2::truncation(scan).map(|reason| format!("the scan is cut short: {reason}"));
+    }
+    if !scan.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("the scan is neither a JP2 nor a JPEG".into());
+    }
+    // A decoder pads the rest of a JPEG that was cut short, so its readings would look whole.
+    let end = scan.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    (!scan[..end].ends_with(&[0xFF, 0xD9]))
+        .then(|| "the scan is cut short: the JPEG has no end-of-image marker".into())
+}
+
 /// The scan at `path`, or why its page can't be sent.
 fn usable_scan(scans: &[PathBuf], path: &Path) -> anyhow::Result<Scan> {
     let bytes = read(&find_scan(scans, path)?, MAX_SCAN)?;
-    ensure!(!bytes.is_empty(), "the scan is empty");
-    // The worker would refuse it on every computer it went to.
-    if let Some(reason) = usnm_ocr_contract::jp2::truncation(&bytes) {
-        bail!("the scan is cut short: {reason}");
+    if let Some(reason) = unreadable(&bytes) {
+        bail!(reason);
     }
     Ok(Scan {
         sha256: sha256(&bytes),

@@ -110,6 +110,16 @@ pub(super) fn verify_file(path: &Path, expected: &prepare::Staged) -> anyhow::Re
     Ok(())
 }
 
+/// The file that becomes `destination` once it is whole. A copy that is killed leaves it, so its
+/// name starts with the destination's: it can be told whose it is.
+pub(crate) fn partial(destination: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
+    let mut name = destination.file_name().context("no name")?.to_owned();
+    name.push(".tmp");
+    Ok(tempfile::Builder::new()
+        .prefix(&name)
+        .tempfile_in(destination.parent().context("no parent")?)?)
+}
+
 pub(crate) fn publish_original(
     destination: &Path,
     source: &Path,
@@ -122,7 +132,7 @@ pub(crate) fn publish_original(
     }
     let parent = destination.parent().context("no parent")?;
     crate::public_dirs(parent)?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut staged = partial(destination)?;
     std::io::copy(&mut std::fs::File::open(source)?, staged.as_file_mut())?;
     verify_file(staged.path(), expected)?;
     #[cfg(unix)]

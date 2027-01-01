@@ -148,7 +148,7 @@ pub(super) async fn run_with(command: TrialCommands, free: FreeBytes<'_>) -> any
             eprintln!("{s:?}");
             anyhow::ensure!(
                 s.skipped.is_empty(),
-                "{} page(s) not sent: the scan is gone or is not the staged one",
+                "{} page(s) not sent, for the reasons above",
                 s.skipped.len()
             );
         }

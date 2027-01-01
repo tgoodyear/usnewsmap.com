@@ -43,7 +43,8 @@ pub struct Summary {
     pub submitted: usize,
     pub already: usize,
     pub uncertain: usize,
-    /// Pages whose scan is gone or is not the staged one. A later run tries them again.
+    /// Pages whose scan is gone or is not the staged one, or has another file under its name in the
+    /// download tree. A later run tries them again.
     pub skipped: Vec<Refused>,
 }
 
@@ -197,6 +198,27 @@ async fn publish(
     gold::publish_original(&destination, source, staged)
 }
 
+/// A page's scan as it was staged, when it can be sent. `there` is its place in the download tree,
+/// which may hold it already. Another file there is for a person to look at.
+fn scan_to_send(
+    opts: &Options,
+    page: &Page,
+    there: &Path,
+) -> anyhow::Result<(prepare::Staged, PathBuf)> {
+    let source = find_scan(&opts.scans, &page.path)?;
+    let scan = staged(&source, &page.scan.sha256, page.scan.bytes)?;
+    if there.exists() {
+        let (bytes, _, sum) =
+            prepare::md5_sha256(there).with_context(|| format!("reading {}", there.display()))?;
+        ensure!(
+            bytes == scan.bytes && sum == scan.sha256,
+            "{} has the scan's name and other bytes; check it and remove it",
+            there.display()
+        );
+    }
+    Ok((scan, source))
+}
+
 /// A page to send, checked against what the campaign records.
 struct Planned {
     page: Page,
@@ -207,10 +229,11 @@ struct Planned {
     scan: prepare::Staged,
 }
 
-/// The first `max` of `due` whose scan is still the staged one. One bad scan must not keep the
+/// The first `max_units` of `due` whose scan can be sent. One bad scan must not keep the
 /// other pages from being sent, so those before the last one planned are in `skipped`.
-fn plan(
+async fn plan(
     opts: &Options,
+    project: &Path,
     campaign: &Campaign,
     due: &[&Page],
     skipped: &mut Vec<Refused>,
@@ -227,9 +250,8 @@ fn plan(
             "{}: the staged job is not the manifest's",
             page.doc_id
         );
-        let found = find_scan(&opts.scans, &page.path)
-            .and_then(|file| Ok((staged(&file, &page.scan.sha256, page.scan.bytes)?, file)));
-        match found {
+        let there = gold::hier_path(project, &scan_physical(&page.scan.sha256)).await?;
+        match scan_to_send(opts, page, &there) {
             Ok((scan, source)) => planned.push(Planned {
                 page: (*page).clone(),
                 job,
@@ -284,7 +306,7 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
     }
 
     // Everything is read and counted before the first file is written.
-    let planned = plan(opts, &campaign, &due, &mut summary.skipped)?;
+    let planned = plan(opts, &project, &campaign, &due, &mut summary.skipped).await?;
     if planned.is_empty() {
         return Ok(summary);
     }

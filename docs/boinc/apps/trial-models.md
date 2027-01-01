@@ -54,10 +54,12 @@ differs, or when another app or plan class takes the number.
 | Where                                                    | What it does with batch 7301                                            |
 | -------------------------------------------------------- | ----------------------------------------------------------------------- |
 | scheduler (`patch-server-apple-gpu.py`)                  | sends it with plan class `docker` only; other plan classes never get it |
-| batch inventory (`batch-inventory.py`)                   | leaves it out of each app's count, and doesn't open `results/7301`      |
+| batch inventory (`batch-inventory.py`)                   | leaves it out of each app's counts, and doesn't open `results/7301`     |
 | queue monitor (`feed_collect.py`)                        | counts it neither as queued work nor as a sign of a submit              |
 | server status page (`patch-status-trials.py`)            | leaves it out of each app's unsent and in-progress counts               |
 | results of a new app version (`app-version-outcomes.py`) | counts it neither for nor against the version                           |
+| hold of an app version (`app-version-hold.php`)          | counts its unfinished units apart; only production's stop a hold        |
+| work per computer (`throughput-collect.py`)              | leaves it out of each computer's `usnm_ocr` results and run times       |
 
 Production's controller takes its backlog from the batch inventory, so a trial never looks like one.
 
@@ -69,7 +71,14 @@ and work summary pages, and the weekly export).
 
 A trial reaches only the platforms where a `usnm_ocr` version that can read `trial.json` is live.
 Every unit is pinned to one version number, so that number must be live there. A platform where it
-is on hold, or was never published, gets no units, and its computers go on with production work.
+is on hold, or was never published, gets no units.
+
+Trial units without a target can still cost such a platform production work. The scheduler looks up
+an app's version once for each request and keeps the answer. If the first `usnm_ocr` unit it comes to
+is pinned to a version the computer can't get, the answer is that there is none, and the computer
+gets no `usnm_ocr` work in that request. This can happen on each request for as long as such units
+wait to be sent. A unit sent with `TRIAL_TARGET_HOST` is offered to that computer only, so it has no
+effect on others.
 
 Which platforms are live changes with each release, so look before you submit. The project's
 `apps.php` page lists the newest live version of each platform under each app. It leaves out
@@ -83,12 +92,17 @@ on that page is 116 in `TRIAL_APP_VERSION_NUM`.
 2. Sign it and [publish it on hold](app-release.md#held-versions) for every platform that has the
    live version.
 3. Build the server's base image and the server image from such a commit, and roll the server. Until
-   then there are no `trial-submit` and `trial-collect` steps, and the scheduler refuses batch 7301:
-   its log says `App version for assigned WU not found`, and the units are never sent.
+   then there are no `trial-submit` and `trial-collect` steps, and the scheduler never sends a unit
+   of batch 7301. For a unit sent with `TRIAL_TARGET_HOST` its log says
+   `App version for assigned WU not found`. Other units stay unsent with no line in the log.
 4. Take the version through the [version checkout](version-checkout.md), including the
    `min_version` check, so that production units pinned to the live version stay loaded.
-5. Release the version on every container platform before any trial without a target. A computer
-   with no version for a unit can otherwise get no `usnm_ocr` work in that request.
+5. Release the version on every container platform that has the live version, before any trial
+   without a target. When it has to stay on hold on one of them, [that platform's computers can lose
+   production work](#platforms). Send trials only with `TRIAL_TARGET_HOST` then. If units without a
+   target are needed all the same, ask for approval of that loss first, keep few units open
+   (`TRIAL_MAX`, `TRIAL_MAX_UNFINISHED`), and watch that the platform's computers still get
+   `usnm_ocr` work. If they don't, [cancel the unsent units](#cancel-a-campaigns-unsent-units).
 6. Check that the database has no workunit in the batch yet. This must print 0:
 
    ```sql
@@ -107,7 +121,7 @@ The page list has one JSON object per line:
 
 - `doc_id` names the page's files: at most 128 letters, digits, `_` and `-`.
 - `scan` is a path under a directory of `--scans`. For a kept scan it starts with `keep/` or
-  `buffer/`. The scan can be a JP2 or another format the OCR worker reads.
+  `buffer/`. The scan is a JP2 or a JPEG.
 - `production_text_sha256` is the sha256 of the text production has for the page, when it is known.
   Collection then says whether the control is the same text. It can be left out.
 
@@ -133,9 +147,10 @@ each. A model's name is 1 to 32 of `a-z`, `0-9` and `_`, and can't be `eng`.
 its checksum, each model's checksum, each page's scan, checksum and unit name, and the settings of
 every submit. The models are copied to `models/`.
 
-A page whose scan is missing, empty, too large, cut short or can't be read isn't staged. It is
-listed in `campaign.json` with the reason, and the command prints how many there are. When no page
-can be sent, the command fails and writes no `campaign.json`.
+A page whose scan is missing, empty, too large, cut short, or neither a JP2 nor a JPEG isn't staged.
+(A JPEG is cut short when it has no end-of-image marker at its end.) It is listed in `campaign.json`
+with the reason, and the command prints how many there are. When no page can be sent, the command
+fails and writes no `campaign.json`.
 
 ### 2. Submit
 
@@ -186,9 +201,12 @@ The step looks for the scans in the directories that the host's `kept-scans` fil
 `/project/handoff-scans` when the host has no such file. `TRIAL_SCANS` names others, separated by
 colons, as the step's container sees them.
 
-A page whose scan is gone or is no longer the staged file isn't sent. The step sends the other
-pages, prints each such page with the reason, and then fails. Running it again tries those pages
-again.
+A page isn't sent when its scan is gone or is no longer the staged file, or when the download tree
+has a file under the scan's name with other bytes. The step sends the other pages, prints each such
+page with the reason, and then fails. Running it again tries those pages again. The step never
+replaces a file in the download tree: find out where the one it names came from, and remove it when
+no unfinished unit uses it. A wrong file under a model's name stops the step, since every page needs
+the model.
 
 Running the step again sends only pages that haven't been sent. `submitting` is written in the
 page's directory before the unit is made, and becomes `submitted` after. A page left at
@@ -203,7 +221,8 @@ or the computer never asks for it, the unit stays open and the page stays `pendi
 `settle --app usnm_ocr --any-name` cancels such units, and the page is then `failed` in the next
 collection. It also takes every other stranded unit of `usnm_ocr` that was sent to one computer, so
 read the preview and its list before `--apply`. A unit the computer never asked for is on the list
-only after its deadline of 3 days.
+only after its deadline of 3 days. Look at the preview now and then: the batch inventory's count of
+stranded units leaves trials out.
 
 ### 3. Collect
 
@@ -220,11 +239,14 @@ more results arrive.
 | --------------- | --------------------------------------------------------------------------- |
 | `collected`     | the result is whole and is of this job; `readings` has each model's outcome |
 | `refused`       | the files are damaged, or are of another job; `reason` says what was wrong  |
-| `failed`        | BOINC gave up on the unit                                                   |
+| `failed`        | BOINC gave up on the unit, or it was cancelled                              |
 | `pending`       | submitted, with no result yet, or a failed unit for one computer            |
 | `uncertain`     | left at `submitting`                                                        |
 | `not_submitted` | staged only                                                                 |
 | `not_staged`    | the page couldn't be sent                                                   |
+
+A `refused` or `failed` page isn't sent again in its campaign. To try it again, stage it in a new
+campaign.
 
 `control_is_production_text` is `false` when the control differs from production's text, and `null`
 when the page list gave no text. Such a page is reported and kept. `engine_base` is the Tesseract
@@ -281,19 +303,71 @@ The assimilator's files and every input file in the download tree stay until som
 The project's `file_deleter` runs with `--preserve_wu_files`, so it removes none of a unit's input
 files. Each computer also keeps the models it was sent, for its later units.
 
+Collect the campaign once more before you remove anything. A page that is `collected`, `refused` or
+`failed` keeps its line in `out/index.jsonl` in later collections, when its files are no longer on
+the server. That file is then the only record of it, so don't delete it. Without its line, the page
+would be `pending` again.
+
 When a campaign is collected and none of its units is unfinished, its `usnm_trial_<sha256>_json`
 files can go. Keep its files in `results/7301` until then, and for as long as the campaign has pages
 to send: without them [the step](#limits) takes its finished units for unfinished ones. Its
 `usnm_trial_scan_<sha256>` and `usnm_trial_model_<sha256>` files can go when no unfinished unit of
-**any** campaign uses them. Ask for approval first.
+**any** campaign uses them. BOINC writes an `.md5` file beside each of the three kinds: remove it
+with its file. A copy that was killed leaves a file with one of these names and `.tmp` and a few
+characters after it. It can go when no submit is running. Ask for approval first.
 
 ## Stop a trial
 
 1. Stop submitting.
-2. Cancel the campaign's unsent units.
-3. Put the version [on hold](app-release.md#held-versions). `app-version-hold.php` refuses while
-   unfinished units are pinned to it.
-
-Units for one computer that stay unsent are [settled](#units-for-one-computer).
+2. [Cancel the campaign's unsent units](#cancel-a-campaigns-unsent-units). Units that a computer has
+   already can finish, and their results can be collected.
+3. If the version itself is at fault, put it [on hold](app-release.md#held-versions).
+   `app-version-hold.php` refuses while production units are pinned to it. Trial units don't stop it,
+   so that a release that fails its checks can always be held again. It prints how many there are as
+   `stranded_trial_workunits`. They get no more results while the version is on hold, so cancel them
+   too.
 
 No production data has to be undone.
+
+### Cancel a campaign's unsent units
+
+Cancel each unit by its name. Never use `cancel_jobs` with two ID numbers: it cancels every unit
+between them, and production's units are there too.
+
+1. Write the names of the campaign's units to a file, from its `campaign.json`:
+
+   ```sh
+   jq -r '.pages[].workunit' CAMPAIGN_DIR/campaign.json | sort > campaign-units.txt
+   ```
+
+2. List the trial units that no computer has and that have no result. This query only reads. Save its
+   output, without a heading, as `open-units.txt`:
+
+   ```sql
+   SELECT w.name FROM workunit w
+   WHERE w.batch = 7301 AND w.error_mask = 0 AND w.canonical_resultid = 0
+     AND w.assimilate_state = 0
+     AND NOT EXISTS (
+       SELECT 1 FROM result r WHERE r.workunitid = w.id
+         AND (r.server_state = 4 OR (r.server_state = 5 AND r.outcome = 1)))
+   ORDER BY w.name;
+   ```
+
+   `server_state` 4 is a result in progress. 5 with `outcome` 1 is one that succeeded.
+
+3. Keep the names that are in both, and look at how many there are:
+
+   ```sh
+   grep -Fxf campaign-units.txt open-units.txt > cancel-units.txt
+   wc -l cancel-units.txt
+   ```
+
+4. Ask for approval of that list. Then, in the project directory on the server:
+
+   ```sh
+   while read -r unit; do bin/cancel_jobs --name "$unit" < /dev/null || break; done < cancel-units.txt
+   ```
+
+If a computer is sent a unit between steps 2 and 4, its work on that page is lost. So do them one
+right after the other. The cancelled pages are `failed` in the next collection. This also settles
+units sent to one computer.

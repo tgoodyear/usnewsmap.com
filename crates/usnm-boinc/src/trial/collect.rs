@@ -6,10 +6,14 @@
 //!
 //! - `<doc id>/<model>.txt` and `<doc id>/<model>.xml` for each reading, `eng` being the control
 //! - `index.jsonl`: one line for every page of the campaign, whatever became of it
+//!
+//! A page that an earlier run found finished keeps its line when its files are no longer in the
+//! spool, so that the spool can be cleaned up.
 use super::campaign::{unit_dir, Campaign, Page};
 use crate::{atomic, read};
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use usnm_ocr_contract::trial::{
     max_layouts, max_texts, Job, Outcome, Result as TrialResult, BATCH, LAYOUTS_FILE, MAX_RESULT,
@@ -38,6 +42,54 @@ pub struct Summary {
     pub pending: usize,
     /// Never submitted, or uncertain.
     pub not_submitted: usize,
+}
+
+impl Summary {
+    fn count(&mut self, row: &Value) {
+        match row["status"].as_str() {
+            Some("collected") => {
+                self.collected += 1;
+                self.control_differs += usize::from(row["control_is_production_text"] == false);
+                self.failed_readings += row["readings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["outcome"].get("failed").is_some())
+                    .count();
+            }
+            Some("refused") => self.refused += 1,
+            Some("failed") => self.failed += 1,
+            Some("pending") => self.pending += 1,
+            _ => self.not_submitted += 1,
+        }
+    }
+}
+
+/// The lines of the pages that the last run into `out` found finished, by their workunits.
+fn finished(out: &Path, campaign: &str) -> anyhow::Result<HashMap<String, Value>> {
+    let path = out.join("index.jsonl");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut rows = HashMap::new();
+    for line in text.lines() {
+        let row: Value =
+            serde_json::from_str(line).with_context(|| format!("reading {}", path.display()))?;
+        // Its index would be lost, and its pages' readings mixed with this one's.
+        ensure!(
+            row["campaign"] == campaign,
+            "{} is another campaign's; use an --out for each",
+            path.display()
+        );
+        if let (Some("collected" | "refused" | "failed"), Some(wu)) =
+            (row["status"].as_str(), row["workunit"].as_str())
+        {
+            rows.insert(wu.to_owned(), row);
+        }
+    }
+    Ok(rows)
 }
 
 /// Where BOINC's assimilator puts the trials' results. It makes the directory with the first one.
@@ -69,29 +121,24 @@ fn load(job: &Job, file: impl Fn(&str) -> PathBuf) -> anyhow::Result<Got> {
 }
 
 /// Writes one page's readings. Returns what the index says of them.
-fn write(out: &Path, page: &Page, got: &Got, summary: &mut Summary) -> anyhow::Result<Value> {
+fn write(out: &Path, page: &Page, got: &Got) -> anyhow::Result<Value> {
     let dir = out.join(&page.doc_id);
     let mut matches = None;
     for (i, r) in got.result.readings.iter().enumerate() {
-        match &r.outcome {
-            Outcome::Ok { text, layout } => {
-                atomic(&dir.join(format!("{}.txt", r.name)), text.of(&got.texts)?)?;
-                atomic(
-                    &dir.join(format!("{}.xml", r.name)),
-                    layout.of(&got.layouts)?,
-                )?;
-                if i == 0 {
-                    matches = page
-                        .production_text_sha256
-                        .as_ref()
-                        .map(|p| *p == text.sha256);
-                }
+        if let Outcome::Ok { text, layout } = &r.outcome {
+            atomic(&dir.join(format!("{}.txt", r.name)), text.of(&got.texts)?)?;
+            atomic(
+                &dir.join(format!("{}.xml", r.name)),
+                layout.of(&got.layouts)?,
+            )?;
+            if i == 0 {
+                matches = page
+                    .production_text_sha256
+                    .as_ref()
+                    .map(|p| *p == text.sha256);
             }
-            Outcome::Failed { .. } => summary.failed_readings += 1,
         }
     }
-    summary.collected += 1;
-    summary.control_differs += usize::from(matches == Some(false));
     Ok(json!({
         "completed_at": got.result.completed_at,
         // null when the page list gave no production text.
@@ -110,6 +157,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         opts.project.display()
     );
     let spool = spool(&opts.project);
+    let mut finished = finished(&opts.out, &campaign.campaign)?;
     let mut summary = Summary::default();
     let mut index = String::new();
     for page in &campaign.pages {
@@ -120,33 +168,25 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
             .into_iter()
             .find(|e| spool.join(format!("{wu}_{e}")).exists());
         let (status, detail) = if let Some(why) = gave_up {
-            summary.failed += 1;
             ("failed", json!({ "reason": why }))
         } else if [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE]
             .iter()
             .all(|n| file(n).exists())
         {
             match load(&campaign.job(&page.doc_id, &page.scan)?, file) {
-                Ok(got) => ("collected", write(&opts.out, page, &got, &mut summary)?),
-                Err(e) => {
-                    summary.refused += 1;
-                    ("refused", json!({ "reason": format!("{e:#}") }))
-                }
+                Ok(got) => ("collected", write(&opts.out, page, &got)?),
+                Err(e) => ("refused", json!({ "reason": format!("{e:#}") })),
             }
+        } else if let Some(row) = finished.remove(wu) {
+            summary.count(&row);
+            index.push_str(&format!("{row}\n"));
+            continue;
         } else if unit.join("submitted").exists() {
-            summary.pending += 1;
             ("pending", json!({}))
+        } else if unit.join("submitting").exists() {
+            ("uncertain", json!({}))
         } else {
-            summary.not_submitted += 1;
-            let uncertain = unit.join("submitting").exists();
-            (
-                if uncertain {
-                    "uncertain"
-                } else {
-                    "not_submitted"
-                },
-                json!({}),
-            )
+            ("not_submitted", json!({}))
         };
         let mut row = json!({
             "campaign": campaign.campaign,
@@ -160,18 +200,18 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         if let (Some(row), Value::Object(detail)) = (row.as_object_mut(), detail) {
             row.extend(detail);
         }
-        index.push_str(&serde_json::to_string(&row)?);
-        index.push('\n');
+        summary.count(&row);
+        index.push_str(&format!("{row}\n"));
     }
     for r in &campaign.refused {
-        index.push_str(&serde_json::to_string(&json!({
+        let row = json!({
             "campaign": campaign.campaign,
             "doc_id": r.doc_id,
             "reason": r.reason,
             "status": "not_staged",
             "use": "study",
-        }))?);
-        index.push('\n');
+        });
+        index.push_str(&format!("{row}\n"));
     }
     atomic(&opts.out.join("index.jsonl"), index.as_bytes())?;
     Ok(summary)

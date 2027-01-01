@@ -17,6 +17,11 @@ fn doc(n: usize) -> String {
     format!("sn00000001_1900-01-0{n}_ed-1_seq-1")
 }
 
+/// A scan of the two markers that the stage looks for, and `text` between them.
+fn jpeg(text: &str) -> Vec<u8> {
+    [b"\xff\xd8\xff", text.as_bytes(), b"\xff\xd9"].concat()
+}
+
 /// The scans, a BOINC project with stand-ins for its tools, and the campaigns beside them.
 struct Site {
     dir: tempfile::TempDir,
@@ -38,7 +43,11 @@ impl Site {
         }
         let mut list = String::new();
         for n in 1..=scans {
-            std::fs::write(site.path(&format!("scans/a/{n}.jpg")), format!("scan {n}")).unwrap();
+            std::fs::write(
+                site.path(&format!("scans/a/{n}.jpg")),
+                jpeg(&format!("scan {n}")),
+            )
+            .unwrap();
             let mut row = serde_json::json!({"doc_id": doc(n), "scan": format!("a/{n}.jpg")});
             if n == 1 {
                 row["production_text_sha256"] = sha256(b"eng").into();
@@ -306,6 +315,34 @@ fn a_page_list_that_cannot_be_sent_is_refused() {
     assert_eq!(rows.len(), 5);
 }
 
+/// A decoder reads a cut-short JPEG with the rest made grey, so no reading of it would say so.
+#[test]
+fn a_scan_that_is_not_a_whole_jp2_or_jpeg_is_refused() {
+    let site = Site::new(4);
+    let whole = jpeg("scan 2");
+    let write = |n: usize, bytes: &[u8]| {
+        std::fs::write(site.path(&format!("scans/a/{n}.jpg")), bytes).unwrap();
+    };
+    write(1, &whole[..whole.len() - 1]);
+    // Padding after the marker is not part of the image.
+    write(2, &[&whole[..], &[0; 3]].concat());
+    write(3, b"\x89PNG\r\n\x1a\n");
+    write(4, b"<html>Not found</html>");
+    let s = stage::run(&site.stage("one")).unwrap();
+    assert_eq!((s.staged, s.refused), (1, 3));
+    let c = Campaign::load(&site.path("one")).unwrap();
+    assert_eq!(c.pages[0].doc_id, doc(2));
+    let refused: Vec<_> = c.refused.iter().map(|r| r.reason.as_str()).collect();
+    assert_eq!(
+        refused,
+        [
+            "the scan is cut short: the JPEG has no end-of-image marker",
+            "the scan is neither a JP2 nor a JPEG",
+            "the scan is neither a JP2 nor a JPEG",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn units_are_pinned_and_none_is_submitted_twice() {
     let site = Site::new(3);
@@ -442,7 +479,7 @@ async fn a_submit_that_must_not_start_leaves_nothing() {
         assert!(c.submits.is_empty());
     }
     // Without a single page to send, there is no submit to record.
-    std::fs::write(site.path("scans/a/1.jpg"), "scan X").unwrap();
+    std::fs::write(site.path("scans/a/1.jpg"), jpeg("scan X")).unwrap();
     let s = send(&site.submit("one")).await.unwrap();
     assert_eq!((s.submitted, s.skipped.len()), (0, 1));
     assert!(site.created().is_empty());
@@ -613,7 +650,7 @@ async fn a_bad_scan_keeps_only_its_own_page_from_being_sent() {
     let site = Site::new(5);
     stage::run(&site.stage("one")).unwrap();
     std::fs::remove_file(site.path("scans/a/1.jpg")).unwrap();
-    std::fs::write(site.path("scans/a/3.jpg"), "scan X").unwrap();
+    std::fs::write(site.path("scans/a/3.jpg"), jpeg("scan X")).unwrap();
     let mut opts = site.submit("one");
     opts.max_units = 2;
     let s = send(&opts).await.unwrap();
@@ -638,12 +675,69 @@ async fn a_bad_scan_keeps_only_its_own_page_from_being_sent() {
 
     // With the staged scans back, the next run sends the rest.
     for n in [1, 3] {
-        std::fs::write(site.path(&format!("scans/a/{n}.jpg")), format!("scan {n}")).unwrap();
+        std::fs::write(
+            site.path(&format!("scans/a/{n}.jpg")),
+            jpeg(&format!("scan {n}")),
+        )
+        .unwrap();
     }
     opts.max_units = 10;
     let s = send(&opts).await.unwrap();
     assert_eq!((s.submitted, s.already, s.skipped.len()), (3, 2, 0));
     assert_eq!(scans(), 5);
+}
+
+/// What is wrong in the download tree is for a person. It is left as it is, and no other page
+/// waits for it.
+#[tokio::test]
+async fn another_file_under_a_scans_name_keeps_only_that_page_from_being_sent() {
+    let site = Site::new(3);
+    stage::run(&site.stage("one")).unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    let name = format!(
+        "project/download/usnm_trial_scan_{}",
+        c.pages[0].scan.sha256
+    );
+    std::fs::write(site.path(&name), "half a scan").unwrap();
+    let mut opts = site.submit("one");
+    opts.max_units = 2;
+    let s = send(&opts).await.unwrap();
+    assert_eq!((s.submitted, s.skipped.len()), (2, 1));
+    assert_eq!(s.skipped[0].doc_id, doc(1));
+    let reason = &s.skipped[0].reason;
+    assert!(
+        reason.contains(&name) && reason.contains("check it and remove it"),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read(site.path(&name)).unwrap(), b"half a scan");
+    std::fs::remove_file(site.path(&name)).unwrap();
+    let s = send(&opts).await.unwrap();
+    assert_eq!((s.submitted, s.already, s.skipped.len()), (1, 2, 0));
+
+    // The models are every page's, so there is nothing to send without one.
+    stage::run(&site.stage("two")).unwrap();
+    let model = format!("usnm_trial_model_{}", c.models[0].sha256);
+    std::fs::write(site.path("project/download").join(model), "half a model").unwrap();
+    assert!(send(&site.submit("two")).await.is_err());
+    assert_eq!(site.created().len(), 3);
+}
+
+/// What a killed copy leaves takes space too, and its name says that it is a trial's.
+#[tokio::test]
+async fn a_copy_that_was_killed_counts_as_a_trial_file() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    let scan = format!("usnm_trial_scan_{}", c.pages[0].scan.sha256);
+    let left = crate::gold::submit::partial(&site.path("project/download").join(&scan)).unwrap();
+    left.as_file().set_len(MAX_TRIAL_BYTES).unwrap();
+    let left = left.into_temp_path().keep().unwrap();
+    let name = left.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with(&scan) && name != scan, "{name}");
+    let error = send(&site.submit("one")).await.unwrap_err().to_string();
+    assert!(error.contains("(20000000000 there now"), "{error}");
+    std::fs::remove_file(left).unwrap();
+    assert_eq!(send(&site.submit("one")).await.unwrap().submitted, 1);
 }
 
 #[tokio::test]
@@ -756,6 +850,67 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
         .collect();
     pages.sort();
     assert_eq!(pages, ["index.jsonl".to_owned(), doc(1), doc(2)]);
+}
+
+/// The files of a finished campaign are removed from the server in the end, and its index is then
+/// the only record of what became of its pages.
+#[tokio::test]
+async fn a_finished_page_keeps_its_line_when_the_server_is_cleaned_up() {
+    let site = Site::new(4);
+    stage::run(&site.stage("one")).unwrap();
+    send(&site.submit("one")).await.unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    let spool = |n: usize, end: &str| {
+        let unit = &c.pages[n - 1].workunit;
+        site.path(&format!("project/results/7301/{unit}{end}"))
+    };
+    let status = |rows: &[serde_json::Value]| -> Vec<String> {
+        rows.iter()
+            .map(|r| r["status"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    site.return_page(&c, 1, "eng, but another way");
+    site.return_page(&c, 2, "eng");
+    std::fs::write(spool(2, &format!("__file_{RESULT_FILE}")), "{}").unwrap();
+    std::fs::write(spool(3, "_error"), "").unwrap();
+    let (summary, rows) = site.collect("one");
+    assert_eq!(status(&rows), ["collected", "refused", "failed", "pending"]);
+    assert_eq!((summary.control_differs, summary.failed_readings), (1, 1));
+
+    for entry in std::fs::read_dir(site.path("project/results/7301")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert_eq!(site.collect("one"), (summary, rows));
+
+    // A page that wasn't finished is looked for as before, and a result there is now is taken.
+    site.return_page(&c, 4, "eng");
+    site.return_page(&c, 2, "eng");
+    let (_, rows) = site.collect("one");
+    assert_eq!(
+        status(&rows),
+        ["collected", "collected", "failed", "collected"]
+    );
+}
+
+/// Both campaigns can have the same pages.
+#[tokio::test]
+async fn a_campaign_is_not_collected_over_another_one() {
+    let site = Site::new(1);
+    for name in ["one", "two"] {
+        stage::run(&site.stage(name)).unwrap();
+        send(&site.submit(name)).await.unwrap();
+    }
+    site.collect("one");
+    let index = std::fs::read(site.path("out/index.jsonl")).unwrap();
+    let error = collect::run(&collect::Options {
+        root: site.path("two"),
+        project: site.path("project"),
+        out: site.path("out"),
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("is another campaign's"), "{error}");
+    assert_eq!(std::fs::read(site.path("out/index.jsonl")).unwrap(), index);
 }
 
 #[tokio::test]
