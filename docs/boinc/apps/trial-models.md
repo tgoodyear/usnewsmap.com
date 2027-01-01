@@ -86,8 +86,9 @@ page ended:
 | `not_read`       | the budget, the deadline, the output limit, memory, a kill, or three starts ended it |
 
 Only `failed` says something about a model. `not_read` says that the computer had no time or memory
-for it, and the page can be sent again. The unit fails when `eng` failed wherever it was tried, also
-when other pages were not read.
+for it, and the page can be sent again. A reading is also `not_read`, with the reason `undecoded`,
+when the worker could not decode the scan to [prepare it](#prepared-pages). The unit fails when
+`eng` failed wherever it was tried, also when other pages were not read.
 
 The worker judges a scan as `trial stage` does, so a JPEG without an end-of-image marker at its end
 is a `bad_scan`. When `eng` fails on a page, the worker also tries to decode the scan, and a damaged
@@ -97,6 +98,54 @@ page runs out of time or memory after `eng` has read it, the finished readings a
 rest are `not_read`.
 
 A unit that is stopped goes on with the reading it was at.
+
+### Prepared pages
+
+The setting `preparation` names what the worker makes of a page before Tesseract reads it. Every
+variant has to give it, and the control always has `none`.
+
+| `preparation` | What Tesseract gets                                                                         |
+| ------------- | ------------------------------------------------------------------------------------------- |
+| `none`        | the scan itself                                                                             |
+| `flat80`      | the page divided by its paper's grey, so that 80 percent of that grey and more is white     |
+| `wolf`        | black and white by Wolf's threshold, k = 0.5, in a window of 51 by 51 pixels                |
+| `clahewolf`   | the same after CLAHE, which evens out the contrast: clip limit 2, tiles of about 128 pixels |
+| `bilateral`   | the page smoothed but not across edges: 5 pixels wide, sigma 35 in grey and 3 in space      |
+
+A form is an 8-bit grey picture with the scan's size in pixels, so its boxes need no mapping.
+Tesseract reads a black and white form as it reads any other picture, so `binarisation` applies to
+it too. `flat80`, `wolf` and `clahewolf` are the same to the pixel as those OpenCV 5.1 makes of the
+same grey pixels. `bilateral` can be one grey level off. The worker's own decoder can also give a
+pixel one level more or less than OpenCV's.
+
+The form is not returned. The reading has its sum instead, in `preparation`:
+
+- `sha256` is over the width and the height, each as 4 bytes with the lowest first, and then one
+  byte for each pixel, row by row from the top.
+- `seconds` is the time to decode the scan and make the form. The reading's own `seconds` leave it
+  out, and the unit's `engine_seconds` include it.
+
+The worker keeps one form at a time and makes it again when it is needed later. So put readings with
+the same `preparation` next to each other in the job. They then share one form, with the same
+`seconds`.
+
+### Measures of a page
+
+Each page also has `measures` of its grey scan, made once before the readings. They are null when
+the page was not loaded, or could not be decoded or measured. The page is read all the same.
+
+| Measure      | What it is                                                                                  |
+| ------------ | ------------------------------------------------------------------------------------------- |
+| `capital`    | the height of capitals in pixels, or null with fewer than 15 letter-like parts              |
+| `letters`    | the number of connected parts that look like a letter                                       |
+| `paper`      | the median grey of the paper, 255 being white                                               |
+| `unevenness` | the standard deviation of the paper's grey                                                  |
+| `ink_share`  | the part of the pixels that is ink: darker than 0.8 of the mean of the 101 by 101 around it |
+| `contrast`   | the mean grey of everything but ink, less that of ink                                       |
+| `stroke`     | the mean width of a stroke in pixels: twice the ink, divided by the pixels along its edge   |
+
+The paper is the page without its letters: a closing by a disc of three capitals' height (61 to 201
+pixels), then a Gaussian blur with a sigma of half that.
 
 ### Platforms
 
