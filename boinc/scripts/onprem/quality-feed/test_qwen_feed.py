@@ -2056,40 +2056,69 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(report, {"cached": [p["doc_id"] for p in pages[:3]], "missing": [],
                                       "pending": [p["doc_id"] for p in pages[3:]]})
 
-    def test_a_failed_archive_stops_the_others_between_members_and_raises(self):
+    def test_archives_begun_before_a_failure_are_finished_and_no_other_is_begun(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             out = root / "cache"
             pages = self.packed_archives(root, 5, pages_each=2)
             (root / "xx_b2_ver01.tar.bz2").write_bytes(b"not an archive")
-            real_atomic, real_scan = archive.atomic, archive.scan
-            writing_first, failed = threading.Event(), threading.Event()
+            real_open, real_atomic, real_wait = archive.tarfile.open, archive.atomic, archive.wait
+            together, failure_seen, opened = threading.Barrier(3, timeout=30), threading.Event(), []
 
-            def scan(path, *rest):
-                if "xx_b2_" not in path.name:
-                    return real_scan(path, *rest)
-                writing_first.wait(30)
+            def open_together(path, mode):
+                opened.append(path.name)
+                together.wait()
+                return real_open(path, mode)
+
+            def wait(*args, **kwargs):
+                # The other two archives write nothing until the failed one has ended.
                 try:
-                    return real_scan(path, *rest)
+                    return real_wait(*args, **kwargs)
                 finally:
-                    failed.set()
+                    failure_seen.set()
 
             def atomic(path, raw):
-                # Another archive fails while this page is being written.
-                writing_first.set()
-                failed.wait(30)
+                failure_seen.wait(30)
                 real_atomic(path, raw)
-            with mock.patch.object(archive, "scan", scan), mock.patch.object(archive, "atomic", atomic), \
+            with mock.patch.object(archive.tarfile, "open", open_together), \
+                    mock.patch.object(archive, "wait", wait), mock.patch.object(archive, "atomic", atomic), \
                     self.assertRaises(tarfile.ReadError):
                 archive.extract(pages, root, out)
-            # A page whose write had begun is whole; no later member or archive was read.
-            receipts = sorted(p.name.split(".")[0] for p in out.glob("*.provenance.json"))
-            self.assertEqual(receipts, sorted(p.stem for p in out.glob("*.xml")))
-            self.assertTrue(receipts)
-            self.assertLessEqual(set(receipts), {"sn1_1900-01-02_ed-1_seq-2", "sn3_1900-01-02_ed-1_seq-2"})
+            self.assertEqual(sorted(opened), [f"xx_b{n}_ver01.tar.bz2" for n in (1, 2, 3)])
+            finished = sorted(p["doc_id"] for p in pages if p["batch"] in ("xx_b1", "xx_b3"))
+            self.assertEqual(sorted(p.name.split(".")[0] for p in out.glob("*.provenance.json")), finished)
+            self.assertEqual(sorted(p.stem for p in out.glob("*.xml")), finished)
             self.assertFalse(list(out.glob("*.tmp")))
-            for doc in receipts:
+            for doc in finished:
                 self.assertTrue(quality.cached_alto(str(out), doc))
+
+    def test_an_interrupt_ends_the_running_scans_between_members(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / "cache"
+            pages = self.packed_archives(root, 1, pages_each=3)
+            real_atomic, real_scan = archive.atomic, archive.scan
+            writing_first, stops = threading.Event(), []
+
+            def scan(path, wanted, out, stop, writing):
+                stops.append(stop)
+                return real_scan(path, wanted, out, stop, writing)
+
+            def atomic(path, raw):
+                writing_first.set()
+                stops[0].wait(30)
+                real_atomic(path, raw)
+
+            def interrupted(*args, **kwargs):
+                writing_first.wait(30)
+                raise KeyboardInterrupt
+            with mock.patch.object(archive, "scan", scan), mock.patch.object(archive, "atomic", atomic), \
+                    mock.patch.object(archive, "wait", interrupted), self.assertRaises(KeyboardInterrupt):
+                archive.extract(pages, root, out)
+            # The page whose write had begun is whole; no later member was read.
+            self.assertEqual(sorted(p.name for p in out.iterdir()),
+                             [pages[0]["doc_id"] + ".provenance.json", pages[0]["doc_id"] + ".xml"])
+            self.assertTrue(quality.cached_alto(str(out), pages[0]["doc_id"]))
 
     def test_a_damaged_receipt_still_raises(self):
         with tempfile.TemporaryDirectory() as folder:

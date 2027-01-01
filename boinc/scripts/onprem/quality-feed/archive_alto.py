@@ -86,36 +86,32 @@ def archive_signature(archive):
 
 def scan(archive, wanted, out, stop, writing):
     """Cache the `wanted` pages `archive` holds and give them in archive order. Ends early, between
-    two members, once `stop` is set, and sets it when it fails, so that no other scan goes on."""
+    two members, once `stop` is set."""
     wanted = set(wanted)
     found = []
-    try:
-        signature = archive_signature(archive)
-        with tarfile.open(archive, "r|bz2") as packed:
-            for member in packed:
-                if stop.is_set():
-                    break
-                doc = member_doc(member.name)
-                if doc not in wanted:
-                    continue
-                if not member.isfile() or not 0 < member.size <= MAX_ALTO:
-                    raise ValueError(f"{archive.name}: invalid ALTO member {member.name}")
-                with packed.extractfile(member) as f:
-                    raw = f.read(MAX_ALTO + 1)
-                if len(raw) != member.size:
-                    raise ValueError(f"{doc}: truncated archive ALTO")
-                provenance = {**signature, "member": member.name, "doc_id": doc,
-                              "sha256": hashlib.sha256(raw).hexdigest()}
-                with writing:  # two archives may hold the same page: its XML and receipt stay a pair
-                    atomic(out / (doc + ".xml"), raw)
-                    atomic(out / (doc + ".provenance.json"), json.dumps(provenance, sort_keys=True).encode())
-                wanted.remove(doc)
-                found.append(doc)
-                if not wanted:
-                    break
-    except BaseException:
-        stop.set()
-        raise
+    signature = archive_signature(archive)
+    with tarfile.open(archive, "r|bz2") as packed:
+        for member in packed:
+            if stop.is_set():
+                break
+            doc = member_doc(member.name)
+            if doc not in wanted:
+                continue
+            if not member.isfile() or not 0 < member.size <= MAX_ALTO:
+                raise ValueError(f"{archive.name}: invalid ALTO member {member.name}")
+            with packed.extractfile(member) as f:
+                raw = f.read(MAX_ALTO + 1)
+            if len(raw) != member.size:
+                raise ValueError(f"{doc}: truncated archive ALTO")
+            provenance = {**signature, "member": member.name, "doc_id": doc,
+                          "sha256": hashlib.sha256(raw).hexdigest()}
+            with writing:  # two archives may hold the same page: its XML and receipt stay a pair
+                atomic(out / (doc + ".xml"), raw)
+                atomic(out / (doc + ".provenance.json"), json.dumps(provenance, sort_keys=True).encode())
+            wanted.remove(doc)
+            found.append(doc)
+            if not wanted:
+                break
     return found
 
 
@@ -143,14 +139,16 @@ def extract(pages, archives, out, max_seconds=1800):
             for archive in (archive for archive in signatures if wanted[archive]):
                 if len(running) == ARCHIVES_AT_ONCE:
                     _, running = wait(running, return_when=FIRST_COMPLETED)
-                # The first archive is always read to its end: its verified cache survives the next
-                # tick. After the deadline no other is begun.
-                if stop.is_set() or (scans and time.monotonic() >= deadline):
+                # An archive once begun is read to its end, unless it is the one that fails: its
+                # verified cache survives the next tick. After a failure or the deadline no other
+                # is begun, but the first always is.
+                failed = any(future.done() and future.exception() for future in scans.values())
+                if failed or (scans and time.monotonic() >= deadline):
                     break
                 scans[archive] = pool.submit(scan, archive, wanted[archive], out, stop, writing)
                 running.add(scans[archive])
             wait(running)
-        except BaseException:
+        except BaseException:  # interrupted: leaving the pool would otherwise wait for whole archives
             stop.set()
             raise
     found = {archive: future.result() for archive, future in scans.items()}  # raises a scan's error
@@ -174,7 +172,7 @@ def main():
     ap.add_argument("--archives", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--max-seconds", type=int, default=1800,
-                    help="Begin no archive after this budget; those begun, at least one, are finished.")
+                    help="Begin no archive after this budget; those begun, at least one, are read to the end.")
     args = ap.parse_args()
     if args.max_seconds < 1:
         ap.error("--max-seconds must be positive")
