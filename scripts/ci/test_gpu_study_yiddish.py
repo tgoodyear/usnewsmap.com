@@ -595,11 +595,13 @@ sys.exit(18 if os.environ.get('FAIL_JOCHRE') == '1' and stem == 'transport' else
             "print('ready',flush=True); time.sleep(30)"
         )
         ending = "os._exit(0)" if orphan else "time.sleep(30)"
+        # The tests read the marker as soon as it exists, so it is renamed into place once written.
         return f"""
 import json, os, subprocess, sys, time
 server = subprocess.Popen([sys.executable, '-c', {server!r}], stdout=subprocess.PIPE, start_new_session=True)
 assert server.stdout.readline() == b'ready\\n'
-with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
+with open({str(marker) + ".tmp"!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
+os.replace({str(marker) + ".tmp"!r}, {str(marker)!r})
 {ending}
 """
 

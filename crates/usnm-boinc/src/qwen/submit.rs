@@ -319,9 +319,10 @@ pub enum Models {
     /// every run.
     #[default]
     Verify,
-    /// An earlier [`stage_shared_models`] run verified them, so a file already there with its
-    /// source's size will do and none is hashed. Anything missing or of another size is an error,
-    /// never a copy: a submission that holds the bridge step lock must not spend minutes on it.
+    /// An earlier full check of this root recorded the files it hashed ([`CHECKED_FILE`]), and
+    /// one that has not changed since is not hashed again. Any other is hashed here. A file that
+    /// is missing or wrong is an error, never a copy: a submission that holds the bridge step lock
+    /// must not spend minutes on it.
     Prechecked,
 }
 
@@ -507,6 +508,128 @@ pub fn parse_weights_lock(text: &str) -> anyhow::Result<BTreeMap<String, String>
     Ok(map)
 }
 
+/// What the last full check of the shared model files saw, in the campaign root: a [`Stamp`] for
+/// each physical name, which carries the digest the file was checked against.
+const CHECKED_FILE: &str = "models-checked.json";
+const MAX_CHECKED: usize = 1 << 20;
+/// Held while [`CHECKED_FILE`] is read, changed and written back, so that two runs on one campaign
+/// keep each other's entries.
+const CHECKED_LOCK: &str = ".models-checked.lock";
+/// In the BOINC project, held by [`stage_shared_models`]: one run at a time reads or copies these
+/// files of several GiB, whichever script started it and whatever the campaign.
+const MODELS_LOCK: &str = ".qwen-models.lock";
+
+/// Takes an exclusive lock on `path`, waiting for it. It ends with the returned file.
+fn wait_for_lock(path: &Path) -> anyhow::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("opening the lock {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("waiting for another run to let go of {}", path.display());
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
+}
+
+/// Identifies the bytes a full check read. Writing to a file moves its ctime, which cannot be set
+/// back as the mtime can, and a file put in its place has another inode.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Stamp {
+    size: u64,
+    inode: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Stamp {
+    /// `None` where the platform has no inode or ctime: such a file is always hashed.
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                size: meta.size(),
+                inode: meta.ino(),
+                mtime: (meta.mtime(), meta.mtime_nsec()),
+                ctime: (meta.ctime(), meta.ctime_nsec()),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            None
+        }
+    }
+
+    /// The stamp of the file an open of `path` finds: on NFS, opening revalidates the attributes
+    /// (close-to-open), where a bare stat may answer from the attribute cache.
+    fn of_path(path: &Path) -> anyhow::Result<Option<Self>> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("opening model file {}", path.display()))?;
+        Ok(Self::of(&file.metadata()?))
+    }
+}
+
+/// The stamps of `root`'s last full checks. One that is missing or unreadable only costs a full
+/// check, so it is no error.
+fn checked_models(root: &Path) -> BTreeMap<String, Stamp> {
+    read(&root.join(CHECKED_FILE), MAX_CHECKED)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Records what a full check saw. A failure only makes the next submission hash the files.
+fn record_checked(root: &Path, physical: &str, stamp: Option<Stamp>) {
+    let Some(stamp) = stamp.filter(|_| root.is_dir()) else {
+        return;
+    };
+    let record = || -> anyhow::Result<()> {
+        let _lock = wait_for_lock(&root.join(CHECKED_LOCK))?;
+        let mut checked = checked_models(root);
+        if checked.get(physical) == Some(&stamp) {
+            return Ok(());
+        }
+        checked.insert(physical.to_owned(), stamp.clone());
+        atomic(&root.join(CHECKED_FILE), &serde_json::to_vec(&checked)?)?;
+        Ok(())
+    };
+    if let Err(e) = record() {
+        eprintln!("warning: the check of {physical} was not recorded: {e:#}");
+    }
+}
+
+/// Hashes `path`; its digest and its stamp. An error if the file changed meanwhile: the digest is
+/// then not that of the file now there.
+fn hash_and_stamp(path: &Path) -> anyhow::Result<(String, Option<Stamp>)> {
+    hash_and_stamp_with(path, sha256_file_streaming)
+}
+
+fn hash_and_stamp_with(
+    path: &Path,
+    hash: impl FnOnce(&Path) -> anyhow::Result<String>,
+) -> anyhow::Result<(String, Option<Stamp>)> {
+    let before = Stamp::of_path(path)?;
+    let digest = hash(path)?;
+    let after = Stamp::of_path(path)?;
+    ensure!(
+        before == after,
+        "{} changed while it was being checked",
+        path.display()
+    );
+    Ok((digest, after))
+}
+
 fn sha256_file_streaming(path: &Path) -> anyhow::Result<String> {
     let mut reader = std::fs::File::open(path)
         .with_context(|| format!("opening file for sha256 {}", path.display()))?;
@@ -528,13 +651,45 @@ fn sha256_file_streaming(path: &Path) -> anyhow::Result<String> {
         .collect())
 }
 
+/// Lets everybody read a staged model file and pass the directories up to `download` that lead to
+/// it, as the upload server must. Only adds what is missing: a mode that is right is not set again,
+/// which would move the file's ctime and with it its [`Stamp`].
+fn open_to_everybody(download: &Path, file: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dirs = file
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(download))
+            .map(|dir| (dir, 0o055));
+        for (path, needed) in std::iter::once((file, 0o044)).chain(dirs) {
+            let mode = std::fs::metadata(path)
+                .with_context(|| format!("reading the mode of {}", path.display()))?
+                .permissions()
+                .mode()
+                & 0o7777;
+            if mode & needed != needed {
+                let open = std::fs::Permissions::from_mode(mode | needed);
+                std::fs::set_permissions(path, open)
+                    .with_context(|| format!("making {} readable", path.display()))?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (download, file);
+    Ok(())
+}
+
 /// Streams `src` through a SHA-256 hasher into a temporary file in `dir_hier_path`'s
 /// directory, verifies the digest against `expected_sha256`, and atomically publishes
 /// the file with `0o664` permissions without loading the multi-GiB GGUF into RAM.
 /// If `dst` already exists in the download hierarchy with the expected digest,
-/// reuses it in place without copying or rewriting.
+/// reuses it in place without copying or rewriting. What it hashed is recorded in `root` for
+/// [`Models::Prechecked`].
 async fn stage_shared_model_streaming(
     project: &Path,
+    root: &Path,
     physical: &str,
     src: &Path,
     expected_sha256: &str,
@@ -555,18 +710,35 @@ async fn stage_shared_model_streaming(
         project.join(rel_or_abs)
     };
     if models == Models::Prechecked {
-        let source_len = std::fs::metadata(src)
-            .with_context(|| format!("reading the model source {}", src.display()))?
-            .len();
         ensure!(
-            dst.is_file() && std::fs::metadata(&dst).is_ok_and(|m| m.len() == source_len),
-            "{} is not staged with its source's size; stage the models first (`qwen submit --models-only`)",
+            dst.is_file(),
+            "{} is not staged; stage the models first (`qwen submit --models-only`)",
             dst.display()
         );
+        open_to_everybody(&project.join("download"), &dst)?;
+        let now = Stamp::of_path(&dst)?;
+        if now.is_some() && checked_models(root).get(physical) == now.as_ref() {
+            return Ok(());
+        }
+        eprintln!("{physical} has no check on record since it last changed: hashing it");
+        let (digest, stamp) = hash_and_stamp(&dst)?;
+        ensure!(
+            digest == expected_sha256,
+            "{} does not have its weights.lock sha256; stage the models first (`qwen submit --models-only`)",
+            dst.display()
+        );
+        record_checked(root, physical, stamp);
         return Ok(());
     }
-    if dst.is_file() && sha256_file_streaming(&dst).is_ok_and(|d| d == expected_sha256) {
-        return Ok(());
+    if dst.is_file() {
+        // Before the check, whose stamp a later change of the mode would void.
+        open_to_everybody(&project.join("download"), &dst)?;
+        if let Ok((digest, stamp)) = hash_and_stamp(&dst) {
+            if digest == expected_sha256 {
+                record_checked(root, physical, stamp);
+                return Ok(());
+            }
+        }
     }
     let parent = dst.parent().context("download path has no parent")?;
     std::fs::create_dir_all(parent)?;
@@ -620,14 +792,18 @@ async fn stage_shared_model_streaming(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o664))?;
     }
-    temp.persist(&dst)
+    let published = temp
+        .persist(&dst)
         .map_err(|e| e.error)
         .with_context(|| format!("publishing {}", dst.display()))?;
+    // Of the open file, so of the bytes hashed above whatever the name leads to by now.
+    record_checked(root, physical, Stamp::of(&published.metadata()?));
     Ok(())
 }
 
 async fn stage_shared_models_with_lock(
     project: &Path,
+    root: &Path,
     model_dir: Option<&Path>,
     target: Target,
     weights_lock_text: &str,
@@ -644,7 +820,7 @@ async fn stage_shared_models_with_lock(
             .with_context(|| format!("missing {file} in weights.lock"))?;
         let physical = model_physical_name(file, expected);
         let path = dir.join(file);
-        stage_shared_model_streaming(project, &physical, &path, expected, models).await?;
+        stage_shared_model_streaming(project, root, &physical, &path, expected, models).await?;
     }
     Ok(())
 }
@@ -680,15 +856,25 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
 }
 
 /// Stages and verifies the target's shared model files and submits nothing. It needs no step
-/// lock: files are published whole and named by their digests. A later submission with
-/// [`Models::Prechecked`] then reads none of them.
+/// lock: files are published whole and named by their digests. It waits for another such run on
+/// the same project. A later submission with [`Models::Prechecked`] and the same root then reads
+/// none of them that has not changed.
 pub async fn stage_shared_models(opts: &Options) -> anyhow::Result<()> {
+    stage_shared_models_alone(opts, EMBEDDED_WEIGHTS_LOCK).await
+}
+
+async fn stage_shared_models_alone(opts: &Options, weights_lock_text: &str) -> anyhow::Result<()> {
+    if opts.target.model_files().is_empty() {
+        return Ok(());
+    }
     let project = opts.project.canonicalize()?;
+    let _alone = wait_for_lock(&project.join(MODELS_LOCK))?;
     stage_shared_models_with_lock(
         &project,
+        &opts.root,
         opts.model_dir.as_deref(),
         opts.target,
-        EMBEDDED_WEIGHTS_LOCK,
+        weights_lock_text,
         Models::Verify,
     )
     .await
@@ -764,6 +950,7 @@ async fn run_selected_with_lock(
         if !models_staged {
             stage_shared_models_with_lock(
                 &project,
+                &opts.root,
                 opts.model_dir.as_deref(),
                 opts.target,
                 weights_lock_text,
@@ -1414,6 +1601,127 @@ mod tests {
         ]));
     }
 
+    /// A project whose two 2B model files are to be staged in `download/ab/`, and the weights.lock
+    /// that lists them.
+    #[cfg(unix)]
+    fn small_models(tmp: &Path) -> (Options, String) {
+        let opts = Options {
+            root: tmp.join("root"),
+            project: tmp.join("project"),
+            max_units: 1,
+            target: Target::Native2b,
+            model_dir: Some(tmp.join("models")),
+            models: Models::Verify,
+        };
+        std::fs::create_dir_all(&opts.root).unwrap();
+        std::fs::create_dir_all(opts.project.join("bin")).unwrap();
+        std::fs::create_dir_all(opts.project.join("download")).unwrap();
+        std::fs::create_dir_all(tmp.join("models")).unwrap();
+        usnm_test_support::write_executable(
+            opts.project.join("bin/dir_hier_path"),
+            "#!/bin/sh\necho \"download/ab/$1\"\n",
+        )
+        .unwrap();
+        let mut lock = String::new();
+        for file in Target::Native2b.model_files() {
+            std::fs::write(tmp.join("models").join(file), file).unwrap();
+            lock += &format!(
+                "{file} https://example.invalid/m {}\n",
+                sha256(file.as_bytes())
+            );
+        }
+        (opts, lock)
+    }
+
+    #[cfg(unix)]
+    async fn stage_small(opts: &Options, lock: &str, models: Models) -> anyhow::Result<()> {
+        stage_shared_models_with_lock(
+            &opts.project.canonicalize().unwrap(),
+            &opts.root,
+            opts.model_dir.as_deref(),
+            opts.target,
+            lock,
+            models,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_staged_model_nobody_else_can_read_is_opened_up_when_it_is_used_again() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let (opts, lock) = small_models(tmp.path());
+        stage_small(&opts, &lock, Models::Verify).await.unwrap();
+        let dir = opts.project.join("download/ab");
+        let name = Target::Native2b.model_files()[0];
+        let file = dir.join(model_physical_name(name, &sha256(name.as_bytes())));
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o7777;
+        let set = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let stamp = |path: &Path| Stamp::of_path(path).unwrap();
+
+        for models in [Models::Verify, Models::Prechecked] {
+            let inode = std::fs::metadata(&file).unwrap().ino();
+            set(&file, 0o600);
+            set(&dir, 0o700);
+            stage_small(&opts, &lock, models).await.unwrap();
+            assert_eq!((mode(&file), mode(&dir)), (0o644, 0o755), "{models:?}");
+            // Opened up in place, and the record is of the file as it is now.
+            assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+            let recorded = checked_models(&opts.root);
+            let physical = file.file_name().unwrap().to_str().unwrap();
+            assert_eq!(recorded.get(physical), stamp(&file).as_ref());
+        }
+
+        // Modes that are wide enough stay as they are, so the recorded stamps stay good.
+        let before = stamp(&file);
+        stage_small(&opts, &lock, Models::Verify).await.unwrap();
+        stage_small(&opts, &lock, Models::Prechecked).await.unwrap();
+        assert_eq!(stamp(&file), before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_second_model_check_waits_for_the_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (opts, lock) = small_models(tmp.path());
+        let first = wait_for_lock(&opts.project.join(MODELS_LOCK)).unwrap();
+        let (sent, done) = std::sync::mpsc::channel();
+        let download = opts.project.join("download/ab");
+        let second = std::thread::spawn(move || {
+            let result = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(stage_shared_models_alone(&opts, &lock));
+            sent.send(()).unwrap();
+            result
+        });
+        assert!(done
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err());
+        assert!(!download.exists());
+        drop(first);
+        second.join().unwrap().unwrap();
+        assert_eq!(std::fs::read_dir(download).unwrap().count(), 2);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checks_recorded_at_the_same_time_are_all_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("model"), "x").unwrap();
+        let stamp = Stamp::of_path(&root.join("model")).unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let stamp = stamp.clone();
+                scope.spawn(move || record_checked(root, &format!("model-{i}"), stamp));
+            }
+        });
+        assert_eq!(checked_models(root).len(), 16);
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn stage_shared_models_stages_verified_gguf_and_rejects_mismatch() {
@@ -1425,6 +1733,8 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&download_dir).unwrap();
         std::fs::create_dir_all(&model_dir).unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
 
         let dir_hier = bin_dir.join("dir_hier_path");
         usnm_test_support::write_executable(&dir_hier, "#!/bin/sh\necho \"download/$1\"\n")
@@ -1450,6 +1760,7 @@ mod tests {
         // Embedded weights.lock rejects synthetic test bytes whose SHA-256 differs from production.
         let err = stage_shared_models_with_lock(
             &project,
+            &root,
             Some(&model_dir),
             Target::Native8b,
             EMBEDDED_WEIGHTS_LOCK,
@@ -1472,6 +1783,7 @@ mod tests {
         );
         stage_shared_models_with_lock(
             &project,
+            &root,
             Some(&model_dir),
             Target::Native8b,
             &lock,
@@ -1498,6 +1810,7 @@ mod tests {
 
         stage_shared_models_with_lock(
             &project,
+            &root,
             Some(&model_dir),
             Target::Native2b,
             &lock,
@@ -1522,10 +1835,11 @@ mod tests {
             mmproj_2b
         );
 
-        // A submission after a verifying run needs no hashing: a staged file of the source's size
-        // will do, and a missing or truncated one is an error rather than a copy.
+        // A submission after a verifying run needs neither hashing nor the source, and a missing
+        // or truncated file is an error rather than a copy.
         stage_shared_models_with_lock(
             &project,
+            &root,
             Some(&model_dir),
             Target::Native2b,
             &lock,
@@ -1540,6 +1854,7 @@ mod tests {
         std::fs::write(&staged, &gguf_2b[..gguf_2b.len() - 1]).unwrap();
         let err = stage_shared_models_with_lock(
             &project,
+            &root,
             Some(&model_dir),
             Target::Native2b,
             &lock,
@@ -1551,6 +1866,7 @@ mod tests {
         std::fs::remove_file(&staged).unwrap();
         assert!(stage_shared_models_with_lock(
             &project,
+            &root,
             Some(&model_dir),
             Target::Native2b,
             &lock,
@@ -1560,6 +1876,7 @@ mod tests {
         .is_err());
         stage_shared_models_with_lock(
             &project,
+            &root,
             Some(&model_dir),
             Target::Native2b,
             &lock,
@@ -1572,6 +1889,7 @@ mod tests {
         std::fs::remove_dir_all(&model_dir).unwrap();
         stage_shared_models_with_lock(
             &project,
+            &root,
             Some(&model_dir),
             Target::Native2b,
             &lock,
@@ -1598,5 +1916,247 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(empty_summary.submitted, 0);
+    }
+
+    /// A project with one staged target's synthetic models, and the lock that names them.
+    #[cfg(unix)]
+    async fn staged_2b(tmp: &Path) -> (PathBuf, PathBuf, String, Vec<PathBuf>) {
+        let project = tmp.join("project");
+        let root = tmp.join("root");
+        let model_dir = tmp.join("models");
+        for dir in [
+            &project.join("bin"),
+            &project.join("download"),
+            &root,
+            &model_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        usnm_test_support::write_executable(
+            project.join("bin/dir_hier_path"),
+            "#!/bin/sh\necho \"download/$1\"\n",
+        )
+        .unwrap();
+        let mut lock = String::new();
+        let mut staged = Vec::new();
+        for file in Target::Native2b.model_files() {
+            let bytes = format!("synthetic {file}");
+            std::fs::write(model_dir.join(file), &bytes).unwrap();
+            let sha = sha256(bytes.as_bytes());
+            lock.push_str(&format!("{file} https://example.invalid/{file} {sha}\n"));
+            staged.push(
+                project
+                    .join("download")
+                    .join(model_physical_name(file, &sha)),
+            );
+        }
+        stage_shared_models_with_lock(
+            &project,
+            &root,
+            Some(&model_dir),
+            Target::Native2b,
+            &lock,
+            Models::Verify,
+        )
+        .await
+        .unwrap();
+        // The submitting container may not have the sources at all.
+        std::fs::remove_dir_all(&model_dir).unwrap();
+        (project, root, lock, staged)
+    }
+
+    #[cfg(unix)]
+    async fn prechecked(project: &Path, root: &Path, lock: &str) -> anyhow::Result<()> {
+        stage_shared_models_with_lock(
+            project,
+            root,
+            None,
+            Target::Native2b,
+            lock,
+            Models::Prechecked,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_check_stands_until_the_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, root, lock, staged) = staged_2b(tmp.path()).await;
+        let record = root.join(CHECKED_FILE);
+        let recorded = std::fs::read(&record).unwrap();
+        prechecked(&project, &root, &lock).await.unwrap();
+        assert_eq!(std::fs::read(&record).unwrap(), recorded);
+
+        // Other bytes of the same size with the old mtime put back: the ctime gives them away.
+        let good = std::fs::read(&staged[0]).unwrap();
+        let mtime = std::fs::metadata(&staged[0]).unwrap().modified().unwrap();
+        let bad = vec![b'x'; good.len()];
+        let write_in_place = |bytes: &[u8]| {
+            std::fs::write(&staged[0], bytes).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&staged[0])
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+        write_in_place(&bad);
+        let err = prechecked(&project, &root, &lock).await.unwrap_err();
+        assert!(format!("{err:#}").contains("--models-only"), "{err:#}");
+        assert_eq!(std::fs::read(&record).unwrap(), recorded);
+
+        // The right bytes again: hashed once, and that check is then the recorded one.
+        write_in_place(&good);
+        prechecked(&project, &root, &lock).await.unwrap();
+        let second = std::fs::read(&record).unwrap();
+        assert_ne!(second, recorded);
+
+        // A replacement has another inode.
+        let copy = staged[0].with_extension("copy");
+        std::fs::write(&copy, &bad).unwrap();
+        std::fs::rename(&copy, &staged[0]).unwrap();
+        assert!(prechecked(&project, &root, &lock).await.is_err());
+
+        // Shows that a matching record is what spares the read: these bytes are wrong.
+        let physical = staged[0].file_name().unwrap().to_str().unwrap();
+        record_checked(
+            &root,
+            physical,
+            Stamp::of(&std::fs::metadata(&staged[0]).unwrap()),
+        );
+        prechecked(&project, &root, &lock).await.unwrap();
+        // The full check reads them whatever is on record.
+        assert!(stage_shared_models_with_lock(
+            &project,
+            &root,
+            None,
+            Target::Native2b,
+            &lock,
+            Models::Verify
+        )
+        .await
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_changes_while_it_is_hashed_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("model");
+        std::fs::write(&path, b"good").unwrap();
+        let (digest, stamp) = hash_and_stamp(&path).unwrap();
+        assert_eq!(digest, sha256(b"good"));
+        assert!(stamp.is_some());
+        // Another file takes its place after the read; then the file itself is written to.
+        let other = tmp.path().join("other");
+        std::fs::write(&other, b"evil").unwrap();
+        let replace = || std::fs::rename(&other, &path).unwrap();
+        let rewrite = || std::fs::write(&path, b"longer").unwrap();
+        for change in [&replace as &dyn Fn(), &rewrite] {
+            let err = hash_and_stamp_with(&path, |path| {
+                let digest = sha256_file_streaming(path)?;
+                change();
+                Ok(digest)
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("changed while"), "{err:#}");
+        }
+    }
+
+    /// Only an open makes NFS revalidate the attributes. A file that can be stat'ed and not opened
+    /// tells the two apart on any file system.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_check_is_compared_with_the_opened_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, root, lock, staged) = staged_2b(tmp.path()).await;
+        std::fs::set_permissions(&staged[0], std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&staged[0]).is_ok() {
+            return; // root opens it all the same
+        }
+        let physical = staged[0].file_name().unwrap().to_str().unwrap();
+        let stamp = Stamp::of(&std::fs::metadata(&staged[0]).unwrap());
+        record_checked(&root, physical, stamp);
+        let err = prechecked(&project, &root, &lock).await.unwrap_err();
+        assert!(format!("{err:#}").contains("opening model file"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_a_usable_record_the_files_are_hashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, root, lock, staged) = staged_2b(tmp.path()).await;
+        let record = root.join(CHECKED_FILE);
+        for unusable in [None, Some("{"), Some("{}")] {
+            std::fs::remove_file(&record).unwrap();
+            if let Some(text) = unusable {
+                std::fs::write(&record, text).unwrap();
+            }
+            prechecked(&project, &root, &lock).await.unwrap();
+            assert_eq!(checked_models(&root).len(), staged.len());
+        }
+        // Without a record a wrong file of the right size does not pass.
+        std::fs::remove_file(&record).unwrap();
+        let len = std::fs::metadata(&staged[1]).unwrap().len() as usize;
+        std::fs::write(&staged[1], vec![b'x'; len]).unwrap();
+        assert!(prechecked(&project, &root, &lock).await.is_err());
+        // One campaign's check is not another's, and a root that is not there is not made.
+        let other = tmp.path().join("other");
+        assert!(prechecked(&project, &other, &lock).await.is_err());
+        assert!(!other.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_wrong_model_file_stops_the_submission_before_any_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, root, lock, staged) = staged_2b(tmp.path()).await;
+        let quality = tmp.path().join("quality");
+        crate::quality::work::tests::unit(&quality);
+        let unit = units(&root).join("u");
+        super::super::stage::local_unit(
+            &quality.join("page.jpg"),
+            &quality.join("loc.xml"),
+            &unit,
+            super::super::stage::tests::engine(),
+            1,
+            4,
+            600,
+            4,
+        )
+        .unwrap();
+        crate::bundle::submit::tests::executable(
+            &project.join("bin/create_work"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> args\n",
+        );
+        let opts = Options {
+            root: root.clone(),
+            project: project.clone(),
+            max_units: 1,
+            target: Target::Native2b,
+            model_dir: None,
+            models: Models::Prechecked,
+        };
+        let good = std::fs::read(&staged[0]).unwrap();
+        std::fs::write(&staged[0], vec![b'x'; good.len()]).unwrap();
+        assert!(run_with_lock(&opts, &lock).await.is_err());
+        assert!(!unit.join("submitting").exists() && !unit.join("submitted").exists());
+        assert!(!project.join("args").exists());
+
+        std::fs::write(&staged[0], &good).unwrap();
+        assert_eq!(run_with_lock(&opts, &lock).await.unwrap().submitted, 1);
+        assert!(unit.join("submitted").is_file());
+        // What a submission publishes is readable by everybody from the start, models included:
+        // the submit step makes nothing in the download tree readable afterwards.
+        use std::os::unix::fs::PermissionsExt;
+        let mut files = 0;
+        for entry in std::fs::read_dir(project.join("download")).unwrap() {
+            let mode = entry.unwrap().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o444, 0o444);
+            files += 1;
+        }
+        assert_eq!(files, staged.len() + 2);
     }
 }

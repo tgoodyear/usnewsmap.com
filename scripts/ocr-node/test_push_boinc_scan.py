@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -41,7 +42,8 @@ class PushKeepPage(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         fetched = data if fetched is None else fetched
-        side = {"bytes": len(fetched), "sha256": hashlib.sha256(fetched).hexdigest(), "format": "jpeg"}
+        side = {"bytes": len(fetched), "sha256": hashlib.sha256(fetched).hexdigest(), "format": "jpeg",
+                "loc_url": f"https://tile.example/{page}", "iiif_base": f"https://tile.example/iiif/{page}"}
         if ext == "jp2":
             side.update(format="jp2", md5=hashlib.md5(fetched, usedforsecurity=False).hexdigest())
         Path(f"{path}.json").write_text(json.dumps(side))
@@ -73,6 +75,50 @@ class PushKeepPage(unittest.TestCase):
             ["pushed keep/nbu_gage/sn1/1890-05-03/1/7.jp2", "missing nbu_gage/sn1/1890-05-03/1/9"],
         )
         self.assertEqual(len([l for l in self.log.read_text().splitlines() if "upload" in l]), 2)
+
+    def assert_stopped(self, r, why):
+        """The run failed, and named no page that the caller could give back."""
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertFalse(self.log.exists(), "something was uploaded")
+
+    def test_a_store_without_any_scan_is_not_a_missing_page(self):
+        # #1698: a mount that is gone leaves an empty directory, or none.
+        page = "nbu_gage/sn1/1890-05-03/1/7"
+        self.assert_stopped(self.run_push(page), "holds no scans")
+        (self.root / "keep").mkdir(parents=True)
+        (self.root / "buffer").mkdir()
+        self.assert_stopped(self.run_push(page), "holds no scans")
+        # Nor does a folder without a scan in it count as one.
+        (self.root / f"keep/{page}").parent.mkdir(parents=True)
+        self.assert_stopped(self.run_push(page), "holds no scans")
+        self.scan("nbu_gage/sn1/1890-05-03/1/8", "jp2")
+        r = self.run_push(page)
+        self.assertEqual((r.returncode, r.stdout), (3, f"missing {page}\n"), r.stderr)
+
+    def test_a_batch_whose_link_leads_nowhere_is_not_missing(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        cold = self.tmp / "cold/buffer/dlc_cold"
+        (self.root / "buffer").mkdir()
+        (self.root / "buffer/dlc_cold").symlink_to(cold)
+        pages = "nbu_gage/sn1/1890-05-03/1/7", "dlc_cold/sn1/1890-05-03/1/7"
+        self.assert_stopped(self.run_push(*pages), "leads nowhere")
+        cold.mkdir(parents=True)
+        self.assertEqual(self.run_push(*pages).returncode, 3)
+
+    def test_many_missing_pages_stop_the_run(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/100", "jp2")
+        pages = [f"nbu_gage/sn1/1890-05-03/1/{n}" for n in range(100, 122)]
+        r = self.run_push(*pages[:-1])
+        self.assertEqual((r.returncode, r.stdout.count("missing ")), (3, 20), r.stderr)
+        self.log.unlink()
+        self.assert_stopped(self.run_push(*pages), "21 of 22 scans are missing")
+        # The scans are really lost: an operator says so.
+        self.env["USNM_PUSH_MAX_MISSING"] = "21"
+        r = self.run_push(*pages)
+        self.assertEqual((r.returncode, r.stdout.count("missing ")), (3, 21), r.stderr)
+        self.env["USNM_PUSH_MAX_MISSING"] = "all"
+        self.assertEqual(self.run_push(*pages).returncode, 1)
 
     def test_a_scan_without_its_sidecar_is_missing(self):
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
@@ -118,7 +164,6 @@ class PushKeepPage(unittest.TestCase):
             "missing nbu_gage/sn1/1890-05-03/1/9"])
         self.assertEqual(args.read_text().split(),
                          ["--", "--env", "prod", "--target", "scans", "--step", "receive", "--wait-mins", "30"])
-        import tarfile
         with tarfile.open(got) as tar:
             files = {m.name: tar.extractfile(m).read() for m in tar if m.isreg()}
         self.assertEqual(set(files), {
@@ -596,7 +641,6 @@ class PushKeepPage(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertEqual(r.stdout.splitlines(), [
             "pushed keep/nbu_gage/sn1/1890-05-03/1/7.jp2", f"truncated nbu_gage/sn1/1890-05-03/1/8 {cut['reason']}"])
-        import tarfile
         with tarfile.open(got) as tar:
             self.assertEqual({m.name for m in tar if m.isreg()},
                              {"keep/nbu_gage/sn1/1890-05-03/1/7.jp2", "keep/nbu_gage/sn1/1890-05-03/1/7.jp2.json"})
@@ -615,6 +659,197 @@ class PushKeepPage(unittest.TestCase):
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", data=bytes.fromhex(JP2_VECTORS["complete: one tile"]["hex"]))
         r = self.run_push("nbu_gage/sn1/1890-05-03/1/7", extra=["--skip-truncated"])
         self.assertEqual((r.returncode, r.stdout.splitlines()), (0, ["pushed keep/nbu_gage/sn1/1890-05-03/1/7.jp2"]))
+
+    def journaled(self, page, **other):
+        """--journaled-scan for the job made from the scan that `page` has now."""
+        side = {**json.loads(next(self.root.glob(f"*/{page}.*.json")).read_text()), **other}
+        fields = [side["loc_url"], side["iiif_base"], side["sha256"], side["bytes"], side.get("md5") or ""]
+        digest = hashlib.sha256("".join(f"{field}\n" for field in fields).encode()).hexdigest()
+        return ["--journaled-scan", f"{page}={digest}"]
+
+    def test_a_scan_that_is_not_the_jobs_replaces_no_staged_copy(self):
+        # #1698: the page's job was made from the scan that is staged.
+        page, other = "nbu_gage/sn1/1890-05-03/1/7", "nbu_gage/sn1/1890-05-03/1/8"
+        for n in (page, other):
+            self.scan(n, "jp2")
+        job = self.journaled(page)
+        pushed = [f"pushed keep/{page}.jp2", f"pushed keep/{other}.jp2"]
+        for _ in range(2):  # the same scan is staged again
+            stage, r = self.stage_push(page, other, extra=job)
+            self.assertEqual((r.returncode, r.stdout.splitlines()), (0, pushed), r.stderr)
+        staged = stage / f"keep/{page}.jp2"
+        before = staged.stat()
+        self.scan(page, "jp2", data=b"another")
+        sidecar = self.root / f"keep/{page}.jp2.json"
+        cases = {"another scan": sidecar.read_text()}
+        self.scan(page, "jp2", data=b"another", fetched=b"scan")
+        cases["another file beside the job's sidecar"] = sidecar.read_text()
+        for name, side in cases.items():
+            with self.subTest(name):
+                sidecar.write_text(side)
+                stage, r = self.stage_push(page, other, extra=job)
+                self.assertEqual((r.returncode, r.stdout.splitlines()), (3, [pushed[1], f"changed {page}"]), r.stderr)
+        self.scan(page, "jp2")
+        good = json.loads(sidecar.read_text())
+        for name, side in (("another address", json.dumps({**good, "loc_url": "https://tile.example/other"})),
+                           ("a sidecar that can't be read", "{")):
+            with self.subTest(name):
+                sidecar.write_text(side)
+                stage, r = self.stage_push(page, other, extra=job)
+                self.assertEqual((r.returncode, r.stdout.splitlines()), (3, [pushed[1], f"changed {page}"]), r.stderr)
+        self.assertEqual(staged.read_bytes(), b"scan")
+        self.assertEqual((staged.stat().st_ino, staged.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        # Nothing is uploaded either, and a page alone is no sign of a store that is gone.
+        r = self.run_push(page, extra=job)
+        self.assertEqual((r.returncode, r.stdout), (3, f"changed {page}\n"), r.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_the_jobs_scan_is_taken_from_wherever_the_store_has_it(self):
+        # Another scan is at the preferred name, and the job's is at one of the others.
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        for cache_set, ext in (("keep", "jpg"), ("buffer", "jp2"), ("buffer", "jpg")):
+            with self.subTest(cache_set=cache_set, ext=ext):
+                shutil.rmtree(self.root, ignore_errors=True)
+                shutil.rmtree(self.tmp / "stage", ignore_errors=True)
+                self.scan(page, ext, cache_set=cache_set, data=b"the job's")
+                job = self.journaled(page)
+                self.scan(page, "jp2", data=b"another")
+                if ext == "jp2":
+                    self.scan(page, "jpg", data=b"a third")
+                name = f"keep/{page}.{ext}"
+                side = (self.root / cache_set / f"{page}.{ext}.json").read_bytes()
+                # A keep/ name that the export could take for another original is staged.
+                for extra in ([], ["--in-place", str(self.root)]):
+                    stage, r = self.stage_push(page, extra=[*job, *extra])
+                    self.assertEqual((r.returncode, r.stdout), (0, f"pushed {name}\n"), r.stderr)
+                self.assertEqual((stage / name).read_bytes(), b"the job's")
+                self.assertEqual((stage / f"{name}.json").read_bytes(), side)
+                self.assertEqual(self.sent(page, extra=job), (0, f"pushed {name}\n", {
+                    name: b"the job's", f"{name}.json": side}))
+                # Without the job's scan anywhere the page is held.
+                (self.root / cache_set / f"{page}.{ext}").unlink()
+                _, r = self.stage_push(page, extra=job)
+                self.assertEqual((r.returncode, r.stdout), (3, f"changed {page}\n"), r.stderr)
+                self.assertEqual((stage / name).read_bytes(), b"the job's")
+
+    def sent(self, *pages, extra=()):
+        """Status, stdout and the files of a push over the step command."""
+        step, got = self.tmp / "step", self.tmp / "got.tar"
+        step.write_text(f"#!/usr/bin/env bash\ncat > {got}\n")
+        step.chmod(0o755)
+        got.unlink(missing_ok=True)
+        r = self.run_push(*pages, extra=["--to-onprem", "--onprem-step-arg", str(step), *extra])
+        files = {}
+        if got.exists():
+            with tarfile.open(got) as tar:
+                files = {m.name: tar.extractfile(m).read() for m in tar if m.isreg()}
+        return r.returncode, r.stdout, files
+
+    def test_a_scan_replaced_while_the_push_waits_to_stage_replaces_no_staged_copy(self):
+        page, other = "dlc_a/sn1/1890-05-03/1/7", "dlc_a/sn1/1890-05-03/1/8"
+        for in_place in ([], ["--in-place", str(self.root)]):
+            with self.subTest(in_place=in_place):
+                for n in (page, other):
+                    self.scan(n, "jp2")
+                job = self.journaled(page)
+                stage, r = self.stage_push(page, other, extra=job)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                staged = [stage / f"keep/{page}.jp2", stage / f"keep/{page}.jp2.json"]
+                before = [(f.read_bytes(), f.stat().st_ino) for f in staged]
+                with open(stage / ".stage-scans.lock", "w") as held, \
+                        concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    fcntl.lockf(held, fcntl.LOCK_EX)
+                    push = pool.submit(self.stage_push, page, other, extra=[*job, *in_place])
+                    time.sleep(1.5)
+                    self.assertFalse(push.done(), "the push went on while the stage was locked")
+                    self.scan(page, "jp2", data=b"another")
+                    fcntl.lockf(held, fcntl.LOCK_UN)
+                    _, r = push.result(timeout=60)
+                self.assertEqual((r.returncode, r.stdout.splitlines()),
+                                 (3, [f"pushed keep/{other}.jp2", f"changed {page}"]), r.stderr)
+                self.assertEqual([(f.read_bytes(), f.stat().st_ino) for f in staged], before)
+                self.assertEqual([f.name for f in stage.rglob("*.tmp-*")], [])
+
+    def test_a_scan_replaced_while_it_is_sent_is_sent_as_it_was_checked(self):
+        # tar and az here replace the scan in the cache before they read anything.
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        self.scan(page, "jp2")
+        job = self.journaled(page)
+        side = (self.root / f"{name}.json").read_bytes()
+        spare = self.tmp / "spare"
+        swap = f'cp {spare}/7.jp2 {self.root / name}; cp {spare}/7.jp2.json {self.root / name}.json\n'
+        self.scan(page, "jp2", data=b"new!")
+        shutil.copytree((self.root / name).parent, spare)
+        blobs = self.tmp / "blobs"
+        blobs.mkdir()
+        for tool, script in (
+                ("tar", f'{swap}exec {shutil.which("tar")} "$@"\n'),
+                ("az", f'{swap}[ "$3" = show ] && exit 1\n'
+                       f'while [ $# -gt 0 ]; do [ "$1" = --file ] && cp "$2" {blobs}/; shift; done\n')):
+            (self.tmp / "bin" / tool).write_text(f"#!/usr/bin/env bash\n{script}")
+            (self.tmp / "bin" / tool).chmod(0o755)
+        temp = self.tmp / "tmpdir"
+        temp.mkdir()
+        self.env["TMPDIR"] = str(temp)
+        self.scan(page, "jp2")
+        self.assertEqual(self.sent(page, extra=job),
+                         (0, f"pushed {name}\n", {name: b"scan", f"{name}.json": side}))
+        self.assertEqual((self.root / name).read_bytes(), b"new!")
+        self.scan(page, "jp2")
+        r = self.run_push(page, extra=job)
+        self.assertEqual((r.returncode, r.stdout), (0, f"pushed {name}\n"), r.stderr)
+        self.assertEqual({f.name: f.read_bytes() for f in blobs.iterdir()}, {"7.jp2": b"scan", "7.jp2.json": side})
+        self.assertEqual(list(temp.iterdir()), [], "the checked copies are deleted")
+
+    def test_a_file_over_the_limits_is_not_the_jobs_and_is_not_read(self):
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        name = f"keep/{page}.jp2"
+        self.scan(page, "jp2")
+        job = self.journaled(page)
+        side = (self.root / f"{name}.json").read_text()
+        for over in (name, f"{name}.json"):
+            with self.subTest(over=over):
+                self.scan(page, "jp2")
+                # Blanks after the JSON, so that only its size is wrong; a scan of 4 TiB with no data in it.
+                if over == name:
+                    os.truncate(self.root / name, 1 << 42)
+                else:
+                    (self.root / over).write_text(side + " " * (64 << 10))
+                _, r = self.stage_push(page, extra=job)
+                self.assertEqual((r.returncode, r.stdout), (3, f"changed {page}\n"), r.stderr)
+
+    def test_a_scan_that_grows_while_it_is_checked_is_read_to_the_limit_only(self):
+        spec = importlib.util.spec_from_file_location("stage_scans", STAGE_SCANS)
+        stage_scans = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage_scans)
+        page = "dlc_a/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2")
+        digest = self.journaled(page)[1].partition("=")[2]
+        path = self.root / f"keep/{page}.jp2"
+
+        class Growing:
+            """An open scan that has another block whenever it is read."""
+            given = 0
+
+            def __init__(self, file):
+                self.fileno = file.fileno
+
+            def read(self, size):
+                self.given += size
+                return bytes(size)
+        with open(path, "rb") as scan, open(f"{path}.json", "rb") as side:
+            self.assertTrue(stage_scans.is_journaled(scan, side, digest))
+            side.seek(0)
+            growing = Growing(scan)
+            self.assertFalse(stage_scans.is_journaled(growing, side, digest))
+        self.assertEqual(growing.given, (64 << 20) + (1 << 20))
+
+    def test_a_journaled_scan_is_one_of_the_pages(self):
+        page = "nbu_gage/sn1/1890-05-03/1/7"
+        self.scan(page, "jp2")
+        for value, why in ((f"{page}=abc", "is <page>=<sha256>"), (f"{page}9={'a' * 64}", "is not a --keep-page page")):
+            self.assert_stopped(self.run_push(page, extra=["--journaled-scan", value]), why)
 
     def test_refuses_a_path_that_is_not_a_page(self):
         for bad in ("../x/y/1890-05-03/1/7", "nbu_gage/sn1/1890-05-03/1", "NBU/sn1/1890-05-03/1/7"):

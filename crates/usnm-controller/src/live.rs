@@ -91,6 +91,9 @@ const LEDGER_FULL: &str = "ledger_full";
 const JOBS_REFUSED: &str = "jobs_refused";
 /// The host refused so many jobs in a row (`refusals_pause`) that the worker leaves the plan alone.
 const REFUSALS_PAUSED: &str = "refusals_paused";
+/// Why a page is set aside for its scan, in the log.
+const MISSING: &str = "the scan store has no scan for it";
+const CHANGED: &str = "its scan is not the one that its prepared job was made from";
 /// The host's claim step takes no more.
 const CLAIM_MOST: usize = 500;
 /// How long the claims for one slice may go on, as the tick has it.
@@ -120,6 +123,9 @@ impl std::error::Error for Stopping {}
 pub struct Done {
     pub submitted: usize,
     pub holds: u32,
+    /// Pages set aside because the scan store no longer has their scans, or has others than their
+    /// jobs were made from (#1698).
+    pub scans_missing: usize,
     /// Why there is no further hold.
     pub ended: &'static str,
 }
@@ -156,6 +162,8 @@ pub struct Worker<'a, R> {
     lost: Cell<bool>,
     /// The plan was on its way to its high mark at the last look.
     refilling: Cell<bool>,
+    /// The pages without a scan: one with a prepared journal is looked at in every hold.
+    missing: RefCell<BTreeSet<String>>,
     fence: RefCell<Option<Fence>>,
 }
 
@@ -382,6 +390,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             refusals: live.refusals,
             lost: Cell::new(false),
             refilling: Cell::new(false),
+            missing: RefCell::default(),
             fence: RefCell::new(None),
         }
     }
@@ -421,6 +430,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             let mut done = Done {
                 submitted: 0,
                 holds: 0,
+                scans_missing: 0,
                 ended: "",
             };
             // Since when the fetcher's lock is all that stops the refill, and the next wait.
@@ -429,6 +439,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 self.go()?;
                 done.holds += 1;
                 let held = self.hold(refill).await?;
+                done.scans_missing = self.missing.borrow().len();
                 if !matches!(held, Hold::Nothing(_)) {
                     locked = None;
                 }
@@ -1335,10 +1346,20 @@ impl<'a, R: Runner> Worker<'a, R> {
                 work.host.check()
             },
         };
-        let mut scans = store.ready(&bases).await?;
+        // A page that has a job must go out with the scan that its job was made from (#1698).
+        let made_from = work.view.journaled_scans(work.journals);
+        let counted = asked.iter().filter(|(_, counted, _)| *counted);
+        let journaled = counted
+            .filter_map(|(page, _, c)| {
+                let digest = made_from.get(page.as_str())?;
+                Some((c.scan_base.clone(), digest.clone()))
+            })
+            .collect();
+        let mut scans = store.ready(&bases, &journaled).await?;
         let root = work.settings.controller.scans_root.trim_end_matches('/');
         let mut entries = Vec::new();
         let mut lost = None;
+        let mut missing = 0;
         for (page, counted, claim) in asked {
             let mut entry = Entry {
                 page: page.clone(),
@@ -1365,12 +1386,26 @@ impl<'a, R: Runner> Worker<'a, R> {
                         counted,
                     });
                 }
-                // The page has a journal, so its claim must not be given up.
+                // The page has a journal, so its claim must not be given up. Without its scan it
+                // waits for a later hold, which looks again, and the others go on (#1698).
+                Scan::Missing if counted => {
+                    missing +=
+                        self.scan_missing(&page, MISSING, "its journal and its claim are kept");
+                    continue;
+                }
+                // So it does with another scan than its job was made from.
+                Scan::Changed if counted => {
+                    missing +=
+                        self.scan_missing(&page, CHANGED, "its journal and its claim are kept");
+                    continue;
+                }
                 _ if counted => {
                     lost = Some(page);
                     continue;
                 }
+                Scan::Changed => bail!("the scan push compared a page that has no job"),
                 Scan::Missing => {
+                    missing += self.scan_missing(&page, MISSING, "its claim is given back");
                     entry.release = true;
                     made.gone += 1;
                 }
@@ -1381,14 +1416,30 @@ impl<'a, R: Runner> Worker<'a, R> {
             }
             entries.push(entry);
         }
+        if missing > 0 {
+            store::scans_missing(self.db, work.hold, missing).await?;
+        }
         self.record(work, entries, false).await?;
         // Before the export: a tick that finds the new journals finds their claims too.
         write_handover(&refill.handover, &work.fence.plan, &work.entries.borrow())?;
         if let Some(page) = lost {
-            return stop(format!("{page} has a prepared journal and no usable scan"));
+            return stop(format!(
+                "{page} has a prepared journal and a scan that was cut short"
+            ));
         }
         made.busy = locked(&made.ready);
         Ok(made)
+    }
+
+    /// Nothing is fetched again for it: the page goes out once the scan store has the scan.
+    /// Returns how many pages to add to the count: none if this worker has it already.
+    fn scan_missing(&self, page: &str, why: &str, kept: &str) -> i32 {
+        let new = self.missing.borrow_mut().insert(page.to_owned());
+        if new {
+            let plan = self.plan.plan.as_str();
+            tracing::warn!(plan, page, why, kept, "the page is set aside for its scan");
+        }
+        new.into()
     }
 
     async fn send(

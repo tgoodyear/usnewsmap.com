@@ -202,6 +202,20 @@ pub async fn end_hold(db: &Db, hold: i64, outcome: &str, waits: Waits) -> anyhow
     .await
 }
 
+/// Written down when they are seen: the hold may end in an error, and its worker with it.
+pub async fn scans_missing(db: &Db, hold: i64, pages: i32) -> anyhow::Result<()> {
+    db.transaction(async |t| {
+        t.execute(
+            "UPDATE usnm_controller.refill_holds SET scans_missing = scans_missing + $2
+             WHERE id=$1",
+            &[&hold, &pages],
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
 /// In the transaction that reserved the slice's room and took its pages.
 pub async fn add_slice(
     t: &Transaction<'_>,

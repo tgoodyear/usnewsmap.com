@@ -12,7 +12,10 @@ use crate::db::Db;
 /// `submit_secs` is the time from the start of a low period to the first submit for it, over the
 /// periods that began in that time. `pages_per_hour` is over the time spent in holds, their waits
 /// included, and `lock_wait_secs` is a hold's waits for its three locks together. `open_slices`
-/// have a submit whose end is not recorded.
+/// have a submit whose end is not recorded. `scans_missing` counts the pages set aside because the
+/// scan store did not have their scans, or had others than their jobs were made from (#1698), once for
+/// each run of a job that looked for them. It is read through `to_jsonb` because refill.sql may not have
+/// been run again since the column was added.
 const REFILLS: &str = "
     WITH h AS (
       SELECT *, extract(epoch FROM ended_at - started_at)::float8 AS secs,
@@ -34,6 +37,7 @@ const REFILLS: &str = "
       WHERE p.started_at > now() - make_interval(days => $1) GROUP BY p.id
     )
     SELECT h.plan, json_build_object('holds', count(*),
+      'scans_missing', sum((to_jsonb(h) ->> 'scans_missing')::bigint),
       'refilled_pages', coalesce((SELECT pages FROM s WHERE s.plan = h.plan), 0),
       'open_slices', coalesce((SELECT open FROM s WHERE s.plan = h.plan), 0),
       'pages_per_hour', (SELECT timed FROM s WHERE s.plan = h.plan) * 3600

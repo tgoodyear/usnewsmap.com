@@ -7,8 +7,9 @@ use std::path::Path;
 use anyhow::{bail, ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::settings::Settings;
+use crate::settings::{hex, Settings};
 use crate::status::AppCounts;
 use crate::store::{Lasting, Refusal};
 use crate::trusted::{waits_for_gold, TrustList};
@@ -263,6 +264,28 @@ pub struct Job {
     message: Message,
     #[serde(default)]
     engine: Engine,
+    #[serde(default)]
+    scan: Option<JobScan>,
+}
+
+/// The scan that a job was made from. The job's id comes from it too.
+#[derive(Clone, Debug, Deserialize)]
+struct JobScan {
+    url: String,
+    iiif_base: String,
+    sha256: String,
+    bytes: u64,
+    md5: Option<String>,
+}
+
+impl JobScan {
+    /// As the tick's `scan_digest` and `push-boinc-scan.sh --journaled-scan` have it.
+    fn digest(&self) -> String {
+        let md5 = self.md5.as_deref().unwrap_or("");
+        let (url, iiif, sha256, bytes) = (&self.url, &self.iiif_base, &self.sha256, self.bytes);
+        let text = format!("{url}\n{iiif}\n{sha256}\n{bytes}\n{md5}\n");
+        hex(&Sha256::digest(text.as_bytes()))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1240,6 +1263,17 @@ impl View<'_> {
         Ok(Waiting { counted, new })
     }
 
+    /// What to compare the scans of the plan's `prepared` pages with: an export of another scan than
+    /// the journal's would make a second job for the page (#1698).
+    pub fn journaled_scans<'j>(&self, journals: &'j Journals) -> BTreeMap<&'j str, String> {
+        let prepared = journals
+            .values()
+            .filter(|j| self.own(j) && j.stage == "prepared" && !j.is_retry());
+        prepared
+            .filter_map(|j| Some((j.page(), j.job.scan.as_ref()?.digest())))
+            .collect()
+    }
+
     /// The plan's exported jobs that BOINC does not have, those its host refused last and the
     /// oldest refusal first. `among` names the pages to look at, or all of them.
     ///
@@ -1517,6 +1551,27 @@ mod tests {
     use super::*;
     use crate::settings::tests::{config, main_config, main_settings, settings};
     use serde_json::json;
+
+    #[test]
+    fn a_scans_digest_is_the_ticks() {
+        for md5 in [json!(null), json!("0123")] {
+            let scan = json!({"url": "https://tile.example/a b.jp2", "iiif_base": "https://tile.example/i",
+                "sha256": "ab", "bytes": 12, "md5": md5});
+            let program = "import json,sys; import batch_scheduler as b; \
+                print(b.scan_digest(json.loads(sys.argv[1])), end='')";
+            let out = std::process::Command::new("python3")
+                .args(["-c", program, &scan.to_string()])
+                .env(
+                    "PYTHONPATH",
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boinc/scripts"),
+                )
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .output()
+                .unwrap();
+            let scan: JobScan = serde_json::from_value(scan).unwrap();
+            assert_eq!(scan.digest().as_bytes(), out.stdout);
+        }
+    }
 
     fn id(n: u32) -> String {
         format!("{n:064x}")

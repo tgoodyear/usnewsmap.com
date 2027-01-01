@@ -483,6 +483,32 @@ class PublishReadsTest(unittest.TestCase):
             decision = json.loads(out.getvalue())
             self.assertEqual((decision["reason"], decision["reserve_bytes"]), (reason, shipped))
 
+    def test_a_publication_keeps_the_floor_in_the_thin_pool_too(self):
+        # The host's pool, which only the shipper can read, may be fuller than the filesystems.
+        self.fixture()
+        self.a.phase = "publish"
+        for unit in ("bundle-00004-d", "bundle-00005-e"):
+            with open(self.root / "units" / unit / "page.jpg", "wb") as f:
+                f.truncate(5 * 64 * 1024**2)  # sparse
+        shipped = sum(f.stat().st_size for unit in ("bundle-00004-d", "bundle-00005-e")
+                      for f in (self.root / "units" / unit).iterdir())
+        enough = 50 * 1024**3 + shipped
+        for filesystem, pool, reason in (
+                (2 * enough, enough, None), (2 * enough, enough - 1, "reserved_input_free_space"),
+                (2 * enough, 0, "reserved_input_free_space"),
+                (enough - 1, 2 * enough, "reserved_input_free_space"), (enough, None, None)):
+            with self.subTest(filesystem=filesystem, pool=pool):
+                self.a.pool_free_bytes = pool
+                out = io.StringIO()
+                with self.assertRaises(SystemExit) if reason else contextlib.nullcontext() as caught:
+                    with contextlib.redirect_stdout(out):
+                        qwen_submit.admission(self.a, dict(self.STATE, free_bytes=filesystem), self.root)
+                if reason:
+                    self.assertEqual(caught.exception.code, 75)
+                decision = json.loads(out.getvalue())
+                self.assertEqual((decision["reason"], decision["free_bytes"], decision["pool_free_bytes"]),
+                                 (reason, filesystem, pool))
+
     def test_the_receipt_check_names_the_same_units_without_reading_them(self):
         self.fixture()
         with self.count_job_reads() as reads:

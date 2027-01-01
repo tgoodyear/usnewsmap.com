@@ -3529,6 +3529,54 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(event["backpressure_reason"], "native_paused")
         self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
 
+    def faulty_page(self, own):
+        """A second first job appears for the page of `own`: the page names no single job (#1698)."""
+        twin = copy.deepcopy(own)
+        twin["job"]["id"], twin["stage"] = "e" * 64, "failed"
+        twin.pop("held", None)
+        self.fake.rows.append(twin)
+        return twin
+
+    def test_a_faulty_page_with_an_unpublished_result_keeps_the_pause(self):
+        # #1698: a faulty page's journals are not owned either, so the pause used to end on them.
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        own = self.fake.rows[0]
+        twin = self.faulty_page(own)
+        self.fake.hold = False
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick()
+        self.assertEqual(event["ownership_conflicts"], 1)
+        self.assertNotEqual(own["stage"], "published")
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertEqual(self.state["native_unpublished"], [own["job"]["id"]])
+        # Repaired, the page is collected and the pause ends by itself.
+        self.fake.rows.remove(twin)
+        event = self.tick()
+        self.assertEqual(own["stage"], "published")
+        self.assertNotIn("native_paused", self.state)
+        self.assertEqual(len([a for a in event["alerts"] if a["code"] == "native_pause_cleared"]), 1)
+
+    def test_a_faulty_page_with_a_result_kept_by_a_held_scope_keeps_the_pause(self):
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        own = self.fake.rows[0]
+        self.assertTrue(own.get("held"))
+        self.faulty_page(own)
+        self.fake.scope_held = False
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.tick(resume_native=True)
+            event = self.tick()
+        self.assertEqual(sum(row["stage"] == "published" for row in self.fake.rows), 3)
+        self.assertEqual(self.state["native_paused"]["count"], 1)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+
     def test_a_pause_from_before_this_version_clears_by_its_reason_and_a_submit_pause_never_does(self):
         self.state["native_paused"] = {"at": NOW - 60, "jobs": [],
                                        "reason": "collect left a native result unpublished (boom)"}
@@ -6634,6 +6682,211 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(set(self.state["claims"]), exported)
         self.assertTrue([a for a in self.fake.actions if a[0] == "submit"])
 
+    def looks_for_scans_again(self):
+        """The export leaves out a page whose scan is gone, as Transport.export does."""
+        export = self.fake.export
+
+        def found_only(pages, job_ids=()):
+            self.fake.looked = [dict(page) for page in pages]
+            self.fake.export_gone = {page["page"] for page in pages if page["scan_base"] in self.fake.uncached}
+            self.fake.scans_missing = {page["scan_base"] for page in pages
+                                       if page["page"] in self.fake.export_gone}
+            for row in self.fake.rows:  # exporting a prepared page again completes its journal
+                if row["stage"] == "prepared" and row["job"]["message"]["page"] not in self.fake.export_gone:
+                    row["stage"] = "reserved"
+            return export([page for page in pages if page["page"] not in self.fake.export_gone], job_ids)
+
+        self.fake.export = found_only
+
+    def exported(self):
+        return [page for action in self.fake.actions if action[0] == "export" for page in action[2]]
+
+    def test_a_scan_gone_after_a_restart_sets_only_its_page_aside(self):
+        # #1698: the first tick stops between its push and its export.
+        export, self.fake.export = self.fake.export, mock.Mock(side_effect=RuntimeError("stopped"))
+        with self.assertRaisesRegex(RuntimeError, "stopped"):
+            self.tick()
+        self.state = copy.deepcopy(self.saved[-1])
+        claimed = list(self.state["claims"])
+        self.assertGreater(len(claimed), 1)
+        self.fake.export, lost = export, message(1)
+        self.looks_for_scans_again()
+        self.fake.uncached = {lost["scan"]}
+        event = self.tick()
+        self.assertEqual(self.exported(), claimed[1:])
+        self.assertEqual(self.fake.released, [lost["doc_id"]])
+        self.assertNotIn(lost["page"], {**self.state["claims"], **self.state["selected"]})
+        self.assertEqual(event["scans_missing"], 1)
+        self.assertIn({"code": "scan_missing", "pages": 1, "first": [lost["scan"]]}, event["alerts"])
+        # Its message comes back. With its scan there again it goes out, and nothing goes out twice.
+        self.fake.uncached = set()
+        self.fake.waiting = [{**lost, "lease_until": "2026-10-22T00:00:00Z"}]
+        for job in self.fake.jobs.values():
+            job["spool"] = "/project/usnmocr/results/batch1"
+        for _ in range(3):
+            event = self.tick()
+        self.assertEqual(self.exported().count(lost["page"]), 1)
+        self.assertEqual(len(self.exported()), len(set(self.exported())))
+        self.assertEqual(event["scans_missing"], 0)
+        self.assertNotIn("scan_missing", [alert["code"] for alert in event["alerts"]])
+
+    def test_a_prepared_page_whose_scan_is_gone_keeps_its_claim_until_it_is_back(self):
+        self.tick()
+        row = self.fake.rows[0]
+        page = row["job"]["message"]["page"]
+        row["stage"] = "prepared"
+        self.fake.jobs.pop(row["job"]["id"], None)
+        self.looks_for_scans_again()
+        self.fake.uncached = {self.state["claims"][page]["scan_base"]}
+        self.fake.actions.clear()
+        for _ in range(2):
+            event = self.tick()
+            self.assertIn({"code": "scan_missing", "pages": 1, "first": sorted(self.fake.uncached)}, event["alerts"])
+            self.assertIn(page, self.state["claims"])
+            self.assertIn(page, self.state["selected"])
+        others = self.exported()  # the free slots still filled
+        self.assertTrue(others)
+        self.assertNotIn(page, others)
+        self.assertEqual(self.fake.released, [])
+        self.fake.uncached = set()
+        event = self.tick()
+        self.assertEqual((self.exported().count(page), event["scans_missing"]), (1, 0))
+
+    def test_a_deadline_retry_without_its_scan_is_held_past_its_lease(self):
+        # #1698: the retry's only journal is the failed job's until an export builds the new one.
+        failed, newer = self.dead_lettered_page()
+        page, failed_id, hour = newer["page"], failed["job"]["id"], 3600
+        self.fake.retries[(failed_id, "e" * 64)] = self.retry_record(failed, newer)
+        self.looks_for_scans_again()
+        push, renewals = self.fake.push_pages, []
+
+        def found(*args, **kwargs):  # the scan goes after the push found it
+            with patch.object(self.fake, "uncached", set()):
+                return push(*args, **kwargs)
+
+        def renew(claims, lock_wait_secs=None):
+            renewals.append([(doc, sha) for doc, sha, _ in claims])
+            return {"schema_version": 1, "nonce": "n", "lost": [], "failed": [],
+                    "renewed": [{"doc_id": doc, "message_sha256": sha, "claimed_at": at or iso(NOW),
+                                 "lease_until": iso(NOW + 96 * hour)} for doc, sha, at in claims]}
+
+        self.fake.push_pages, self.fake.renew = found, renew
+        self.fake.uncached = {newer["scan"]}
+        self.tick()
+        claim = self.state["claims"][page]
+        self.assertEqual(claim["supersedes"], failed_id)
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export-retry" and a[1] == page])
+        # Each time more than half its lease has gone, it is renewed.
+        for _ in range(2):
+            renewals.clear()
+            claim.update(lease_from=int(NOW) - 80 * hour, lease_until=int(NOW) + 16 * hour)
+            event = self.tick()
+            self.assertEqual(event["scans_missing"], 1)
+            self.assertIn((newer["doc_id"], "e" * 64), [one for step in renewals for one in step])
+            claim = self.state["claims"][page]
+            self.assertEqual(claim["lease_until"], int(NOW) + 96 * hour)
+            self.assertNotIn("lease_lost", claim)
+        # The scan is back: the retry goes out once.
+        self.fake.uncached = set()
+        for _ in range(2):
+            self.tick()
+        self.assertEqual([a for a in self.fake.actions if a[0] == "export-retry"],
+                         [("export-retry", page, failed_id)])
+        # Its own journal says from here on whether the claim is renewed.
+        self.assertEqual(self.state["claims"][page]["supersedes"], failed_id)
+
+    def test_a_prepared_page_is_exported_with_the_scan_it_was_made_from(self):
+        # #1698: an export of other bytes would make a second job for the page.
+        self.tick()
+        row = self.fake.rows[0]
+        page = row["job"]["message"]["page"]
+        row["stage"], row["job"]["scan"] = "prepared", self.job_scan(b"scan")
+        self.fake.jobs.pop(row["job"]["id"], None)
+        self.looks_for_scans_again()
+        self.tick()
+        self.assertEqual({entry["page"]: entry.get("journaled_scan") for entry in self.fake.looked}[page],
+                         batch.scan_digest(row["job"]["scan"]))
+        self.assertEqual([entry["page"] for entry in self.fake.looked if "journaled_scan" in entry], [page])
+
+    @staticmethod
+    def job_scan(data):
+        return {"url": "https://tile.example/1.jp2", "iiif_base": "https://tile.example/iiif/1",
+                "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "md5": None}
+
+    def test_a_prepared_page_whose_scan_changed_keeps_its_claim_and_is_reported(self):
+        # #1698: the whole way through Transport.export and the real push script.
+        self.tick()
+        row = self.fake.rows[0]
+        page = row["job"]["message"]["page"]
+        row["stage"], row["job"]["scan"] = "prepared", self.job_scan(b"scan")
+        self.fake.jobs.pop(row["job"]["id"], None)
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scans, stage = directory / "scans", directory / "stage"
+        stage.mkdir()
+
+        def cache(base, data):
+            path = scans / f"{base}.jpg"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            scan = self.job_scan(data)
+            Path(f"{path}.json").write_text(json.dumps({**scan, "loc_url": scan["url"], "format": "jpeg"}))
+
+        base = self.state["claims"][page]["scan_base"]
+        for number in range(1, 30):
+            cache(message(number)["scan"], b"scan")
+        staged = stage / f"{base}.jpg"
+        staged.parent.mkdir(parents=True)
+        staged.write_bytes(b"scan")
+        export = self.fake.export
+        config = {**self.config, "scans_root": str(scans), "scan_stage": str(stage),
+                  "manifests_root": str(directory), "step_command": ["true"], "push_command": [
+                      str(batch.REPO / "scripts/ocr-node/push-boinc-scan.sh")]}
+        (directory / config["manifest"]).parent.mkdir(parents=True, exist_ok=True)
+        (directory / config["manifest"]).write_bytes(b"manifest")
+
+        def real(pages, job_ids=()):
+            transport = batch.Transport(config, directory, onprem_handoff=("export",))
+            with patch.object(transport, "step") as step:
+                transport.export(pages, [])
+            sent = {name for call in step.call_args_list for name in call.kwargs["HANDOFF_PAGES"].split(",")}
+            self.fake.export_gone = transport.export_gone
+            self.fake.scans_changed, self.fake.scans_missing = transport.scans_changed, transport.scans_missing
+            if page in sent:
+                row["stage"] = "reserved"
+            return export([entry for entry in pages if entry["page"] in sent], job_ids)
+
+        self.fake.export = real
+        cache(base, b"another scan")
+        self.fake.actions.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick()
+        self.assertEqual(staged.read_bytes(), b"scan")
+        self.assertIn({"code": "scan_changed", "pages": 1, "first": [base]}, event["alerts"])
+        self.assertEqual((event["scans_changed"], event["scans_missing"]), (1, 0))
+        others = self.exported()
+        self.assertTrue(others)
+        self.assertNotIn(page, others)
+        self.assertTrue(page in self.state["claims"] and page in self.state["selected"])
+        self.assertEqual(self.fake.released, [])
+        # The job's own scan again: it goes out.
+        cache(base, b"scan")
+        event = self.tick()
+        self.assertEqual((self.exported().count(page), event["scans_changed"]), (1, 0))
+
+    def test_an_export_without_any_scan_gives_every_page_back(self):
+        export, self.fake.export = self.fake.export, mock.Mock(side_effect=RuntimeError("stopped"))
+        with self.assertRaisesRegex(RuntimeError, "stopped"):
+            self.tick()
+        claims = self.state["claims"].values()
+        docs = sorted(claim["doc_id"] for claim in claims)
+        self.fake.uncached = {claim["scan_base"] for claim in claims}
+        self.fake.export, self.fake.waiting = export, []
+        self.looks_for_scans_again()
+        event = self.tick()
+        self.assertEqual((sorted(self.fake.released), self.state["claims"], self.exported()), (docs, {}, []))
+        self.assertEqual(event["scans_missing"], len(docs))
+        self.assertFalse([a for a in self.fake.actions if a[0] == "submit" and a[1]])
+
     def test_a_prepared_page_the_export_passed_over_stops_the_tick(self):
         # Its journal would count as backlog for good, so an operator is told. It keeps its claim, and
         # a page passed over with no journal is given back first.
@@ -7191,6 +7444,22 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.feed.renew_held({self.page(1): failed}, NOW)
         self.assertEqual([[doc for doc, _, _ in step] for step in self.fake.renewals], [[self.doc(1)]])
         self.assertEqual(self.state["claims"][self.page(1)]["lease_until"], NOW + 36 * self.HOUR)
+
+    def test_a_deadline_retrys_claim_is_renewed_until_its_job_is_exported(self):
+        # #1698: its scan may be missing past the lease, and its journal is the dead-lettered one.
+        self.claim([leased(1, NOW - 20 * self.HOUR, NOW + 16 * self.HOUR)])
+        failed = record(self.page(1), 1, "failed")
+        self.state["dead_lettered"] = {failed["job"]["id"]: int(NOW)}
+        claim = self.state["claims"][self.page(1)]
+        for changes, renewed in (({}, 0), ({"supersedes": "f" * 64}, 0),
+                                 ({"supersedes": failed["job"]["id"], "export_truncated": "cut"}, 0),
+                                 ({"supersedes": failed["job"]["id"]}, 1)):
+            with self.subTest(changes):
+                claim.pop("supersedes", None)
+                claim.pop("export_truncated", None)
+                claim.update(changes)
+                self.feed.renew_held({self.page(1): failed}, NOW)
+                self.assertEqual(len(self.fake.renewals), renewed)
 
     def test_a_held_unsettled_claim_past_half_its_lease_is_renewed_and_a_settled_one_is_not(self):
         hour = self.HOUR
@@ -9849,6 +10118,7 @@ class QueueTransportTests(unittest.TestCase):
         def export(t, pushed_to):
             page = {"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "pushed_to": pushed_to,
                     "scan_base": base, "scan": f"/tank/ocr/scans/{base}.jp2"}
+            t.pushed_now = {base}  # by this tick
             with patch.object(t, "push_pages", return_value=({base: f"{base}.jp2"}, [], {})) as push, \
                     patch.object(t, "step") as step:
                 t.export([page], [])
@@ -9928,19 +10198,22 @@ class QueueTransportTests(unittest.TestCase):
                  {"page": "sn1/1890-05-03/ed-1/seq-2", "batch": "dlc_aaa", "pushed_to": "onprem",
                   "scan_base": "keep/dlc_aaa/sn1/1890-05-03/1/2",
                   "scan": "/tank/ocr/scans/keep/dlc_aaa/sn1/1890-05-03/1/2.jp2"}]
-        found = {"keep/dlc_aaa/sn1/1890-05-03/1/1": "keep/dlc_aaa/sn1/1890-05-03/1/1.jpg"}
+        found = {pages[0]["scan_base"]: pages[0]["scan_base"] + ".jpg", pages[1]["scan_base"]: pages[1]["scan_base"] + ".jp2"}
         with patch.object(t, "push_pages", return_value=(found, [], {})) as push, patch.object(t, "step") as step:
             t.export(pages, [])
-        # Checked as a first push is (#1457): whatever the Transport was set to.
-        push.assert_called_once_with(["keep/dlc_aaa/sn1/1890-05-03/1/1"])
+        # Checked as a first push is (#1457): whatever the Transport was set to. The other page,
+        # pushed by an earlier tick, is looked for again too (#1698).
+        push.assert_called_once_with([page["scan_base"] for page in pages])
         # The export asks for the format the push found now.
         self.assertEqual(step.call_args.kwargs["HANDOFF_SCANS"],
                          "keep/dlc_aaa/sn1/1890-05-03/1/1.jpg,keep/dlc_aaa/sn1/1890-05-03/1/2.jp2")
-        with patch.object(t, "push_pages", return_value=({}, ["keep/dlc_aaa/sn1/1890-05-03/1/1"], {})), \
+        # One whose scan is gone is left out, and the other goes on.
+        found.pop(pages[0]["scan_base"])
+        with patch.object(t, "push_pages", return_value=(found, [pages[0]["scan_base"]], {})), \
                 patch.object(t, "step") as step:
-            with self.assertRaisesRegex(ValueError, "gone from the scan server"):
-                t.export(pages, [])
-            step.assert_not_called()
+            t.export(pages, [])
+        self.assertEqual(t.export_gone, {pages[0]["page"]})
+        self.assertEqual(step.call_args.kwargs["HANDOFF_SCANS"], "keep/dlc_aaa/sn1/1890-05-03/1/2.jp2")
 
     def test_export_restages_a_page_left_by_a_cleared_submit_pause(self):
         cfg = queue_config()
@@ -9962,11 +10235,70 @@ class QueueTransportTests(unittest.TestCase):
             t.export([page, other], [])
             self.assertEqual(t.export_gone, {page["page"]})
             self.assertEqual(step.call_args.kwargs["HANDOFF_SCANS"], f"{base[:-1]}2.jp2")
-            # One with a job on record still waits for an operator.
-            step.reset_mock()
-            with self.assertRaisesRegex(ValueError, "gone from the scan server"):
-                t.export([{**page, "supersedes": "a" * 64}, other], [])
+            # So is one with a job on record, which keeps its claim (settle_export_gone).
+            t.export([{**page, "supersedes": "a" * 64}, other], [])
+            self.assertEqual(t.export_gone, {page["page"]})
+
+    def queue_transport(self):
+        cfg = queue_config()
+        cfg.update(step_command=["ssh", "root@boinc.example", "--"], scans_root="/scans")
+        t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+        pages = [{"page": f"sn1/1890-05-03/ed-1/seq-{n}", "batch": "dlc_aaa", "pushed_to": "onprem",
+                  "scan_base": f"keep/dlc_aaa/sn1/1890-05-03/1/{n}",
+                  "scan": f"/scans/keep/dlc_aaa/sn1/1890-05-03/1/{n}.jp2"} for n in (1, 2)]
+        return t, pages
+
+    def test_export_looks_again_only_for_scans_an_earlier_tick_pushed(self):
+        t, pages = self.queue_transport()
+        out = "".join(f"pushed {page['scan_base']}.jp2\n" for page in pages)
+        with patch.object(batch.subprocess, "run",
+                          return_value=subprocess.CompletedProcess([], 0, out, "")) as run, patch.object(t, "step"):
+            t.push_pages([page["scan_base"] for page in pages])
+            t.export(pages, [])
+            self.assertEqual(run.call_count, 1)
+            # A tick has a Transport of its own, as one after a restart has.
+            t, _ = self.queue_transport()
+            with patch.object(t, "step"):
+                t.export(pages, [])
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(t.scans_missing, set())
+
+    def test_export_leaves_out_a_page_whose_scan_is_not_its_jobs(self):
+        t, pages = self.queue_transport()
+        pages[0]["journaled_scan"] = "d" * 64
+        names = [page["scan_base"][len("keep/"):] for page in pages]
+        out = f"pushed {pages[1]['scan_base']}.jp2\nchanged {names[0]}\n"
+        with patch.object(batch.subprocess, "run",
+                          return_value=subprocess.CompletedProcess([], 3, out, "")) as run, \
+                patch.object(t, "step") as step, contextlib.redirect_stderr(io.StringIO()) as err:
+            t.export(pages, [])
+        self.assertEqual(run.call_args.args[0][-2:], ["--journaled-scan", f"{names[0]}={'d' * 64}"])
+        self.assertEqual(step.call_args.kwargs["HANDOFF_PAGES"], pages[1]["page"])
+        self.assertEqual((t.export_gone, t.scans_missing, t.scans_changed),
+                         ({pages[0]["page"]}, set(), {pages[0]["scan_base"]}))
+        event, = [json.loads(line) for line in err.getvalue().splitlines() if "boinc_batch_scans_changed" in line]
+        self.assertEqual((event["pages"], event["first"]), (1, [pages[0]["scan_base"]]))
+
+    def test_export_names_the_scans_it_did_not_find(self):
+        t, pages = self.queue_transport()
+        out = f"pushed {pages[1]['scan_base']}.jp2\nmissing {pages[0]['scan_base'][len('keep/'):]}\n"
+        with patch.object(batch.subprocess, "run", return_value=subprocess.CompletedProcess([], 3, out, "")), \
+                patch.object(t, "step") as step, contextlib.redirect_stderr(io.StringIO()) as err:
+            t.export(pages, [])
+        self.assertEqual(step.call_args.kwargs["HANDOFF_PAGES"], pages[1]["page"])
+        self.assertEqual((t.export_gone, t.scans_missing), ({pages[0]["page"]}, {pages[0]["scan_base"]}))
+        event, = [json.loads(line) for line in err.getvalue().splitlines() if "boinc_batch_scans_missing" in line]
+        self.assertEqual((event["pages"], event["first"]), (1, [pages[0]["scan_base"]]))
+
+    def test_a_scan_store_that_is_not_there_stops_the_export(self):
+        t, pages = self.queue_transport()
+        t.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))  # it gets a failure receipt
+        refused = subprocess.CompletedProcess([], 1, "", "error: the scan store holds no scans: is it mounted?")
+        with patch.object(batch.subprocess, "run", return_value=refused), patch.object(t, "step") as step:
+            with self.assertRaises(RuntimeError):
+                t.export(pages, [])
             step.assert_not_called()
+        self.assertEqual((t.export_gone, t.scans_missing), (set(), set()))
 
     def stale_export_fixture(self, skip_truncated):
         cfg = queue_config()
@@ -10039,6 +10371,7 @@ class QueueTransportTests(unittest.TestCase):
                  "scan_base": "keep/dlc_bbb/sn1/1890-05-03/1/2",
                  "scan": "/tank/ocr/scans/keep/dlc_bbb/sn1/1890-05-03/1/2.jp2"}
         found = {"keep/dlc_aaa/sn1/1890-05-03/1/1": "keep/dlc_aaa/sn1/1890-05-03/1/1.jp2"}
+        t.pushed_now = {retried["scan_base"], plain["scan_base"]}  # by this tick
         with patch.object(t, "push_pages", return_value=(found, [], {})) as push, patch.object(t, "step") as step:
             t.export([retried, plain], [])
         push.assert_called_once_with(["keep/dlc_aaa/sn1/1890-05-03/1/1"])
@@ -10066,6 +10399,7 @@ class QueueTransportTests(unittest.TestCase):
                 if deadline:
                     cfg["page_deadline_secs"] = deadline
                 t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+                t.pushed_now = {page["scan_base"] for page in pages}  # by this tick
                 with patch.object(t, "push_pages") as push, patch.object(t, "step") as step:
                     t.export(pages, [])
                 push.assert_not_called()
@@ -10088,6 +10422,7 @@ class QueueTransportTests(unittest.TestCase):
                 if cut:
                     cfg.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
                 t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+                t.pushed_now = {page["scan_base"] for page in pages}  # by this tick
                 with patch.object(t, "push_pages"), patch.object(t, "step") as step:
                     t.export(pages, [])
                 self.assertEqual(step.call_count, 2)
@@ -10202,6 +10537,7 @@ class QueueTransportTests(unittest.TestCase):
         cfg.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110,
                    reread_list_sha256="c" * 64, reread_pages=frozenset({pages[2]["page"], "sn9/1890-05-03/ed-1/seq-1"}))
         t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+        t.pushed_now = {page["scan_base"] for page in pages}  # by this tick
         with patch.object(t, "push_pages"), patch.object(t, "step") as step:
             t.export(pages, [])
         got = {call.kwargs["HANDOFF_BATCH"]: (call.kwargs.get("HANDOFF_REREAD_PAGES"),
@@ -10211,6 +10547,7 @@ class QueueTransportTests(unittest.TestCase):
         # A plan without a list names none.
         plain = {k: v for k, v in cfg.items() if k not in ("reread_list_sha256", "reread_pages")}
         t = batch.Transport(plain, Path("."), onprem_handoff=("export",))
+        t.pushed_now = {page["scan_base"] for page in pages}  # by this tick
         with patch.object(t, "push_pages"), patch.object(t, "step") as step:
             t.export(pages, [])
         self.assertFalse([c for c in step.call_args_list
@@ -11798,9 +12135,9 @@ class StepChunkingTests(unittest.TestCase):
         bases = [f"keep/b/sn{i:08d}/1900-01-01/1/{i}" for i in range(210)]
         calls = []
 
-        def push(group, skip):
+        def push(group, skip, journaled):
             calls.append(len(group))
-            return {b: b + ".jp2" for b in group[:-1]}, [group[-1]], {}
+            return {b: b + ".jp2" for b in group[:-1]}, [group[-1]], {}, []
 
         with patch.object(t, "push_page_step", side_effect=push):
             found, missing, truncated = t.push_pages(bases)

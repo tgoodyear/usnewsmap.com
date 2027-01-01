@@ -108,7 +108,13 @@
 #   BRIDGE_STEP=qwen-stage      QUALITY_CAMPAIGN=<quality campaign>
 #                               QWEN_ENGINE_IMAGE=sha256:... QWEN_ENGINE_LLAMA=sha256:...
 #                               QWEN_ENGINE_WEIGHTS=sha256:... [QWEN_MAX=20]
-#   BRIDGE_STEP=qwen-submit     [QWEN_MAX=20]
+#   BRIDGE_STEP=qwen-models     QWEN_TARGET=native-... stages the target's shared model files,
+#                               checksums them and records the check in the campaign; no database
+#                               or secrets, and no step lock. Ends with 65 when the check fails
+#   BRIDGE_STEP=qwen-submit     [QWEN_MAX=20] [QWEN_TARGET=container]
+#                               [QWEN_MODELS_PRECHECKED=1] (a qwen-models step has just run, so
+#                               model files that have not changed since are not read again;
+#                               onprem-step.sh runs that step before it takes the step lock)
 #   BRIDGE_STEP=qwen-summary    writes <campaign>/summary.md from <project>/qwen
 #   BRIDGE_STEP=qwen-benchmark-stage QWEN_CROPS=<campaign>/test/crops.jsonl
 #                               QWEN_ENGINE=<campaign>/engine.json [QWEN_MAX=20]
@@ -207,6 +213,10 @@
 #                               (USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=0 in bridge.env skips it,
 #                               preview only prints, USNM_SINGLE_PAGE_TIMEOUT_TRIES=1 or 2
 #                               gives fewer tries)
+#                               Then a computer that blocks or has lost an app version's program
+#                               gets one task of that version a day (#2891): usnm-boinc
+#                               start-failures (USNM_START_FAILURE_LIMIT=1 in bridge.env applies
+#                               it, unset or preview only prints, 0 skips it)
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -732,6 +742,18 @@ case "$step" in
       --engine-llama "${QWEN_ENGINE_LLAMA:?set QWEN_ENGINE_LLAMA}" \
       --engine-weights "${QWEN_ENGINE_WEIGHTS:?set QWEN_ENGINE_WEIGHTS}" \
       --max-pages "${QWEN_MAX:-20}" --bundle-size "${QWEN_BUNDLE_SIZE:-16}" ;;
+  qwen-models)
+    # No database or secrets: writes only files that are published whole under names that carry
+    # their digests, and the campaign's record of the check. onprem-step.sh takes status 1 for a
+    # step this script refused, as an older image does, so a check that failed ends with 65.
+    # dir_hier_path reads config.xml, which a fresh container lacks: as for gold-mirror-loc, one
+    # with the hierarchy settings alone.
+    python3 "$TEMPLATES/gold-mirror-config.py" --project "$PROJ" \
+      --config "$SECRETS/config.xml" --template "$TEMPLATES/config.xml.template" ||
+      { log "the model check could not set up config.xml"; exit 65; }
+    usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" \
+      --models-only || { log "the model check failed with status $?"; exit 65; }
+    exit 0 ;;
   qwen-benchmark-prepare)
     qwen_doc_ids_args
     selection="${QWEN_SELECTION:-transcription-audited-20261015}"
@@ -1034,6 +1056,26 @@ PY
         ${set_aside_args[@]+"${set_aside_args[@]}"} >&2 ||
         log "could not set aside the timed out single pages; the inventory carries on"
     fi
+    # A computer that blocks or has lost an app version's program gets one task of it a day
+    # (#2891). USNM_START_FAILURE_LIMIT in bridge.env: 1 applies, unset or preview only prints
+    # what it would do, 0 skips the step. Any other value is logged and skips the step. A failure
+    # here never stops the inventory.
+    limit=${USNM_START_FAILURE_LIMIT-preview}
+    case "$limit" in
+      1) limit_args=(--apply) ;;
+      preview) limit_args=() ;;
+      0) ;;
+      *) log "USNM_START_FAILURE_LIMIT must be 1, preview or 0; the step is skipped"
+         limit=0 ;;
+    esac
+    if [ "$limit" != 0 ]; then
+      # The command starts nothing after 90 s and the server ends what it started. The outer limit
+      # is for a command that cannot stop.
+      timeout 120 usnm-boinc start-failures --mysql-defaults-file "$mycnf" \
+        --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database "$DB_NAME" \
+        ${limit_args[@]+"${limit_args[@]}"} >&2 ||
+        log "could not limit the computers that cannot start a program; the inventory carries on"
+    fi
     python3 "$TEMPLATES/batch-inventory.py" --mysql-defaults-file "$mycnf" --database "$DB_NAME" \
       --root "$HANDOFF_DIR" --results "$PROJ/results" --nonce "$BATCH_NONCE" \
       --out "$out/inventory.json" ${trusted_args[@]+"${trusted_args[@]}"}
@@ -1220,10 +1262,20 @@ case "$step" in
     rm -f "$stamp" "$PROJ/html/cache/f2/server_status.php_job_status" 2>/dev/null || true
     exit "$rc" ;;
   qwen-submit)
+    models_args=()
+    case "${QWEN_MODELS_PRECHECKED:-0}" in
+      0) ;;
+      1) models_args=(--models-prechecked) ;;
+      *) fail "QWEN_MODELS_PRECHECKED must be 0 or 1" ;;
+    esac
     stamp="$(mktemp)"
     rc=0
-    usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" --max-units "${QWEN_MAX:-20}" || rc=$?
-    share_readable "$stamp" "$PROJ/download" "$PROJ/templates"
+    usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" \
+      --max-units "${QWEN_MAX:-20}" ${models_args[@]+"${models_args[@]}"} || rc=$?
+    # Not the download tree: a unit's files, the models and new directories there are readable by
+    # everybody before their names are visible, as for submit below. Walking it held the step
+    # lock for longer the more was queued.
+    share_readable "$stamp" "$PROJ/templates"
     rm -f "$stamp" "$PROJ/html/cache/f2/server_status.php_job_status" 2>/dev/null || true
     exit "$rc" ;;
   gold-collect)
@@ -1414,5 +1466,5 @@ case "$step" in
   reconcile)
     case "${BRIDGE_FOUND:-}" in present|absent) ;; *) fail "BRIDGE_FOUND must be present or absent" ;; esac
     exec usnm-boinc reconcile --root "$HANDOFF_DIR" --job "$JOB_ID" --found "$BRIDGE_FOUND" ;;
-  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate or recall" ;;
+  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-models, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate or recall" ;;
 esac

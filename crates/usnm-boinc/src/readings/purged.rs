@@ -112,7 +112,7 @@ pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'st
     }
     match exit_status {
         Some(-186) => return Some("download"),
-        Some(-185) => return Some("start"),
+        Some(-185) => return Some(start_failure(&plain(log))),
         // BOINC's codes for any limit, the disk limit and the memory limit.
         Some(-177 | 196 | 198) => return Some("resource_limit"),
         Some(-226) => return Some("too_many_exits"),
@@ -176,6 +176,28 @@ pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'st
     )
 }
 
+/// What kept BOINC from starting the program, from the line its client writes. Windows words the
+/// message in the computer's language, so the number counts.
+fn start_failure(log: &str) -> &'static str {
+    // The client's `task_files_present`. It can also name an input file.
+    let missing_file = || {
+        let (_, rest) = log.split_once("couldn't start app: Task file ")?;
+        let (name, _) = rest.split_once(": file missing")?;
+        Some(name.ends_with(".exe") || name.ends_with(".dll"))
+    };
+    let code = |code: &str| {
+        log.split_once("CreateProcess() failed")
+            .is_some_and(|(_, rest)| rest.contains(code))
+    };
+    if code("(0x11c7)") {
+        "program_blocked"
+    } else if code("(0x2)") || missing_file() == Some(true) {
+        "program_missing"
+    } else {
+        "start"
+    }
+}
+
 /// The log as the worker wrote it. `db_purge` escapes it as XML, line ends included, over the
 /// client's own escapes.
 fn plain(log: &str) -> String {
@@ -210,11 +232,19 @@ fn worker_said(log: &str) -> Option<&'static str> {
         .next()?
         .ok()?;
     let is = |field: &str| report[field] == true;
+    // One of our programs did not run at all: the one that lists the GPUs, or the reader.
+    let program = match report["program"].as_str() {
+        Some("blocked") => Some("program_blocked"),
+        Some("missing") => Some("program_missing"),
+        Some("not_started") => Some("start"),
+        _ => None,
+    };
     Some(match report["outcome"].as_str()? {
         "timeout" => "timed_out",
-        "no_gpu" => "no_usable_gpu",
+        "no_gpu" => program.unwrap_or("no_usable_gpu"),
         "failed" | "unit_error" if is("model_pin_refused") => "model_refused",
         "failed" | "unit_error" if is("out_of_memory") => "out_of_memory",
+        "failed" | "unit_error" => program.unwrap_or("reader_failure"),
         _ => "reader_failure",
     })
 }

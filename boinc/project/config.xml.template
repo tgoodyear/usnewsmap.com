@@ -71,6 +71,10 @@
              With the former nine active apps, Qwen weight 16 of 24 gave about 2730 Qwen
              slots, 170-171 per other app and 8192 candidates per weight-1 app. Re-size
              for the actual active DB apps, app/weight changes or backlog growth.
+             A Qwen feed may be set far deeper than that share (qwen_shipment.py's
+             READY_CEILING). The slots then show the queue a part at a time, and a host
+             whose GPU class takes only one batch can find none of it there. Re-size the
+             share first if such hosts must always have work.
              This bounded window is not starvation-free scheduling.
              See docs/boinc/apps/app-release.md, Feeder visibility. -->
         <feeder_query_size>196608</feeder_query_size>

@@ -145,11 +145,27 @@ files=$(awk '!/\.md$/ && ($0 !~ /^docs\// || $0 ~ /^docs\/reports\/2026-11-gpu-s
 if grep -Eq '^boinc/project/html/' <<< "$files"; then boinc_pages=true; else boinc_pages=false; fi
 # html/ops/ holds a daily task, not a page: the server image checks run it, so it stays in contrib.
 files=$(awk '!/^boinc\/project\/html\// || /^boinc\/project\/html\/ops\//' <<< "$files")
-matches() { [ -n "$files" ] && grep -Eq "$1" <<< "$files"; }
+# has LIST REGEX: whether a line of LIST matches, as `grep -Eq` says. A short list, which most
+# changes are, is matched here: this script asks about a hundred times, and starting a grep for each
+# took most of its time. A long one goes to grep, which compiles the expression once for all lines.
+# test_changes.py checks that the two agree on every expression here.
+has() {
+  local line
+  [ -n "$1" ] || return 1
+  if [ "${#1}" -gt 1000 ]; then
+    grep -Eq "$2" <<< "$1"
+    return
+  fi
+  while IFS= read -r line; do
+    if [[ $line =~ $2 ]]; then return 0; fi
+  done <<< "$1"
+  return 1
+}
+matches() { has "$files" "$1"; }
 # Gold fixtures are excluded from application/image rules. The embedded v1 lock
 # is considered separately for Rust below, and for BOINC's contrib checks.
 built=$(grep -Ev '^fixtures/ocr-gold/' <<< "$files" || true)
-matches_built() { [ -n "$built" ] && grep -Eq "$1" <<< "$built"; }
+matches_built() { has "$built" "$1"; }
 # infra/quickwit/ holds the index configs (read by the ingest image) and the
 # searcher config (applied on deploy). Everything else under infra/ needs a
 # provision, an environment's committed settings (infra/env/) included.
@@ -343,10 +359,13 @@ edge='^edge/(fallback-worker|boinc-feed|boinc-mail|validator-container|bench)/'
 check='^edge/check/'
 # The workspace's `cargo metadata`, read once for every closure helper below. The closures run in
 # subshells, which couldn't pass a copy read on first use back, so it is read before the first
-# `narrow`. Empty when cargo can't say: the helpers then fail, and the part runs.
+# `narrow`. Only the fields the helpers use are kept, a tenth of the text, as each helper parses it
+# again. Empty when cargo can't say: the helpers then fail, and the part runs.
 workspace_metadata=
 read_workspace_metadata() {
-  workspace_metadata=$(cargo metadata --format-version 1 --no-deps --offline) || workspace_metadata=
+  workspace_metadata=$(cargo metadata --format-version 1 --no-deps --offline | jq -c '
+    {packages: [.packages[] | {name, manifest_path,
+      dependencies: [.dependencies[] | select(.path) | {name, path, kind}]}]}') || workspace_metadata=
 }
 # closure_crates ROOT...: the directories of the workspace crates the roots
 # depend on, directly or not (normal, build and dev dependencies: path
@@ -378,29 +397,52 @@ closure_build_crates() {
     | (if $dev then $r + ($r | map($p[.].dependencies[] | select(.path) | .name)) else $r end | unique) | close
     | .[] | $p[.].manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml")' "$@" <<< "$workspace_metadata"
 }
-# closure_embeds DIR...: the repository files the crates in DIR... embed in
-# their binaries with include_str! or include_bytes! (a literal path, relative
-# to the file naming it, in src/, examples/ or build.rs), as regular
-# expressions, one per line. Tests and their fixtures are not built.
-closure_embeds() {
-  local dir sub paths=()
-  for dir in "$@"; do
+# read_workspace_embeds: what every workspace crate embeds in its binaries with include_str! or
+# include_bytes! (a literal path, relative to the file naming it, in src/, examples/ or build.rs),
+# one FILE//EMBEDDED per line, EMBEDDED as a regular expression. Read once, like the metadata: ten
+# closures overlap, and a scan for each one is slow. No path from find holds
+# "//". Tests and their fixtures are not built. embeds_listed stays false when the scan fails.
+workspace_embeds=
+embeds_listed=false
+read_workspace_embeds() {
+  local all dir sub paths=()
+  [ -n "$workspace_metadata" ] || return 0
+  all=$(jq -r --arg root "$PWD/" '.packages[].manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml")' \
+    <<< "$workspace_metadata") || return 0
+  while IFS= read -r dir; do
     [ -d "$dir" ] || continue
     for sub in src examples build.rs; do
       [ ! -e "$dir$sub" ] || paths+=("$dir$sub")
     done
-  done
-  [ "${#paths[@]}" -gt 0 ] || return 0
-  find "${paths[@]}" -name '*.rs' -type f -exec perl -0777 -ne '
-    use File::Basename;
-    while (/\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"/g) {
-      my @p;
-      for (split m{/}, dirname($ARGV) . "/" . $1) {
-        next if $_ eq "" or $_ eq ".";
-        if ($_ eq "..") { pop @p } else { push @p, $_ }
-      }
-      print join("/", @p), "\n";
-    }' {} + | sort -u | sed -e 's/[][\.*^$()+?{|]/\\&/g' -e 's/^/^/' -e 's/$/$/'
+  done <<< "$all"
+  if [ "${#paths[@]}" -gt 0 ]; then
+    workspace_embeds=$(find "${paths[@]}" -name '*.rs' -type f -exec perl -0777 -ne '
+      use File::Basename;
+      while (/\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"/g) {
+        my @p;
+        for (split m{/}, dirname($ARGV) . "/" . $1) {
+          next if $_ eq "" or $_ eq ".";
+          if ($_ eq "..") { pop @p } else { push @p, $_ }
+        }
+        (my $path = join("/", @p)) =~ s/[][\\.*^\$()+?{|]/\\$&/g;
+        print "$ARGV//^$path\$\n";
+      }' {} +) || return 0
+  fi
+  embeds_listed=true
+}
+# closure_embeds DIR...: sets `embeds` to what the crates in DIR... embed, as one regular
+# expression. Fails when the scan did.
+closure_embeds() {
+  local line file dir
+  embeds=
+  [ "$embeds_listed" = true ] || return 1
+  while IFS= read -r line; do
+    file=${line%%//*}
+    for dir in "$@"; do
+      case $file in "$dir"src/* | "$dir"examples/* | "$dir"build.rs) embeds="$embeds|${line#*//}"; break ;; esac
+    done
+  done <<< "$workspace_embeds"
+  embeds=${embeds#|}
 }
 # closure_tree KIND DIR ROOT...: packages and features across all targets,
 # without local workspace paths (a git source keeps its revision). Release
@@ -436,15 +478,26 @@ lock_changed() {
   [ "$result" = true ]
 }
 lock_changed_uncached() {
-  local kind=$1 base dir before after; shift
-  case "$range" in *...*) base=$(git merge-base "${range%%...*}" "${range##*...}") ;; *) base=${range%%..*} ;; esac || return 0
-  [ "$(root_settings "$base")" = "$(root_settings HEAD)" ] || return 0
-  dir=$(mktemp -d)
-  git worktree add -q --detach "$dir" "$base" || { rm -rf "$dir"; return 0; }
-  before=$(closure_tree "$kind" "$dir" "$@") || before=
-  git worktree remove --force "$dir"
+  local kind=$1 before after; shift
+  [ -n "$lock_base" ] || open_lock_base
+  [ "$lock_base" = open ] || return 0
+  before=$(closure_tree "$kind" "$lock_base_dir" "$@") || before=
   after=$(closure_tree "$kind" . "$@") || after=
   [ -z "$before" ] || [ -z "$after" ] || [ "$before" != "$after" ]
+}
+# open_lock_base: checks out the base once for every lock_changed, and removes
+# it when the script ends. Sets lock_base to "open", or to "none" when the
+# packages count as changed without a look at them.
+lock_base='' lock_base_dir=''
+open_lock_base() {
+  local base
+  lock_base=none
+  case "$range" in *...*) base=$(git merge-base "${range%%...*}" "${range##*...}") ;; *) base=${range%%..*} ;; esac || return 0
+  [ "$(root_settings "$base")" = "$(root_settings HEAD)" ] || return 0
+  lock_base_dir=$(mktemp -d)
+  git worktree add -q --detach "$lock_base_dir" "$base" || { rm -rf "$lock_base_dir"; return 0; }
+  trap 'git worktree remove --force "$lock_base_dir" || true' EXIT
+  lock_base=open
 }
 # fail_open KIND PART: run PART because what it builds can't be worked out. The
 # build kinds are forced, which the loop below honours for any change; the
@@ -489,18 +542,18 @@ _narrow() {
         fi
         ;;
     esac
-    [ -n "$crate_changes" ] && grep -Eq "^($(paste -sd'|' - <<< "$dirs"))" <<< "$crate_changes"
+    has "$crate_changes" "^(${dirs//$'\n'/|})"
   }; then
     printf -v "$part" '.'
     return 0
   fi
   if [ "$kind" != test ]; then
     # shellcheck disable=SC2086 # one argument per crate directory
-    if ! embeds=$(closure_embeds $dirs); then
+    if ! closure_embeds $dirs; then
       echo "can't list what $* embed: running $part"
       fail_open "$kind" "$part"
       return 0
-    elif [ -n "$embeds" ] && matches "$(paste -sd'|' - <<< "$embeds")"; then
+    elif [ -n "$embeds" ] && matches "$embeds"; then
       forced="$forced $part"
       return 0
     fi
@@ -528,6 +581,7 @@ narrow() { _narrow test "$@"; }
 narrow_release() { _narrow release "$@"; }
 narrow_examples() { _narrow examples "$@"; }
 read_workspace_metadata
+read_workspace_embeds
 narrow quickwit_parity usnm-search usnm-ingest
 narrow quickwit_pipeline usnm-ingest
 narrow image usnm-api usnm-ingest
