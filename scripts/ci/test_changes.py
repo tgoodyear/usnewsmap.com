@@ -173,8 +173,11 @@ def make_scratch_clone() -> Path:
     tmp = Path(tempfile.mkdtemp())
     atexit.register(shutil.rmtree, tmp, ignore_errors=True)
     repo = tmp / "repo"
-    # One commit, as CI checks out: no test reads older ones.
-    subprocess.run(["git", "clone", "-q", "--depth", "1", ROOT.as_uri(), str(repo)], check=True)
+    # One commit, as CI checks out: no test reads older ones. HEAD is fetched by name, because a
+    # clone takes a branch, and can come out empty when HEAD is on none.
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    git(repo, "fetch", "-q", "--depth", "1", ROOT.as_uri(), "HEAD")
+    git(repo, "reset", "-q", "--hard", "FETCH_HEAD")
     # The working tree's changes.sh and Cargo manifests, committed or not.
     for rel in ["scripts/ci/changes.sh", ".github/workflows/ci.yml",
                 "Cargo.toml", "Cargo.lock"]:
