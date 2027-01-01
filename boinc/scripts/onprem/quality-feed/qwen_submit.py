@@ -89,15 +89,31 @@ def jobs(root):
         yield path, json.loads(path.read_text())
 
 
-def jobs_once(root):
-    """`jobs(root)` with each file's bytes, as a list: one open and one read a job, for a caller
-    that would otherwise read the same file again to check or hash it. A publication runs under the
-    bridge step lock and the root is on the share, so every extra read keeps the server's other
-    steps waiting (#2387)."""
+def read_jobs(paths):
+    """(path, bytes, job) of each job file: one open and one read a job, for a caller that would
+    otherwise read the same file again to check or hash it (#2387)."""
     found = []
-    for path in sorted(root.glob("**/qwen.json")):
+    for path in paths:
         raw = path.read_bytes()
         found.append((path, raw, json.loads(raw.decode())))
+    return found
+
+
+def jobs_once(root):
+    return read_jobs(sorted(root.glob("**/qwen.json")))
+
+
+def submitted_jobs(root):
+    """`read_jobs` of the root's submitted units. Each must have a readable qwen.json."""
+    found = []
+    for marker in sorted((root / "units").glob("*/submitted")):
+        unit = marker.parent
+        try:
+            found += read_jobs([unit / "qwen.json"])
+        except FileNotFoundError as error:
+            raise RuntimeError(f"Submitted unit {unit.name} has no qwen.json") from error
+        except ValueError as error:
+            raise RuntimeError(f"Submitted unit {unit.name} has an unreadable qwen.json: {error}") from error
     return found
 
 
@@ -390,7 +406,8 @@ echo json_encode(["ready"=>intval($ready), "dispatched"=>intval($running),
 
 def assert_submitted(root):
     uncertain = sorted(root.glob("units/*/submitting"))
-    # Only the job files' names are needed here; admission has read them and the audit reads them next.
+    # Only the job files' names are needed here; the audit reads them next, after a publication in
+    # --phase verify.
     pending = [p for p in sorted((root / "units").glob("**/qwen.json")) if not (p.parent / "submitted").exists()]
     if uncertain or pending:
         raise RuntimeError(f"Qwen submission incomplete: {len(uncertain)} uncertain, {len(pending)} without receipts")
@@ -551,14 +568,17 @@ echo json_encode($rows);
     return {"pages": states, **totals}
 
 
-def assert_processed(root, sample):
+def assert_processed(root, sample, found=None):
+    """`found` is the root's submitted units as `submitted_jobs(root)` gave them, when the caller
+    has them. Then a submitted page must be in one of those: one sent since has not been audited."""
     bundled = None
+    audited = None if found is None else set().union(*(documents(job) for _, _, job in found))
     for line in sample.read_text().splitlines():
         doc = json.loads(line)["doc_id"]
         if not re.fullmatch(r"[a-z0-9]+_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+", doc):
             raise RuntimeError("Invalid source document identity")
         unit = root / "units" / doc
-        if (unit / "qwen.json").exists() and (unit / "submitted").exists():
+        if (unit / "qwen.json").exists() and (unit / "submitted").exists() and (audited is None or doc in audited):
             continue
         if (unit / "no_crops").exists():
             continue
@@ -578,19 +598,9 @@ def assert_processed(root, sample):
         if bundled is None:
             # Only a bundled root's submitted units' jobs are read, not every staged one. A root
             # of single pages (no pages/) reads none, as before bundles.
-            bundled = set()
-            markers = (root / "units").glob("*/submitted") if (root / "pages").is_dir() else ()
-            for marker in sorted(markers):
-                path = marker.parent / "qwen.json"
-                if not path.exists():
-                    raise RuntimeError(f"Submitted unit {path.parent.name} has no qwen.json")
-                try:
-                    job = json.loads(path.read_text())
-                except ValueError as error:
-                    raise RuntimeError(
-                        f"Submitted unit {path.parent.name} has an unreadable qwen.json: {error}") from error
-                if job.get("pages"):
-                    bundled.update(documents(job))
+            if found is None:
+                found = submitted_jobs(root) if (root / "pages").is_dir() else []
+            bundled = set().union(*(documents(job) for _, _, job in found if job.get("pages")))
         if doc in bundled:
             continue
         raise RuntimeError(f"Chunk still has an unprocessed native source: {doc}; retain READY")
@@ -647,28 +657,42 @@ def assert_request_cohort(job, prompt_version):
 
 
 def assert_root_request_version(a, root, found=None):
-    """`found` is the root's jobs as `jobs_once(root)` gave them, when the caller has them."""
+    """`found` is the jobs to check as `read_jobs` gave them, when the caller has them."""
     for job in [job for _, job in jobs(root)] if found is None else [job for _, _, job in found]:
         if job.get("prompt_version") != a.prompt_version:
             raise RuntimeError(f"Root {a.campaign} holds request version {job.get('prompt_version')}, "
                                f"not {a.prompt_version}; a version gets its own root")
 
 
-def staged_units(a, root):
-    """Checks the root's staged jobs against each other and the audit receipt: the pending units'
-    directories, the audited jobs and the receipt's bytes. Raises on anything to reconcile."""
-    # One read of every job in the root serves the version check, the identity check and the
-    # comparison with the audit receipt. The checks and their order are unchanged.
-    # A publication sends units only and holds the bridge step lock, so it leaves out the pages
-    # they were packed from: a campaign keeps every page it ever staged (33,000 in one on 26 Dec
-    # 2026), and the preparation before it has read them with no lock held.
-    found = jobs_once(root / "units" if a.phase == "publish" else root)
-    assert_root_request_version(a, root, found)
-    if list(root.glob("units/*/submitting")):
-        raise RuntimeError("Uncertain Qwen submission: reconcile existing markers against BOINC, never replay")
+def publication_jobs(root, receipted):
+    """The units' jobs a publication must read, and whether they are all of them. It holds the
+    bridge step lock and the root is on the share, so it reads only the unsent units' jobs while
+    every submitted unit has a receipt: the preparation before it read them all with no lock held,
+    and --phase verify reads the submitted ones after it. When the counts differ (a run stopped
+    before its verify, a receipt or a unit is gone) and there is something to send, it reads all
+    the units, to compare the unsent ones with those that went out."""
+    paths = sorted((root / "units").glob("*/qwen.json"))
+    unsent = [path for path in paths if not (path.parent / "submitted").exists()]
+    whole = bool(unsent) and len(paths) - len(unsent) != receipted
+    return read_jobs(paths if whole else unsent), whole
+
+
+def read_receipt(root):
+    """audit.json's rows by job id, and its bytes (None without one)."""
     receipt = root / "audit.json"
     raw = receipt.read_bytes() if receipt.exists() else None
-    verified = json.loads(raw) if raw is not None else {}
+    return (json.loads(raw) if raw is not None else {}), raw
+
+
+def check_units(a, root, found, verified, whole=True):
+    """Checks the jobs in `found` against each other and the audit receipt's rows, and gives the
+    directories of the pending units. Raises on anything to reconcile. Without `whole`, units are
+    missing from `found`, so a receipt with no unit there is no error."""
+    assert_root_request_version(a, root, found)
+    # A verify takes no step lock, so the marker may be that of a publication still running. The
+    # unit counts as unsent there, and the next admission or publication stops on a marker left over.
+    if a.phase != "verify" and list(root.glob("units/*/submitting")):
+        raise RuntimeError("Uncertain Qwen submission: reconcile existing markers against BOINC, never replay")
     pending = []
     seen = set()
     units = root / "units"
@@ -682,10 +706,26 @@ def staged_units(a, root):
         if previous is not None and previous["job_sha256"] != hashlib.sha256(job_bytes).hexdigest():
             raise RuntimeError(f"Previously audited Qwen job changed: {path}; reconcile, never replay")
         if not (path.parent / "submitted").exists():
+            if previous is not None and a.phase == "publish":
+                # The same identity as a submitted unit, or a submitted unit that lost its marker.
+                raise RuntimeError(f"Previously audited Qwen job is unsent: {path}; reconcile, never replay")
             pending.append(path.parent)
-    if set(verified) - seen:
+    if whole and set(verified) - seen:
         raise RuntimeError("Previously audited Qwen job missing or identity changed; reconcile, never replay")
-    return pending, verified, raw
+    return pending
+
+
+def staged_units(a, root):
+    """Checks the root's staged jobs against each other and the audit receipt: the pending units'
+    directories, the audited jobs and the receipt's bytes. Raises on anything to reconcile."""
+    # The receipt is read before the units are listed: a --phase verify that adds rows meanwhile
+    # must not make a unit sent after the listing look like a missing one.
+    verified, raw = read_receipt(root)
+    # One read of every job in the root serves the version check, the identity check and the
+    # comparison with the audit receipt. A publication leaves out the pages the units were packed
+    # from too: a campaign keeps every page it ever staged (33,000 in one on 26 Dec 2026).
+    found, whole = publication_jobs(root, len(verified)) if a.phase == "publish" else (jobs_once(root), True)
+    return check_units(a, root, found, verified, whole), verified, raw
 
 
 def admission(a, state, root):
@@ -731,19 +771,54 @@ def admission(a, state, root):
         raise SystemExit(75)
 
 
-def audit(root, project, batch=8):
+def sync_receipts(root):
+    """Puts audit.json's last rename on disk: the shipper forgets that a root owes a verify once
+    the verify reports success, so a crash after that must not bring the older file back."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def add_receipts(root, new):
+    """Adds `new` rows to the root's audit.json and gives all its rows. Two verifies, or a verify
+    and a subset transaction, can run at once: each reads the file again under a lock of its own,
+    adds its rows and replaces the file whole, so neither loses the other's. A row that is there
+    already stays as it is, and one that disagrees is an error."""
     receipt = root / "audit.json"
-    verified = json.loads(receipt.read_text()) if receipt.exists() else {}
+    with (root / ".audit.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        verified, _ = read_receipt(root)
+        for identity, row in new.items():
+            previous = verified.setdefault(identity, row)
+            if any(previous.get(key) != value for key, value in row.items() if key != "audited_at"):
+                raise RuntimeError(f"Previously audited Qwen job has another receipt: {identity}; "
+                                   "reconcile, never replay")
+        tmp = receipt.with_suffix(".tmp")
+        with tmp.open("w") as f:
+            json.dump(verified, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(receipt)
+        sync_receipts(root)
+    return verified
+
+
+def audit(root, project, batch=8, found=None):
+    """`found` is the units to audit as `read_jobs` gave them, when the caller has them."""
+    verified, _ = read_receipt(root)
     pending = {}
     expected = {}
     bindings = {}
-    for path, job_bytes, job in jobs_once(root / "units"):
+    for path, job_bytes, job in jobs_once(root / "units") if found is None else found:
         digest = hashlib.sha256(job_bytes).hexdigest()
         if verified.get(job["id"], {}).get("job_sha256") != digest:
             pending[str(path)] = digest
             expected[job["id"]] = digest
             bindings[job["id"]] = source_bindings(root, job)
     if not pending:
+        sync_receipts(root)  # a verify that died after its rename may have left these rows unsynced
         return {"verified_new": 0, "verified_total": len(verified)}
     php = """
 chdir(%s);
@@ -770,16 +845,30 @@ echo json_encode($verified);
         result["audited_at"] = time.time()
         if bindings[identity]:
             result["source_bindings"] = bindings[identity]
-    verified.update(new)
-    tmp = receipt.with_suffix(".tmp")
-    with tmp.open("w") as f:
-        json.dump(verified, f, sort_keys=True)
-        f.flush()
-        import os
-        os.fsync(f.fileno())
-    tmp.replace(receipt)
+    verified = add_receipts(root, new)
     return {"verified_new": len(new), "verified_total": len(verified),
             "workunit_ids": [v["workunit_id"] for v in new.values()]}
+
+
+def verify(a):
+    """--phase verify: the whole root's check after a publication, with no step lock held. It
+    audits every submitted unit, and with --sample checks that each page of the chunk has its
+    outcome. Units still unsent are the next publication's: another preparation may be staging.
+    It prints how many there are, because a publication that is still running may send them after
+    this has listed the submitted ones: the shipper then verifies the root once more."""
+    root = a.share / "qwen" / a.campaign
+    if not root.is_dir():
+        raise RuntimeError(f"Root {a.campaign} does not exist; nothing to verify")
+    _, batch = route(a.prompt_version, root_crop_res(root))
+    verified, _ = read_receipt(root)  # before the units are listed, as in staged_units
+    # Counted before the submitted ones are listed, so a unit sent in between is counted here.
+    unsent = unsubmitted_units(root)
+    found = submitted_jobs(root)
+    check_units(a, root, found, verified)
+    print(json.dumps({"campaign": a.campaign, "phase": "verified", "unsent_units": unsent,
+                      **audit(root, a.project, batch, found)}, sort_keys=True))
+    if a.sample:
+        assert_processed(root, a.sample, found)
 
 
 def selected_jobs(root, file, wanted):
@@ -1160,8 +1249,7 @@ def run_transaction(a):
         for kind, selected in (("native", native), ("quality", quality_jobs)):
             shipment.freeze(tx / (kind + "-intent.json"),
                             {job["id"]: shipment.file_hash(path) for path, job in selected})
-        audit_path = root / "audit.json"
-        audited = json.loads(audit_path.read_text()) if audit_path.exists() else {}
+        audited, _ = read_receipt(root)
         for path, job in native:
             previous = audited.get(job["id"])
             if previous and (previous.get("job_sha256") != shipment.file_hash(path)
@@ -1205,9 +1293,9 @@ def run_transaction(a):
             previous = audited.get(job["id"])
             if previous and any(previous.get(k) != row[k] for k in row):
                 raise RuntimeError("legacy/unbound or changed native audit; explicit reconciliation required")
-            audited[job["id"]] = {**row, "audited_at": previous.get("audited_at", time.time()) if previous else time.time()}
             states[job["doc_id"]] = "published"
-        shipment.save(audit_path, audited)
+        add_receipts(root, {identity: {**row, "audited_at": time.time()} for identity, row in native_rows.items()})
+        shipment.sync_dir(root)
         for doc, state in states.items():
             receipt["members"][doc]["native"] = state
         receipt["native_workunits"] = native_rows
@@ -1457,10 +1545,12 @@ def main():
     ap.add_argument("--submit-binary",
                     help="submit every request version with this binary (the image's usnm-boinc once it is "
                          "from #1437 on); without it, versions 3 and 4 submit with --stage-binary")
-    ap.add_argument("--phase", choices=("all", "prepare", "publish"), default="all",
-                    help="all (the default): admit, stage and submit in one run, as the bridge step lock "
-                         "holder. prepare: admit, stage and stage the shared models, which needs no step "
-                         "lock. publish: admit again and submit what is staged, the part that takes it")
+    ap.add_argument("--phase", choices=("all", "prepare", "publish", "verify"), default="all",
+                    help="all (the default): admit, stage, submit and audit in one run, as the bridge step "
+                         "lock holder. prepare: admit, stage and stage the shared models, which needs no "
+                         "step lock. publish: admit again and submit what is staged, the part that takes "
+                         "it. verify: after each publish, with no step lock and no admission, audit what "
+                         "was submitted and check the --sample pages; until it succeeds the chunk isn't done")
     ap.add_argument("--max-pages", type=int, default=100)
     ap.add_argument("--bundle-size", type=int, default=1,
                     help="Pages per native unit, 1 to 32 (#1435). Above 1 the root keeps bundling for good, "
@@ -1500,9 +1590,14 @@ def main():
                          "filesystems' alone. Never with --transaction, whose caller checks the pool "
                          "under the lock")
     a = ap.parse_args()
-    if a.pool_free_bytes is not None and (a.pool_free_bytes < 0 or a.transaction or a.inventory):
+    if a.pool_free_bytes is not None and (
+            a.pool_free_bytes < 0 or a.transaction or a.inventory or a.phase == "verify"):
         ap.error("--pool-free-bytes: 0 or more bytes, for a native admission only, "
-                 "not --transaction or --inventory")
+                 "not --transaction, --inventory or --phase verify")
+    if a.phase == "verify" and (a.recipe_inputs or a.source_status or a.retire_parent or a.inventory
+                                or a.preflight or a.transaction or a.held_only):
+        ap.error("--phase verify only audits what was submitted: no --recipe-inputs, --source-status, "
+                 "--retire-parent, --inventory, --preflight, --transaction or --held-only")
     if a.reread_half and a.crop_res != "full":
         ap.error("--reread-half is a full-resolution re-read: it needs --crop-res full")
     if a.recipe_inputs:
@@ -1526,6 +1621,11 @@ def main():
         return
     if a.allow_english and a.prompt_version != XIAOMI_VERSION:
         ap.error("--allow-english is for a Xiaomi-OCR-0 root (--prompt-version 5) only")
+    if a.phase == "verify":
+        if not a.campaign or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", a.campaign):
+            ap.error("--phase verify needs --campaign")
+        verify(a)
+        return
     if a.phase == "prepare":
         stop_with_client()
     target, batch = route(a.prompt_version, getattr(a, "crop_res", None) or "half")
@@ -1584,14 +1684,11 @@ def main():
     held = held_pages(root) if a.bundle_size > 1 and a.phase != "publish" else 0
     unsent = unsubmitted_units(root) if a.bundle_size > 1 else 0
     if a.phase == "publish" and a.bundle_size > 1 and not unsent:
-        # Nothing to submit, but a run that submitted its last unit and then failed in the audit
-        # left that unit without a receipt.
+        # Nothing to submit. A run that submitted its last unit and then stopped left that unit
+        # without a receipt: the --phase verify after this one makes it up.
         staged_units(a, root)
         assert_submitted(root)
-        print(json.dumps({"campaign": a.campaign, "status": "nothing_unsent", **audit(root, a.project, batch)},
-                         sort_keys=True))
-        if a.sample:
-            assert_processed(root, a.sample)
+        print(json.dumps({"campaign": a.campaign, "status": "nothing_unsent"}, sort_keys=True))
         return
     if a.held_only and not held and not unsent:
         print(json.dumps({"campaign": a.campaign, "held_pages": 0, "status": "nothing_held"}, sort_keys=True))
@@ -1621,6 +1718,11 @@ def main():
     with held_run(root):
         subprocess.run(submit, check=True)
     assert_submitted(root)
+    if a.phase == "publish":
+        # The markers say that it all went out. The audit reads every unit of the root, minutes over
+        # the share, so it waits for --phase verify, when the step lock is free again.
+        print(json.dumps({"campaign": a.campaign, "phase": "published"}, sort_keys=True))
+        return
     print(json.dumps(audit(root, a.project, batch), sort_keys=True))
     if a.sample:
         assert_processed(root, a.sample)

@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 import unittest
 
@@ -68,9 +69,11 @@ elif "lvs" in args:
 elif "/project/ops/qwen-feed/qwen_submit.py" in args:
     preflight = "--preflight" in args
     prepare = "--phase" in args and args[args.index("--phase") + 1] == "prepare"
-    phase = "preflight" if preflight else "prepared" if prepare else "locked_recheck"
+    verify = "--phase" in args and args[args.index("--phase") + 1] == "verify"
+    phase = "preflight" if preflight else "prepared" if prepare else "verified" if verify else "locked_recheck"
     code = int(os.environ.get("SHIP_TEST_PREFLIGHT_EXIT" if preflight else
-                              "SHIP_TEST_PREPARE_EXIT" if prepare else "SHIP_TEST_PUBLISH_EXIT", "0"))
+                              "SHIP_TEST_PREPARE_EXIT" if prepare else
+                              "SHIP_TEST_VERIFY_EXIT" if verify else "SHIP_TEST_PUBLISH_EXIT", "0"))
     if prepare and "-i" in args:
         hold = os.read(0, 5)
         (root / "hold").write_bytes(hold)
@@ -79,6 +82,13 @@ elif "/project/ops/qwen-feed/qwen_submit.py" in args:
                 pass
             (root / "client-gone").touch()
             sys.exit(1)
+    if verify:
+        if args[args.index("--campaign") + 1] == os.environ.get("SHIP_TEST_VERIFY_FAIL_ROOT"):
+            sys.exit(int(os.environ.get("SHIP_TEST_VERIFY_FAIL_EXIT", "3")))
+        if code == 0:
+            print(json.dumps({"phase": phase, "unsent_units": int(os.environ.get("SHIP_TEST_UNSENT", "0")),
+                              "verified_total": 1}))
+        sys.exit(code)
     print(json.dumps({"phase": phase, "status": "deferred" if code == 75 else "admitted",
                       "reason": "fresh_original_watermark" if code == 75 else None}))
     sys.exit(code)
@@ -116,8 +126,7 @@ elif "python3" in args and "-" in args:
             with self.subTest(expected=expected):
                 result = self.run_ship(extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
-                submit = next(c for c in reversed(calls) if "/project/ops/qwen-feed/qwen_submit.py" in c)
+                submit = self.native_calls()[-1]
                 self.assertEqual(submit[submit.index("--max-ready") + 1], expected)
                 self.assertEqual(submit[submit.index("--max-pages") + 1], "1")
                 script = submit[submit.index("-c") + 1]
@@ -199,9 +208,16 @@ elif "python3" in args and "-" in args:
 
     GUARDED = ["--prompt-version", "3", "--qwen-root", "guard-v3", "--qwen-yiddish-root", "guard-v4"]
 
-    def native_calls(self):
+    def submit_calls(self):
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         return [c for c in calls if "/project/ops/qwen-feed/qwen_submit.py" in c]
+
+    def native_calls(self):
+        """The calls that admit pages: all but --phase verify."""
+        return [c for c in self.submit_calls() if "verify" not in c]
+
+    def phases(self):
+        return ["preflight" if "--preflight" in c else c[c.index("--phase") + 1] for c in self.submit_calls()]
 
     def test_by_default_chunks_keep_their_campaign_and_request_version_1(self):
         result = self.run_ship([])
@@ -219,7 +235,7 @@ elif "python3" in args and "-" in args:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 native = self.native_calls()
                 self.assertEqual(len(native), 3)
-                for call in native:
+                for call in self.submit_calls():
                     self.assertEqual(call[call.index("--campaign") + 1], root)
                     self.assertEqual(call[call.index("--prompt-version") + 1], version)
                 text = (self.root / "calls.jsonl").read_text()
@@ -578,8 +594,7 @@ sed -i.bak 1d {minutes}
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr.count("waiting for the next step window"), 1)
         # At 14:30 of a 15-minute window, the lock wait ends with the window.
-        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
-        submit = next(c for c in reversed(calls) if "/project/ops/qwen-feed/qwen_submit.py" in c)
+        submit = self.native_calls()[-1]
         # The pool read before the lock counts against it.
         self.assertIn(int(submit[submit.index("-w") + 1]), range(20, 31))
 
@@ -649,6 +664,295 @@ sed -i.bak 1d {minutes}
             self.assertEqual(call[call.index("--sample") + 1], "/project/quality/test/incoming/c00001/sample.jsonl")
         self.assertLess(result.stderr.index("native staging, outside the step lock"),
                         result.stderr.index("native submission waiting for normal project mutex"))
+
+    def add_chunk(self, name, langs):
+        chunk = self.root / "outbox/test" / name
+        chunk.mkdir(parents=True, exist_ok=True)
+        (chunk / "READY").write_text("1\n")
+        (chunk / "langs.txt").write_text(langs)
+
+    def ship_held(self, *extra, **env):
+        """A run on the outbox as it is, with guarded roots, bundles and a held page."""
+        (self.root / "calls.jsonl").write_text("")
+        return subprocess.run(
+            ["bash", str(HERE / "quality-ship.sh"), "--campaign", "test",
+             "--engine-image", "sha256:" + "a" * 64, "--outbox", str(self.root / "outbox"),
+             "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models",
+             *self.GUARDED, "--qwen-bundle-size", "32", *extra],
+            env={**self.env, "SHIP_TEST_HELD_EXIT": "0", **env}, capture_output=True, text=True, timeout=30)
+
+    def assert_verify(self, call, *args):
+        """A --phase verify call: its arguments, and no lock or admission flag."""
+        start = call.index("/project/ops/qwen-feed/qwen_submit.py") + 1
+        self.assertEqual(call[start:], [*args, "--phase", "verify"])
+        self.assertNotIn("flock", call)
+        self.assertNotIn("/run/usnm-boinc-step.lock", call)
+
+    def test_the_audit_runs_after_the_publication_without_the_step_lock(self):
+        result = self.run_ship([])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.phases(), ["preflight", "prepare", "publish", "verify"])
+        self.assert_verify(self.submit_calls()[-1], "--campaign", "test", "--prompt-version", "1",
+                           "--sample", "/project/quality/test/incoming/c00001/sample.jsonl")
+        # It comes right after the publication, before the chunk is acknowledged.
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        publish, verify, submit, after = (next(i for i, c in enumerate(calls) if word in c)
+                                          for word in ("publish", "verify", "--max-units", "--after-submit"))
+        self.assertEqual(verify, publish + 1)
+        self.assertLess(verify, submit)
+        self.assertLess(submit, after)
+
+    def test_a_failed_audit_keeps_the_chunk_ready_and_the_next_run_repeats_it(self):
+        self.env["SHIP_TEST_VERIFY_EXIT"] = "1"
+        result = self.run_ship([])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("c00001: native verification failed (1); READY retained", result.stderr)
+        self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+        text = (self.root / "calls.jsonl").read_text()
+        self.assertNotIn("--max-units", text)
+        self.assertNotIn("--after-submit", text)
+        owed = self.root / "outbox/.qwen-verify-test.1"
+        self.assertTrue(owed.exists())
+        # The next run verifies the root first, before any admission: a full queue can't keep it waiting.
+        self.env.update(SHIP_TEST_VERIFY_EXIT="0", SHIP_TEST_PREFLIGHT_EXIT="75")
+        (self.root / "calls.jsonl").unlink()
+        self.assertEqual(self.run_ship([]).returncode, 75)
+        self.assertEqual(self.phases(), ["verify", "preflight"])
+        self.assert_verify(self.submit_calls()[0], "--campaign", "test", "--prompt-version", "1")
+        self.assertFalse(owed.exists())
+        self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+        # Then the chunk takes its usual way, with the check of its own pages.
+        self.env["SHIP_TEST_PREFLIGHT_EXIT"] = "0"
+        (self.root / "calls.jsonl").unlink()
+        result = self.run_ship([])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.phases(), ["preflight", "prepare", "publish", "verify"])
+        self.assertIn("--sample", self.submit_calls()[-1])
+        self.assertFalse((self.root / "outbox/test/c00001").exists())
+        self.assertFalse(owed.exists())
+
+    def test_a_chunks_publication_owes_a_verify_unless_it_deferred(self):
+        owed = self.root / "outbox/.qwen-verify-test.1"
+        for code, owes in (("75", False), ("255", True)):
+            with self.subTest(code=code):
+                self.env["SHIP_TEST_PUBLISH_EXIT"] = code
+                self.assertEqual(self.run_ship([]).returncode, int(code))
+                self.assertEqual(owed.exists(), owes)
+        # A later deferral keeps what an earlier run owes, here because a unit is still unsent.
+        self.env.update(SHIP_TEST_PUBLISH_EXIT="75", SHIP_TEST_UNSENT="1")
+        self.assertEqual(self.run_ship([]).returncode, 75)
+        self.assertEqual(self.phases()[-4:], ["verify", "preflight", "prepare", "publish"])
+        self.assertTrue(owed.exists())
+
+    def test_a_verify_stays_owed_while_an_earlier_publication_may_still_send_units(self):
+        owed = self.root / "outbox/.qwen-verify-guard-v3.3"
+        (self.root / "outbox/test").mkdir(parents=True)
+        owed.touch()
+        self.env["SHIP_TEST_UNSENT"] = "2"
+        # The verify is good, but that publication can send the 2 units after it.
+        result = self.ship_held(SHIP_TEST_HELD_EXIT="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("guard-v3: verified, but not every unit is known to be sent", result.stderr)
+        self.assertEqual(self.phases(), ["verify"])
+        self.assertTrue(owed.exists())
+        self.assertEqual(self.ship_held(SHIP_TEST_PUBLISH_EXIT="75").returncode, 75)
+        self.assertTrue(owed.exists())
+        self.assertEqual(self.ship_held(SHIP_TEST_HELD_EXIT="1", SHIP_TEST_UNSENT="0").returncode, 0)
+        self.assertEqual(self.phases(), ["verify"])
+        self.assertFalse(owed.exists())
+
+    def test_a_root_whose_owed_verify_fails_does_not_block_the_chunks_of_another_root(self):
+        owed = self.root / "outbox/.qwen-verify-guard-v3.3"
+        for failure, code, extra in (("3", 3, {}), ("75", 1, {}), ("3", 3, {"SHIP_TEST_PREFLIGHT_EXIT": "75"}),
+                                     # The run's own error is the one it reports.
+                                     ("3", 1, {"SHIP_TEST_PREFLIGHT_EXIT": "1"})):
+            with self.subTest(failure=failure, extra=extra):
+                self.add_chunk("c00001", "rus\n")
+                self.add_chunk("c00002", "yid\n")
+                owed.touch()
+                result = self.ship_held(SHIP_TEST_VERIFY_FAIL_ROOT="guard-v3",
+                                        SHIP_TEST_VERIFY_FAIL_EXIT=failure, **extra)
+                # Not 75 either, which the service takes for success.
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(f"guard-v3: verification failed ({1 if failure == '75' else failure})", result.stderr)
+                self.assertIn("c00001: guard-v3 has a verification that failed; READY retained", result.stderr)
+                self.assertTrue(owed.exists())
+                self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+                calls = self.submit_calls()
+                roots = [c[c.index("--campaign") + 1] for c in calls]
+                if extra:
+                    self.assertEqual(roots, ["guard-v3", "guard-v4"])
+                    self.assertTrue((self.root / "outbox/test/c00002/READY").exists())
+                else:
+                    self.assertEqual(roots, ["guard-v3"] + ["guard-v4"] * 4)
+                    self.assertEqual(self.phases(), ["verify", "preflight", "prepare", "publish", "verify"])
+                    self.assertFalse((self.root / "outbox/test/c00002").exists())
+        # Held pages of the failed root stay too; those of another root's failure go.
+        shutil.rmtree(self.root / "outbox/test/c00001")
+        shutil.rmtree(self.root / "outbox/test/c00002")
+        self.assertEqual(self.ship_held(SHIP_TEST_VERIFY_FAIL_ROOT="guard-v3").returncode, 3)
+        self.assertEqual(self.phases(), ["verify"])
+        owed.rename(self.root / "outbox/.qwen-verify-guard-v4.4")
+        self.assertEqual(self.ship_held(SHIP_TEST_VERIFY_FAIL_ROOT="guard-v4").returncode, 3)
+        self.assertEqual(self.phases(), ["verify", "prepare", "publish", "verify"])
+        # The request version comes from the file's name, not from the run's default.
+        self.assert_verify(self.submit_calls()[0], "--campaign", "guard-v4", "--prompt-version", "4")
+
+    def test_a_chunk_whose_verify_fails_does_not_block_the_chunks_of_another_root(self):
+        for failure, code in (("3", 3), ("75", 1)):
+            with self.subTest(failure=failure):
+                for name, language in (("c00001", "rus\n"), ("c00002", "rus\n"), ("c00003", "yid\n")):
+                    self.add_chunk(name, language)
+                result = self.ship_held("--max-chunks", "3", SHIP_TEST_VERIFY_FAIL_ROOT="guard-v3",
+                                        SHIP_TEST_VERIFY_FAIL_EXIT=failure)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(f"c00001: native verification failed ({code}); READY retained", result.stderr)
+                self.assertIn("c00002: guard-v3 has a verification that failed; READY retained", result.stderr)
+                self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+                self.assertTrue((self.root / "outbox/test/c00002/READY").exists())
+                self.assertFalse((self.root / "outbox/test/c00003").exists())
+                owed = self.root / "outbox/.qwen-verify-guard-v3.3"
+                self.assertTrue(owed.exists())
+                owed.unlink()
+
+    def test_a_subset_shipment_pays_the_owed_verifies_first(self):
+        owed = self.root / "outbox/.qwen-verify-test.1"
+        (self.root / "outbox/test").mkdir(parents=True)
+        owed.touch()
+
+        def ship(**env):
+            (self.root / "calls.jsonl").write_text("")
+            return subprocess.run(
+                ["bash", str(HERE / "quality-ship.sh"), "--qwen-subsets", "--campaign", "test",
+                 "--engine-image", "sha256:" + "a" * 64, "--outbox", str(self.root / "outbox"),
+                 "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models",
+                 "--min-producer-free-gb", "50"],
+                env={**self.env, **env}, capture_output=True, text=True, timeout=30)
+
+        result = ship(SHIP_TEST_VERIFY_FAIL_ROOT="test", SHIP_TEST_VERIFY_FAIL_EXIT="75")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.phases(), ["verify"])
+        self.assertTrue(owed.exists())
+        # With the verify paid, qwen_feed.py gets the arguments and the ship lock.
+        result = ship()
+        self.assertEqual(self.phases()[:1], ["verify"])
+        self.assertFalse(owed.exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # It goes on with the locks the verify had: the same open files, never closed in between.
+        self.stub("python3", "#!" + sys.executable + '''
+import fcntl, os, sys
+if not any(a.endswith("qwen_feed.py") for a in sys.argv):
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+fd, outbox = int(sys.argv[sys.argv.index("--ship-lock-fd") + 1]), sys.argv[sys.argv.index("--outbox") + 1]
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+for name in (".qwen-ship-test.lock", ".qwen-root-test.lock"):
+    with open(os.path.join(outbox, name)) as other:
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("held", name)
+''')
+        result = ship()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["held .qwen-ship-test.lock", "held .qwen-root-test.lock"])
+
+    @unittest.skipUnless(shutil.which("flock"), "Linux shipper uses util-linux flock")
+    def test_a_run_defers_while_another_campaign_ships_to_its_root(self):
+        import fcntl
+        outbox = self.root / "outbox"
+        outbox.mkdir()
+        for name in (".qwen-ship-test.lock", ".qwen-root-guard-v3.lock", ".qwen-root-guard-v4.lock"):
+            for subsets in (False, True):
+                with self.subTest(name=name, subsets=subsets), (outbox / name).open("w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.add_chunk("c00001", "rus\n")
+                    result = self.ship_held(*(["--qwen-subsets"] if subsets else []))
+                    self.assertEqual(result.returncode, 75, result.stderr)
+                    self.assertEqual(self.phases(), [])
+                    self.assertTrue((outbox / "test/c00001/READY").exists())
+                    if subsets:  # the caller reads a receipt, as from qwen_feed.py
+                        self.assertEqual(json.loads(result.stdout), {
+                            "status": "uncertain", "phase": "ship_mutex",
+                            "publication_attempted": None, "transferred_pages": 0})
+                    else:
+                        self.assertEqual(result.stdout, "")
+
+    def test_what_another_campaign_owes_a_shared_root_is_verified_first(self):
+        outbox = self.root / "outbox"
+        self.add_chunk("c00001", "rus\n")
+        shared, foreign, left = (outbox / f".qwen-verify-{n}.3" for n in ("guard-v3", "elsewhere", "old-root"))
+        shared.write_text("other\n")
+        foreign.write_text("other\n")  # another campaign's root: that campaign's to verify
+        left.write_text("test\n")      # this campaign's root before its flags changed
+        result = self.ship_held(SHIP_TEST_VERIFY_FAIL_ROOT="guard-v3", SHIP_TEST_VERIFY_FAIL_EXIT="3")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        roots = [c[c.index("--campaign") + 1] for c in self.submit_calls()]
+        self.assertEqual(roots, ["guard-v3", "old-root"])
+        self.assertTrue((outbox / "test/c00001/READY").exists())
+        self.assertTrue(shared.exists())
+        self.assertTrue(foreign.exists())
+        self.assertFalse(left.exists())
+
+    def test_every_campaign_that_published_to_a_root_owes_its_verify(self):
+        outbox = self.root / "outbox"
+        owed = outbox / ".qwen-verify-guard-v3.3"
+        self.add_chunk("c00001", "rus\n")
+        owed.write_text("other\n")
+        # This campaign's publication stops part of the way, twice: it is named once, beside the other.
+        for _ in range(2):
+            result = self.ship_held(SHIP_TEST_PUBLISH_EXIT="255", SHIP_TEST_UNSENT="1")
+            self.assertEqual(result.returncode, 255, result.stderr)
+            self.assertEqual(owed.read_text(), "other\ntest\n")
+        # Either one verifies the root later, also when it no longer ships there.
+        moved = outbox / ".qwen-verify-old-root.3"
+        moved.write_text("test\nother\n")
+        self.assertEqual(self.ship_held("--what-if").returncode, 0)
+        self.assertTrue(moved.exists())
+        self.ship_held()
+        self.assertFalse(moved.exists())
+
+    def test_the_producer_floor_needs_a_subset_shipment(self):
+        for args in (["--min-producer-free-gb", "50"], ["--min-producer-free-gb", "x"], ["--min-producer-free-gb"]):
+            with self.subTest(args=args):
+                result = self.run_ship(args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("--min-producer-free-gb", result.stderr)
+                self.assertFalse((self.root / "calls.jsonl").exists())
+
+    def test_the_cpu_path_has_no_native_audit(self):
+        self.assertEqual(self.run_ship([], native=False).returncode, 0)
+        self.assertEqual(self.submit_calls(), [])
+
+    def test_a_held_page_audit_that_did_not_finish_goes_first_in_the_next_run(self):
+        (self.root / "outbox/test").mkdir(parents=True)
+        owed = self.root / "outbox/.qwen-verify-guard-v3.3"
+        args = ["--campaign", "guard-v3", "--prompt-version", "3"]
+
+        ship = self.ship_held
+        # A publication that deferred submitted nothing, so it leaves nothing to audit.
+        self.assertEqual(ship(SHIP_TEST_PUBLISH_EXIT="75").returncode, 75)
+        self.assertEqual(self.phases(), ["prepare", "publish"])
+        self.assertFalse(owed.exists())
+        # One that stopped part of the way may have submitted some units.
+        self.assertEqual(ship(SHIP_TEST_PUBLISH_EXIT="255").returncode, 255)
+        self.assertEqual(self.phases(), ["prepare", "publish"])
+        self.assertTrue(owed.exists())
+        self.assertEqual(ship("--what-if").returncode, 0)
+        self.assertEqual(self.phases(), [])
+        result = ship(SHIP_TEST_VERIFY_EXIT="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("guard-v3: verification failed (1)", result.stderr)
+        self.assertEqual(self.phases(), ["verify"])
+        self.assertTrue(owed.exists())
+        # Neither a full pool nor an empty outbox with nothing held keeps it waiting.
+        self.assertEqual(ship(SHIP_TEST_POOL_FREE_BYTES="1").returncode, 75)
+        self.assertEqual(self.phases(), ["verify"])
+        self.assert_verify(self.submit_calls()[0], *args)
+        self.assertFalse(owed.exists())
+        self.assertEqual(ship().returncode, 0)
+        self.assertEqual(self.phases(), ["prepare", "publish", "verify"])
+        self.assert_verify(self.submit_calls()[-1], *args)
+        self.assertFalse(owed.exists())
 
     def test_a_deferred_staging_never_takes_the_step_lock(self):
         self.env["SHIP_TEST_PREPARE_EXIT"] = "75"
