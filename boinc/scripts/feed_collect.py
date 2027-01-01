@@ -2144,6 +2144,12 @@ def _archive_pauses(invocation, entry, now):
     return pauses
 
 
+# A unit's states while its main process can still run. A stop can take as long as TimeoutStopSec (15
+# minutes for an archive), and the run, with its pause, lasts until the process exits.
+UNFINISHED_STATES = ("start", "running", "stop", "stop-watchdog", "stop-sigterm", "stop-sigkill",
+                     "final-sigterm", "final-sigkill")
+
+
 def _unit_runs(unit):
     """When the unit's latest run paused the controller, as archive_runs entries, and whether the run
     recorded that itself. ([], False) for a unit that isn't loaded, never ran, or paused nothing."""
@@ -2158,7 +2164,7 @@ def _unit_runs(unit):
     # Monotonic times to wall-clock ones, as of now.
     now, mono = time.time(), time.clock_gettime(time.CLOCK_MONOTONIC)
     started = int(now - (mono - start))
-    if status.get("SubState") in ("start", "running") and start > end:
+    if status.get("SubState") in UNFINISHED_STATES and start > end:
         entry = [started, None]
     elif end >= start:
         entry = [started, max(started, int(now - (mono - end)))]

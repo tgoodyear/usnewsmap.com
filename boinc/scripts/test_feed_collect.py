@@ -4315,6 +4315,21 @@ class PausedAndReasonTests(unittest.TestCase):
         self.assertEqual(self.paused(ended, {main: "active"}, maintenance=(listed,),
                                      monotonic=1100 + longest), listed)
 
+    def test_a_unit_that_is_stopping_still_pauses_until_its_process_exits(self):
+        # systemd stops an archive at four hours and gives it 15 minutes to end. It used to count as
+        # no run in that time, so the timers it had stopped took the overlong pause's place.
+        main = {"usnm-boinc-priority-controller@main.timer": "inactive"}
+        unit = "usnm-boinc-held-archive@main.service"
+        longest = C.MAINTENANCE_PAUSE_MAX_S
+        for state in ("stop-sigterm", "stop-sigkill", "final-sigterm"):
+            for seconds, pausing in ((600, unit), (longest + 1, None)):
+                with self.subTest(state=state, seconds=seconds):
+                    self.assertEqual(self.paused({unit: (state, 1000 * 10**6, 0)}, main,
+                                                 monotonic=1000 + seconds), pausing)
+            with self.subTest(state=state, exited=True):  # only its other processes are left
+                ended = {unit: (state, 1000 * 10**6, (1000 + longest) * 10**6)}
+                self.assertEqual(self.paused(ended, main, monotonic=1060 + longest), unit)
+
     def test_an_unfinished_pause_a_run_recorded_has_the_same_limit(self):
         timers = {"usnm-boinc-priority-controller@main.timer": "active"}
         unit, run, longest = "usnm-boinc-held-archive@main.service", "a" * 32, C.MAINTENANCE_PAUSE_MAX_S
