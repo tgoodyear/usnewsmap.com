@@ -13,7 +13,7 @@ No person checked a page for this note. All evidence is automatic, except for on
 
 ## What we did
 
-**This section, the scripts and the tests were committed before any page of the sample was read.** The rule was not changed afterwards.
+**This section, the scripts and the tests were committed before any page of the sample was read.** The rule was not changed afterwards. One step was added after a first try on six pages, before any reading was looked at: Tesseract stops with a floating-point error on many of these JPEG 2000 files when it opens them itself (#455), so the scans are now decoded before they reach it.
 
 ### Pages
 
@@ -40,7 +40,7 @@ A window is blackletter or roman when at least two of the three signals say so, 
 | German                      | `deu`               | `deu_latf`     | none                  |
 | Danish, Finnish, Lithuanian | `dan`, `fin`, `lit` | `frak2021`     | `script/Fraktur`      |
 
-All runs use Tesseract 5.5.0 with `--psm 3 --dpi 300`, as the pilot's plan does, on whole pages. The plan had `deu_latf` as the Fraktur reader for the three other languages too. Its character set has no æ, ø or å. `frak2021` has æ but not ø or å, and no Fraktur model we know of writes them, or most of the Lithuanian letters. For these three languages all diacritics are therefore removed from both outputs and from the word lists before words are looked up. Nothing is removed for German, whose letters both models write.
+All runs use Tesseract 5.5.0 with `--psm 3 --dpi 300`, as the pilot's plan does, on whole pages. Pillow decodes each scan to grey pixels first, and both readers get the same PNG. The plan had `deu_latf` as the Fraktur reader for the three other languages too. Its character set has no æ, ø or å. `frak2021` has æ but not ø or å, and no Fraktur model we know of writes them, or most of the Lithuanian letters. For these three languages all diacritics are therefore removed from both outputs and from the word lists before words are looked up. Nothing is removed for German, whose letters both models write.
 
 ### What counts as a gain
 

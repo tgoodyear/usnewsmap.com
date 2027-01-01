@@ -19,7 +19,7 @@ books. --typegroups is that package's model as a plain PyTorch state dict.
 them but the number, for the machine-assisted look.
 
 Work already in --out is skipped, so a stopped run can go on. It makes no network request.
-Needs Tesseract 5.5 and, for the image signals, numpy, Pillow, torch and torchvision.
+Needs Tesseract 5.5 and Pillow with JPEG 2000, and for the image signals numpy, torch and torchvision.
 """
 import argparse
 import hashlib
@@ -46,6 +46,14 @@ def verify(page, scans):
     return len(data) == page["scan_bytes"] and hashlib.sha256(data).hexdigest() == page["scan_sha256"]
 
 
+def decode(path):
+    """The scan in grey. Tesseract never opens a scan itself, because its JPEG 2000 reader stops with a
+    floating-point error on some of LoC's files (#455)."""
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    return Image.open(path).convert("L")
+
+
 def run_ocr(job):
     page, model, a = job
     d = Path(a.out) / "ocr" / page["doc_id"]
@@ -53,16 +61,17 @@ def run_ocr(job):
     meta = d / f"{model}.json"
     if meta.exists():
         return 0
-    t = time.time()
-    try:
-        p = subprocess.run(
-            ["tesseract", str(Path(a.scans) / page["scan_path"]), str(d / model), "-l", model, "--psm", "3",
-             "--dpi", "300", "--tessdata-dir", a.tessdata, "txt", "tsv"],
-            env={**os.environ, "OMP_THREAD_LIMIT": "1"}, stdin=subprocess.DEVNULL, capture_output=True,
-            timeout=TIMEOUT)
-        status = p.returncode
-    except subprocess.TimeoutExpired:
-        status = "timeout"
+    with tempfile.NamedTemporaryFile(suffix=".png", dir="/dev/shm") as f:
+        decode(Path(a.scans) / page["scan_path"]).save(f.name, compress_level=1)
+        t = time.time()
+        try:
+            status = subprocess.run(
+                ["tesseract", f.name, str(d / model), "-l", model, "--psm", "3", "--dpi", "300",
+                 "--tessdata-dir", a.tessdata, "txt", "tsv"],
+                env={**os.environ, "OMP_THREAD_LIMIT": "1"}, stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=TIMEOUT).returncode
+        except subprocess.TimeoutExpired:
+            status = "timeout"
     meta.write_text(json.dumps({"doc_id": page["doc_id"], "model": model, "status": status,
                                 "seconds": round(time.time() - t, 1)}))
     return 1
@@ -116,10 +125,8 @@ def run_image(job):
     out = Path(a.out) / "image" / f"{page['doc_id']}.json"
     if out.exists():
         return 0
-    from PIL import Image
-    Image.MAX_IMAGE_PIXELS = None
     out.parent.mkdir(parents=True, exist_ok=True)
-    im = Image.open(Path(a.scans) / page["scan_path"]).convert("L")
+    im = decode(Path(a.scans) / page["scan_path"])
     rows = []
     for box in score.windows(*im.size):
         crop = im.crop(box)
@@ -132,14 +139,13 @@ def run_image(job):
 def sheets(pages, a, per=6, side=900):
     """Six windows a sheet, each at native resolution and cropped to its middle 900 pixels."""
     from PIL import Image, ImageDraw
-    Image.MAX_IMAGE_PIXELS = None
     look = json.loads(Path(a.look).read_text())
     by = {p["doc_id"]: p for p in pages}
     Path(a.out).mkdir(parents=True, exist_ok=True)
     for start in range(0, len(look), per):
         sheet = Image.new("L", (3 * (side + 20), 2 * (side + 60)), 255)
         for i, d in enumerate(look[start:start + per]):
-            im = Image.open(Path(a.scans) / by[d["doc_id"]]["scan_path"]).convert("L")
+            im = decode(Path(a.scans) / by[d["doc_id"]]["scan_path"])
             x0, y0, x1, y1 = score.windows(*im.size)[d["window"]]
             w, h = min(side, x1 - x0), min(side, y1 - y0)
             left, top = x0 + (x1 - x0 - w) // 2, y0 + (y1 - y0 - h) // 2
