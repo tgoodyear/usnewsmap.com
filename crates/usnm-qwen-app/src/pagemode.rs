@@ -1374,6 +1374,7 @@ mod tests {
             generation_metadata: Default::default(),
             temporary_exits: 0,
             crop_exits: Default::default(),
+            current: None,
             left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,

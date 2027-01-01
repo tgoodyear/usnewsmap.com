@@ -262,7 +262,8 @@ pub enum BundleVerdict {
     Unit,
     /// Each page on its own (#1435): the pair passes once every page's
     /// record is written and at least half of the pages agree. A benchmark pair passes once at
-    /// least half of its crops agree, and leaves no record.
+    /// least half of its crops agree, or of its pages in a unit of up to [`CROPS_PER_LEFT_OUT`]
+    /// crops, and leaves no record.
     PageV1,
 }
 
@@ -478,6 +479,8 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
     let long = unit_crops > CROPS_PER_LEFT_OUT;
     let counted = if long { unit_crops } else { crops.len() };
     let agreeing = agreeing_crops(&crops, worded.as_ref(), min_dice);
+    // A unit the released versions take settles by its pages as well, as it always has.
+    let by_pages = !long && same_crops(&la, &lb) && pages_settle(agreed_pages, page_verdicts.len());
     // Whether this pair settled the bundle by its pages (`page-v1`).
     let mut settled_by_pages = false;
     if benchmark
@@ -485,7 +488,7 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         && verdict.is_err()
         && !page_verdicts.is_empty()
         && (same_crops(&la, &lb) || same_crops_but_few_left_out(&la, &lb))
-        && pages_settle(agreeing, counted)
+        && (pages_settle(agreeing, counted) || by_pages)
     {
         // A benchmark bundle settles as any bundle does, in memory: nothing repacks its
         // disagreeing pages, so it needs no marker. Its pages only group unrelated crops, so the
@@ -1414,6 +1417,50 @@ pub(crate) mod tests {
         let a = write_owned("da", &sample);
         let b = write_owned("db", &other);
         assert!(compare(&a, &b, 0.7, None, None).is_err());
+    }
+
+    /// Pages of 64 and 4 crops: one page that agrees is half of the pages, however few crops it
+    /// holds, and in a small unit that is enough. So are half of the crops with no page agreeing.
+    #[test]
+    fn a_small_benchmark_unit_settles_by_its_pages_or_by_its_crops() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `other(page, crop)` says whether the host reads that crop unlike the first host.
+        let host = |tag: &str, pages: [usize; 2], other: &dyn Fn(usize, usize) -> bool| {
+            let texts: Vec<(String, &str)> = (pages.iter().enumerate())
+                .flat_map(|(p, n)| (0..*n).map(move |c| (p, c)))
+                .map(|(p, c)| {
+                    let id = format!("sample-synthetic-public_public-00{p}:c{c:03}");
+                    (id, if other(p, c) { LONG_B } else { LONG_A })
+                })
+                .collect();
+            let refs: Vec<(&str, &str)> = texts.iter().map(|(i, t)| (i.as_str(), *t)).collect();
+            write_crops(tmp.path(), tag, &refs, Some(refs.len() as u32))
+        };
+        let settles = |a: &[PathBuf], b: &[PathBuf]| {
+            [Rule::StrictV1, Rule::StrictV2].map(|rule| {
+                let opts = Compare {
+                    min_dice: 0.7,
+                    rule,
+                    bundle_verdict: BundleVerdict::PageV1,
+                    log: None,
+                    pages: Some(tmp.path()),
+                    crop_states: None,
+                    guard_job: None,
+                };
+                compare_with(a, b, opts).is_ok()
+            })
+        };
+        let small = host("small", [64, 4], &|_, _| false);
+        let page = host("page", [64, 4], &|p, c| p == 0 && c < 40);
+        assert_eq!(settles(&small, &page), [true; 2]);
+        let crops = host("crops", [64, 4], &|_, c| c == 0);
+        assert_eq!(settles(&small, &crops), [true; 2]);
+        let neither = host("neither", [64, 4], &|_, c| c < 40);
+        assert_eq!(settles(&small, &neither), [false; 2]);
+        // Above 256 crops only the crops count.
+        let long = host("long", [256, 4], &|_, _| false);
+        let page = host("long-page", [256, 4], &|p, c| p == 0 && c < 200);
+        assert_eq!(settles(&long, &page), [false; 2]);
     }
 
     /// Rewrites `files` as a result of `plan_class` run on `device`.

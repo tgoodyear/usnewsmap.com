@@ -36,7 +36,7 @@ use crate::{
         boinc_info, postpone_driver_missing, postpone_probe_timeout, runtime_info,
         start_boinc_control, DRIVER_POSTPONE_SECS, PROBE_POSTPONE_SECS, TEMPORARY_EXIT_FILE,
     },
-    checkpoint::{QwenCheckpoint, Saver, CHECKPOINT_FILE},
+    checkpoint::{CurrentCrop, QwenCheckpoint, Saver, CHECKPOINT_FILE},
     gpu::{amd_plan, detect_gpu, gpu_used_mib, vulkan_refusal, GpuState},
     locks::{check_engine, resolve_model_logged},
     report::{diag_block, failure_report, redacted_tail, report_failure},
@@ -838,6 +838,7 @@ fn run_crops(
             generation_metadata: BTreeMap::new(),
             temporary_exits: 0,
             crop_exits: Default::default(),
+            current: None,
             left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,
@@ -874,8 +875,8 @@ fn run_crops(
         .enumerate()
         .skip(cp.readings.len() + cp.crop_errors.len())
     {
-        if control.is_suspended() || control.should_exit().is_some() {
-            saver.flush_at(&mut cp, work, clock_ms());
+        if control.is_suspended() {
+            saver.suspended(&mut cp, work, clock_ms());
         }
         if control.wait_if_suspended_or_should_exit().is_break() {
             outcome = Outcome::Failed;
@@ -915,35 +916,46 @@ fn run_crops(
         let min_tokens = image_min_tokens(l.job.prompt_version);
         let guard = loop_guard(l.job.prompt_version);
         let mut restarts_this_run = 0u32;
-        // How often the server took a long unit's limit for one crop without answering.
-        let hangs = std::cell::Cell::new(0u32);
         // The checkpoint remembers restarts and temporary exits by crop, across runs.
         let distrust = cp.exits_at(&crop.id) > 0
             || (cp.restart_log.iter()).any(|n| n.starts_with(&format!("{}:", crop.id)));
         // The crop's own limit, if it has one, and the unit's both count reading time only.
         let limit = crop_time_limit(l.job.crops.len());
-        let held = std::cell::RefCell::new((&mut cp, &mut saver));
-        let save = || {
-            let (cp, saver) = &mut *held.borrow_mut();
-            saver.flush_at(cp, work, clock_ms());
+        // What this try has used of that limit, and how often the server took all of it without
+        // answering. Both go on where an earlier run of the task was ended during this crop.
+        let before = (cp.current.take())
+            .filter(|c| limit.is_some() && c.id == crop.id)
+            .unwrap_or_default();
+        let spent = std::cell::Cell::new(Duration::from_millis(before.spent_ms));
+        let hangs = std::cell::Cell::new(before.hangs.min(1));
+        let current = || {
+            limit.map(|_| CurrentCrop {
+                id: crop.id.clone(),
+                spent_ms: u64::try_from(spent.get().as_millis()).unwrap_or(u64::MAX),
+                hangs: hangs.get(),
+            })
         };
+        let held = std::cell::RefCell::new((&mut cp, &mut saver));
         let end = run_crop(
             &mut llama,
             |srv| {
-                let began = clock();
+                let (began, earlier) = (clock(), spent.get());
+                let used = || earlier.saturating_add(clock().saturating_sub(began));
                 let left = || {
                     if control.is_suspended() {
                         // BOINC may end a suspended task at any time, so what it has read is
                         // saved before the wait.
-                        save();
+                        spent.set(used());
+                        let (cp, saver) = &mut *held.borrow_mut();
+                        cp.current = current();
+                        saver.suspended(cp, work, clock_ms());
                         let _ = control.wait_if_suspended_or_should_exit();
                     }
                     if control.should_exit().is_some() {
                         return Duration::ZERO;
                     }
-                    let now = clock();
-                    let unit = deadline.saturating_sub(now);
-                    limit.map_or(unit, |t| unit.min((began + t).saturating_sub(now)))
+                    let unit = deadline.saturating_sub(clock());
+                    limit.map_or(unit, |t| unit.min(t.saturating_sub(used())))
                 };
                 let read = chat_completion_for(
                     srv.port,
@@ -954,10 +966,10 @@ fn run_crops(
                     guard,
                     &left,
                 );
-                let over = limit.filter(|t| {
-                    let now = clock();
-                    now >= began + *t && now < deadline && control.should_exit().is_none()
-                });
+                let stopped = control.should_exit().is_some();
+                let over = limit.filter(|t| used() >= *t && clock() < deadline && !stopped);
+                // Only a try that BOINC cut short goes on in the next run.
+                spent.set(if stopped { used() } else { Duration::ZERO });
                 match (&read, over) {
                     (Err(e), Some(t)) if classify(e) == FailureClass::Deadline => {
                         // The server, not the unit, ran out of time: one more try, on a new one.
@@ -978,8 +990,10 @@ fn run_crops(
             |note| {
                 restarts_this_run += 1;
                 let room = diag_room(diag);
-                (held.borrow_mut().0).note_restart(&format!("{}: {note}", crop.id));
-                save();
+                let (cp, saver) = &mut *held.borrow_mut();
+                cp.note_restart(&format!("{}: {note}", crop.id));
+                cp.current = current();
+                saver.flush_at(cp, work, clock_ms());
                 if room {
                     diag.section(&format!("llama-server restart ({})", crop.id), note, 1024);
                 }
@@ -995,7 +1009,11 @@ fn run_crops(
                 }
             },
         );
+        let done = matches!(end, CropEnd::Done(_));
+        cp.current = current().filter(|_| !done && control.should_exit().is_some());
         let hung = hangs.get() > 1;
+        // Whether the crop left the server hung or dead for the next one.
+        let mut lost_server = hung;
         let end = match end {
             // No room for another crop left out: the task restarts for it, as for a crash.
             CropEnd::Failed(e)
@@ -1034,6 +1052,7 @@ fn run_crops(
                     GaveUp::CropAlone => {
                         let total = l.job.crops.len();
                         cp.left_out += 1;
+                        lost_server = true;
                         crop_failed_alone(work, &mut cp, &mut saver, idx, total, &crop.id);
                     }
                     GaveUp::Unit => {
@@ -1073,8 +1092,9 @@ fn run_crops(
                 break;
             }
         }
-        if hung {
-            // The next crop must not wait behind this one. A server that does not come back is
+        if lost_server {
+            // The next crop must not wait behind this one, nor spend a try on a dead server: its
+            // blank reading would not be believed after that. A server that does not come back is
             // started again by that crop's own retries. Loading can take minutes, in which BOINC
             // may end the task, so what was read is saved first.
             saver.flush_at(&mut cp, work, clock_ms());
@@ -2405,6 +2425,7 @@ mod tests {
             )]),
             temporary_exits: 0,
             crop_exits: Default::default(),
+            current: None,
             left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,
@@ -2760,6 +2781,7 @@ mod tests {
             generation_metadata: BTreeMap::new(),
             temporary_exits: MAX_TEMPORARY_EXITS,
             crop_exits: Default::default(),
+            current: None,
             left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,

@@ -30,6 +30,10 @@ pub struct QwenCheckpoint {
     /// old ones are dropped. A checkpoint of an app version up to 1.23 has only the notes.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub crop_exits: std::collections::BTreeMap<String, u32>,
+    /// The crop of a long unit being read when this was written, so that ending the task does not
+    /// give that crop its time again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<CurrentCrop>,
     /// How many of the `crop_errors` are crops of a long unit that the server kept hanging or
     /// crashing at, which a unit may have only so many of. Refused crops are not counted.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -63,6 +67,17 @@ pub struct QwenCheckpoint {
     /// unit's GPU time still counts these.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub discarded_tokens: std::collections::BTreeMap<String, u32>,
+}
+
+/// What a crop has used of its own time limit so far.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentCrop {
+    pub id: String,
+    /// The time spent on the current try, over all runs of the task, without suspended time.
+    pub spent_ms: u64,
+    /// How often the server took the whole limit without answering.
+    pub hangs: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -170,6 +185,8 @@ pub const SAVE_EVERY: Duration = Duration::from_secs(10);
 pub struct Saver {
     last: Option<Instant>,
     unsaved: bool,
+    /// The `elapsed_ms` of the last write.
+    saved_ms: u64,
 }
 
 impl Saver {
@@ -184,8 +201,17 @@ impl Saver {
     /// [`Self::flush`] at a point where the task may end: the time spent reading is written too,
     /// even if no crop finished since the last write.
     pub fn flush_at(&mut self, cp: &mut QwenCheckpoint, work: &Path, elapsed_ms: u64) {
-        self.unsaved |= cp.elapsed_ms != elapsed_ms;
         cp.elapsed_ms = elapsed_ms;
+        self.unsaved |= self.saved_ms != elapsed_ms;
+        self.flush(cp, work);
+    }
+
+    /// [`Self::flush_at`] when BOINC suspends the task. A client that limits the processor time
+    /// does so every second or two, so the time alone is written once per [`SAVE_EVERY`] of it.
+    pub fn suspended(&mut self, cp: &mut QwenCheckpoint, work: &Path, elapsed_ms: u64) {
+        cp.elapsed_ms = elapsed_ms;
+        let moved = Duration::from_millis(elapsed_ms.saturating_sub(self.saved_ms));
+        self.unsaved |= moved >= SAVE_EVERY;
         self.flush(cp, work);
     }
 
@@ -194,6 +220,9 @@ impl Saver {
         if self.unsaved {
             self.unsaved = cp.save(work).is_err();
             self.last = Some(Instant::now());
+            if !self.unsaved {
+                self.saved_ms = cp.elapsed_ms;
+            }
         }
     }
 }
@@ -228,6 +257,7 @@ mod tests {
             generation_metadata: Default::default(),
             temporary_exits: 0,
             crop_exits: Default::default(),
+            current: None,
             left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,
@@ -272,6 +302,7 @@ mod tests {
             generation_metadata: Default::default(),
             temporary_exits: 0,
             crop_exits: Default::default(),
+            current: None,
             left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,
@@ -299,6 +330,22 @@ mod tests {
         saver.flush_at(&mut cp, tmp.path(), 7_000);
         let load = || QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu").unwrap();
         assert_eq!(load().elapsed_ms, 7_000);
+        // A suspension writes what a crop changed, but the time alone only now and then. What it
+        // did not write is not lost where the task may end, even if no more time has passed.
+        saver.suspended(&mut cp, tmp.path(), 16_999);
+        assert_eq!(load().elapsed_ms, 7_000);
+        saver.flush_at(&mut cp, tmp.path(), 16_999);
+        assert_eq!(load().elapsed_ms, 16_999);
+        saver.suspended(&mut cp, tmp.path(), 26_999);
+        assert_eq!(load().elapsed_ms, 26_999);
+        cp.readings.pop();
+        saver.changed(&cp, tmp.path());
+        assert_eq!(saved(), 2);
+        saver.suspended(&mut cp, tmp.path(), 27_000);
+        assert_eq!(saved(), 1);
+        cp.readings.push(reading(&job.crops[1].id));
+        saver.changed(&cp, tmp.path());
+        saver.flush(&cp, tmp.path());
         // Once the interval has passed, a change is written at once.
         cp.readings.pop();
         saver.last = Instant::now().checked_sub(SAVE_EVERY);
@@ -323,6 +370,7 @@ mod tests {
             generation_metadata: Default::default(),
             temporary_exits: 0,
             crop_exits: Default::default(),
+            current: None,
             left_out: 0,
             llama_restarts: 0,
             gpu_ms: 0,

@@ -363,6 +363,7 @@ fn a_long_unit_goes_on_without_a_crop_the_server_hangs_at() {
         generation_metadata: BTreeMap::new(),
         temporary_exits: 0,
         crop_exits: Default::default(),
+        current: None,
         left_out: 2,
         llama_restarts: 0,
         gpu_ms: 0,
@@ -421,6 +422,7 @@ fn a_long_unit_fails_rather_than_leave_out_more_crops_than_the_server_allows() {
             generation_metadata: BTreeMap::new(),
             temporary_exits: MAX_TEMPORARY_EXITS,
             crop_exits: BTreeMap::from([(job.crops[WIDE].id.clone(), MAX_TEMPORARY_EXITS)]),
+            current: None,
             left_out,
             llama_restarts: 0,
             gpu_ms: 0,
@@ -444,6 +446,61 @@ fn a_long_unit_fails_rather_than_leave_out_more_crops_than_the_server_allows() {
     }
 }
 
+/// The crop after one that kept killing the server is read by a new server, so that a blank one is
+/// believed.
+#[test]
+fn a_blank_crop_after_one_left_out_for_crashing_is_read() {
+    const WIDE: usize = 285;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = crate::test_support::write_precut_unit(&slot, 9, WIDE);
+    let blank = (POISON_STUB.replace("\"a reading\"", "\"\""))
+        .replace("\"completion_tokens\": 3", "\"completion_tokens\": 0");
+    poison(&slot, &state, &job.crops[WIDE], &blank);
+    let cp = QwenCheckpoint {
+        v: VERSION,
+        job_id: job.id.clone(),
+        engine: job.engine.clone(),
+        model: "qwen3-vl-2b-q8".into(),
+        device: "cpu".into(),
+        readings: (job.crops[..WIDE].iter())
+            .map(|c| Reading {
+                id: c.id.clone(),
+                ms: 1,
+                text: "kept reading".into(),
+                tokens: 2,
+            })
+            .collect(),
+        generation_metadata: BTreeMap::new(),
+        temporary_exits: MAX_TEMPORARY_EXITS,
+        crop_exits: BTreeMap::from([(job.crops[WIDE].id.clone(), MAX_TEMPORARY_EXITS)]),
+        current: None,
+        left_out: 0,
+        llama_restarts: 0,
+        gpu_ms: 0,
+        run_ms: 0,
+        elapsed_ms: 0,
+        restart_log: vec![],
+        crop_errors: vec![],
+        discarded_tokens: BTreeMap::new(),
+    };
+    cp.save(&slot).unwrap();
+    run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+    assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+    let (result, readings, diag) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Ok, "{diag}");
+    assert_eq!(readings.refused, [job.crops[WIDE].id.clone()]);
+    assert_eq!(readings.readings.len(), 287);
+    assert!(readings.readings[WIDE..].iter().all(|r| r.text.is_empty()));
+    // Three servers died at the crop, and one read the rest.
+    let log = read_state(&state, "log");
+    assert_eq!(log.matches("launch").count(), 4);
+    assert_eq!(log.matches("request").count(), 3 + 2);
+}
+
 /// The exits at a crop are counted, not read from notes that newer ones push out, and the notes
 /// of a checkpoint that has no count still do.
 #[test]
@@ -461,6 +518,7 @@ fn exits_at_a_crop_are_counted_after_their_notes_are_gone() {
         generation_metadata: BTreeMap::new(),
         temporary_exits: 0,
         crop_exits: Default::default(),
+        current: None,
         left_out: 0,
         llama_restarts: 0,
         gpu_ms: 0,
@@ -476,6 +534,7 @@ fn exits_at_a_crop_are_counted_after_their_notes_are_gone() {
     cp.save(tmp.path()).unwrap();
     let text = std::fs::read_to_string(tmp.path().join(CHECKPOINT_FILE)).unwrap();
     assert!(!text.contains("crop_exits") && !text.contains("left_out"));
+    assert!(!text.contains("\"current\""));
 
     let broke = anyhow::anyhow!("the connection broke");
     for _ in 2..=MAX_TEMPORARY_EXITS {
@@ -605,6 +664,59 @@ fn a_task_stopped_during_a_crop_saves_the_time_it_spent_on_it() {
     assert!(cp.elapsed_ms >= 2_400, "{}", cp.elapsed_ms);
 }
 
+/// BOINC ends the task again and again while a crop hangs: the crop's time and its hangs count over
+/// all those runs, so it is left out in the end.
+#[test]
+fn a_crop_that_hangs_is_left_out_however_often_the_task_is_ended() {
+    const WIDE: usize = 1;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = crate::test_support::write_precut_unit(&slot, 9, WIDE);
+    poison(&slot, &state, &job.crops[WIDE], &hang_stub());
+    crate::retry::TEST_CROP_TIME_LIMIT.set(Some(Duration::from_secs(6)));
+    let requests = || read_state(&state, "log").matches("request").count();
+    // Runs the task until `n` requests were sent in all and 2.5 seconds more have passed.
+    let run_until = |n: usize| {
+        tell(&slot, "<resume/>");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _quit = QuitOnPanic(&slot);
+                wait_for("the hung request", || requests() >= n);
+                std::thread::sleep(Duration::from_millis(2_500));
+                tell(&slot, "<quit/>");
+            });
+            run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+        });
+        let cp = QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu").unwrap();
+        assert_eq!(cp.readings.len(), WIDE);
+        let current = cp.current.unwrap();
+        assert_eq!(current.id, job.crops[WIDE].id);
+        current
+    };
+    std::fs::write(state.join("log"), "").unwrap();
+    let first = run_until(2);
+    assert!((2_400..6_000).contains(&first.spent_ms), "{first:?}");
+    let second = run_until(3);
+    assert!(second.spent_ms >= first.spent_ms + 2_400, "{second:?}");
+    assert_eq!(second.hangs, 0);
+    // The rest of the limit passes, and the second try on a new server is cut short.
+    let third = run_until(5);
+    assert!((2_400..6_000).contains(&third.spent_ms), "{third:?}");
+    assert_eq!(third.hangs, 1);
+
+    // What is left of the second try ends it.
+    tell(&slot, "<resume/>");
+    run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+    crate::retry::TEST_CROP_TIME_LIMIT.set(None);
+    let (result, readings, _) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Ok);
+    assert_eq!(readings.refused, [job.crops[WIDE].id.clone()]);
+    assert_eq!(requests(), 5 + 1 + 286);
+}
+
 /// A resumed task whose server does not start asks to be restarted and keeps what it has read,
 /// three times in a row. One that has read nothing fails at once, as before.
 #[test]
@@ -644,6 +756,7 @@ fn a_resumed_task_whose_server_does_not_start_keeps_its_readings() {
         generation_metadata: BTreeMap::new(),
         temporary_exits: 0,
         crop_exits: Default::default(),
+        current: None,
         left_out: 0,
         llama_restarts: 0,
         gpu_ms: 0,
@@ -751,6 +864,7 @@ fn a_resumed_task_goes_on_with_the_time_it_had_left() {
         generation_metadata: BTreeMap::new(),
         temporary_exits: 0,
         crop_exits: Default::default(),
+        current: None,
         left_out: 0,
         llama_restarts: 0,
         gpu_ms: 0,
