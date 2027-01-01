@@ -383,7 +383,8 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
   fi
   if [ -n "$QWEN_PLAN" ]; then
     # Ends the run: the held-page pass below would publish what an earlier run staged of this chunk.
-    pool_room_for "$pages" "$chunk" || exit 0
+    pool_room_for "$pages" "$chunk" ||
+      { log "$chunk: native shipment deferred; transferred 0 pages; READY retained"; exit 75; }
     if in_ct podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
       --preflight --campaign "$target" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS" \
       --max-pages "$pages" "${LIMITS[@]}" --pool-free-bytes "$POOL_FREE" --prompt-version "$version" \

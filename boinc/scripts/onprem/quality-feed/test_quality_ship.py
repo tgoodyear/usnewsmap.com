@@ -713,8 +713,9 @@ sed -i.bak 1d {minutes}
     def test_thin_pool_reserves_inputs_above_floor_before_copy(self):
         self.env["SHIP_TEST_POOL_FREE_BYTES"] = str(50 * 1024**3 + 1024**2)
         result = self.run_ship(["--min-free-gb", "50"])
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 75, result.stderr)
         self.assertIn("including per-page reservation", result.stderr)
+        self.assertIn("native shipment deferred; transferred 0 pages", result.stderr)
         self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         self.assertFalse(any("tar" in call or "/project/ops/qwen-feed/qwen_submit.py" in call
@@ -731,7 +732,7 @@ sed -i.bak 1d {minutes}
                 (self.root / "calls.jsonl").unlink(missing_ok=True)
                 self.env["SHIP_TEST_POOL_FREE_BYTES"] = str(free)
                 result = self.run_ship(extra)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.returncode, 0 if ships else 75, result.stderr)
                 self.assertEqual("including per-page reservation" in result.stderr, not ships)
                 self.assertEqual(len(self.native_calls()), 3 if ships else 0)
 
@@ -769,7 +770,7 @@ sed -i.bak 1d {minutes}
         (self.root / "calls.jsonl").unlink()
         self.env.update(SHIP_TEST_POOL_FREE_BYTES=short, SHIP_TEST_HELD_EXIT="0")
         result = self.run_ship(["--min-free-gb", "50", "--qwen-bundle-size", "32"])
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 75, result.stderr)
         self.assertEqual(self.native_calls(), [])
         self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
 

@@ -783,16 +783,18 @@ The **Temporal singleton is the only Qwen prepare/ship owner**; `usnm-qwen-feed.
 
 Install the helpers from `boinc/scripts/onprem/quality-feed/` at the activity's idle boundary, never alongside a running old shipper:
 
-- `qwen_feed.py`, `quality-ship.sh`, `quality_receive.py` in `/opt/usnm-quality-feed/qwen-throughput/` (other campaigns' helpers untouched).
+- `qwen_shipment.py`, then `qwen_feed.py`, `quality-ship.sh`, `quality_receive.py` in `/opt/usnm-quality-feed/qwen-throughput/` (other campaigns' helpers untouched).
 - `scan_quarantine.py` in the preparation container's `/opt/usnm-quality-feed/` **before** the matching `quality_feed.py` and `ocr_manifest.py`.
 - `archive_alto.py` on the archive host at `/opt/usnm-quality-feed/`.
-- `qwen_submit.py` and `qwen_provenance.py` in the server container at `/project/ops/qwen-feed/`, **before** the matching `quality-ship.sh`.
+- `qwen_shipment.py`, then `qwen_submit.py` and `qwen_provenance.py` in the server container at `/project/ops/qwen-feed/`, **before** the matching `quality-ship.sh`.
+
+`qwen_feed.py` and `qwen_submit.py` read their limits from `qwen_shipment.py` and stop with an `AttributeError` beside an older one, so each host gets the module before the scripts that use it.
 
 `quality-ship.sh` passes `--pool-free-bytes` on every `qwen_submit.py` call for a whole chunk or for held pages (subset shipments don't use it), so install in this order:
 
 1. The server host's forced-command gate, which is in the private operations repository. It must allow `--pool-free-bytes` on `qwen_submit.py`, with values of more than 9 digits: a pool's free bytes usually take 11 to 13.
-2. `qwen_submit.py`. It works with an older shipper, and then counts only the filesystems' free space.
-3. `quality-ship.sh`.
+2. On the server, `qwen_shipment.py` and then `qwen_submit.py`. It works with an older shipper, and then counts only the filesystems' free space.
+3. On the feed host, `qwen_shipment.py`, then `qwen_feed.py` and `quality-ship.sh`.
 
 An older gate or an older `qwen_submit.py` refuses the argument. Those runs then fail, and the chunks stay `READY` until both are updated. To roll back, restore the shipper first.
 
