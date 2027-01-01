@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { failOpen } from "./fail-open.mjs";
 
-/** A fake routes API holding `routes`; `stick: false` ignores the failure-mode update. */
-function api(t, routes, { stick = true, staleReads = 0 } = {}) {
+/** A fake routes API holding `routes`; `stick: false` ignores the failure-mode update.
+ * The first `replacedReads` reads show the routes from before the deploy, which fail open. */
+function api(t, routes, { stick = true, staleReads = 0, replacedReads = 0 } = {}) {
   let stale = staleReads;
+  let replaced = replacedReads;
   const pending = [];
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, init = {}) => {
@@ -14,6 +16,10 @@ function api(t, routes, { stick = true, staleReads = 0 } = {}) {
     const ok = (result) => new Response(JSON.stringify({ success: true, result }));
     if (path === "/zones") return ok([{ id: "z1" }]);
     if (method === "GET" && path === "/zones/z1/workers/routes") {
+      if (replaced > 0) {
+        replaced--;
+        return ok(routes.map((r) => ({ ...r, id: `old-${r.id}`, request_limit_fail_open: true })));
+      }
       if (stale > 0 && pending.length) {
         stale--;
         return ok(structuredClone(routes).map((r) => (pending.includes(r.id) ? { ...r, request_limit_fail_open: false } : r)));
@@ -69,4 +75,22 @@ test("a stale read-back is retried until it shows fail open", async (t) => {
 test("a read-back that stays stale past the limit fails", async (t) => {
   api(t, routes(), { staleReads: 99 });
   await assert.rejects(failOpen("token", "usnewsmap.com", "usnm-fallback", { ...fast, attempts: 3 }), /after the update and 3 read-backs/);
+});
+
+test("a list that still shows the routes from before the deploy is read again", async (t) => {
+  const deployed = routes();
+  const calls = api(t, deployed, { replacedReads: 6 });
+  const waits = [];
+  await failOpen("token", "usnewsmap.com", "usnm-fallback", { sleep: async (ms) => waits.push(ms) });
+  assert.deepEqual(calls.filter((c) => c.startsWith("PUT")), ["PUT /zones/z1/workers/routes/a"]);
+  assert.equal(deployed[0].request_limit_fail_open, true);
+  assert.deepEqual(waits, Array(6).fill(5000));
+});
+
+test("routes that fail open in every read for 30 s are left as they are", async (t) => {
+  const calls = api(t, routes().map((r) => ({ ...r, request_limit_fail_open: true })));
+  const waits = [];
+  await failOpen("token", "usnewsmap.com", "usnm-fallback", { sleep: async (ms) => waits.push(ms) });
+  assert.equal(calls.filter((c) => c.startsWith("PUT")).length, 0);
+  assert.equal(waits.reduce((a, b) => a + b, 0), 30_000);
 });

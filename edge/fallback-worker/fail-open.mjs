@@ -26,12 +26,19 @@ async function call(token, method, path, body) {
 }
 
 /** Sets `script`'s routes in `zone` to fail open; returns their patterns, read back. */
-export async function failOpen(token, zone, script, { attempts = 6, delayMs = 2000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+export async function failOpen(token, zone, script, { attempts = 6, delayMs = 2000, settleReads = 7, settleMs = 5000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const zones = await call(token, "GET", `/zones?name=${encodeURIComponent(zone)}`);
   if (zones.length !== 1) throw new Error(`zone ${zone}: found ${zones.length}`);
   const routesPath = `/zones/${zones[0].id}/workers/routes`;
-  const mine = (await call(token, "GET", routesPath)).filter((r) => r.script === script);
-  if (mine.length === 0) throw new Error(`no routes for ${script} in ${zone}`);
+  // Right after a deploy the routes list can still show the routes it replaced, which fail open.
+  // One route that fails closed shows that the list is new. Without one, read on for 30 s.
+  let mine = [];
+  for (let read = 1; read <= settleReads; read++) {
+    mine = (await call(token, "GET", routesPath)).filter((r) => r.script === script);
+    if (mine.length === 0) throw new Error(`no routes for ${script} in ${zone}`);
+    if (mine.some((r) => r.request_limit_fail_open !== true)) break;
+    if (read < settleReads) await sleep(settleMs);
+  }
   for (const r of mine.filter((r) => r.request_limit_fail_open !== true)) {
     await call(token, "PUT", `${routesPath}/${r.id}`, {
       pattern: r.pattern, script: r.script, request_limit_fail_open: true,
