@@ -950,6 +950,8 @@ podman exec usnm-boinc-server php /usr/local/lib/usnm-boinc/app-version-hold.php
   awaiting validation or a retry), `need_validate` set, or not yet assimilated. A result that
   fails or times out gets a replacement, which needs the pinned version loaded. Wait for them
   to finish, set `min_version` first, or pass `--accept-stranded`.
+  Units of a [model trial](trial-models.md#stop-a-trial) never make it refuse. It prints how
+  many the change strands as `stranded_trial_workunits`.
 - A `usnm_gold` release also needs `/usr/local/lib/usnm-boinc/gold-engine-platforms.json` (or
   `--gold-bindings FILE`) to bind the worker that the version's `Dockerfile` pins on its
   platform.

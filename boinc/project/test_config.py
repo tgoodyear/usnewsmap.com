@@ -41,6 +41,9 @@ class DaemonConfig(unittest.TestCase):
             ("boinc/scripts/patch-server-apple-gpu.py", "wu->batch == {};"),
             ("boinc/scripts/feed_collect.py", "w.batch<>{}"),
             ("boinc/images/server/batch-inventory.py", "TRIAL_BATCH = {}\n"),
+            ("boinc/scripts/app-version-hold.php", "const TRIAL_BATCH = {};\n"),
+            ("scripts/ocr-node/throughput-collect.py", "AND c.batch <> {}\n"),
+            ("scripts/ocr-node/throughput-collect.py", "    AND batch <> {}\n"),
             ("boinc/images/server/patch-status-trials.py", "and batch<>{}'"),
             ("boinc/images/server/app-version-outcomes.py", "AND batch <> {} "),
         ):

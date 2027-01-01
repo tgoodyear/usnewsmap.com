@@ -749,7 +749,7 @@ ssh root@<boinc host> 'pct exec <onprem-ct> -- podman exec -i usnm-boinc-server 
 - The cancel can't stop BOINC's scheduler from sending the unit at the same moment: the scheduler reads a targeted unit's error mask outside a transaction and creates the result without reading it again. So `settle --apply` waits `--late-result-wait-secs` (5 by default) after its last cancel and reads the cancelled units' results again. A unit with an unsent or in-progress result by then is counted in `late_results`, gets `late_result_hosts` on the list and a journal line, and the run exits 1. The unit stays cancelled, the host computes a result nothing uses, and the page is still retried from the failed unit. Running `settle --apply` with the project's scheduler stopped rules the window out.
 - `count` reads the list file only.
 
-The assignment row is never dropped and nothing is deleted. The server's inventory counts, by app, the units assigned to a host that have no result after creation plus `delay_bound` (`assigned_no_result_by_app`, native OCR included), and each tick's event reports it as `assigned_no_result` (`null` from a server image without the count). The controller only reports the count; it cancels nothing.
+The assignment row is never dropped and nothing is deleted. The server's inventory counts, by app, the units assigned to a host that have no result after creation plus `delay_bound` (`assigned_no_result_by_app`, native OCR included), and each tick's event reports it as `assigned_no_result` (`null` from a server image without the count). Units of [model trials](../apps/trial-models.md#units-for-one-computer) aren't counted. The controller only reports the count; it cancels nothing.
 
 ### A page whose JP2 LoC holds cut short (#1457)
 

@@ -93,6 +93,23 @@ INSERT INTO workunit VALUES (1, 0, 0), (1, 1, 1), (1, 1, 2), (2, 8, 0), (1, 7301
 """)
             self.assertEqual(db.execute(count).fetchall(), [("app", "usnm_ocr", 2), ("app", "usnm_qwen", 1)])
 
+    def test_a_stranded_trial_is_no_apps_stale_assignment(self):
+        # Unit 2 is a trial that its one computer never asked for. StaleAssignedSQLTests has the
+        # other cases.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.create_function("UNIX_TIMESTAMP", 0, lambda: 2000)
+            db.executescript("""
+CREATE TABLE app (id INTEGER, name TEXT);
+CREATE TABLE workunit (id INTEGER, appid INTEGER, batch INTEGER, create_time INTEGER, delay_bound INTEGER,
+ transitioner_flags INTEGER, error_mask INTEGER, canonical_resultid INTEGER);
+CREATE TABLE assignment (workunitid INTEGER, target_type INTEGER, target_id INTEGER);
+CREATE TABLE result (id INTEGER, workunitid INTEGER);
+INSERT INTO app VALUES (1, 'usnm_ocr');
+INSERT INTO workunit VALUES (1, 1, 1, 1000, 900, 2, 0, 0), (2, 1, 7301, 1000, 900, 2, 0, 0);
+INSERT INTO assignment VALUES (1, 1, 13), (2, 1, 13);
+""")
+            self.assertEqual(db.execute(inventory.STALE_ASSIGNED_QUERY).fetchall(), [("stale", "usnm_ocr", 1)])
+
     def test_an_exact_only_settle_marker_in_results_0_is_a_failed_spool(self):
         # #2600: the server settles a reserved exact-only job with this marker in results/0.
         (self.root / "jobs" / self.job / "record.json").write_text(json.dumps({
@@ -661,7 +678,8 @@ class StaleAssignedSQLTests(unittest.TestCase):
     def test_counts_only_host_assigned_units_past_their_deadline_with_no_result(self):
         # #1944. Unit 1 is counted; 2 has a result, 3 isn't past its deadline, 4 isn't assigned to
         # a host, 5 is cancelled, 6 may get new results, 7 has a canonical result. Unit 8 is
-        # assigned to two hosts and counts once, 9 is another app's and 10 no known app's.
+        # assigned to two hosts and counts once, 9 is another app's and 10 no known app's. Unit 11
+        # is a trial.
         result = subprocess.run(
             ["mysql", "--no-defaults", "--protocol=TCP", "--host=127.0.0.1",
              f"--port={os.environ['USNM_WORK_VOLUME_MYSQL_PORT']}", "--user=root",
@@ -669,17 +687,19 @@ class StaleAssignedSQLTests(unittest.TestCase):
             input="""
 CREATE TEMPORARY TABLE workunit (id INTEGER NOT NULL PRIMARY KEY, appid INTEGER NOT NULL,
  create_time INTEGER NOT NULL, delay_bound INTEGER NOT NULL, transitioner_flags INTEGER NOT NULL,
- error_mask INTEGER NOT NULL, canonical_resultid INTEGER NOT NULL);
+ error_mask INTEGER NOT NULL, canonical_resultid INTEGER NOT NULL, batch INTEGER NOT NULL DEFAULT 0);
 CREATE TEMPORARY TABLE assignment (workunitid INTEGER NOT NULL, target_type INTEGER NOT NULL, target_id INTEGER NOT NULL);
 CREATE TEMPORARY TABLE result (id INTEGER NOT NULL PRIMARY KEY, workunitid INTEGER NOT NULL);
 CREATE TEMPORARY TABLE app (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL);
 INSERT INTO app VALUES (1,'usnm_ocr'),(2,'usnm_line');
 SET @old = UNIX_TIMESTAMP() - 1000;
-INSERT INTO workunit VALUES (1,1,@old,900,2,0,0),(2,1,@old,900,2,0,0),(3,1,@old,2000,2,0,0),
+INSERT INTO workunit (id, appid, create_time, delay_bound, transitioner_flags, error_mask, canonical_resultid) VALUES
+ (1,1,@old,900,2,0,0),(2,1,@old,900,2,0,0),(3,1,@old,2000,2,0,0),
  (4,1,@old,900,2,0,0),(5,1,@old,900,2,16,0),(6,1,@old,900,0,0,0),(7,1,@old,900,2,0,44),
  (8,1,@old,900,2,0,0),(9,2,@old,900,2,0,0),(10,7,@old,900,2,0,0);
+INSERT INTO workunit VALUES (11,1,@old,900,2,0,0,7301);
 INSERT INTO assignment VALUES (1,1,13),(2,1,13),(3,1,13),(4,2,13),(5,1,13),(6,1,13),(7,1,13),
- (8,1,13),(8,1,14),(9,1,15),(10,1,13);
+ (8,1,13),(8,1,14),(9,1,15),(10,1,13),(11,1,13);
 INSERT INTO result VALUES (1,2);
 """ + inventory.STALE_ASSIGNED_QUERY + ";",
             text=True, capture_output=True, check=True,

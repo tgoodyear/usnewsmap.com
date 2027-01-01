@@ -18,7 +18,8 @@ ID = re.compile(r"[0-9a-f]{64}")
 STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "failed"}
 # The batch of every trial reading (docs/boinc/apps/trial-models.md), and of nothing else. Trials run
 # in the app usnm_ocr but aren't production's, so the inventory counts none of their workunits and
-# never opens results/7301. `usnm_ocr_contract::trial::BATCH` is the same number.
+# never opens results/7301: not in an app's share, nor as units assigned to a host with no result.
+# `usnm_ocr_contract::trial::BATCH` is the same number.
 TRIAL_BATCH = 7301
 # Dispatch journals (one a page) and pending single-page or bundle workunits the inventory reads.
 # USNM_MAX_JOURNALS in bridge.env overrides it, within 1..MAX_JOURNALS_CEILING; the controller's
@@ -139,11 +140,13 @@ SELECT name, assimilate_state FROM workunit
 # result at all after their deadline, creation plus delay_bound, by app (#1944). The transitioner
 # never replaces such a unit, so each stays open until `native-stranded.py` (native OCR) or
 # `targeted-stranded.py` (every other app) settles it. It runs after QUERY, in the same read.
-STALE_ASSIGNED_QUERY = """SELECT 'stale', COALESCE(app.name, ''), COUNT(DISTINCT workunit.id) FROM assignment
+# Trials aren't in it; that tool's preview lists theirs.
+STALE_ASSIGNED_QUERY = f"""SELECT 'stale', COALESCE(app.name, ''), COUNT(DISTINCT workunit.id) FROM assignment
  JOIN workunit ON workunit.id = assignment.workunitid
  LEFT JOIN app ON app.id = workunit.appid
  WHERE assignment.target_type = 1 AND workunit.transitioner_flags = 2 AND workunit.error_mask = 0
  AND workunit.canonical_resultid = 0 AND workunit.create_time + workunit.delay_bound < UNIX_TIMESTAMP()
+ AND workunit.batch != {TRIAL_BATCH}
  AND NOT EXISTS (SELECT 1 FROM result WHERE result.workunitid = workunit.id)
  GROUP BY app.name
  ORDER BY app.name"""
