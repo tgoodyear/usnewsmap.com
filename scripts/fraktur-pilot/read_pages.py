@@ -36,7 +36,6 @@ import score
 
 # Each sample's roman model first, then its Fraktur reader, then any second Fraktur reader.
 READERS = score.READERS
-TIMEOUT = 1800
 # DenseNet input: 224-pixel patches, a 3 x 3 grid over each window.
 PATCH, PATCHES = 224, 3
 
@@ -60,7 +59,9 @@ def run_ocr(job):
     d.mkdir(parents=True, exist_ok=True)
     meta = d / f"{model}.json"
     if meta.exists():
-        return 0
+        before = json.loads(meta.read_text())
+        if before["status"] != "timeout" or before["seconds"] >= a.timeout:
+            return 0
     with tempfile.NamedTemporaryFile(suffix=".png", dir="/dev/shm") as f:
         decode(Path(a.scans) / page["scan_path"]).save(f.name, compress_level=1)
         t = time.time()
@@ -69,7 +70,7 @@ def run_ocr(job):
                 ["tesseract", f.name, str(d / model), "-l", model, "--psm", "3", "--dpi", "300",
                  "--tessdata-dir", a.tessdata, "txt", "tsv"],
                 env={**os.environ, "OMP_THREAD_LIMIT": "1"}, stdin=subprocess.DEVNULL, capture_output=True,
-                timeout=TIMEOUT).returncode
+                timeout=a.timeout).returncode
         except subprocess.TimeoutExpired:
             status = "timeout"
     meta.write_text(json.dumps({"doc_id": page["doc_id"], "model": model, "status": status,
@@ -165,6 +166,8 @@ def main():
     ap.add_argument("--what", required=True, choices=["verify", "ocr", "image", "sheets"])
     ap.add_argument("--look")
     ap.add_argument("--procs", type=int, default=20)
+    ap.add_argument("--timeout", type=int, default=1800,
+                    help="seconds for one reading; a longer one than before tries the timed-out pages again")
     ap.add_argument("--limit", type=int, help="the first N jobs only")
     a = ap.parse_args()
     with open(a.pages, encoding="utf-8") as f:
