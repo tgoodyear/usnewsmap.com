@@ -542,6 +542,14 @@ impl Stamp {
             None
         }
     }
+
+    /// The stamp of the file an open of `path` finds: on NFS, opening revalidates the attributes
+    /// (close-to-open), where a bare stat may answer from the attribute cache.
+    fn of_path(path: &Path) -> anyhow::Result<Option<Self>> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("opening model file {}", path.display()))?;
+        Ok(Self::of(&file.metadata()?))
+    }
 }
 
 /// The stamps of `root`'s last full checks. One that is missing or unreadable only costs a full
@@ -571,12 +579,25 @@ fn record_checked(root: &Path, physical: &str, stamp: Option<Stamp>) {
     }
 }
 
-/// Hashes `path`; its digest, and its stamp if the file was the same before and after the read.
+/// Hashes `path`; its digest and its stamp. An error if the file changed meanwhile: the digest is
+/// then not that of the file now there.
 fn hash_and_stamp(path: &Path) -> anyhow::Result<(String, Option<Stamp>)> {
-    let before = Stamp::of(&std::fs::metadata(path)?);
-    let digest = sha256_file_streaming(path)?;
-    let after = Stamp::of(&std::fs::metadata(path)?);
-    Ok((digest, after.filter(|a| before.as_ref() == Some(a))))
+    hash_and_stamp_with(path, sha256_file_streaming)
+}
+
+fn hash_and_stamp_with(
+    path: &Path,
+    hash: impl FnOnce(&Path) -> anyhow::Result<String>,
+) -> anyhow::Result<(String, Option<Stamp>)> {
+    let before = Stamp::of_path(path)?;
+    let digest = hash(path)?;
+    let after = Stamp::of_path(path)?;
+    ensure!(
+        before == after,
+        "{} changed while it was being checked",
+        path.display()
+    );
+    Ok((digest, after))
 }
 
 fn sha256_file_streaming(path: &Path) -> anyhow::Result<String> {
@@ -634,7 +655,7 @@ async fn stage_shared_model_streaming(
             "{} is not staged; stage the models first (`qwen submit --models-only`)",
             dst.display()
         );
-        let now = Stamp::of(&std::fs::metadata(&dst)?);
+        let now = Stamp::of_path(&dst)?;
         if now.is_some() && checked_models(root).get(physical) == now.as_ref() {
             return Ok(());
         }
@@ -1823,6 +1844,50 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_changes_while_it_is_hashed_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("model");
+        std::fs::write(&path, b"good").unwrap();
+        let (digest, stamp) = hash_and_stamp(&path).unwrap();
+        assert_eq!(digest, sha256(b"good"));
+        assert!(stamp.is_some());
+        // Another file takes its place after the read; then the file itself is written to.
+        let other = tmp.path().join("other");
+        std::fs::write(&other, b"evil").unwrap();
+        let replace = || std::fs::rename(&other, &path).unwrap();
+        let rewrite = || std::fs::write(&path, b"longer").unwrap();
+        for change in [&replace as &dyn Fn(), &rewrite] {
+            let err = hash_and_stamp_with(&path, |path| {
+                let digest = sha256_file_streaming(path)?;
+                change();
+                Ok(digest)
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("changed while"), "{err:#}");
+        }
+    }
+
+    /// Only an open makes NFS revalidate the attributes. A file that can be stat'ed and not opened
+    /// tells the two apart on any file system.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_check_is_compared_with_the_opened_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, root, lock, staged) = staged_2b(tmp.path()).await;
+        std::fs::set_permissions(&staged[0], std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&staged[0]).is_ok() {
+            return; // root opens it all the same
+        }
+        let physical = staged[0].file_name().unwrap().to_str().unwrap();
+        let stamp = Stamp::of(&std::fs::metadata(&staged[0]).unwrap());
+        record_checked(&root, physical, stamp);
+        let err = prechecked(&project, &root, &lock).await.unwrap_err();
+        assert!(format!("{err:#}").contains("opening model file"), "{err:#}");
     }
 
     #[cfg(unix)]

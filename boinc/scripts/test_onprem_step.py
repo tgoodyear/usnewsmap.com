@@ -1540,7 +1540,7 @@ class OnpremStep(unittest.TestCase):
     QWEN_SUBMIT = ("--env", "prod", "--step", "qwen-submit", "--wait-mins", "2",
                    "--var", "QWEN_CAMPAIGN=x08-probe", "--var", "QWEN_MAX=250")
 
-    def run_qwen_submit(self, *extra, models="exit 0"):
+    def run_qwen_submit(self, *extra, models="exit 0", submit=QWEN_SUBMIT):
         """(the run, its steps in order), each step as (name, is the step lock free, its settings)
         seen from inside the step's container. `models` is what the qwen-models container does."""
         import shlex
@@ -1563,7 +1563,7 @@ class OnpremStep(unittest.TestCase):
         env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "USNM_BOINC_CONF": self.conf.name,
                "USNM_BOINC_STEP_RUN": str(run_dir),
                "USNM_BOINC_LOCK_LOG": str(Path(self.conf.name, "locks.jsonl"))}
-        done = subprocess.run(["bash", str(SCRIPT), *self.QWEN_SUBMIT, *extra],
+        done = subprocess.run(["bash", str(SCRIPT), *submit, *extra],
                               env=env, capture_output=True, text=True, timeout=30)
         seen = [line.split(maxsplit=2) for line in steps.read_text().splitlines()]
         return done, [(step, free, settings.split()) for step, free, settings in seen]
@@ -1581,6 +1581,22 @@ class OnpremStep(unittest.TestCase):
         self.assertEqual([(e["phase"], e["lock"]) for e in self.lock_events()],
                          [("acquired", "usnm-boinc-models.lock"), ("released", "usnm-boinc-models.lock"),
                           ("acquired", "usnm-boinc-step.lock"), ("released", "usnm-boinc-step.lock")])
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_a_target_from_the_hosts_settings_counts_as_the_container_reads_it(self):
+        bridge_env = Path(self.conf.name, "bridge.env")
+        host = bridge_env.read_text()
+        # With no --var at all, and with others. podman takes the last line of a name.
+        for submit in (self.QWEN_SUBMIT[:6], self.QWEN_SUBMIT):
+            for targets, native in ((("native-xiaomi",), True), (("container",), False),
+                                    (("container", "native-8b"), True), (("native-8b", "container"), False)):
+                with self.subTest(submit=submit, targets=targets):
+                    bridge_env.write_text(host + "".join(f"QWEN_TARGET={target}\n" for target in targets))
+                    done, steps = self.run_qwen_submit(submit=submit)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual([(step, free) for step, free, _ in steps],
+                                     [("qwen-models", "free")] * native + [("qwen-submit", "held")])
+                    self.assertEqual("QWEN_MODELS_PRECHECKED=1" in steps[-1][2], native)
 
     @unittest.skipUnless(shutil.which("flock"), "native flock is required")
     def test_an_image_without_the_model_step_leaves_the_check_to_the_submission(self):

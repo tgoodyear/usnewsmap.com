@@ -742,6 +742,11 @@ case "$step" in
     # No database or secrets: writes only files that are published whole under names that carry
     # their digests, and the campaign's record of the check. onprem-step.sh takes status 1 for a
     # step this script refused, as an older image does, so a check that failed ends with 65.
+    # dir_hier_path reads config.xml, which a fresh container lacks: as for gold-mirror-loc, one
+    # with the hierarchy settings alone.
+    python3 "$TEMPLATES/gold-mirror-config.py" --project "$PROJ" \
+      --config "$SECRETS/config.xml" --template "$TEMPLATES/config.xml.template" ||
+      { log "the model check could not set up config.xml"; exit 65; }
     usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" \
       --models-only || { log "the model check failed with status $?"; exit 65; }
     exit 0 ;;

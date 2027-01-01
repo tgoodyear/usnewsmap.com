@@ -26,11 +26,12 @@
 #
 # qwen-models is another: it reads and checksums the several GiB of a native Qwen or Xiaomi
 # target's shared model files and needs no database, so it too takes a lock of its own. A
-# qwen-submit for such a target (--var QWEN_TARGET=native-...) runs it first, within its own
-# --wait-mins, and only then waits for the step lock; the submission then reads no model file that
-# has not changed since. If the check fails, or another one holds its lock for longer than the lock
-# wait, nothing is submitted: the files are not read under the step lock instead. Only with a server
-# image that has no such step does qwen-submit check them itself under the lock, as it did before.
+# qwen-submit for such a target (QWEN_TARGET=native-..., by --var or in bridge.env) runs it first,
+# within its own --wait-mins, and only then waits for the step lock; the submission then reads no
+# model file that has not changed since. If the check fails, or another one holds its lock for
+# longer than the lock wait, nothing is submitted: the files are not read under the step lock
+# instead. Only with a server image that has no such step does qwen-submit check them itself under
+# the lock, as it did before.
 #
 # The hand-off steps are the other exception: they take a lock of their own, because they touch
 # Azure storage, Cosmos and the queues only, and the controller, their one caller, runs one at a
@@ -1068,8 +1069,12 @@ fi
 NO_MODELS_STEP=69
 models_first=false
 if [ "$TARGET:$STEP" = bridge:qwen-submit ]; then
-  for v in ${VARS[@]+"${VARS[@]}"}; do
-    case $v in QWEN_TARGET=native*) models_first=true ;; esac
+  # In the order the container reads them: the host's settings, then --var; the last one counts.
+  for v in ${LINES[@]+"${LINES[@]}"} ${VARS[@]+"${VARS[@]}"}; do
+    case $v in
+      QWEN_TARGET=native*) models_first=true ;;
+      QWEN_TARGET=*) models_first=false ;;
+    esac
   done
 fi
 name="usnm-boinc-step-$(date -u +%Y%m%dT%H%M%SZ)-$STEP"
@@ -1143,7 +1148,7 @@ esac
 if $models_first; then
   models_started=$SECONDS
   models_args=(--env "$ENV_NAME" --target bridge --step qwen-models --wait-mins "$WAIT_MINS" --lock-wait-secs "$lock_wait")
-  for v in "${VARS[@]}"; do models_args+=(--var "$v"); done
+  for v in ${VARS[@]+"${VARS[@]}"}; do models_args+=(--var "$v"); done
   # Its name goes to stderr: this run's caller reads the submission's from stdout.
   models_rc=0
   bash "$0" "${models_args[@]}" < /dev/null >&2 || models_rc=$?
