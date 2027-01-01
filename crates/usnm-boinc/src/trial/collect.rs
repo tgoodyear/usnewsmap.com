@@ -156,6 +156,8 @@ fn write(out: &Path, page: &Page, got: &Got) -> anyhow::Result<Value> {
         "control_is_production_text": matches,
         "engine_base": got.result.engine_base,
         "engine_version": got.result.engine_version,
+        // null when the client did not say which computer it is on.
+        "host_id": got.result.host_id,
         "readings": got.result.readings,
     }))
 }

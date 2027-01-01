@@ -155,6 +155,7 @@ async fn read_unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> 
             job_sha256: job.identity()?,
             engine_version,
             engine_base: bench.base.clone(),
+            host_id: crate::gold::work::host_id(work),
             readings,
             completed_at: chrono::Utc::now().to_rfc3339(),
         };
@@ -578,6 +579,12 @@ mod tests {
         std::fs::write(slot.work().join(RESULT_FILE), "{}").unwrap();
         std::fs::create_dir(slot.work().join(TESSDATA)).unwrap();
         std::fs::write(slot.work().join(TESSDATA).join("old.traineddata"), "").unwrap();
+        // The client writes this file into every slot.
+        std::fs::write(
+            slot.work().join("init_data.xml"),
+            "<app_init_data>\n<hostid>4217</hostid>\n</app_init_data>\n",
+        )
+        .unwrap();
         slot.run().await.unwrap();
 
         // The control inherits the image's tessdata, which here is the test's environment.
@@ -617,6 +624,7 @@ mod tests {
         let result = slot.result();
         assert_eq!(result.engine_version, "5.5.0");
         assert_eq!(result.engine_base, slot.job.engine.bases[1]);
+        assert_eq!(result.host_id, Some(4217));
         let texts = std::fs::read(slot.work().join(TEXTS_FILE)).unwrap();
         for (r, name) in result.readings.iter().zip(["eng", "first", "second"]) {
             let Outcome::Ok { text, .. } = &r.outcome else {

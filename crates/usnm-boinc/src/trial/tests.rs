@@ -217,6 +217,7 @@ impl Site {
             job_sha256: job.identity().unwrap(),
             engine_version: "5.5.0".into(),
             engine_base: job.engine.bases[1].clone(),
+            host_id: Some(4217),
             readings,
             completed_at: "2026-12-31T00:00:00Z".into(),
         };
@@ -922,6 +923,7 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
     );
     assert_eq!(rows[0]["control"], "eng");
     assert_eq!(rows[0]["engine_base"], one.engine.bases[1]);
+    assert_eq!(rows[0]["host_id"], 4217);
     assert_eq!(rows[0]["control_is_production_text"], true);
     // The page list said nothing of the second page's production text.
     assert!(rows[1]["control_is_production_text"].is_null());

@@ -261,7 +261,9 @@ campaign.
 `control_is_production_text` is `false` when the control differs from production's text, and `null`
 when the page list gave no text. Such a page is reported and kept. `engine_base` is the Tesseract
 image that read the page. The amd64 and the arm64 build can read a page differently, so a control
-that differs isn't a fault by itself.
+that differs isn't a fault by itself. `host_id` is the number of the computer that read the page, as
+its BOINC client gave it, and `null` when it gave none. Use it to check that a page sent twice was
+read on two computers. Publish no result by computer.
 
 What the numbers of a reading mean:
 

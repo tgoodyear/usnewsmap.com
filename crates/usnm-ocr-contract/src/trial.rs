@@ -299,6 +299,10 @@ pub struct Result {
     pub engine_version: String,
     /// The one of the job's [`Engine::bases`] that the worker was built on.
     pub engine_base: String,
+    /// The computer's id, as its BOINC client wrote it. It tells readings of one page on two
+    /// computers apart. It proves nothing. `None` when it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<u64>,
     /// The control, then the job's models in the job's order.
     pub readings: Vec<Reading>,
     pub completed_at: String,
@@ -571,6 +575,7 @@ mod tests {
             job_sha256: job.identity().unwrap(),
             engine_version: "5.5.0".into(),
             engine_base: job.engine.bases[1].clone(),
+            host_id: Some(4217),
             readings,
             completed_at: "2026-12-31T00:00:00Z".into(),
         };
@@ -584,6 +589,13 @@ mod tests {
         r.check(&j, &texts, &layouts).unwrap();
         let back: Result = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
         assert_eq!(back, r);
+        let unknown = Result {
+            host_id: None,
+            ..r.clone()
+        };
+        let bytes = serde_json::to_vec(&unknown).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("host_id"));
+        assert_eq!(serde_json::from_slice::<Result>(&bytes).unwrap(), unknown);
         let mut other = j.clone();
         other.models[1].sha256 = "0".repeat(64);
         assert!(r.check(&other, &texts, &layouts).is_err());
