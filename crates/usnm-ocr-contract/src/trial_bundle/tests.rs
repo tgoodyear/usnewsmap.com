@@ -288,10 +288,22 @@ fn a_variants_sum_is_that_of_its_canonical_json() {
 
 #[test]
 fn a_variant_names_tesseracts_own_parameters() {
-    assert!(Settings::production().parameters().is_empty());
+    // Production's are named too, or a model file's own would apply.
+    assert_eq!(
+        Settings::production().parameters(),
+        [
+            "tessedit_pageseg_mode=3",
+            "thresholding_method=0",
+            "invert_threshold=0.700",
+            "tessedit_create_tsv=0",
+            "tessedit_create_hocr=0",
+            "hocr_char_boxes=0",
+        ]
+    );
     assert_eq!(
         sauvola().parameters(),
         [
+            &format!("tessedit_pageseg_mode={}", sauvola().psm),
             "thresholding_method=2",
             "thresholding_window_size=0.330",
             "thresholding_kfactor=0.340",
@@ -312,10 +324,15 @@ fn a_variant_names_tesseracts_own_parameters() {
     assert_eq!(
         s.parameters(),
         [
+            "tessedit_pageseg_mode=3",
             "thresholding_method=1",
             "thresholding_tile_size=1.250",
             "thresholding_smooth_kernel_size=0.005",
             "thresholding_score_fraction=0.100",
+            "invert_threshold=0.700",
+            "tessedit_create_tsv=0",
+            "tessedit_create_hocr=0",
+            "hocr_char_boxes=0",
         ]
     );
 }

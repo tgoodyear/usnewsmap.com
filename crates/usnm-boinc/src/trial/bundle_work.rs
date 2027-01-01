@@ -386,9 +386,11 @@ impl Unit<'_> {
     }
 
     /// Ends a page without the readings it still lacks. Those that are finished are returned,
-    /// unless the control is not one of them.
+    /// unless the control is not one of them, or failed before anybody could say whose fault it
+    /// was.
     fn leave_out(&mut self, page: usize, reason: Reason) -> anyhow::Result<()> {
-        if self.checkpoint.pages[page].readings[0].is_none() {
+        let control = self.checkpoint.pages[page].readings[0].as_ref();
+        if !control.is_some_and(|r| matches!(r.outcome, Outcome::Ok { .. })) {
             return self.end(page, PageState::NotRead { reason });
         }
         for r in 0..self.job.readings.len() {
@@ -462,18 +464,23 @@ impl Unit<'_> {
             }
         }
         for r in 0..self.job.readings.len() {
-            if self.checkpoint.pages[p].readings[r].is_some() {
-                continue;
-            }
             let earlier = self.control_error.take();
-            let Some(reading) = self.reading(p, r).await? else {
-                return Ok(false);
-            };
+            if self.checkpoint.pages[p].readings[r].is_none() {
+                let Some(reading) = self.reading(p, r).await? else {
+                    return Ok(false);
+                };
+                // Saved before anything else is done with it: a control that failed isn't run
+                // again when its scan can only be checked later.
+                self.checkpoint.pages[p].readings[r] = Some(reading);
+                self.checkpoint.now = None;
+                self.save()?;
+            }
             // Without the control there is nothing to compare the others with.
-            let ended = match reading.outcome {
-                Outcome::NotRead { reason } if r == 0 => Some(PageState::NotRead { reason }),
-                Outcome::Failed { class, .. } if r == 0 => {
-                    let Some(state) = self.control_failed(p, class).await? else {
+            let control = self.checkpoint.pages[p].readings[0].as_ref();
+            let ended = match control.map(|c| &c.outcome) {
+                Some(Outcome::NotRead { reason }) => Some(PageState::NotRead { reason: *reason }),
+                Some(Outcome::Failed { class, .. }) => {
+                    let Some(state) = self.control_failed(p, *class).await? else {
                         return Ok(false);
                     };
                     Some(state)
@@ -484,21 +491,18 @@ impl Unit<'_> {
             if ended != Some(PageState::ControlFailed) {
                 self.control_error = earlier;
             }
-            self.checkpoint.pages[p].readings[r] = Some(reading);
             if let Some(state) = ended {
                 self.end(p, state)?;
                 return Ok(true);
             }
-            self.checkpoint.now = None;
-            self.save()?;
             self.show_progress(p, r + 1)?;
         }
         self.end(p, PageState::Read)?;
         Ok(true)
     }
 
-    /// How a page ends whose control failed: by the scan's fault if nothing can decode it, else by
-    /// the control's. None when the unit must be run again later.
+    /// How a page ends whose control failed: by the scan's fault if it is damaged, else by the
+    /// control's. None when the unit must be run again later.
     async fn control_failed(
         &self,
         p: usize,
@@ -529,6 +533,10 @@ impl Unit<'_> {
         };
         Ok(Some(match decoded {
             Ok(None) => PageState::ControlFailed,
+            Ok(Some(e)) if decoders_limit(&e) => {
+                eprintln!("usnm trial: page {p}: the scan can't be checked: {e:#}");
+                PageState::ControlFailed
+            }
             Ok(Some(e)) => PageState::BadScan {
                 detail: one_line(&format!("the scan can't be decoded: {e:#}")),
             },
@@ -739,6 +747,28 @@ impl Unit<'_> {
         atomic_in_slot(&self.work.join(LAYOUTS_FILE), &layouts)?;
         atomic_in_slot(&self.work.join(RESULT_FILE), &json)
     }
+}
+
+/// Whether the decoder gave up on a scan for a limit of its own, or for a feature that it lacks.
+/// Tesseract has other decoders, so this says nothing of the scan.
+fn decoders_limit(error: &anyhow::Error) -> bool {
+    use hayro_jpeg2000::error::{DecodeError, FormatError, MarkerError, ValidationError};
+    use image::ImageError;
+    let jpeg = error.downcast_ref::<ImageError>();
+    let jp2 = error.downcast_ref::<DecodeError>();
+    matches!(
+        jpeg,
+        Some(ImageError::Limits(_) | ImageError::Unsupported(_))
+    ) || matches!(
+        jp2,
+        Some(
+            DecodeError::Format(FormatError::Unsupported)
+                | DecodeError::Marker(MarkerError::Unsupported)
+                | DecodeError::Validation(
+                    ValidationError::ImageTooLarge | ValidationError::TooManyChannels
+                )
+        )
+    )
 }
 
 /// The error of a reading that failed in an earlier run, with the engine's failure as it was then.

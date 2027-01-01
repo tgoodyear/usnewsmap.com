@@ -174,14 +174,15 @@ impl Settings {
         Ok(())
     }
 
-    /// The Tesseract parameters that differ from production's, as `name=value`. The mode and the
-    /// dpi have options of their own.
+    /// Every setting but the dpi as a Tesseract parameter, `name=value`. All are named, also when
+    /// they are as in production: a model file can hold values of its own, which apply where
+    /// nothing is said. They would even replace the mode of `--psm`, which Tesseract takes only
+    /// while its mode is still the default.
     pub fn parameters(&self) -> Vec<String> {
         let milli = |name: &str, v: u32| format!("{name}={}.{:03}", v / 1000, v % 1000);
-        let production = Self::production();
-        let mut p = vec![];
+        let mut p = vec![format!("tessedit_pageseg_mode={}", self.psm)];
         match self.binarisation {
-            Binarisation::Otsu => {}
+            Binarisation::Otsu => p.push("thresholding_method=0".to_owned()),
             Binarisation::LeptonicaOtsu {
                 tile_size_milli,
                 smooth_kernel_size_milli,
@@ -201,17 +202,13 @@ impl Settings {
                 milli("thresholding_kfactor", kfactor_milli),
             ]),
         }
-        if self.invert_threshold_milli != production.invert_threshold_milli {
-            p.push(milli("invert_threshold", self.invert_threshold_milli));
-        }
-        for (on, name) in [
-            (self.tsv, "tessedit_create_tsv=1"),
-            (self.hocr, "tessedit_create_hocr=1"),
-            (self.hocr_char_boxes, "hocr_char_boxes=1"),
+        p.push(milli("invert_threshold", self.invert_threshold_milli));
+        for (name, on) in [
+            ("tessedit_create_tsv", self.tsv),
+            ("tessedit_create_hocr", self.hocr),
+            ("hocr_char_boxes", self.hocr_char_boxes),
         ] {
-            if on {
-                p.push(name.to_owned());
-            }
+            p.push(format!("{name}={}", u8::from(on)));
         }
         p
     }

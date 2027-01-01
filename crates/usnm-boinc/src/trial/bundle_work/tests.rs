@@ -14,7 +14,7 @@ const HOUR: f64 = 3600.0;
 
 /// A slot and a `tesseract` that logs what it is asked, then does the first of `arms` (of a
 /// shell's `case`) that fits "<page> <model> <all arguments>". Its text is the model's name, the
-/// number of arguments and the page's. While the log is as long as the file `hang` says, it
+/// page's number and the mode. While the log is as long as the file `hang` says, it
 /// reads forever.
 struct Slot {
     dir: tempfile::TempDir,
@@ -104,7 +104,7 @@ impl Slot {
                  echo \"$page $4 $*\" >> \"$bin/log\"\n\
                  [ \"$(wc -l < \"$bin/log\")\" -eq \"$(cat \"$bin/hang\" 2>/dev/null || echo 0)\" ] && exec sleep 60\n\
                  case \"$page $4 $*\" in {arms} esac\n\
-                 [ -e \"$2.txt\" ] || echo \"$4 read $page with $# arguments\" > \"$2.txt\"\n\
+                 [ -e \"$2.txt\" ] || echo \"$4 read $page in mode $6\" > \"$2.txt\"\n\
                  [ -e \"$2.xml\" ] || cat \"$bin/alto\" > \"$2.xml\"\n\
                  case \"$*\" in *create_tsv=1*) echo \"tsv $page\" > \"$2.tsv\" ;; esac\n\
                  case \"$*\" in *create_hocr=1*) echo \"hocr $page\" > \"$2.hocr\" ;; esac\n",
@@ -321,10 +321,13 @@ async fn every_page_gets_every_reading_with_its_own_settings() {
     let slot = Slot::new("");
     slot.due_in(96.0 * HOUR);
     slot.run().await.unwrap();
-    let usual = "--psm 3 --dpi 300 txt alto";
-    let sauvola = "--psm 4 --dpi 400 -c thresholding_method=2 -c thresholding_window_size=0.330 \
-                   -c thresholding_kfactor=0.340 -c tessedit_create_tsv=1 \
-                   -c tessedit_create_hocr=1 txt alto";
+    let usual = "--psm 3 --dpi 300 -c tessedit_pageseg_mode=3 -c thresholding_method=0 \
+                 -c invert_threshold=0.700 -c tessedit_create_tsv=0 \
+                 -c tessedit_create_hocr=0 -c hocr_char_boxes=0 txt alto";
+    let sauvola = "--psm 4 --dpi 400 -c tessedit_pageseg_mode=4 -c thresholding_method=2 \
+                   -c thresholding_window_size=0.330 -c thresholding_kfactor=0.340 \
+                   -c invert_threshold=0.700 -c tessedit_create_tsv=1 \
+                   -c tessedit_create_hocr=1 -c hocr_char_boxes=0 txt alto";
     let expected: Vec<String> = (0..3)
         .flat_map(|page| {
             [
@@ -357,8 +360,8 @@ async fn every_page_gets_every_reading_with_its_own_settings() {
             else {
                 panic!("{r:?}");
             };
-            let count = if of.variant == PRODUCTION { 10 } else { 20 };
-            let wrote = format!("{} read {n} with {count} arguments\n", of.model);
+            let mode = if of.variant == PRODUCTION { 3 } else { 4 };
+            let wrote = format!("{} read {n} in mode {mode}\n", of.model);
             assert_eq!(text.of(&texts).unwrap(), wrote.as_bytes());
             assert_eq!(layout.unpack(&layouts).unwrap(), ALTO.as_bytes());
             for (extra, name) in [(tsv, "tsv"), (hocr, "hocr")] {
@@ -722,6 +725,48 @@ async fn a_failed_control_without_memory_to_check_its_scan_is_not_read() {
     assert_eq!(slot.log().len(), 5);
 }
 
+/// The failed control is kept while its scan waits for memory, and is not run again.
+#[tokio::test]
+async fn a_failed_control_is_not_read_again_to_check_its_scan() {
+    let good = scan(1);
+    // The same start, with no image after it.
+    let bad = [&good[..12], b"\xff\xd9"].concat();
+    for (sent, ended) in [(good, "control_failed: failed"), (bad, "bad_scan: ")] {
+        let mut slot =
+            Slot::new("\"1 eng \"*) echo 'MemAvailable:   1000 kB' > \"$bin/meminfo\"; exit 3 ;;");
+        slot.send(1, &sent);
+        let memory = vm_with(slot.work(), slot.bin.path(), 8000);
+        slot.run_in(memory).await.unwrap();
+        assert!(!slot.has_result());
+        let kept = slot.checkpoint();
+        assert!(kept.now.is_none() && kept.pages[1].end.is_none());
+        let control = kept.pages[1].readings[0].as_ref().unwrap();
+        assert!(matches!(control.outcome, Outcome::Failed { .. }));
+        assert_eq!(slot.log().len(), 5);
+
+        std::fs::remove_file(slot.work().join(TEMPORARY_EXIT_FILE)).unwrap();
+        let memory = vm_with(slot.work(), slot.bin.path(), 8000);
+        slot.run_in(memory).await.unwrap();
+        assert_eq!(summary(&slot.result()), [ALL_READ, ended, ALL_READ]);
+        assert_eq!(slot.log().len(), 9);
+    }
+}
+
+/// Our decoder refuses so large an image, which says nothing of the scan.
+#[tokio::test]
+async fn a_scan_over_our_decoders_limit_is_not_called_damaged() {
+    let mut slot = Slot::new("\"1 eng \"*) exit 3 ;;");
+    let mut large = scan(1);
+    let frame = large.windows(2).position(|w| w == b"\xff\xc0").unwrap();
+    // The height and the width follow the marker, the length and the depth.
+    large[frame + 5..frame + 9].copy_from_slice(&[0xff; 4]);
+    assert!(decoders_limit(&decode_gray(&large).unwrap_err()));
+    slot.send(1, &large);
+    slot.run().await.unwrap();
+    let expected = [ALL_READ, "control_failed: failed", ALL_READ];
+    assert_eq!(summary(&slot.result()), expected);
+}
+
 /// A decoder pads the rest of a cut-short JPEG, so its readings would look whole.
 #[tokio::test]
 async fn a_scan_cut_short_before_it_was_sent_is_left_out() {
@@ -808,7 +853,8 @@ async fn a_killed_reading_is_the_models_only_at_the_containers_own_limit() {
 
 #[tokio::test]
 async fn a_long_unit_keeps_what_it_read_when_memory_runs_short() {
-    let slot = Slot::new("\"1 eng \"*tsv*) echo 'MemAvailable:   1000 kB' > \"$bin/meminfo\" ;;");
+    let slot =
+        Slot::new("\"1 eng \"*create_tsv=1*) echo 'MemAvailable:   1000 kB' > \"$bin/meminfo\" ;;");
     let memory = vm_with(slot.work(), slot.bin.path(), 8000);
     // The third page waits, and is left out in the end.
     for _ in 0..MAX_PAGE_WAITS {

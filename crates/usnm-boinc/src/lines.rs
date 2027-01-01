@@ -222,16 +222,12 @@ pub fn decode_gray(bytes: &[u8]) -> anyhow::Result<GrayImage> {
         return Ok(image::load_from_memory(bytes)?.to_luma8());
     }
     let image = hayro_jpeg2000::Image::new(bytes, &hayro_jpeg2000::DecodeSettings::default())
-        .map_err(|e| anyhow::anyhow!("decoding the JP2: {e}"))?;
+        .context("decoding the JP2")?;
     let (w, h) = (image.width(), image.height());
     let channels = usize::from(image.color_space().num_channels()) + usize::from(image.has_alpha());
     let mut ctx = hayro_jpeg2000::DecoderContext::default();
-    let decoded = image
-        .decode(&mut ctx)
-        .map_err(|e| anyhow::anyhow!("decoding the JP2: {e}"))?;
-    let data = decoded
-        .data_u8()
-        .map_err(|e| anyhow::anyhow!("decoding the JP2: {e}"))?;
+    let decoded = image.decode(&mut ctx).context("decoding the JP2")?;
+    let data = decoded.data_u8().context("decoding the JP2")?;
     let pixels = w as usize * h as usize;
     ensure!(
         channels >= 1 && data.len() == pixels * channels,
