@@ -189,6 +189,11 @@ them do less production work meanwhile.
 `TRIAL_PRIORITY` can't be above 0, the priority of the bulk work, and is 0 when it isn't given. Use -1
 or lower for a large trial, so that the bulk work goes first.
 
+Both trial steps take the same lock as production's submit, so only one of them runs at a time. When
+another step has it, a trial step ends at once and changes nothing, unless the host sets a wait. Add
+`--lock-wait-secs N`, at most 1200, to wait that long for it. The wait counts toward `--wait-mins`
+and must be shorter. Production's own steps are held up in the same way while a trial step runs.
+
 #### Limits
 
 Before it copies anything, the step adds up what it is about to send. It sends nothing at all when
@@ -202,6 +207,7 @@ one of these would be passed:
 
 A GB is 1,000,000,000 bytes. A variable can only make its limit stricter: a looser value is refused.
 The step also checks the free space again before each page, because other work uses the same disk.
+A campaign whose scans come to more than 20 GB needs a [clean-up](#clean-up) between its chunks.
 
 The counts come from files, not from BOINC's database:
 
@@ -221,10 +227,12 @@ colons, as the step's container sees them.
 
 A page isn't sent when its scan is gone or is no longer the staged file, or when the download tree
 has a file under the scan's name with other bytes. Nor is it sent when its scan goes missing or
-changes while the step is copying. The step sends the other pages, prints each such page with the
-reason, and then fails. Running it again tries those pages again. The step never replaces a file in
-the download tree: find out where the one it names came from, and remove it when no unfinished unit
-uses it. A wrong file under a model's name stops the step, since every page needs the model.
+changes while the step is copying, unless another of the directories has the staged file by then.
+The step sends the other pages, prints each such page with the reason, and then fails. Running it
+again tries those pages again. When an error stops the step, it prints what it sent and left out
+until then. The step never replaces a file in the download tree: find out where the one it names
+came from, and remove it when no unfinished unit uses it. A wrong file under a model's name stops
+the step, since every page needs the model.
 
 Running the step again sends only pages that haven't been sent. `submitting` is written in the
 page's directory before the unit is made, and becomes `submitted` after. A page left at
@@ -252,6 +260,11 @@ boinc/scripts/onprem-step.sh --env prod --target bridge --step trial-collect \
 It reads `results/7301` and writes `out/<doc id>/<model>.txt` and `.xml` (ALTO) for each reading,
 with `eng` for the control, and `out/index.jsonl` with one line per page. It can be run again as
 more results arrive.
+
+The index is written at the end. A collection that runs out of time leaves the old one as it was,
+but keeps the readings it has written, and the next one doesn't write them again. For a campaign of
+thousands of pages give more `--wait-mins`, and remember that it has the [lock](#2-submit) all that
+time.
 
 | Status          | Meaning                                                                     |
 | --------------- | --------------------------------------------------------------------------- |
@@ -352,6 +365,22 @@ to send: without them [the step](#limits) takes its finished units for unfinishe
 **any** campaign uses them. BOINC writes an `.md5` file beside each of the three kinds: remove it
 with its file. A copy that was killed leaves a file with one of these names and `.tmp` and a few
 characters after it. It can go when no submit is running. Ask for approval first.
+
+These commands list the scans and models that no unfinished unit uses. They delete nothing, and write
+three lists. Run them in the project directory on the server, with GNU `grep`, while no submit is
+running:
+
+```sh
+ls results/7301 | grep -oE '^usnm_trial_[0-9a-f]{64}' | sort -u > ended.txt
+find download -name 'usnm_trial_*_json' | grep -vFf ended.txt | xargs -r cat |
+  grep -oE '[0-9a-f]{64}' | sort -u > in-use.txt
+find download | grep -E '/usnm_trial_(scan|model)_[0-9a-f]{64}$' | grep -vFf in-use.txt > free.txt
+```
+
+`free.txt` is the list, without the `.md5` files. A file is left off it when its checksum is in the
+job file of any unit without a file in `results/7301`. So the list is right only while the job files
+of all unfinished units are in the download tree. Don't use it when a command printed an error. A
+page that is sent later gets its scan and its models copied again.
 
 ## Stop a trial
 

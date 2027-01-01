@@ -329,7 +329,8 @@ async fn plan(
     Ok(planned)
 }
 
-pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary> {
+/// `summary` is the caller's, so that it says what was done also when this stops on an error.
+pub async fn run(opts: &Options, free: FreeBytes<'_>, summary: &mut Summary) -> anyhow::Result<()> {
     ensure!(
         opts.app_version_num > 0,
         "--app-version-num must be positive"
@@ -351,7 +352,6 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
     }
     let mut campaign = Campaign::load(&opts.root)?;
     check_image(&project, opts.app_version_num, &campaign.engine.image)?;
-    let mut summary = Summary::default();
     let mut sent = HashSet::new();
     let mut due: Vec<&Page> = vec![];
     for page in &campaign.pages {
@@ -370,7 +370,7 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
     // Everything is read and counted before the first file is written.
     let planned = plan(opts, &project, &campaign, &due, &mut summary.skipped).await?;
     if planned.is_empty() {
-        return Ok(summary);
+        return Ok(());
     }
     let mut models = vec![];
     for m in &campaign.models {
@@ -418,17 +418,20 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
             .filter_map(|path| new.get(*path))
             .sum();
         opts.limits.allow_copy(&download, copy, free)?;
-        if let Err(e) = gold::publish_original(scan_path, source, scan) {
-            // A scan that went bad since the plan is its own page's trouble. With a good one it is
-            // the download tree's, and every page's.
-            let Err(bad) = staged_scan(opts, page) else {
-                return Err(e);
-            };
-            summary.skipped.push(Refused {
-                doc_id: page.doc_id.clone(),
-                reason: format!("{bad:#}"),
-            });
-            continue;
+        if gold::publish_original(scan_path, source, scan).is_err() {
+            match staged_scan(opts, page) {
+                // It may have moved to another directory since the plan. A good scan that can't be
+                // copied now either is the download tree's trouble, and every page's.
+                Ok((scan, source)) => gold::publish_original(scan_path, &source, &scan)?,
+                // A scan that went bad is its own page's.
+                Err(bad) => {
+                    summary.skipped.push(Refused {
+                        doc_id: page.doc_id.clone(),
+                        reason: format!("{bad:#}"),
+                    });
+                    continue;
+                }
+            }
         }
         new.remove(scan_path);
         atomic_download(job_path, bytes)?;
@@ -467,5 +470,5 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
         std::fs::rename(unit.join("submitting"), unit.join("submitted"))?;
         summary.submitted += 1;
     }
-    Ok(summary)
+    Ok(())
 }

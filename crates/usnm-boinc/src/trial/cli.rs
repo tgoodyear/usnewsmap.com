@@ -150,8 +150,11 @@ pub(super) async fn run_with(command: TrialCommands, free: FreeBytes<'_>) -> any
                 priority,
                 limits: Limits::new(max_trial_gb, min_free_gb, max_unfinished)?,
             };
-            let s = x::submit::run(&opts, free).await?;
+            let mut s = x::submit::Summary::default();
+            let run = x::submit::run(&opts, free, &mut s).await;
+            // Before the error: the pages it skipped are named nowhere else.
             eprintln!("{s:?}");
+            run?;
             anyhow::ensure!(
                 s.skipped.is_empty(),
                 "{} page(s) not sent, for the reasons above",

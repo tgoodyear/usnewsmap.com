@@ -1,6 +1,6 @@
 //! A campaign from stage to collect against stand-ins for BOINC's own tools, and the wall between
 //! a trial and production.
-use super::limits::{Limits, GB, MAX_TRIAL_BYTES, MAX_UNFINISHED, MIN_FREE_BYTES};
+use super::limits::{FreeBytes, Limits, GB, MAX_TRIAL_BYTES, MAX_UNFINISHED, MIN_FREE_BYTES};
 use super::{campaign::Campaign, collect, stage, submit, JOB_FILE};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -253,7 +253,13 @@ impl Site {
 
 /// Submits to a disk with room for anything.
 async fn send(opts: &submit::Options) -> anyhow::Result<submit::Summary> {
-    submit::run(opts, &|_| Ok(u64::MAX)).await
+    send_to(opts, &|_| Ok(u64::MAX)).await
+}
+
+async fn send_to(opts: &submit::Options, free: FreeBytes<'_>) -> anyhow::Result<submit::Summary> {
+    let mut summary = submit::Summary::default();
+    submit::run(opts, free, &mut summary).await?;
+    Ok(summary)
 }
 
 fn has(args: &str, pair: &str) -> bool {
@@ -670,7 +676,7 @@ async fn a_copy_in_the_wrong_directory_does_not_stand_in_for_a_planned_file() {
     // One byte short for the whole of it, in either limit.
     let opts = site.submit("one");
     let free = MIN_FREE_BYTES + new - 1;
-    let error = submit::run(&opts, &|_| Ok(free)).await.unwrap_err();
+    let error = send_to(&opts, &|_| Ok(free)).await.unwrap_err();
     assert!(error.to_string().contains("would leave less"), "{error}");
     rest.set_len(MAX_TRIAL_BYTES - scan - new + 1).unwrap();
     let error = send(&opts).await.unwrap_err().to_string();
@@ -698,7 +704,7 @@ async fn a_submit_that_would_leave_too_little_free_space_copies_nothing() {
     let before = site.files("one");
     let opts = site.submit("one");
     for free in [0, MIN_FREE_BYTES, MIN_FREE_BYTES + new - 1] {
-        let error = submit::run(&opts, &|_| Ok(free)).await.unwrap_err();
+        let error = send_to(&opts, &|_| Ok(free)).await.unwrap_err();
         let error = error.to_string();
         assert!(
             error.contains("would leave less than 150000000000"),
@@ -709,12 +715,12 @@ async fn a_submit_that_would_leave_too_little_free_space_copies_nothing() {
     let mut strict = site.submit("one");
     strict.limits = Limits::new(20, 151, 1200).unwrap();
     let free = MIN_FREE_BYTES + new;
-    assert!(submit::run(&strict, &|_| Ok(free)).await.is_err());
+    assert!(send_to(&strict, &|_| Ok(free)).await.is_err());
     // The free space that can't be read isn't taken for enough.
     let unknown = |_: &Path| Err(std::io::Error::other("no answer"));
-    assert!(submit::run(&opts, &unknown).await.is_err());
+    assert!(send_to(&opts, &unknown).await.is_err());
     assert_eq!(site.files("one"), before);
-    let s = submit::run(&opts, &|_| Ok(free)).await.unwrap();
+    let s = send_to(&opts, &|_| Ok(free)).await.unwrap();
     assert_eq!(s.submitted, 1);
 }
 
@@ -723,17 +729,24 @@ async fn a_submit_that_would_leave_too_little_free_space_copies_nothing() {
 async fn a_disk_that_fills_up_meanwhile_stops_the_pages_that_are_left() {
     let site = Site::new(3);
     stage::run(&site.stage("one")).unwrap();
+    std::fs::remove_file(site.path("scans/a/1.jpg")).unwrap();
     // The check of the whole, then one for each page.
     let asked = AtomicUsize::new(0);
     let free = |_: &Path| {
         let full = asked.fetch_add(1, Ordering::Relaxed) >= 2;
         Ok(if full { MIN_FREE_BYTES } else { u64::MAX })
     };
-    let error = submit::run(&site.submit("one"), &free).await.unwrap_err();
+    let mut s = submit::Summary::default();
+    let error = submit::run(&site.submit("one"), &free, &mut s)
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("would leave less"), "{error}");
     assert_eq!(site.created().len(), 1);
+    // What it did and why the first page was left out is known all the same.
+    assert_eq!((s.submitted, s.skipped.len()), (1, 1));
+    assert_eq!(s.skipped[0].doc_id, doc(1));
     let s = send(&site.submit("one")).await.unwrap();
-    assert_eq!((s.submitted, s.already, s.uncertain), (2, 1, 0));
+    assert_eq!((s.submitted, s.already, s.uncertain), (1, 1, 0));
 }
 
 /// The disk's free space falls as the step copies. A scan or a model that two pages share is copied
@@ -753,10 +766,10 @@ async fn pages_that_share_a_scan_fit_the_room_that_was_approved_for_them() {
     };
     let opts = site.submit("one");
     let short = |_: &Path| Ok(MIN_FREE_BYTES + needed - 1 - copied());
-    assert!(submit::run(&opts, &short).await.is_err());
+    assert!(send_to(&opts, &short).await.is_err());
     assert!(site.downloads().is_empty());
     let exact = |_: &Path| Ok(MIN_FREE_BYTES + needed - copied());
-    assert_eq!(submit::run(&opts, &exact).await.unwrap().submitted, 2);
+    assert_eq!(send_to(&opts, &exact).await.unwrap().submitted, 2);
     assert_eq!(copied(), needed);
 }
 
@@ -889,7 +902,7 @@ async fn a_scan_that_goes_bad_during_the_submit_keeps_only_its_own_page_from_bei
         }
         Ok(u64::MAX)
     };
-    let s = submit::run(&site.submit("one"), &free).await.unwrap();
+    let s = send_to(&site.submit("one"), &free).await.unwrap();
     assert_eq!((s.submitted, s.uncertain), (2, 0));
     let skipped: Vec<_> = s.skipped.iter().map(|r| r.doc_id.clone()).collect();
     assert_eq!(skipped, [doc(1), doc(3)]);
@@ -917,6 +930,29 @@ async fn a_scan_that_goes_bad_during_the_submit_keeps_only_its_own_page_from_bei
     }
     let s = send(&site.submit("one")).await.unwrap();
     assert_eq!((s.submitted, s.already, s.skipped.len()), (2, 2, 0));
+}
+
+/// A scan that is moved to another store meanwhile is as good there.
+#[tokio::test]
+async fn a_scan_that_moves_during_the_submit_is_sent_from_its_new_place() {
+    let site = Site::new(2);
+    stage::run(&site.stage("one")).unwrap();
+    std::fs::create_dir_all(site.path("more/a")).unwrap();
+    let mut opts = site.submit("one");
+    opts.scans.push(site.path("more"));
+    let asked = AtomicUsize::new(0);
+    let free = |_: &Path| {
+        if asked.fetch_add(1, Ordering::Relaxed) == 1 {
+            std::fs::rename(site.path("scans/a/1.jpg"), site.path("more/a/1.jpg")).unwrap();
+        }
+        Ok(u64::MAX)
+    };
+    let s = send_to(&opts, &free).await.unwrap();
+    assert_eq!((s.submitted, s.skipped.len()), (2, 0), "{s:?}");
+    assert!(!site.path("scans/a/1.jpg").exists());
+    let scan = format!("usnm_trial_scan_{}", sha256(&jpeg("scan 1")));
+    let sent = std::fs::read(site.path("project/download").join(scan)).unwrap();
+    assert_eq!(sent, jpeg("scan 1"));
 }
 
 /// A download tree that takes no scan is no page's own trouble.
@@ -1122,6 +1158,34 @@ async fn a_failed_reading_leaves_no_files_of_an_earlier_collect() {
     names.sort();
     assert!(names.is_empty(), "{names:?}");
     assert!(dir.join("first.txt").exists());
+}
+
+/// Writing thousands of files again would take longer than a step may run.
+#[tokio::test]
+async fn a_second_collect_writes_only_what_is_not_there() {
+    use std::os::unix::fs::MetadataExt as _;
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    send(&site.submit("one")).await.unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    site.return_page(&c, 1, "eng");
+    let file = |name: &str| site.path("out").join(doc(1)).join(name);
+    // A file that is written again is another file under the same name.
+    let inode = |name: &str| std::fs::metadata(file(name)).unwrap().ino();
+    let first = site.collect("one");
+    let names = ["eng.txt", "eng.xml", "first.txt", "first.xml"];
+    let before = names.map(inode);
+    assert_eq!(site.collect("one"), first);
+    assert_eq!(names.map(inode), before);
+
+    // One of the same length with other bytes, one cut short and one that is gone.
+    std::fs::write(file("eng.txt"), "gne").unwrap();
+    std::fs::write(file("first.txt"), "f").unwrap();
+    std::fs::remove_file(file("first.xml")).unwrap();
+    assert_eq!(site.collect("one"), first);
+    assert_eq!(std::fs::read(file("eng.txt")).unwrap(), b"eng");
+    assert_eq!(std::fs::read(file("first.txt")).unwrap(), b"first");
+    assert_eq!(std::fs::read(file("first.xml")).unwrap(), ALTO.as_bytes());
 }
 
 /// The assimilator that stops between moving the files and marking the unit finds none the second

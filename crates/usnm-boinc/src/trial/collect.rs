@@ -164,14 +164,23 @@ fn load(job: &Job, file: impl Fn(&str) -> PathBuf) -> anyhow::Result<Got> {
     Ok(got)
 }
 
+/// Writes a reading's file, unless an earlier run has. Each write waits for the disk twice, and a
+/// run does every page that has its files in the spool again.
+fn save(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if read(path, bytes.len()).is_ok_and(|old| old == bytes) {
+        return Ok(());
+    }
+    atomic(path, bytes)
+}
+
 /// Writes one page's readings. Returns what the index says of them.
 fn write(out: &Path, page: &Page, got: &Got) -> anyhow::Result<Value> {
     let dir = out.join(&page.doc_id);
     let mut matches = None;
     for (i, r) in got.result.readings.iter().enumerate() {
         if let Outcome::Ok { text, layout } = &r.outcome {
-            atomic(&dir.join(format!("{}.txt", r.name)), text.of(&got.texts)?)?;
-            atomic(
+            save(&dir.join(format!("{}.txt", r.name)), text.of(&got.texts)?)?;
+            save(
                 &dir.join(format!("{}.xml", r.name)),
                 layout.of(&got.layouts)?,
             )?;
