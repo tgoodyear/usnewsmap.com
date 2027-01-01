@@ -260,9 +260,11 @@ def plan(args, spool, target, now, lock):
     require(not any((target / FILES).iterdir()), f"{target / FILES} is not empty and no intent file names its files")
     # Before the intent, so an archive that moved a file always has the list.
     write_json(target / SHARED_PAGES, {"schema": SCHEMA_VERSION, "spool": str(spool), "campaigns": shared})
-    # Only what the records cover, as they list it. The spool was checked equal to that above.
+    # Only what the records cover, as they list it. The spool was checked equal to that above. The
+    # digest of the shared pages' list lets a resume tell it is the plan's.
     write_json(target / INTENT, {
         "schema": SCHEMA_VERSION, "spool": str(spool), "app": APP, "account": report, "given": given,
+        "shared_pages_sha256": sha256_file(target / SHARED_PAGES),
         "files": {name: list(covered[name]) for name in sorted(entries)},
     })
     return move(spool, target, summary)
@@ -272,6 +274,10 @@ def resume(args, spool, target):
     intent = json.loads((target / INTENT).read_text())
     require(intent.get("schema") == SCHEMA_VERSION and intent.get("spool") == str(spool),
             f"{target / INTENT} is another spool's or another version's")
+    shared = target / SHARED_PAGES
+    require(shared.is_file() and not shared.is_symlink()
+            and sha256_file(shared) == intent.get("shared_pages_sha256"),
+            f"{shared} is not the list of shared pages {target / INTENT} was written with; the archive is not resumed")
     summary = {"event": "boinc_spool_archive", "applied": False, "archive_dir": str(target), "resumed": True,
                **intent["account"]}
     # The plan's own roots, not this run's --campaign: a hold set after the plan stops the rest of

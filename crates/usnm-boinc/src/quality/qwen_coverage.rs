@@ -77,7 +77,8 @@ pub struct Unit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedPage {
     pub doc_id: String,
-    /// The staged units that read the page, with or without a file in the spool.
+    /// The staged units that read the page, with or without a file in the spool, those this
+    /// collect reads no result of included.
     pub staged: usize,
     /// The workunits of those with a result in the spool.
     pub results: Vec<String>,
@@ -122,7 +123,8 @@ pub struct Listing {
     staged: usize,
     /// Each unit with the doc ids of its pages.
     units: Vec<(Unit, Vec<String>)>,
-    /// How many staged units read each page, those without a file in the spool included.
+    /// How many staged units read each page, those without a file in a spool this run lists
+    /// included.
     readers: BTreeMap<String, usize>,
     joined: BTreeSet<String>,
     /// Workunit and doc id of each page the run took from that unit.
@@ -207,13 +209,7 @@ fn list_units<'a>(
             qwen::MAX_JOB_JSON,
         )?)
         .with_context(|| format!("{}", unit.display()))?;
-        let Some(at) = spool_for(&job) else {
-            continue;
-        };
-        let spool = spools
-            .iter()
-            .position(|s| *s == at)
-            .context("a unit's spool is not one of the collector's")?;
+        // Before the units this collect doesn't read are left out: they read the page too.
         let docs: Vec<String> = if job.pages.is_empty() {
             vec![job.doc_id.clone()]
         } else {
@@ -222,6 +218,13 @@ fn list_units<'a>(
         for doc in docs.iter().collect::<BTreeSet<_>>() {
             *readers.entry(doc.clone()).or_insert(0) += 1;
         }
+        let Some(at) = spool_for(&job) else {
+            continue;
+        };
+        let spool = spools
+            .iter()
+            .position(|s| *s == at)
+            .context("a unit's spool is not one of the collector's")?;
         let wu = job.workunit();
         let mut files = Vec::new();
         for name in crate::qwen::outputs() {
@@ -589,6 +592,41 @@ mod tests {
                 results
             }]
         );
+    }
+
+    /// A Xiaomi unit collect was given no spool for, and a unit `qwen page-collect` doesn't read,
+    /// still read the page.
+    #[tokio::test]
+    async fn a_unit_the_collect_does_not_read_counts_as_a_reader_of_its_page() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (opts, quality_unit, quality) = cached_fixture(dir.path()).await;
+        let first = stage(&opts, &quality_unit, "a", &quality.doc_id);
+        result(&opts, &first);
+        let mut other = stage(&opts, &quality_unit, "b", &quality.doc_id);
+        other.model = Some("xiaomi-ocr-0-q8".into());
+        other.id = other.identity().unwrap();
+        std::fs::write(
+            crate::qwen::units(&opts.qwen_root)
+                .join("b")
+                .join(crate::qwen::JOB_FILE),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .unwrap();
+
+        run(&opts).await.unwrap();
+        let record = published(&opts);
+        assert_eq!(record.units.len(), 1);
+        assert_eq!(
+            record.shared_pages,
+            [SharedPage {
+                doc_id: quality.doc_id.clone(),
+                staged: 2,
+                results: vec![first.workunit()]
+            }]
+        );
+        let listing = list_page_mode(&opts.qwen_root, &opts.qwen_spool).unwrap();
+        assert!(listing.units.is_empty());
+        assert_eq!(listing.readers[&quality.doc_id], 2);
     }
 
     /// The case #2407 was filed for: the table is published and newer than the Qwen result,

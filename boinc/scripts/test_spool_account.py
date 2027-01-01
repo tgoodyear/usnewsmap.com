@@ -380,6 +380,7 @@ class SpoolAccount(unittest.TestCase):
                      *(json.dumps({**good, "shared_pages": [{**page, **wrong}]})
                        for wrong in ({"doc_id": 7}, {"staged": "2"}, {"results": "x"}, {"results": [7]})),
                      json.dumps({**good, "shared_pages": [{"doc_id": "a"}]}), json.dumps(no_tables),
+                     *(json.dumps({**good, "shared_pages": wrong}) for wrong in ({}, "", None, 0)),
                      json.dumps({**good, "tables": {"crops.parquet": "0"}}),
                      json.dumps({**good, "tables": {**good["tables"], "../pages.parquet": "0"}}),
                      json.dumps(bad_unit), json.dumps(bad_file), json.dumps({**good, "units": {}})):

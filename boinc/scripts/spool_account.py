@@ -160,7 +160,8 @@ def read_coverage(table, root, spool, recorded_paths=()):
     """The files the coverage record beside `table` covers in `spool`, and those it lists
     without covering them: two dicts of name to (bytes, mtime_ns), when the run listed the
     spool, and the pages more than one staged unit reads, where a unit of this spool has a
-    result for one. The tables hold one unit's reading of such a page at most. `recorded_paths` maps the record's directories to this host's (`here`).
+    result for one. The tables hold one unit's reading of such a page at most.
+    `recorded_paths` maps the record's directories to this host's (`here`).
     Raises NoRecord with the reason when the record can't be used."""
     path = table.with_name(COVERAGE_FILE)
     if not path.is_file():
@@ -170,8 +171,10 @@ def read_coverage(table, root, spool, recorded_paths=()):
         if not isinstance(record, dict) or record.get("schema") != COVERAGE_SCHEMA:
             raise ValueError(f"its schema is not {COVERAGE_SCHEMA}")
         tables, spools, units = record["tables"], record["spools"], record["units"]
-        if not (isinstance(tables, dict) and isinstance(spools, list) and isinstance(units, list)):
-            raise ValueError("tables, spools or units has the wrong type")
+        shared_pages = record["shared_pages"]
+        if not (isinstance(tables, dict) and isinstance(spools, list) and isinstance(units, list)
+                and isinstance(shared_pages, list)):
+            raise ValueError("tables, spools, units or shared_pages has the wrong type")
         main = next((name for name in (PAGES_TABLE, PAGE_MODE_TABLE) if name in tables), None)
         if main is None:
             raise ValueError(f"it names no {PAGES_TABLE} and no {PAGE_MODE_TABLE}")
@@ -206,7 +209,7 @@ def read_coverage(table, root, spool, recorded_paths=()):
                     raise ValueError(f"unit {unit['workunit']} lists {entry['name']}, which is not one of its files")
                 into[entry["name"]] = (size, mtime)
         shared = []
-        for page in record["shared_pages"]:
+        for page in shared_pages:
             doc_id, staged, results = page["doc_id"], page["staged"], page["results"]
             if not (isinstance(doc_id, str) and type(staged) is int and isinstance(results, list)
                     and all(isinstance(workunit, str) for workunit in results)):

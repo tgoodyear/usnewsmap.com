@@ -203,6 +203,39 @@ class SpoolArchive(unittest.TestCase):
         self.assertEqual((code, report.get("applied")), (0, True), report)
         self.assertEqual(self.listed()[str(self.roots["first"][0])], pages)
 
+    def test_a_resume_without_the_plans_list_of_shared_pages_removes_nothing(self):
+        self.shared_spool()
+        stopped, _ = self.stop_after(3)
+        with stopped, self.assertRaises(KeyboardInterrupt):
+            self.archive("--expect-files", "10", "--apply")
+        left = self.tree(self.spool)
+        self.assertEqual(len(left), 7)
+        shared, intent = self.target / "shared-pages.json", self.target / "intent.json"
+        good, planned = shared.read_bytes(), json.loads(intent.read_text())
+
+        def refused():
+            for extra in ((), ("--expect-files", "10", "--apply")):
+                code, report = self.archive(*extra)
+                self.assertEqual(code, 1, report)
+                self.assertIn("is not the list of shared pages", report["refused"])
+            self.assertEqual(self.tree(self.spool), left)
+            self.assertFalse((self.target / "receipt.json").exists())
+
+        shared.unlink()
+        refused()
+        shared.write_text("{}")
+        refused()
+        # An intent from before the list was written, with no list or with one added by hand.
+        older = {key: value for key, value in planned.items() if key != "shared_pages_sha256"}
+        intent.write_text(json.dumps(older))
+        refused()
+        shared.unlink()
+        refused()
+        shared.write_bytes(good)
+        intent.write_text(json.dumps(planned))
+        code, report = self.archive("--expect-files", "10", "--apply")
+        self.assertEqual((code, report.get("applied")), (0, True), report)
+
     def test_apply_needs_the_file_count_of_the_dry_run(self):
         self.quiet_spool()
         code, report = self.archive("--apply")
