@@ -491,14 +491,15 @@ class DurationTest(unittest.TestCase):
         self.facts["gpu_unusable"] = lost
         for at in range(180, 180 + F.GPU_UNUSABLE_HOLD_S, 60):
             self.assertEqual(self.tick(at)["gpu_unusable"]["state"], "pending")
-        # A second host joining, or one that can't be read, doesn't start the hold again.
+        # A second host joining, or one that can't be read, doesn't start the hold again. The line
+        # names the second one only after its own ten minutes.
         self.facts["gpu_unusable"] = {"missing": ["host 9: NVIDIA", "host 10: ATI"], "hosts": 2,
                                       "unknown": "client_unavailable"}
         found = self.tick(180 + F.GPU_UNUSABLE_HOLD_S)["gpu_unusable"]
         self.assertEqual({key: found[key] for key in ("state", "reason", "hosts", "missing_gpus")},
-                         {"state": "firing", "reason": "gpu_missing", "hosts": 2,
-                          "missing_gpus": ["host 9: NVIDIA", "host 10: ATI"]})
-        self.assertIn('boinc_feed_hosts{check="gpu_unusable"} 2', F.metrics(self.document))
+                         {"state": "firing", "reason": "gpu_missing", "hosts": 1,
+                          "missing_gpus": ["host 9: NVIDIA"]})
+        self.assertIn('boinc_feed_hosts{check="gpu_unusable"} 1', F.metrics(self.document))
         self.facts["gpu_unusable"] = seen | {"unknown": "not_reported"}
         found = self.tick(840)["gpu_unusable"]
         self.assertEqual((found["state"], found["reason"]), ("unknown", "not_reported"))
@@ -507,6 +508,36 @@ class DurationTest(unittest.TestCase):
         found = self.tick(900)["gpu_unusable"]
         self.assertEqual((found["state"], found["cause"]), ("unknown", "source:clients"))
         self.assertIn("gpu_unusable", F.MAINTENANCE_NAMES)
+
+    def test_gpu_unusable_times_each_missing_gpu_on_its_own(self):
+        def tick(at, *missing, **overrides):
+            self.facts["gpu_unusable"] = {"missing": list(missing), "hosts": len(missing), "unknown": None}
+            found = self.tick(at, **overrides)["gpu_unusable"]
+            self.state = json.loads(json.dumps(self.state))  # as the state file keeps it
+            return found["state"], found["duration_s"], found["hosts"], found["missing_gpus"]
+
+        first, second = "host 9: NVIDIA", "host 10: ATI"
+        for at in range(0, 600, 60):
+            self.assertEqual(tick(at, first), ("pending", at, 1, [first]))
+        # The first recovers in the evaluation where the second is lost: a new ten minutes.
+        self.assertEqual(tick(600, second), ("pending", 0, 1, [second]))
+        for at in range(660, 1140, 60):
+            tick(at, second)
+        # The first is lost again. That neither restarts the second's time nor shares it.
+        self.assertEqual(tick(1140, first, second), ("pending", 540, 2, [first, second]))
+        self.assertEqual(tick(1200, first, second), ("firing", 600, 1, [second]))
+        for at in range(1260, 1740, 60):
+            tick(at, first, second)
+        self.assertEqual(tick(1740, first, second), ("firing", 1140, 2, [first, second]))
+        # The older one recovers: the other keeps its own time, already over ten minutes.
+        self.assertEqual(tick(1800, first), ("firing", 660, 1, [first]))
+        # Another boot, or a damaged time, proves no duration.
+        self.assertEqual(tick(1860, first, boot_id="other"), ("pending", 0, 1, [first]))
+        for damaged in ([], {first: "1"}, {first: True}, {first: NOW + 9999}):
+            with self.subTest(damaged=damaged):
+                self.state = dict(self.state, gpus_missing_since=damaged, boot_id="boot", time=NOW + 1860,
+                                  monotonic=11860)
+                self.assertEqual(tick(1920, first), ("pending", 0, 1, [first]))
 
     def test_server_root_disk_is_opt_in_and_fires_under_the_free_space_floor(self):
         # #2508: the root filesystem filled and a tick failed in submit with nothing firing first.
