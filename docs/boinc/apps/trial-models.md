@@ -37,8 +37,8 @@ download them. Don't send a model that must stay private.
 
 Workers built before trials existed don't know `trial.json` and fail such a unit without a reading.
 The version pin means they aren't sent one. `usnm_ocr_native` is another app: it gets no trials,
-and its worker refuses the file. So most Windows computers take no part, and neither does an Intel
-Mac while its container version is on hold.
+and its worker refuses the file. So a computer that only runs the native app, as most Windows
+computers do, takes no part.
 
 A volunteer gets normal credit for a trial. A model that fails is part of the result and doesn't
 fail the unit. A control that fails does fail the unit, and BOINC then sends it again, at most 4
@@ -64,6 +64,17 @@ Production's controller takes its backlog from the batch inventory, so a trial n
 Some numbers still include trials, because they are about all the work computers did: the status
 page's totals for the whole project, credit, and the activity reports (`work-volume.py`, the pipeline
 and work summary pages, and the weekly export).
+
+### Platforms
+
+A trial reaches only the platforms where a `usnm_ocr` version that can read `trial.json` is live.
+Every unit is pinned to one version number, so that number must be live there. A platform where it
+is on hold, or was never published, gets no units, and its computers go on with production work.
+
+Which platforms are live changes with each release, so look before you submit. The project's
+`apps.php` page lists the newest live version of each platform under each app. It leaves out
+versions on hold. The platforms that `usnm_ocr` has there with the version you pin take part: 1.16
+on that page is 116 in `TRIAL_APP_VERSION_NUM`.
 
 ## Before the first trial
 
@@ -234,6 +245,35 @@ What the numbers of a reading mean:
 
 A unit that is stopped and started again begins at the control. With five readings at about 70
 seconds each, that is up to 6 minutes of work lost.
+
+## Bundles
+
+Trials send one page per unit, and each scan is copied to the download tree. Production can send 2
+to 32 pages in one unit, and with `USNM_BUNDLE_FROM_ORIGINALS=1` it does so without such a copy:
+submit writes a recipe, and the web server joins the kept scans on each download
+([ocr-bundles.md](ocr-bundles.md#bundles-from-the-originals)). Trials don't have this. They would
+need:
+
+- **A new job format.** `trial.json` names one page. A bundle's would list its pages, each with its
+  offset, size and sha256 in one joined input, and the engine, the control and the models once.
+- **A new worker, and so a new app version.** It would read each page with the control and then with
+  each model, and keep the finished pages when it is stopped. A page that can't be read, or whose
+  control fails, would be recorded and wouldn't fail the others.
+- **Bounds for the whole unit.** The time, disk, deadline and output sizes are now set for one page.
+  With five readings at about 70 seconds each, 32 pages are more than 3 hours of work.
+- **A recipe from `trial submit`.** The host needs the setup for production's recipes, and the server
+  must be able to open every scan where it is kept. The web server and the front proxy join only
+  files named `<64 hex digits>_pages`. The query in ocr-bundles.md that lists files for
+  `bundle-pages restore` finds only production's units (`usnm_ocrb_`), so it would have to find these
+  too.
+- **Scans that stay in place until the unit is over.** Now a trial needs the kept scan only until
+  submit.
+- **Collection by page.** One result would hold many pages. Each needs its own row in `index.jsonl`,
+  and a page without a reading has to be sent again without the others.
+- **Another limit on unfinished work.** 1,200 units would be up to 38,400 pages, so the
+  [limit](#limits) would have to count pages.
+
+The models would still be files in the download tree, each stored once.
 
 ## Clean up
 
