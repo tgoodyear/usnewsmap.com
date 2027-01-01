@@ -4613,6 +4613,18 @@ class LockWaitTests(unittest.TestCase):
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return handle
 
+    def let_go_once_waited_for(self, held, secs):
+        """Lets go of `held` `secs` after the step reports that it waits for it. A timer started before
+        the step would run while a busy machine is still getting the step to its first try."""
+        self.addCleanup(held.close)
+        real = archive.progress
+
+        def progress(message):
+            real(message)
+            threading.Timer(secs, held.close).start()
+
+        return mock.patch.object(archive, "progress", progress)
+
     def test_wait_minutes_must_not_be_negative(self):
         self.assertEqual(archive.minutes("0"), 0)
         with self.assertRaisesRegex(argparse.ArgumentTypeError, "negative"):
@@ -4664,11 +4676,8 @@ class LockWaitTests(unittest.TestCase):
     def test_lock_telemetry_logs_the_wait_and_the_hold(self):
         # Host locking design, stage 0: each lock's wait and hold, never on stdout.
         held = self.hold(self.locks[1])
-        timer = threading.Timer(0.2, held.close)
-        timer.start()
-        with archive.flocked(self.locks, wait_secs=5):
+        with self.let_go_once_waited_for(held, 0.2), archive.flocked(self.locks, wait_secs=5):
             time.sleep(0.1)
-        timer.join()
         events = self.lock_events()
         phases = [(e["phase"], e["lock"]) for e in events]
         # Each try that found handoff.lock held took step.lock and let it go: both are logged.
@@ -4980,10 +4989,8 @@ class LockWaitTests(unittest.TestCase):
     def test_bridge_locks_waits_and_then_holds_nothing(self):
         # #2118: the controller host asks before it pauses; the answer leaves every lock free.
         held = self.hold(self.locks[1])
-        timer = threading.Timer(0.2, held.close)
-        timer.start()
-        status, receipt, _ = self.bridge_locks("--lock-wait-mins", "1")
-        timer.join()
+        with self.let_go_once_waited_for(held, 0.2):
+            status, receipt, _ = self.bridge_locks("--lock-wait-mins", "1")
         self.assertEqual(status, 0)
         self.assertEqual((receipt["event"], receipt["free"]), ("boinc_archive_bridge_locks", True))
         self.assertGreaterEqual(receipt["waited_seconds"], 0.2)

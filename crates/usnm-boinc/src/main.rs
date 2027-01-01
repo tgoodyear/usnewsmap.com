@@ -7,7 +7,7 @@
 use clap::{Parser, Subcommand};
 use usnm_boinc::{
     assess, claim, cli::job, cli::migrate, cloud, controller_retry, gate, gold, handoff,
-    host_trust, ndlocr, quality, qwen, readings, recall, surya, trial,
+    host_trust, ndlocr, quality, qwen, readings, recall, start_failures, surya, trial,
 };
 
 #[derive(Parser)]
@@ -104,6 +104,9 @@ enum Commands {
     /// List the open workunits of one exporter build, worker version and job kind; cancels them
     /// only with --apply (docs/boinc/server/job-gate.md).
     Recall(recall::RecallArgs),
+    /// List the computers that cannot start an app version, because its program was blocked or is
+    /// missing; with --apply each gets one task of it a day (docs/boinc/server/batch-scheduler.md).
+    StartFailures(start_failures::StartFailuresArgs),
     /// Add the finished work BOINC has purged to the table of every reading attempt, failures
     /// included (docs/boinc/server/readings-table.md).
     Readings(readings::ReadingsArgs),
@@ -192,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Handoff(command) => handoff::cli::run(command).await,
         Commands::Cloud(command) => cloud::cli::run(command).await,
         Commands::Recall(args) => recall::recall(args).await,
+        Commands::StartFailures(args) => start_failures::run(args).await,
         Commands::Readings(args) => readings::run(args),
         Commands::Gate(command) => gate::run(command).await,
         Commands::Status(args) => job::status(args),

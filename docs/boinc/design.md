@@ -299,7 +299,10 @@ check. The master URL is part of every volunteer's attachment and cannot change.
   effectively private (#441's pilot is a few friends).
 - BOINC's quotas are set in `config.xml`: `max_wus_in_progress` allows a host 4 CPU tasks in
   progress per CPU core, and `max_wus_to_send` and `daily_result_quota` limit one request and one
-  day. A new host gets the full allowance at once; nothing starts it on a smaller one. How the project behaves under a flood has not been tested (UNVERIFIED);
+  day. A new host gets the full allowance at once; nothing starts it on a smaller one. BOINC takes
+  off only 1 task a day for each failure, so a host that cannot start an app version at all is held
+  to one task of it a day by a step of ours
+  ([batch-scheduler.md](server/batch-scheduler.md#a-computer-that-cannot-start-an-app-version-2891)). How the project behaves under a flood has not been tested (UNVERIFIED);
   the pause switch (2.2) is the backstop.
 - Secrets: Key Vault (RBAC mode), a runtime user-assigned managed identity shared by the app and
   the bridge, init and publish jobs, and a separate identity for the secrets job. Exceptions to
