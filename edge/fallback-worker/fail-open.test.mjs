@@ -3,8 +3,9 @@ import { test } from "node:test";
 import { failOpen } from "./fail-open.mjs";
 
 /** A fake routes API holding `routes`; `stick: false` ignores the failure-mode update.
- * The first `replacedReads` reads show the routes from before the deploy, which fail open. */
-function api(t, routes, { stick = true, staleReads = 0, replacedReads = 0 } = {}) {
+ * The first `replacedReads` reads show the routes from before the deploy, which
+ * can't be updated and fail open unless `replacedOpen` is false. */
+function api(t, routes, { stick = true, staleReads = 0, replacedReads = 0, replacedOpen = true } = {}) {
   let stale = staleReads;
   let replaced = replacedReads;
   const pending = [];
@@ -18,7 +19,7 @@ function api(t, routes, { stick = true, staleReads = 0, replacedReads = 0 } = {}
     if (method === "GET" && path === "/zones/z1/workers/routes") {
       if (replaced > 0) {
         replaced--;
-        return ok(routes.map((r) => ({ ...r, id: `old-${r.id}`, request_limit_fail_open: true })));
+        return ok(routes.map((r) => ({ ...r, id: `old-${r.id}`, request_limit_fail_open: replacedOpen })));
       }
       if (stale > 0 && pending.length) {
         stale--;
@@ -84,8 +85,8 @@ test("a list that still shows the routes from before the deploy is read again", 
   const lines = [];
   await failOpen("token", "usnewsmap.com", "usnm-fallback", { sleep: async (ms) => waits.push(ms), log: (line) => lines.push(line) });
   assert.equal(lines.length, 7);
-  assert.equal(lines[5], "routes list, read 6: 0 of 2 fail closed");
-  assert.equal(lines[6], "routes list, read 7: 1 of 2 fail closed");
+  assert.equal(lines[5], "routes list, read 6: 0 of 2 fail closed, 0 no longer exist");
+  assert.equal(lines[6], "routes list, read 7: 1 of 2 fail closed, 0 no longer exist");
   assert.deepEqual(calls.filter((c) => c.startsWith("PUT")), ["PUT /zones/z1/workers/routes/a"]);
   assert.equal(deployed[0].request_limit_fail_open, true);
   assert.deepEqual(waits, Array(6).fill(5000));
@@ -97,4 +98,38 @@ test("routes that fail open in every read for 30 s are left as they are", async 
   await failOpen("token", "usnewsmap.com", "usnm-fallback", { sleep: async (ms) => waits.push(ms) });
   assert.equal(calls.filter((c) => c.startsWith("PUT")).length, 0);
   assert.equal(waits.reduce((a, b) => a + b, 0), 30_000);
+});
+
+test("replaced routes that failed closed are gone, and the new ones are updated", async (t) => {
+  const deployed = routes().map((r) => ({ ...r, request_limit_fail_open: false }));
+  const calls = api(t, deployed, { replacedReads: 2, replacedOpen: false });
+  const lines = [];
+  await failOpen("token", "usnewsmap.com", "usnm-fallback", { ...fast, log: (line) => lines.push(line) });
+  assert.deepEqual(deployed.map((r) => r.request_limit_fail_open), [true, true, false]);
+  assert.deepEqual(calls.filter((c) => c.startsWith("PUT")).slice(-2), ["PUT /zones/z1/workers/routes/a", "PUT /zones/z1/workers/routes/b"]);
+  assert.equal(lines[1], "routes list, read 2: 2 of 2 fail closed, 2 no longer exist");
+  assert.equal(lines.length, 3);
+});
+
+test("a list that never shows the new routes fails, if the old ones failed closed", async (t) => {
+  api(t, routes(), { replacedReads: 99, replacedOpen: false });
+  await assert.rejects(failOpen("token", "usnewsmap.com", "usnm-fallback", fast), /still fail closed/);
+});
+
+test("new routes that only the read-back shows are updated", async (t) => {
+  const deployed = routes();
+  api(t, deployed, { replacedReads: 7 });
+  await failOpen("token", "usnewsmap.com", "usnm-fallback", fast);
+  assert.equal(deployed[0].request_limit_fail_open, true);
+});
+
+test("an update refused for another reason than a missing route fails at once", async (t) => {
+  const methods = [];
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    methods.push(init.method);
+    if (init.method === "PUT") return new Response(JSON.stringify({ success: false, errors: [{ message: "denied" }] }), { status: 403 });
+    return new Response(JSON.stringify({ success: true, result: url.includes("/routes") ? routes() : [{ id: "z1" }] }));
+  });
+  await assert.rejects(failOpen("token", "usnewsmap.com", "usnm-fallback", fast), /403 denied/);
+  assert.equal(methods.filter((m) => m === "PUT").length, 1);
 });
