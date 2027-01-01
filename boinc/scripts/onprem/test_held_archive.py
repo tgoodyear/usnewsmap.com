@@ -301,7 +301,7 @@ class HeldArchive(unittest.TestCase):
         clock = self.root / "clock"
         clock.write_text(f"{start}\n")
         (self.root / "bin/sleep").write_text(
-            # The run's own wait and a fake's can sleep at once: without the lock one's seconds are lost.
+            # Two sleeps can run at once (the run's own and a fake command's): without the lock, one's seconds are lost.
             f'#!/bin/sh\nexec 9> "{clock}.lock"\nflock 9\nread -r now < "{clock}"\n'
             f'echo $((now + $1)) > "{clock}.$$"\nmv "{clock}.$$" "{clock}"\n')
         (self.root / "bin/sleep").chmod(0o755)
