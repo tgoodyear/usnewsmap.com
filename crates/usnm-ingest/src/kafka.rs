@@ -960,18 +960,34 @@ mod tests {
             "idx",
             Some(restart as Arc<dyn Restart>),
             max_lag,
-            Duration::from_millis(150),
-            Duration::from_millis(300),
+            Duration::from_secs(60),
+            Duration::from_secs(120),
             Duration::from_millis(10),
             Duration::from_millis(50),
         )
+    }
+
+    /// A [`watch`] for a node that answers: every read arrives, however busy
+    /// the machine is. A read that timed out would count as no progress.
+    fn patient(base: &str, restart: Arc<Counted>, max_lag: i64) -> Watch {
+        let mut w = watch(base, restart, max_lag);
+        w.read_timeout = Duration::from_secs(60);
+        w
+    }
+
+    /// The pause between two looks: 20 s go by on the watch's clock and none
+    /// on the machine's, so a machine that freezes doesn't look like a stall.
+    fn pause(w: &mut Watch) {
+        for moved in &mut w.moved {
+            *moved -= Duration::from_secs(20);
+        }
     }
 
     /// The producer's loop, without Kafka: `earliest` stays as given.
     async fn keep_up(w: &mut Watch, ends: &[i64], earliest: &[i64]) -> anyhow::Result<()> {
         let target = w.max_lag;
         while !w.check(ends, earliest, target, None).await? {
-            tokio::time::sleep(w.poll).await;
+            pause(w);
         }
         Ok(())
     }
@@ -1003,22 +1019,17 @@ mod tests {
         let cp = Arc::new(std::sync::Mutex::new(vec![99, 99]));
         let base = checkpoint_node(Arc::clone(&cp)).await;
         let restarts = Arc::new(Counted::default());
-        let mut w = watch(&base, Arc::clone(&restarts), 500);
-        // 1,800 records behind: it waits until the index catches up.
-        let catch_up = {
-            let cp = Arc::clone(&cp);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                *cp.lock().unwrap() = vec![799, 799];
-            })
-        };
-        let t = Instant::now();
+        let mut w = patient(&base, Arc::clone(&restarts), 500);
+        // 1,800 records behind: it waits.
+        for _ in 0..3 {
+            assert!(!w.check(&[1_000, 1_000], &[0, 0], 500, None).await.unwrap());
+            assert!(w.waiting);
+        }
+        // Within the limit: it sends again.
+        *cp.lock().unwrap() = vec![799, 799];
         keep_up(&mut w, &[1_000, 1_000], &[0, 0]).await.unwrap();
-        assert!(t.elapsed() >= Duration::from_millis(50));
-        catch_up.await.unwrap();
+        assert!(!w.waiting);
         assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        // Within the limit: no wait.
-        keep_up(&mut w, &[1_000, 1_000], &[0, 0]).await.unwrap();
     }
 
     #[tokio::test]
@@ -1026,7 +1037,7 @@ mod tests {
         let cp = Arc::new(std::sync::Mutex::new(vec![99, -1]));
         let base = checkpoint_node(Arc::clone(&cp)).await;
         let restarts = Arc::new(Counted::default());
-        let mut w = watch(&base, Arc::clone(&restarts), 50);
+        let mut w = patient(&base, Arc::clone(&restarts), 50);
         let err = keep_up(&mut w, &[1_000, 1_000], &[0, 0])
             .await
             .unwrap_err()
@@ -1035,31 +1046,32 @@ mod tests {
         assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// After each of its first two restarts, the index moves a little, then
+    /// stalls.
+    struct Moves(Arc<Counted>, Arc<std::sync::Mutex<Vec<i64>>>);
+
+    #[async_trait::async_trait]
+    impl Restart for Moves {
+        async fn restart(&self) -> anyhow::Result<()> {
+            self.0.restart().await?;
+            if self.0 .0.load(std::sync::atomic::Ordering::SeqCst) <= 2 {
+                self.1.lock().unwrap()[0] += 10;
+            }
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn progress_after_a_restart_allows_another() {
         let cp = Arc::new(std::sync::Mutex::new(vec![99]));
         let base = checkpoint_node(Arc::clone(&cp)).await;
         let restarts = Arc::new(Counted::default());
-        let mut w = watch(&base, Arc::clone(&restarts), 50);
-        let mover = {
-            let cp = Arc::clone(&cp);
-            let restarts = Arc::clone(&restarts);
-            tokio::spawn(async move {
-                // After each restart, the index moves a little, then stalls.
-                for round in 1..=2u32 {
-                    while restarts.0.load(std::sync::atomic::Ordering::SeqCst) < round {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    cp.lock().unwrap()[0] += 10;
-                }
-            })
-        };
+        let mut w = patient(&base, Arc::clone(&restarts), 50);
+        w.restart = Some(Arc::new(Moves(Arc::clone(&restarts), cp)));
         let err = keep_up(&mut w, &[1_000], &[0])
             .await
             .unwrap_err()
             .to_string();
-        mover.await.unwrap();
         assert!(err.contains("stalled"), "{err}");
         assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
@@ -1094,27 +1106,19 @@ mod tests {
         let base = checkpoint_node(Arc::clone(&cp)).await;
         let restarts = Arc::new(Counted::default());
         // A lag limit no backlog reaches: only the stall rules act.
-        let mut w = watch(&base, Arc::clone(&restarts), 10_000_000);
-        let mover = {
-            let cp = Arc::clone(&cp);
-            tokio::spawn(async move {
-                for _ in 0..200 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    cp.lock().unwrap()[1] += 1;
-                }
-            })
-        };
+        let mut w = patient(&base, Arc::clone(&restarts), 10_000_000);
         let mut err = None;
-        for _ in 0..200 {
+        for _ in 0..20 {
+            // Partition 1 has moved at every look.
+            cp.lock().unwrap()[1] += 1;
             match w.check(&[1_000_000, 1_000_000], &[0, 0], 0, None).await {
                 Err(e) => {
                     err = Some(e.to_string());
                     break;
                 }
-                Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Ok(_) => pause(&mut w),
             }
         }
-        mover.abort();
         let err = err.expect("partition 0 never moved, so the watch must give up");
         assert!(err.contains("[0]"), "{err}");
         assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1123,15 +1127,15 @@ mod tests {
     #[tokio::test]
     async fn expiry_is_judged_only_on_a_fresh_checkpoint() {
         use axum::{routing::get, Router};
-        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let r = Arc::clone(&reads);
+        let hangs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h = Arc::clone(&hangs);
         let app = Router::new().route(
             "/api/v1/indexes/idx",
             get(move || {
-                let first = r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let hung = h.load(std::sync::atomic::Ordering::SeqCst);
                 async move {
-                    if !first {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    if hung {
+                        std::future::pending::<()>().await;
                     }
                     axum::Json(serde_json::json!({"checkpoint": {"kafka": {
                         "00000000000000000000": "00000000000000000099"}}}))
@@ -1141,12 +1145,15 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let mut w = watch(
+        let mut w = patient(
             &format!("http://{addr}"),
             Arc::new(Counted::default()),
             10_000,
         );
         assert!(w.check(&[200], &[0], 10_000, None).await.unwrap());
+        assert_eq!(w.last_next, [100]);
+        hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+        w.read_timeout = Duration::from_millis(50);
         // The next read fails; the cached position (100) is behind the
         // partition's start (150), but that isn't proof of loss.
         assert!(w.check(&[200], &[150], 10_000, None).await.unwrap());
@@ -1157,7 +1164,7 @@ mod tests {
         let cp = Arc::new(std::sync::Mutex::new(vec![2_159_999, 2_099_999]));
         let base = checkpoint_node(Arc::clone(&cp)).await;
         let restarts = Arc::new(Counted::default());
-        let mut w = watch(&base, Arc::clone(&restarts), 10_000_000);
+        let mut w = patient(&base, Arc::clone(&restarts), 10_000_000);
         let err = keep_up(&mut w, &[5_946_669, 5_912_000], &[4_556_906, 0])
             .await
             .unwrap_err()
