@@ -20,6 +20,8 @@ pub struct Campaign {
     pub engine: Engine,
     /// The reading the models are compared with: the image's own model.
     pub control: Control,
+    /// The sum of the image's models.lock, which the control's own sum was read from.
+    pub models_lock_sha256: String,
     /// In the order they are read. The files are in `models/<sha256>.traineddata`.
     pub models: Vec<Model>,
     pub pages: Vec<Page>,

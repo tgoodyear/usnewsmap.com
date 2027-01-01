@@ -25,6 +25,10 @@ use usnm_ocr_contract::trial::{
 
 const APP: &str = "usnm_ocr";
 
+/// How long a computer keeps a model after the last unit that named it: 4 weeks, in seconds. A unit
+/// it has keeps its models in any case, and a later one fetches them again.
+const MODEL_LIFETIME: u32 = 4 * 7 * 24 * 3600;
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub root: PathBuf,
@@ -52,13 +56,14 @@ pub struct Summary {
 /// the server reads the result template again when it makes another result.
 fn template_names(models: usize) -> (String, String) {
     (
-        format!("templates/usnm_trial_v1_{models}_in"),
-        format!("templates/usnm_trial_v1_{models}_out"),
+        format!("templates/usnm_trial_v2_{models}_in"),
+        format!("templates/usnm_trial_v2_{models}_out"),
     )
 }
 
 /// The job, the page's scan and the models. Other units use the scan and the models too, so they
-/// are marked as not to be deleted with this one. A computer keeps the models for its later units.
+/// are marked as not to be deleted with this one. A computer keeps the models for its later units,
+/// for [`MODEL_LIFETIME`].
 fn input_template(models: usize) -> String {
     let mut infos = String::from(
         "  <file_info><number>0</number></file_info>\n  \
@@ -67,7 +72,7 @@ fn input_template(models: usize) -> String {
     let mut names = vec![JOB_FILE.to_owned(), "page".to_owned()];
     for n in 0..models {
         infos.push_str(&format!(
-            "  <file_info><number>{}</number><sticky/><no_delete/></file_info>\n",
+            "  <file_info><number>{}</number><sticky/><sticky_lifetime>{MODEL_LIFETIME}</sticky_lifetime><no_delete/></file_info>\n",
             n + 2
         ));
         names.push(Model::input(n));
@@ -244,15 +249,10 @@ fn staged(source: &Path, sha256: &str, bytes: u64) -> anyhow::Result<prepare::St
     })
 }
 
-/// Puts `source` in the download tree as `physical`, unless the same bytes are there already.
-async fn publish(
-    project: &Path,
-    physical: &str,
-    source: &Path,
-    staged: &prepare::Staged,
-) -> anyhow::Result<()> {
-    let destination = gold::hier_path(project, physical).await?;
-    gold::publish_original(&destination, source, staged)
+/// A page's scan as it was staged.
+fn staged_scan(opts: &Options, page: &Page) -> anyhow::Result<(prepare::Staged, PathBuf)> {
+    let source = find_scan(&opts.scans, &page.path)?;
+    Ok((staged(&source, &page.scan.sha256, page.scan.bytes)?, source))
 }
 
 /// A page's scan as it was staged, when it can be sent. `there` is its place in the download tree,
@@ -262,8 +262,7 @@ fn scan_to_send(
     page: &Page,
     there: &Path,
 ) -> anyhow::Result<(prepare::Staged, PathBuf)> {
-    let source = find_scan(&opts.scans, &page.path)?;
-    let scan = staged(&source, &page.scan.sha256, page.scan.bytes)?;
+    let (scan, source) = staged_scan(opts, page)?;
     if there.exists() {
         let (bytes, _, sum) =
             prepare::md5_sha256(there).with_context(|| format!("reading {}", there.display()))?;
@@ -284,6 +283,9 @@ struct Planned {
     bytes: Vec<u8>,
     source: PathBuf,
     scan: prepare::Staged,
+    /// The places of the job file and the scan in the download tree.
+    job_path: PathBuf,
+    scan_path: PathBuf,
 }
 
 /// The first `max_units` of `due` whose scan can be sent. One bad scan must not keep the
@@ -307,14 +309,16 @@ async fn plan(
             "{}: the staged job is not the manifest's",
             page.doc_id
         );
-        let there = gold::hier_path(project, &scan_physical(&page.scan.sha256)).await?;
-        match scan_to_send(opts, page, &there) {
+        let scan_path = gold::hier_path(project, &scan_physical(&page.scan.sha256)).await?;
+        match scan_to_send(opts, page, &scan_path) {
             Ok((scan, source)) => planned.push(Planned {
                 page: (*page).clone(),
-                job,
                 bytes,
                 source,
                 scan,
+                job_path: gold::hier_path(project, &job_physical(&job)?).await?,
+                scan_path,
+                job,
             }),
             Err(e) => skipped.push(Refused {
                 doc_id: page.doc_id.clone(),
@@ -372,15 +376,16 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
     for m in &campaign.models {
         let source = model_path(&opts.root, &m.sha256);
         let model = staged(&source, &m.sha256, m.bytes)?;
-        models.push((model_physical(&m.sha256), source, model));
+        let path = gold::hier_path(&project, &model_physical(&m.sha256)).await?;
+        models.push((path, source, model));
     }
-    let mut files: BTreeMap<String, u64> = models
+    let mut files: BTreeMap<PathBuf, u64> = models
         .iter()
-        .map(|(name, _, model)| (name.clone(), model.bytes))
+        .map(|(path, _, model)| (path.clone(), model.bytes))
         .collect();
     for p in &planned {
-        files.insert(scan_physical(&p.scan.sha256), p.scan.bytes);
-        files.insert(job_physical(&p.job)?, p.bytes.len() as u64);
+        files.insert(p.scan_path.clone(), p.scan.bytes);
+        files.insert(p.job_path.clone(), p.bytes.len() as u64);
     }
     let units: Vec<String> = planned.iter().map(|p| p.page.workunit.clone()).collect();
     // What is still to be written. A file leaves it once it is there, so two pages with the same scan
@@ -392,9 +397,9 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
     // BOINC's daemons run as another user, and read the result template once a unit exists.
     atomic_download(&project.join(input), input_template(count).as_bytes())?;
     atomic_download(&project.join(output), result_template(count).as_bytes())?;
-    for (name, source, model) in &models {
-        publish(&project, name, source, model).await?;
-        new.remove(name);
+    for (path, source, model) in &models {
+        gold::publish_original(path, source, model)?;
+        new.remove(path);
     }
     let download = project.join("download");
     for Planned {
@@ -403,19 +408,31 @@ pub async fn run(opts: &Options, free: FreeBytes<'_>) -> anyhow::Result<Summary>
         bytes,
         source,
         scan,
+        job_path,
+        scan_path,
     } in &planned
     {
         // Something else may be filling the disk meanwhile.
-        let (scan_name, job_name) = (scan_physical(&scan.sha256), job_physical(job)?);
-        let copy = [&scan_name, &job_name]
+        let copy = [scan_path, job_path]
             .iter()
-            .filter_map(|name| new.get(*name))
+            .filter_map(|path| new.get(*path))
             .sum();
         opts.limits.allow_copy(&download, copy, free)?;
-        publish(&project, &scan_name, source, scan).await?;
-        new.remove(&scan_name);
-        crate::assess::submit::stage_file(&project, &job_name, bytes).await?;
-        new.remove(&job_name);
+        if let Err(e) = gold::publish_original(scan_path, source, scan) {
+            // A scan that went bad since the plan is its own page's trouble. With a good one it is
+            // the download tree's, and every page's.
+            let Err(bad) = staged_scan(opts, page) else {
+                return Err(e);
+            };
+            summary.skipped.push(Refused {
+                doc_id: page.doc_id.clone(),
+                reason: format!("{bad:#}"),
+            });
+            continue;
+        }
+        new.remove(scan_path);
+        atomic_download(job_path, bytes)?;
+        new.remove(job_path);
         let args = create_work_args(job, opts)?;
         if summary.submitted == 0 {
             campaign.submits.push(Submit {

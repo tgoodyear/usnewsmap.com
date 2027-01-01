@@ -186,7 +186,7 @@ async fn set_up(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<String>
     drop(scan);
 
     ensure!(
-        locked_sum(&job.control.name) == Some(job.control.sha256.as_str()),
+        locked_sum(engine::MODELS_LOCK, &job.control.name) == Some(job.control.sha256.as_str()),
         "the control is not this image's {}",
         job.control.name
     );
@@ -212,7 +212,7 @@ async fn set_up(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<String>
         // The client, another user than this container's, must be able to empty the slot, also
         // after a run that was killed here.
         #[cfg(unix)]
-        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o777))?;
+        crate::slot_removable(dir)?;
     }
     for (name, text) in worker::CONFIGS {
         std::fs::write(configs.join(name), text)?;
@@ -246,11 +246,10 @@ fn production_engine(job: &Job) -> anyhow::Result<boinc::Engine> {
     })
 }
 
-/// The sum of the model `name` in the engine image's models.lock.
-pub(super) fn locked_sum(name: &str) -> Option<&'static str> {
+/// The sum of the model `name` in an engine image's models.lock.
+pub(super) fn locked_sum<'a>(lock: &'a str, name: &str) -> Option<&'a str> {
     let file = format!("tessdata/{name}.traineddata");
-    engine::MODELS_LOCK
-        .lines()
+    lock.lines()
         .map(|l| l.split_whitespace().collect::<Vec<_>>())
         .find(|f| f.first() == Some(&file.as_str()))
         .and_then(|f| f.get(2).copied())
@@ -518,7 +517,7 @@ mod tests {
                 },
                 control: Control {
                     name: "eng".into(),
-                    sha256: locked_sum("eng").unwrap().into(),
+                    sha256: locked_sum(engine::MODELS_LOCK, "eng").unwrap().into(),
                 },
                 models,
             };
@@ -648,11 +647,13 @@ mod tests {
     /// killed with the models still in it.
     #[tokio::test]
     async fn any_user_may_remove_the_models_while_a_page_is_read() {
-        let modes = "stat -c %a \"$TESSDATA_PREFIX\" \"$TESSDATA_PREFIX/configs\" > \"$bin/modes\"";
-        let slot = Slot::new(":", modes, ":");
+        let slot = Slot::new(":", "cp -Rp \"$TESSDATA_PREFIX\" \"$bin/modes\"", ":");
         slot.run().await.unwrap();
-        let modes = std::fs::read_to_string(slot.bin.path().join("modes")).unwrap();
-        assert_eq!(modes, "777\n777\n");
+        let copy = slot.bin.path().join("modes");
+        for dir in [&copy, &copy.join("configs")] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o777, "{dir:?}");
+        }
     }
 
     #[tokio::test]

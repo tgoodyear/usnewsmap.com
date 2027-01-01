@@ -131,24 +131,36 @@ may be a link into another of these directories. A link that leads anywhere else
 the page isn't staged.
 
 ```sh
+docker run --rm --network none --entrypoint cat WORKER_IMAGE@sha256:DIGEST \
+  /opt/tessdata/models.lock > models.lock
 usnm-boinc trial stage --root CAMPAIGN_DIR --scans SCANS_DIR --pages pages.jsonl \
   --model news_a=news_a.traineddata --model news_b=news_b.traineddata \
-  --campaign news-models-1 --engine-image sha256:DIGEST \
+  --campaign news-models-1 --engine-image sha256:DIGEST --engine-models-lock models.lock \
   --engine-base sha256:AMD64_DIGEST --engine-base sha256:ARM64_DIGEST --max-pages 100
 ```
 
 `--engine-image` is the digest of the worker image in the app version that will read the pages. A
-submit with a version that runs another image sends nothing. `--engine-base` is the
-Tesseract image it was built on, exactly as the worker image records it in `USNM_TESSERACT_IMAGE`.
-That is a different image for amd64 and arm64, so give the option once for each. Read both from the
-configs of the published worker image, or from `boinc/project/gold-engine-platforms.json` when it
-lists the worker. A worker refuses a job that doesn't name its own base: with only the amd64 one,
-every unit that goes to an arm64 computer fails. A campaign has 1 to 8 models of at most 64 MiB
-each. A model's name is 1 to 32 of `a-z`, `0-9` and `_`, and can't be `eng`.
+submit with a version that runs another image sends nothing.
+
+`--engine-models-lock` is the `models.lock` of that same image. The first command above takes it out
+of the image. The control's checksum is read from it, and not from the list built into the
+`usnm-boinc` that stages, which can be of another commit. `trial submit` can't check the file against
+the image: an app version's files name the image's digest, but no model's checksum. The worker checks
+it, and refuses a job whose control isn't its own. With the file of an image whose `eng` is another
+one, every unit fails, and the first pages sent to [the project's own computers](#2-submit) show that.
+
+`--engine-base` is the Tesseract image the worker image was built on, exactly as the worker image
+records it in `USNM_TESSERACT_IMAGE`. That is a different image for amd64 and arm64, so give the
+option once for each. Read both from the configs of the published worker image, or from
+`boinc/project/gold-engine-platforms.json` when it lists the worker. A worker refuses a job that
+doesn't name its own base: with only the amd64 one, every unit that goes to an arm64 computer fails.
+
+A campaign has 1 to 8 models of at most 64 MiB each. A model's name is 1 to 32 of `a-z`, `0-9` and
+`_`, and can't be `eng`.
 
 `campaign.json` then holds what is needed to make the same units again: the engine, the control and
-its checksum, each model's checksum, each page's scan, checksum and unit name, and the settings of
-every submit. The models are copied to `models/`.
+its checksum, the checksum of the `models.lock` it came from, each model's checksum, each page's
+scan, checksum and unit name, and the settings of every submit. The models are copied to `models/`.
 
 A page whose scan is missing, empty, too large, cut short, or neither a JP2 nor a JPEG isn't staged.
 (A JPEG is cut short when it has no end-of-image marker at its end.) It is listed in `campaign.json`
@@ -194,7 +206,9 @@ The step also checks the free space again before each page, because other work u
 The counts come from files, not from BOINC's database:
 
 - A trial file is any file in the download tree whose name starts with `usnm_trial_`. A scan or a
-  model that is there already, or that two pages share, is counted once.
+  model that is there already, or that two pages share, is counted once. BOINC looks for a file in
+  one directory of the tree, which follows from its name. A copy in any other directory counts too,
+  and the file is still copied to its own.
 - A unit is unfinished when its job file, `usnm_trial_<sha256>_json`, is in the download tree, or
   this campaign has a marker for it, and `results/7301` has no file of it. The assimilator writes
   one for each unit that ends, also for one that failed or was cancelled.
@@ -206,11 +220,11 @@ The step looks for the scans in the directories that the host's `kept-scans` fil
 colons, as the step's container sees them.
 
 A page isn't sent when its scan is gone or is no longer the staged file, or when the download tree
-has a file under the scan's name with other bytes. The step sends the other pages, prints each such
-page with the reason, and then fails. Running it again tries those pages again. The step never
-replaces a file in the download tree: find out where the one it names came from, and remove it when
-no unfinished unit uses it. A wrong file under a model's name stops the step, since every page needs
-the model.
+has a file under the scan's name with other bytes. Nor is it sent when its scan goes missing or
+changes while the step is copying. The step sends the other pages, prints each such page with the
+reason, and then fails. Running it again tries those pages again. The step never replaces a file in
+the download tree: find out where the one it names came from, and remove it when no unfinished unit
+uses it. A wrong file under a model's name stops the step, since every page needs the model.
 
 Running the step again sends only pages that haven't been sent. `submitting` is written in the
 page's directory before the unit is made, and becomes `submitted` after. A page left at
@@ -242,16 +256,23 @@ more results arrive.
 | Status          | Meaning                                                                     |
 | --------------- | --------------------------------------------------------------------------- |
 | `collected`     | the result is whole and is of this job; `readings` has each model's outcome |
-| `refused`       | the files are damaged, or are of another job; `reason` says what was wrong  |
+| `refused`       | the files are damaged, incomplete or of another job; `reason` says which    |
 | `failed`        | BOINC gave up on the unit, or it was cancelled                              |
-| `pending`       | submitted, with no result yet, or a failed unit for one computer            |
+| `pending`       | submitted, without a whole result yet, or a failed unit for one computer    |
 | `uncertain`     | left at `submitting`                                                        |
 | `not_submitted` | staged only                                                                 |
 | `not_staged`    | the page couldn't be sent                                                   |
 
 A page whose result is whole is `collected` even when the assimilator also marked the unit as one
 without output files. It leaves that mark when it was stopped after it had moved the files and had to
-do the unit again.
+do the unit again. Once collected, the page stays `collected` when the files have been removed and
+only the mark is left.
+
+A result is three files, and the assimilator moves them to `results/7301` one after the other. When
+it can't move one, it tries for some seconds, goes on without it, and leaves no mark. So a page with
+one or two of its files is `pending` until an hour after the last of them came, and `refused` from
+then on. In both cases `reason` names the files that are there. When the missing file is found and
+put in `results/7301` under its name, the next collection takes the result.
 
 When a reading failed, its `.txt` and `.xml` from an earlier collection are removed.
 
@@ -313,7 +334,11 @@ The models would still be files in the download tree, each stored once.
 
 The assimilator's files and every input file in the download tree stay until someone deletes them.
 The project's `file_deleter` runs with `--preserve_wu_files`, so it removes none of a unit's input
-files. Each computer also keeps the models it was sent, for its later units.
+files.
+
+Each computer also keeps the models it was sent, for its later units. Its BOINC client may delete a
+model 4 weeks after it was last sent a unit with it (`sticky_lifetime` in the input template), so
+there is nothing to clean up on the computers. A later unit downloads the model again.
 
 Collect the campaign once more before you remove anything. A page that is `collected`, `refused` or
 `failed` keeps its line in `out/index.jsonl` in later collections, when its files are no longer on

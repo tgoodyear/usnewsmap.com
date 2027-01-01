@@ -15,10 +15,17 @@ use anyhow::{ensure, Context};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use usnm_ocr_contract::trial::{
     max_layouts, max_texts, Job, Outcome, Result as TrialResult, BATCH, LAYOUTS_FILE, MAX_RESULT,
     RESULT_FILE, TEXTS_FILE,
 };
+
+const OUTPUTS: [&str; 3] = [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE];
+
+/// How long after the last of a unit's files came the assimilator may still be moving the others. It
+/// tries each for some seconds and then goes on without it, and no mark says so.
+const MOVING: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -97,6 +104,43 @@ pub(super) fn spool(project: &Path) -> PathBuf {
     project.join("results").join(BATCH.to_string())
 }
 
+/// When a file came to its place. Moving it there keeps its modification time.
+fn arrived(file: &Path) -> std::io::Result<SystemTime> {
+    let meta = std::fs::metadata(file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let secs = u64::try_from(meta.ctime()).unwrap_or(0);
+        Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+    // The BOINC server is Linux-only.
+    #[cfg(not(unix))]
+    meta.modified()
+}
+
+/// What a unit with only `there` of its files is at `now`, and why.
+fn incomplete(
+    there: &[&str],
+    file: impl Fn(&str) -> PathBuf,
+    now: SystemTime,
+) -> anyhow::Result<(&'static str, Value)> {
+    let mut moving = false;
+    for name in there {
+        let path = file(name);
+        let at = arrived(&path).with_context(|| format!("reading {}", path.display()))?;
+        // A time ahead of this clock is a new file's too.
+        moving |= now.duration_since(at).map_or(true, |age| age < MOVING);
+    }
+    let reason = format!(
+        "only {} of {} output files: {}",
+        there.len(),
+        OUTPUTS.len(),
+        there.join(", ")
+    );
+    let status = if moving { "pending" } else { "refused" };
+    Ok((status, json!({ "reason": reason })))
+}
+
 /// A page's result, checked against its job.
 struct Got {
     result: TrialResult,
@@ -163,6 +207,11 @@ fn write(out: &Path, page: &Page, got: &Got) -> anyhow::Result<Value> {
 }
 
 pub fn run(opts: &Options) -> anyhow::Result<Summary> {
+    run_at(opts, SystemTime::now())
+}
+
+/// [`run`], with the time that tells whether the assimilator can still be moving a unit's files.
+pub(super) fn run_at(opts: &Options, now: SystemTime) -> anyhow::Result<Summary> {
     let campaign = Campaign::load(&opts.root)?;
     ensure!(
         opts.project.join("results").is_dir(),
@@ -178,24 +227,25 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         let wu = &page.workunit;
         let file = |name: &str| spool.join(format!("{wu}__file_{name}"));
         let marked = |what: &str| spool.join(format!("{wu}_{what}")).exists();
-        let whole = [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE]
-            .iter()
-            .all(|n| file(n).exists());
+        let there: Vec<&str> = OUTPUTS.into_iter().filter(|n| file(n).exists()).collect();
         let (status, detail) = if marked("error") {
             ("failed", json!({ "reason": "error" }))
         // The assimilator moves the files before it marks the unit in the database. One that stops in
         // between does the unit again and leaves `no_output_files` beside a whole result.
-        } else if whole {
+        } else if there.len() == OUTPUTS.len() {
             match load(&campaign.job(&page.doc_id, &page.scan)?, file) {
                 Ok(got) => ("collected", write(&opts.out, page, &got)?),
                 Err(e) => ("refused", json!({ "reason": format!("{e:#}") })),
             }
-        } else if marked("no_output_files") {
-            ("failed", json!({ "reason": "no_output_files" }))
+        // Before that mark, which can be left when the files it stood beside are cleaned up.
         } else if let Some(row) = finished.remove(wu) {
             summary.count(&row);
             index.push_str(&format!("{row}\n"));
             continue;
+        } else if marked("no_output_files") {
+            ("failed", json!({ "reason": "no_output_files" }))
+        } else if !there.is_empty() {
+            incomplete(&there, file, now)?
         } else if unit.join("submitted").exists() {
             ("pending", json!({}))
         } else if unit.join("submitting").exists() {

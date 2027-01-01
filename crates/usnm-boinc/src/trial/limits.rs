@@ -6,7 +6,7 @@
 use super::collect;
 use anyhow::{ensure, Context};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const GB: u64 = 1_000_000_000;
 /// All trial files in the download tree, those of earlier submits included.
@@ -68,23 +68,23 @@ impl Limits {
         Ok(())
     }
 
-    /// Refuses a submit that would go past a limit. Returns those of `files` that aren't in the
-    /// download tree yet.
+    /// Refuses a submit that would go past a limit. Returns those of `files` that aren't there yet.
     ///
     /// `sent` is the campaign's units that have a marker, `units` the ones to send now, and
-    /// `files` every file they need in the download tree, with its size.
+    /// `files` the size of every file they need, by its own place in the download tree. A copy
+    /// anywhere else in the tree takes space and saves none, since BOINC doesn't look there.
     pub fn allow(
         &self,
         project: &Path,
         sent: &HashSet<String>,
         units: &[String],
-        mut files: BTreeMap<String, u64>,
+        mut files: BTreeMap<PathBuf, u64>,
         free: FreeBytes,
-    ) -> anyhow::Result<BTreeMap<String, u64>> {
+    ) -> anyhow::Result<BTreeMap<PathBuf, u64>> {
         self.check()?;
         let download = project.join("download");
         let there = trial_files(&download)?;
-        files.retain(|name, _| !there.contains_key(name));
+        files.retain(|path, _| !path.exists());
         let new: u64 = files.values().sum();
         let old: u64 = there.values().sum();
         ensure!(
@@ -131,8 +131,9 @@ impl Limits {
     }
 }
 
-/// The trial files in the download tree and their sizes. BOINC puts a file in the tree's top or in
-/// one of the directories there.
+/// The trial files in the download tree and their sizes, all copies of one name together. BOINC puts
+/// a file in the tree's top or in one of the directories there. Only the top's entries need their
+/// type, which some filesystems read for each one.
 fn trial_files(download: &Path) -> anyhow::Result<HashMap<String, u64>> {
     let mut found = HashMap::new();
     let mut dirs = vec![(download.to_owned(), true)];
@@ -142,11 +143,13 @@ fn trial_files(download: &Path) -> anyhow::Result<HashMap<String, u64>> {
         {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let kind = entry.file_type()?;
             if name.starts_with("usnm_trial_") {
                 *found.entry(name).or_default() += std::fs::metadata(entry.path())?.len();
-            } else if top && (kind.is_dir() || kind.is_symlink() && entry.path().is_dir()) {
-                dirs.push((entry.path(), false));
+            } else if top {
+                let kind = entry.file_type()?;
+                if kind.is_dir() || kind.is_symlink() && entry.path().is_dir() {
+                    dirs.push((entry.path(), false));
+                }
             }
         }
     }

@@ -4,6 +4,8 @@ use super::limits::{Limits, GB, MAX_TRIAL_BYTES, MAX_UNFINISHED, MIN_FREE_BYTES}
 use super::{campaign::Campaign, collect, stage, submit, JOB_FILE};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 use usnm_ocr_contract::boinc::sha256;
 use usnm_ocr_contract::trial::{
     FailureClass, Outcome, Reading, Result as TrialResult, Span, LAYOUTS_FILE, RESULT_FILE,
@@ -58,14 +60,18 @@ impl Site {
         for name in ["first", "second"] {
             std::fs::write(site.path(&format!("{name}.traineddata")), name).unwrap();
         }
-        let tool = |name: &str, body: &str| {
-            let text = format!("#!/bin/sh\n{body}\n");
-            usnm_test_support::write_executable(site.path("project/bin").join(name), text).unwrap();
-        };
-        tool("dir_hier_path", "echo \"download/$1\"");
-        tool("create_work", "[ ! -e fail ] && echo \"$*\" >> created");
+        let lock = usnm_ocr_worker::engine::MODELS_LOCK;
+        std::fs::write(site.path("models.lock"), lock).unwrap();
+        site.tool("dir_hier_path", "echo \"download/$1\"");
+        site.tool("create_work", "[ ! -e fail ] && echo \"$*\" >> created");
         site.install("1.16", "x86_64-pc-linux-gnu", &"a".repeat(64));
         site
+    }
+
+    /// A stand-in for one of BOINC's tools.
+    fn tool(&self, name: &str, body: &str) {
+        let text = format!("#!/bin/sh\n{body}\n");
+        usnm_test_support::write_executable(self.path("project/bin").join(name), text).unwrap();
     }
 
     /// Installs a Docker build of `usnm_ocr` that runs the worker image `digest`, signed as
@@ -95,6 +101,7 @@ impl Site {
                 .to_vec(),
             campaign: campaign.to_owned(),
             engine_image: format!("sha256:{}", "a".repeat(64)),
+            engine_models_lock: self.path("models.lock"),
             engine_bases: ["b", "c"]
                 .map(|d| format!("registry.example/tesseract@sha256:{}", d.repeat(64)))
                 .into(),
@@ -166,13 +173,21 @@ impl Site {
     }
 
     fn collect(&self, campaign: &str) -> (collect::Summary, Vec<serde_json::Value>) {
+        self.collect_at(campaign, SystemTime::now())
+    }
+
+    fn collect_at(
+        &self,
+        campaign: &str,
+        now: SystemTime,
+    ) -> (collect::Summary, Vec<serde_json::Value>) {
         let out = self.path("out");
-        let summary = collect::run(&collect::Options {
+        let opts = collect::Options {
             root: self.path(campaign),
             project: self.path("project"),
             out: out.clone(),
-        })
-        .unwrap();
+        };
+        let summary = collect::run_at(&opts, now).unwrap();
         let index = std::fs::read_to_string(out.join("index.jsonl")).unwrap();
         let rows: Vec<serde_json::Value> = index
             .lines()
@@ -270,6 +285,34 @@ fn a_campaign_records_every_input_and_makes_the_same_units_again() {
     changed.models[0].bytes += 1;
     changed.save(&site.path("one")).unwrap();
     assert!(Campaign::load(&site.path("one")).is_err());
+}
+
+/// The worker takes its own image's control only. The build that stages can have another lock.
+#[test]
+fn the_controls_sum_comes_from_the_lock_of_the_image_that_will_read() {
+    let site = Site::new(1);
+    let stage = |lock: &[u8]| {
+        std::fs::write(site.path("models.lock"), lock).unwrap();
+        stage::run(&site.stage("one"))
+    };
+    let line = |name: &str, sum: &str| {
+        format!("# a comment\ntessdata/{name}.traineddata https://models.example/{name} {sum}\n")
+    };
+    let sum = "d".repeat(64);
+    for lock in ["", &line("deu", &sum), &line("eng", "d")] {
+        let error = format!("{:#}", stage(lock.as_bytes()).unwrap_err());
+        assert!(error.contains("has no checksum of eng"), "{error}");
+    }
+    let error = format!("{:#}", stage(b"\xff").unwrap_err());
+    assert!(error.contains("is not a models.lock"), "{error}");
+    assert!(!site.path("one/campaign.json").exists());
+
+    let lock = line("eng", &sum);
+    stage(lock.as_bytes()).unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    assert_eq!(c.control.sha256, sum);
+    assert!(!usnm_ocr_worker::engine::MODELS_LOCK.contains(&sum));
+    assert_eq!(c.models_lock_sha256, sha256(lock.as_bytes()));
 }
 
 #[test]
@@ -424,8 +467,8 @@ async fn units_are_pinned_and_none_is_submitted_twice() {
             "--rsc_fpops_est 3e12",
             "--rsc_fpops_bound 3e14",
             "--priority 0",
-            "--wu_template templates/usnm_trial_v1_2_in",
-            "--result_template templates/usnm_trial_v1_2_out",
+            "--wu_template templates/usnm_trial_v2_2_in",
+            "--result_template templates/usnm_trial_v2_2_out",
         ] {
             assert!(has(args, pair), "{pair}: {args}");
         }
@@ -448,9 +491,12 @@ async fn units_are_pinned_and_none_is_submitted_twice() {
     assert_eq!(marker["workunit"], c.pages[0].workunit);
 
     let template = |name: &str| std::fs::read_to_string(site.path("project").join(name)).unwrap();
-    let input = template("templates/usnm_trial_v1_2_in");
-    // The scan and the models are for other units too; the models also stay on the computer.
+    let input = template("templates/usnm_trial_v2_2_in");
+    // The scan and the models are for other units too; the models also stay on the computer, for
+    // 28 days.
     assert_eq!(input.matches("<no_delete/>").count(), 3);
+    let kept = "<sticky/><sticky_lifetime>2419200</sticky_lifetime>";
+    assert_eq!(input.matches(kept).count(), 2);
     assert_eq!(input.matches("<sticky/>").count(), 2);
     assert_eq!(input.matches("<copy_file/>").count(), 4);
     for (n, name) in [JOB_FILE, "page", "model_0", "model_1"].iter().enumerate() {
@@ -458,7 +504,7 @@ async fn units_are_pinned_and_none_is_submitted_twice() {
             "<file_number>{n}</file_number><open_name>{name}</open_name>"
         )));
     }
-    let output = template("templates/usnm_trial_v1_2_out");
+    let output = template("templates/usnm_trial_v2_2_out");
     for name in [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE] {
         assert!(output.contains(&format!("<open_name>{name}</open_name>")));
     }
@@ -602,6 +648,48 @@ async fn a_submit_that_would_put_too_much_in_the_download_tree_copies_nothing() 
     assert_eq!(send(&opts).await.unwrap().submitted, 1);
 }
 
+/// BOINC looks for a file in its own directory of the tree. A copy in another one takes space, and
+/// saves none.
+#[tokio::test]
+async fn a_copy_in_the_wrong_directory_does_not_stand_in_for_a_planned_file() {
+    let site = Site::new(1);
+    site.tool("dir_hier_path", "echo \"download/3f/$1\"");
+    for name in ["one", "two"] {
+        stage::run(&site.stage(name)).unwrap();
+    }
+    let c = Campaign::load(&site.path("one")).unwrap();
+    let page = &c.pages[0];
+    let (scan, new) = (page.scan.bytes, site.new_bytes("one", 1));
+    std::fs::create_dir(site.path("project/download/a0")).unwrap();
+    let name = format!("usnm_trial_scan_{}", page.scan.sha256);
+    let wrong = site.path("project/download/a0").join(&name);
+    std::fs::copy(site.path("scans/a/1.jpg"), &wrong).unwrap();
+    let rest = format!("project/download/usnm_trial_model_{}", "e".repeat(64));
+    let rest = std::fs::File::create(site.path(&rest)).unwrap();
+
+    // One byte short for the whole of it, in either limit.
+    let opts = site.submit("one");
+    let free = MIN_FREE_BYTES + new - 1;
+    let error = submit::run(&opts, &|_| Ok(free)).await.unwrap_err();
+    assert!(error.to_string().contains("would leave less"), "{error}");
+    rest.set_len(MAX_TRIAL_BYTES - scan - new + 1).unwrap();
+    let error = send(&opts).await.unwrap_err().to_string();
+    let says = format!("would be 20000000001 bytes ({} there now, {new} new)", {
+        MAX_TRIAL_BYTES - new + 1
+    });
+    assert!(error.contains(&says), "{error}");
+    rest.set_len(MAX_TRIAL_BYTES - scan - new).unwrap();
+    assert_eq!(send(&opts).await.unwrap().submitted, 1);
+    let right = site.path("project/download/3f").join(&name);
+    assert_eq!(std::fs::read(right).unwrap(), std::fs::read(wrong).unwrap());
+
+    // What is in its own directory is there, and only the job of another campaign is new.
+    let job = site.path("two/units").join(doc(1)).join(JOB_FILE);
+    let job = std::fs::metadata(job).unwrap().len();
+    let error = send(&site.submit("two")).await.unwrap_err().to_string();
+    assert!(error.contains(&format!(" {job} new)")), "{error}");
+}
+
 #[tokio::test]
 async fn a_submit_that_would_leave_too_little_free_space_copies_nothing() {
     let site = Site::new(1);
@@ -633,7 +721,6 @@ async fn a_submit_that_would_leave_too_little_free_space_copies_nothing() {
 /// Something else may fill the disk while the step copies.
 #[tokio::test]
 async fn a_disk_that_fills_up_meanwhile_stops_the_pages_that_are_left() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let site = Site::new(3);
     stage::run(&site.stage("one")).unwrap();
     // The check of the whole, then one for each page.
@@ -784,6 +871,67 @@ async fn a_bad_scan_keeps_only_its_own_page_from_being_sent() {
     let s = send(&opts).await.unwrap();
     assert_eq!((s.submitted, s.already, s.skipped.len()), (3, 2, 0));
     assert_eq!(scans(), 5);
+}
+
+/// The copying of a large chunk takes a while, and a scan can go bad after the plan was made.
+#[tokio::test]
+async fn a_scan_that_goes_bad_during_the_submit_keeps_only_its_own_page_from_being_sent() {
+    let site = Site::new(4);
+    stage::run(&site.stage("one")).unwrap();
+    let scan = |n: usize| site.path(&format!("scans/a/{n}.jpg"));
+    // Asked once for the whole, then before each page.
+    let asked = AtomicUsize::new(0);
+    let free = |_: &Path| {
+        match asked.fetch_add(1, Ordering::Relaxed) {
+            1 => std::fs::remove_file(scan(1)).unwrap(),
+            3 => std::fs::write(scan(3), jpeg("scan X")).unwrap(),
+            _ => {}
+        }
+        Ok(u64::MAX)
+    };
+    let s = submit::run(&site.submit("one"), &free).await.unwrap();
+    assert_eq!((s.submitted, s.uncertain), (2, 0));
+    let skipped: Vec<_> = s.skipped.iter().map(|r| r.doc_id.clone()).collect();
+    assert_eq!(skipped, [doc(1), doc(3)]);
+    assert!(s.skipped[0].reason.contains("holds a/1.jpg"), "{s:?}");
+    assert!(s.skipped[1].reason.contains("campaign.json"), "{s:?}");
+    // Nothing of the two is on the server, nor a marker of theirs.
+    let c = Campaign::load(&site.path("one")).unwrap();
+    for (n, sent) in [(1, false), (2, true), (3, false), (4, true)] {
+        let page = &c.pages[n - 1];
+        for name in [
+            format!("{}_json", page.workunit),
+            format!("usnm_trial_scan_{}", page.scan.sha256),
+        ] {
+            let path = site.path("project/download").join(name);
+            assert_eq!(path.exists(), sent, "{n}: {path:?}");
+        }
+        let unit = site.path("one/units").join(doc(n));
+        assert_eq!(unit.join("submitted").exists(), sent, "{n}");
+        assert!(!unit.join("submitting").exists(), "{n}");
+    }
+    assert_eq!(site.created().len(), 2);
+
+    for n in [1, 3] {
+        std::fs::write(scan(n), jpeg(&format!("scan {n}"))).unwrap();
+    }
+    let s = send(&site.submit("one")).await.unwrap();
+    assert_eq!((s.submitted, s.already, s.skipped.len()), (2, 2, 0));
+}
+
+/// A download tree that takes no scan is no page's own trouble.
+#[tokio::test]
+async fn a_good_scan_that_cannot_be_copied_stops_the_submit() {
+    let site = Site::new(2);
+    stage::run(&site.stage("one")).unwrap();
+    // The scans' directory is a file.
+    let dirs = "case $1 in *_scan_*) d=3f/ ;; *) d= ;; esac; echo \"download/$d$1\"";
+    site.tool("dir_hier_path", dirs);
+    std::fs::write(site.path("project/download/3f"), "").unwrap();
+    assert!(send(&site.submit("one")).await.is_err());
+    assert!(site.created().is_empty());
+    std::fs::remove_file(site.path("project/download/3f")).unwrap();
+    assert_eq!(send(&site.submit("one")).await.unwrap().submitted, 2);
 }
 
 /// What is wrong in the download tree is for a person. It is left as it is, and no other page
@@ -995,6 +1143,69 @@ async fn a_whole_result_counts_beside_the_mark_of_an_interrupted_assimilator() {
     assert_eq!(rows[1]["status"], "failed");
 }
 
+/// The mark can outlive the result that it stood beside.
+#[tokio::test]
+async fn a_finished_page_keeps_its_line_when_only_the_mark_is_left() {
+    let site = Site::new(1);
+    stage::run(&site.stage("one")).unwrap();
+    send(&site.submit("one")).await.unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    let spool = |end: &str| {
+        let unit = &c.pages[0].workunit;
+        site.path(&format!("project/results/7301/{unit}{end}"))
+    };
+    site.return_page(&c, 1, "eng");
+    std::fs::write(spool("_no_output_files"), "").unwrap();
+    let before = site.collect("one");
+    assert_eq!(before.0.collected, 1);
+    // One file at a time, as a clean-up that is stopped leaves them.
+    for name in [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE] {
+        std::fs::remove_file(spool(&format!("__file_{name}"))).unwrap();
+        assert_eq!(site.collect("one"), before);
+    }
+    // BOINC's word on a unit that it gave up still comes first.
+    std::fs::write(spool("_error"), "").unwrap();
+    assert_eq!(site.collect("one").0.failed, 1);
+}
+
+/// The assimilator goes on when it can't move one of a unit's files, and leaves no mark of it.
+#[tokio::test]
+async fn a_part_of_a_result_is_refused_once_the_rest_can_no_longer_come() {
+    let site = Site::new(2);
+    stage::run(&site.stage("one")).unwrap();
+    send(&site.submit("one")).await.unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    site.return_page(&c, 1, "eng");
+    let unit = &c.pages[0].workunit;
+    let spool = site.path("project/results/7301");
+    let layouts = spool.join(format!("{unit}__file_{LAYOUTS_FILE}"));
+    std::fs::rename(&layouts, site.path("layouts")).unwrap();
+    // The time a file was written isn't the time it was moved.
+    let texts = std::fs::File::options()
+        .write(true)
+        .open(spool.join(format!("{unit}__file_{TEXTS_FILE}")))
+        .unwrap();
+    texts.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+
+    let after = |minutes: u64| {
+        let now = SystemTime::now() + Duration::from_secs(minutes * 60);
+        site.collect_at("one", now)
+    };
+    let says = format!("only 2 of 3 output files: {RESULT_FILE}, {TEXTS_FILE}");
+    for (minutes, status) in [(0, "pending"), (59, "pending"), (61, "refused")] {
+        let (_, rows) = after(minutes);
+        assert_eq!(rows[0]["status"], status, "{minutes}");
+        assert_eq!(rows[0]["reason"], says.as_str(), "{minutes}");
+        // Nothing of the other unit has come, however long that is.
+        assert_eq!(rows[1]["status"], "pending", "{minutes}");
+        assert!(rows[1].get("reason").is_none(), "{}", rows[1]);
+    }
+    // The last file may still be put there by hand.
+    std::fs::rename(site.path("layouts"), &layouts).unwrap();
+    let (summary, _) = after(120);
+    assert_eq!((summary.collected, summary.refused), (1, 0));
+}
+
 /// The files of a finished campaign are removed from the server in the end, and its index is then
 /// the only record of what became of its pages.
 #[tokio::test]
@@ -1090,7 +1301,8 @@ async fn the_command_line_takes_scans_from_several_directories() {
         format!(
             "trial stage --root {dir}/one --scans {scans} --pages {dir}/pages.jsonl \
              --model first={dir}/first.traineddata --campaign one \
-             --engine-image sha256:{sum} --engine-base sha256:{sum} --engine-base sha256:{other}"
+             --engine-image sha256:{sum} --engine-models-lock {dir}/models.lock \
+             --engine-base sha256:{sum} --engine-base sha256:{other}"
         )
     };
     let error = run(stage(&format!("{dir}/none"))).await.unwrap_err();

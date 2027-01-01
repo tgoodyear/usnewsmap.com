@@ -28,6 +28,10 @@ pub enum TrialCommands {
         /// The worker image's full digest (sha256:...), the pinned engine build.
         #[arg(long)]
         engine_image: String,
+        /// The file /opt/tessdata/models.lock out of that image. The control's checksum is read
+        /// from it.
+        #[arg(long)]
+        engine_models_lock: PathBuf,
         /// The Tesseract image the worker image was built on (its TESSERACT_IMAGE). Give it once
         /// for each processor kind the worker image has.
         #[arg(long = "engine-base", required = true)]
@@ -103,6 +107,7 @@ pub(super) async fn run_with(command: TrialCommands, free: FreeBytes<'_>) -> any
             models,
             campaign,
             engine_image,
+            engine_models_lock,
             engine_bases,
             engine_version,
             timeout_secs,
@@ -115,6 +120,7 @@ pub(super) async fn run_with(command: TrialCommands, free: FreeBytes<'_>) -> any
                 models,
                 campaign,
                 engine_image,
+                engine_models_lock,
                 engine_bases,
                 engine_version,
                 timeout_secs,

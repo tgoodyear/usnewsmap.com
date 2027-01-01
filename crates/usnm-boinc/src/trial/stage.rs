@@ -16,6 +16,7 @@ use usnm_ocr_contract::trial::{
 };
 
 const MAX_PAGES_FILE: usize = 64 << 20;
+const MAX_MODELS_LOCK: usize = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -25,6 +26,8 @@ pub struct Options {
     pub models: Vec<(String, PathBuf)>,
     pub campaign: String,
     pub engine_image: String,
+    /// The models.lock in `engine_image`. This build's own can be another image's.
+    pub engine_models_lock: PathBuf,
     pub engine_bases: Vec<String>,
     pub engine_version: String,
     pub timeout_secs: u32,
@@ -78,6 +81,24 @@ fn usable_scan(scans: &[PathBuf], path: &Path) -> anyhow::Result<Scan> {
     })
 }
 
+/// The control's sum in the image's models.lock, and the sum of that file.
+fn control(lock: &Path) -> anyhow::Result<(Control, String)> {
+    let bytes = read(lock, MAX_MODELS_LOCK)?;
+    let sum = sha256(&bytes);
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("{} is not a models.lock", lock.display()))?;
+    let control = locked_sum(&text, CONTROL)
+        .filter(|s| is_sha256(s))
+        .with_context(|| format!("{} has no checksum of {CONTROL}", lock.display()))?;
+    Ok((
+        Control {
+            name: CONTROL.into(),
+            sha256: control.to_owned(),
+        },
+        sum,
+    ))
+}
+
 pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     check_campaign(&opts.campaign)?;
     ensure!(
@@ -111,6 +132,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     );
     let distinct: BTreeSet<_> = rows.iter().map(|r| &r.doc_id).collect();
     ensure!(distinct.len() == rows.len(), "--pages lists a page twice");
+    let (control, models_lock_sha256) = control(&opts.engine_models_lock)?;
 
     let mut models = Vec::new();
     for (name, path) in &opts.models {
@@ -136,12 +158,8 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
             dpi: 300,
             timeout_secs: opts.timeout_secs,
         },
-        control: Control {
-            name: CONTROL.into(),
-            sha256: locked_sum(CONTROL)
-                .context("models.lock has no control model")?
-                .to_owned(),
-        },
+        control,
+        models_lock_sha256,
         models,
         pages: vec![],
         refused: vec![],
