@@ -1051,6 +1051,8 @@ PY
          limit=0 ;;
     esac
     if [ "$limit" != 0 ]; then
+      # The command starts nothing after 90 s and the server ends what it started. The outer limit
+      # is for a command that cannot stop.
       timeout 120 usnm-boinc start-failures --mysql-defaults-file "$mycnf" \
         --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database "$DB_NAME" \
         ${limit_args[@]+"${limit_args[@]}"} >&2 ||

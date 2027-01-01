@@ -7,10 +7,19 @@
 //! nothing here lifts the limit. BOINC's own quota takes off only 1 per failure.
 use crate::{failed_result::unhex, readings::purged, recall::Database};
 use anyhow::{ensure, Context};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 /// Newest finished results that must all be start failures.
 const FAILURES: usize = 3;
+/// How old the oldest of them may be. `archive_history.py` can remove a published success from the
+/// database 24 hours after its last write (`DEFAULT_MIN_AGE_HOURS`) and keeps a failure for longer,
+/// so older failures can look as if they came in a row.
+const WITHIN_SECS: u64 = 24 * 3600;
+/// No statement starts later than this. The bridge ends the command after 120 seconds.
+const DEADLINE: Duration = Duration::from_secs(90);
 /// Results in one query for their logs, each at most 128 KiB of hex.
 const LOGS_PER_QUERY: usize = 24;
 /// BOINC's `RESULT_OUTCOME_CLIENT_ERROR`.
@@ -27,9 +36,9 @@ pub struct StartFailuresArgs {
 
 /// The newest finished results of every pair of computer and app version whose last report was a
 /// failure and that isn't limited yet. Results that say nothing about the program (no reply, not
-/// needed, detached) are left out. BOINC stores the time of a report in whole seconds, so every
-/// result that shares the last one's second comes along: their order is not known. Negative
-/// version ids are a volunteer's own programs.
+/// needed, detached) are left out. Only reports of the last `WITHIN_SECS` count. BOINC stores the
+/// time of a report in whole seconds, so every result that shares the last one's second comes
+/// along: their order is not known. Negative version ids are a volunteer's own programs.
 ///
 /// A validated older success raises `consecutive_valid` again, which puts the limit off until the
 /// next failure sets it back to 0.
@@ -40,7 +49,8 @@ fn newest_sql() -> String {
          SELECT r.id, r.outcome, r.exit_status, r.received_time, \
          RANK() OVER (ORDER BY r.received_time DESC) AS place FROM result r \
          WHERE r.hostid=h.host_id AND r.app_version_id=h.app_version_id \
-         AND r.server_state=5 AND r.outcome IN (1,{CLIENT_ERROR},6)) n ON n.place<={FAILURES} \
+         AND r.server_state=5 AND r.outcome IN (1,{CLIENT_ERROR},6) \
+         AND r.received_time>UNIX_TIMESTAMP()-{WITHIN_SECS}) n ON n.place<={FAILURES} \
          WHERE h.app_version_id>0 AND h.consecutive_valid=0 AND h.max_jobs_per_day>1 \
          ORDER BY h.host_id, h.app_version_id, n.received_time DESC, n.id DESC"
     )
@@ -79,6 +89,20 @@ fn limit_sql(host: u64, version: u64, seen: &[Attempt]) -> String {
     )
 }
 
+/// The statement with its time limits on the server, or an error once `elapsed` is past the
+/// deadline. Ending the client doesn't end its statement on the server, so without them a limit
+/// that waited for a lock could be set after the step had already reported that it failed.
+fn bounded(sql: &str, elapsed: Duration) -> anyhow::Result<String> {
+    ensure!(
+        elapsed < DEADLINE,
+        "out of time; the next run does the rest"
+    );
+    Ok(format!(
+        "SET SESSION max_execution_time=20000, innodb_lock_wait_timeout=5, lock_wait_timeout=5; \
+         {sql}"
+    ))
+}
+
 /// A finished result of one computer and app version.
 struct Attempt {
     id: u64,
@@ -94,7 +118,11 @@ fn may_be_start_failure(outcome: u8, exit_status: i64) -> bool {
 
 /// Lists the limits as JSON lines, with a summary last; sets them only with `--apply`.
 pub async fn run(args: StartFailuresArgs) -> anyhow::Result<()> {
-    let query = async |sql: String| args.database.query(&sql).await;
+    let start = Instant::now();
+    let query = async |sql: String| {
+        let sql = bounded(&sql, start.elapsed())?;
+        args.database.query(&sql).await
+    };
     run_with(args.apply, query, |line| println!("{line}")).await
 }
 
@@ -396,6 +424,22 @@ mod tests {
         assert_eq!(limited().await, 0, "the limit holds");
         quota.set(49_997);
         assert_eq!((limited().await, quota.get()), (1, 1));
+    }
+
+    /// The archive removes a published success after a day and keeps the failures around it.
+    #[test]
+    fn failures_older_than_a_day_do_not_count() {
+        assert!(newest_sql().contains("AND r.received_time>UNIX_TIMESTAMP()-86400) n ON"));
+    }
+
+    #[test]
+    fn a_statement_ends_on_the_server_before_the_step_does() {
+        let sql = bounded("SELECT 1", Duration::from_secs(89)).unwrap();
+        let (limits, rest) = sql.split_once("; ").unwrap();
+        assert_eq!(rest, "SELECT 1");
+        assert!(limits.starts_with("SET SESSION max_execution_time=20000,"));
+        assert!(limits.contains(" innodb_lock_wait_timeout=5,"));
+        assert!(bounded("SELECT 1", DEADLINE).is_err());
     }
 
     #[tokio::test]

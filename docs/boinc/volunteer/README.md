@@ -711,9 +711,9 @@ A task that fails within a second may have one of these two messages. To see it,
 
 **`(0x2)`: "The system cannot find the file specified", or `file missing`.** The program was downloaded, but its file was gone when the task should have started. Antivirus software that moved the file away would explain this, though we have not confirmed it on any computer. Your antivirus program's history shows whether it did.
 
-In both cases, leave your security settings as they are. You don't need to do anything in BOINC either. The project sees these failures. After three in a row it sends your computer no more than one task a day for that program, to find out whether it starts now. Your computer can still get work for other programs, and a new version of the blocked one is tried afresh. If Windows blocks all our programs, your computer will have little or no work from us. You can leave the project attached, or remove it like any other project.
+In both cases, leave your security settings as they are. You don't need to do anything in BOINC either. The project sees these failures. When three in a row come in within a day, it can limit your computer to about one task a day for that program, to find out whether it starts now. The limit is set at the project's next check, so tasks that were already sent may still fail, and now and then a few more can arrive. Your computer can still get work for other programs, and a new version of the blocked one is tried afresh. If Windows blocks all our programs, your computer will have little or no work from us. You can leave the project attached, or remove it like any other project.
 
-A message that no usable GPU was found is something else: the program did start. See the GPU requirements for your system above.
+A message that no usable GPU was found is something else. Our main program did start, but it found no GPU it could use, or the part that looks for one did not work. See the GPU requirements for your system above.
 
 ## Detach
 
