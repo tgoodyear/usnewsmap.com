@@ -9,6 +9,7 @@ use crate::trial::{
 };
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read as _;
 
@@ -84,6 +85,25 @@ pub enum Binarisation {
         /// `thresholding_kfactor`.
         kfactor_milli: u32,
     },
+}
+
+/// What the worker makes of a page's scan before Tesseract reads it, in
+/// `usnm_boinc::trial::prepare`. Each has fixed values. The form has the scan's size in pixels, so
+/// the boxes of every reading can be compared. Tesseract reads a form as it reads a scan, and so
+/// also makes one that is black and white already black and white again, as [`Settings`] say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preparation {
+    /// Tesseract gets the scan itself, as production's does.
+    None,
+    /// Divided by the paper's grey, so that the paper is white.
+    Flat80,
+    /// Black and white by Wolf's threshold.
+    Wolf,
+    /// The same after the contrast was evened out (CLAHE).
+    Clahewolf,
+    /// Smoothed, but not across edges.
+    Bilateral,
 }
 
 /// Everything a variant can change. Each is a parameter of Tesseract 5.5.0 and none of them makes
@@ -575,6 +595,28 @@ pub struct Reading {
     pub seconds: Option<f64>,
     pub cpu_seconds: Option<f64>,
     pub peak_rss_kib: Option<u64>,
+}
+
+/// A prepared form. The form itself is not returned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prepared {
+    /// [`Prepared::sum`].
+    pub sha256: String,
+    /// The time to decode the scan and to make the form. Readings of a page that share a form
+    /// have the same.
+    pub seconds: f64,
+}
+impl Prepared {
+    /// The sha256 of a grey picture: its width and its height, each as 4 bytes with the lowest
+    /// first, and then one byte for each pixel, row by row from the top.
+    pub fn sum(width: u32, height: u32, pixels: &[u8]) -> String {
+        let mut sum = Sha256::new();
+        sum.update(width.to_le_bytes());
+        sum.update(height.to_le_bytes());
+        sum.update(pixels);
+        sum.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
