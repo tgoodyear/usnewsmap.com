@@ -170,20 +170,19 @@ struct Unit<'a> {
     notice: Vec<u8>,
 }
 
-/// The notice of a bundle: each distinct crop notice once, in page order.
-fn bundle_notice(notices: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
+/// Each distinct crop notice once, in crop order.
+fn merge_notices<'a>(notices: impl IntoIterator<Item = &'a Vec<u8>>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for n in notices {
-        if seen.insert(*n) {
+        if seen.insert(n) {
             if !out.is_empty() {
                 out.push(b'\n');
             }
             out.extend_from_slice(n);
         }
     }
-    ensure!(out.len() <= MAX_NOTICE, "source notices exceed size limit");
-    Ok(out)
+    out
 }
 
 /// A bundle with its `page.jpg` and `NOTICE.txt` bytes.
@@ -197,7 +196,8 @@ struct Packed {
 struct Group {
     job: Job,
     image: Vec<u8>,
-    notice: Vec<u8>,
+    /// Each crop's own notice, so that a unit repeats none its pages share.
+    notices: Vec<Vec<u8>>,
     /// Each crop's image file, in the page's crop order.
     files: Vec<Input>,
 }
@@ -224,12 +224,11 @@ fn group(
             && end - start < per_page
             && same(&entries[start], &entries[end])
             && bytes + images[end].len() <= MAX_SCAN
+            && merge_notices(&notices[start..=end]).len() <= MAX_NOTICE
         {
             bytes += images[end].len();
             end += 1;
         }
-        let parts: Vec<&[u8]> = notices[start..end].iter().map(Vec::as_slice).collect();
-        let notice = bundle_notice(&parts)?;
         let image = images[start..end].concat();
         let mut job = entries[start].job.clone();
         if end - start > 1 {
@@ -237,6 +236,7 @@ fn group(
                 .iter()
                 .flat_map(|e| e.job.crops.iter().cloned())
                 .collect();
+            let notice = merge_notices(&notices[start..end]);
             job.input = Input::of(&image, &format!("benchmark:{}", sha256(&notice)));
             job.id = job.identity()?;
             job.validate()?;
@@ -244,7 +244,7 @@ fn group(
         out.push(Group {
             job,
             image,
-            notice,
+            notices: notices[start..end].to_vec(),
             files: entries[start..end]
                 .iter()
                 .map(|e| e.job.input.clone())
@@ -293,13 +293,16 @@ fn unit_job(pages: &[Group], blob: Input, precut: bool) -> anyhow::Result<Job> {
     })
 }
 
-/// Whether `pages` make a unit the workers accept: its crops, its images, its `qwen.json` and
-/// its longest `readings.json` are each within their limits.
+/// Whether `pages` make a unit the workers accept: its crops, its images, its notices, its
+/// `qwen.json` and its longest `readings.json` are each within their limits.
 fn fits(pages: &[Group], precut: bool) -> anyhow::Result<bool> {
     let jobs: Vec<Job> = pages.iter().map(|p| p.job.clone()).collect();
     let crops: usize = jobs.iter().map(|j| j.crops.len()).sum();
     let bytes: usize = pages.iter().map(|p| p.image.len()).sum();
     if crops > MAX_BUNDLE_CROPS || bytes > usnm_ocr_contract::quality::MAX_BUNDLE_SCAN {
+        return Ok(false);
+    }
+    if merge_notices(pages.iter().flat_map(|p| &p.notices)).len() > MAX_NOTICE {
         return Ok(false);
     }
     let json = if precut {
@@ -336,8 +339,7 @@ fn pack(pages: &[Group], size: usize, precut: bool) -> anyhow::Result<Vec<Packed
         for p in unit {
             image.extend_from_slice(&p.image);
         }
-        let parts: Vec<&[u8]> = unit.iter().map(|p| p.notice.as_slice()).collect();
-        let notice = bundle_notice(&parts)?;
+        let notice = merge_notices(unit.iter().flat_map(|p| &p.notices));
         let blob = Input::of(&image, &format!("benchmark:{}", sha256(&notice)));
         let job = unit_job(unit, blob, precut)?;
         job.validate()?;
@@ -1272,6 +1274,63 @@ mod tests {
             .collect();
         // A fourth page of 64 would make the longest `readings.json` larger than MAX_READINGS.
         assert_eq!(sizes, [192, 68]);
+    }
+
+    /// Stages one crop per letter of `sources`, each letter a source with its own 20,000-byte
+    /// attribution, and returns each unit's sources in crop order with its `NOTICE.txt`.
+    fn units_by_source(sources: &str, crops_per_page: usize) -> Vec<(String, String)> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = fixture_n(tmp.path(), sources.len());
+        opts.bundle_size = MAX_BUNDLE_PAGES;
+        opts.crops_per_page = crops_per_page;
+        let path = opts.crops.parent().unwrap().join("manifest.jsonl");
+        let mut source_of = HashMap::new();
+        let rows: Vec<String> = score::read_jsonl(&path)
+            .unwrap()
+            .into_iter()
+            .zip(sources.chars())
+            .map(|(mut row, source)| {
+                source_of.insert(row["crop_id"].as_str().unwrap().to_string(), source);
+                row["source_attribution"] = source.to_string().repeat(20_000).into();
+                row.to_string()
+            })
+            .collect();
+        std::fs::write(&path, rows.join("\n")).unwrap();
+        staged(&opts)
+            .bundles
+            .iter()
+            .map(|b| {
+                let dir = units(&opts.root).join(&b.job.id);
+                let notice = std::fs::read_to_string(dir.join(NOTICE_FILE)).unwrap();
+                assert!(notice.len() <= MAX_NOTICE);
+                assert_eq!(
+                    b.job.input.source,
+                    format!("benchmark:{}", sha256(notice.as_bytes()))
+                );
+                (b.crops.iter().map(|c| source_of[c]).collect(), notice)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_unit_names_each_source_once_and_ends_before_its_notices_pass_their_limit() {
+        // Three sources fit a notice. The pages [A, B] and [B, C] share B, which counts once.
+        let shared = units_by_source("ABBC", 2);
+        assert_eq!(shared.len(), 1);
+        for source in ["A", "B", "C"] {
+            assert_eq!(shared[0].1.matches(&source.repeat(20_000)).count(), 1);
+        }
+        let sources = |crops, per_page| -> Vec<String> {
+            units_by_source(crops, per_page)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect()
+        };
+        // A fourth source starts another unit, with one crop a page, several, or a page that
+        // would itself hold too many.
+        assert_eq!(sources("ABCDE", 1), ["ABC", "DE"]);
+        assert_eq!(sources("ABCDE", 2), ["AB", "CDE"]);
+        assert_eq!(sources("ABCDE", 5), ["ABC", "DE"]);
     }
 
     #[test]
