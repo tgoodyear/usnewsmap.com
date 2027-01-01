@@ -79,8 +79,17 @@ def after_submit(camp, inc):
     names = os.listdir(units) if os.path.isdir(units) else []
     wanted = set(docs)
     own = [n for n in names if n.startswith("bundle-") and named_doc(n) in wanted]
-    covered = set()
-    for group in (own, [n for n in names if n not in own]):
+    # Every other unsubmitted one is read too, even once the chunk's pages are covered: staging it
+    # again may need this chunk's scans. Submitted ones are read only while a page is still missing.
+    mine = set(own)
+    rest = [n for n in names if n not in mine]
+    sent = [n for n in rest if os.path.exists(os.path.join(units, n, "submitted"))]
+    done = set(sent)
+    unsent = [n for n in rest if n not in done]
+    covered, left = set(), docs
+    for group in (own, unsent, sent):
+        if group is sent and not left:
+            break
         for n in group:
             b = os.path.join(units, n)
             if not os.path.isfile(os.path.join(b, "quality.json")):
@@ -102,9 +111,7 @@ def after_submit(camp, inc):
             covered.update(members)
         left = [d for d in docs if d not in covered
                 and not any(os.path.exists(os.path.join(camp, t, d, "missing")) for t in ("pages", "units"))]
-        if not left:
-            break
-    else:
+    if left:
         fail(f"{len(left)} pages are in no submitted unit (first {left[0]}); nothing freed")
     # The shipper receives the next chunk while this one stages and submits: a page that chunk
     # holds too keeps its scan and texts, so its stage never has to ask LoC.

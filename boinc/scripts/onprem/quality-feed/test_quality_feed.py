@@ -198,6 +198,9 @@ class FeedTest(unittest.TestCase):
             # Exit code 3 says another chunk's bundle holds it, so the shipper tries again later.
             "another's, not submitted": ([(doc, [doc], True), (second, [second], True), (bundle, [other, doc], False)],
                                          "3"),
+            # Also when this chunk's own bundles already cover every page.
+            "covered, and another's not submitted": ([(f"bundle-00001-{doc}", [doc, second], True),
+                                                      (bundle, [other, doc], False)], "3"),
         }
         for name, (units, error) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as d:

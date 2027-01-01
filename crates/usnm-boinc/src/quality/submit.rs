@@ -404,16 +404,9 @@ async fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
 async fn units_of_samples(
     project: &Path,
     dir: &Path,
-    samples: &[PathBuf],
+    order: &BTreeMap<String, usize>,
     among: Option<Vec<PathBuf>>,
 ) -> anyhow::Result<(Vec<PathBuf>, BTreeMap<String, Stamp>)> {
-    let mut order = BTreeMap::new();
-    for (i, sample) in samples.iter().enumerate() {
-        for row in crate::assess::read_sample(sample)? {
-            order.entry(row.doc_id).or_insert(i);
-        }
-    }
-    ensure!(!order.is_empty(), "no pages in --sample");
     let paths = match among {
         Some(paths) => paths,
         None => std::fs::read_dir(dir)
@@ -482,22 +475,38 @@ async fn units_of_samples(
     Ok((found, read_others))
 }
 
-fn sample_sums(samples: &[PathBuf]) -> anyhow::Result<Vec<String>> {
-    samples
-        .iter()
-        .map(|s| Ok(hash_file(s, usize::MAX - 1)?.1))
-        .collect()
+/// The samples' pages, each with the number of the first sample that holds it, and the samples'
+/// sha256. Both come from one read of each file: a sample replaced in between can't be recorded
+/// with the units of the one before it.
+struct Samples {
+    order: BTreeMap<String, usize>,
+    sums: Vec<String>,
+}
+
+fn load_samples(samples: &[PathBuf]) -> anyhow::Result<Samples> {
+    let (mut order, mut sums) = (BTreeMap::new(), Vec::new());
+    for (i, sample) in samples.iter().enumerate() {
+        let bytes = read(sample, usize::MAX - 1)?;
+        sums.push(hash_reader(&mut bytes.as_slice())?.1);
+        let text =
+            std::str::from_utf8(&bytes).with_context(|| format!("reading {}", sample.display()))?;
+        for row in crate::assess::parse_sample(text)? {
+            order.entry(row.doc_id).or_insert(i);
+        }
+    }
+    ensure!(!order.is_empty(), "no pages in --sample");
+    Ok(Samples { order, sums })
 }
 
 fn record_selection(
     root: &Path,
-    samples: &[PathBuf],
+    sums: Vec<String>,
     units: &[PathBuf],
     others: BTreeMap<String, Stamp>,
 ) -> anyhow::Result<()> {
     let record = Selected {
         v: SELECTED_VERSION,
-        samples: sample_sums(samples)?,
+        samples: sums,
         units: units
             .iter()
             .filter_map(|u| Some(u.file_name()?.to_str()?.to_owned()))
@@ -507,13 +516,12 @@ fn record_selection(
     atomic(&root.join(SELECTED_FILE), &serde_json::to_vec(&record)?)
 }
 
-/// The directories [`record_selection`] recorded, when it covered every one of `samples` and each
+/// The directories [`record_selection`] recorded, when it covered every sample of `sums` and each
 /// directory still holds a job, then every directory the record doesn't settle: staging may have
 /// added or rewritten a unit since. `None` when the whole campaign must be searched.
-fn recorded_selection(root: &Path, dir: &Path, samples: &[PathBuf]) -> Option<Vec<PathBuf>> {
+fn recorded_selection(root: &Path, dir: &Path, sums: &[String]) -> Option<Vec<PathBuf>> {
     let record = read(&root.join(SELECTED_FILE), MAX_SELECTED_JSON).ok()?;
     let record: Selected = serde_json::from_slice(&record).ok()?;
-    let sums = sample_sums(samples).ok()?;
     if record.v != SELECTED_VERSION || !sums.iter().all(|s| record.samples.contains(s)) {
         return None;
     }
@@ -557,13 +565,14 @@ pub async fn run_selected(
     let names = if opts.samples.is_empty() {
         crate::selection::units(&dir, JOB_FILE, members)?
     } else {
+        let Samples { order, sums } = load_samples(&opts.samples)?;
         let among = match opts.files {
-            Files::Prechecked => recorded_selection(&opts.root, &dir, &opts.samples),
+            Files::Prechecked => recorded_selection(&opts.root, &dir, &sums),
             Files::Copy | Files::Only => None,
         };
-        let (found, others) = units_of_samples(&project, &dir, &opts.samples, among).await?;
+        let (found, others) = units_of_samples(&project, &dir, &order, among).await?;
         if opts.files == Files::Only {
-            record_selection(&opts.root, &opts.samples, &found, others)?;
+            record_selection(&opts.root, sums, &found, others)?;
         }
         found
     };
@@ -1052,25 +1061,17 @@ mod tests {
         atomic(&sent.join("submitted"), b"").unwrap();
         bundle(3, b"{");
         let wanted = sample(tmp.path(), "sample.jsonl", &[&docs[0], &docs[1]]);
+        let order = load_samples(&[wanted]).unwrap().order;
         assert_eq!(
-            units_of_samples(tmp.path(), tmp.path(), &[wanted], None)
+            units_of_samples(tmp.path(), tmp.path(), &order, None)
                 .await
                 .unwrap()
                 .0,
             vec![named, holds]
         );
         let empty = sample(tmp.path(), "empty.jsonl", &[]);
-        assert!(units_of_samples(tmp.path(), tmp.path(), &[empty], None)
-            .await
-            .is_err());
-        assert!(units_of_samples(
-            tmp.path(),
-            tmp.path(),
-            &[tmp.path().join("none.jsonl")],
-            None
-        )
-        .await
-        .is_err());
+        assert!(load_samples(&[empty]).is_err());
+        assert!(load_samples(&[tmp.path().join("none.jsonl")]).is_err());
     }
 
     #[cfg(unix)]
@@ -1095,8 +1096,9 @@ mod tests {
             sample(tmp.path(), "first.jsonl", &[&docs[2]]),
             sample(tmp.path(), "second.jsonl", &[&docs[0], &docs[1]]),
         ];
+        let order = load_samples(&samples).unwrap().order;
         assert_eq!(
-            units_of_samples(tmp.path(), tmp.path(), &samples, None)
+            units_of_samples(tmp.path(), tmp.path(), &order, None)
                 .await
                 .unwrap()
                 .0,
@@ -1176,7 +1178,7 @@ mod tests {
         let dir = units(&opts.root);
         let found = |samples: &[&PathBuf]| -> Option<Vec<PathBuf>> {
             let samples: Vec<PathBuf> = samples.iter().map(|s| (*s).clone()).collect();
-            recorded_selection(&opts.root, &dir, &samples)
+            recorded_selection(&opts.root, &dir, &load_samples(&samples).unwrap().sums)
         };
         let both = Some(vec![dirs[0].clone(), dirs[1].clone()]);
         assert_eq!(found(&[&first, &second]), both);
@@ -1195,16 +1197,16 @@ mod tests {
 
         // A record that names a directory outside the campaign's, or one that is gone, isn't used.
         for name in ["../units/x", "..", "gone"] {
+            let sums = load_samples(std::slice::from_ref(&second)).unwrap().sums;
             let record = Selected {
                 v: SELECTED_VERSION,
-                samples: sample_sums(std::slice::from_ref(&second)).unwrap(),
+                samples: sums.clone(),
                 units: vec![name.into()],
                 others: BTreeMap::new(),
             };
             let bytes = serde_json::to_vec(&record).unwrap();
             atomic(&opts.root.join(SELECTED_FILE), &bytes).unwrap();
-            let samples = std::slice::from_ref(&second);
-            assert_eq!(recorded_selection(&opts.root, &dir, samples), None);
+            assert_eq!(recorded_selection(&opts.root, &dir, &sums), None);
         }
     }
 
@@ -1221,7 +1223,8 @@ mod tests {
         assert_eq!(run(&opts).await.unwrap().pending, 1);
         atomic(&dirs[1].join(JOB_FILE), &job).unwrap();
         let dir = units(&opts.root);
-        let looked_at = || recorded_selection(&opts.root, &dir, &opts.samples).unwrap();
+        let sums = load_samples(&opts.samples).unwrap().sums;
+        let looked_at = || recorded_selection(&opts.root, &dir, &sums).unwrap();
         assert_eq!(looked_at(), vec![dirs[0].clone(), dirs[1].clone()]);
         // A unit whose job was written again is looked into again.
         let other = std::fs::read(dirs[2].join(JOB_FILE)).unwrap();

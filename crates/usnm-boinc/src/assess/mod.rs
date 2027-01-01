@@ -63,7 +63,10 @@ pub fn units(root: &Path, mode: usnm_ocr_contract::assess::Mode) -> PathBuf {
 }
 
 pub fn read_sample(path: &Path) -> anyhow::Result<Vec<SampleRow>> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {path:?}"))?;
+    parse_sample(&std::fs::read_to_string(path).with_context(|| format!("reading {path:?}"))?)
+}
+
+pub fn parse_sample(text: &str) -> anyhow::Result<Vec<SampleRow>> {
     text.lines()
         .filter(|l| !l.trim().is_empty())
         .enumerate()
