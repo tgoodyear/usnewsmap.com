@@ -365,11 +365,15 @@ impl Fx {
 
     /// The same journal and page in the live hand-off.
     async fn put_live(&self) {
-        let prefix = format!("dispatch/jobs/{}", self.id());
+        self.put_live_record(&self.parent).await;
+    }
+
+    async fn put_live_record(&self, record: &Record) {
+        let prefix = format!("dispatch/jobs/{}", record.job.id);
         self.handoff
             .put(
                 &format!("{prefix}/record.json"),
-                serde_json::to_vec_pretty(&self.parent).unwrap(),
+                serde_json::to_vec_pretty(record).unwrap(),
                 "application/json",
             )
             .await
@@ -1860,9 +1864,13 @@ async fn a_list_reports_each_job_and_a_refusal_stops_none_of_the_others() {
 async fn a_slow_class_list_proves_each_job_in_the_database() {
     let fx = Fx::new().await;
     fx.put_live().await;
+    // The first is a parent like the other, of another page, that the proof does not cover.
+    let mut uncovered = fx.parent.clone();
+    uncovered.job.message.page = uncovered.job.message.page.replace("seq-1", "seq-2");
+    uncovered.job.id = uncovered.job.identity().unwrap();
+    fx.put_live_record(&uncovered).await;
+    let jobs = [uncovered.job.id.clone(), fx.id().to_owned()];
     let stores = fx.stores(true);
-    // The first has no journal, so it is refused.
-    let jobs = ["0".repeat(64), fx.id().to_owned()];
     let request = fx.request(None);
 
     // A proof too old for one job is too old for the list: nothing is made.
@@ -1883,6 +1891,15 @@ async fn a_slow_class_list_proves_each_job_in_the_database() {
         .unwrap();
     assert_eq!(refused, 1);
     assert_eq!(said[0], format!("refused {}", jobs[0]));
+    let alone = Request {
+        parent: &jobs[0],
+        ..fx.request(None)
+    };
+    let error = format!("{:#}", fx.run(&alone).await.unwrap_err());
+    assert!(
+        error.contains("the BOINC database proof has no workunit"),
+        "{error}"
+    );
     let Outcome::Prepared { child, exported } = fx.run(&request).await.unwrap() else {
         panic!("expected a prepared child");
     };
