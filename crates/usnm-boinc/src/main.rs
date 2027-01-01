@@ -1,13 +1,13 @@
 //! The `usnm-boinc` command line, top level only. Each app and each group of commands keeps its
 //! clap definitions and its dispatch in a `cli` module next to its code (`surya::cli`,
 //! `quality::cli`, `qwen::cli`, `assess::cli`, `gold::cli`, `ndlocr::cli`, `claim::cli`,
-//! `handoff::cli`, `host_trust::cli`), and the commands that carry one job from export to
-//! publication are in `cli::job`. This file names them, in the order `--help` lists them, and
-//! routes each to its module.
+//! `handoff::cli`, `host_trust::cli`, `trial::cli`), and the commands that carry one job from
+//! export to publication are in `cli::job`. This file names them, in the order `--help` lists
+//! them, and routes each to its module.
 use clap::{Parser, Subcommand};
 use usnm_boinc::{
     assess, claim, cli::job, cli::migrate, cloud, controller_retry, gate, gold, handoff,
-    host_trust, ndlocr, quality, qwen, readings, recall, start_failures, surya,
+    host_trust, ndlocr, quality, qwen, readings, recall, settle, start_failures, surya, trial,
 };
 
 #[derive(Parser)]
@@ -64,6 +64,11 @@ enum Commands {
     PsuStage(job::PsuStageArgs),
     /// Reconcile an uncertain submission after checking the server for its workunit name.
     Reconcile(job::ReconcileArgs),
+    /// Mark the uncertain submissions an inventory names as submitted when BOINC's database has
+    /// their workunit. One whose workunit is missing is left until a person names it with
+    /// --absent. Prints one JSON line for each; changes the journals only with --apply
+    /// (docs/boinc/server/batch-scheduler.md).
+    SettleSubmitting(settle::SettleArgs),
     /// Read stock batch_collect_assimilator's spool and publish native ALTO/Parquet: one job
     /// (--root, --spool, --job), or a group of jobs in one process (--jobs).
     Collect(job::CollectArgs),
@@ -77,6 +82,9 @@ enum Commands {
     /// The JP2 against IIIF JPEG assessment (#456), app `usnm_assess`.
     #[command(subcommand)]
     Assess(assess::cli::AssessCommands),
+    /// Trial readings of new Tesseract models, for study only, app `usnm_ocr`.
+    #[command(subcommand)]
+    Trial(trial::cli::TrialCommands),
     /// The gold check as BOINC work (#462), app `usnm_gold`.
     #[command(subcommand)]
     Gold(gold::cli::GoldCommands),
@@ -178,11 +186,13 @@ async fn main() -> anyhow::Result<()> {
         Commands::PsuStage(args) => job::psu_stage(args),
         Commands::LineCrops(args) => job::line_crops(args).await,
         Commands::Reconcile(args) => job::reconcile(args),
+        Commands::SettleSubmitting(args) => settle::settle(args).await,
         Commands::Collect(args) => job::collect(args).await,
         Commands::RejectOutput(args) => job::reject_output(args),
         Commands::GoldStage(args) => gold::cli::gold_stage(args).await,
         Commands::GoldRun(args) => gold::cli::gold_run(args).await,
         Commands::Assess(command) => assess::cli::run(command).await,
+        Commands::Trial(command) => trial::cli::run(command).await,
         Commands::Gold(command) => gold::cli::run(command).await,
         Commands::Surya(command) => surya::cli::run(command).await,
         Commands::Quality(command) => quality::cli::run(command).await,

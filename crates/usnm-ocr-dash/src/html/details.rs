@@ -281,6 +281,11 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
                 )),
                 _ => check.reason.clone(),
             },
+            // Own computers whose client doesn't see its GPU (#1698), or why that isn't known.
+            "gpu_unusable" => match check.missing_gpus.as_deref() {
+                Some(gpus) => Some(format!("not found by BOINC: {}", gpus.join(", "))),
+                None => check.reason.clone(),
+            },
             "general_admission" => check.reason.as_ref().map(|reason| {
                 let classes = check.plan_classes.as_deref().unwrap_or_default();
                 if classes.is_empty() {

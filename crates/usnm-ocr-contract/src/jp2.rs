@@ -14,6 +14,8 @@
 
 /// The JP2 signature box: every JP2 file starts with it.
 const SIGNATURE: &[u8; 12] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
+/// A codestream with no boxes: its SOC and SIZ markers.
+const CODESTREAM: &[u8; 4] = b"\xff\x4f\xff\x51";
 const SOC: u16 = 0xFF4F;
 const SIZ: u16 = 0xFF51;
 const SOT: u16 = 0xFF90;
@@ -66,7 +68,7 @@ fn py_repr(kind: &[u8]) -> String {
 /// Where a JP2's codestream is: its start and end, or why the file ends
 /// before it does. `None` when this isn't a JP2 the check can judge.
 fn codestream(raw: &[u8]) -> Option<Result<(usize, usize), String>> {
-    if raw.starts_with(b"\xff\x4f\xff\x51") {
+    if raw.starts_with(CODESTREAM) {
         return Some(Ok((0, raw.len())));
     }
     if !raw.starts_with(SIGNATURE) {
@@ -113,6 +115,11 @@ fn codestream(raw: &[u8]) -> Option<Result<(usize, usize), String>> {
         pos = box_end;
     }
     Some(Err("the file ends before its codestream box".into()))
+}
+
+/// Whether it starts as a JP2 or a bare JPEG 2000 codestream does.
+pub fn is_jp2(raw: &[u8]) -> bool {
+    raw.starts_with(SIGNATURE) || raw.starts_with(CODESTREAM)
 }
 
 /// Why a JP2's codestream is cut short: a box or marker segment that runs

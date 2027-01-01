@@ -4,14 +4,14 @@ use std::path::Path;
 
 /// The bytes a non-privileged writer can still use on the filesystem holding `path`.
 #[cfg(unix)]
-pub(crate) fn free_bytes(path: &Path) -> std::io::Result<u64> {
+pub fn free_bytes(path: &Path) -> std::io::Result<u64> {
     let s = rustix::fs::statvfs(path)?;
     Ok(s.f_bavail.saturating_mul(s.f_frsize))
 }
 
 /// Not measured on Windows: the bulk fetchers that need it run on the project's Linux nodes.
 #[cfg(not(unix))]
-pub(crate) fn free_bytes(_path: &Path) -> std::io::Result<u64> {
+pub fn free_bytes(_path: &Path) -> std::io::Result<u64> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "free space isn't measured on this platform",

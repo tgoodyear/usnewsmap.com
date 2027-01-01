@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import shutil
 import sqlite3
@@ -565,12 +566,25 @@ else: print(json.dumps(dict(released=True,dispatched=True)))
         self.assertTrue(all(stream.closed for stream in (calls[0].stdin, calls[0].stdout, calls[0].stderr)))
 
     def test_timeout_kills_descendants_even_after_group_leader_exits(self):
+        # The descendant holds the FIFO open for writing: its end is the reader's end of file.
+        fifo = self.root / 'descendant'
+        os.mkfifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
         source = ('import subprocess,sys; subprocess.Popen([sys.executable, "-c", '
-                  '"import time; time.sleep(3)"])')
-        started = time.monotonic()
-        with self.assertRaises(subprocess.TimeoutExpired):
-            A.run([sys.executable, '-c', source], .1)
-        self.assertLess(time.monotonic() - started, 1)
+                  '"import time; time.sleep(300)"], stdin=open(sys.argv[1], "w"))')
+
+        def communicate(process, *_args, **_kwargs):
+            # The time runs out once the group leader has exited, still unreaped as in a real run.
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            self.assertEqual(select.select([reader], [], [], 0)[0], [], 'the descendant is not running')
+            raise subprocess.TimeoutExpired(process.args, .1)
+
+        with patch.object(subprocess.Popen, 'communicate', communicate), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            A.run([sys.executable, '-c', source, str(fifo)], .1)
+        self.assertEqual(select.select([reader], [], [], 60)[0], [reader], 'the descendant still runs')
+        self.assertEqual(os.read(reader, 1), b'')
 
     def test_cli_dry_run_is_offline_and_leaves_no_evidence(self):
         config = self.root / 'config.json'

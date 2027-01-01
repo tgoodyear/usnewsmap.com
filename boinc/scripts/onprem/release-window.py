@@ -47,6 +47,17 @@ def recovery(app_version, accept_stranded):
     return " ".join(hold_cmd(app_version, "hold", accept_stranded))
 
 
+def hold_record(stdout):
+    """The record app-version-hold.php prints first, or {} when it printed none."""
+    for line in (stdout or "").splitlines():
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                return {}
+    return {}
+
+
 def valid_in_log(lines, app_version):
     """Result ids the validator logged Valid for `app_version` (the HAV line after a Valid line)."""
     found, pending = set(), None
@@ -100,16 +111,23 @@ class Window:
               f"may still be released. app-version-hold.php said: {(stderr or '').strip()[-400:] or '(nothing)'}\n"
               f"Hold it by hand: {recovery(self.args.app_version, self.args.accept_stranded)}", file=sys.stderr)
 
+    def warn_trials(self, done):
+        """Say which trial units the hold left with no computer to run them. The scheduler keeps
+        offering them, which can hold up production's units of the same app."""
+        trials = hold_record(done.stdout).get("stranded_trial_workunits") or {}
+        if trials:
+            print(f"release-window: app_version {self.args.app_version} is on hold, and unfinished trial units "
+                  f"pinned to it get no more results (version: units): {json.dumps(trials)}\n"
+                  "Cancel each campaign's unsent units: docs/boinc/apps/trial-models.md, \"Stop a trial\"",
+                  file=sys.stderr)
+        return trials
+
     def precheck(self):
         """Preview a hold before opening: refuse if holding would strand pinned unfinished work,
         unless --accept-stranded was given (and is then passed to every hold)."""
         done = self.run(hold_cmd(self.args.app_version, "hold", self.args.accept_stranded, apply=False),
                         capture_output=True, text=True)
-        record = {}
-        for line in (done.stdout or "").splitlines():
-            if line.startswith("{"):
-                record = json.loads(line)
-                break
+        record = hold_record(done.stdout)
         stranded = record.get("stranded_workunits") or {}
         self.note("precheck", returncode=done.returncode, stranded_workunits=stranded,
                   accept_stranded=self.args.accept_stranded)
@@ -128,12 +146,15 @@ class Window:
         if action == "release":
             self.exposed = True
         done = self.run(cmd, capture_output=True, text=True)
+        trials = {}
         if action == "hold":
             if done.returncode == 0:
                 self.exposed = False
+                trials = self.warn_trials(done)
             else:
                 self.warn_hold_failed(reason, done.stderr)
-        self.note(action, reason=reason, returncode=done.returncode, stderr=(done.stderr or "")[-400:])
+        self.note(action, reason=reason, returncode=done.returncode, stderr=(done.stderr or "")[-400:],
+                  **({"stranded_trial_workunits": trials} if trials else {}))
         if done.returncode != 0:
             raise RuntimeError(f"app-version-hold.php --action {action} failed")
 
@@ -148,13 +169,16 @@ class Window:
             stderr = done.stderr
         except Exception as error:  # the hold itself couldn't start
             ok, done, stderr = False, None, f"could not start: {error}"
+        trials = {}
         if ok:
             self.exposed = False
+            trials = self.warn_trials(done)
         else:
             self.warn_hold_failed(f"cleanup after {reason}", stderr)
         try:
             self.note("cleanup_hold", reason=reason, ok=ok,
-                      returncode=None if done is None else done.returncode)
+                      returncode=None if done is None else done.returncode,
+                      **({"stranded_trial_workunits": trials} if trials else {}))
         except Exception:
             print(f"release-window: cleanup hold {'done' if ok else 'FAILED'} ({reason}); "
                   "the journal could not be written", file=sys.stderr)

@@ -874,7 +874,9 @@ the version again at once on the first client error, validate error or invalid r
 than `--validated` results have validated after `--max-hours`. With `--validated` valid results it
 ends, leaving the version released, but only once that qualification is journaled; if the entry
 can't be written it holds again. Every action and poll goes to
-`/root/release-window/release-window-av<ID>-<time>.jsonl`. A read after the deadline can't qualify:
+`/root/release-window/release-window-av<ID>-<time>.jsonl`. When a hold leaves unfinished trial units
+pinned to the version, stderr and the journal say how many, and they have to be
+[cancelled](trial-models.md#stop-a-trial). A read after the deadline can't qualify:
 expiry is checked first. Any other exit after the release (Ctrl-C, SIGTERM, SIGHUP, a failed command
 or a journal write failure) holds the version again before the tool exits, and that hold doesn't
 depend on the journal; the print-only run returns at once. Exit status: 0 qualified, 2 held on a
@@ -906,15 +908,17 @@ without that option when Podman refuses it (#2761). It also starts the container
 when Podman refuses the limit (#2753), the other failure seen with Podman 3.4.4. Version 1.14 added the
 suspend and quit fix (#2805), the page limit (#2764) and the build retry (#2769).
 
-**The next version is `usnm_ocr` 1.15** (115), on worker `a5a396d1`. It also goes out with `--hold`.
-The 1.14 wrapper can't start a container where rootless Podman uses runc and has no cgroup to put it
-in. The 1.15 wrapper starts it there without the limits that runc refuses (#2835), and tries a task
+Version 1.15 (115), on worker `a5a396d1`, was released for Linux and both Mac platforms on
+1 January 2027. The 1.14 wrapper can't start a container where rootless Podman uses runc and has no
+cgroup to put it in. The 1.15 wrapper starts it there without the limits that runc refuses (#2835), and tries a task
 again later when its container can't be started (#2858). The worker also runs in a slot whose file modes
-can't be changed (#2842).
+can't be changed (#2842). Version 1.15 was the first container version of `usnm_ocr` for
+`windows_x86_64`. No task has run with it on Windows yet, so it stays on hold on that platform.
 
-Version 1.15 is the first container version of `usnm_ocr` for `windows_x86_64`. No task has run with it
-on Windows yet, so that platform stays on hold until one has. Three things come before the release of
-1.15:
+**The next version is `usnm_ocr` 1.16** (116), on worker `2515087e`. It also goes out with `--hold`, for
+Linux and both Mac platforms. It is the first version that can read [model trials](trial-models.md)
+(#2910). Its wrapper also suspends a container whose process is just starting a program (#2885). Three
+things come before the release of 1.16:
 
 - the BOINC server runs an image built from a commit that binds this worker in
   `gold-engine-platforms.json`,
@@ -960,6 +964,8 @@ podman exec usnm-boinc-server php /usr/local/lib/usnm-boinc/app-version-hold.php
   awaiting validation or a retry), `need_validate` set, or not yet assimilated. A result that
   fails or times out gets a replacement, which needs the pinned version loaded. Wait for them
   to finish, set `min_version` first, or pass `--accept-stranded`.
+  Units of a [model trial](trial-models.md#stop-a-trial) never make it refuse. It prints how
+  many the change strands as `stranded_trial_workunits`.
 - A `usnm_gold` release also needs `/usr/local/lib/usnm-boinc/gold-engine-platforms.json` (or
   `--gold-bindings FILE`) to bind the worker that the version's `Dockerfile` pins on its
   platform.

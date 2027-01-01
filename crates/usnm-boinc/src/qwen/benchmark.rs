@@ -14,8 +14,8 @@ use usnm_ocr_contract::{
     boinc::sha256,
     quality::{Input, MAX_SCAN},
     qwen::{
-        Crop, Engine, Job, Outcome, MAX_BUNDLE_CROPS, MAX_BUNDLE_PAGES, MAX_JOB_JSON, MAX_READINGS,
-        VERSION,
+        BundlePage, Crop, Engine, Job, Outcome, Precut, Snippet, MAX_BUNDLE_CROPS,
+        MAX_BUNDLE_PAGES, MAX_CROPS, MAX_JOB_JSON, MAX_READINGS, VERSION,
     },
 };
 use usnm_ocr_quality::align::{align, Op};
@@ -24,6 +24,9 @@ use usnm_ocr_survey::score;
 const MANIFEST: &str = "benchmark.json";
 pub const NOTICE_FILE: &str = "NOTICE.txt";
 pub const MAX_NOTICE: usize = 64 * 1024;
+/// What a pre-cut benchmark unit's `page.jpg` holds: the dataset's own crop files, not
+/// re-encoded, so a model reads the pixels it would read in a one-crop unit.
+const PRECUT_SOURCE: &str = "precut:original";
 
 fn notice(provenance: &Value) -> anyhow::Result<Vec<u8>> {
     let field = |name: &str| {
@@ -91,6 +94,12 @@ pub struct Options {
     /// crop a bundle page with its own doc id and its JPEG bytes unchanged in the bundle's
     /// `page.jpg`.
     pub bundle_size: usize,
+    /// Crops a bundle page carries: 1, as before; more, up to [`MAX_CROPS`], puts consecutive
+    /// crops of one language, group and dataset on a page, so a unit can hold more than
+    /// [`MAX_BUNDLE_PAGES`]. [`MAX_READINGS`] ends it near 250 crops, and at 192 with pages
+    /// of 64. Such a unit is pre-cut (#2089) and
+    /// needs a worker that reads job version 2.
+    pub crops_per_page: usize,
     /// Stage crops that carry no reference text (#2309's canary): rows must have no
     /// transcription, and collect writes readings and coverage but no CER/WER.
     pub unscored: bool,
@@ -150,7 +159,7 @@ struct Manifest {
 #[serde(deny_unknown_fields)]
 struct Bundle {
     job: Job,
-    /// The crop ids of its pages, in page order.
+    /// The crop ids of its pages, in page order and, on a page, in crop order.
     crops: Vec<String>,
 }
 
@@ -161,20 +170,19 @@ struct Unit<'a> {
     notice: Vec<u8>,
 }
 
-/// The notice of a bundle: each distinct crop notice once, in page order.
-fn bundle_notice(notices: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
+/// Each distinct crop notice once, in crop order.
+fn merge_notices<'a>(notices: impl IntoIterator<Item = &'a Vec<u8>>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for n in notices {
-        if seen.insert(*n) {
+        if seen.insert(n) {
             if !out.is_empty() {
                 out.push(b'\n');
             }
             out.extend_from_slice(n);
         }
     }
-    ensure!(out.len() <= MAX_NOTICE, "source notices exceed size limit");
-    Ok(out)
+    out
 }
 
 /// A bundle with its `page.jpg` and `NOTICE.txt` bytes.
@@ -184,42 +192,160 @@ struct Packed {
     notice: Vec<u8>,
 }
 
-/// Packs `entries` (with their crop bytes and notices) into bundles of up to `size` consecutive
-/// crops, splitting early where a bundle's `qwen.json` or longest `readings.json` would pass
-/// the workers' limits.
-fn pack(
+/// One bundle page: a crop, or with `--crops-per-page` several whose images are sent pre-cut.
+struct Group {
+    job: Job,
+    image: Vec<u8>,
+    /// Each crop's own notice, so that a unit repeats none its pages share.
+    notices: Vec<Vec<u8>>,
+    /// Each crop's image file, in the page's crop order.
+    files: Vec<Input>,
+}
+
+/// Puts up to `per_page` consecutive entries of one language, group and source dataset on a
+/// page named after its first crop. At 1 each page is its entry's own job, as before.
+fn group(
     entries: &[Entry],
     images: &[Vec<u8>],
     notices: &[Vec<u8>],
-    size: usize,
-) -> anyhow::Result<Vec<Packed>> {
+    per_page: usize,
+) -> anyhow::Result<Vec<Group>> {
+    let same = |a: &Entry, b: &Entry| {
+        a.job.language == b.job.language
+            && a.job.group == b.job.group
+            && a.provenance["source_dataset"] == b.provenance["source_dataset"]
+    };
     let mut out = Vec::new();
     let mut start = 0;
     while start < entries.len() {
         let mut end = start + 1;
-        while end < entries.len() && end - start < size {
-            let jobs: Vec<Job> = entries[start..=end].iter().map(|e| e.job.clone()).collect();
-            let crops: usize = jobs.iter().map(|j| j.crops.len()).sum();
-            let bytes: usize = images[start..=end].iter().map(Vec::len).sum();
-            if crops > MAX_BUNDLE_CROPS
-                || bytes > usnm_ocr_contract::quality::MAX_BUNDLE_SCAN
-                || super::stage::bundle_json_len(&jobs)? > MAX_JOB_JSON
-                || super::stage::longest_readings_len(&jobs)? > MAX_READINGS
-            {
-                break;
-            }
+        let mut bytes = images[start].len();
+        while end < entries.len()
+            && end - start < per_page
+            && same(&entries[start], &entries[end])
+            && bytes + images[end].len() <= MAX_SCAN
+            && merge_notices(&notices[start..=end]).len() <= MAX_NOTICE
+        {
+            bytes += images[end].len();
             end += 1;
         }
-        let jobs: Vec<Job> = entries[start..end].iter().map(|e| e.job.clone()).collect();
         let image = images[start..end].concat();
-        let parts: Vec<&[u8]> = notices[start..end].iter().map(Vec::as_slice).collect();
-        let notice = bundle_notice(&parts)?;
+        let mut job = entries[start].job.clone();
+        if end - start > 1 {
+            job.crops = entries[start..end]
+                .iter()
+                .flat_map(|e| e.job.crops.iter().cloned())
+                .collect();
+            let notice = merge_notices(&notices[start..end]);
+            job.input = Input::of(&image, &format!("benchmark:{}", sha256(&notice)));
+            job.id = job.identity()?;
+            job.validate()?;
+        }
+        out.push(Group {
+            job,
+            image,
+            notices: notices[start..end].to_vec(),
+            files: entries[start..end]
+                .iter()
+                .map(|e| e.job.input.clone())
+                .collect(),
+        });
+        start = end;
+    }
+    Ok(out)
+}
+
+/// The unit that holds `pages`. Pre-cut, its `page.jpg` is the crop files end to end, which is
+/// what the pages' images are too, and a snippet names each.
+fn unit_job(pages: &[Group], blob: Input, precut: bool) -> anyhow::Result<Job> {
+    let jobs: Vec<Job> = pages.iter().map(|p| p.job.clone()).collect();
+    let shipped = Input {
+        source: PRECUT_SOURCE.into(),
+        ..blob.clone()
+    };
+    let mut job = super::stage::bundle_job(&jobs, blob)?;
+    if !precut {
+        return Ok(job);
+    }
+    // The staged time limit is for one crop, as in a unit of one crop a page.
+    let limit = |secs| super::stage::bundle_deadline(secs, job.crops.len());
+    (job.cpu_timeout_secs, job.gpu_timeout_secs) = (
+        limit(jobs[0].cpu_timeout_secs),
+        limit(jobs[0].gpu_timeout_secs),
+    );
+    let mut offset = 0;
+    let snippets = pages
+        .iter()
+        .flat_map(|p| &p.files)
+        .map(|f| {
+            let snippet = Snippet {
+                bytes: f.bytes,
+                offset,
+                sha256: f.sha256.clone(),
+            };
+            offset += f.bytes;
+            snippet
+        })
+        .collect();
+    job.with_precut(Precut {
+        input: shipped,
+        snippets,
+    })
+}
+
+/// Whether `pages` make a unit the workers accept: its crops, its images, its notices, its
+/// `qwen.json` and its longest `readings.json` are each within their limits.
+fn fits(pages: &[Group], precut: bool) -> anyhow::Result<bool> {
+    let jobs: Vec<Job> = pages.iter().map(|p| p.job.clone()).collect();
+    let crops: usize = jobs.iter().map(|j| j.crops.len()).sum();
+    let bytes: usize = pages.iter().map(|p| p.image.len()).sum();
+    if crops > MAX_BUNDLE_CROPS || bytes > usnm_ocr_contract::quality::MAX_BUNDLE_SCAN {
+        return Ok(false);
+    }
+    if merge_notices(pages.iter().flat_map(|p| &p.notices)).len() > MAX_NOTICE {
+        return Ok(false);
+    }
+    let json = if precut {
+        // Placeholder checksums, as long as the real ones.
+        let blob = Input {
+            bytes: bytes as u64,
+            sha256: "0".repeat(64),
+            source: format!("benchmark:{}", "0".repeat(64)),
+        };
+        serde_json::to_vec_pretty(&unit_job(pages, blob, true)?)?.len()
+    } else {
+        super::stage::bundle_json_len(&jobs)?
+    };
+    Ok(json <= MAX_JOB_JSON && super::stage::longest_readings_len(&jobs)? <= MAX_READINGS)
+}
+
+/// Packs `pages` into bundles of up to `size` consecutive pages, splitting early where a
+/// bundle would pass the workers' limits.
+fn pack(pages: &[Group], size: usize, precut: bool) -> anyhow::Result<Vec<Packed>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < pages.len() {
+        ensure!(
+            !precut || fits(&pages[start..=start], precut)?,
+            "{}: one page's crops pass a unit's limits; use a smaller --crops-per-page",
+            pages[start].job.doc_id
+        );
+        let mut end = start + 1;
+        while end < pages.len() && end - start < size && fits(&pages[start..=end], precut)? {
+            end += 1;
+        }
+        let unit = &pages[start..end];
+        let mut image = Vec::with_capacity(unit.iter().map(|p| p.image.len()).sum());
+        for p in unit {
+            image.extend_from_slice(&p.image);
+        }
+        let notice = merge_notices(unit.iter().flat_map(|p| &p.notices));
         let blob = Input::of(&image, &format!("benchmark:{}", sha256(&notice)));
-        let job = super::stage::bundle_job(&jobs, blob)?;
+        let job = unit_job(unit, blob, precut)?;
         job.validate()?;
-        let crops = entries[start..end]
+        let crops = unit
             .iter()
-            .map(|e| e.job.crops[0].id.clone())
+            .flat_map(|p| p.job.crops.iter().map(|c| c.id.clone()))
             .collect();
         out.push(Packed {
             bundle: Bundle { job, crops },
@@ -238,6 +364,14 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
     ensure!(
         (1..=MAX_BUNDLE_PAGES).contains(&opts.bundle_size),
         "--bundle-size must be 1 to {MAX_BUNDLE_PAGES}"
+    );
+    ensure!(
+        (1..=MAX_CROPS).contains(&opts.crops_per_page),
+        "--crops-per-page must be 1 to {MAX_CROPS}"
+    );
+    ensure!(
+        opts.crops_per_page == 1 || opts.bundle_size > 1,
+        "--crops-per-page needs a --bundle-size over 1"
     );
     ensure!(
         opts.engine.models.len() == 1,
@@ -380,7 +514,8 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
         notices.push(notice);
     }
     let packed = if opts.bundle_size > 1 {
-        pack(&entries, &images, &notices, opts.bundle_size)?
+        let pages = group(&entries, &images, &notices, opts.crops_per_page)?;
+        pack(&pages, opts.bundle_size, opts.crops_per_page > 1)?
     } else {
         Vec::new()
     };
@@ -452,7 +587,8 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
                 usnm_ocr_contract::quality::MAX_BUNDLE_SCAN
             };
             ensure!(
-                job.input.matches(&read(&dir.join(PAGE_FILE), max_scan)?),
+                job.shipped()
+                    .matches(&read(&dir.join(PAGE_FILE), max_scan)?),
                 "staged image changed"
             );
             ensure!(
@@ -479,6 +615,16 @@ pub struct Summary {
     pub refused: usize,
 }
 
+/// Where a bundle holds one crop.
+struct Placed<'a> {
+    unit: &'a Job,
+    page: &'a BundlePage,
+    crop: &'a Crop,
+    /// The crop's own image file in the unit's `page.jpg`.
+    image_sha256: &'a String,
+    image_bytes: u64,
+}
+
 /// Only the assimilator's canonical outputs count; validator copies are not canonical results.
 /// Empty hypotheses penalize missing output instead of silently shrinking the denominator.
 pub fn collect(root: &Path, spool: &Path, out: &Path) -> anyhow::Result<Summary> {
@@ -493,25 +639,45 @@ pub fn collect(root: &Path, spool: &Path, out: &Path) -> anyhow::Result<Summary>
     };
     // Each crop's unit and the id its reading carries there: the crop id in a one-crop unit,
     // `<doc_id>:<crop id>` in a bundle.
-    let mut unit_of: HashMap<String, (&Job, String)> = HashMap::new();
+    let mut unit_of: HashMap<String, Placed<'_>> = HashMap::new();
     if !manifest.bundles.is_empty() {
         for b in &manifest.bundles {
             b.job.validate()?;
             ensure!(
-                b.job.pages.len() == b.crops.len(),
+                b.job.crops.len() == b.crops.len(),
                 "{}: bundle pages and crops differ",
                 b.job.id
             );
-            for (page, cid) in b.job.pages.iter().zip(&b.crops) {
+            ensure!(
+                b.job.precut.is_some() || b.job.pages.iter().all(|p| p.crops.len() == 1),
+                "{}: a bundle page of several crops must be pre-cut",
+                b.job.id
+            );
+            let flat = b
+                .job
+                .pages
+                .iter()
+                .flat_map(|page| page.crops.iter().map(move |crop| (page, crop)));
+            for (i, ((page, crop), cid)) in flat.zip(&b.crops).enumerate() {
                 ensure!(
-                    page.crops.len() == 1 && page.crops[0].id == *cid,
-                    "{}: bundle page {} is not crop {cid}",
+                    crop.id == *cid,
+                    "{}: bundle page {} does not hold crop {cid}",
                     b.job.id,
                     page.doc_id
                 );
-                let reading = format!("{}:{cid}", page.doc_id);
+                let (image_sha256, image_bytes) = match &b.job.precut {
+                    Some(p) => (&p.snippets[i].sha256, p.snippets[i].bytes),
+                    None => (&page.input.sha256, page.input.bytes),
+                };
+                let placed = Placed {
+                    unit: &b.job,
+                    page,
+                    crop,
+                    image_sha256,
+                    image_bytes,
+                };
                 ensure!(
-                    unit_of.insert(cid.clone(), (&b.job, reading)).is_none(),
+                    unit_of.insert(cid.clone(), placed).is_none(),
                     "{cid} is in two bundles"
                 );
             }
@@ -554,23 +720,30 @@ pub fn collect(root: &Path, spool: &Path, out: &Path) -> anyhow::Result<Summary>
         );
         ensure!(!hypotheses.contains_key(cid), "duplicate reference");
         let (unit, reading_id) = match unit_of.get(cid) {
-            Some((unit, reading)) => {
-                let page = unit
-                    .pages
-                    .iter()
-                    .find(|p| p.crops[0].id == cid)
-                    .context("crop missing from its bundle")?;
-                ensure!(
+            Some(placed) => {
+                let Placed { unit, page, .. } = *placed;
+                // A page is named after its first crop.
+                let named = if page.crops[0].id == cid {
                     page.doc_id == job.doc_id
-                        && page.crops == job.crops
-                        && page.input.sha256 == job.input.sha256
-                        && page.input.bytes == job.input.bytes
+                } else {
+                    DocId::parse(&page.doc_id)?.names_crop(
+                        entry.provenance["source_dataset"].as_str(),
+                        &page.crops[0].id,
+                    )
+                };
+                ensure!(
+                    named
+                        && *placed.crop == job.crops[0]
+                        && *placed.image_sha256 == job.input.sha256
+                        && placed.image_bytes == job.input.bytes
+                        && page.language == job.language
+                        && page.group == job.group
                         && unit.engine == job.engine
                         && unit.model == job.model
                         && unit.prompt_version == job.prompt_version,
                     "{cid}: its bundle page differs from its staged job"
                 );
-                (*unit, reading.clone())
+                (unit, format!("{}:{cid}", page.doc_id))
             }
             None => (job, cid.to_string()),
         };
@@ -762,6 +935,7 @@ mod tests {
             prompt_version: usnm_ocr_contract::qwen::PROMPT_VERSION,
             model: None,
             bundle_size: 1,
+            crops_per_page: 1,
             unscored: false,
         }
     }
@@ -986,6 +1160,177 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unexpected readings"));
+    }
+
+    #[test]
+    fn several_crops_a_page_make_larger_pre_cut_units_that_collect_maps_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = fixture_n(tmp.path(), 9);
+        // The sixth and seventh crops are another language: no page mixes two.
+        let path = tmp.path().join("crops.jsonl");
+        let rows: String = score::read_jsonl(&path)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut r)| {
+                if i == 5 || i == 6 {
+                    r["lang"] = "deu".into();
+                }
+                format!("{r}\n")
+            })
+            .collect();
+        std::fs::write(&path, rows).unwrap();
+        opts.bundle_size = 3;
+        opts.crops_per_page = 3;
+        assert_eq!(stage(&opts).unwrap(), 2);
+        // Staging again is a no-op.
+        assert_eq!(stage(&opts).unwrap(), 2);
+        let manifest = staged(&opts);
+        let pages: Vec<(usize, &str)> = manifest
+            .bundles
+            .iter()
+            .flat_map(|b| &b.job.pages)
+            .map(|p| (p.crops.len(), p.language.as_str()))
+            .collect();
+        assert_eq!(pages, [(3, "eng"), (2, "eng"), (2, "deu"), (2, "eng")]);
+        for b in &manifest.bundles {
+            let dir = units(&opts.root).join(&b.job.id);
+            let blob = std::fs::read(dir.join(PAGE_FILE)).unwrap();
+            assert_eq!(b.job.v, usnm_ocr_contract::qwen::VERSION_PRECUT);
+            assert!(b.job.shipped().matches(&blob));
+            let cut = b.job.precut.as_ref().unwrap();
+            for ((s, cid), c) in cut.snippets.iter().zip(&b.crops).zip(&b.job.crops) {
+                let i: usize = cid.trim_start_matches("public-").parse().unwrap();
+                let file = std::fs::read(tmp.path().join(format!("crop-{i:03}.jpg"))).unwrap();
+                assert_eq!(s.extract(&blob).unwrap(), file.as_slice());
+                let (w, h) = image::load_from_memory(&file).unwrap().dimensions();
+                assert_eq!(c.rect, [0, 0, w, h]);
+            }
+            // The time limit follows the crops, as the work estimate does.
+            let limit = crate::qwen::stage::bundle_deadline(600, b.crops.len());
+            assert_eq!(b.job.gpu_timeout_secs, limit);
+            assert_eq!(b.job.cpu_timeout_secs, limit);
+            // The worker's own reader accepts the unit.
+            usnm_ocr_quality::qwen_pages::QwenPages::open(&b.job, &blob).unwrap();
+            assert_eq!(
+                crate::qwen::submit::fpops(&b.job).0,
+                format!("{}e13", b.crops.len())
+            );
+        }
+
+        let spool = tmp.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        let first = &manifest.bundles[0];
+        let texts: Vec<(String, String)> = first
+            .job
+            .crops
+            .iter()
+            .zip(&first.crops)
+            .map(|(c, cid)| (c.id.clone(), format!("READ {cid}")))
+            .collect();
+        spool_result(&spool, &first.job, Outcome::Ok, &texts);
+        let out = tmp.path().join("out");
+        let s = collect(&opts.root, &spool, &out).unwrap();
+        assert_eq!((s.expected, s.returned, s.pending), (9, 7, 2));
+        for h in score::read_jsonl(&out.join("hypotheses.jsonl")).unwrap() {
+            let cid = h["crop_id"].as_str().unwrap();
+            let want = if first.crops.iter().any(|c| c == cid) {
+                format!("READ {cid}")
+            } else {
+                String::new()
+            };
+            assert_eq!(h["text"], want, "{cid}");
+        }
+
+        // A unit that holds another image for a crop is refused.
+        let mut forged = staged(&opts);
+        let cut = forged.bundles[0].job.precut.as_mut().unwrap();
+        cut.snippets[1].sha256 = "0".repeat(64);
+        forged.bundles[0].job.id = forged.bundles[0].job.identity().unwrap();
+        let path = opts.root.join(MANIFEST);
+        std::fs::write(&path, serde_json::to_vec(&forged).unwrap()).unwrap();
+        let err = collect(&opts.root, &spool, &out).unwrap_err().to_string();
+        assert!(err.contains("differs from its staged job"), "{err}");
+
+        for (bundle_size, crops_per_page) in [(3, 0), (3, MAX_CROPS + 1), (1, 3)] {
+            let mut bad = opts.clone();
+            bad.root = tmp.path().join("bad");
+            (bad.bundle_size, bad.crops_per_page) = (bundle_size, crops_per_page);
+            let err = stage(&bad).unwrap_err().to_string();
+            assert!(err.contains("--crops-per-page"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_pre_cut_unit_stops_before_its_readings_could_pass_their_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = fixture_n(tmp.path(), MAX_BUNDLE_CROPS + 4);
+        opts.bundle_size = MAX_BUNDLE_PAGES;
+        opts.crops_per_page = MAX_CROPS;
+        let sizes: Vec<usize> = staged(&opts)
+            .bundles
+            .iter()
+            .map(|b| b.crops.len())
+            .collect();
+        // A fourth page of 64 would make the longest `readings.json` larger than MAX_READINGS.
+        assert_eq!(sizes, [192, 68]);
+    }
+
+    /// Stages one crop per letter of `sources`, each letter a source with its own 20,000-byte
+    /// attribution, and returns each unit's sources in crop order with its `NOTICE.txt`.
+    fn units_by_source(sources: &str, crops_per_page: usize) -> Vec<(String, String)> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = fixture_n(tmp.path(), sources.len());
+        opts.bundle_size = MAX_BUNDLE_PAGES;
+        opts.crops_per_page = crops_per_page;
+        let path = opts.crops.parent().unwrap().join("manifest.jsonl");
+        let mut source_of = HashMap::new();
+        let rows: Vec<String> = score::read_jsonl(&path)
+            .unwrap()
+            .into_iter()
+            .zip(sources.chars())
+            .map(|(mut row, source)| {
+                source_of.insert(row["crop_id"].as_str().unwrap().to_string(), source);
+                row["source_attribution"] = source.to_string().repeat(20_000).into();
+                row.to_string()
+            })
+            .collect();
+        std::fs::write(&path, rows.join("\n")).unwrap();
+        staged(&opts)
+            .bundles
+            .iter()
+            .map(|b| {
+                let dir = units(&opts.root).join(&b.job.id);
+                let notice = std::fs::read_to_string(dir.join(NOTICE_FILE)).unwrap();
+                assert!(notice.len() <= MAX_NOTICE);
+                assert_eq!(
+                    b.job.input.source,
+                    format!("benchmark:{}", sha256(notice.as_bytes()))
+                );
+                (b.crops.iter().map(|c| source_of[c]).collect(), notice)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_unit_names_each_source_once_and_ends_before_its_notices_pass_their_limit() {
+        // Three sources fit a notice. The pages [A, B] and [B, C] share B, which counts once.
+        let shared = units_by_source("ABBC", 2);
+        assert_eq!(shared.len(), 1);
+        for source in ["A", "B", "C"] {
+            assert_eq!(shared[0].1.matches(&source.repeat(20_000)).count(), 1);
+        }
+        let sources = |crops, per_page| -> Vec<String> {
+            units_by_source(crops, per_page)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect()
+        };
+        // A fourth source starts another unit, with one crop a page, several, or a page that
+        // would itself hold too many.
+        assert_eq!(sources("ABCDE", 1), ["ABC", "DE"]);
+        assert_eq!(sources("ABCDE", 2), ["AB", "CDE"]);
+        assert_eq!(sources("ABCDE", 5), ["ABC", "DE"]);
     }
 
     #[test]

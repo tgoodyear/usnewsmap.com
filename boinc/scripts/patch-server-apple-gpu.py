@@ -42,7 +42,10 @@ BATCH_INFEASIBLE_PATCHED = """\
             : (!strcmp(pc->name, "docker_intel_opencl_4b") ? 104 : 1)))
             : (strstr(pc->name, "_8b") != NULL ? 8
             : ((strstr(pc->name, "_2b") != NULL || !strcmp(pc->name, "mt")) ? 2 : 0));
-        if (expected_batch && wu->batch != expected_batch) {
+        // The plain class `docker` also takes 7301, the batch of trial readings and of nothing
+        // else (docs/boinc/apps/trial-models.md).
+        const bool trial = pc->docker && !strcmp(pc->name, "docker") && wu->batch == 7301;
+        if (expected_batch && wu->batch != expected_batch && !trial) {
             return true;
         }
     }

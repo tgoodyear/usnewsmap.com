@@ -348,6 +348,14 @@ jobs:
         run: python3 -m unittest -v images/server/test_lib_kv_token.py
       - name: The site's sendmail hands mail to the Worker and logs every failure
         run: python3 -m unittest -v images/server/test_sendmail.py
+      - name: The status page's count of each app leaves trials out
+        working-directory: .
+        run: |
+          ref=$(sed -n 's/^ARG BOINC_COMMIT=//p' boinc/images/base/Containerfile)
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          trap 'rm -f .status-upstream.php' EXIT
+          curl -fsSL --retry 10 --retry-all-errors --retry-delay 5 "https://raw.githubusercontent.com/BOINC/boinc/$ref/html/user/server_status.php" -o .status-upstream.php
+          BOINC_STATUS_SOURCE="$PWD/.status-upstream.php" python3 -m unittest -v boinc/images/server/test_patch_status_trials.py
       - name: Key Vault reads retry transient failures (#958)
         run: python3 -m unittest -v images/server/test_lib_kv_retry.py
       - name: The server images take Debian's security updates (#969)

@@ -35,7 +35,7 @@ async function expectAccessible(page: Page) {
 
 const measure = (page: Page) => page.getByRole("group", { name: "Measure" });
 
-test("the relative rate: toggle, legend, lists, table, export and permalink", async ({ page }) => {
+test("the relative rate: toggle, legend, lists and explanations", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("/?q=convention&bucket=month");
@@ -94,6 +94,14 @@ test("the relative rate: toggle, legend, lists, table, export and permalink", as
   await page.keyboard.press("Escape");
 
   await page.getByRole("button", { name: "Table" }).click();
+  await expect(page.getByRole("table", { name: /Relative rate of each place/ })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("the relative rate: table, export and permalink", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto("/?q=convention&bucket=month&norm=skew&tab=table");
   const places = page.getByRole("table", { name: /Relative rate of each place/ });
   await expect(places.getByRole("columnheader", { name: "Expected" })).toBeVisible();
   await expect(places.locator("tbody tr")).toHaveCount(6);

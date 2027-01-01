@@ -48,6 +48,11 @@ pub enum QwenCommands {
         /// crops into bundle units, each crop a page whose JPEG bytes are unchanged.
         #[arg(long, default_value_t = 1)]
         bundle_size: usize,
+        /// Crops a bundle page carries: 1, as before; up to 64 puts consecutive crops of one
+        /// language, group and dataset on a page, so a unit can hold about 250 crops (192 with full pages of 64). Needs
+        /// `--bundle-size` over 1 and a worker that reads job version 2 (pre-cut units).
+        #[arg(long, default_value_t = 1)]
+        crops_per_page: usize,
         /// Crops carry no reference text: collect writes readings and coverage, no CER/WER.
         #[arg(long)]
         unscored: bool,
@@ -419,6 +424,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
             prompt_version,
             model,
             bundle_size,
+            crops_per_page,
             unscored,
         } => {
             let engine = serde_json::from_slice(&std::fs::read(engine)?)?;
@@ -432,6 +438,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
                 prompt_version,
                 model,
                 bundle_size,
+                crops_per_page,
                 unscored,
             })?;
             eprintln!("{staged} benchmark units staged");

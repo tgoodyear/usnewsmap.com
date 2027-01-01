@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -179,8 +180,8 @@ class PhaseTest(unittest.TestCase):
         admitted, _ = self.run_main("--phase", "prepare", "--prompt-version", "3", bundle=4, unsent=3, held=5)
         self.assertEqual(admitted, [15])
 
-    def test_a_publication_with_nothing_unsent_still_checks_and_audits_its_units(self):
-        # Empty, or with held pages only: neither submits, and an earlier run's failed audit is made up.
+    def test_a_publication_with_nothing_unsent_still_checks_its_units(self):
+        # Empty, or with held pages only: neither submits, and the audit is --phase verify's.
         for held in (0, 5):
             for only in ((), ("--held-only",)):
                 with self.subTest(held=held, only=only), \
@@ -189,8 +190,21 @@ class PhaseTest(unittest.TestCase):
                                                   bundle=4, held=held)
                     self.assertEqual((admitted, self.calls), ([], []))
                     checked.assert_called_once()
-                    self.assertIn("audit", [name for name, _ in self.batches])
-                    self.assertEqual(json.loads(out), {"campaign": "camp", "status": "nothing_unsent", "verified_new": 0})
+                    self.assertEqual(self.batches, [("inventory", 8)])
+                    self.assertEqual(json.loads(out), {"campaign": "camp", "status": "nothing_unsent"})
+
+    def test_a_publication_leaves_the_audit_and_the_samples_check_to_verify(self):
+        sample = ("--sample", str(self.share / "sample.jsonl"))
+        with mock.patch.object(qwen_submit, "assert_processed") as processed:
+            _, out = self.run_main("--phase", "publish", "--prompt-version", "3", *sample, bundle=4, unsent=3)
+            self.assertEqual(self.batches, [("inventory", 8)])
+            processed.assert_not_called()
+            self.assertEqual(json.loads(out), {"campaign": "camp", "phase": "published"})
+            # A run with no --phase does both itself, as before.
+            (self.share / "sample.jsonl").write_text("")
+            self.run_main("--prompt-version", "3", *sample)
+            self.assertEqual(self.batches, [("inventory", 8), ("audit", 8)])
+            processed.assert_called_once()
 
     def test_publish_with_the_images_own_binary_hashes_the_models_as_before(self):
         self.run_main("--phase", "publish", "--prompt-version", "3", "--submit-binary", "usnm-boinc")
@@ -360,8 +374,8 @@ def old_admission_checks(a, root):
 
 
 class PublishReadsTest(unittest.TestCase):
-    """A publication reads each job file once for admission and once for the audit (#2387), and
-    decides exactly what it decided when it read them several times."""
+    """Admission reads each job file once (#2387) and decides exactly what it decided when it read
+    them several times. A publication reads the unsent units' only, and verify the submitted ones'."""
 
     STATE = {"app_versions": [], "min_version": 0, "fresh_pairs": 0, "unresolved_native": 0, "free_bytes": 2**50}
 
@@ -385,6 +399,12 @@ class PublishReadsTest(unittest.TestCase):
             verified[identity] = {"job_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
             receipt.write_text(json.dumps(verified))
         return path
+
+    def receipt(self, name):
+        path = self.root / "units" / name / "qwen.json"
+        raw = path.read_bytes()
+        qwen_submit.add_receipts(self.root, {json.loads(raw)["id"]: {
+            "job_sha256": hashlib.sha256(raw).hexdigest(), "workunit_id": 1, "audited_at": 1.0}})
 
     def fixture(self):
         self.put("units", "bundle-00001-a", "a" * 64, submitted=True, audited=True)
@@ -464,6 +484,21 @@ class PublishReadsTest(unittest.TestCase):
         self.assertEqual(sorted(reads), sorted(self.root.glob("units/*/qwen.json")))
         self.put("units", "bundle-00006-g", "8" * 64, version=1)
         self.assertIn("holds request version 1", self.new_admission())
+
+    def test_a_publication_reads_the_unsent_units_only_once_the_rest_have_receipts(self):
+        self.fixture()
+        self.receipt("bundle-00003-c")
+        self.a.phase = "publish"
+        with self.count_job_reads() as reads:
+            self.assertEqual(self.new_admission(), (2, 3))
+        self.assertEqual([p.parent.name for p in reads], ["bundle-00004-d", "bundle-00005-e"])
+        # An audited unit that lost its marker, or another unit with its identity, is never sent.
+        marker = self.root / "units/bundle-00003-c/submitted"
+        marker.unlink()
+        self.assertIn("Previously audited Qwen job is unsent", self.new_admission())
+        marker.touch()
+        self.put("units", "bundle-00006-g", "a" * 64)
+        self.assertIn("reconcile, never replay", self.new_admission())
 
     def test_a_publication_reserves_what_its_pending_units_ship(self):
         self.fixture()
@@ -548,6 +583,279 @@ class PublishReadsTest(unittest.TestCase):
         self.assertEqual((result["verified_new"], result["verified_total"]), (3, 5))
         self.assertEqual(qwen_submit.audit(self.root, self.root, 8), {"verified_new": 0, "verified_total": 5})
 
+    def run_phase(self, phase, *extra, unmarked=()):
+        """main() in `phase` on the fixture's root, with a BOINC that has every submitted unit: what
+        it printed, the units it submitted and the units it sent to the database check. The submit
+        ends well but leaves the `unmarked` units without their marker."""
+        submitted, asked = [], []
+
+        def submit(cmd, **kw):
+            self.assertEqual(cmd[1:3], ["qwen", "submit"])
+            for path in sorted((self.root / "units").glob("*/qwen.json")):
+                if not (path.parent / "submitted").exists() and path.parent.name not in unmarked:
+                    (path.parent / "submitted").write_text("")
+                    submitted.append(path.parent.name)
+
+        def php(cmd, input, text):
+            sent = json.loads(input)
+            asked.extend(Path(p).parent.name for p in sent)
+            return json.dumps({json.loads(Path(p).read_text())["id"]: {"job_sha256": sha, "workunit_id": 7}
+                               for p, sha in sent.items()})
+
+        argv = ["qwen_submit.py", "--share", str(self.root.parent.parent), "--campaign", "camp",
+                "--prompt-version", "3", "--phase", phase, *extra]
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), \
+                mock.patch.object(qwen_submit, "inventory", lambda *a, **kw: dict(self.STATE)), \
+                mock.patch.object(qwen_submit, "stop_with_client"), \
+                mock.patch.object(qwen_submit, "source_bindings", return_value=None), \
+                mock.patch.object(qwen_submit.subprocess, "run", submit), \
+                mock.patch.object(qwen_submit.subprocess, "check_output", php):
+            qwen_submit.main()
+        return [json.loads(line) for line in out.getvalue().splitlines()], submitted, asked
+
+    PUBLISH = ("publish", "--engine-plan", "/project/plan.json", "--models", "/models", "--bundle-size", "4")
+
+    def test_a_publication_reads_no_unit_after_submitting_and_verify_audits_them(self):
+        self.fixture()
+        self.receipt("bundle-00003-c")
+        receipt = self.root / "audit.json"
+        before = receipt.read_bytes()
+        with self.count_job_reads() as reads:
+            out, submitted, asked = self.run_phase(*self.PUBLISH)
+        # Under the step lock: each unsent unit once, for admission, and no audit.
+        self.assertEqual(submitted, ["bundle-00004-d", "bundle-00005-e"])
+        self.assertEqual([p.parent.name for p in reads], submitted)
+        self.assertEqual((asked, receipt.read_bytes()), ([], before))
+        self.assertEqual(out[-1], {"campaign": "camp", "phase": "published"})
+        # Stopped before its verify: the next publication has nothing to send and reads no unit.
+        with self.count_job_reads() as reads:
+            out, submitted, asked = self.run_phase(*self.PUBLISH)
+        self.assertEqual((reads, submitted, asked), ([], [], []))
+        self.assertEqual(out, [{"campaign": "camp", "status": "nothing_unsent"}])
+        with self.count_job_reads() as reads:
+            out, submitted, asked = self.run_phase("verify")
+        self.assertEqual((submitted, asked), ([], ["bundle-00004-d", "bundle-00005-e"]))
+        units = sorted((self.root / "units").glob("*/qwen.json"))
+        self.assertEqual(reads[:5], units)  # the rest is the database check's stand-in
+        self.assertEqual(out, [{"campaign": "camp", "phase": "verified", "unsent_units": 0, "verified_new": 2,
+                                "verified_total": 5, "workunit_ids": [7, 7]}])
+        rows = json.loads(receipt.read_text())
+        self.assertEqual(rows["c" * 64]["audited_at"], 1.0)
+        self.assertEqual(rows["d" * 64]["workunit_id"], 7)
+        self.assertEqual(self.run_phase("verify")[0][0]["verified_new"], 0)
+
+    def test_verify_writes_the_receipt_only_and_leaves_unsent_units_alone(self):
+        self.fixture()
+        files = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        with mock.patch.object(qwen_submit, "admission", side_effect=AssertionError("admitted")):
+            out, submitted, asked = self.run_phase("verify")
+        self.assertEqual((submitted, asked), ([], ["bundle-00003-c"]))
+        self.assertEqual((out[0]["verified_total"], out[0]["unsent_units"]), (3, 2))
+        after = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        self.assertEqual({p.name for p in after if files.get(p) != after[p]}, {"audit.json", ".audit.lock"})
+        self.assertEqual(files.keys() - after.keys(), set())
+
+    def test_verify_checks_that_every_page_of_the_chunk_has_its_outcome(self):
+        self.fixture()
+        unit = self.root / "units/bundle-00006-g"
+        unit.mkdir()
+        (unit / "qwen.json").write_text(json.dumps(
+            {"id": "8" * 64, "prompt_version": 3,
+             "pages": [{"doc_id": f"sn1_1900-01-01_ed-1_seq-{n}"} for n in (2, 3)]}))
+        (unit / "submitted").touch()
+        sample = self.root.parent / "sample.jsonl"
+        sample.write_text("".join(f'{{"doc_id": "sn1_1900-01-01_ed-1_seq-{n}"}}\n' for n in (2, 3)))
+        self.assertEqual(self.run_phase("verify", "--sample", str(sample))[2], ["bundle-00003-c", "bundle-00006-g"])
+        sample.write_text("".join(f'{{"doc_id": "sn1_1900-01-01_ed-1_seq-{n}"}}\n' for n in (2, 9)))
+        for _ in range(2):  # a repeat finds the same error
+            with self.assertRaisesRegex(RuntimeError, "unprocessed native source: .*seq-9; retain READY"):
+                self.run_phase("verify", "--sample", str(sample))
+
+    def test_verify_stops_on_anything_to_reconcile(self):
+        unit = self.root / "units/bundle-00001-a"
+        cases = {
+            "Submitted unit bundle-00001-a has no qwen.json": lambda: (unit / "qwen.json").unlink(),
+            "Submitted unit bundle-00001-a has an unreadable": lambda: (unit / "qwen.json").write_text("{"),
+            "Previously audited Qwen job changed": lambda: (unit / "qwen.json").write_text(
+                json.dumps({"id": "a" * 64, "prompt_version": 3, "doc_id": "edited"})),
+            "Previously audited Qwen job missing": lambda: shutil.rmtree(unit),
+            "Duplicate staged Qwen identity": lambda: self.put("units", "bundle-00006-g", "c" * 64, submitted=True),
+            "holds request version 1": lambda: self.put("units", "bundle-00006-g", "8" * 64, version=1, submitted=True),
+        }
+        for message, damage in cases.items():
+            with self.subTest(message):
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.fixture()
+                damage()
+                before = (self.root / "audit.json").read_bytes()
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.run_phase("verify")
+                self.assertEqual((self.root / "audit.json").read_bytes(), before)
+        shutil.rmtree(self.root)
+        with self.assertRaisesRegex(RuntimeError, "does not exist"):
+            self.run_phase("verify")
+
+    def test_verify_counts_a_unit_that_another_publication_is_sending_as_unsent(self):
+        self.fixture()
+        unsent = self.run_phase("verify")[0][0]["unsent_units"]
+        (self.root / "units/bundle-00004-d/submitting").touch()
+        self.assertEqual(self.run_phase("verify")[0][0]["unsent_units"], unsent)
+        with self.assertRaisesRegex(RuntimeError, "Uncertain Qwen submission"):
+            self.run_phase(*self.PUBLISH)
+
+    def test_verify_refuses_the_other_modes(self):
+        self.fixture()
+        for extra in (["--recipe-inputs"], ["--source-status"], ["--retire-parent", "x"],
+                      ["--preflight"], ["--transaction", "x"], ["--held-only"], ["--inventory"],
+                      ["--pool-free-bytes", "1"], ["--campaign", "../camp"]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as stop:
+                self.run_phase("verify", *extra)
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("--phase verify", err.getvalue())
+
+    def test_a_publication_that_leaves_a_unit_without_its_marker_fails(self):
+        self.fixture()
+        self.receipt("bundle-00003-c")
+        with self.assertRaisesRegex(RuntimeError, "submission incomplete: 0 uncertain, 1 without receipts"):
+            self.run_phase(*self.PUBLISH, unmarked=["bundle-00005-e"])
+        self.assertTrue((self.root / "units/bundle-00004-d/submitted").exists())
+
+    def test_verify_audits_the_batch_of_the_roots_version_and_resolution(self):
+        for version, crop_res, batch in (("3", None, 8), ("3", "half", 8), ("3", "full", 9), ("5", None, 108)):
+            with self.subTest(version=version, crop_res=crop_res), \
+                    mock.patch.object(qwen_submit, "audit", return_value={}) as audit:
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.put("units", "bundle-00001-a", "a" * 64, version=int(version), submitted=True)
+                if crop_res:
+                    (self.root / "crop-res").write_text(crop_res + "\n")
+                self.run_phase("verify", "--prompt-version", version)
+                self.assertEqual(audit.call_args.args[2], batch)
+
+    @contextlib.contextmanager
+    def after_the_first_of(self, names, event):
+        """Runs `event` once, as another process would, right after the first call of any of the
+        functions `names`."""
+        left = [event]
+
+        def then(real):
+            def call(*args, **kw):
+                result = real(*args, **kw)
+                if left:
+                    left.pop()()
+                return result
+            return call
+
+        with contextlib.ExitStack() as stack:
+            for name in names:
+                stack.enter_context(mock.patch.object(qwen_submit, name, then(getattr(qwen_submit, name))))
+            yield
+        self.assertEqual(left, [])
+
+    def test_a_unit_sent_and_audited_while_a_verify_starts_is_not_a_missing_one(self):
+        self.fixture()
+        unit = self.root / "units/bundle-00004-d"
+
+        def sent_and_audited():
+            (unit / "submitted").touch()
+            raw = (unit / "qwen.json").read_bytes()
+            qwen_submit.add_receipts(self.root, {"d" * 64: {
+                "job_sha256": hashlib.sha256(raw).hexdigest(), "workunit_id": 7, "audited_at": 1.0}})
+
+        # The receipt must be read before the units are listed.
+        with self.after_the_first_of(["read_receipt", "submitted_jobs"], sent_and_audited):
+            out, _, _ = self.run_phase("verify")
+        self.assertEqual(out[0]["verified_total"], 4)
+
+    def test_a_unit_staged_sent_and_audited_while_a_preparation_starts_is_not_a_missing_one(self):
+        self.fixture()
+
+        def staged_sent_and_audited():
+            self.put("units", "bundle-00006-g", "8" * 64, submitted=True)
+            self.receipt("bundle-00006-g")
+
+        for phase in ("all", "prepare"):
+            with self.subTest(phase=phase):
+                shutil.rmtree(self.root)
+                self.fixture()
+                self.a.phase = phase
+                with self.after_the_first_of(["read_receipt", "jobs_once"], staged_sent_and_audited):
+                    pending, _, _ = qwen_submit.staged_units(self.a, self.root)
+                self.assertEqual([p.name for p in pending], ["bundle-00004-d", "bundle-00005-e"])
+
+    def test_a_unit_sent_while_a_verify_runs_is_audited_or_counted_as_unsent(self):
+        self.fixture()
+        shutil.rmtree(self.root / "units/bundle-00005-e")
+        with self.after_the_first_of(["unsubmitted_units", "submitted_jobs"],
+                                     (self.root / "units/bundle-00004-d/submitted").touch):
+            out, _, asked = self.run_phase("verify")
+        self.assertTrue(out[0]["unsent_units"] or "bundle-00004-d" in asked, out)
+        self.assertEqual(self.run_phase("verify")[0][0]["unsent_units"], 0)
+
+    def test_the_receipt_is_replaced_whole(self):
+        self.fixture()
+        receipt = self.root / "audit.json"
+        before = receipt.read_bytes()
+        row = {"job_sha256": "9", "workunit_id": 9}
+        # A write that fails part of the way leaves the receipt as it was.
+        with self.assertRaises(TypeError):
+            qwen_submit.add_receipts(self.root, {"9" * 64: {**row, "audited_at": object()}})
+        self.assertEqual(receipt.read_bytes(), before)
+        # A reader that has the old file open still reads all of it.
+        with receipt.open("rb") as reader:
+            qwen_submit.add_receipts(self.root, {"9" * 64: row})
+            self.assertEqual(reader.read(), before)
+        self.assertEqual(len(json.loads(receipt.read_text())), 3)
+
+    def test_a_verify_puts_the_receipt_on_disk_also_when_it_finds_nothing_new(self):
+        self.fixture()
+        events, replace = [], Path.replace
+
+        def fsync(fd):
+            events.append("directory" if os.path.samestat(os.fstat(fd), self.root.stat()) else "file")
+
+        with mock.patch.object(qwen_submit.os, "fsync", fsync), \
+                mock.patch.object(Path, "replace", lambda p, to: (events.append("rename"), replace(p, to))[1]):
+            qwen_submit.add_receipts(self.root, {"9" * 64: {"job_sha256": "9", "workunit_id": 9}})
+            self.assertEqual(events, ["file", "rename", "directory"])
+            events.clear()
+            self.assertEqual(qwen_submit.audit(self.root, self.root, 8, [])["verified_new"], 0)
+            self.assertEqual(events, ["directory"])
+
+    def test_two_audits_at_once_keep_each_others_receipts(self):
+        self.fixture()
+        php = {}
+
+        def check(cmd, input, text):
+            # Another verify adds a row while this one waits for the database.
+            qwen_submit.add_receipts(self.root, {"9" * 64: {"job_sha256": "9", "workunit_id": 9, "audited_at": 2.0}})
+            php.update(json.loads(input))
+            return json.dumps({json.loads(Path(p).read_text())["id"]: {"job_sha256": sha, "workunit_id": 1}
+                               for p, sha in php.items()})
+
+        with mock.patch.object(qwen_submit.subprocess, "check_output", check), \
+                mock.patch.object(qwen_submit, "source_bindings", return_value=None):
+            result = qwen_submit.audit(self.root, self.root, 8)
+        rows = json.loads((self.root / "audit.json").read_text())
+        self.assertEqual((len(rows), result["verified_total"]), (6, 6))
+        self.assertEqual(rows["9" * 64]["workunit_id"], 9)
+        # The same job again keeps its first row; another workunit for it is an error.
+        same = {"9" * 64: {"job_sha256": "9", "workunit_id": 9, "audited_at": 3.0}}
+        self.assertEqual(qwen_submit.add_receipts(self.root, same)["9" * 64]["audited_at"], 2.0)
+        with self.assertRaisesRegex(RuntimeError, "another receipt"):
+            qwen_submit.add_receipts(self.root, {"9" * 64: {"job_sha256": "9", "workunit_id": 8}})
+        self.assertEqual(json.loads((self.root / "audit.json").read_text()), rows)
+
+    def test_receipts_added_by_many_processes_at_once_are_all_kept(self):
+        self.root.mkdir(parents=True)
+        script = ("import sys, pathlib, qwen_submit\n"
+                  "for n in range(20):\n"
+                  "    qwen_submit.add_receipts(pathlib.Path(sys.argv[1]), {f'{sys.argv[2]}-{n}': {'workunit_id': n}})\n")
+        runs = [subprocess.Popen([sys.executable, "-c", script, str(self.root), str(i)], cwd=HERE) for i in range(4)]
+        self.assertEqual([run.wait(timeout=60) for run in runs], [0] * 4)
+        self.assertEqual(len(json.loads((self.root / "audit.json").read_text())), 80)
+
 
 class ClientGoneTest(unittest.TestCase):
     """stop_with_client in a process of its own, as the server runs it."""
@@ -623,9 +931,10 @@ class ClientGoneTest(unittest.TestCase):
         self.assertEqual((closed.returncode, closed.stdout), (0, b"ready\n"), closed.stderr)
 
     def test_only_a_preparation_watches(self):
-        for phase, watches in (("prepare", 1), ("publish", 0), ("all", 0)):
+        for phase, watches in (("prepare", 1), ("publish", 0), ("all", 0), ("verify", 0)):
             with self.subTest(phase=phase), \
-                    mock.patch.object(sys, "argv", ["qwen_submit.py", "--phase", phase]), \
+                    mock.patch.object(sys, "argv", ["qwen_submit.py", "--campaign", "camp", "--phase", phase]), \
+                    mock.patch.object(qwen_submit, "verify", side_effect=RuntimeError("far enough")), \
                     mock.patch.object(qwen_submit, "inventory", side_effect=RuntimeError("far enough")), \
                     mock.patch.object(qwen_submit, "stop_with_client") as watch:
                 with self.assertRaisesRegex(RuntimeError, "far enough"):

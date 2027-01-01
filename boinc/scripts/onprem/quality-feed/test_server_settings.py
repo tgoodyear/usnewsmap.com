@@ -167,7 +167,7 @@ class PythonSettingsTest(unittest.TestCase):
     def ship_main(self, *argv):
         base = ["quality-ship.sh", "--ship-subsets", "--campaign", "test", "--engine-image", ENGINE,
                 "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models",
-                "--outbox", str(self.tmp)]
+                "--outbox", str(self.tmp), "--ship-lock-fd", "9"]
         with mock.patch.object(sys, "argv", [*base, *argv]), \
                 mock.patch.object(feed, "ship_subsets", return_value=0) as ship:
             code, err = self.silently(feed.ship_main)

@@ -121,8 +121,9 @@ project_tree() {
   if [ -f "$cache_inc" ]; then
     sed -i -e "s|define('STATUS_PAGE_TTL', 3600);|define('STATUS_PAGE_TTL', 60);|" "$cache_inc"
   fi
-  # Stock pages the image patches (patch-site-email.py); make_project copied them only once.
-  for page in inc/email.inc ops/notify.php user/info.php; do
+  # Stock pages the image patches (patch-site-email.py, patch-status-trials.py); make_project
+  # copied them only once.
+  for page in inc/email.inc ops/notify.php user/info.php user/server_status.php; do
     cp "$BOINC_SRC/html/$page" "$PROJ/html/$page"
   done
   # The project's own web pages ship in the image, so a rollout updates them; overwrites the

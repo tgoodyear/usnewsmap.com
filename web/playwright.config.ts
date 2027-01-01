@@ -9,6 +9,10 @@ const baseURL = process.env.PW_BASE_URL ?? "http://127.0.0.1:4173";
 export default defineConfig({
   testDir: "e2e",
   timeout: 30_000,
+  // Starting the map without a GPU blocks the page, for about 1 s on an idle computer and for over
+  // 5 s (Playwright's default limit for one expectation) on a loaded CI runner. Any expectation can
+  // be the one that waits for it. A test that passes is no slower for a higher limit.
+  expect: { timeout: 15_000 },
   retries: 0,
   // CI: 4 workers, as many as GitHub's runners have cores. The on-prem CI
   // containers see 16 cores but share their host's memory with other jobs.

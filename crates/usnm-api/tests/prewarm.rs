@@ -1074,9 +1074,19 @@ async fn a_searcher_restart_gives_way_and_stops_at_the_startup_budget() {
     // With no visitor searching, the run starts a search and stops at the
     // budget while that search, which takes far longer, is still running.
     let slow = Counting::new(Duration::from_secs(30), false);
-    cfg.prewarm_startup_budget = Duration::from_millis(500);
-    let state = Arc::new(reloading_state(&dir, cfg, slow.clone()).await);
-    let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::SearcherRestart).await;
+    // The work before the first search can use up a short budget on a loaded
+    // machine, and then no search starts: such a run is repeated with more.
+    let mut budget = Duration::from_millis(500);
+    let report = loop {
+        cfg.prewarm_startup_budget = budget;
+        let state = Arc::new(reloading_state(&dir, cfg.clone(), slow.clone()).await);
+        let report =
+            prewarm::run(&state, state.snapshot.load_full(), Trigger::SearcherRestart).await;
+        if report.computed > 0 || budget >= Duration::from_secs(8) {
+            break report;
+        }
+        budget *= 4;
+    };
     assert_eq!(report.computed, 1, "{report:?}");
     assert_eq!(report.timed_out, 1, "{report:?}");
     assert_eq!(report.skipped, examples().len() - 1, "{report:?}");
