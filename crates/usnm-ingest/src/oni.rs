@@ -45,10 +45,11 @@ use sha2::{Digest, Sha256};
 use usnm_congress::fetch::Fetch;
 use usnm_core::ids::PageKey;
 pub use usnm_core::ids::{PSU_BATCH_PREFIX, PSU_SITE};
+use usnm_core::text::{text_status, TextStatus};
 use usnm_store::{ObjectStore, StoreError};
 
 use crate::raw;
-use crate::source::{hex, split_version, ListedBatch};
+use crate::source::{hex, split_version, Download, ListedBatch};
 
 /// Sent with every request to the site.
 pub const USER_AGENT: &str = concat!(
@@ -737,12 +738,16 @@ pub async fn fetch_batch(
 ///
 /// `enqueue` keeps one version of a batch, the highest, but a corrected
 /// version on the site can hold fewer issues than the one before it, and the
-/// site serves both. An older version in `list` with a page no newer one has
-/// is listed as a batch of its own instead: `psu_pst_x_ver01` as
-/// `psu_pst_x_old01_ver01`, with a manifest for the same archive under that
-/// name. The pages both have are then in two batches, and the release keeps
-/// the copy from `psu_pst_x`, whose name sorts first (04 §4.7). Returns the
-/// names it gave.
+/// site serves both. An older version in `list` with a page no newer one has,
+/// or has only without usable text, is listed as a batch of its own instead,
+/// with a manifest for the same archive under that name ([`own_name`]). The
+/// pages both have are then in two batches, and of two copies with text the
+/// release keeps the newest version's, whose batch name sorts first (04 §4.7).
+/// Returns the names it gave.
+///
+/// The pages are read from the retained archives, which is what `curate`
+/// reads: the texts stored beside them can be more, from a run with another
+/// cutoff that stopped before its archive.
 pub async fn keep_older_versions(
     store: &dyn ObjectStore,
     list: &mut [ListedBatch],
@@ -759,19 +764,25 @@ pub async fn keep_older_versions(
         if found.len() < 2 {
             continue;
         }
-        let mut newer: HashSet<String> = HashSet::new();
+        // Each page of the newer versions, and whether one has usable text.
+        let mut newer: HashMap<PageKey, bool> = HashMap::new();
         for (n, (version, i)) in found.into_iter().enumerate() {
             let name = list[i].name.clone();
-            let pages = stored_pages(store, &name).await?;
-            let only_here = pages.iter().filter(|p| !newer.contains(*p)).count();
-            newer.extend(pages);
-            if n == 0 || only_here == 0 {
-                continue;
-            }
-            let own = format!("{base}_old{version:02}_ver{version:02}");
             let m = raw::find(store, &name, list[i].sha256.as_deref())
                 .await?
                 .with_context(|| format!("{name} has no retained archive"))?;
+            let pages = archive_pages(store, &m).await?;
+            let only_here = pages
+                .iter()
+                .filter(|(key, ok)| newer.get(*key).is_none_or(|newer_ok| **ok && !newer_ok))
+                .count();
+            for (key, ok) in pages {
+                *newer.entry(key).or_default() |= ok;
+            }
+            if n == 0 || only_here == 0 {
+                continue;
+            }
+            let own = own_name(&base, version)?;
             raw::record_once(
                 store,
                 &raw::Manifest {
@@ -788,21 +799,45 @@ pub async fn keep_older_versions(
     Ok(renamed)
 }
 
-/// The page keys of `name`'s stored texts, which its archive holds.
-async fn stored_pages(store: &dyn ObjectStore, name: &str) -> anyhow::Result<Vec<String>> {
-    let prefix = format!("{name}/ocr");
-    let pages: Vec<String> = store
-        .list(&prefix)
-        .await?
-        .iter()
-        .filter_map(|path| {
-            path.strip_prefix(&prefix)?
-                .strip_prefix('/')?
-                .strip_suffix("/ocr.txt")
-                .map(str::to_owned)
-        })
-        .collect();
-    ensure!(!pages.is_empty(), "{name} has no stored page texts");
+/// An older version's name as a batch of its own: `psu_pst_x_ver01` is
+/// `psu_pst_x_old99_ver01`, and `ver02` is `psu_pst_x_old98_ver02`. The number
+/// counts down so that a newer version sorts before an older one, and all of
+/// them after `psu_pst_x`. It depends on the version alone, so a later run
+/// gives the same name.
+fn own_name(base: &str, version: u16) -> anyhow::Result<String> {
+    ensure!(version < 100, "{base}: version {version} is above 99");
+    Ok(format!("{base}_old{:02}_ver{version:02}", 100 - version))
+}
+
+/// The pages in a retained archive, and whether each has usable text.
+async fn archive_pages(
+    store: &dyn ObjectStore,
+    m: &raw::Manifest,
+) -> anyhow::Result<HashMap<PageKey, bool>> {
+    let Download {
+        reader,
+        digest,
+        task: _task,
+        ..
+    } = raw::open(store, m).await?;
+    let pages = tokio::task::spawn_blocking(move || {
+        let mut pages = HashMap::new();
+        crate::archive::read_pages_from(reader, |p| {
+            let ok = text_status(&p.text) == TextStatus::Ok;
+            pages.insert(p.key, ok);
+            Ok(())
+        })?;
+        anyhow::Ok(pages)
+    })
+    .await?
+    .with_context(|| format!("reading `{}`", m.path))?;
+    let sha256 = digest.await.context("the archive's read stopped")??;
+    ensure!(
+        sha256.eq_ignore_ascii_case(&m.sha256),
+        "`{}` has sha256 {sha256}, not its manifest's {}",
+        m.path,
+        m.sha256
+    );
     Ok(pages)
 }
 
@@ -2204,24 +2239,30 @@ mod tests {
         );
     }
 
-    /// A stored batch of page `seqs`, as [`fetch_batch`] leaves it, and its list entry.
-    async fn stored(store: &dyn ObjectStore, name: &str, seqs: &[u32]) -> ListedBatch {
-        for seq in seqs {
-            store
-                .put(
-                    &format!("{name}/ocr/sn84035968/1861-10-08/ed-1/seq-{seq}/ocr.txt"),
-                    b"text".to_vec(),
-                    "text/plain",
-                )
-                .await
-                .unwrap();
+    const TEXT: &str = "HARRISBURG, TUESDAY MORNING";
+
+    fn seq(seq: u16) -> PageKey {
+        format!("sn84035968/1861-10-08/ed-1/seq-{seq}")
+            .parse()
+            .unwrap()
+    }
+
+    /// A batch with an archive of `pages`, as [`fetch_batch`] leaves it, and its list entry.
+    async fn stored(store: &dyn ObjectStore, name: &str, pages: &[(u16, &str)]) -> ListedBatch {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut archive = Archive::new(tmp.path()).unwrap();
+        for (n, text) in pages {
+            archive.add(&seq(*n), text.as_bytes()).unwrap();
         }
+        let (file, sha256, bytes) = archive.finish().unwrap();
+        let path = format!("{name}/{name}-{}.tar.zst", &sha256[..16]);
+        upload(store, &path, file).await.unwrap();
         let m = raw::Manifest {
             batch: name.to_owned(),
-            path: format!("{name}/{name}.tar.zst"),
+            path,
             source_url: String::new(),
-            bytes: 1,
-            sha256: hex(&Sha256::digest(name)),
+            bytes,
+            sha256,
             fetched_at: Utc::now(),
             headers: Default::default(),
         };
@@ -2235,20 +2276,25 @@ mod tests {
         }
     }
 
+    fn names(list: &[ListedBatch]) -> Vec<&str> {
+        list.iter().map(|l| l.name.as_str()).collect()
+    }
+
     #[tokio::test]
     async fn an_older_version_with_pages_of_its_own_is_listed_as_another_batch() {
         let dir = tempfile::tempdir().unwrap();
         let store = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
         let store = store.as_ref();
+        let (p1, p2, p3, p4) = ((1, TEXT), (2, TEXT), (3, TEXT), (4, TEXT));
         let list = vec![
             // Page 3 is only in version 1 and page 4 only in version 2.
-            stored(store, "psu_pst_less_ver01", &[1, 2, 3]).await,
-            stored(store, "psu_pst_less_ver03", &[1]).await,
-            stored(store, "psu_pst_less_ver02", &[1, 2, 4]).await,
+            stored(store, "psu_pst_less_ver01", &[p1, p2, p3]).await,
+            stored(store, "psu_pst_less_ver03", &[p1]).await,
+            stored(store, "psu_pst_less_ver02", &[p1, p2, p4]).await,
             // Version 2 has all of version 1.
-            stored(store, "psu_pst_more_ver01", &[1, 2]).await,
-            stored(store, "psu_pst_more_ver02", &[1, 2, 3]).await,
-            stored(store, "psu_pst_one_ver01", &[1]).await,
+            stored(store, "psu_pst_more_ver01", &[p1, p2]).await,
+            stored(store, "psu_pst_more_ver02", &[p1, p2, p3]).await,
+            stored(store, "psu_pst_one_ver01", &[p1]).await,
         ];
         for _ in 0..2 {
             // A rerun lists the same.
@@ -2256,15 +2302,14 @@ mod tests {
             let renamed = keep_older_versions(store, &mut kept).await.unwrap();
             assert_eq!(
                 renamed,
-                ["psu_pst_less_old02_ver02", "psu_pst_less_old01_ver01"]
+                ["psu_pst_less_old98_ver02", "psu_pst_less_old99_ver01"]
             );
-            let names: Vec<&str> = kept.iter().map(|l| l.name.as_str()).collect();
             assert_eq!(
-                names,
+                names(&kept),
                 [
-                    "psu_pst_less_old01_ver01",
+                    "psu_pst_less_old99_ver01",
                     "psu_pst_less_ver03",
-                    "psu_pst_less_old02_ver02",
+                    "psu_pst_less_old98_ver02",
                     "psu_pst_more_ver01",
                     "psu_pst_more_ver02",
                     "psu_pst_one_ver01",
@@ -2280,20 +2325,62 @@ mod tests {
                 assert_eq!((&m.batch, &m.path), (&l.name, &was.url));
             }
         }
-        // The release keeps the copy whose batch sorts first: the newest version's.
-        let (newest, _) = split_version("psu_pst_less_ver03").unwrap();
-        let (older, _) = split_version("psu_pst_less_old02_ver02").unwrap();
-        assert!(newest < older);
+        // The release keeps the copy whose batch sorts first: page 1 from
+        // version 3, and page 2, which version 3 lacks, from version 2.
+        let batch = |name| split_version(name).unwrap().0;
+        assert!(batch("psu_pst_less_ver03") < batch("psu_pst_less_old98_ver02"));
+        assert!(batch("psu_pst_less_old98_ver02") < batch("psu_pst_less_old99_ver01"));
+        assert!(own_name("psu_pst_less", 100).is_err());
     }
 
     #[tokio::test]
-    async fn versions_without_stored_texts_are_an_error() {
+    async fn versions_are_compared_by_what_their_archives_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
+        let store = store.as_ref();
+        let (p1, p2) = ((1, TEXT), (2, TEXT));
+        let mut list = vec![
+            stored(store, "psu_pst_cut_ver01", &[p1, p2]).await,
+            stored(store, "psu_pst_cut_ver02", &[p1]).await,
+            // The newer copy of page 2 has no text.
+            stored(store, "psu_pst_blank_ver01", &[p1, p2]).await,
+            stored(store, "psu_pst_blank_ver02", &[p1, (2, "")]).await,
+            // The older one has none either.
+            stored(store, "psu_pst_both_ver01", &[p1, (2, "")]).await,
+            stored(store, "psu_pst_both_ver02", &[p1, (2, "")]).await,
+        ];
+        // A run that stopped left page 2's text, but the archive lacks it.
+        store
+            .put(
+                &format!("psu_pst_cut_ver02/ocr/{}/ocr.txt", seq(2)),
+                TEXT.into(),
+                "text/plain",
+            )
+            .await
+            .unwrap();
+        keep_older_versions(store, &mut list).await.unwrap();
+        assert_eq!(
+            names(&list),
+            [
+                "psu_pst_cut_old99_ver01",
+                "psu_pst_cut_ver02",
+                "psu_pst_blank_old99_ver01",
+                "psu_pst_blank_ver02",
+                "psu_pst_both_ver01",
+                "psu_pst_both_ver02",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_without_its_archive_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let store = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
         let mut list = vec![
-            stored(store.as_ref(), "psu_pst_x_ver01", &[1]).await,
-            stored(store.as_ref(), "psu_pst_x_ver02", &[]).await,
+            stored(store.as_ref(), "psu_pst_x_ver01", &[(1, TEXT)]).await,
+            stored(store.as_ref(), "psu_pst_x_ver02", &[(1, TEXT)]).await,
         ];
+        std::fs::remove_file(dir.path().join(&list[1].url)).unwrap();
         assert!(keep_older_versions(store.as_ref(), &mut list)
             .await
             .is_err());
