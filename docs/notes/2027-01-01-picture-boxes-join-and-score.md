@@ -68,7 +68,7 @@ We read 3,042 of these files, every held file of 54 batches taken in random orde
 | A number after a directory path            |   516 |                      372 |
 | Anything else (`0013b.tif`)                |   246 |                        0 |
 
-So a bare number can be used and a name with a path can't. We found this rule in these pages. On 68 validation images with a bare name and enough caption words to check, the words were on the same page each time. In a second sample of 3,346 random pages, two from each of 1,673 batches, 2,022 pages (60.4%) had a bare number, and the two pages of a batch always agreed on whether the number was bare.
+A bare number was the frame on all but one page, so we use bare numbers. A number after a path was the frame on 372 of 516 pages, and the name alone doesn't show which ones, so we leave those out. We found this rule in these pages. On 68 validation images with a bare name and enough caption words to check, the words were on the same page each time. In a second sample of 3,346 random pages, two from each of 1,673 batches, 2,022 pages (60.4%) had a bare number, and the two pages of a batch always agreed on whether the number was bare.
 
 | Source of the page number                 |    Boxes on a page | Share | How sure                                                    |
 | ----------------------------------------- | -----------------: | ----: | ----------------------------------------------------------- |
@@ -96,7 +96,7 @@ About half of the boxes would still lack a page number. Two leads for them, neit
 | Our engines' ALTO   |   1 with input |         1 |         1 |       0 |      0.0% |   0.0% |
 
 - **Newspaper Navigator.** The result equals the [geometry-only baseline](../reports/2026-10-29-beyond-words-baseline.md), 590 matches of 726 predictions, so the scorer and the keying of its input agree with the separate Python tool. A floor of 0.5 and no floor give the same result, because the dataset has no lower-scored box on these pages.
-- **LoC's ALTO names no pictures.** We found the ALTO of 449 of the 712 images, 435 of them among the 692 scored pages. None has an `Illustration` block. Neither has any of the 9,622 pages in the 652 issues these images come from. Precision has no value because there are no predictions.
+- **LoC's ALTO names no pictures.** We found the ALTO of 449 of the 712 images, 435 of them among the 692 scored pages. None of the 449 has an `Illustration` block. We also read the ALTO of all the pages we hold from the 652 issues these images come from, 9,622 pages, and found no `Illustration` block there either. Precision has no value because there are no predictions.
 - **Our own engines read only one of these pages.** That says nothing about their precision or recall. We have our own ALTO for 14 pages of the 652 issues, and all 14 have `Illustration` blocks written by Tesseract. On five of them the only block covers the whole page. The other nine have 18 to 138 blocks each, 735 in all, and 500 of those cover less than 0.1% of the page. These blocks need filtering by size before anyone uses them as pictures.
 
 An unmatched prediction is not shown to be wrong, because Beyond Words has only the pictures its volunteers marked.

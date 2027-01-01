@@ -117,7 +117,16 @@ usnm-ingest --curated <directory> --reference <empty directory> --state-file <st
 
 Use Python 3.12 with `scripts/pictures/requirements.txt` installed (now PyArrow 26.0.1). A full run on 30 December 2026 over all 3,274,561 rows and 36 parts gave the same output file, byte for byte, with 26.0.1 as with 23.0.1, and 23.0.1 reproduces every metric, exclusion and hash of the original PyArrow 20 run. Retain the two metadata files `data/train_80_percent.json` and `data/val_20_percent.json` from [`biglam/loc_beyond_words` at `6c7f5fb3c60f02d9fe925cfc14aa7008f6c89099`](https://huggingface.co/datasets/biglam/loc_beyond_words/tree/6c7f5fb3c60f02d9fe925cfc14aa7008f6c89099/data). Only those JSON files are needed, about 7 MB; do not download the image archive or image Parquet. Their pinned SHA256s are checked before scoring; their Git blobs also match the canonical LibraryOfCongress/newspaper-navigator files.
 
-The evaluator defaults to the bundled `scripts/pictures/newspaper-navigator-baseline.lock.json`, the independently verified finished provenance with SHA256 `2caffb480c70a8b21d77cffafc3366620e25adc0be009bd9233611c21ebc625c`. Its input and derived-part hashes bind this measurement to the recorded source artifact; a caller cannot substitute another provenance by supplying its own hash. `--provenance` accepts only an identical copy. A fresh ingest with different metadata or parts needs a separately reviewed baseline update, not a caller-selected trust pin. The part hashes also depend on the version of the `parquet` crate that wrote them: the pinned parts come from 60.0.0, and 60.2.0 writes other bytes for the same rows, which the evaluator refuses. To make the pinned parts again, build `usnm-ingest` at commit `3841b19f`:
+The evaluator defaults to the bundled `scripts/pictures/newspaper-navigator-baseline.lock.json`, the independently verified finished provenance with SHA256 `2caffb480c70a8b21d77cffafc3366620e25adc0be009bd9233611c21ebc625c`. Its input and derived-part hashes bind this measurement to the recorded source artifact; a caller cannot substitute another provenance by supplying its own hash. `--provenance` accepts only an identical copy. A fresh ingest with different metadata or parts needs a separately reviewed baseline update, not a caller-selected trust pin. The part hashes also depend on the version of the `parquet` crate that wrote them: the pinned parts come from 60.0.0, and 60.2.0 writes other bytes for the same rows, which the evaluator refuses. To make the pinned parts again, build `usnm-ingest` at commit `3841b19f` and let it write to an empty store from the dataset's Parquet files:
+
+```sh
+usnm-ingest --curated <new curated directory> --reference <empty directory> --state-file <state> \
+  pictures \
+  --revision e2e585824cdd28d52755c481dca69ed0bfa992a1 \
+  --from-dir <directory of the dataset's Parquet files>
+```
+
+Then run the evaluator:
 
 ```sh
 python3 scripts/pictures/beyond_words.py \
