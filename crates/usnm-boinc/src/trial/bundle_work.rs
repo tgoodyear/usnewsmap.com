@@ -4,8 +4,9 @@
 //! Each finished reading is written to the slot and then noted in a checkpoint, both by rename, so
 //! a unit that was stopped goes on with the reading it was at. A page or reading that the computer
 //! gave no time or memory for is returned as not read: only the engine or the model can fail one.
+use super::prepare::{self, Grey};
 use super::stage::unreadable;
-use super::work::{self, engine_spec, failed, one_line, read_page, Bench, Call, Measured};
+use super::work::{self, engine_spec, failed, one_line, read_page, Bench, Call, Measured, SAMPLE};
 use super::BUNDLE_FILE;
 use crate::gold::work::{host_id, init_field, sha256_file};
 use crate::lines::decode_gray;
@@ -14,6 +15,8 @@ use crate::{atomic_in_slot, read, worker};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::{
+    future::Future,
+    io::Write as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -21,11 +24,12 @@ use usnm_ocr_contract::{
     boinc::sha256,
     trial::{FailureClass, Model, Span, LAYOUTS_FILE, MAX_MODEL, RESULT_FILE, TEXTS_FILE},
     trial_bundle::{
-        Job, Outcome, Packed, PageResult, PageState, Reading, Reason, Result as BundleResult,
-        Settings, KIND, MAX_JSON, MAX_LAYOUTS, MAX_RESULT, MAX_TEXTS, SCANS_FILE, VERSION,
+        Job, Measures, Outcome, Packed, Page, PageResult, PageState, Preparation, Prepared,
+        Reading, Reason, Result as BundleResult, Settings, KIND, MAX_JSON, MAX_LAYOUTS, MAX_RESULT,
+        MAX_TEXTS, SCANS_FILE, VERSION,
     },
 };
-use usnm_ocr_worker::engine::{EngineFailure, KilledForMemory};
+use usnm_ocr_worker::engine::{page_clock::PageClock, EngineFailure, KilledForMemory};
 
 const FRACTION_FILE: &str = "fraction_done";
 const CHECKPOINT_FILE: &str = "tb_checkpoint.json";
@@ -37,7 +41,7 @@ const SAVE_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 
 /// When the client gave no deadline: how long after the unit's first start it starts new work.
 const NO_DEADLINE_SECS: f64 = 48.0 * 3600.0;
 
-/// The reading that the engine is at.
+/// The reading that the engine is at. While its page is measured first, it has no starts yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Now {
     page: usize,
@@ -49,6 +53,9 @@ struct Now {
 struct Entry {
     /// None until the page is finished.
     end: Option<PageState>,
+    /// Whether the picture was measured, or that failed: it isn't tried again.
+    measured: bool,
+    measures: Option<Measures>,
     /// Each output lies in a file of its own, so it starts at 0 until the unit is put together.
     readings: Vec<Option<Reading>>,
 }
@@ -60,7 +67,7 @@ struct Checkpoint {
     job_sha256: String,
     /// In seconds since 1970.
     first_start: f64,
-    /// The engine time used.
+    /// The time used by the engine, and to measure and prepare pages.
     seconds: f64,
     now: Option<Now>,
     pages: Vec<Entry>,
@@ -70,6 +77,8 @@ impl Checkpoint {
     fn new(job: &Job, job_sha256: &str) -> Self {
         let page = Entry {
             end: None,
+            measured: false,
+            measures: None,
             readings: vec![None; job.readings.len()],
         };
         Self {
@@ -142,6 +151,97 @@ fn clock() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
 
+/// Keeps the time used in the checkpoint while work is under way.
+struct Spent<'a> {
+    checkpoint: &'a mut Checkpoint,
+    work: &'a Path,
+    /// The time of everything that ended before the work under way.
+    before: f64,
+    /// How long the work under way had run when that was last saved.
+    saved: Duration,
+}
+
+impl<'a> Spent<'a> {
+    fn new(checkpoint: &'a mut Checkpoint, work: &'a Path) -> Self {
+        Self {
+            before: checkpoint.seconds,
+            checkpoint,
+            work,
+            saved: Duration::ZERO,
+        }
+    }
+
+    /// The work under way has run this long so far.
+    fn running(&mut self, running: Duration) -> anyhow::Result<()> {
+        self.checkpoint.seconds = self.before + running.as_secs_f64();
+        if running >= self.saved + SAVE_EVERY {
+            self.saved = running;
+            self.checkpoint.save(self.work)?;
+        }
+        Ok(())
+    }
+
+    /// The work under way ended after this long, well or not. Saved before other work starts.
+    fn ended(&mut self, after: Duration) -> anyhow::Result<()> {
+        self.before += after.as_secs_f64();
+        self.saved = Duration::ZERO;
+        self.checkpoint.seconds = self.before;
+        self.checkpoint.save(self.work)
+    }
+}
+
+/// What `work` makes, and how long it ran, where each pause of the computer adds at most a few
+/// seconds. Given up at `last`, in seconds since 1970.
+async fn timed<T>(
+    work: impl Future<Output = T>,
+    last: f64,
+    spent: &mut Spent<'_>,
+) -> anyhow::Result<(T, Duration)> {
+    // Only for the running time. The deadline is by the system's clock, which also runs on while
+    // the computer sleeps.
+    let pauses = PageClock::new(Duration::MAX, Some(Duration::MAX));
+    tokio::pin!(work);
+    let mut sample = tokio::time::interval(SAMPLE);
+    sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let made = loop {
+        tokio::select! {
+            // Work that ended during a pause counts.
+            biased;
+            made = &mut work => break Some(made),
+            _ = sample.tick() => {
+                if clock() >= last {
+                    break None;
+                }
+                spent.running(pauses.running())?;
+            }
+        }
+    };
+    let ran = pauses.running();
+    spent.ended(ran)?;
+    Ok((made.ok_or(Unprepared::NoTime)?, ran))
+}
+
+/// Runs `make` on a thread of its own, so that it can be given up at `last`. The thread can't be
+/// stopped, but past that time the unit only writes its result, and the process ends with it.
+async fn aside<T: Send + 'static>(
+    make: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    last: f64,
+    spent: &mut Spent<'_>,
+) -> anyhow::Result<(T, Duration)> {
+    if clock() >= last {
+        return Err(Unprepared::NoTime.into());
+    }
+    let (send, made) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            // Nobody waits for it any more when this fails.
+            let _ = send.send(make());
+        })
+        .context("starting a thread for a page")?;
+    let (made, ran) = timed(made, last, spent).await?;
+    Ok((made.context("the work on a page panicked")??, ran))
+}
+
 /// The file of one finished output.
 fn part(work: &Path, page: usize, reading: usize, suffix: &str) -> PathBuf {
     work.join(format!("tb_{page}_{reading}.{suffix}"))
@@ -197,8 +297,106 @@ struct Unit<'a> {
     /// BOINC's, in seconds since 1970.
     deadline: Option<f64>,
     checkpoint: Checkpoint,
+    /// The last form made, kept while the readings that follow use it.
+    form: Option<Form>,
     /// Why the control failed last in this run.
     control_error: Option<anyhow::Error>,
+}
+
+/// A page's prepared form, as a file on the container's own disk until this is dropped. That disk
+/// is the container's memory, so there is never more than one.
+struct Form {
+    page: usize,
+    preparation: Preparation,
+    file: tempfile::NamedTempFile,
+    made: Prepared,
+}
+
+impl Form {
+    /// A form of the page with the number `page`, from its scan. How long it took isn't known yet.
+    fn make(
+        scan: (&Path, &Page),
+        page: usize,
+        preparation: Preparation,
+        prepare: fn(Grey, Preparation) -> Option<Vec<u8>>,
+    ) -> anyhow::Result<Self> {
+        let (width, height, pixels) = decoded(scan, |grey| {
+            prepare(grey, preparation).context("no preparation was asked for")
+        })?;
+        let pixels = pixels?;
+        let mut file = tempfile::NamedTempFile::new()?;
+        write!(file, "P5\n{width} {height}\n255\n")
+            .and_then(|()| file.write_all(&pixels))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::StorageFull => anyhow::Error::new(Unprepared::NoRoom),
+                _ => anyhow::Error::new(e).context("writing the prepared page"),
+            })?;
+        Ok(Self {
+            page,
+            preparation,
+            file,
+            made: Prepared {
+                sha256: Prepared::sum(width, height, &pixels),
+                seconds: 0.0,
+            },
+        })
+    }
+
+    /// Puts the form at `input` without a second copy of it.
+    fn place(&self, input: &Path) -> anyhow::Result<()> {
+        std::fs::hard_link(self.file.path(), input).context("placing the prepared page")
+    }
+}
+
+/// Why a page could not be prepared. It says nothing of the engine or the model.
+#[derive(Debug, thiserror::Error)]
+enum Unprepared {
+    #[error("the scan could not be decoded: {0}")]
+    Undecoded(String),
+    #[error("no room for the prepared page")]
+    NoRoom,
+    #[error("the deadline came before the page was ready")]
+    NoTime,
+}
+
+/// What `then` makes of the grey pixels of `page`, whose scan lies in the file `scans`, after the
+/// picture's width and height.
+fn decoded<T>(
+    (scans, page): (&Path, &Page),
+    then: impl FnOnce(Grey) -> T,
+) -> anyhow::Result<(u32, u32, T)> {
+    let scan = crate::read_range(scans, page.offset, page.bytes).context("reading the scan")?;
+    // A volunteer's whole unit should not end with a decoder that panics on one scan.
+    let image = std::panic::catch_unwind(|| crate::lines::decode_gray(&scan))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the decoder panicked")))
+        .map_err(|e| Unprepared::Undecoded(format!("{e:#}")))?;
+    drop(scan);
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return Err(Unprepared::Undecoded("it has no pixels".into()).into());
+    }
+    let made = then(Grey {
+        width: width as usize,
+        height: height as usize,
+        pixels: image.as_raw(),
+    });
+    Ok((width, height, made))
+}
+
+fn measured(
+    scan: (&Path, &Page),
+    measure: fn(Grey) -> prepare::Measures,
+) -> anyhow::Result<Measures> {
+    let (.., m) = decoded(scan, measure)?;
+    Ok(Measures {
+        capital: m.capital.height,
+        letters: m.capital.parts as u64,
+        paper: m.paper,
+        unevenness: m.unevenness,
+        ink_share: m.ink_share,
+        contrast: m.contrast,
+        stroke: m.stroke,
+    })
 }
 
 /// Reads what is left of the unit. It also returns without a result, when the client has been
@@ -227,6 +425,7 @@ async fn unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> {
         deadline: init_field(work, "computation_deadline")
             .filter(|d: &f64| d.is_finite() && *d > 0.0),
         checkpoint: resume(work, job)?,
+        form: None,
         control_error: None,
     };
     for page in 0..job.pages.len() {
@@ -334,13 +533,17 @@ impl Unit<'_> {
         )
     }
 
-    /// Whether it is too late to start work that needs `margin_secs` before the deadline.
-    fn too_late(&self, margin_secs: u32) -> bool {
-        let last = match self.deadline {
+    /// When it is too late to start work that needs `margin_secs` before the deadline, in seconds
+    /// since 1970.
+    fn last_start(&self, margin_secs: u32) -> f64 {
+        match self.deadline {
             Some(deadline) => deadline - f64::from(margin_secs),
             None => self.checkpoint.first_start + NO_DEADLINE_SECS,
-        };
-        clock() >= last
+        }
+    }
+
+    fn too_late(&self, margin_secs: u32) -> bool {
+        clock() >= self.last_start(margin_secs)
     }
 
     /// Why no new page may be started now.
@@ -368,7 +571,13 @@ impl Unit<'_> {
     }
 
     /// The reading `r` of a page, with what came of it.
-    fn record(&self, r: usize, outcome: Outcome, measured: &Measured) -> anyhow::Result<Reading> {
+    fn record(
+        &self,
+        r: usize,
+        outcome: Outcome,
+        measured: &Measured,
+        preparation: Option<Prepared>,
+    ) -> anyhow::Result<Reading> {
         let of = &self.job.readings[r];
         let (model_sha256, variant) = self.job.of(of).context("no such model or variant")?;
         Ok(Reading {
@@ -382,6 +591,7 @@ impl Unit<'_> {
             seconds: measured.seconds,
             cpu_seconds: measured.cpu_seconds,
             peak_rss_kib: measured.peak_rss_kib,
+            preparation,
         })
     }
 
@@ -395,7 +605,8 @@ impl Unit<'_> {
         }
         for r in 0..self.job.readings.len() {
             if self.checkpoint.pages[page].readings[r].is_none() {
-                let left = self.record(r, Outcome::NotRead { reason }, &Measured::default())?;
+                let outcome = Outcome::NotRead { reason };
+                let left = self.record(r, outcome, &Measured::default(), None)?;
                 self.checkpoint.pages[page].readings[r] = Some(left);
             }
         }
@@ -411,8 +622,13 @@ impl Unit<'_> {
             PageState::BadScan { .. } | PageState::NotRead { .. } => 0,
         };
         entry.readings[kept..].fill(None);
+        // The scan can have been damaged since it was measured.
+        if matches!(state, PageState::BadScan { .. }) {
+            entry.measures = None;
+        }
         entry.end = Some(state);
         self.checkpoint.now = None;
+        self.form = None;
         self.save()
     }
 
@@ -462,6 +678,10 @@ impl Unit<'_> {
                 self.leave_out(p, reason)?;
                 return Ok(true);
             }
+        }
+        let unmeasured = self.job.measure_pages && !self.checkpoint.pages[p].measured;
+        if unmeasured && !self.measure(p).await? {
+            return Ok(false);
         }
         for r in 0..self.job.readings.len() {
             let earlier = self.control_error.take();
@@ -547,6 +767,35 @@ impl Unit<'_> {
         }))
     }
 
+    /// Measures a page. One that can't be measured is read all the same. False when the unit must
+    /// be run again later.
+    async fn measure(&mut self, p: usize) -> anyhow::Result<bool> {
+        let last = self.last_start(self.job.reading_margin_secs);
+        // From here on the page is under way, also after a stop.
+        self.checkpoint.now = Some(Now {
+            page: p,
+            reading: 0,
+            starts: 0,
+        });
+        self.save()?;
+        let (scans, page) = (self.work.join(SCANS_FILE), self.job.pages[p].clone());
+        let measure = self.bench.measure;
+        let mut spent = Spent::new(&mut self.checkpoint, self.work);
+        let measure = aside(move || measured((&scans, &page), measure), last, &mut spent);
+        // A label of its own, so that running out of memory here doesn't count against the page.
+        let Some(measures) = self.bench.memory.read(&format!("m{p}"), measure).await? else {
+            return Ok(false);
+        };
+        let entry = &mut self.checkpoint.pages[p];
+        entry.measured = true;
+        entry.measures = measures
+            .inspect_err(|e| eprintln!("usnm trial: page {p} was not measured: {e:#}"))
+            .ok()
+            .map(|(measures, _)| measures);
+        self.save()?;
+        Ok(true)
+    }
+
     /// What is wrong with the page's scan. A disk that can't be read is an error instead.
     fn bad_scan(&self, p: usize) -> anyhow::Result<Option<String>> {
         let page = &self.job.pages[p];
@@ -571,9 +820,13 @@ impl Unit<'_> {
         let of = &job.readings[r];
         let (_, variant) = job.of(of).context("no such model or variant")?;
         let not_read = |unit: &Self, reason| {
-            unit.record(r, Outcome::NotRead { reason }, &Measured::default())
+            unit.record(r, Outcome::NotRead { reason }, &Measured::default(), None)
                 .map(Some)
         };
+        let preparation = variant.settings.preparation;
+        // Gone before the memory is looked at.
+        self.form
+            .take_if(|f| (f.page, f.preparation) != (p, preparation));
 
         if let Some(reason) = self.no_new_reading() {
             return not_read(self, reason);
@@ -597,7 +850,8 @@ impl Unit<'_> {
         });
         self.save()?;
 
-        let (before, sizes) = (self.checkpoint.seconds, self.checkpoint.sizes());
+        let sizes = self.checkpoint.sizes();
+        let last = self.last_start(job.reading_margin_secs);
         let (work, bench) = (self.work, self.bench);
         let call = Call {
             program: &bench.program,
@@ -616,24 +870,33 @@ impl Unit<'_> {
             timeout_secs: job.engine.timeout_secs,
         };
         let mut measured = Measured::default();
-        let checkpoint = &mut self.checkpoint;
-        let mut saved = Duration::ZERO;
-        let keep_time = |running: Duration| {
-            if running >= saved + SAVE_EVERY {
-                saved = running;
-                checkpoint.seconds = before + running.as_secs_f64();
-                checkpoint.save(work)?;
-            }
-            Ok(())
-        };
+        let mut spent = Spent::new(&mut self.checkpoint, work);
+        let form = &mut self.form;
         let one = async {
-            let place = |input: &Path| place_scan(work, job, p, input);
-            let out = read_page(&call, place, &mut measured, keep_time).await?;
+            if preparation != Preparation::None && form.is_none() {
+                let (scans, page) = (work.join(SCANS_FILE), job.pages[p].clone());
+                let prepare = bench.prepare;
+                let make = move || Form::make((&scans, &page), p, preparation, prepare);
+                let (mut new, ran) = aside(make, last, &mut spent).await?;
+                new.made.seconds = ran.as_secs_f64();
+                *form = Some(new);
+                if clock() >= last {
+                    return Err(Unprepared::NoTime.into());
+                }
+            }
+            let place = |input: &Path| match form {
+                Some(form) => form.place(input),
+                None => place_scan(work, job, p, input),
+            };
+            let running = |running| spent.running(running);
+            let out = read_page(&call, place, &mut measured, running).await?;
             keep(work, job, (p, r), &out, sizes)
         };
         let label = format!("p{p}_{}", of.name);
         let read = bench.memory.read(&label, one).await?;
-        self.checkpoint.seconds = before + measured.seconds.unwrap_or(0.0);
+        if let Some(seconds) = measured.seconds {
+            spent.ended(Duration::from_secs_f64(seconds))?;
+        }
         let Some(output) = read else {
             self.save()?;
             return Ok(None);
@@ -660,7 +923,8 @@ impl Unit<'_> {
                 outcome
             }
         };
-        self.record(r, outcome, &measured).map(Some)
+        let made = self.form.as_ref().map(|f| f.made.clone());
+        self.record(r, outcome, &measured, made).map(Some)
     }
 
     /// The control failing wherever it was tried is this computer's or the image's fault, and
@@ -719,6 +983,7 @@ impl Unit<'_> {
                 doc_id: page.doc_id.clone(),
                 r#try: page.r#try,
                 state: entry.end.clone().context("an unfinished page")?,
+                measures: entry.measures.clone(),
                 readings,
             });
         }
@@ -859,6 +1124,13 @@ fn keep(
 fn computers_fault(error: &anyhow::Error, measured: &Measured) -> Option<Reason> {
     if measured.paused_too_long {
         return Some(Reason::Deadline);
+    }
+    match error.downcast_ref::<Unprepared>() {
+        Some(Unprepared::Undecoded(_)) => return Some(Reason::Undecoded),
+        // The form's disk is the container's memory.
+        Some(Unprepared::NoRoom) => return Some(Reason::Memory),
+        Some(Unprepared::NoTime) => return Some(Reason::Deadline),
+        None => {}
     }
     if let Some(killed) = error.downcast_ref::<KilledForMemory>() {
         // At the container's own limit it was the model that needed too much.

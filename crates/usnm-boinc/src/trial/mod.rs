@@ -11,6 +11,7 @@ pub mod campaign;
 pub mod cli;
 pub mod collect;
 pub mod limits;
+pub mod prepare;
 pub mod stage;
 pub mod submit;
 pub mod work;
