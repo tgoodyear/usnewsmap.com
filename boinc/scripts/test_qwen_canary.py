@@ -1249,15 +1249,23 @@ catch (RuntimeException $e) { $refused = true; }
 assert($refused);
 $wu->app_version_num = 124;
 native_qwen_cohort_validate($wu, [], "nvidia_cuda_8b");
-$version = fn($num, $class, $deprecated = 0) =>
-    (object)["version_num"=>$num, "plan_class"=>$class, "deprecated"=>$deprecated];
-$cuda = [$version(124, "nvidia_cuda_8b"), $version(124, "nvidia_cuda_8b"), $version(122, "nvidia_vulkan_8b")];
-native_qwen_pin_validate($wu, $cuda, "nvidia_cuda_8b");
-native_qwen_pin_validate($wu, array_merge($cuda, [$version(124, "nvidia_vulkan_8b", 1)]), "nvidia_cuda_8b");
-foreach ([[], [$version(124, "nvidia_cuda_8b", 1)], [$version(122, "nvidia_cuda_8b")],
-          array_merge($cuda, [$version(124, "nvidia_vulkan_8b")])] as $versions) {
+$version = fn($num, $class, $deprecated = 0, $platform = 1) => (object)["version_num"=>$num,
+    "plan_class"=>$class, "deprecated"=>$deprecated, "platformid"=>$platform];
+$cuda = [$version(124, "nvidia_cuda_8b"), $version(124, "nvidia_cuda_8b", 0, 2), $version(122, "nvidia_vulkan_8b")];
+$newer = $version(125, "nvidia_cuda_8b");
+// Loaded: with no minimum the newest of each platform and class, else every number from it up.
+foreach ([[$cuda, 0], [$cuda, 106], [$cuda, 124],
+          [array_merge($cuda, [$version(124, "nvidia_vulkan_8b", 1)]), 0],
+          [array_merge($cuda, [$newer]), 0], [[$cuda[0], $newer], 124],
+          [array_merge($cuda, [$version(124, "nvidia_vulkan_8b"), $version(125, "nvidia_vulkan_8b")]), 0]]
+         as [$versions, $minimum]) {
+    native_qwen_pin_validate($wu, $versions, "nvidia_cuda_8b", $minimum);
+}
+foreach ([[[], 0], [[$version(124, "nvidia_cuda_8b", 1)], 0], [[$version(122, "nvidia_cuda_8b")], 0],
+          [array_merge($cuda, [$version(124, "nvidia_vulkan_8b")]), 0], [[$cuda[0], $newer], 0], [$cuda, 125]]
+         as [$versions, $minimum]) {
     $refused = false;
-    try { native_qwen_pin_validate($wu, $versions, "nvidia_cuda_8b"); }
+    try { native_qwen_pin_validate($wu, $versions, "nvidia_cuda_8b", $minimum); }
     catch (RuntimeException $e) { $refused = true; }
     assert($refused);
 }

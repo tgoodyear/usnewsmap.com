@@ -412,16 +412,24 @@ function native_qwen_cohort_validate($workunit, $results, $plan_class, $ordinary
 }
 
 // A targeted CUDA unit is pinned to a version number that only the CUDA class has among the loaded
-// versions: with another class on that number, a test host could read it through that class.
-function native_qwen_pin_validate($workunit, $versions, $plan_class) {
+// versions: with another class on that number, a test host could read it through that class. The
+// feeder loads, for each platform and class, the rows not held: every number from the app's
+// min_version up, or only the newest when min_version is 0 (app-version-hold.php's loaded()).
+function native_qwen_pin_validate($workunit, $versions, $plan_class, $min_version) {
     $pin = intval($workunit->app_version_num ?? 0);
-    $classes = [];
+    $min_version = intval($min_version);
+    $groups = [];
     foreach ($versions as $version) {
-        if (intval($version->version_num) === $pin && intval($version->deprecated) === 0) {
-            $classes[] = $version->plan_class;
+        if (intval($version->deprecated) !== 0) continue;
+        $groups[$version->plan_class][intval($version->platformid)][] = intval($version->version_num);
+    }
+    $classes = [];
+    foreach ($groups as $class => $platforms) {
+        foreach ($platforms as $numbers) {
+            if (in_array($pin, $numbers, true) && $pin >= ($min_version ?: max($numbers))) $classes[$class] = true;
         }
     }
-    if ($pin <= 0 || array_unique($classes) !== [$plan_class]) {
+    if ($pin <= 0 || array_keys($classes) !== [$plan_class]) {
         throw new RuntimeException("Targeted staging needs app_version_num set to a loaded version that only $plan_class has");
     }
 }
@@ -837,7 +845,8 @@ function native_qwen_cohort_main() {
                 // yet; without them or results BOINC has nothing of this unit to send.
                 if ($plan_class === "nvidia_cuda_8b" && count($results) === 0) {
                     native_qwen_pin_validate($wu,
-                        BoincAppVersion::enum("appid=".intval($wu->appid)." AND deprecated=0"), $plan_class);
+                        BoincAppVersion::enum("appid=".intval($wu->appid)." AND deprecated=0"),
+                        $plan_class, $app->min_version);
                 }
             }
           }
