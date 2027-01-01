@@ -4304,6 +4304,13 @@ class QueueModeTests(unittest.TestCase):
                            later + 2 * batch.DEAD_LETTER_RETRY_SECS, dead_letter_failed=True)
         self.assertEqual((set(self.state["dead_lettered"]), self.state["dead_letter_failures"]), ({bad, good}, {}))
         self.assertEqual(event["dead_letters_failed"], 0)
+        # Both count as the last day's until 24 hours have gone, as does a scan that was cut short.
+        self.assertEqual(event["dead_letters_last_day"], 2)
+        end = later + 2 * batch.DEAD_LETTER_RETRY_SECS
+        self.state["dead_lettered"][good] = end - 86400
+        self.state["source_truncated"] = {"p": {"at": end - 86399}, "q": {"at": end - 86400}}
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, end, dead_letter_failed=True)
+        self.assertEqual(event["dead_letters_last_day"], 2)  # `bad` and "p"
         self.assertFalse([a for a in event["alerts"] if a["code"] == "dead_letter_failed"])
 
     def test_the_wait_for_a_failing_dead_letter_has_a_maximum(self):

@@ -1,13 +1,13 @@
 # On-prem serving
 
-These files run usnewsmap.com from one unprivileged container on an on-prem Proxmox host, behind a Cloudflare Tunnel ([#955](https://github.com/tgoodyear/usnewsmap.com/issues/955); the plan is in [its architecture comment](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6331553520)). They follow the BOINC server's pattern ([`boinc/scripts/onprem/`](../../../boinc/scripts/onprem), [docs/boinc/server/onprem.md](../../../docs/boinc/server/onprem.md)).
+These files run usnewsmap.com from one unprivileged on-prem container, behind a Cloudflare Tunnel ([#955](https://github.com/tgoodyear/usnewsmap.com/issues/955); the plan is in [its architecture comment](https://github.com/tgoodyear/usnewsmap.com/issues/955#issuecomment-6331553520)). They follow the BOINC server's pattern ([`boinc/scripts/onprem/`](../../../boinc/scripts/onprem), [docs/boinc/server/onprem.md](../../../docs/boinc/server/onprem.md)).
 
 Production cutover and automatic Azure fallback follow
 [ADR-0029](../../../docs/design/adr/0029-onprem-primary-azure-failover.md).
 Do not infer active routing from the existence of these files: retain the live
 DNS/Worker/service and public-request receipts.
 
-The container itself, its VLAN and its firewall are in home-infra's `scripts/lab/serving-ct.sh`. Host names and addresses stay there, out of this repository.
+The container itself, its network and its firewall are set up from the private operations repository. Host names, addresses and storage paths stay there. `<serving script>` stands for its script here.
 
 ## What runs in the container
 
@@ -67,7 +67,7 @@ Terraform in [`infra/cloudflare`](../../../infra/cloudflare/README.md) applies `
 `basemap-cache-rule.json` and `azure-proxy-config-rule.json` from main, after any rules other services own
 (`infra/cloudflare/rules/`), with the dynamic bypass last. Change the files and open a pull request; the
 `cloudflare` workflow's daily run puts back anything changed in the dashboard. The tunnel's ingress is in
-the private home-infra repository (`scripts/lab/tunnels/usnm-serving.json` and `apply-tunnel-ingress.sh`).
+the private operations repository.
 
 Cache Rules alone don't enable proxying or prove a cache HIT.
 [ADR-0028](../../../docs/design/adr/0028-cloudflare-with-azure-origin.md) allows
@@ -96,10 +96,10 @@ retain `Content-Length`/`Content-Range` without `Content-Encoding`.
 
 ## Setup (Phase 2)
 
-1. home-infra's `serving-ct.sh` creates the container, its VLAN tag, its firewall and its packages. Then the container joins Arc under its own identity, outside the on-prem group, and Bicep grants that identity its roles with `onPremServing` on.
-2. The host mounts the index read-only at the path the release wrote into its metastore (the release's run directory plus `/qw`), and the NVMe pool's cache dataset at `/srv/usnm-serving/cache`. The installer also creates `/srv/usnm-serving/sitemap-state`, writable by the API image's user and bind-mounted into both API colors. `USNM_SITEMAP_STATE_URL` points there independently of visitor search logging, which remains disabled before cutover. It creates `/srv/usnm-serving/word-feedback` the same way (durable, never cleaned), the API's `USNM_WORD_FEEDBACK_URL` for readers' per-word marks (06 §6.3.13); preserve it across upgrades and restores too. Unlike the response cache, these durable sitemap checkpoints never expire; preserve this directory across upgrades and restores.
+1. `<serving script>` creates the container, its network, its firewall and its packages. Then the container joins Arc under its own identity, outside the on-prem group, and Bicep grants that identity its roles with `onPremServing` on.
+2. The host mounts the index read-only at the path the release wrote into its metastore (the release's run directory plus `/qw`), and a cache dataset on fast storage at `/srv/usnm-serving/cache`. The installer also creates `/srv/usnm-serving/sitemap-state`, writable by the API image's user and bind-mounted into both API colors. `USNM_SITEMAP_STATE_URL` points there independently of visitor search logging, which remains disabled before cutover. It creates `/srv/usnm-serving/word-feedback` the same way (durable, never cleaned), the API's `USNM_WORD_FEEDBACK_URL` for readers' per-word marks (06 §6.3.13); preserve it across upgrades and restores too. Unlike the response cache, these durable sitemap checkpoints never expire; preserve this directory across upgrades and restores.
 
-   The host also mounts the OCR ALTO copy (`tank/azure/lake-alto`, from [`scripts/onprem/ocr-local-copy`](../ocr-local-copy/README.md)) read-only at `/srv/usnm-lake/ocr-local`, with home-infra's `serving-ct.sh --alto-dir`. `USNM_ALTO_URL=/srv/usnm-lake` points `GET /v1/pages/{doc_id}/layout` at it, so the route needs no Azure access. The dataset's files are readable by group 2101 only, so the API unit adds that group (`--group-add 2101`). The installer creates the empty mount point, so a color starts without the mount; the route then answers 404.
+   The host also mounts the OCR ALTO copy (from [`scripts/onprem/ocr-local-copy`](../ocr-local-copy/README.md)) read-only at `/srv/usnm-lake/ocr-local`, with `<serving script> --alto-dir`. `USNM_ALTO_URL=/srv/usnm-lake` points `GET /v1/pages/{doc_id}/layout` at it, so the route needs no Azure access. The dataset's files are readable by group 2101 only, so the API unit adds that group (`--group-add 2101`). The installer creates the empty mount point, so a color starts without the mount; the route then answers 404.
 
 3. On the operator's machine:
 
@@ -107,7 +107,7 @@ retain `Content-Length`/`Content-Range` without `Content-Encoding`.
    bash scripts/onprem/serving/gen-env.sh --env prod --index-dir <run directory>/qw --out <new directory> --check-app
    ```
 
-   Then copy that directory into the container (`serving-ct.sh --config`).
+   Then copy that directory into the container (`<serving script> --config`).
 
 4. In the container, from a checkout:
 
@@ -115,11 +115,7 @@ retain `Content-Length`/`Content-Range` without `Content-Encoding`.
    scripts/onprem/serving/install.sh --registry crusnmprodffapzy --config-dir /root/usnm-serving-config
    ```
 
-5. Create the tunnel `usnm-serving` in Cloudflare, put its token in Key Vault, and install it with `serving-ct.sh --tunnel`. Then, from the operator's machine and a home-infra checkout, route the test hostname:
-
-   ```bash
-   scripts/lab/apply-tunnel-ingress.sh --tunnel usnm-serving --account-id <id> --tunnel-id <id> --vault <vault> --token-secret <secret> --hostname <test hostname>
-   ```
+5. Create the tunnel `usnm-serving` in Cloudflare, put its token in Key Vault, and install it with `<serving script> --tunnel`. Then route the test hostname to the tunnel, with the ingress script in the private operations repository.
 
 6. The timer's first run deploys the image prod runs to blue.
 
@@ -211,7 +207,7 @@ An upgrade or a new index version restarts the only searcher, so it is a short o
 
 ## Open items for Phase 2
 
-- **How a new index version reaches the running container.** It is decided after a Phase 2 test (ADR-0027 settled decision 6). The searcher reads one `file://` metastore, and each release writes its own under its run directory. So a new version needs a new `--index-dir`, a new `searcher.yaml` and a searcher restart. The test tries both ways: a mount per version, added ahead of the switch, and one mount whose contents the host swaps. It shows whether Proxmox can add a bind mount to the running container, and how ZFS datasets mounted under one bind mount show inside it.
+- **How a new index version reaches the running container.** It is decided after a Phase 2 test (ADR-0027 settled decision 6). The searcher reads one `file://` metastore, and each release writes its own under its run directory. So a new version needs a new `--index-dir`, a new `searcher.yaml` and a searcher restart. The test tries both ways: a mount per version, added ahead of the switch, and one mount whose contents the host swaps. It shows whether a bind mount can be added to the running container, and how datasets mounted under one bind mount show inside it.
 - **Settings from the Phase 0 API PRs.** `api.env` sets `USNM_TRUST_CF_CONNECTING_IP=true`, so the API takes the visitor's address from `CF-Connecting-IP` when the peer is loopback. It also sets `USNM_READY_REQUIRES_PUBLISHED_INDEXES=true`, so `/readyz` fails while the searcher lacks an index `current.json` names. An image from before those PRs ignores both. It then keys rate limits on the loopback peer (`USNM_TRUSTED_PROXY_HOPS=0`), so all visitors share one bucket.
 - **The API image's attestation** (a Phase 0 code PR). Until CI attests the image, `update-api.sh` deploys nothing. Each new image waits 3 hours for its attestation and is then rejected.
 - **One response cache for both colors.** The API's local store names its temporary files from the process id (with a thread id or a per-process counter), and both colors run the API as process 1, so each color has its own cache directory. Temporary names unique across processes in `usnm-store` would let them share one again.
@@ -220,4 +216,4 @@ An upgrade or a new index version restarts the only searcher, so it is a short o
   - the API container's read-only root;
   - cloudflared under a dynamic user;
   - the systemd sandboxing in an unprivileged container.
-- **Monitoring.** No alert covers failed units, OOM kills, a full disk or NVMe wear in the container yet. The plan lists what to replace.
+- **Monitoring.** No alert covers failed units, OOM kills, a full disk or SSD wear in the container yet. The plan lists what to replace.

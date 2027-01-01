@@ -118,7 +118,8 @@
 #                         newer message with another page deadline; prints the message's sha256
 #                         and changes nothing, or with its sha256 confirmed records the retry,
 #                         which the controller then exports (same section of the doc)
-#   HANDOFF_STEP=retry    RETRY_JOB=<failed job id> RETRY_IMAGE=sha256:<released worker> RETRY_APP_VERSION=<n>
+#   HANDOFF_STEP=retry    RETRY_JOB=<failed job id>, or RETRY_JOBS=<id>[,<id>...] (up to 100, all with
+#                         the same settings) RETRY_IMAGE=sha256:<released worker> RETRY_APP_VERSION=<n>
 #                         RETRY_REASON=slow-class|segfault-once RETRY_REVIEWED=<text> RETRY_NONCE=<32 hex>
 #                         [RETRY_TIMEOUT_SECS=<1 to 3600>] (required for slow-class, longer than the
 #                         parent's; not for segfault-once) [RETRY_TARGET_HOSTS=<id>[,<id>...]] each
@@ -129,7 +130,8 @@
 #                         or evidence copy (onprem-step.sh mounts it read-only at /retry-journal).
 #                         The BOINC database's proof is scheduler/wu-terminal.json, which the
 #                         server's wu-terminal step wrote under the same nonce. Prints the child's
-#                         id; nothing is submitted (docs/boinc/server/onprem.md#controller-side-retry-of-a-failed-container-page-1938)
+#                         id, or for RETRY_JOBS "checked|retried|refused <id> [<child>]" per job and
+#                         a count line; nothing is submitted (docs/boinc/server/onprem.md#controller-side-retry-of-a-failed-container-page-1938)
 #   HANDOFF_STEP=retry    RETRY_REASON=exact-identity RETRY_JOBS=<id>[,<id>...] (up to 100)
 #                         RETRY_IMAGE RETRY_APP_VERSION RETRY_REVIEWED [RETRY_JOURNAL_DIR=/retry-journal]
 #                         [RETRY_DRY_RUN=1]. An operator's only (#2600): a legacy-id child for each
@@ -1101,11 +1103,20 @@ case "${HANDOFF_STEP:-}" in
         --jobs "$RETRY_JOBS" "${retry_args[@]}"
       exit 0
     fi
-    [ -z "${RETRY_JOBS:-}" ] || fail "RETRY_JOBS is for RETRY_REASON=exact-identity"
-    [[ ${RETRY_JOB:-} =~ ^[0-9a-f]{64}$ ]] || fail "RETRY_JOB is a job id (64 hex)"
+    if [ -n "${RETRY_JOBS:-}" ]; then
+      # One process and one ledger read for the whole list, as above. Each job is checked on its
+      # own; one refusal stops none of the others but fails the step.
+      [ -z "${RETRY_JOB:-}" ] || fail "give RETRY_JOB or RETRY_JOBS, not both"
+      [[ $RETRY_JOBS =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,99}$ ]] ||
+        fail "RETRY_JOBS is 1 to 100 comma-separated job ids"
+      retry_which=(--jobs "$RETRY_JOBS")
+    else
+      [[ ${RETRY_JOB:-} =~ ^[0-9a-f]{64}$ ]] || fail "RETRY_JOB is a job id (64 hex)"
+      retry_which=(--job "$RETRY_JOB")
+    fi
     [[ ${RETRY_REASON:-} =~ ^(slow-class|segfault-once)$ ]] || fail "RETRY_REASON is slow-class, segfault-once or exact-identity"
     [[ ${RETRY_NONCE:-} =~ ^[0-9a-f]{32}$ ]] || fail "RETRY_NONCE is the 32 hex the wu-terminal step ran with"
-    retry_args=(--job "$RETRY_JOB" --image "$RETRY_IMAGE" --app-version-num "$RETRY_APP_VERSION"
+    retry_args=("${retry_which[@]}" --image "$RETRY_IMAGE" --app-version-num "$RETRY_APP_VERSION"
       --reason "$RETRY_REASON" --reviewed-reason "$RETRY_REVIEWED" --nonce "$RETRY_NONCE")
     if [ -n "${RETRY_TIMEOUT_SECS:-}" ]; then
       [[ $RETRY_TIMEOUT_SECS =~ ^[1-9][0-9]{0,3}$ ]] && [ "$RETRY_TIMEOUT_SECS" -le 3600 ] ||

@@ -235,6 +235,10 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
             "ownership_conflict" => check
                 .ownership_conflicts
                 .map(|n| format!("{n} claimed pages passed over")),
+            "dead_letter_growth" => match check.results {
+                Some(n) => Some(format!("{n} pages dead-lettered in 24 hours")),
+                None => check.reason.clone(),
+            },
             "controller_progress" => check.backlog.map(|n| format!("{n} pending")),
             "tick_trend" => tick_trend_detail(check),
             "usnm_ocr_no_work" | "usnm_qwen_no_work" => {

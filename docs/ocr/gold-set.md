@@ -249,7 +249,7 @@ was used.
 
 Part of [#296](https://github.com/tgoodyear/usnewsmap.com/issues/296). The [engine survey](../reports/2026-10-ocr-engine-survey/report.md) has no ground truth, so it can't report a character error rate (CER) or word error rate (WER); it relies on the damage metric. The gold set is a fixed set of crops with a person's transcription, so any engine, profile or route change can be scored by CER and WER on the same text. The plan in [13 §13.9](../design/13-ocr-engines.md#139-how-the-survey-and-production-share-engine-images) already names `score --truth <crops dir>`; the gold set is what goes in that directory.
 
-The transcriptions of the 60 crops are not written yet, though the 40 Czech, Serbian, Polish and Russian crops are out for transcription (see [Selection](#selection)). Every `transcription` field is empty, and none may be filled from an engine's output. Until they are, the 60 are scored as engine agreement only (`gold.py agree`), and the accuracy numbers come from public datasets that already have human transcriptions, described in [Public ground truth](#public-ground-truth).
+The transcriptions of the 60 crops are not written yet, and the plan to have people transcribe the 40 Czech, Serbian, Polish and Russian crops was dropped (see [Selection](#selection)). Every `transcription` field is empty, and none may be filled from an engine's output. Until they are, the 60 are scored as engine agreement only (`gold.py agree`), and the accuracy numbers come from public datasets that already have human transcriptions, described in [Public ground truth](#public-ground-truth).
 
 ## Selection
 
@@ -271,7 +271,7 @@ scripts/ocr-survey/gold.py cut --selection fixtures/ocr-gold/selection.jsonl --s
 
 `select` with `--manifest SAMPLE/manifest-final.jsonl` gives the same choice and carries the image and ALTO URLs and checksums.
 
-The 40 Czech, Serbian, Polish and Russian crops (ten each) were cut on 22 October 2026 with `gold.py cut`'s box rule at seed 296. Polish and Russian have five pages each, so each of those pages gives a second, non-overlapping box. Their manifest and the empty transcription template are in `fixtures/ocr-gold/cze-srp-pol-rus/` (`manifest.jsonl`, `crops.jsonl`; the crop images are not committed), and the crops are out for transcription. Surya reads the same boxes as BOINC crop units, so its character error rate can be scored once the transcriptions come back.
+The 40 Czech, Serbian, Polish and Russian crops (ten each) were cut on 22 October 2026 with `gold.py cut`'s box rule at seed 296. Polish and Russian have five pages each, so each of those pages gives a second, non-overlapping box. Their manifest and the empty transcription template are in `fixtures/ocr-gold/cze-srp-pol-rus/` (`manifest.jsonl`, `crops.jsonl`; the crop images are not committed), and the crops were never transcribed: that work was dropped on 1 January 2027 ([#968](https://github.com/tgoodyear/usnewsmap.com/issues/968)). Surya reads the same boxes as BOINC crop units, but its character error rate on them can't be scored without transcriptions.
 
 ## Japanese crops
 
@@ -418,7 +418,7 @@ Work item 3 of #1438 was run on 2 December 2026 on a seeded sample of 1,378 page
 
 ## Public ground truth
 
-The 60-page selection stays untranscribed: the maintainer will not hand-transcribe pages, though a named person may (see [Selection](#selection) for the 40 now out for transcription). For those crops `gold.py agree` compares the engines' texts for the same box with each other. That number is agreement, not accuracy: two engines can agree and both be wrong. It says which engine is the odd one out on our pages, and nothing about how close any of them is to the printed text.
+The 60-page selection stays untranscribed: the maintainer will not hand-transcribe pages, though a named person may (the plan for the 40 crops under [Selection](#selection) was dropped). For those crops `gold.py agree` compares the engines' texts for the same box with each other. That number is agreement, not accuracy: two engines can agree and both be wrong. It says which engine is the odd one out on our pages, and nothing about how close any of them is to the printed text.
 
 Accuracy needs a human transcription, so this section looks for public datasets that have one. Checked on 13 October 2026 from public documentation, dataset cards and repository metadata only; nobody was contacted. Anything I could not confirm is marked UNVERIFIED. Licences are quoted from the source named in the table.
 
@@ -821,7 +821,7 @@ Checked in public documentation only, nobody contacted.
 
 ## Open
 
-- A person transcribes the 60 crops and the Japanese crops, or the 60 stay scored as agreement only. The 40 Czech, Serbian, Polish and Russian crops are out for transcription (see [Selection](#selection)); none is filled in yet.
+- A person transcribes the 60 crops and the Japanese crops, or the 60 stay scored as agreement only. The 40 Czech, Serbian, Polish and Russian crops were never transcribed, and that work was dropped (see [Selection](#selection)).
 - Run `public-fetch` and `public-convert` for Reichsanzeiger and Austrian, and check the readers against the real files.
 - Decide whether to commit the images once `cut` has run and the total is known.
 - `usnm-ocr-survey score` takes over the span-finding for whole-page runs and reads this format as `--truth`.

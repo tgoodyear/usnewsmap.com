@@ -264,7 +264,7 @@ ocr/ja-ocr/tools/start-quality.sh --env prod --command damage-parity --pages 400
 
 ### OCR damage tables (#296)
 
-`usnm-ingest ocr-damage` scores pages with the Rust port (12 §12.5 Step 6). It runs on-prem in the batch container (`usnm-batch`), as that container's own Arc machine identity (#917): run as root on the laptop host, `usnm-ingest-run` starts one command as a transient systemd unit with the container's settings and its installed release (home-infra `docs/lab.md`, "Ingest commands"; `<batch-ct>` in the commands below is its ID); its log is `journalctl -u usnm-ingest-ocr-damage-<stamp>` in the container. The grants are in "On-prem" below. It logs counts and doc_ids, never text. Run the three modes in this order: parity, the gate, then the full pass.
+`usnm-ingest ocr-damage` scores pages with the Rust port (12 §12.5 Step 6). It runs on-prem in the batch container, as that container's own Arc machine identity (#917): run as root on the container's host, `usnm-ingest-run` starts one command as a transient systemd unit with the container's settings and its installed release (`<batch-ct>` in the commands below is the container's ID); its log is `journalctl -u usnm-ingest-ocr-damage-<stamp>` in the container. The grants are in "On-prem" below. It logs counts and doc_ids, never text. Run the three modes in this order: parity, the gate, then the full pass.
 
 1. **Parity on curated text** (Step 5's cloud check). Write the pages with `damage-parity` ([above](#damage-metric-parity-296)), take the path from its `damage parity written` line, then:
 
@@ -291,7 +291,7 @@ ocr/ja-ocr/tools/start-quality.sh --env prod --command damage-parity --pages 400
 
    `--max-runtime-secs` stops the run from starting new batches (it finishes those it has started), and the next run continues. `ocr damage progress` lines come once a minute with the pages per second. Batches are scored `--parallel` at a time, by default one per CPU. On one laptop core the scoring runs at about 1,650 pages a second, so the corpus's 23.7 million pages are a few hours of CPU on the job's 4 vCPUs, plus reading the curated parts. The Python audit's 10% sample took 5,725 s. Time the first full run and record it here. On the Consumption profile the job costs about $0.43 an hour, and reading curated parts that have moved to Cool adds about $0.01 per GB read.
 
-**On-prem.** Since 24 October 2026 the pass can run on an on-prem host instead, as that host's own Arc machine identity (the batch container, `usnm-batch`). With `USNM_OCR_DAMAGE_ONPREM` on and `USNM_OCR_DAMAGE_RUNNER` set to that identity's object id, provision grants it a role that can only create new blobs, under `curated/audit/damage/`, with no read, overwrite or delete (`infra/modules/damage-writer.bicep`). It reads curated and reference through the on-prem hosts' group (`USNM_JA_OCR_ONPREM`). Run it detached at nice 19, as above:
+**On-prem.** Since 24 October 2026 the pass can run on an on-prem host instead, as that host's own Arc machine identity (the batch container). With `USNM_OCR_DAMAGE_ONPREM` on and `USNM_OCR_DAMAGE_RUNNER` set to that identity's object id, provision grants it a role that can only create new blobs, under `curated/audit/damage/`, with no read, overwrite or delete (`infra/modules/damage-writer.bicep`). It reads curated and reference through the on-prem hosts' group (`USNM_JA_OCR_ONPREM`). Run it detached at nice 19, as above:
 
 ```sh
 pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-damage --nice 19 -- --version <live version>

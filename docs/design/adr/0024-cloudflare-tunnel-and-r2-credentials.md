@@ -68,8 +68,8 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
    Edit, Zone Settings Read and Zone Observability Edit on `usnewsmap.com`, and object read and
    write on the R2 bucket `usnm-tfstate` only. It has no tunnel permission: Cloudflare Tunnel Edit
    is account-wide, and a holder could point any tunnel's connector at any address it can reach
-   on the home network. Tunnel ingress stays with the operator token (item 3), in home-infra's
-   `scripts/lab/apply-tunnel-ingress.sh`. Like the DNS-01
+   on the home network. Tunnel ingress stays with the operator token (item 3), in the
+   private operations repository. Like the DNS-01
    token it permits GitHub-hosted runner IPs and has an expiry. Its value and id are stored as
    `usnm-prod-cloudflare-tf-token` and `usnm-prod-cloudflare-tf-token-id` in `usnmtlskvprodffapzy`,
    and the production CI identity has Secrets User on those two secrets alone
@@ -109,8 +109,9 @@ Rules for all applicable credentials:
 ## Consequences
 
 - Rotation is manual: a new token in Cloudflare, then the Key Vault secret. For the tunnel
-  token, the BOINC host's copy changes too. Run home-infra's `boinc-ct.sh --tunnel` (in
-  `scripts/lab/`, on the Proxmox host, with the new token in a root-only file): it rewrites the
+  token, the BOINC host's copy changes too. Run the BOINC container's script from
+  the private operations repository with `--tunnel` (on the container's host, with the new token
+  in a root-only file): it rewrites the
   container's environment file and restarts `cloudflared`. Revoke the old token only after
   that, or the restarted connector can't reconnect. Expired or revoked tokens fail closed (the
   tunnel stops serving; the relay gets 403).

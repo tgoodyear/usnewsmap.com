@@ -4605,9 +4605,10 @@ class QueueFeed:
 
     def settle_export_skipped(self, exported, records, selected, owned, conflicts):
         """Claimed pages a finished export made no job for: each was answered in the ledger after
-        its claim (an `ocr-sync` pass can run meanwhile), and the export passed it over. Given back
-        as a page whose scan is gone is, so its lease isn't renewed and it takes no export slot
-        again; the next claim to receive the message deletes it, its page being answered. Returns
+        its claim (an `ocr-sync` pass can run meanwhile), or is a column-cut re-read that is not
+        this plan's, and the export passed it over. Given back as a page whose scan is gone is, so
+        its lease isn't renewed and it takes no export slot again; the next claim to receive the
+        message of an answered page deletes it, and a plan that may read the other claims it. Returns
         the pages given back. A page with any journal of this plan, or another plan's, stays. One whose
         journal is still `prepared` was passed over too (an export that succeeds reserves the rest):
         the journal would count as backlog for good, so the tick stops for an operator, as for a
@@ -4619,7 +4620,7 @@ class QueueFeed:
         if skipped:
             try:
                 print(json.dumps({"event": "boinc_batch_export_skipped", "schema_version": 1, "pages": skipped,
-                                  "message": "answered since they were claimed: not exported, given back"},
+                                  "message": "the export made no job for them, its log says why: given back"},
                                  sort_keys=True), file=sys.stderr, flush=True)
             except (OSError, ValueError):
                 pass
@@ -8688,6 +8689,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "dead_letters_failed": len(unlettered),
         "scans_missing": len(scans_missing),
         "scans_changed": len(scans_changed),
+        # Pages dead-lettered in the last 24 hours: jobs that failed for good and scans cut short (#1698).
+        "dead_letters_last_day": sum(at > now - 86400 for at in (
+            *state.get("dead_lettered", {}).values(),
+            *(entry.get("at", 0) for entry in state.get("source_truncated", {}).values()))),
         "settled_elsewhere": len(conflicts) - len(disputed),
         "superseded_reservations": len(superseded),
         "stood_down": sum(1 for entry in conflicts.values() if entry.get("stood_down")),

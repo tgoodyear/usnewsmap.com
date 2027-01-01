@@ -7,7 +7,7 @@
 
 ## Context
 
-The keep-set scans exist in one place: the ZFS dataset `tank/ocr/scans/keep/` on the Proxmox host that runs the fetcher. The buffer set is deleted once its page is OCRed (12 §12.2.4). Two things are wanted:
+The keep-set scans exist in one place: the keep-set directory on the host that runs the fetcher. The buffer set is deleted once its page is OCRed (12 §12.2.4). Two things are wanted:
 
 1. An off-site copy of the keep set. LoC's storage service is the only other copy, and the fetcher spent days getting each page from it within the source's pacing limits.
 2. A source for the contributor-compute (BOINC) pilot (#441) that we control, so the success rate of a fetch does not depend on the source's availability and we do not send many volunteers to LoC.
@@ -27,7 +27,6 @@ Taken read-only on 13 October 2026, on the host that holds the scans. Nothing wa
 | JP2 bytes                 | 191,914,935,322 (mean 5.09 MB, median 4.64 MB, p95 8.24 MB, max 12.66 MB) | 0                      |
 | JPEG bytes                | 34,255,462,523 (median 5.03 MB, p95 10.48 MB)                             | 0                      |
 | Space used on disk (ZFS)  | 213 GiB used for 234 GiB logical: lz4 ratio 1.10x                         | none                   |
-| Dataset free space        | 2.79 TiB of the dataset's 3.0 TiB; pool 4.31 TiB free of 4.53 TiB         | the same pool          |
 
 JP2 does not compress, so the archive holds about as many bytes as the dataset's apparent size. The fetcher was still running, at about 1,650 pages an hour: its status file says 43,715 of 224,848 keep pages finished and `buffer_pages` 0, `buffer_cap` 1 TB.
 
@@ -128,7 +127,7 @@ These include no API compute and take the whole 100 GB free allowance as unused.
 
 **What it adds to the bill.** With the keep set complete and BOINC idle: about $4 a month for storage, no more. Each 100,000 pages read adds about $49, so the pilot's 20,000 pages add about $3. The API's daily byte limit slows read cost per replica but does not cap it (decision 7); the ticket expiry and a low maximum replica count bound it.
 
-Cost of keeping the data on the Proxmox host: nothing new. The archive is a second copy, not a replacement. The local copy stays, because the nodes read it for free.
+Cost of keeping the data on-prem: nothing new. The archive is a second copy, not a replacement. The local copy stays, because the nodes read it for free.
 
 ## Consequences
 

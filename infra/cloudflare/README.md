@@ -20,8 +20,8 @@ Terraform, in [`edge/boinc-mail`](../../edge/boinc-mail/README.md), applied by a
 great-southern-blackout repository's Terraform, and `nativeground.usnewsmap.com` and its preview,
 `nativeground-preview.usnewsmap.com`, to the native-ground repository's.
 
-Tunnels aren't here. The ingress of all three (`usnm-serving`, `usnm-boinc`, `usnm-ocrdash`) is in the private home-infra repository
-(`scripts/lab/apply-tunnel-ingress.sh`), applied by an operator with the home-address-only token, so this
+Tunnels aren't here. The ingress of all three (`usnm-serving`, `usnm-boinc`, `usnm-ocrdash`) is in the private operations
+repository, applied by an operator with the home-address-only token, so this
 public repository's CI holds no token that can change a tunnel.
 
 ## Rules other services own

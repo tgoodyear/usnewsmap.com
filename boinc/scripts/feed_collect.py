@@ -527,6 +527,8 @@ def validate_tick(tick, now, fresh_s=900):
             raise ValueError("invalid controller pause")
     if tick.get("tick_n") is not None:
         natural(tick["tick_n"])
+    if tick.get("dead_letters_last_day") is not None:
+        natural(tick["dead_letters_last_day"])
     if tick.get("tick_p50_s") is not None and (
             type(tick["tick_p50_s"]) not in (int, float) or not math.isfinite(tick["tick_p50_s"])
             or tick["tick_p50_s"] < 0):
@@ -1754,6 +1756,7 @@ def controller(unit, maintenance=(), fresh_s=900):
     # Each cap's warnings in the window, (time, count), for its rate of growth (CAP_RATE_MIN_SPAN_S).
     cap_points = {}
     reported = False
+    dead_letters = None  # the newest tick's dead_letters_last_day (#1698)
     # The newest run that skipped on purpose (controller-tick.sh's boinc_batch_skipped: a held-page
     # archive runs): nothing ran, so it is neither a failure nor a success. feed_status.no_success
     # doesn't count a plan skipped since its newest failure as having had no success.
@@ -1824,6 +1827,9 @@ def controller(unit, maintenance=(), fresh_s=900):
                 cap_points.setdefault(cap, []).append((finished, count))
             continue
         ok = event["event"] in TICK_EVENTS
+        if ok:  # a tick that doesn't report it makes it unknown, rather than leave an older tick's
+            letters = event.get("dead_letters_last_day")
+            dead_letters = letters if type(letters) is int and letters >= 0 else None
         invocation = entry.get("_SYSTEMD_INVOCATION_ID") or entry.get("INVOCATION_ID")
         if not ok:
             controller_failure = max(controller_failure, finished)
@@ -1906,6 +1912,7 @@ def controller(unit, maintenance=(), fresh_s=900):
                 "caps": caps, "cap_rates": cap_rates, "cap_latest": cap_latest,
                 # None: no tick line in the window reports it (a scheduler from before #1685).
                 "ownership_conflicts": max((p["conflicts"] for p in live), default=0) if reported else None,
+                "dead_letters_last_day": dead_letters,
                 "progress": {"published_at": published_at, "first_tick_at": first_live,
                              "pending": max((p["pending"] for p in live), default=0) if reported else None},
                 "tick_p90_s": round(percentile(recent, 0.9), 3) if recent else None,
@@ -2865,6 +2872,11 @@ def collect(config):
     signals = config.get("controller_signals", False)
     if type(signals) is not bool:
         raise ValueError("controller_signals must be true or false")
+    # Opt-in (#1698): dead_letter_growth fires over this many dead-lettered pages in 24 hours. Set it
+    # only once the dashboard accepts the check.
+    letter_limit = config.get("dead_letters_a_day")
+    if letter_limit is not None and (type(letter_limit) is not int or not 1 <= letter_limit <= 1000000):
+        raise ValueError("dead_letters_a_day must be a number of pages from 1 to 1000000")
     # Opt-in (#1898): the hand-off root's R2 copy, from the server source's handoff_r2_copy record.
     # Set it only once the dashboard accepts the check and the copy's timer is enabled.
     r2_copy = config.get("handoff_r2_copy", False)
@@ -2913,7 +2925,8 @@ def collect(config):
     locations.update({name: location for name, (location, _) in allowed.items()})
     envelope = paused = None
     facts, documents = {"sources": {}, "errors": [], "qwen_admission": admission,
-                        "controller_signals": signals, "dbbackup_checks": "dbbackup" in locations}, {}
+                        "controller_signals": signals, "dead_letters_a_day": letter_limit,
+                        "dbbackup_checks": "dbbackup" in locations}, {}
     if "backlog" not in locations:
         facts["sources"]["backlog"] = {"observed_at": None, "state": "unknown", "reason": "not_configured"}
         facts["errors"].append("backlog")

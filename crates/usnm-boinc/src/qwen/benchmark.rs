@@ -79,7 +79,8 @@ pub struct Options {
     pub engine: Engine,
     pub max_crops: usize,
     pub timeout_secs: u32,
-    pub doc_ids: DocIds,
+    /// `None` stages a new root with [`DocIds::Sample`] and an existing one with its own spelling.
+    pub doc_ids: Option<DocIds>,
     /// The request version every staged job carries (1 stages as before #1776).
     pub prompt_version: u32,
     /// Pin every staged job to this model of `engine`, by name; `None` leaves the choice to the
@@ -99,10 +100,25 @@ pub struct Options {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DocIds {
     /// `benchmark-<sha256 of the crop id>`, as every campaign staged before #983.
-    #[default]
     Legacy,
     /// `sample-<source_dataset>_<crop id>`, the crop's sample id (ADR-0026) in wire form.
+    #[default]
     Sample,
+}
+
+/// The spelling to stage with. A campaign is frozen, so an existing root's own spelling is the
+/// only one that can stage it again; `opts.doc_ids` asking for the other is refused later.
+fn spelling(opts: &Options) -> anyhow::Result<DocIds> {
+    let path = opts.root.join(MANIFEST);
+    if opts.doc_ids.is_some() || !path.exists() {
+        return Ok(opts.doc_ids.unwrap_or_default());
+    }
+    let old: Manifest = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let first = old.entries.first().context("invalid benchmark manifest")?;
+    Ok(match DocId::parse(&first.job.doc_id)? {
+        DocId::LegacyBenchmark { .. } => DocIds::Legacy,
+        DocId::Page(_) => DocIds::Sample,
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -233,6 +249,7 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
             "--model {pin} is not the engine's one model"
         );
     }
+    let doc_ids = spelling(opts)?;
     let source = std::fs::read(&opts.crops)?;
     let rows = score::read_jsonl(&opts.crops)?;
     ensure!(!rows.is_empty(), "no benchmark crops");
@@ -320,7 +337,7 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
             w > 0 && h > 0 && w <= 16384 && h <= 16384,
             "invalid crop dimensions"
         );
-        let doc_id = match opts.doc_ids {
+        let doc_id = match doc_ids {
             DocIds::Legacy => DocId::legacy_benchmark(cid),
             DocIds::Sample => {
                 let dataset = provenance["source_dataset"]
@@ -741,7 +758,7 @@ mod tests {
             engine,
             max_crops: 20,
             timeout_secs: 600,
-            doc_ids: DocIds::Legacy,
+            doc_ids: None,
             prompt_version: usnm_ocr_contract::qwen::PROMPT_VERSION,
             model: None,
             bundle_size: 1,
@@ -784,7 +801,7 @@ mod tests {
         std::fs::write(dir.join("crops.jsonl"), rows).unwrap();
         std::fs::write(dir.join("manifest.jsonl"), provenance).unwrap();
         opts.max_crops = n;
-        opts.doc_ids = DocIds::Sample;
+        opts.doc_ids = Some(DocIds::Sample);
         opts
     }
 
@@ -1065,12 +1082,13 @@ mod tests {
     fn legacy_doc_ids_are_unchanged_and_sample_ids_need_a_new_root() {
         let tmp = tempfile::tempdir().unwrap();
         let mut opts = fixture(tmp.path());
+        opts.doc_ids = Some(DocIds::Legacy);
         let legacy = staged(&opts);
         assert_eq!(
             legacy.entries[0].job.doc_id,
             "benchmark-6f892088f1a6f86391beba14f4f5b382bc3621592e906db75762a7a1db726c61"
         );
-        opts.doc_ids = DocIds::Sample;
+        opts.doc_ids = Some(DocIds::Sample);
         let err = stage(&opts).unwrap_err().to_string();
         assert!(err.contains("immutable"), "{err}");
         opts.root = tmp.path().join("sample-campaign");
@@ -1094,6 +1112,35 @@ mod tests {
     }
 
     #[test]
+    fn a_new_root_defaults_to_sample_ids_and_an_existing_one_keeps_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (root, first, doc_id) in [
+            ("new", None, "sample-synthetic-public_public-001"),
+            (
+                "staged-legacy",
+                Some(DocIds::Legacy),
+                "benchmark-6f892088f1a6f86391beba14f4f5b382bc3621592e906db75762a7a1db726c61",
+            ),
+            (
+                "staged-sample",
+                Some(DocIds::Sample),
+                "sample-synthetic-public_public-001",
+            ),
+        ] {
+            let dir = tmp.path().join(root);
+            std::fs::create_dir(&dir).unwrap();
+            let mut opts = fixture(&dir);
+            opts.doc_ids = first;
+            let before = staged(&opts);
+            assert_eq!(before.entries[0].job.doc_id, doc_id, "{root}");
+            // Staging the same root again with no spelling given changes nothing.
+            opts.doc_ids = None;
+            assert_eq!(staged(&opts), before, "{root}");
+            assert_eq!(std::fs::read_dir(units(&opts.root)).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn legacy_and_sample_campaigns_collect_and_a_foreign_doc_id_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let spool = tmp.path().join("spool");
@@ -1107,7 +1154,7 @@ mod tests {
             "sn85055101_1917-04-03_ed-1_seq-3".into(),
         ];
         for doc_ids in [DocIds::Legacy, DocIds::Sample] {
-            opts.doc_ids = doc_ids;
+            opts.doc_ids = Some(doc_ids);
             opts.root = tmp.path().join(format!("{doc_ids:?}"));
             stage(&opts).unwrap();
             let path = opts.root.join(MANIFEST);

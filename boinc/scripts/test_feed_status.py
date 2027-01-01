@@ -1259,6 +1259,22 @@ class ControllerSignalsTest(unittest.TestCase):
         self.assertEqual((checked["state"], checked["cap"], checked["percent"]), ("firing", "bridge_journals", 96.1))
         self.assertIn('boinc_feed_percent{check="controller_cap"} 96.1', F.metrics(self.document))
 
+    def test_dead_letter_growth_is_opt_in_and_fires_over_its_limit(self):
+        self.tick["dead_letters_last_day"] = 51
+        self.assertNotIn("dead_letter_growth", self.checks())
+        self.facts["dead_letters_a_day"] = 50
+        checked = self.checks(60)["dead_letter_growth"]
+        self.assertEqual((checked["state"], checked["results"]), ("firing", 51))
+        self.tick["dead_letters_last_day"] = 50
+        self.assertEqual(self.checks(120)["dead_letter_growth"]["state"], "healthy")
+        del self.tick["dead_letters_last_day"]  # a scheduler or collector from before it
+        checked = self.checks(180)["dead_letter_growth"]
+        self.assertEqual((checked["state"], checked["reason"]), ("unknown", "not_reported"))
+        del self.facts["tick"]
+        self.facts["sources"] = {"controller": {"observed_at": None, "state": "unknown",
+                                                "reason": "unavailable_or_invalid"}}
+        self.assertEqual(self.checks(240)["dead_letter_growth"]["cause"], "source:controller")
+
     def test_ownership_conflicts_fire_at_once(self):
         self.tick["ownership_conflicts"] = 3
         checked = self.checks()["ownership_conflict"]
