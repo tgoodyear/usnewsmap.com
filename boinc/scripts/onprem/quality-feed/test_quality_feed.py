@@ -187,6 +187,10 @@ class FeedTest(unittest.TestCase):
             "single pages": ([(doc, [doc], True), (second, [second], True), (bundle, None, False)], None),
             "named for another": ([(f"bundle-00003-{other}", [other, doc, second], True),
                                    (bundle, None, False), (f"bundle-00004-{other}", "[]", True)], None),
+            "ids that are no strings": ([(doc, [doc], True), (second, [second], True),
+                                         (bundle, '{"doc_id": ["a"], "pages": []}', False),
+                                         (f"bundle-00005-{other}", '{"doc_id": "x", "pages": [{"doc_id": {}}]}', True)],
+                                        None),
             # Nothing is freed while a damaged unit may hold one of the chunk's pages.
             "a page in no readable unit": ([(doc, [doc], True), (bundle, None, True)], "in no submitted unit"),
             "its own, damaged": ([(f"bundle-00001-{doc}", [doc, second], True), (f"bundle-00005-{second}", None, False)],

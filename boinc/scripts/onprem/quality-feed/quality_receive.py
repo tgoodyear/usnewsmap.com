@@ -52,7 +52,10 @@ def sample_docs(path):
 def bundle_docs(path):
     with open(os.path.join(path, "quality.json")) as f:
         job = json.load(f)
-    return [p["doc_id"] for p in job.get("pages") or []] or [job["doc_id"]]
+    docs = [p["doc_id"] for p in job.get("pages") or []] or [job["doc_id"]]
+    if not all(isinstance(d, str) for d in docs):
+        raise ValueError("a page id is not a string")
+    return docs
 
 
 def named_doc(name):

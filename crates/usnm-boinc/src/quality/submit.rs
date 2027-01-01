@@ -63,6 +63,21 @@ pub const COPIED_FILE: &str = "copied.json";
 const COPIED_VERSION: u32 = 1;
 const MAX_COPIED_JSON: usize = 64 * 1024;
 
+/// In the campaign's root: the units [`Files::Only`] last found for its samples, so the run under
+/// the lock doesn't read every unsubmitted job again to find them.
+const SELECTED_FILE: &str = "selected.json";
+const SELECTED_VERSION: u32 = 1;
+const MAX_SELECTED_JSON: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Selected {
+    v: u32,
+    /// SHA-256 of each sample.
+    samples: Vec<String>,
+    /// The units' directory names.
+    units: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Copied {
     v: u32,
@@ -378,8 +393,13 @@ async fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
 /// with the earliest sample it holds a page of. Staging a sample checks and
 /// repairs the bundles named after its pages, so a damaged unit of another chunk never stops a
 /// chunk that was just staged, and waits for its own chunk to be staged again. Submitted units
-/// aren't looked into: reading every job of a campaign takes minutes.
-fn units_of_samples(dir: &Path, samples: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+/// aren't looked into: reading every job of a campaign takes minutes. `among` limits the search to
+/// these directories, each of which still has to hold a page of a sample.
+fn units_of_samples(
+    dir: &Path,
+    samples: &[PathBuf],
+    among: Option<Vec<PathBuf>>,
+) -> anyhow::Result<Vec<PathBuf>> {
     let mut order = BTreeMap::new();
     for (i, sample) in samples.iter().enumerate() {
         for row in crate::assess::read_sample(sample)? {
@@ -387,10 +407,15 @@ fn units_of_samples(dir: &Path, samples: &[PathBuf]) -> anyhow::Result<Vec<PathB
         }
     }
     ensure!(!order.is_empty(), "no pages in --sample");
+    let paths = match among {
+        Some(paths) => paths,
+        None => std::fs::read_dir(dir)
+            .and_then(|entries| entries.map(|e| Ok(e?.path())).collect())
+            .with_context(|| format!("reading {}", dir.display()))?,
+    };
     let mut found = Vec::new();
     let mut others = 0;
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let path = entry?.path();
+    for path in paths {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -427,6 +452,45 @@ fn units_of_samples(dir: &Path, samples: &[PathBuf]) -> anyhow::Result<Vec<PathB
     Ok(found.into_iter().map(|(_, path)| path).collect())
 }
 
+fn sample_sums(samples: &[PathBuf]) -> anyhow::Result<Vec<String>> {
+    samples
+        .iter()
+        .map(|s| Ok(hash_file(s, usize::MAX - 1)?.1))
+        .collect()
+}
+
+fn record_selection(root: &Path, samples: &[PathBuf], units: &[PathBuf]) -> anyhow::Result<()> {
+    let record = Selected {
+        v: SELECTED_VERSION,
+        samples: sample_sums(samples)?,
+        units: units
+            .iter()
+            .filter_map(|u| Some(u.file_name()?.to_str()?.to_owned()))
+            .collect(),
+    };
+    atomic(&root.join(SELECTED_FILE), &serde_json::to_vec(&record)?)
+}
+
+/// The directories [`record_selection`] recorded, when it covered every one of `samples` and each
+/// directory still holds a job; `None` when the whole campaign must be searched.
+fn recorded_selection(root: &Path, dir: &Path, samples: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let record = read(&root.join(SELECTED_FILE), MAX_SELECTED_JSON).ok()?;
+    let record: Selected = serde_json::from_slice(&record).ok()?;
+    let sums = sample_sums(samples).ok()?;
+    if record.v != SELECTED_VERSION || !sums.iter().all(|s| record.samples.contains(s)) {
+        return None;
+    }
+    record
+        .units
+        .iter()
+        .map(|name| {
+            let plain = Path::new(name).file_name() == Some(std::ffi::OsStr::new(name));
+            let unit = dir.join(name);
+            (plain && unit.join(JOB_FILE).exists()).then_some(unit)
+        })
+        .collect()
+}
+
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
     run_selected(opts, None).await
 }
@@ -440,7 +504,15 @@ pub async fn run_selected(
     let names = if opts.samples.is_empty() {
         crate::selection::units(&dir, JOB_FILE, members)?
     } else {
-        units_of_samples(&dir, &opts.samples)?
+        let among = match opts.files {
+            Files::Prechecked => recorded_selection(&opts.root, &dir, &opts.samples),
+            Files::Copy | Files::Only => None,
+        };
+        let found = units_of_samples(&dir, &opts.samples, among)?;
+        if opts.files == Files::Only {
+            record_selection(&opts.root, &opts.samples, &found)?;
+        }
+        found
     };
     let mut summary = Summary::default();
     if opts.files == Files::Only {
@@ -926,12 +998,12 @@ mod tests {
         bundle(3, b"{");
         let wanted = sample(tmp.path(), "sample.jsonl", &[&docs[0], &docs[1]]);
         assert_eq!(
-            units_of_samples(tmp.path(), &[wanted]).unwrap(),
+            units_of_samples(tmp.path(), &[wanted], None).unwrap(),
             vec![named, holds]
         );
         let empty = sample(tmp.path(), "empty.jsonl", &[]);
-        assert!(units_of_samples(tmp.path(), &[empty]).is_err());
-        assert!(units_of_samples(tmp.path(), &[tmp.path().join("none.jsonl")]).is_err());
+        assert!(units_of_samples(tmp.path(), &[empty], None).is_err());
+        assert!(units_of_samples(tmp.path(), &[tmp.path().join("none.jsonl")], None).is_err());
     }
 
     #[cfg(unix)]
@@ -956,9 +1028,53 @@ mod tests {
             sample(tmp.path(), "second.jsonl", &[&docs[0], &docs[1]]),
         ];
         assert_eq!(
-            units_of_samples(tmp.path(), &samples).unwrap(),
+            units_of_samples(tmp.path(), &samples, None).unwrap(),
             vec![both, later]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_submitting_phase_takes_the_units_the_copying_phase_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 4);
+        let first = sample(tmp.path(), "first.jsonl", &[doc(&dirs[0])]);
+        let second = sample(tmp.path(), "second.jsonl", &[doc(&dirs[1])]);
+        let third = sample(tmp.path(), "third.jsonl", &[doc(&dirs[3])]);
+        opts.samples = vec![first.clone(), second.clone()];
+        assert_eq!(run(&opts).await.unwrap().pending, 2);
+        let dir = units(&opts.root);
+        let found = |samples: &[&PathBuf]| -> Option<Vec<PathBuf>> {
+            let samples: Vec<PathBuf> = samples.iter().map(|s| (*s).clone()).collect();
+            recorded_selection(&opts.root, &dir, &samples)
+        };
+        let both = Some(vec![dirs[0].clone(), dirs[1].clone()]);
+        assert_eq!(found(&[&first, &second]), both);
+        // One of the recorded samples alone is covered too; a sample it never saw isn't.
+        assert_eq!(found(&[&first]), both);
+        assert_eq!(found(&[&first, &third]), None);
+
+        // Only the sample's own units go out, and one the record doesn't know is still found.
+        opts.files = Files::Prechecked;
+        opts.samples = vec![first.clone()];
+        assert_eq!(run(&opts).await.unwrap().submitted, 1);
+        assert!(!dirs[1].join("submitted").exists());
+        opts.samples = vec![second.clone(), third];
+        assert_eq!(run(&opts).await.unwrap().submitted, 2);
+        assert!(dirs[3].join("submitted").is_file());
+
+        // A record that names a directory outside the campaign's, or one that is gone, isn't used.
+        for name in ["../units/x", "..", "gone"] {
+            let record = Selected {
+                v: SELECTED_VERSION,
+                samples: sample_sums(std::slice::from_ref(&second)).unwrap(),
+                units: vec![name.into()],
+            };
+            let bytes = serde_json::to_vec(&record).unwrap();
+            atomic(&opts.root.join(SELECTED_FILE), &bytes).unwrap();
+            let samples = std::slice::from_ref(&second);
+            assert_eq!(recorded_selection(&opts.root, &dir, samples), None);
+        }
     }
 
     #[test]

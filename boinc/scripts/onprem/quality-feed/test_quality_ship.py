@@ -63,8 +63,11 @@ if "--max-units" in args:
         sys.exit(1)
     call = counter.stat().st_size
     if counter.name == "copies":
-        units = os.environ.get("SHIP_TEST_UNITS", "1").split(",")
-        print(units[min(call, len(units)) - 1])
+        # Jobs left of every chunk the call names; SHIP_TEST_SHARED_UNITS of them hold pages of two.
+        units = os.environ.get("SHIP_TEST_UNITS", "1")
+        named = sum("/incoming/" in arg for arg in args)
+        shared = int(os.environ.get("SHIP_TEST_SHARED_UNITS", "0")) * (named - 1)
+        print(int(units) * named - shared if units.isdigit() else units)
     sys.exit(int(codes[min(call, len(codes)) - 1]))
 locked = os.environ.get("SHIP_TEST_LOCKED_STEP")
 only = os.environ.get("SHIP_TEST_LOCKED_CHUNK", "")
@@ -637,7 +640,8 @@ esac
                 self.env["SHIP_TEST_SUBMIT_EXIT"] = codes
                 result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.chunks_of("copy"), [["c00001"], ["c00002"]])
+                # The second count takes in the first chunk's jobs while that one still waits.
+                self.assertEqual(self.chunks_of("copy"), submits)
                 self.assertEqual(self.chunks_of("submit"), submits)
                 self.assertEqual(self.left(), [])
 
@@ -760,6 +764,15 @@ esac
         self.assertIn("301 results unsent (over 300); c00002 waits", result.stderr)
         self.assertEqual(self.submits(), [("60", "2"), ("1800", "2")])
         self.assertEqual(self.left(), ["c00002"])
+
+    def test_a_job_with_pages_of_two_staged_chunks_counts_once(self):
+        # Three jobs each, one of them the same: five to submit, and 290 and ten results stay at 300.
+        self.env.update(SHIP_TEST_QUALITY_READY="290", SHIP_TEST_UNITS="3", SHIP_TEST_SHARED_UNITS="1",
+                        SHIP_TEST_SUBMIT_EXIT="75,75,0")
+        result = self.run_chunks(["c00001", "c00002", "c00003"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.submits(), [("60", "3"), ("60", "5"), ("1800", "7")])
+        self.assertEqual(self.left(), [])
 
     def test_a_split_past_the_estimates_slack_is_submitted_whole(self):
         self.env["SHIP_TEST_UNITS"] = "9"

@@ -332,16 +332,19 @@ trap 'receive_ahead_done; rm -f "$AHEAD_OUT" "$AHEAD_OUT.err"' EXIT
 STAGED=() STAGED_JOBS=0 STAGED_SAMPLES=()
 # Checks the files of chunk $chunk's jobs and copies them into the download tree, with no lock held.
 # Nothing is submitted, so a run that stops here goes on from what was copied. $1: at most so many
-# jobs. Prints how many jobs the chunk has left to submit. Status 64: the server image can't, and
-# copies the files while it submits.
+# jobs. Prints how many jobs the chunk and the chunks staged before it have left to submit together:
+# a job can hold pages of several of them, and counts once. Those chunks' files aren't copied again.
+# Status 64: the server image can't, and copies the files while it submits.
 copy_files() {
+  local s args=()
+  for s in ${STAGED_SAMPLES[@]+"${STAGED_SAMPLES[@]}"} "$sample"; do args+=(--sample "$s"); done
   # shellcheck disable=SC2016  # expanded in the container
   in_ct podman exec usnm-boinc-server timeout --signal=TERM --kill-after=30s 30m sh -c \
     'case "$(usnm-boinc quality submit --help)" in
       *--files-only*) exec usnm-boinc quality submit "$@" --files-only ;;
       *) exit 64 ;;
     esac' sh \
-    --root "/project/quality/$target" --project /project/usnmocr --max-units "$1" --sample "$sample"
+    --root "/project/quality/$target" --project /project/usnmocr --max-units "$1" "${args[@]}"
 }
 # Submits every staged chunk in one hold of the step lock, waiting up to $1 seconds for it, then
 # frees their copies and takes them out of the outbox. Status 75: the lock stayed held.
@@ -522,11 +525,11 @@ while [ "$((shipped + ${#STAGED[@]}))" -lt "$MAX_CHUNKS" ]; do
   fi
   # Packing may split a chunk further than --bundle-size does, so this is only for a submission
   # that no count came before.
-  jobs=$(((n + BUNDLE - 1) / BUNDLE + 5))
+  jobs=$((STAGED_JOBS + (n + BUNDLE - 1) / BUNDLE + 5))
   if [ -z "$QWEN_PLAN" ]; then
     log "$chunk: copying its files to the download tree, outside the step lock"
     # Each job holds at least one of the chunk's pages.
-    counted=$(copy_files "$n") || rc=$?
+    counted=$(copy_files "$((STAGED_JOBS + n))") || rc=$?
     if [ "$rc" -eq 64 ]; then
       # Such an image submits the whole campaign, so no other chunk may be staged before it does.
       log "this server image copies the files while it submits; one chunk a submission"
@@ -540,7 +543,7 @@ while [ "$((shipped + ${#STAGED[@]}))" -lt "$MAX_CHUNKS" ]; do
       jobs=$counted
     fi
   fi
-  STAGED+=("$chunk") STAGED_JOBS=$((STAGED_JOBS + jobs)) STAGED_SAMPLES+=("$sample")
+  STAGED+=("$chunk") STAGED_JOBS=$jobs STAGED_SAMPLES+=("$sample")
   if [ "${#STAGED[@]}" -lt "$SUBMIT_CHUNKS" ] && [ $((shipped + ${#STAGED[@]})) -lt "$MAX_CHUNKS" ] &&
     [ -n "$(next_ready "$chunk")" ]; then
     rc=0
