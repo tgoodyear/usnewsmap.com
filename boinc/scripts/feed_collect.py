@@ -1827,14 +1827,15 @@ def controller(unit, maintenance=(), fresh_s=900):
                 cap_points.setdefault(cap, []).append((finished, count))
             continue
         ok = event["event"] in TICK_EVENTS
+        if ok:  # a tick that doesn't report it makes it unknown, rather than leave an older tick's
+            letters = event.get("dead_letters_last_day")
+            dead_letters = letters if type(letters) is int and letters >= 0 else None
         invocation = entry.get("_SYSTEMD_INVOCATION_ID") or entry.get("INVOCATION_ID")
         if not ok:
             controller_failure = max(controller_failure, finished)
             record(finished, True, invocation, error=event.get("error"))
         elif isinstance(event.get("plan"), str) and "ownership_conflicts" in event:
             reported = True
-            letters = event.get("dead_letters_last_day")
-            dead_letters = letters if type(letters) is int and letters >= 0 else None
             draining = event.get("draining") is True
             pending = sum(value for value in (event.get("observed_pending"), event.get("collection_backlog"))
                           if type(value) is int and value >= 0)

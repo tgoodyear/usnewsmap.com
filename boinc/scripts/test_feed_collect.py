@@ -1170,6 +1170,14 @@ class SignalTests(unittest.TestCase):
             self.assertEqual(tick["dead_letters_last_day"], expected)
             document = {"schema_version": 1, "source": "controller", "observed_at": NOW, "tick": tick}
             C.fresh(deepcopy(document), NOW, "controller")
+        older = line()  # of a scheduler that reports neither
+        del older["ownership_conflicts"]
+        tick = self.observe([(NOW - 900, line(dead_letters_last_day=90)), (NOW - 300, older)])
+        self.assertIsNone(tick["dead_letters_last_day"])
+        # A failed tick says nothing of it.
+        failure = {"event": "boinc_batch_failure", "error": "hand-off storage failed"}
+        tick = self.observe([(NOW - 900, line(dead_letters_last_day=90)), (NOW - 300, failure)])
+        self.assertEqual(tick["dead_letters_last_day"], 90)
         with self.assertRaises(ValueError):
             C.fresh(document | {"tick": tick | {"dead_letters_last_day": -1}}, NOW, "controller")
 
