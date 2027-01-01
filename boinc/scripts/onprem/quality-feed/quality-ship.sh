@@ -69,9 +69,11 @@
 # With --submit-chunks N, a staged chunk waits a minute for the step lock while another is READY.
 # If the lock stays held, the next chunk is staged too, and one hold then submits them all; with N
 # staged, or nothing more to stage, it waits as long as ever. Staged chunks count towards
-# --max-unsent, two results a job. A later chunk that fails to be received, staged or copied never
-# holds back the staged ones: they are submitted before the run ends with that failure. If a
-# submission itself fails, all its chunks stay READY and the next run stages them again first.
+# --max-unsent, two results for each job --files-only found left to submit. A later chunk that
+# fails to be received, staged or copied never holds back the staged ones: they are submitted
+# before the run ends with that failure, also when the lock stays held and they wait for the next
+# run. If a submission itself fails, the run ends with its status, all its chunks stay READY and
+# the next run stages them again first.
 # A step that fails leaves the chunk in the outbox for the next run; staging and submitting
 # skip what is already done, and staging checks what it staged before against its hashes, so
 # a chunk a crash left half-received or half-staged is received and staged again, never
@@ -326,11 +328,12 @@ receive_ahead_done() {
 }
 trap 'receive_ahead_done; rm -f "$AHEAD_OUT" "$AHEAD_OUT.err"' EXIT
 
-# The chunks staged in this run and not submitted yet, and about how many jobs they make.
+# The chunks staged in this run and not submitted yet, and the most jobs they still have to make.
 STAGED=() STAGED_JOBS=0 STAGED_SAMPLES=()
 # Checks the files of chunk $chunk's jobs and copies them into the download tree, with no lock held.
 # Nothing is submitted, so a run that stops here goes on from what was copied. $1: at most so many
-# jobs. Status 64: the server image can't, and copies the files while it submits.
+# jobs. Prints how many jobs the chunk has left to submit. Status 64: the server image can't, and
+# copies the files while it submits.
 copy_files() {
   # shellcheck disable=SC2016  # expanded in the container
   in_ct podman exec usnm-boinc-server timeout --signal=TERM --kill-after=30s 30m sh -c \
@@ -364,7 +367,7 @@ submit_staged() {
     esac
     usnm-boinc quality submit "$@" && rm -f /project/usnmocr/html/cache/f2/server_status.php_job_status' sh \
     "${STAGED_SAMPLES[*]}" --root "/project/quality/$target" --project /project/usnmocr \
-    --max-units "$((STAGED_JOBS + 5 * ${#STAGED[@]}))" || rc=$?
+    --max-units "$STAGED_JOBS" || rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   for c in "${STAGED[@]}"; do
     freed=$("${SSH[@]}" pct exec "$CT" -- python3 - --campaign "$target" --chunk "$c" --after-submit \
@@ -375,17 +378,22 @@ submit_staged() {
   done
   STAGED=() STAGED_JOBS=0 STAGED_SAMPLES=()
 }
-# As submit_staged, with the long wait; ends the run if it can't submit.
+# As submit_staged, with the long wait; ends the run if it can't submit. $1: the status to end with
+# when the lock stayed held, else 75.
 submit_or_exit() {
   local rc=0
   submit_staged 1800 || rc=$?
-  [ "$rc" -ne 75 ] || log "${STAGED[*]}: the lock stayed held for 30 minutes; READY retained"
+  if [ "$rc" -eq 75 ]; then
+    log "${STAGED[*]}: the lock stayed held for 30 minutes; READY retained"
+    rc=${1:-75}
+  fi
   [ "$rc" -eq 0 ] || exit "$rc"
 }
 # Ends the run with status $1 after a chunk failed, once the chunks staged before it are submitted:
-# the next run would meet the same failure first, and they would never go out.
+# the next run would meet the same failure first, and they would never go out. The service takes 75
+# for a success, so a held lock must not hide that failure; a failed submission has its own status.
 stop() {
-  submit_or_exit
+  submit_or_exit "$1"
   exit "$1"
 }
 
@@ -512,16 +520,24 @@ while [ "$((shipped + ${#STAGED[@]}))" -lt "$MAX_CHUNKS" ]; do
       exit "$rc"
     fi
   fi
-  jobs=$(((n + BUNDLE - 1) / BUNDLE))
+  # Packing may split a chunk further than --bundle-size does, so this is only for a submission
+  # that no count came before.
+  jobs=$(((n + BUNDLE - 1) / BUNDLE + 5))
   if [ -z "$QWEN_PLAN" ]; then
     log "$chunk: copying its files to the download tree, outside the step lock"
-    copy_files "$((jobs + 5))" || rc=$?
+    # Each job holds at least one of the chunk's pages.
+    counted=$(copy_files "$n") || rc=$?
     if [ "$rc" -eq 64 ]; then
       # Such an image submits the whole campaign, so no other chunk may be staged before it does.
       log "this server image copies the files while it submits; one chunk a submission"
       SUBMIT_CHUNKS=1
     elif [ "$rc" -ne 0 ]; then
       stop "$rc"
+    elif ! [[ $counted =~ ^[0-9]+$ ]]; then
+      log "error: $chunk: unexpected count of jobs to submit: $counted"
+      stop 1
+    else
+      jobs=$counted
     fi
   fi
   STAGED+=("$chunk") STAGED_JOBS=$((STAGED_JOBS + jobs)) STAGED_SAMPLES+=("$sample")

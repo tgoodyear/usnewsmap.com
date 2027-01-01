@@ -53,6 +53,9 @@ pub struct Summary {
     pub uncertain: usize,
     /// Units whose files [`Files::Only`] or [`Files::Prechecked`] checked and copied in this run.
     pub copied: usize,
+    /// Selected units that [`Files::Only`] found neither submitted nor uncertain, copied or not:
+    /// what the submission that follows has to create.
+    pub pending: usize,
 }
 
 /// In a unit whose files are in the download tree: what was checked and copied, written last.
@@ -282,8 +285,8 @@ pub(crate) fn check_unit(
 
 /// Checks every file of a unit against its job and copies the bytes it checked into the download
 /// tree, then records both in [`COPIED_FILE`]. A copy that is there already with the same bytes
-/// stays, so the files a campaign's units share keep the identity earlier records hold, and a run
-/// that was cut short goes on where it stopped.
+/// stays and is made public if it isn't, so the files a campaign's units share keep the identity
+/// earlier records hold, and a run that was cut short goes on where it stopped.
 async fn copy_files(project: &Path, unit: &Path) -> anyhow::Result<Job> {
     let job_bytes = read(&unit.join(JOB_FILE), MAX_JOB_JSON)?;
     let job: Job = serde_json::from_slice(&job_bytes)?;
@@ -308,8 +311,10 @@ async fn copy_files(project: &Path, unit: &Path) -> anyhow::Result<Job> {
             job.doc_id
         );
         let copy = crate::assess::submit::download_path(project, &physical).await?;
-        let same = hash_file(&copy, limit(file))
-            .is_ok_and(|(_, sha, _)| sha == usnm_ocr_contract::boinc::sha256(&bytes));
+        // One that can't be made public is replaced too.
+        let same = crate::public_download(&copy).is_ok()
+            && hash_file(&copy, limit(file))
+                .is_ok_and(|(_, sha, _)| sha == usnm_ocr_contract::boinc::sha256(&bytes));
         if !same {
             crate::atomic_download(&copy, &bytes)?;
         }
@@ -332,6 +337,7 @@ async fn copy_files(project: &Path, unit: &Path) -> anyhow::Result<Job> {
 
 /// The unit's job when [`copy_files`] recorded this very job and neither the unit's files nor the
 /// copies in the download tree changed since; `None` when the unit must be checked and copied.
+/// A stamp doesn't show a copy's mode, so copies that lost their public access get it back here.
 fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
     let record = read(&unit.join(COPIED_FILE), MAX_COPIED_JSON).ok()?;
     let record: Copied = serde_json::from_slice(&record).ok()?;
@@ -351,15 +357,17 @@ fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
                     && f.physical == *physical
                     && f.path.starts_with(project)
                     && stamp(&unit.join(file)).is_ok_and(|s| s == f.source)
+                    && crate::public_download(&f.path).is_ok()
                     && stamp(&f.path).is_ok_and(|s| s == f.copy)
             });
     unchanged.then_some(job)
 }
 
-/// The units that hold pages of `samples`, in the samples' order. Staging a sample checks and
+/// The units that hold pages of `samples` and aren't submitted, in the samples' order: a unit goes
+/// with the earliest sample it holds a page of. Staging a sample checks and
 /// repairs the bundles named after its pages, so a damaged unit of another chunk never stops a
-/// chunk that was just staged, and waits for its own chunk to be staged again. Only those and the
-/// units not submitted yet are looked into: reading every job of a campaign takes minutes.
+/// chunk that was just staged, and waits for its own chunk to be staged again. Submitted units
+/// aren't looked into: reading every job of a campaign takes minutes.
 fn units_of_samples(dir: &Path, samples: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     let mut order = BTreeMap::new();
     for (i, sample) in samples.iter().enumerate() {
@@ -375,24 +383,26 @@ fn units_of_samples(dir: &Path, samples: &[PathBuf]) -> anyhow::Result<Vec<PathB
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let named = order.get(super::stage::first_doc(name).unwrap_or(name));
-        if (named.is_none() && path.join("submitted").exists()) || !path.join(JOB_FILE).exists() {
+        if path.join("submitted").exists() || !path.join(JOB_FILE).exists() {
             continue;
         }
-        // A bundle can hold a page of the sample without being named after one. A job that can't be
-        // read is another chunk's to repair.
-        let at = named.copied().or_else(|| {
-            let job = read(&path.join(JOB_FILE), MAX_JOB_JSON).ok()?;
-            let job: Job = serde_json::from_slice(&job).ok()?;
-            let pages = job.pages.iter().map(|p| &p.doc_id);
-            pages
-                .chain([&job.doc_id])
-                .filter_map(|d| order.get(d))
-                .min()
-                .copied()
-        });
+        // A bundle can hold a page of a sample, or of an earlier one, without being named after it.
+        // A job that can't be read counts by its name alone, and is otherwise another chunk's to
+        // repair.
+        let named = super::stage::first_doc(name).unwrap_or(name);
+        let job = read(&path.join(JOB_FILE), MAX_JOB_JSON)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Job>(&b).ok());
+        let pages = job
+            .iter()
+            .flat_map(|j| j.pages.iter().map(|p| &p.doc_id).chain([&j.doc_id]));
+        let at = pages
+            .map(String::as_str)
+            .chain([named])
+            .filter_map(|d| order.get(d))
+            .min();
         match at {
-            Some(i) => found.push((i, path)),
+            Some(&i) => found.push((i, path)),
             None => others += 1,
         }
     }
@@ -422,6 +432,10 @@ pub async fn run_selected(
         units_of_samples(&dir, &opts.samples)?
     };
     let mut summary = Summary::default();
+    if opts.files == Files::Only {
+        let marked = |u: &Path| u.join("submitted").exists() || u.join("submitting").exists();
+        summary.pending = names.iter().filter(|u| !marked(u)).count();
+    }
     for unit in names {
         let done = match opts.files {
             Files::Only => summary.copied,
@@ -635,6 +649,56 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_that_lost_its_public_access_gets_it_back_in_either_phase() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 1);
+        run(&opts).await.unwrap();
+        let page = download(&opts, &dirs[0], crate::quality::PAGE_FILE);
+        let fanout = page.parent().unwrap().to_owned();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let set =
+            |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let first = stamp(&page).unwrap();
+        // With a record, then without one (an earlier run's file of the same bytes), then under
+        // the lock. The file itself stays each time, and so do the modes' other bits.
+        for (files, record, copied) in [
+            (Files::Only, true, 0),
+            (Files::Only, false, 1),
+            (Files::Prechecked, true, 0),
+        ] {
+            set(&page, 0o620);
+            set(&fanout, 0o2700);
+            if !record {
+                std::fs::remove_file(dirs[0].join(COPIED_FILE)).unwrap();
+            }
+            opts.files = files;
+            assert_eq!(run(&opts).await.unwrap().copied, copied);
+            assert_eq!((mode(&page), mode(&fanout)), (0o664, 0o2755));
+            assert!(stamp(&page).unwrap() == first);
+        }
+        assert_eq!(created(&opts), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_copying_phase_counts_every_unit_left_to_submit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 5);
+        atomic(&dirs[0].join("submitted"), b"").unwrap();
+        atomic(&dirs[1].join("submitting"), b"").unwrap();
+        // The fifth is another chunk's. The bound and earlier copies don't change the count.
+        let docs: Vec<&str> = dirs[..4].iter().map(|d| doc(d)).collect();
+        opts.samples = vec![sample(tmp.path(), "sample.jsonl", &docs)];
+        opts.max_units = 1;
+        for copied in [1, 1, 0] {
+            let s = run(&opts).await.unwrap();
+            assert_eq!((s.pending, s.copied), (2, copied));
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_stamp_opens_the_file_and_sees_a_replacement() {
         use std::os::unix::fs::PermissionsExt;
@@ -802,6 +866,33 @@ mod tests {
         let empty = sample(tmp.path(), "empty.jsonl", &[]);
         assert!(units_of_samples(tmp.path(), &[empty]).is_err());
         assert!(units_of_samples(tmp.path(), &[tmp.path().join("none.jsonl")]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_goes_with_the_earliest_sample_it_holds_a_page_of() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs: Vec<String> = (1..=3)
+            .map(|n| format!("sn1_1900-01-01_ed-1_seq-{n}"))
+            .collect();
+        let bundle = |n: usize, holds: &str| {
+            let unit = tmp.path().join(format!("bundle-{n:05}-{}", docs[n]));
+            let mut job = crate::quality::work::tests::unit(&unit);
+            job.doc_id = holds.into();
+            atomic(&unit.join(JOB_FILE), &serde_json::to_vec(&job).unwrap()).unwrap();
+            unit
+        };
+        let later = bundle(0, &docs[0]);
+        // Named after a page of the later sample, and holds one of the earlier.
+        let both = bundle(1, &docs[2]);
+        let samples = [
+            sample(tmp.path(), "first.jsonl", &[&docs[2]]),
+            sample(tmp.path(), "second.jsonl", &[&docs[0], &docs[1]]),
+        ];
+        assert_eq!(
+            units_of_samples(tmp.path(), &samples).unwrap(),
+            vec![both, later]
+        );
     }
 
     #[test]

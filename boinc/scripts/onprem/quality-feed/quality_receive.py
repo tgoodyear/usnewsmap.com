@@ -55,6 +55,11 @@ def bundle_docs(path):
     return [p["doc_id"] for p in job.get("pages") or []] or [job["doc_id"]]
 
 
+def named_doc(name):
+    """The page a unit is named after: bundle-<n>-<doc_id>, or <doc_id> for a single page."""
+    return name.split("-", 2)[-1] if name.startswith("bundle-") else name
+
+
 def after_submit(camp, inc):
     units = os.path.join(camp, "units")
     docs = sample_docs(os.path.join(inc, "sample.jsonl"))
@@ -63,18 +68,24 @@ def after_submit(camp, inc):
     # submit, and freeing its pages then would lose them. A run names its bundles after its first
     # page (bundle-<n>-<doc_id>), so the chunk's own are found without reading every bundle; a
     # directory without quality.json is no bundle (a crash stopped packing; staging removes it).
+    # A unit whose quality.json can't be read covers no page, and is this chunk's only by its name:
+    # a damaged one of another chunk waits for that chunk and never stops this one.
     names = os.listdir(units) if os.path.isdir(units) else []
     wanted = set(docs)
-    own = [n for n in names if n.startswith("bundle-") and n.split("-", 2)[-1] in wanted]
+    own = [n for n in names if n.startswith("bundle-") and named_doc(n) in wanted]
     covered = set()
     for group in (own, [n for n in names if n not in own]):
         for n in group:
             b = os.path.join(units, n)
             if not os.path.isfile(os.path.join(b, "quality.json")):
                 continue
-            members = bundle_docs(b)
+            try:
+                members = bundle_docs(b)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                print(f"{n}: quality.json can't be read ({e})", file=sys.stderr)
+                members = []
             if not os.path.exists(os.path.join(b, "submitted")):
-                if wanted.intersection(members):
+                if named_doc(n) in wanted or wanted.intersection(members):
                     fail(f"{n} has no submitted marker; nothing freed")
                 continue
             covered.update(members)

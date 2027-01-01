@@ -127,7 +127,7 @@ pub enum QualityCommands {
         max_units: usize,
         /// Check every staged unit's files and copy them into the download tree, submit nothing,
         /// and exit. It needs no step lock; run it before the submission that does. --max-units
-        /// bounds the units it copies.
+        /// bounds the units it copies. Prints how many units are left to submit, copied or not.
         #[arg(long, conflicts_with = "files_prechecked")]
         files_only: bool,
         /// Submit what an earlier `--files-only` run copied: a unit whose files are unchanged since
@@ -593,6 +593,9 @@ pub async fn run(command: QualityCommands) -> anyhow::Result<()> {
             )
             .await?;
             eprintln!("{s:?}");
+            if files_only {
+                println!("{}", s.pending);
+            }
         }
         QualityCommands::LocalUnit {
             page,

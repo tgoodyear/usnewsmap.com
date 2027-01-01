@@ -61,7 +61,11 @@ if "--max-units" in args:
     if damaged and not (root / "repaired").exists() and (
             any(f"/{damaged}/" in arg for arg in args) or not any("/incoming/" in arg for arg in args)):
         sys.exit(1)
-    sys.exit(int(codes[min(counter.stat().st_size, len(codes)) - 1]))
+    call = counter.stat().st_size
+    if counter.name == "copies":
+        units = os.environ.get("SHIP_TEST_UNITS", "1").split(",")
+        print(units[min(call, len(units)) - 1])
+    sys.exit(int(codes[min(call, len(codes)) - 1]))
 locked = os.environ.get("SHIP_TEST_LOCKED_STEP")
 only = os.environ.get("SHIP_TEST_LOCKED_CHUNK", "")
 if locked and locked in args and any(only in arg for arg in args):
@@ -559,11 +563,11 @@ elif "python3" in args and "-" in args:
         # The files are checked and copied first, with no lock.
         self.assertNotIn("flock", copy)
         self.assertEqual(copy[copy.index("--root") + 1], "/project/quality/test")
-        self.assertEqual(copy[copy.index("--max-units") + 1], "6")
+        self.assertEqual(copy[copy.index("--max-units") + 1], "1")
         self.assertEqual(submit[submit.index("-w") + 1], "1800")
         self.assertIn("/run/usnm-boinc-step.lock", submit)
         self.assertEqual(submit[submit.index("--root") + 1], "/project/quality/test")
-        self.assertEqual(submit[submit.index("--max-units") + 1], "6")
+        self.assertEqual(submit[submit.index("--max-units") + 1], "1")
         self.assertFalse(any("quality-submit" in c for c in calls))
         script = submit[submit.index("-c") + 1]
         self.assertIn('usnm-boinc quality submit "$@"', script)
@@ -597,7 +601,7 @@ esac
         self.assertEqual(self.run_ship([], native=False).returncode, 0)
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         copy, submit = (c for c in calls if "--max-units" in c)
-        plain = "quality submit --root /project/quality/test --project /project/usnmocr --max-units 6"
+        plain = "quality submit --root /project/quality/test --project /project/usnmocr --max-units 1"
         mine = plain + " --sample /project/quality/test/incoming/c00001/sample.jsonl"
         new = "--files-only --files-prechecked"
         self.assertEqual(self.server_script(copy, new), (0, [mine + " --files-only"]))
@@ -661,7 +665,7 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("shipped 4 chunk(s)", result.stderr)
         # Two short tries, then the third chunk fills the group; the fourth is a group of its own.
-        self.assertEqual(self.submits(), [("60", "6"), ("60", "12"), ("1800", "18"), ("1800", "6")])
+        self.assertEqual(self.submits(), [("60", "1"), ("60", "2"), ("1800", "3"), ("1800", "1")])
         steps = [s for s in self.steps() if s[0] != "receive"]
         self.assertEqual(steps, [
             ("stage", "c00001"), ("copy", None), ("submit", None),
@@ -676,7 +680,7 @@ esac
     def test_a_free_lock_is_taken_without_waiting_for_a_group(self):
         result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "5", "--submit-chunks", "3"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.submits(), [("60", "6"), ("1800", "6")])
+        self.assertEqual(self.submits(), [("60", "1"), ("1800", "1")])
 
     def test_a_group_whose_lock_stays_held_retains_every_chunk(self):
         self.env["SHIP_TEST_SUBMIT_EXIT"] = "75"
@@ -716,9 +720,21 @@ esac
                 result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
                 self.env = before
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual(self.submits(), [("60", "6"), ("1800", "6")])
+                self.assertEqual(self.submits(), [("60", "1"), ("1800", "1")])
                 self.assertEqual(self.left(), ["c00002"])
                 self.assertEqual([s for s in self.steps() if s[0] == "free"], [("free", "c00001")])
+
+    def test_a_later_chunks_failure_is_reported_when_the_submission_is_deferred(self):
+        # The service takes 75 for a success, so the failure must be the run's status.
+        for codes, status in (("75", 3), ("75,4", 4)):
+            with self.subTest(codes=codes):
+                for name in ("calls.jsonl", "submits", "copies"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.env.update(SHIP_TEST_COPY_EXIT="0,3", SHIP_TEST_SUBMIT_EXIT=codes)
+                result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(len(self.submits()), 2)
+                self.assertEqual(self.left(), ["c00001", "c00002"])
 
     def test_a_later_chunks_held_stage_lock_submits_the_staged_ones_and_defers(self):
         self.env.update(SHIP_TEST_LOCKED_STEP="quality-stage", SHIP_TEST_LOCKED_CHUNK="/c00002/",
@@ -735,6 +751,27 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("301 results unsent (over 300); c00002 waits", result.stderr)
         self.assertEqual(self.left(), ["c00002"])
+
+    def test_a_chunk_that_packing_split_counts_every_job(self):
+        # Two jobs, where the pages alone would make one: 297 and four results pass 300.
+        self.env.update(SHIP_TEST_QUALITY_READY="297", SHIP_TEST_UNITS="2", SHIP_TEST_SUBMIT_EXIT="75,0")
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("301 results unsent (over 300); c00002 waits", result.stderr)
+        self.assertEqual(self.submits(), [("60", "2"), ("1800", "2")])
+        self.assertEqual(self.left(), ["c00002"])
+
+    def test_a_split_past_the_estimates_slack_is_submitted_whole(self):
+        self.env["SHIP_TEST_UNITS"] = "9"
+        self.assertEqual(self.run_ship([], native=False).returncode, 0)
+        self.assertEqual(self.submits(), [("1800", "9")])
+
+    def test_a_count_that_cannot_be_read_submits_nothing_of_that_chunk(self):
+        self.env["SHIP_TEST_UNITS"] = "x"
+        result = self.run_ship([], native=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("c00001: unexpected count of jobs to submit: x", result.stderr)
+        self.assertEqual((self.submits(), self.left()), ([], ["c00001"]))
 
     def test_the_disk_floor_holds_back_a_grouped_chunk(self):
         self.env["SHIP_TEST_SUBMIT_EXIT"] = "75,0"
