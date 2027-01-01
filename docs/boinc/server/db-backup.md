@@ -14,6 +14,9 @@ Only R2 protects against a bad change found later than about three hours after i
 it (below). The nightly Proxmox backup of the whole container has been off since 8 December 2026. The disk had
 grown too large for it to finish.
 
+The standby copy's schedule and the number of copies kept are set on the servers, not in this
+repository. They were read there on 31 December 2026.
+
 The scripts are in `boinc/scripts/onprem/db-backup/`.
 
 ## What runs
@@ -34,7 +37,8 @@ On the BOINC server container (installed by `install.sh`):
   (`binlog_expire_logs_seconds`, `mysql-setup.sh`), so shipping can be down for up to 3 days
   before a gap opens; a run that finds a gap fails.
 
-Each run logs one `boinc_db_backup` JSON line, and a failed run fails its unit.
+Each run logs one `boinc_db_backup` JSON line, and a failed run fails its unit. The sizes and times on
+this page come from those lines. The last command of the install section below shows them.
 
 The MySQL clients run from the server's own image (`podman run --log-driver none`, so the dump
 never lands in the journal), as the user `usnmbackup@127.0.0.1` (TLS only; `SELECT`, `SHOW VIEW`,
