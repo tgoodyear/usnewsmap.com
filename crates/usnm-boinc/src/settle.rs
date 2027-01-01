@@ -61,9 +61,11 @@ struct InventoryJob {
 struct Unit {
     /// Its jobs that are `submitting`.
     uncertain: Vec<Record>,
-    /// Another of its jobs is past `submitting` or was taken out of the bundle, or one has
+    /// Another of its jobs is past `submitting`, archived or taken out of the bundle, or one has
     /// output, so the workunit was made.
     seen: bool,
+    /// When the last of its uncertain jobs was prepared, if that is known for all of them.
+    prepared: Option<SystemTime>,
     /// Since the last write of any of its uncertain jobs' journals.
     age: Duration,
 }
@@ -75,6 +77,7 @@ struct Found {
     results: u64,
     assignments: u64,
     max_error_results: u32,
+    create_time: u64,
 }
 
 pub async fn settle(args: SettleArgs) -> anyhow::Result<()> {
@@ -232,8 +235,8 @@ where
     }
     ensure!(
         !unit.seen,
-        "{name} is left: one of its jobs is past submitting, was taken out of this bundle, or \
-         has output"
+        "{name} is left: one of its jobs is past submitting, archived, was taken out of this \
+         bundle, or has output"
     );
     let asked = name.to_owned();
     let names = [&asked];
@@ -291,6 +294,11 @@ fn unit(
         .into_iter()
         .filter(|r| r.stage == Stage::Submitting)
         .collect();
+    let prepared = uncertain
+        .iter()
+        .map(|r| prepared(r).ok())
+        .collect::<Option<Vec<_>>>()
+        .and_then(|times| times.into_iter().max());
     let mut age = Duration::MAX;
     for record in &uncertain {
         age = age.min(since_written(root, &record.job.id, now)?);
@@ -298,12 +306,13 @@ fn unit(
     Ok(Unit {
         uncertain,
         seen,
+        prepared,
         age,
     })
 }
 
-/// The jobs whose journal names `bundle`, and whether another was taken out of it again, which
-/// only happens once its workunit has come back. The bundle's own file, which is written before the
+/// The jobs whose journal names `bundle`, and whether another was taken out of it again or has
+/// been archived, which only happens once its workunit has come back. The bundle's own file, which is written before the
 /// first of them, lists all its pages, so the other journals need no look.
 fn members(root: &Path, bundle: &str, id: &str) -> anyhow::Result<(Vec<Record>, bool)> {
     let held: Bundle = serde_json::from_slice(
@@ -319,7 +328,13 @@ fn members(root: &Path, bundle: &str, id: &str) -> anyhow::Result<(Vec<Record>, 
     let mut members = vec![];
     let mut was_member = false;
     for page in &held.pages {
-        let record = load(root, &page.job.id)?;
+        let record = match load(root, &page.job.id) {
+            Err(error) if is_missing(&error) => {
+                was_member = true;
+                continue;
+            }
+            loaded => loaded?,
+        };
         // A stop while the pages were being marked leaves the rest reserved, in no bundle.
         if record.bundle.as_deref() == Some(bundle) {
             members.push(record);
@@ -332,13 +347,26 @@ fn members(root: &Path, bundle: &str, id: &str) -> anyhow::Result<(Vec<Record>, 
     Ok((members, was_member))
 }
 
-/// The time since the job was prepared. Its stamp is set then and never changes, also when a
-/// restore writes the journal again. The submit came later, so it is no older than this.
+fn is_missing(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// When the job was prepared. Its stamp is set then and never changes, also when a restore writes
+/// the journal again. The submit came later.
+fn prepared(record: &Record) -> anyhow::Result<SystemTime> {
+    Ok(
+        chrono::NaiveDateTime::parse_from_str(&record.stamp, "%Y%m%dT%H%M%S%6fZ")
+            .with_context(|| format!("job {} has no usable stamp", record.job.id))?
+            .and_utc()
+            .into(),
+    )
+}
+
 fn since_prepared(record: &Record, now: SystemTime) -> anyhow::Result<Duration> {
-    let prepared = chrono::NaiveDateTime::parse_from_str(&record.stamp, "%Y%m%dT%H%M%S%6fZ")
-        .with_context(|| format!("job {} has no usable stamp", record.job.id))?
-        .and_utc();
-    now.duration_since(prepared.into())
+    now.duration_since(prepared(record)?)
         .ok()
         .with_context(|| format!("job {}'s stamp is in the future", record.job.id))
 }
@@ -380,7 +408,7 @@ fn units_sql(names: &[&String]) -> anyhow::Result<String> {
     Ok(format!(
         "SELECT w.name, w.transitioner_flags, \
          (SELECT COUNT(*) FROM result r WHERE r.workunitid=w.id), \
-         IFNULL(x.n,0), w.max_error_results FROM workunit w \
+         IFNULL(x.n,0), w.max_error_results, w.create_time FROM workunit w \
          LEFT JOIN (SELECT workunitid, COUNT(*) AS n FROM assignment GROUP BY workunitid) x \
          ON x.workunitid=w.id WHERE w.name IN ({names}); SELECT '{END}'"
     ))
@@ -392,7 +420,8 @@ fn rows(out: &str, names: &[&String]) -> anyhow::Result<BTreeMap<String, Found>>
     let mut found = BTreeMap::new();
     for line in lines {
         let columns: Vec<&str> = line.split('\t').collect();
-        let [name, transitioner_flags, results, assignments, max_error_results] = columns[..]
+        let [name, transitioner_flags, results, assignments, max_error_results, create_time] =
+            columns[..]
         else {
             bail!("unexpected workunit row");
         };
@@ -405,6 +434,7 @@ fn rows(out: &str, names: &[&String]) -> anyhow::Result<BTreeMap<String, Found>>
             results: results.parse()?,
             assignments: assignments.parse()?,
             max_error_results: max_error_results.parse()?,
+            create_time: create_time.parse()?,
         };
         ensure!(
             found.insert(name.to_owned(), row).is_none(),
@@ -418,6 +448,22 @@ fn rows(out: &str, names: &[&String]) -> anyhow::Result<BTreeMap<String, Found>>
 fn why_left(unit: &Unit, found: Option<&Found>) -> Option<&'static str> {
     if unit.age < SETTLE_AFTER {
         return Some("its submit may still be running");
+    }
+    if let Some(found) = found {
+        // A page that is reserved again after its journal was archived has the same job id, so a
+        // workunit of its earlier run can still hold the name. This submit then made none.
+        let Some(prepared) = unit.prepared else {
+            return Some("the workunit exists, but it is not known when its jobs were prepared");
+        };
+        // create_time has whole seconds.
+        let made =
+            SystemTime::UNIX_EPOCH + Duration::from_secs(found.create_time.saturating_add(1));
+        if made <= prepared {
+            return Some(
+                "the workunit is older than these jobs, so it is from an earlier run of the same \
+                 pages; reconcile them by hand",
+            );
+        }
     }
     match found {
         // `create_work --target_host` inserts the workunit, which gets no results by itself, and
@@ -435,8 +481,8 @@ fn why_left(unit: &Unit, found: Option<&Found>) -> Option<&'static str> {
         ),
         Some(_) => None,
         None if unit.seen => Some(
-            "no workunit, but it was made: one of its jobs is past submitting, was taken out of \
-             this bundle, or has output",
+            "no workunit, but it was made: one of its jobs is past submitting, archived, was \
+             taken out of this bundle, or has output",
         ),
         None => Some(
             "no workunit: a person checks that no create_work is still running, that the database \
@@ -525,6 +571,8 @@ mod tests {
         spooled: &'a [&'a str],
         /// The database's workunits: the name, and the other columns.
         rows: &'a [(&'a str, &'a str)],
+        /// How long ago the database's workunits were made.
+        made: Duration,
         /// How long after the journals were written it is.
         age: Duration,
         absent: Option<&'a str>,
@@ -536,6 +584,7 @@ mod tests {
     const RUN: Run = Run {
         spooled: &[],
         rows: &[],
+        made: Duration::ZERO,
         age: Duration::from_secs(2 * 60 * 60),
         absent: None,
         apply: true,
@@ -573,10 +622,14 @@ mod tests {
                     std::fs::remove_file(&journal).unwrap();
                     std::fs::create_dir(&journal).unwrap();
                 }
+                let made = (SystemTime::now() - self.made)
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
                 let mut out = String::new();
                 for (name, columns) in self.rows {
                     if sql.contains(&format!("'{name}'")) {
-                        out += &format!("{name}\t{columns}\n");
+                        out += &format!("{name}\t{columns}\t{made}\n");
                     }
                 }
                 Ok(out + END + "\n")
@@ -778,6 +831,7 @@ mod tests {
         let (s, id, created_with) = crate::submit::native_tests::stopped().await;
         assert_eq!(created_with, "1");
         assert_eq!(stage(&s, &id), Stage::Submitting);
+        prepared(&s, &id, HOUR);
         let name = wu(&id);
         let row = format!("2\t0\t1\t{created_with}");
         let rows = [(name.as_str(), row.as_str())];
@@ -911,6 +965,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bundle_with_an_archived_page_is_settled_when_its_workunit_exists() {
+        let (s, ids, name) = bundled().await;
+        std::fs::remove_dir_all(s.root.join("jobs").join(&ids[1])).unwrap();
+        let absent = Some(name.as_str());
+        let refused = Run { absent, ..RUN }.refused(&s).await;
+        assert!(refused.contains("archived"), "{refused}");
+        assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
+        let rows = [(name.as_str(), "0\t1\t0\t3")];
+        Run { rows: &rows, ..RUN }.lines(&s).await;
+        assert_eq!(stage(&s, &ids[0]), Stage::Submitted);
+    }
+
+    #[tokio::test]
+    async fn a_workunit_of_an_earlier_run_settles_nothing() {
+        // Both were prepared an hour ago.
+        let (one, ids) = single();
+        let (two, pages, bundle) = bundled().await;
+        for (s, id, name) in [(&one, &ids[0], wu(&ids[0])), (&two, &pages[0], bundle)] {
+            let rows = [(name.as_str(), "0\t1\t0\t3")];
+            let run = Run {
+                rows: &rows,
+                made: HOUR * 2,
+                ..RUN
+            };
+            let lines = run.lines(s).await;
+            let line = lines.iter().find(|l| l["workunit"] == json!(name)).unwrap();
+            assert_eq!(line["action"], "left");
+            assert!(line["reason"].as_str().unwrap().contains("earlier run"));
+            assert_eq!(stage(s, id), Stage::Submitting);
+        }
+        // Without a usable stamp nobody can tell.
+        let mut record = load(&one.root, &ids[0]).unwrap();
+        record.stamp = "s".into();
+        crate::save(&one.root, &record).unwrap();
+        let name = wu(&ids[0]);
+        let rows = [(name.as_str(), "0\t1\t0\t3")];
+        Run { rows: &rows, ..RUN }.lines(&one).await;
+        assert_eq!(stage(&one, &ids[0]), Stage::Submitting);
+    }
+
+    #[tokio::test]
     async fn a_bundle_without_its_page_list_is_left() {
         let (s, ids, name) = bundled().await;
         let bundle = load(&s.root, &ids[0]).unwrap().bundle.unwrap();
@@ -939,10 +1034,11 @@ mod tests {
         let name = "usnm_a".to_owned();
         let names = [&name];
         assert!(rows("", &names).is_err());
-        assert!(rows("usnm_a\t0\t0\t0\t3\n", &names).is_err());
-        assert!(rows("usnm_b\t0\t0\t0\t3\nend\n", &names).is_err());
-        assert!(rows("usnm_a\t0\t0\t0\nend\n", &names).is_err());
-        assert_eq!(rows("usnm_a\t0\t0\t0\t3\nend\n", &names).unwrap().len(), 1);
+        assert!(rows("usnm_a\t0\t0\t0\t3\t9\n", &names).is_err());
+        assert!(rows("usnm_b\t0\t0\t0\t3\t9\nend\n", &names).is_err());
+        assert!(rows("usnm_a\t0\t0\t0\t3\nend\n", &names).is_err());
+        let found = rows("usnm_a\t0\t0\t0\t3\t9\nend\n", &names).unwrap();
+        assert_eq!((found.len(), found[&name].create_time), (1, 9));
         assert!(rows("end\n", &names).unwrap().is_empty());
     }
 }
