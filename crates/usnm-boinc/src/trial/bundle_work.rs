@@ -8,6 +8,7 @@ use super::stage::unreadable;
 use super::work::{self, engine_spec, failed, one_line, read_page, Bench, Call, Measured};
 use super::BUNDLE_FILE;
 use crate::gold::work::{host_id, init_field, sha256_file};
+use crate::lines::decode_gray;
 use crate::memgate::{Room, ASSEMBLY, OWN_LIMIT, SETUP};
 use crate::{atomic_in_slot, read, worker};
 use anyhow::{ensure, Context};
@@ -464,15 +465,25 @@ impl Unit<'_> {
             if self.checkpoint.pages[p].readings[r].is_some() {
                 continue;
             }
+            let earlier = self.control_error.take();
             let Some(reading) = self.reading(p, r).await? else {
                 return Ok(false);
             };
             // Without the control there is nothing to compare the others with.
             let ended = match reading.outcome {
                 Outcome::NotRead { reason } if r == 0 => Some(PageState::NotRead { reason }),
-                Outcome::Failed { .. } if r == 0 => Some(PageState::ControlFailed),
+                Outcome::Failed { class, .. } if r == 0 => {
+                    let Some(state) = self.control_failed(p, class).await? else {
+                        return Ok(false);
+                    };
+                    Some(state)
+                }
                 _ => None,
             };
+            // Only a failure of the control itself may be reported as one.
+            if ended != Some(PageState::ControlFailed) {
+                self.control_error = earlier;
+            }
             self.checkpoint.pages[p].readings[r] = Some(reading);
             if let Some(state) = ended {
                 self.end(p, state)?;
@@ -484,6 +495,48 @@ impl Unit<'_> {
         }
         self.end(p, PageState::Read)?;
         Ok(true)
+    }
+
+    /// How a page ends whose control failed: by the scan's fault if nothing can decode it, else by
+    /// the control's. None when the unit must be run again later.
+    async fn control_failed(
+        &self,
+        p: usize,
+        class: FailureClass,
+    ) -> anyhow::Result<Option<PageState>> {
+        // The engine was still at work on the page when it ran out of these.
+        if matches!(class, FailureClass::Timeout | FailureClass::Memory) {
+            return Ok(Some(PageState::ControlFailed));
+        }
+        // A whole page's pixels are needed here, and without them nobody can say whose fault it is.
+        let label = format!("p{p}");
+        match self.bench.memory.gate_page(&label)? {
+            Room::Enough => {}
+            Room::Later => return Ok(None),
+            Room::Short => {
+                let reason = Reason::Memory;
+                return Ok(Some(PageState::NotRead { reason }));
+            }
+        }
+        let decode = async {
+            let page = &self.job.pages[p];
+            let scan = crate::read_range(&self.work.join(SCANS_FILE), page.offset, page.bytes)
+                .context("reading the scan")?;
+            Ok(decode_gray(&scan).err())
+        };
+        let Some(decoded) = self.bench.memory.read(&label, decode).await? else {
+            return Ok(None);
+        };
+        Ok(Some(match decoded {
+            Ok(None) => PageState::ControlFailed,
+            Ok(Some(e)) => PageState::BadScan {
+                detail: one_line(&format!("the scan can't be decoded: {e:#}")),
+            },
+            Err(e) => match computers_fault(&e, &Measured::default()) {
+                Some(reason) => PageState::NotRead { reason },
+                None => return Err(e),
+            },
+        }))
     }
 
     /// What is wrong with the page's scan. A disk that can't be read is an error instead.

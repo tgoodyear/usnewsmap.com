@@ -22,10 +22,16 @@ struct Slot {
     job: Job,
 }
 
-/// As much of a JPEG as the worker looks at, with the page's number after the signature.
+/// A small JPEG that starts with a comment: the page's number.
 fn scan(page: usize) -> Vec<u8> {
-    let page = format!("{page} scan");
-    [b"\xff\xd8\xff", page.as_bytes(), b"\xff\xd9"].concat()
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::GrayImage::from_pixel(8, 8, image::Luma([255]))
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    let comment = format!("{page} scan");
+    let length = (comment.len() as u16 + 2).to_be_bytes();
+    let start = [b"\xff\xd8\xff\xfe", &length[..], comment.as_bytes()].concat();
+    [&start, &jpeg.into_inner()[2..]].concat()
 }
 
 fn reading(name: &str, model: &str, variant: &str) -> JobReading {
@@ -94,7 +100,7 @@ impl Slot {
                  --list-langs) printf 'List of available languages (1):\\neng\\n'; exit ;;\n\
                  esac\n\
                  bin='{bin}'\n\
-                 page=$(head -c 4 \"$1\" | tail -c 1)\n\
+                 page=$(head -c 7 \"$1\" | tail -c 1)\n\
                  echo \"$page $4 $*\" >> \"$bin/log\"\n\
                  [ \"$(wc -l < \"$bin/log\")\" -eq \"$(cat \"$bin/hang\" 2>/dev/null || echo 0)\" ] && exec sleep 60\n\
                  case \"$page $4 $*\" in {arms} esac\n\
@@ -652,6 +658,68 @@ async fn a_scan_that_is_not_the_jobs_is_left_out() {
     std::fs::write(slot.work().join(SCANS_FILE), "").unwrap();
     slot.run().await.unwrap();
     assert_eq!(summary(&slot.result()), ["bad_scan: "; 3]);
+}
+
+/// The marks of a JPEG, with no image between them.
+#[tokio::test]
+async fn a_scan_that_nothing_can_decode_is_not_the_controls_fault() {
+    for does in ["echo 'Error during processing.' >&2; exit 1", "exit 0"] {
+        let mut slot = Slot::wide(&format!("*\" eng \"*) {does} ;;"), 1);
+        slot.send(0, b"\xff\xd8\xff\xd9");
+        slot.run().await.unwrap();
+        let result = slot.result();
+        assert_eq!(summary(&result), ["bad_scan: "]);
+        let PageState::BadScan { detail } = &result.pages[0].state else {
+            panic!("{result:?}");
+        };
+        assert!(
+            detail.starts_with("the scan can't be decoded: "),
+            "{detail}"
+        );
+    }
+}
+
+/// A later page that was cut off, or that has a bad scan, doesn't hide why the control failed.
+#[tokio::test]
+async fn the_units_error_is_the_controls_own_failure() {
+    let mut slot = Slot::new(
+        "\"0 eng \"*) echo broken >&2; exit 3 ;; \
+         \"1 eng \"*) kill -9 $$ ;; \
+         *\" eng \"*) echo undecodable >&2; exit 1 ;;",
+    );
+    slot.send(2, b"\xff\xd8\xff\xd9");
+    // A killed reading defers the unit before it is given up.
+    let error = loop {
+        match slot.run().await {
+            Ok(()) => std::fs::remove_file(slot.work().join(TEMPORARY_EXIT_FILE)).unwrap(),
+            Err(e) => break e,
+        }
+    };
+    let ends: Vec<_> = slot.checkpoint().pages.into_iter().map(|p| p.end).collect();
+    assert_eq!(ends[0], Some(PageState::ControlFailed));
+    let reason = Reason::Killed;
+    assert_eq!(ends[1], Some(PageState::NotRead { reason }));
+    assert!(matches!(ends[2], Some(PageState::BadScan { .. })));
+    let says = format!("{error:#}");
+    assert!(says.contains("broken"), "{says}");
+    let failure = EngineFailure::from_error(&error).unwrap();
+    assert_eq!(failure.exit_status, Some(3));
+}
+
+/// Nobody can say whether the scan or the control was at fault.
+#[tokio::test]
+async fn a_failed_control_without_memory_to_check_its_scan_is_not_read() {
+    let slot =
+        Slot::new("\"1 eng \"*) echo 'MemAvailable:   1000 kB' > \"$bin/meminfo\"; exit 3 ;;");
+    let memory = vm_with(slot.work(), slot.bin.path(), 8000);
+    for _ in 0..2 * MAX_PAGE_WAITS {
+        slot.run_in(memory.clone()).await.unwrap();
+        assert!(!slot.has_result());
+        std::fs::remove_file(slot.work().join(TEMPORARY_EXIT_FILE)).unwrap();
+    }
+    slot.run_in(memory).await.unwrap();
+    assert_eq!(summary(&slot.result()), [ALL_READ, "memory: ", "memory: "]);
+    assert_eq!(slot.log().len(), 5);
 }
 
 /// A decoder pads the rest of a cut-short JPEG, so its readings would look whole.

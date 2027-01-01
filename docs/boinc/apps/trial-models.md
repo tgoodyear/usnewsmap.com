@@ -82,7 +82,7 @@ page ended:
 | ---------------- | ------------------------------------------------------------------------------------ |
 | `read`           | `eng` read it. Each other reading is `ok`, `failed` or `not_read`                    |
 | `control_failed` | `eng` failed on it, so nothing else was read                                         |
-| `bad_scan`       | the scan is not the one the job names, is cut short, or is neither a JP2 nor a JPEG  |
+| `bad_scan`       | the scan is not the one the job names, is cut short, or can't be decoded             |
 | `not_read`       | the budget, the deadline, the output limit, memory, a kill, or three starts ended it |
 
 Only `failed` says something about a model. `not_read` says that the computer had no time or memory
@@ -90,8 +90,10 @@ for it, and the page can be sent again. The unit fails when `eng` failed whereve
 when other pages were not read.
 
 The worker judges a scan as `trial stage` does, so a JPEG without an end-of-image marker at its end
-is a `bad_scan`. It checks for free memory before it loads a scan. When a page runs out of time or
-memory after `eng` has read it, the finished readings are returned and the rest are `not_read`.
+is a `bad_scan`. When `eng` fails on a page, the worker also tries to decode the scan, and a scan
+that can't be decoded is a `bad_scan` too. It checks for free memory before it loads a scan. When a
+page runs out of time or memory after `eng` has read it, the finished readings are returned and the
+rest are `not_read`.
 
 A unit that is stopped goes on with the reading it was at.
 
