@@ -110,7 +110,7 @@
 #                               QWEN_ENGINE_WEIGHTS=sha256:... [QWEN_MAX=20]
 #   BRIDGE_STEP=qwen-models     QWEN_TARGET=native-... stages the target's shared model files,
 #                               checksums them and records the check in the campaign; no database
-#                               or secrets, and no step lock
+#                               or secrets, and no step lock. Ends with 65 when the check fails
 #   BRIDGE_STEP=qwen-submit     [QWEN_MAX=20] [QWEN_TARGET=container]
 #                               [QWEN_MODELS_PRECHECKED=1] (a qwen-models step has just run, so
 #                               model files that have not changed since are not read again;
@@ -740,9 +740,11 @@ case "$step" in
       --max-pages "${QWEN_MAX:-20}" --bundle-size "${QWEN_BUNDLE_SIZE:-16}" ;;
   qwen-models)
     # No database or secrets: writes only files that are published whole under names that carry
-    # their digests, and the campaign's record of the check.
-    exec usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" \
-      --models-only ;;
+    # their digests, and the campaign's record of the check. onprem-step.sh takes status 1 for a
+    # step this script refused, as an older image does, so a check that failed ends with 65.
+    usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" \
+      --models-only || { log "the model check failed with status $?"; exit 65; }
+    exit 0 ;;
   qwen-benchmark-prepare)
     qwen_doc_ids_args
     selection="${QWEN_SELECTION:-transcription-audited-20261015}"

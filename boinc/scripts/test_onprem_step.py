@@ -1583,13 +1583,67 @@ class OnpremStep(unittest.TestCase):
                           ("acquired", "usnm-boinc-step.lock"), ("released", "usnm-boinc-step.lock")])
 
     @unittest.skipUnless(shutil.which("flock"), "native flock is required")
-    def test_a_failed_model_check_leaves_it_to_the_submission(self):
-        # So does a server image from before the step, which refuses its name.
+    def test_an_image_without_the_model_step_leaves_the_check_to_the_submission(self):
+        # bridge-job.sh ends with 1 when it refuses a step's name.
         done, steps = self.run_qwen_submit("--var", "QWEN_TARGET=native-8b", models="exit 1")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("were not checked before the step lock", done.stderr)
+        self.assertIn("cannot check the model files before the step lock", done.stderr)
         self.assertEqual([step for step, _, _ in steps], ["qwen-models", "qwen-submit"])
         self.assertFalse([s for s in steps[1][2] if s.startswith("QWEN_MODELS")], steps)
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_a_failed_model_check_is_not_repeated_under_the_step_lock(self):
+        # 65: a file is wrong or missing. The others: podman, and a container that was killed.
+        for status in (65, 125, 137):
+            with self.subTest(status=status):
+                done, steps = self.run_qwen_submit("--var", "QWEN_TARGET=native-8b", models=f"exit {status}")
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn("the model files were not checked; nothing submitted", done.stderr)
+                self.assertEqual(done.stdout, "")
+                self.assertEqual([step for step, _, _ in steps], ["qwen-models"])
+                self.assertEqual({e["lock"] for e in self.lock_events()}, {"usnm-boinc-models.lock"})
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_a_busy_model_check_refuses_the_submission_without_the_step_lock(self):
+        import fcntl
+
+        run_dir = Path(self.conf.name, "run")
+        run_dir.mkdir()
+        target = ("--var", "QWEN_TARGET=native-xiaomi")
+        with (run_dir / "usnm-boinc-models.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for extra, said in (((), "another bridge step is running"),
+                                (("--lock-wait-secs", "1"), "another bridge step still holds the lock after 1s")):
+                with self.subTest(extra=extra):
+                    done, steps = self.run_qwen_submit(*target, *extra)
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertIn(said, done.stderr)
+                    self.assertIn("nothing submitted", done.stderr)
+                    self.assertEqual((done.stdout, steps), ("", []))
+                    self.assertEqual([(e["phase"], e["lock"]) for e in self.lock_events()],
+                                     [("refused", "usnm-boinc-models.lock")])
+            # It waits for the other check when it is given the time, then goes on as usual.
+            release = threading.Timer(1, fcntl.flock, (lock, fcntl.LOCK_UN))
+            release.start()
+            done, steps = self.run_qwen_submit(*target, "--lock-wait-secs", "20")
+            release.join()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([(step, free) for step, free, _ in steps], [("qwen-models", "free"), ("qwen-submit", "held")])
+        self.assertIn("QWEN_MODELS_PRECHECKED=1", steps[1][2])
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_the_lock_wait_after_the_model_check_ends_with_the_budget(self):
+        bin_dir, waits = Path(self.conf.name, "bin"), Path(self.conf.name, "waits")
+        bin_dir.mkdir()
+        flock = bin_dir / "flock"
+        flock.write_text(f"#!/usr/bin/env bash\necho \"$*\" >> '{waits}'\nexec {shutil.which('flock')} \"$@\"\n")
+        flock.chmod(0o755)
+        done, _ = self.run_qwen_submit("--var", "QWEN_TARGET=native-xiaomi", "--lock-wait-secs", "119",
+                                       models="sleep 2.1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        models, submit = [int(line.split()[1]) for line in waits.read_text().splitlines()]
+        self.assertEqual(models, 119)
+        self.assertLessEqual(submit, 117)
 
     @unittest.skipUnless(shutil.which("flock"), "native flock is required")
     def test_the_model_check_waits_for_no_step_and_uses_up_the_submissions_time(self):

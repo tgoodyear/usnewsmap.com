@@ -84,7 +84,7 @@ Hold times: export is 69 s at the median, collect 75 s (p90 209 s), claim 39 s. 
 
 **`usnm-boinc-stage.lock`** is used by `bridge:quality-stage` only.
 
-**`usnm-boinc-models.lock`** is used by `bridge:qwen-models` only, the check of the shared model files that a native `qwen-submit` runs before it takes the step lock. It keeps two checks from reading the same files at once. Nothing depends on it for safety.
+**`usnm-boinc-models.lock`** is used by `bridge:qwen-models` only, the check of the shared model files that a native `qwen-submit` runs before it takes the step lock. It keeps two checks from reading the same files at once. A submission that cannot get it within its lock wait is refused, as by a busy step lock, and does not check the files under the step lock instead. Nothing depends on it for safety.
 
 ### Locks on the controller host
 

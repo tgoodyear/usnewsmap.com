@@ -271,6 +271,7 @@ class QwenSubmit(unittest.TestCase):
             stub.write_text(f"#!/bin/sh\necho \"$*\"\nexit {status}\n")
             stub.chmod(0o755)
             script = ("set -euo pipefail\n"
+                      'log() { echo "$*" >&2; }\n'
                       'fail() { echo "$*" >&2; exit 64; }\n'
                       'share_readable() { shift; echo "walked $*"; }\n'
                       f"PROJ=/p\nQWEN=/q\ncase {step} in\n" + self.arm(step) + "\nesac\n")
@@ -282,7 +283,14 @@ class QwenSubmit(unittest.TestCase):
     def test_the_model_step_submits_nothing(self):
         self.assertEqual(self.run_step("qwen-models", QWEN_TARGET="native-xiaomi")[:2],
                          (0, ["qwen submit --root /q --project /p --target native-xiaomi --models-only"]))
-        self.assertEqual(self.run_step("qwen-models", status=3)[0], 3)
+
+    def test_a_failed_model_check_is_told_apart_from_a_refused_step(self):
+        # onprem-step.sh takes 1, which fail() ends with, for an image that has no such step.
+        for status in (1, 2, 101):
+            with self.subTest(status=status):
+                code, _, err = self.run_step("qwen-models", status=status)
+                self.assertEqual(code, 65)
+                self.assertIn(f"the model check failed with status {status}", err)
 
     def test_submission_skips_the_model_hashing_only_when_told_they_were_checked(self):
         submit = "qwen submit --root /q --project /p --target native-xiaomi --max-units 250"
