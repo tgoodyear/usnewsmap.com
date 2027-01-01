@@ -1975,8 +1975,42 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 r = self.handoff("retry", **{**base, "RETRY_JOBS": a, **extra})
                 self.assertNotEqual(r.returncode, 0)
                 self.assertFalse(os.path.exists(self.log) and self.calls())
-        r = self.handoff("retry", **{**base, "RETRY_REASON": "slow-class", "RETRY_JOBS": a})
-        self.assertIn("RETRY_JOBS is for RETRY_REASON=exact-identity", r.stderr)
+
+    def test_handoff_slow_class_retry_gives_one_process_the_list(self):
+        # A list for the reasons the database proves: one process, one nonce and the same
+        # deadline and hosts for every job.
+        a, b, nonce = "a" * 64, "b" * 64, "f" * 32
+        self.stub(f'echo "retried {a} {b}"\ncase "$*" in *"{b}"*) echo "1 of 2 refused" >&2; exit 1;; esac')
+        base = {"RETRY_REASON": "slow-class", "RETRY_IMAGE": "sha256:" + "e" * 64,
+                "RETRY_APP_VERSION": "115", "RETRY_REVIEWED": "reviewed", "RETRY_NONCE": nonce,
+                "RETRY_TIMEOUT_SECS": "3600"}
+        r = self.handoff("retry", **base, RETRY_JOBS=a, RETRY_TARGET_HOSTS="1,9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (call,) = self.calls()
+        self.assertTrue(call.startswith("controller-retry "), call)
+        for want in (f"--jobs {a} ", "--reason slow-class", f"--nonce {nonce}", "--timeout-secs 3600",
+                     "--target-host 1 --target-host 9"):
+            self.assertIn(want, call)
+        self.assertNotIn("--job ", call)
+        self.assertNotIn("--dry-run", call)
+        self.assertEqual(r.stdout.splitlines(), [f"retried {a} {b}"])
+        os.remove(self.log)
+        # A refusal the process reports fails the step.
+        r = self.handoff("retry", **base, RETRY_JOBS=f"{a},{b}")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.calls()), 1)
+        # One job alone still goes as --job.
+        os.remove(self.log)
+        self.handoff("retry", **base, RETRY_JOB=a)
+        self.assertIn(f"--job {a} ", self.calls()[0])
+        for extra in ({"RETRY_JOB": a}, {"RETRY_JOBS": "x"}, {"RETRY_JOBS": ",".join([a] * 101)},
+                      {"RETRY_JOBS": ""}, {"RETRY_NONCE": ""}):
+            with self.subTest(extra=extra):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                r = self.handoff("retry", **{**base, "RETRY_JOBS": a, **extra})
+                self.assertNotEqual(r.returncode, 0)
+                self.assertFalse(os.path.exists(self.log) and self.calls())
 
     def test_handoff_deadline_retry_is_a_dry_run_unless_confirmed(self):
         # #1417: an operator retries a dead-lettered job's page with another page deadline.

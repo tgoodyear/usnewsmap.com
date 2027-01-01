@@ -142,6 +142,35 @@ class PartialTest(unittest.TestCase):
         self.assertEqual(command[command.index("--qwen-xiaomi-spool") + 1],
                          str(project / "usnmocr/results/108"))
 
+    def test_a_root_sent_to_the_cpu_class_reads_and_checks_batch_110(self):
+        # Recorded as batch 110 (#1776): its Xiaomi-OCR-0 results are checked and collected there,
+        # its other spool stays batch 8, and batch 108 isn't needed for it.
+        project = self.root / "project"
+        qwen = project / "qwen" / self.campaign
+        (qwen / "units").mkdir(parents=True)
+        (qwen / "submit-batch").write_text("110\n")
+        (project / "usnmocr/results/8").mkdir(parents=True)
+        cpu, gpu = (project / "usnmocr/results" / batch for batch in ("110", "108"))
+        args = types.SimpleNamespace(qwen_campaign=self.campaign, campaign="test", collector="collector")
+        with mock.patch.object(partial.subprocess, "run") as run:
+            with self.assertRaises(FileNotFoundError):
+                partial.completion_inventory(args, project, self.root / "base")
+            run.assert_not_called()
+            cpu.mkdir()
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+            partial.completion_inventory(args, project, self.root / "base")
+            inventory = run.call_args.args[0]
+        scope = partial.scope_command(args, project, self.root / "base", self.root / "scope")
+        for command in (inventory, scope):
+            self.assertEqual(command.count("--qwen-xiaomi-spool"), 1)
+            self.assertEqual(command[command.index("--qwen-xiaomi-spool") + 1], str(cpu))
+            self.assertEqual(command[command.index("--qwen-spool") + 1], str(project / "usnmocr/results/8"))
+        # Any other root keeps batch 108: a full-resolution 8B one, or one without the record.
+        (qwen / "submit-batch").write_text("9\n")
+        self.assertEqual(partial.xiaomi_spool(project, qwen), gpu)
+        (qwen / "submit-batch").unlink()
+        self.assertEqual(partial.xiaomi_spool(project, qwen), gpu)
+
     def test_scoped_collection_rechecks_real_dependencies_and_never_uses_old_snapshot(self):
         root = self.root / "project"
         units = root / "quality/test/units"

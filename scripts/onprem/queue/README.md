@@ -7,8 +7,8 @@ environment file and the batch container's `ocr-sync` settings both carry a
 `postgres://` queue URL (checked 18 December 2026), and the three queues
 exist; the priority and bulk queues held messages and the dead-letter queue
 was empty. The database
-runs in its own container, created by home-infra's
-`scripts/lab/queue-ct.sh`: PostgreSQL 17, pgmq 1.13.0, TLS 1.3, and client
+runs in its own container, created from the private operations
+repository: PostgreSQL 17, pgmq 1.13.0, TLS 1.3, and client
 certificates only.
 
 ## Schema and roles
@@ -44,7 +44,8 @@ its own schema, `usnm_pages`, and is run by hand after `setup.sql`. Run it
 again after an update to add new grants. Nothing takes work from the table, and a restored backup catches up by itself on the next run.
 
 Each role logs in only with a certificate whose CN is the role
-(`queue-ct.sh --issue-client --role <name>`), and none has a password. Tested
+(`<queue script> --issue-client --role <name>`), and none has a password. `<queue script>` is
+the container's script in the private operations repository. Tested
 on 2026-10-22: each role did what its row says and was refused the rest. A
 producer can't read, and the dashboard can't read.
 

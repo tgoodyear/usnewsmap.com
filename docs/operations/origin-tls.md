@@ -59,7 +59,7 @@ fewer than 30 days left, revoking the old token only after saving the replacemen
 It does not grant access to the operator token or other vault secrets.
 
 The two workload secrets live in the dedicated production vault
-`usnmtlskvprodffapzy`, not the home-infrastructure vault. Bootstrap provisions
+`usnmtlskvprodffapzy`, not the operator's own vault. Bootstrap provisions
 this vault with RBAC, purge protection and 90-day soft deletion. GitHub-hosted
 runners have changing egress IPs, so this vault has a public endpoint, no
 trusted-service bypass and secret-level Entra authorization. A tracked,

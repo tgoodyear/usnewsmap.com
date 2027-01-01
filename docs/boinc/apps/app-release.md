@@ -201,7 +201,7 @@ php boinc/scripts/native-qwen-cohort.php --project /project/usnmocr --stop --app
 
 `nvidia_vulkan_8b` can also take general admission, as `amd_vulkan_8b` does: no workunit
 bounds, so any NVIDIA host the class admits takes any Qwen work. It qualified on 17 audited
-units on usnm-rtx-compute (RTX 2060 SUPER, 13 valid and none failed, October 2026). The
+units on a project host (RTX 2060 SUPER, 13 valid and none failed, October 2026). The
 CUDA classes have no such record and stay bounded. Preview, then apply:
 
 ```sh
@@ -650,7 +650,7 @@ The usual signing key is `code_sign_private` in an encrypted dataset on the sign
 whose passphrase only the maintainer holds (`keylocation=prompt`). When the maintainer can't
 unlock it and explicitly authorizes a release anyway, `--signing-key-file FILE` signs with the
 key's backup in the home Key Vault (secret `boinc-code-sign-private`, base64, with a `sha256` tag
-of the decoded key; home-infra's README describes the backup). It replaces `--signing-dataset`
+of the decoded key; the private operations repository describes the backup). It replaces `--signing-dataset`
 and `--signing-key-dir` (giving either with it is refused), and changes nothing else:
 
 - **Where the key may be.** A path under `/dev/shm` or `/run` on the signing host, and there a
@@ -747,7 +747,7 @@ flowchart LR
    an existing database, and never prints a manual bootstrap checklist.
 
    **On-prem server** (`"server": "onprem"` in the settings, `docs/boinc/server/onprem.md`, #961).
-   Give `--onprem-host` (the Proxmox host) and `--onprem-ct` (the BOINC container). Stages 1
+   Give `--onprem-host` (the hypervisor host) and `--onprem-ct` (the BOINC container). Stages 1
    to 3 are the same. Step 4 sends the same build context to the container and builds
    `localhost/usnm-boinc-appver:<tag>` there with podman, `--network=none`, on the
    `SERVER_IMAGE` the server runs (`/etc/usnm-boinc/server.env`), with the same

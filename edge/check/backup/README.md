@@ -1,8 +1,8 @@
 # Nightly backup of check.usnewsmap.com
 
-The answers live only in Cloudflare D1 (`usnm-check`). D1's own point-in-time restore covers recent days. This job keeps a copy of everything off Cloudflare as well, on the storage host.
+The answers live only in Cloudflare D1 (`usnm-check`). D1's own point-in-time restore covers recent days. This job keeps a copy of everything off Cloudflare as well, on the storage host. `<backup-dir>` is the directory in `--out-dir` of `usnm-check-backup.service`.
 
-Each night at 03:30 ET, `backup.sh` saves into `/tank/backups/usnm-check/<date>/`:
+Each night at 03:30 ET, `backup.sh` saves into `<backup-dir>/<date>/`:
 
 | File                     | What it is                                                                                                                                                                           |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -14,7 +14,7 @@ Each night at 03:30 ET, `backup.sh` saves into `/tank/backups/usnm-check/<date>/
 
 ## Install (storage host)
 
-Give the backups their own ZFS dataset, mounted at the backup directory, with 30 daily sanoid snapshots, so a deleted or overwritten night can be recovered from a snapshot. `DATASET` is the dataset name you choose. `BACKUP_DIR` must be the directory the service writes to, `/tank/backups/usnm-check` (`--out-dir` in `usnm-check-backup.service`). To use another directory, change `--out-dir` and the `install -d` line below to match, or the snapshots will cover a dataset that gets no backups:
+Give the backups their own ZFS dataset, mounted at the backup directory, with 30 daily sanoid snapshots, so a deleted or overwritten night can be recovered from a snapshot. `DATASET` is the dataset name you choose. `BACKUP_DIR` must be the directory the service writes to, `<backup-dir>`. To use another directory, change `--out-dir` and the `install -d` line below to match, or the snapshots will cover a dataset that gets no backups:
 
 ```sh
 zfs create -o mountpoint="$BACKUP_DIR" -o compression=lz4 -o atime=off "$DATASET"
@@ -35,7 +35,7 @@ CONF
 Then:
 
 ```sh
-install -d -m 755 /opt/usnm-check-backup /tank/backups/usnm-check
+install -d -m 755 /opt/usnm-check-backup <backup-dir>
 install -m 755 backup.sh /opt/usnm-check-backup/
 install -m 644 usnm-check-backup.service usnm-check-backup.timer /etc/systemd/system/
 install -d -m 700 /etc/usnm-check-backup

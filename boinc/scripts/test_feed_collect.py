@@ -31,7 +31,7 @@ NOW = 1_800_000_000
 def core(tick):
     """A controller tick without its failure reason and signals (#1698), which have their own tests."""
     return {key: value for key, value in tick.items()
-            if key not in (*C.SIGNAL_FIELDS, "reason", "same_error_in_a_row", "failed_last_hour",
+            if key not in (*C.SIGNAL_FIELDS, "dead_letters_last_day", "reason", "same_error_in_a_row", "failed_last_hour",
                           "last_hour_reason", "step", "last_hour_step", "last_ok_at", "skipped_at", "tick_p50_s", "tick_n", "cap_rates", "cap_latest")}
 
 
@@ -1163,6 +1163,25 @@ class SignalTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             C.fresh(document | {"tick": partial}, NOW, "controller")
 
+    def test_dead_letters_are_the_newest_ticks(self):
+        def line(**fields):
+            return self.tick_line("queue-feed-12") | fields
+        for newest, expected in (({"dead_letters_last_day": 7}, 7), ({}, None), ({"dead_letters_last_day": "7"}, None)):
+            tick = self.observe([(NOW - 900, line(dead_letters_last_day=90)), (NOW - 300, line(**newest))])
+            self.assertEqual(tick["dead_letters_last_day"], expected)
+            document = {"schema_version": 1, "source": "controller", "observed_at": NOW, "tick": tick}
+            C.fresh(deepcopy(document), NOW, "controller")
+        older = line()  # of a scheduler that reports neither
+        del older["ownership_conflicts"]
+        tick = self.observe([(NOW - 900, line(dead_letters_last_day=90)), (NOW - 300, older)])
+        self.assertIsNone(tick["dead_letters_last_day"])
+        # A failed tick says nothing of it.
+        failure = {"event": "boinc_batch_failure", "error": "hand-off storage failed"}
+        tick = self.observe([(NOW - 900, line(dead_letters_last_day=90)), (NOW - 300, failure)])
+        self.assertEqual(tick["dead_letters_last_day"], 90)
+        with self.assertRaises(ValueError):
+            C.fresh(document | {"tick": tick | {"dead_letters_last_day": -1}}, NOW, "controller")
+
     def test_the_signal_checks_are_opt_in_in_the_config(self):
         docs = CollectionTests.documents(self)
         config = {"server": "/server", "controller": "/controller"}
@@ -1173,6 +1192,11 @@ class SignalTests(unittest.TestCase):
             for value in ("yes", 1, None):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     C.collect(config | {"controller_signals": value})
+            self.assertIsNone(C.collect(config)["dead_letters_a_day"])
+            self.assertEqual(C.collect(config | {"dead_letters_a_day": 50})["dead_letters_a_day"], 50)
+            for value in (0, True, "50"):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"dead_letters_a_day": value})
 
 
 class MaintenanceTests(unittest.TestCase):

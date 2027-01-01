@@ -2,7 +2,7 @@
 
 The BOINC server, its database and the bridge steps moved from Azure Container Apps to an on-prem
 container host on 21 October 2026 (#942, part of #917), and the hand-off steps followed when the Azure hand-off job was retired on 6 November 2026 (#308). This page covers what runs there and the cutover order.
-The scripts are in `boinc/scripts/onprem/`, and the step runner is `boinc/scripts/onprem-step.sh`.
+The scripts are in `boinc/scripts/onprem/`, and the step runner is `boinc/scripts/onprem-step.sh`. The real host names, container numbers and storage paths behind the placeholders are in the private operations repository.
 
 ## Reviewed resumable release pipeline (#551)
 
@@ -15,7 +15,7 @@ overlap another production step. Code review/CI do not authorize a live restart,
 
 Prerequisites: the existing on-prem MySQL/project setup, configured `server.env` and
 `bridge.env`, server unit, Podman, Python 3 and installed `usnm-boinc-step`; root SSH to
-the Proxmox host/CT; an already unlocked reachable isolated signing host; GitHub workflow
+the host and its CT; an already unlocked reachable isolated signing host; GitHub workflow
 and reviewed-PR permissions; and independent, dedicated existing-client acceptance inputs
 from #548. The pipeline does not install a runtime, initialize/reset a database, unlock a
 key, copy private keys, or change topology. A missing prerequisite fails explicitly.
@@ -338,6 +338,17 @@ The same code runs as `usnm-boinc controller-retry` (named flags: `--job`, `--no
 `--journal-dir`, `--dry-run`, and the store URLs, with `--cosmos` for Cosmos). It prints the
 child's job id.
 
+**A list.** Reading the ledger is nearly all of a retry's time, so several pages that failed the
+same way go in one step: `RETRY_JOBS=<id>[,<id>...]` (`--jobs`, up to 100) in place of `RETRY_JOB`,
+with one nonce, reason, review text, deadline and host list for all of them, and one `wu-terminal`
+step that named all their workunits. Each job is checked and retried on its own, and a refusal stops
+none of the others. The step prints `checked`, `retried` or `refused` with each id (and the child's
+id), then a count line, and fails if any was refused. The proof's age is checked for each job, so if
+the list takes longer than the hour the rest are refused. The list holds the hand-off lock until it
+ends or `--wait-mins` stops it, so give a long list more than the 15 minutes above. After a refusal
+or a stopped step, run `wu-terminal` again under a new nonce and repeat the whole list with the same
+settings: a job already retried returns the child it has, and one that was only reserved is finished.
+
 **The parent's journal** is the live hand-off's `dispatch/jobs/<id>/record.json`, or, with
 `RETRY_JOURNAL_DIR` (`--journal-dir`), an archive or evidence copy: a directory holding
 `jobs/<id>/`, `dispatch/jobs/<id>/`, `<id>/` or `record.json` itself, with the page beside the
@@ -432,8 +443,8 @@ Children already stranded that way are taken out of the live hand-off with
 ([batch-scheduler.md](batch-scheduler.md#a-page-two-plans-claim-1685)), dry run first.
 
 **Reason and deadline.** `RETRY_REASON` is `slow-class` or `segfault-once`. A slow-class retry needs
-`RETRY_TIMEOUT_SECS` (`--timeout-secs`, up to 3600), longer than the parent's, since the same deadline
-runs out again. A segfault-once retry keeps the parent's settings, takes no deadline, and is for a
+`RETRY_TIMEOUT_SECS` (`--timeout-secs`, up to 3600), longer than the parent's (than every parent's,
+for a list), since the same deadline runs out again. A segfault-once retry keeps the parent's settings, takes no deadline, and is for a
 first attempt only. An `exact-identity` retry (#2600) is described below. The child uses the image and app version given (the current released worker's
 digest and its `usnm_ocr` version, as for `usnm-boinc retry`) and goes through normal validation: no
 trust shortcut, and the usual gold, spot-check and import checks apply to its result.
@@ -774,7 +785,7 @@ The values are the job's environment: `az containerapp job show --name usnm-boin
 controller then sends the steps here with `--onprem-handoff claim --onprem-handoff collect`
 ([boinc-batch-scheduler.md](batch-scheduler.md#on-prem-claim-collect-and-export-967)), and
 `export` too with `--onprem-handoff export`: the controller then pushes the scans straight to this host (`--target scans --step receive`, into `/srv/usnm-boinc/project/handoff-scans`), export mounts them read-only, and `submit-remote` takes each page from them, so no scan goes through Azure (#1116). With `USNM_SHARE_SCANS=1` in `bridge.env` it refers to them instead of copying each page into its job folder ([boinc-batch-scheduler.md](batch-scheduler.md#sharing-scans-instead-of-copying-them-2653)). A plan whose config sets `scan_stage` skips the receive step for scans: the controller host copies them into this tree itself, where the tree is also a directory there ([boinc-batch-scheduler.md](batch-scheduler.md#a-local-scan-stage)), and export reads the same names either way. With `scan_in_place` as well, a scan in a directory that this host's `kept-scans` file lists is not copied: export reads the original through a read-only mount ([boinc-batch-scheduler.md](batch-scheduler.md#reading-the-original-scans-in-place-2653)). Receive and that copy both hold a POSIX lock on `.stage-scans.lock` in the tree while they write and prune it.
-`handoff-scans` is a mount of its own dataset on the storage host, exported over NFS (an `mpN` entry for the CT, as for `download/` and `quality/`), not the CT's root disk. The exact dataset and export paths are in the operator runbook. It was on NVMe, because the push writes every scan into it and export reads them back, until 4 December 2026 and has been on the HDD pool since: a staged tree holds about four days of pushes (45 GB on 11 November 2026, 583 GB on 8 December 2026), and the root disk sits on a thin pool that cannot grow. The dataset runs with `sync=disabled` (8 December 2026, maintainer-approved; only this dataset changed). A storage-host crash can lose the last seconds of acknowledged writes, so a scan the push reported as staged may be absent afterwards. Receive writes each file under a temporary name and renames it, and ZFS commits transaction groups in order, so a staged file is whole or absent, never cut short. An export cannot read an absent scan, and its job names the scan; the page waits until that scan is pushed again. Revert on the storage host with `zfs set sync=standard` on the dataset. Every staged scan is a copy of one under `keep/` or `buffer/` of `/tank/ocr/scans`; receive's four-day prune frees only the staged copy. The held `pages` of each OCR bundle is freed by the [hand-off retention step](batch-scheduler.md#hand-off-retention-held-bundle-scans). The receive writes eight files at a time (each file on that mount costs a create, a commit and a rename, and one after another those waits were about 60% of a push; 8 December 2026). A queue-fed export keeps its temporary files (its copies of the listed scans, and each job's page until the job is put back) in a tmpfs sized at twice the listed scans plus 2 GiB, when that is no more than `USNM_BOINC_EXPORT_TMPFS_MAX_MB` (16384 by default; 0 turns it off) and no more than half the memory the host reports as available (`MemAvailable`) when the step starts; a larger export, a line export, and an export on a host whose available memory cannot be read use the container's disk. The tmpfs is the host's memory, charged as the job fills it: a 500-page step peaked at 5.2 GiB (8 December 2026). Exports of two plans can run at once, each under its own plan lock, and a receive holds up to sixteen scans in memory besides, which is why one export takes no more than half of what is available. Lower `USNM_BOINC_EXPORT_TMPFS_MAX_MB` on a host with less memory to spare.
+`handoff-scans` is a mount of its own dataset on the storage host, exported over NFS (an `mpN` entry for the CT, as for `download/` and `quality/`), not the CT's root disk. A staged tree holds about four days of pushes (45 GB on 11 November 2026, 583 GB on 8 December 2026), more than the root disk can hold. The dataset runs with `sync=disabled` (8 December 2026, maintainer-approved; only this dataset changed). A storage-host crash can lose the last seconds of acknowledged writes, so a scan the push reported as staged may be absent afterwards. Receive writes each file under a temporary name and renames it, and ZFS commits transaction groups in order, so a staged file is whole or absent, never cut short. An export cannot read an absent scan, and its job names the scan; the page waits until that scan is pushed again. Revert on the storage host with `zfs set sync=standard` on the dataset. Every staged scan is a copy of one under `keep/` or `buffer/` of the scan store; receive's four-day prune frees only the staged copy. The held `pages` of each OCR bundle is freed by the [hand-off retention step](batch-scheduler.md#hand-off-retention-held-bundle-scans). The receive writes eight files at a time (each file on that mount costs a create, a commit and a rename, and one after another those waits were about 60% of a push; 8 December 2026). A queue-fed export keeps its temporary files (its copies of the listed scans, and each job's page until the job is put back) in a tmpfs sized at twice the listed scans plus 2 GiB, when that is no more than `USNM_BOINC_EXPORT_TMPFS_MAX_MB` (16384 by default; 0 turns it off) and no more than half the memory the host reports as available (`MemAvailable`) when the step starts; a larger export, a line export, and an export on a host whose available memory cannot be read use the container's disk. The tmpfs is the host's memory, charged as the job fills it: a 500-page step peaked at 5.2 GiB (8 December 2026). Exports of two plans can run at once, each under its own plan lock, and a receive holds up to sixteen scans in memory besides, which is why one export takes no more than half of what is available. Lower `USNM_BOINC_EXPORT_TMPFS_MAX_MB` on a host with less memory to spare.
 `texts-export` runs on the host with the local copy of curated (`boinc/scripts/texts-export-onprem.sh`, [boinc-quality.md](../apps/quality.md)).
 
 The hand-off steps take `/run/usnm-boinc-handoff.lock`, not the step lock: they touch only Azure
@@ -919,7 +930,7 @@ Work that ran as Azure jobs, and where it runs now:
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Bridge steps (the controller's submit, spool-out, inventory) | `usnm-boinc-step`                                                                                                                                                                                                    |
 | Gold bundle                                                  | `usnm-boinc-step --env prod --step gold-bundle --var GOLD_CAMPAIGN=<campaign> --wait-mins 360`, run as root on the host                                                                                              |
-| App version publish                                          | `boinc/scripts/boinc-app-release.sh --onprem-host <Proxmox host> --onprem-ct <id>`: builds the `appver` image in the container and runs `usnm-boinc-step --target publish` (#961)                                    |
+| App version publish                                          | `boinc/scripts/boinc-app-release.sh --onprem-host <onprem-host> --onprem-ct <id>`: builds the `appver` image in the container and runs `usnm-boinc-step --target publish` (#961)                                     |
 | Quality wave                                                 | the on-prem feeder in the batch container (#962, [boinc-quality.md](../apps/quality.md#on-prem-feeder-v1-wave10-on)): staged inputs reach the server through `usnm-boinc-step`; the server reads no scan data itself |
 
 ## Cloudflare
@@ -930,8 +941,8 @@ Work that ran as Azure jobs, and where it runs now:
 
 **Status: the network-wide records were rolled back on 30 October 2026, and [project-run clients](#project-run-clients) now use a hosts entry instead.** Everything else on the LAN goes through Cloudflare. Firefox failed with `SSL_ERROR_INTERNAL_ERROR_ALERT`, because the gateway still forwarded the public HTTPS record advertising Cloudflare's Encrypted Client Hello, and Caddy here can't answer its outer name, `cloudflare-ech.com`. Both local records were removed. Caddy, the certificate, its timer and the guard remain. Don't restore the records until browsers are handled and tested as well as BOINC clients. The rest of this section, up to the 30 October live acceptance, describes that setup as designed.
 
-Home hosts don't go out to Cloudflare and back in through the tunnel. The UniFi gateway's local
-DNS answers `boinc.usnewsmap.com` with the BOINC server container's LAN IPv4 and IPv6 addresses. Its IPv4 address has a DHCP reservation. The address isn't written here. Anywhere else, the name is still Cloudflare's.
+Home hosts don't go out to Cloudflare and back in through the tunnel. The gateway's local
+DNS answers `boinc.usnewsmap.com` with the BOINC server container's LAN IPv4 and IPv6 addresses. The addresses aren't written here. Anywhere else, the name is still Cloudflare's.
 Clients keep the master URL, scheduler, download and upload URLs, and normal certificate
 checks. The controller's `--server-status-url` is unchanged.
 
@@ -950,8 +961,8 @@ from `--vault` and which must match the repository variable of the same name
 ```sh
 python3 scripts/azure/origin_tls_bootstrap.py --boinc-lan   # operator, once: the secrets and grants
 gh workflow run origin-tls.yml -f validate-dns=true         # then check the run
-tar -C boinc/scripts/onprem/lan-tls -cf - . | ssh root@<Proxmox host> 'cat > /root/lan-tls.tar'
-ssh root@<Proxmox host> 'pct push <onprem-ct> /root/lan-tls.tar /root/lan-tls.tar && pct exec <onprem-ct> -- sh -c "mkdir -p /root/lan-tls && tar -C /root/lan-tls -xf /root/lan-tls.tar && /root/lan-tls/lan-tls-setup.sh --vault <TLS vault name>"'
+tar -C boinc/scripts/onprem/lan-tls -cf - . | ssh root@<onprem-host> 'cat > /root/lan-tls.tar'
+ssh root@<onprem-host> 'pct push <onprem-ct> /root/lan-tls.tar /root/lan-tls.tar && pct exec <onprem-ct> -- sh -c "mkdir -p /root/lan-tls && tar -C /root/lan-tls -xf /root/lan-tls.tar && /root/lan-tls/lan-tls-setup.sh --vault <TLS vault name>"'
 ```
 
 Then add the gateway's local A and AAAA records (using the BOINC server container's current LAN addresses).
@@ -995,7 +1006,7 @@ curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://boinc.usn
 ```
 
 Append in place, keeping the file's inode, because a client in its own mount namespace may hold
-the same file. Keep the entry outside the `# --- BEGIN PVE ---` block. Proxmox rewrites only that block,
+the same file. Keep the entry outside the `# --- BEGIN PVE ---` block. The hypervisor rewrites only that block,
 so the entry survives a restart. Check the result in `/var/log/caddy/boinc-lan.log`, where
 the client's LAN address appears, and in the validator log.
 

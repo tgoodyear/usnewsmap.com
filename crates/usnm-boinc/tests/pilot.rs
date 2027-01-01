@@ -6619,41 +6619,34 @@ mod queue_feed {
     #[tokio::test]
     async fn a_queue_fed_page_reserved_as_a_re_read_is_marked_from_its_reservation() {
         // #2122: a claim's ledger row says the page is a re-read; the export marks it from the
-        // row, and refuses it without --column-cut or without its list.
+        // row, and passes it over without --column-cut or without its list.
         let list = "d".repeat(64);
         let mut f = fed_marked(true, Some(list.clone())).await;
         let claims = f.fx.tmp.path().join("claims");
         pull(&f, &claims, Duration::from_secs(3600)).await;
         publish_claim(&f, &claims).await;
         f.fx.options.claims = Some(claims);
-        let e = try_export(&f).await.unwrap_err();
-        assert!(
-            e.to_string().contains("reserved as a column-cut re-read"),
-            "{e}"
-        );
-        // The refusal comes before the first write: no job directory is left without its record.
+        assert!(try_export(&f).await.unwrap().is_empty());
+        // It is passed over before the first write: no job directory is left without its record.
         assert_eq!(job_dirs(&f.fx.options.root), 0);
         f.fx.options.column_cut = true;
         // No re-read list at all: the plan has none, so the reservation is not its to read.
-        let e = try_export(&f).await.unwrap_err();
-        assert!(e.to_string().contains("has no re-read list"), "{e}");
+        assert!(try_export(&f).await.unwrap().is_empty());
         assert_eq!(job_dirs(&f.fx.options.root), 0);
-        // Another list with none of the group's pages on it (an empty file): still refused.
+        // Another list with none of the group's pages on it (an empty file).
         let empty = f.fx.tmp.path().join("empty.txt");
         std::fs::write(&empty, "").unwrap();
         f.fx.options.reread_pages = Some((empty, "e".repeat(64)));
-        let e = try_export(&f).await.unwrap_err();
-        assert!(e.to_string().contains("re-read list"), "{e}");
+        assert!(try_export(&f).await.unwrap().is_empty());
         assert_eq!(job_dirs(&f.fx.options.root), 0);
         // With --reread-pages the reservation must match the export's list: another list's
-        // sha256 is refused, again before any write.
+        // sha256 is not this plan's to read, again before any write.
         let other = f.fx.tmp.path().join("other.txt");
         std::fs::write(&other, format!("{}\n", f.message.page)).unwrap();
         let other_sha = usnm_ocr_contract::boinc::sha256(&std::fs::read(&other).unwrap());
         assert_ne!(other_sha, list);
         f.fx.options.reread_pages = Some((other, other_sha));
-        let e = try_export(&f).await.unwrap_err();
-        assert!(e.to_string().contains("re-read list"), "{e}");
+        assert!(try_export(&f).await.unwrap().is_empty());
         assert_eq!(job_dirs(&f.fx.options.root), 0);
         // Its own list (the export takes the sha256 as given; the scheduler checks the file).
         let own = f.fx.tmp.path().join("own.txt");
@@ -6678,10 +6671,10 @@ mod queue_feed {
     }
 
     #[tokio::test]
-    async fn a_listed_page_whose_reservation_is_unmarked_is_refused() {
+    async fn a_listed_page_whose_reservation_is_unmarked_is_passed_over() {
         // #2122: the export's list names the page, but its reservation was queued without
         // --column-cut-reread. Exporting it marked would not match the ledger, and unmarked
-        // it would lose the re-read's priority: it is refused before any write.
+        // it would lose the re-read's priority: it is passed over before any write.
         let mut f = fed_marked(true, None).await;
         let claims = f.fx.tmp.path().join("claims");
         pull(&f, &claims, Duration::from_secs(3600)).await;
@@ -6692,9 +6685,55 @@ mod queue_feed {
         std::fs::write(&list, format!("{}\n", f.message.page)).unwrap();
         let sha = usnm_ocr_contract::boinc::sha256(&std::fs::read(&list).unwrap());
         f.fx.options.reread_pages = Some((list, sha));
-        let e = try_export(&f).await.unwrap_err();
-        assert!(e.to_string().contains("re-read list"), "{e}");
+        assert!(try_export(&f).await.unwrap().is_empty());
         assert_eq!(job_dirs(&f.fx.options.root), 0);
+    }
+
+    #[tokio::test]
+    async fn a_re_read_that_is_not_the_plans_goes_back_and_the_others_are_exported() {
+        // #1698: a plan without the cut claimed a page reserved as a column-cut re-read, beside
+        // a page of its own. The one it may not read fails no other page's export.
+        let list = "d".repeat(64);
+        let mut f = fed_marked(true, Some(list)).await;
+        // The second page's reservation is a plain one.
+        f.queued.column_cut_reread = None;
+        let other = second_batch_page(&f).await;
+        let claims = f.fx.tmp.path().join("claims");
+        let report = pull(&f, &claims, Duration::from_secs(3600)).await;
+        assert_eq!(report.claims.len(), 2);
+        publish_claim(&f, &claims).await;
+        let batches = f.fx.tmp.path().join("page-batches.txt");
+        std::fs::write(&batches, format!("{PAGE} test_pilot\n{other} test_other\n")).unwrap();
+        std::fs::write(&f.fx.options.pages, format!("{PAGE}\n{other}\n")).unwrap();
+        f.fx.options.claims = Some(claims);
+        f.fx.options.page_batches = Some(batches);
+        f.fx.options.batch = String::new();
+        let ids = try_export(&f).await.unwrap();
+        assert_eq!(ids.len(), 1);
+        let record = usnm_boinc::load(&f.fx.options.root, &ids[0]).unwrap();
+        assert_eq!(record.job.message.page, other);
+        assert_eq!(record.stage, Stage::Reserved);
+        assert_eq!(record.reread, None);
+        assert_eq!(job_dirs(&f.fx.options.root), 1);
+        // A replay names the same job.
+        assert_eq!(try_export(&f).await.unwrap(), ids);
+        // The claim of the page without a job is released: its message is back for a plan that
+        // may read it, with the reservation as it was.
+        let q = f.fx.stores.queue.as_ref();
+        assert_eq!(
+            claim::release(f.handoff.as_ref(), q, DOC, None)
+                .await
+                .unwrap(),
+            claim::Released::Released
+        );
+        let again = pull(
+            &f,
+            &f.fx.tmp.path().join("claims2"),
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert_eq!(again.claims.len(), 1);
+        assert_eq!(again.claims[0].text, f.message.encode());
     }
 
     #[tokio::test]

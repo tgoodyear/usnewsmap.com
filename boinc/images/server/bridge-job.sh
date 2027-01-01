@@ -122,7 +122,13 @@
 #   BRIDGE_STEP=qwen-stage      QUALITY_CAMPAIGN=<quality campaign>
 #                               QWEN_ENGINE_IMAGE=sha256:... QWEN_ENGINE_LLAMA=sha256:...
 #                               QWEN_ENGINE_WEIGHTS=sha256:... [QWEN_MAX=20]
-#   BRIDGE_STEP=qwen-submit     [QWEN_MAX=20]
+#   BRIDGE_STEP=qwen-models     QWEN_TARGET=native-... stages the target's shared model files,
+#                               checksums them and records the check in the campaign; no database
+#                               or secrets, and no step lock. Ends with 65 when the check fails
+#   BRIDGE_STEP=qwen-submit     [QWEN_MAX=20] [QWEN_TARGET=container]
+#                               [QWEN_MODELS_PRECHECKED=1] (a qwen-models step has just run, so
+#                               model files that have not changed since are not read again;
+#                               onprem-step.sh runs that step before it takes the step lock)
 #   BRIDGE_STEP=qwen-summary    writes <campaign>/summary.md from <project>/qwen
 #   BRIDGE_STEP=qwen-benchmark-stage QWEN_CROPS=<campaign>/test/crops.jsonl
 #                               QWEN_ENGINE=<campaign>/engine.json [QWEN_MAX=20]
@@ -753,6 +759,18 @@ case "$step" in
       --engine-llama "${QWEN_ENGINE_LLAMA:?set QWEN_ENGINE_LLAMA}" \
       --engine-weights "${QWEN_ENGINE_WEIGHTS:?set QWEN_ENGINE_WEIGHTS}" \
       --max-pages "${QWEN_MAX:-20}" --bundle-size "${QWEN_BUNDLE_SIZE:-16}" ;;
+  qwen-models)
+    # No database or secrets: writes only files that are published whole under names that carry
+    # their digests, and the campaign's record of the check. onprem-step.sh takes status 1 for a
+    # step this script refused, as an older image does, so a check that failed ends with 65.
+    # dir_hier_path reads config.xml, which a fresh container lacks: as for gold-mirror-loc, one
+    # with the hierarchy settings alone.
+    python3 "$TEMPLATES/gold-mirror-config.py" --project "$PROJ" \
+      --config "$SECRETS/config.xml" --template "$TEMPLATES/config.xml.template" ||
+      { log "the model check could not set up config.xml"; exit 65; }
+    usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" \
+      --models-only || { log "the model check failed with status $?"; exit 65; }
+    exit 0 ;;
   qwen-benchmark-prepare)
     qwen_doc_ids_args
     selection="${QWEN_SELECTION:-transcription-audited-20261015}"
@@ -1289,10 +1307,20 @@ case "$step" in
     rm -f "$stamp" "$PROJ/html/cache/f2/server_status.php_job_status" 2>/dev/null || true
     exit "$rc" ;;
   qwen-submit)
+    models_args=()
+    case "${QWEN_MODELS_PRECHECKED:-0}" in
+      0) ;;
+      1) models_args=(--models-prechecked) ;;
+      *) fail "QWEN_MODELS_PRECHECKED must be 0 or 1" ;;
+    esac
     stamp="$(mktemp)"
     rc=0
-    usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" --max-units "${QWEN_MAX:-20}" || rc=$?
-    share_readable "$stamp" "$PROJ/download" "$PROJ/templates"
+    usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" \
+      --max-units "${QWEN_MAX:-20}" ${models_args[@]+"${models_args[@]}"} || rc=$?
+    # Not the download tree: a unit's files, the models and new directories there are readable by
+    # everybody before their names are visible, as for submit below. Walking it held the step
+    # lock for longer the more was queued.
+    share_readable "$stamp" "$PROJ/templates"
     rm -f "$stamp" "$PROJ/html/cache/f2/server_status.php_job_status" 2>/dev/null || true
     exit "$rc" ;;
   gold-collect)
@@ -1483,5 +1511,5 @@ case "$step" in
   reconcile)
     case "${BRIDGE_FOUND:-}" in present|absent) ;; *) fail "BRIDGE_FOUND must be present or absent" ;; esac
     exec usnm-boinc reconcile --root "$HANDOFF_DIR" --job "$JOB_ID" --found "$BRIDGE_FOUND" ;;
-  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, trial-submit, trial-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate or recall" ;;
+  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, trial-submit, trial-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-models, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, container-spot, gate or recall" ;;
 esac

@@ -52,7 +52,7 @@ Three things follow:
 
 **`usnm-boinc-step.lock`**, always exclusive. It is taken by:
 
-- `onprem-step.sh` for every `bridge:*` step except `quality-stage`, `spool-out` and `batch-inventory`. That covers `submit-remote`, `gold-onboard`, `gold-promote`, `native-spot`, `container-spot` and `register-apps`.
+- `onprem-step.sh` for every `bridge:*` step except `quality-stage`, `qwen-models`, `spool-out` and `batch-inventory`. That covers `submit-remote`, `gold-onboard`, `gold-promote`, `native-spot`, `container-spot` and `register-apps`.
 - The quality feed: `quality-ship.sh`, `qwen_shipment.py`, `qwen_feed.py`, `quality_results*.py` and `qe_loc_server.sh`.
 - `usnm-qwen-cohort-auto.service`, `onprem_artifacts.py` and `onprem_acceptance.py`.
 - The archive bridge (`archive_history.py bridge`).
@@ -83,6 +83,8 @@ Hold times: Qwen ships and quality collects hold it for 5–17 minutes (from the
 Hold times: export is 69 s at the median, collect 75 s (p90 209 s), claim 39 s. These are shared holds, so the plans' hand-off steps already overlap one another.
 
 **`usnm-boinc-stage.lock`** is used by `bridge:quality-stage` only.
+
+**`usnm-boinc-models.lock`** is used by `bridge:qwen-models` only, the check of the shared model files that a native `qwen-submit` runs before it takes the step lock. It keeps two checks from reading the same files at once. A submission that cannot get it within its lock wait is refused, as by a busy step lock, and does not check the files under the step lock instead. Nothing depends on it for safety. `qwen submit --models-only` itself also waits for `.qwen-models.lock` in the BOINC project, because the quality feed's `qwen_submit.py --phase prepare` runs it directly, without `onprem-step.sh`.
 
 ### Locks on the controller host
 
@@ -255,13 +257,13 @@ These are estimates. Stage 1 measures them before anything else changes.
 
 The limits that remain:
 
-| Bottleneck                                  | Evidence on 29 Nov                                                                                                                          | What it means                                                                                                                                                                                                         |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| BOINC host I/O over NFS to the storage host | Load average 45 on 12 cores, mostly processes in D state. I/O pressure "full" averaged 1.9 % over 60 s. CPU pressure was low (3–4 % "some") | Collect and export copy scans and results, so concurrency mostly adds NFS traffic. Watch I/O pressure at each stage                                                                                                   |
-| MySQL on the BOINC host                     | `mysqld` at 75 % of one core during ticks                                                                                                   | The `mysql-writers` semaphore caps `create_work` concurrency. Raise it only while lock waits stay low                                                                                                                 |
-| BOINC host CPU                              | 12 cores, low CPU pressure                                                                                                                  | Not the bound today                                                                                                                                                                                                   |
-| Journal cap                                 | 10,000. Main had 3,000–8,000 journals during the day                                                                                        | **At 4,500 pages an hour the archive must move 4,500 journals an hour.** At its 29 Nov pace of 900–1,300 an hour, the cap fills in about 2–3 hours. The archive rewrite (section 4) must land before throughput rises |
-| Archive dispatch pause                      | About 0.3 s a page                                                                                                                          | 4,500 pages an hour costs about 22 minutes of pause an hour, spread across plans. One plan alone stays near its serial ceiling                                                                                        |
+| Bottleneck                                  | Evidence on 29 Nov                                                                                                                                     | What it means                                                                                                                                                                                                         |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| BOINC host I/O over NFS to the storage host | Load average well above the core count, mostly processes in D state. I/O pressure "full" averaged 1.9 % over 60 s. CPU pressure was low (3–4 % "some") | Collect and export copy scans and results, so concurrency mostly adds NFS traffic. Watch I/O pressure at each stage                                                                                                   |
+| MySQL on the BOINC host                     | `mysqld` at 75 % of one core during ticks                                                                                                              | The `mysql-writers` semaphore caps `create_work` concurrency. Raise it only while lock waits stay low                                                                                                                 |
+| BOINC host CPU                              | Low CPU pressure                                                                                                                                       | Not the bound today                                                                                                                                                                                                   |
+| Journal cap                                 | 10,000. Main had 3,000–8,000 journals during the day                                                                                                   | **At 4,500 pages an hour the archive must move 4,500 journals an hour.** At its 29 Nov pace of 900–1,300 an hour, the cap fills in about 2–3 hours. The archive rewrite (section 4) must land before throughput rises |
+| Archive dispatch pause                      | About 0.3 s a page                                                                                                                                     | 4,500 pages an hour costs about 22 minutes of pause an hour, spread across plans. One plan alone stays near its serial ceiling                                                                                        |
 
 ## 6. Staged rollout
 
