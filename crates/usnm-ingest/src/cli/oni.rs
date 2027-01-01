@@ -20,7 +20,9 @@ use crate::Cli;
 /// and a source-specific catalog, not into a duplicate copy in the raw store.
 /// Writes the batches' list for `enqueue --list`; with USNM_RAW_URL at the
 /// same store, `curate` reads the archives from there. Batches LoC lists (any
-/// version) are left out, and so are issues from --issued-before on. A batch
+/// version) are left out, and so are issues from --issued-before on. Name all
+/// versions of a batch in one run: an older one with pages no newer one has is
+/// then listed as a batch of its own, so that `enqueue` keeps both. A batch
 /// with a file that fails its own bag's MD5 is logged as an error and left out,
 /// and the rest go on. Any other failure stops the run; running it again
 /// resumes, and a batch fetched before is only listed.
@@ -116,6 +118,7 @@ pub(crate) async fn oni_fetch_command(
             ),
         }
     }
+    oni::keep_older_versions(store.as_ref(), &mut list).await?;
     std::fs::write(&args.list_out, serde_json::to_vec_pretty(&list)?)
         .with_context(|| args.list_out.display().to_string())?;
     if !bad.is_empty() {
