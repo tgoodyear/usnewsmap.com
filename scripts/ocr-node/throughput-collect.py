@@ -98,7 +98,8 @@ SHIP_LINE = re.compile(r"quality-ship: (c[0-9]{5}): (.*)")
 ENV_LINE = re.compile(r"([A-Z_]+)=([0-9]+)")
 # Aggregates only. The session is read-only, each statement is cut off after 20 seconds, and
 # the row limit holds even if the grouping were wrong. Scans ind_res_st, some 30,000 rows while
-# db_purge keeps 30 days.
+# db_purge keeps 30 days. Batch 7301 holds the trials of new Tesseract models
+# (docs/boinc/apps/trial-models.md): they run in usnm_ocr and aren't production's work.
 PHP = r"""
 require_once 'boinc_db.inc';
 $db = BoincDb::get(true);
@@ -118,12 +119,14 @@ $ids = implode(',', array_keys($apps));
 $results = $read("SELECT /*+ MAX_EXECUTION_TIME(20000) */ appid, FLOOR(received_time/3600)*3600,
     outcome = 1, validate_state, COUNT(*), SUM(name LIKE 'usnm\\_ocrb\\_%')
   FROM result WHERE server_state = 5 AND received_time >= $from AND appid IN ($ids)
+    AND batch <> 7301
   GROUP BY 1, 2, 3, 4 LIMIT 20000");
 $units = $read("SELECT /*+ MAX_EXECUTION_TIME(20000) */ c.appid, FLOOR(c.received_time/3600)*3600,
     COUNT(DISTINCT c.id), ROUND(SUM(r.elapsed_time))
   FROM result c JOIN workunit w ON w.id = c.workunitid AND w.canonical_resultid = c.id
   JOIN result r ON r.workunitid = c.workunitid AND r.received_time > 0
   WHERE c.server_state = 5 AND c.received_time >= $from AND c.appid IN ($ids)
+    AND c.batch <> 7301
   GROUP BY 1, 2 LIMIT 20000");
 echo json_encode(['apps' => $apps, 'results' => $results, 'units' => $units]);
 """

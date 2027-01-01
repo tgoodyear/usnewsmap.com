@@ -18,7 +18,10 @@
 //! A job names its build by `engine.image`, and host trust is keyed to that digest, so this
 //! worker refuses any job that doesn't name exactly this build. Here the digest is the sha256
 //! of the build manifest, which lists every file of the build.
-use crate::{gold, worker::CPU_DEADLINE_ENV};
+use crate::{
+    gold,
+    worker::{CONFIGS, CPU_DEADLINE_ENV},
+};
 use anyhow::{bail, ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -98,16 +101,6 @@ const MAX_ENGINE_FAILURE: u64 = 8 << 10;
 pub(crate) const REAL_TESSERACT_ENV: &str = "USNM_TESSERACT_REAL";
 #[cfg(unix)]
 const PARENT_ENV: &str = "USNM_TASK_PID";
-/// These two carry the output configs the engine image copies from Debian's package.
-const CONFIGS: [(&str, &str); 2] = [
-    ("alto", "tessedit_create_alto 1\n"),
-    (
-        "txt",
-        "# This config file should be used with other config files which create renderers.\n\
-         # usage example: tesseract eurotext.tif eurotext txt hocr pdf\n\
-         tessedit_create_txt 1\n",
-    ),
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -287,6 +280,7 @@ fn read_unit(work: &Path) -> anyhow::Result<Unit> {
         crate::quality::JOB_FILE,
         crate::qwen::JOB_FILE,
         crate::ndlocr::JOB_FILE,
+        crate::trial::JOB_FILE,
     ] {
         ensure!(
             !work.join(other).exists(),

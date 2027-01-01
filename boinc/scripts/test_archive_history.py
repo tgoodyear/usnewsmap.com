@@ -4801,8 +4801,11 @@ class LockWaitTests(unittest.TestCase):
                         time.sleep(0.01)
                     time.sleep(0.05)
 
-        def let_go():  # once both steps and the bridge step are queued behind the first holder
-            until = time.monotonic() + 4
+        def let_go():
+            # Once both steps and the bridge step are queued behind the first holder. The bridge step
+            # queues from a process of its own, which a busy machine can take seconds to start, so
+            # this limit only ends a wait that would never succeed.
+            until = time.monotonic() + 60
             while time.monotonic() < until and self.lock_waiters(self.locks[0]) < 3:
                 time.sleep(0.01)
             queued.append(self.lock_waiters(self.locks[0]))
@@ -4819,7 +4822,7 @@ class LockWaitTests(unittest.TestCase):
                 time.sleep(0.01)
             threads.append(threading.Thread(target=let_go))
             threads[-1].start()
-            with archive.flocked([self.locks[0], lock], wait_secs=10, gated=True):
+            with archive.flocked([self.locks[0], lock], wait_secs=120, gated=True):
                 for path in (self.locks[0], lock):
                     with open(path, "a") as other, self.assertRaises(BlockingIOError):
                         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)

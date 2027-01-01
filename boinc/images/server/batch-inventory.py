@@ -16,6 +16,11 @@ from pathlib import Path
 
 ID = re.compile(r"[0-9a-f]{64}")
 STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "failed"}
+# The batch of every trial reading (docs/boinc/apps/trial-models.md), and of nothing else. Trials run
+# in the app usnm_ocr but aren't production's, so the inventory counts none of their workunits and
+# never opens results/7301: not in an app's share, nor as units assigned to a host with no result.
+# `usnm_ocr_contract::trial::BATCH` is the same number.
+TRIAL_BATCH = 7301
 # Dispatch journals (one a page) and pending single-page or bundle workunits the inventory reads.
 # USNM_MAX_JOURNALS in bridge.env overrides it, within 1..MAX_JOURNALS_CEILING; the controller's
 # --max-journals should match.
@@ -91,7 +96,8 @@ def max_spool_entries(environ=None):
 
 # Unassimilated workunits are counted once, per app, so the total and each app's share are one
 # read: a submission between two counts can't make other apps' work look larger than all of it
-# (#1474). Workunits of no known app have an empty name and count only in the total.
+# (#1474). Workunits of no known app have an empty name and count only in the total. Trials count
+# in neither.
 # Each active host's CPU count (`p_ncpus`, as its client last reported it) follows the count, so
 # a native OCR plan can give a host one unit per CPU (#1780).
 QUERY = """
@@ -107,7 +113,7 @@ SELECT 'version', platform.name, app_version.plan_class, app_version.version_num
  ORDER BY platform.name, app_version.plan_class, app_version.version_num
  LIMIT {version_limit};
 SELECT 'app', COALESCE(app.name, ''), COUNT(*) FROM workunit LEFT JOIN app ON app.id = workunit.appid
- WHERE workunit.assimilate_state != 2
+ WHERE workunit.assimilate_state != 2 AND workunit.batch != {trial_batch}
  GROUP BY app.name
  ORDER BY app.name;
 SELECT 'native', assignment.target_id, workunit.name FROM workunit
@@ -134,11 +140,13 @@ SELECT name, assimilate_state FROM workunit
 # result at all after their deadline, creation plus delay_bound, by app (#1944). The transitioner
 # never replaces such a unit, so each stays open until `native-stranded.py` (native OCR) or
 # `targeted-stranded.py` (every other app) settles it. It runs after QUERY, in the same read.
-STALE_ASSIGNED_QUERY = """SELECT 'stale', COALESCE(app.name, ''), COUNT(DISTINCT workunit.id) FROM assignment
+# Trials aren't in it; that tool's preview lists theirs.
+STALE_ASSIGNED_QUERY = f"""SELECT 'stale', COALESCE(app.name, ''), COUNT(DISTINCT workunit.id) FROM assignment
  JOIN workunit ON workunit.id = assignment.workunitid
  LEFT JOIN app ON app.id = workunit.appid
  WHERE assignment.target_type = 1 AND workunit.transitioner_flags = 2 AND workunit.error_mask = 0
  AND workunit.canonical_resultid = 0 AND workunit.create_time + workunit.delay_bound < UNIX_TIMESTAMP()
+ AND workunit.batch != {TRIAL_BATCH}
  AND NOT EXISTS (SELECT 1 FROM result WHERE result.workunitid = workunit.id)
  GROUP BY app.name
  ORDER BY app.name"""
@@ -164,7 +172,8 @@ def split_stale(output):
 def query(limit=DEFAULT_MAX_EXISTING_WORKUNITS):
     """QUERY reading one existing workunit past `limit`, so an oversized inventory is seen."""
     return (QUERY.replace("{limit}", str(limit + 1)).replace("{version_limit}", str(MAX_VERSIONS + 1))
-            .replace("{host_limit}", str(MAX_HOSTS + 1)).replace("{native_limit}", str(MAX_NATIVE_UNITS + 1)))
+            .replace("{host_limit}", str(MAX_HOSTS + 1)).replace("{native_limit}", str(MAX_NATIVE_UNITS + 1))
+            .replace("{trial_batch}", str(TRIAL_BATCH)))
 
 
 # Active hosts whose CPU count is reported, read one past so an oversized list is seen.
@@ -299,8 +308,8 @@ MAX_APPS = 100
 def spool_candidates(results, jobs, bundles=(), limit=None):
     """The regular files under `results` named as a known job's assimilator output, with their
     name match. It lists the names in `results` and in its batch directories (the assimilator
-    writes one directory per BOINC batch, results/<batch>/), and looks at a file only when its
-    name is an output of a journalled job or bundle. Other apps' results (usnm_quality's, mostly)
+    writes one directory per BOINC batch, results/<batch>/) except the trials', and looks at a file
+    only when its name is an output of a journalled job or bundle. Other apps' results (usnm_quality's, mostly)
     are named in the listing but never statted. A spool nested deeper than results/<batch>/ isn't
     looked for. Symlinks are neither followed nor returned. Returns the matches and the number of
     entries counted: the entries of `results` and the output files found. More than `limit` of them
@@ -315,7 +324,7 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
             count += 1
             if count > limit:
                 raise ValueError("inventory spool limit reached; archive drained results")
-            if entry.is_dir(follow_symlinks=False):
+            if entry.is_dir(follow_symlinks=False) and entry.name != str(TRIAL_BATCH):
                 directories.append(Path(entry.path))
     if len(directories) > MAX_SPOOL_DIRS:
         raise ValueError("inventory spool limit reached; too many results directories")

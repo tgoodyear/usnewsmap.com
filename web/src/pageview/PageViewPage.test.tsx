@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+// The page loads the viewer on demand, and a page with a scan shows its words only after that.
+// Loaded here, so that the first test with a scan doesn't spend its wait for the words on it.
+import "openseadragon";
 import type { PageLayout } from "../api/types";
 
 const mocks = vi.hoisted(() => ({

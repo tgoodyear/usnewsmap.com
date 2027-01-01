@@ -14,14 +14,19 @@ use BoincPlatform;
 // above the app's min_version when it is set, and otherwise only the highest in its platform
 // and plan class (stock sched_shmem.cpp). A workunit pinned with app_version_num gets only a
 // loaded version of that number, so a change that stops a pinned number loading strands its
-// unfinished workunits: this refuses that unless --accept-stranded. A usnm_gold release also needs
-// the running server's gold-engine-platforms.json to bind the version's worker on its platform.
+// unfinished workunits: this refuses that unless --accept-stranded. Trials of new Tesseract models
+// (docs/boinc/apps/trial-models.md) never make it refuse: nothing of production waits for them, and
+// release-window.py must always be able to hold a bad version again. They are reported in
+// stranded_trial_workunits. A usnm_gold release also needs the running server's
+// gold-engine-platforms.json to bind the version's worker on its platform.
 const APPS = ["usnm_ocr", "usnm_gold"];
 // Native Qwen versions publish held too (#1672): a new platform waits for a real client run.
 const QWEN_NATIVE_CLASSES = ["nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b", "nvidia_vulkan_2b", "intel_vulkan_8b",
                              "amd_vulkan_8b", "nvidia_cuda_8b", "nvidia_cuda_2b", "apple_gpu_8b", "mt",
                              // Xiaomi-OCR-0 (#1776).
                              "mt_x08", "apple_gpu_x08", "nvidia_vulkan_x08", "intel_vulkan_x08", "amd_vulkan_x08"];
+// The batch of every trial, which nothing else uses.
+const TRIAL_BATCH = 7301;
 const BINDINGS = "/usr/local/lib/usnm-boinc/gold-engine-platforms.json";
 $args = getopt("", ["project:", "app-version:", "action:", "min-version:", "journal-dir:",
                     "gold-bindings:", "accept-stranded", "apply"]);
@@ -60,21 +65,21 @@ function loaded($rows, $minimum) {
     return $out;
 }
 
-
-// Unfinished workunits of the app pinned to each version number: {number => count}. Unfinished
-// is anything that may still need a result sent: no canonical result and no error yet (unsent,
-// in progress, awaiting validation or a retry), a validation pending, or not yet assimilated.
-// A result that fails or times out gets a replacement, which needs the pinned version loaded.
+// Unfinished workunits of the app pinned to each version number, production's and then the trials':
+// [{number => count}, {number => count}]. Unfinished is anything that may still need a result
+// sent: no canonical result and no error yet (unsent, in progress, awaiting validation or a
+// retry), a validation pending, or not yet assimilated. A result that fails or times out gets a
+// replacement, which needs the pinned version loaded.
 function pinned_unfinished($appid) {
     $db = BoincDb::get();
     $result = $db->do_query("SELECT /*+ MAX_EXECUTION_TIME(10000) */ w.app_version_num AS n,"
-        . " COUNT(*) AS c FROM workunit w"
+        . " w.batch=" . TRIAL_BATCH . " AS trial, COUNT(*) AS c FROM workunit w"
         . " WHERE w.appid=" . intval($appid) . " AND w.app_version_num>0"
         . " AND (w.assimilate_state<>2 OR w.need_validate<>0 OR (w.canonical_resultid=0 AND w.error_mask=0))"
-        . " GROUP BY w.app_version_num");
+        . " GROUP BY n, trial");
     if (!$result) refuse("pinned workunit read failed");
-    $out = [];
-    while ($row = $result->fetch_assoc()) $out[intval($row["n"])] = intval($row["c"]);
+    $out = [[], []];
+    while ($row = $result->fetch_assoc()) $out[intval($row["trial"])][intval($row["n"])] = intval($row["c"]);
     return $out;
 }
 
@@ -156,12 +161,15 @@ if ($action === "min-version") {
 }
 // A pinned number loaded now on a platform and plan class that the change stops loading there:
 // its unfinished workunits get no more results on those hosts (on 9 Nov, every Linux host).
-$unsent = pinned_unfinished(intval($app->id));
+[$unsent, $trials] = pinned_unfinished(intval($app->id));
 $stranded = [];
+$strandedTrials = [];
 $where = [];
 foreach (loaded($versions, intval($app->min_version)) as $key => $numbers) {
     foreach ($numbers as $number) {
-        if (isset($unsent[$number]) && !in_array($number, $after[$key] ?? [], true)) {
+        if (in_array($number, $after[$key] ?? [], true)) continue;
+        if (isset($trials[$number])) $strandedTrials[strval($number)] = $trials[$number];
+        if (isset($unsent[$number])) {
             $stranded[strval($number)] = $unsent[$number];
             $where[intval(explode(" ", $key)[0])] = true;
         }
@@ -171,6 +179,7 @@ $platforms = array_map(fn($id) => BoincPlatform::lookup_id($id)->name ?? "platfo
 sort($platforms);
 $record["stranded_workunits"] = (object)$stranded;
 $record["stranded_platforms"] = $platforms;
+$record["stranded_trial_workunits"] = (object)$strandedTrials;
 $record["results_and_workunits_unchanged"] = true;
 echo json_encode($record + ["apply" => isset($args["apply"]), "unchanged" => $unchanged]) . "\n";
 if ($stranded && !isset($args["accept-stranded"])) {
