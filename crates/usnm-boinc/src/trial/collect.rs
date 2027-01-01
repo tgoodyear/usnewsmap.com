@@ -89,6 +89,7 @@ fn write(out: &Path, page: &Page, got: &Got, summary: &mut Summary) -> anyhow::R
         "completed_at": got.result.completed_at,
         // null when the page list gave no production text.
         "control_is_production_text": matches,
+        "engine_base": got.result.engine_base,
         "engine_version": got.result.engine_version,
         "readings": got.result.readings,
     }))

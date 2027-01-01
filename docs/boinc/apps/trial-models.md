@@ -42,7 +42,8 @@ Mac while its container version is on hold.
 
 A volunteer gets normal credit for a trial. A model that fails is part of the result and doesn't
 fail the unit. A control that fails does fail the unit, and BOINC then sends it again, at most 4
-times in all.
+times in all. A unit sent to one computer only is
+[never sent again](#units-for-one-computer).
 
 ## Before the first trial
 
@@ -78,19 +79,25 @@ takes one directory or several, separated by colons, and the first that holds a 
 ```sh
 usnm-boinc trial stage --root CAMPAIGN_DIR --scans SCANS_DIR --pages pages.jsonl \
   --model news_a=news_a.traineddata --model news_b=news_b.traineddata \
-  --campaign news-models-1 --engine-image sha256:DIGEST --engine-base sha256:DIGEST \
-  --max-pages 100
+  --campaign news-models-1 --engine-image sha256:DIGEST \
+  --engine-base sha256:AMD64_DIGEST --engine-base sha256:ARM64_DIGEST --max-pages 100
 ```
 
 `--engine-image` is the digest of the worker image in the app version. `--engine-base` is the
 Tesseract image it was built on, exactly as the worker image records it in `USNM_TESSERACT_IMAGE`.
-The worker refuses a job that names another base. A campaign has 1 to 8 models of at most 64 MiB
+That is a different image for amd64 and arm64, so give the option once for each. Read both from the
+configs of the published worker image, or from `boinc/project/gold-engine-platforms.json` when it
+lists the worker. A worker refuses a job that doesn't name its own base: with only the amd64 one,
+every unit that goes to an arm64 computer fails. A campaign has 1 to 8 models of at most 64 MiB
 each. A model's name is 1 to 32 of `a-z`, `0-9` and `_`, and can't be `eng`.
 
 `campaign.json` then holds what is needed to make the same units again: the engine, the control and
 its checksum, each model's checksum, each page's scan, checksum and unit name, and the settings of
-every submit. The models are copied to `models/`. Pages that can't be sent are listed with the
-reason.
+every submit. The models are copied to `models/`.
+
+A page whose scan is missing, empty, too large, cut short or can't be read isn't staged. It is
+listed in `campaign.json` with the reason, and the command prints how many there are. When no page
+can be sent, the command fails and writes no `campaign.json`.
 
 ### 2. Submit
 
@@ -116,12 +123,26 @@ The step refuses to start when the download tree has less than `TRIAL_MIN_FREE_G
 
 The step looks for the scans in the directories that the host's `kept-scans` file lists, or in
 `/project/handoff-scans` when the host has no such file. `TRIAL_SCANS` names others, separated by
-colons, as the step's container sees them. A scan that isn't the staged one stops the submit.
+colons, as the step's container sees them.
+
+A page whose scan is gone or is no longer the staged file isn't sent. The step sends the other
+pages, prints each such page with the reason, and then fails. Running it again tries those pages
+again.
 
 Running the step again sends only pages that haven't been sent. `submitting` is written in the
 page's directory before the unit is made, and becomes `submitted` after. A page left at
 `submitting` is skipped until a person looks for its unit name on the server. Delete the marker if
 the unit isn't there, or rename it to `submitted` if it is.
+
+#### Units for one computer
+
+BOINC makes no second result for a unit sent with `TRIAL_TARGET_HOST`. When its only result fails,
+or the computer never asks for it, the unit stays open and the page stays `pending`. Settle it with
+[`boinc/scripts/targeted-stranded.py`](../server/batch-scheduler.md#stranded-targeted-workunits-of-other-apps-1944):
+`settle --app usnm_ocr --any-name` cancels such units, and the page is then `failed` in the next
+collection. It also takes every other stranded unit of `usnm_ocr` that was sent to one computer, so
+read the preview and its list before `--apply`. A unit the computer never asked for is on the list
+only after its deadline of 3 days.
 
 ### 3. Collect
 
@@ -138,13 +159,15 @@ and `out/index.jsonl` with one line per page. It can be run again as more result
 | `collected`     | the result is whole and is of this job; `readings` has each model's outcome |
 | `refused`       | the files are damaged, or are of another job; `reason` says what was wrong  |
 | `failed`        | BOINC gave up on the unit                                                   |
-| `pending`       | submitted, with no result yet                                               |
+| `pending`       | submitted, with no result yet, or a failed unit for one computer            |
 | `uncertain`     | left at `submitting`                                                        |
 | `not_submitted` | staged only                                                                 |
 | `not_staged`    | the page couldn't be sent                                                   |
 
 `control_is_production_text` is `false` when the control differs from production's text, and `null`
-when the page list gave no text. Such a page is reported and kept.
+when the page list gave no text. Such a page is reported and kept. `engine_base` is the Tesseract
+image that read the page. The amd64 and the arm64 build can read a page differently, so a control
+that differs isn't a fault by itself.
 
 What the numbers of a reading mean:
 
@@ -159,12 +182,13 @@ seconds each, that is up to 6 minutes of work lost.
 
 ## Clean up
 
-The assimilator's files and the scans and models in the download tree stay until someone deletes
-them. BOINC's `file_deleter` removes only each unit's `trial.json`, because campaigns share the
-rest. Each computer also keeps the models it was sent, for its later units.
+The assimilator's files and every input file in the download tree stay until someone deletes them.
+The project's `file_deleter` runs with `--preserve_wu_files`, so it removes none of a unit's input
+files. Each computer also keeps the models it was sent, for its later units.
 
-When a campaign is collected and no unfinished unit of **any** campaign uses them, its
-`usnm_trial_scan_<sha256>` and `usnm_trial_model_<sha256>` files can go. Ask for approval first.
+When a campaign is collected and none of its units is unfinished, its `usnm_trial_<sha256>_json`
+files can go. Its `usnm_trial_scan_<sha256>` and `usnm_trial_model_<sha256>` files can go when no
+unfinished unit of **any** campaign uses them. Ask for approval first.
 
 ## Stop a trial
 
@@ -173,7 +197,6 @@ When a campaign is collected and no unfinished unit of **any** campaign uses the
 3. Put the version [on hold](app-release.md#held-versions). `app-version-hold.php` refuses while
    unfinished units are pinned to it.
 
-Targeted units that stay unsent are settled with `boinc/scripts/targeted-stranded.py`. It needs
-`--any-name` for these names.
+Units for one computer that stay unsent are [settled](#units-for-one-computer).
 
 No production data has to be undone.

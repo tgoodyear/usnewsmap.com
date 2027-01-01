@@ -27,9 +27,10 @@ pub enum TrialCommands {
         /// The worker image's full digest (sha256:...), the pinned engine build.
         #[arg(long)]
         engine_image: String,
-        /// The Tesseract image the worker image was built on (its TESSERACT_IMAGE).
-        #[arg(long)]
-        engine_base: String,
+        /// The Tesseract image the worker image was built on (its TESSERACT_IMAGE). Give it once
+        /// for each processor kind the worker image has.
+        #[arg(long = "engine-base", required = true)]
+        engine_bases: Vec<String>,
         #[arg(long, default_value = "5.5.0")]
         engine_version: String,
         /// The deadline of one reading.
@@ -89,7 +90,7 @@ pub async fn run(command: TrialCommands) -> anyhow::Result<()> {
             models,
             campaign,
             engine_image,
-            engine_base,
+            engine_bases,
             engine_version,
             timeout_secs,
             max_pages,
@@ -101,7 +102,7 @@ pub async fn run(command: TrialCommands) -> anyhow::Result<()> {
                 models,
                 campaign,
                 engine_image,
-                engine_base,
+                engine_bases,
                 engine_version,
                 timeout_secs,
                 max_pages,
@@ -130,6 +131,11 @@ pub async fn run(command: TrialCommands) -> anyhow::Result<()> {
             })
             .await?;
             eprintln!("{s:?}");
+            anyhow::ensure!(
+                s.skipped.is_empty(),
+                "{} page(s) not sent: the scan is gone or is not the staged one",
+                s.skipped.len()
+            );
         }
         TrialCommands::Collect { root, spool, out } => {
             let s = x::collect::run(&x::collect::Options { root, spool, out })?;

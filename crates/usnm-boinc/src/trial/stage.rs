@@ -5,10 +5,10 @@ use super::campaign::{
 };
 use super::{work::locked_sum, JOB_FILE};
 use crate::{atomic, read};
-use anyhow::{ensure, Context};
+use anyhow::{bail, ensure, Context};
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use usnm_ocr_contract::boinc::{is_sha256, sha256, MAX_SCAN};
 use usnm_ocr_contract::trial::{
     check_campaign, Control, Engine, Model, Scan, CONTROL, MAX_MODEL, VERSION,
@@ -24,7 +24,7 @@ pub struct Options {
     pub models: Vec<(String, PathBuf)>,
     pub campaign: String,
     pub engine_image: String,
-    pub engine_base: String,
+    pub engine_bases: Vec<String>,
     pub engine_version: String,
     pub timeout_secs: u32,
     pub max_pages: usize,
@@ -46,6 +46,20 @@ struct Row {
     /// The sum of production's text of the page, to compare the control with.
     #[serde(default)]
     production_text_sha256: Option<String>,
+}
+
+/// The scan at `path`, or why its page can't be sent.
+fn usable_scan(scans: &[PathBuf], path: &Path) -> anyhow::Result<Scan> {
+    let bytes = read(&find_scan(scans, path)?, MAX_SCAN)?;
+    ensure!(!bytes.is_empty(), "the scan is empty");
+    // The worker would refuse it on every computer it went to.
+    if let Some(reason) = usnm_ocr_contract::jp2::truncation(&bytes) {
+        bail!("the scan is cut short: {reason}");
+    }
+    Ok(Scan {
+        sha256: sha256(&bytes),
+        bytes: bytes.len() as u64,
+    })
 }
 
 pub fn run(opts: &Options) -> anyhow::Result<Summary> {
@@ -100,7 +114,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         staged_at: chrono::Utc::now().to_rfc3339(),
         engine: Engine {
             image: opts.engine_image.clone(),
-            base: opts.engine_base.clone(),
+            bases: opts.engine_bases.clone(),
             version: opts.engine_version.clone(),
             psm: 3,
             dpi: 300,
@@ -118,20 +132,15 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         submits: vec![],
     };
     for row in rows {
-        let bytes = find_scan(&opts.scans, &row.scan)
-            .and_then(|file| read(&file, MAX_SCAN))
-            .with_context(|| format!("the scan of {}", row.doc_id))?;
-        // The worker would refuse it on every computer it went to.
-        if let Some(reason) = usnm_ocr_contract::jp2::truncation(&bytes) {
-            campaign.refused.push(Refused {
-                doc_id: row.doc_id,
-                reason: format!("the scan is cut short: {reason}"),
-            });
-            continue;
-        }
-        let scan = Scan {
-            sha256: sha256(&bytes),
-            bytes: bytes.len() as u64,
+        let scan = match usable_scan(&opts.scans, &row.scan) {
+            Ok(scan) => scan,
+            Err(e) => {
+                campaign.refused.push(Refused {
+                    doc_id: row.doc_id,
+                    reason: format!("{e:#}"),
+                });
+                continue;
+            }
         };
         let job = campaign.job(&row.doc_id, &scan)?;
         atomic(
@@ -145,6 +154,10 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
             production_text_sha256: row.production_text_sha256,
             workunit: job.workunit()?,
         });
+    }
+    // Most likely a wrong --scans.
+    if let (true, Some(first)) = (campaign.pages.is_empty(), campaign.refused.first()) {
+        bail!("no page can be sent; {}: {}", first.doc_id, first.reason);
     }
     // Last: a root without it was not staged to the end, and can be staged again.
     campaign.save(&opts.root)?;

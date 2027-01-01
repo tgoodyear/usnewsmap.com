@@ -8,7 +8,7 @@
 //! A unit left at `submitting` is skipped until a person checks the server for its workunit name
 //! and either removes the marker (absent) or renames it to `submitted` (present). Either marker
 //! holds the command's arguments.
-use super::campaign::{find_scan, model_path, unit_dir, Campaign, Page, Submit};
+use super::campaign::{find_scan, model_path, unit_dir, Campaign, Page, Refused, Submit};
 use super::JOB_FILE;
 use crate::gold::{prepare, submit as gold};
 use crate::{atomic, atomic_download, read};
@@ -43,6 +43,8 @@ pub struct Summary {
     pub submitted: usize,
     pub already: usize,
     pub uncertain: usize,
+    /// Pages whose scan is gone or is not the staged one. A later run tries them again.
+    pub skipped: Vec<Refused>,
 }
 
 /// The templates' names, by the number of models. A change of either template needs a new `v`:
@@ -54,8 +56,8 @@ fn template_names(models: usize) -> (String, String) {
     )
 }
 
-/// The job, the page's scan and the models. `file_deleter` removes only the job: other units use
-/// the rest. A computer keeps the models for its later units.
+/// The job, the page's scan and the models. Other units use the scan and the models too, so they
+/// are marked as not to be deleted with this one. A computer keeps the models for its later units.
 fn input_template(models: usize) -> String {
     let mut infos = String::from(
         "  <file_info><number>0</number></file_info>\n  \
@@ -166,28 +168,33 @@ fn create_work_args(job: &Job, opts: &Options) -> anyhow::Result<Vec<String>> {
     Ok(args)
 }
 
+/// What BOINC needs to know of `source`, when it is still the file the campaign records.
+fn staged(source: &Path, sha256: &str, bytes: u64) -> anyhow::Result<prepare::Staged> {
+    let (size, md5, sum) =
+        prepare::md5_sha256(source).with_context(|| format!("reading {}", source.display()))?;
+    ensure!(
+        size == bytes && sum == sha256,
+        "{} is not the file that campaign.json records",
+        source.display()
+    );
+    Ok(prepare::Staged {
+        bytes,
+        md5,
+        name: sha256.to_owned(),
+        sha256: sha256.to_owned(),
+        url: None,
+    })
+}
+
 /// Puts `source` in the download tree as `physical`, unless the same bytes are there already.
 async fn publish(
     project: &Path,
     physical: &str,
     source: &Path,
-    sha256: &str,
-    bytes: u64,
+    staged: &prepare::Staged,
 ) -> anyhow::Result<()> {
-    let (_, md5, _) =
-        prepare::md5_sha256(source).with_context(|| format!("reading {}", source.display()))?;
     let destination = gold::hier_path(project, physical).await?;
-    gold::publish_original(
-        &destination,
-        source,
-        &prepare::Staged {
-            bytes,
-            md5,
-            name: sha256.to_owned(),
-            sha256: sha256.to_owned(),
-            url: None,
-        },
-    )
+    gold::publish_original(&destination, source, staged)
 }
 
 fn check_space(download: &Path, min_free_gib: u64) -> anyhow::Result<()> {
@@ -229,11 +236,11 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
             summary.already += 1;
         } else if unit.join("submitting").exists() {
             summary.uncertain += 1;
-        } else if due.len() < opts.max_units {
+        } else {
             due.push(page);
         }
     }
-    if due.is_empty() {
+    if due.is_empty() || opts.max_units == 0 {
         return Ok(summary);
     }
     let download = project.join("download");
@@ -244,25 +251,15 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
     atomic_download(&project.join(input), input_template(models).as_bytes())?;
     atomic_download(&project.join(output), result_template(models).as_bytes())?;
     for m in &campaign.models {
-        publish(
-            &project,
-            &model_physical(&m.sha256),
-            &model_path(&opts.root, &m.sha256),
-            &m.sha256,
-            m.bytes,
-        )
-        .await?;
+        let source = model_path(&opts.root, &m.sha256);
+        let model = staged(&source, &m.sha256, m.bytes)?;
+        publish(&project, &model_physical(&m.sha256), &source, &model).await?;
     }
     let due: Vec<Page> = due.into_iter().cloned().collect();
-    campaign.submits.push(Submit {
-        at: chrono::Utc::now().to_rfc3339(),
-        app_version_num: opts.app_version_num,
-        priority: opts.priority,
-        target_host: opts.target_host,
-        max_units: opts.max_units,
-    });
-    campaign.save(&opts.root)?;
     for page in &due {
+        if summary.submitted == opts.max_units {
+            break;
+        }
         let unit = unit_dir(&opts.root, &page.doc_id);
         let bytes = read(&unit.join(JOB_FILE), MAX_JSON)?;
         let job: Job = serde_json::from_slice(&bytes)?;
@@ -271,17 +268,33 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
             "{}: the staged job is not the manifest's",
             page.doc_id
         );
+        // One bad scan must not keep the other pages from being sent.
+        let found = find_scan(&opts.scans, &page.path)
+            .and_then(|file| Ok((staged(&file, &page.scan.sha256, page.scan.bytes)?, file)));
+        let (scan, source) = match found {
+            Ok(found) => found,
+            Err(e) => {
+                summary.skipped.push(Refused {
+                    doc_id: page.doc_id.clone(),
+                    reason: format!("{e:#}"),
+                });
+                continue;
+            }
+        };
         check_space(&download, opts.min_free_gib)?;
-        publish(
-            &project,
-            &scan_physical(&page.scan.sha256),
-            &find_scan(&opts.scans, &page.path)?,
-            &page.scan.sha256,
-            page.scan.bytes,
-        )
-        .await?;
+        publish(&project, &scan_physical(&page.scan.sha256), &source, &scan).await?;
         crate::assess::submit::stage_file(&project, &job_physical(&job)?, &bytes).await?;
         let args = create_work_args(&job, opts)?;
+        if summary.submitted == 0 {
+            campaign.submits.push(Submit {
+                at: chrono::Utc::now().to_rfc3339(),
+                app_version_num: opts.app_version_num,
+                priority: opts.priority,
+                target_host: opts.target_host,
+                max_units: opts.max_units,
+            });
+            campaign.save(&opts.root)?;
+        }
         atomic(
             &unit.join("submitting"),
             &serde_json::to_vec_pretty(&json!({

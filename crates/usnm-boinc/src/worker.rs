@@ -351,7 +351,7 @@ mod tests {
         let job = serde_json::json!({
             "v": 2, "kind": "trial", "campaign": "test", "doc_id": "a",
             "scan": {"sha256": "", "bytes": 1},
-            "engine": {"image": "", "base": "", "version": "", "psm": 3, "dpi": 300,
+            "engine": {"image": "", "bases": [], "version": "", "psm": 3, "dpi": 300,
                        "timeout_secs": 1},
             "control": {"name": "eng", "sha256": ""},
             "models": [],

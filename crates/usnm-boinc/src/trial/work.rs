@@ -60,13 +60,21 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     unit(work, &job, &bench).await
 }
 
+/// Reads the unit, and removes the laid-out models however that ends. In a Docker job container
+/// they belong to root, and the client then can't empty the slot.
+async fn unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> {
+    let ended = read_unit(work, job, bench).await;
+    let _ = std::fs::remove_dir_all(work.join(TESSDATA));
+    ended
+}
+
 fn read_job(work: &Path) -> anyhow::Result<Job> {
     let job: Job = serde_json::from_slice(&read(&work.join(JOB_FILE), MAX_JSON)?)?;
     job.validate()?;
     Ok(job)
 }
 
-async fn unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> {
+async fn read_unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> {
     for name in [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE, FRACTION_FILE] {
         let path = work.join(name);
         if path.exists() {
@@ -74,7 +82,7 @@ async fn unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> {
         }
     }
     ensure!(
-        bench.base == job.engine.base,
+        job.engine.bases.contains(&bench.base),
         "the unit was staged for another Tesseract image"
     );
     if !bench.memory.gate()? {
@@ -124,6 +132,7 @@ async fn unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> {
         v: VERSION,
         job_sha256: job.identity()?,
         engine_version,
+        engine_base: bench.base.clone(),
         readings,
         completed_at: chrono::Utc::now().to_rfc3339(),
     };
@@ -402,7 +411,7 @@ mod tests {
                 },
                 engine: Engine {
                     image: format!("sha256:{}", "a".repeat(64)),
-                    base: format!("{BASE}{}", "b".repeat(64)),
+                    bases: ["b", "c"].map(|d| format!("{BASE}{}", d.repeat(64))).into(),
                     version: "5.5.0".into(),
                     psm: 3,
                     dpi: 300,
@@ -423,7 +432,7 @@ mod tests {
 
         fn bench(&self, memory: Memory) -> Bench {
             Bench {
-                base: self.job.engine.base.clone(),
+                base: self.job.engine.bases[1].clone(),
                 program: self.bin.path().join("tesseract"),
                 memory,
                 check_installed: |_| Ok(()),
@@ -453,6 +462,10 @@ mod tests {
                 .collect()
         }
 
+        fn has_tessdata(&self) -> bool {
+            self.work().join(TESSDATA).exists()
+        }
+
         fn has_result(&self) -> bool {
             [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE]
                 .iter()
@@ -462,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_control_is_read_first_and_each_model_from_the_units_own_tessdata() {
-        let slot = Slot::new(":", ":", ":");
+        let slot = Slot::new(":", ":", "cp -r \"$TESSDATA_PREFIX\" \"$bin/seen\"");
         // Left by a run that BOINC stopped.
         std::fs::write(slot.work().join(RESULT_FILE), "{}").unwrap();
         std::fs::create_dir(slot.work().join(TESSDATA)).unwrap();
@@ -483,7 +496,9 @@ mod tests {
                 line(sent.to_str().unwrap(), "second"),
             ]
         );
-        let mut laid_out: Vec<_> = std::fs::read_dir(&sent)
+        assert!(!slot.has_tessdata());
+        let seen = slot.bin.path().join("seen");
+        let mut laid_out: Vec<_> = std::fs::read_dir(&seen)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
@@ -493,16 +508,17 @@ mod tests {
             ["configs", "first.traineddata", "second.traineddata"]
         );
         assert_eq!(
-            std::fs::read(sent.join("second.traineddata")).unwrap(),
+            std::fs::read(seen.join("second.traineddata")).unwrap(),
             b"model second"
         );
         for (name, text) in worker::CONFIGS {
-            let config = std::fs::read_to_string(sent.join("configs").join(name)).unwrap();
+            let config = std::fs::read_to_string(seen.join("configs").join(name)).unwrap();
             assert_eq!(config, text);
         }
 
         let result = slot.result();
         assert_eq!(result.engine_version, "5.5.0");
+        assert_eq!(result.engine_base, slot.job.engine.bases[1]);
         let texts = std::fs::read(slot.work().join(TEXTS_FILE)).unwrap();
         for (r, name) in result.readings.iter().zip(["eng", "first", "second"]) {
             let Outcome::Ok { text, .. } = &r.outcome else {
@@ -554,6 +570,7 @@ mod tests {
         assert_eq!(failure.exit_status, Some(3));
         assert_eq!(slot.log().len(), 1);
         assert!(!slot.has_result());
+        assert!(!slot.has_tessdata());
     }
 
     #[tokio::test]
@@ -608,7 +625,7 @@ mod tests {
                 std::fs::write(s.work().join("model_1"), b"model sekond").unwrap();
             }),
             ("another Tesseract image", |s| {
-                s.job.engine.base = format!("{BASE}{}", "0".repeat(64));
+                s.job.engine.bases = vec![format!("{BASE}{}", "0".repeat(64))];
             }),
             ("engine version differs", |s| {
                 s.job.engine.version = "5.4.0".into();
@@ -635,6 +652,7 @@ mod tests {
             assert!(error.contains(says), "{says}: {error}");
             assert!(slot.log().is_empty(), "{says}");
             assert!(!slot.has_result(), "{says}");
+            assert!(!slot.has_tessdata(), "{says}");
         }
     }
 
@@ -703,6 +721,7 @@ mod tests {
             let bench = slot.bench(memory());
             unit(slot.work(), &slot.job, &bench).await.unwrap();
             assert!(!slot.has_result(), "run {run}");
+            assert!(!slot.has_tessdata(), "run {run}");
             let exit = slot.work().join(crate::memgate::TEMPORARY_EXIT_FILE);
             std::fs::remove_file(exit).unwrap();
         }

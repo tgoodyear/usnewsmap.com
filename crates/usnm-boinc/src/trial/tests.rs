@@ -71,7 +71,9 @@ impl Site {
                 .to_vec(),
             campaign: campaign.to_owned(),
             engine_image: format!("sha256:{}", "a".repeat(64)),
-            engine_base: format!("registry.example/tesseract@sha256:{}", "b".repeat(64)),
+            engine_bases: ["b", "c"]
+                .map(|d| format!("registry.example/tesseract@sha256:{}", d.repeat(64)))
+                .into(),
             engine_version: "5.5.0".into(),
             timeout_secs: 1200,
             max_pages: 5,
@@ -159,6 +161,7 @@ impl Site {
             v: VERSION,
             job_sha256: job.identity().unwrap(),
             engine_version: "5.5.0".into(),
+            engine_base: job.engine.bases[1].clone(),
             readings,
             completed_at: "2026-12-31T00:00:00Z".into(),
         };
@@ -222,6 +225,11 @@ fn a_page_list_that_cannot_be_sent_is_refused() {
             "over --max-pages",
             (1..=6).map(|n| row(n, "a/1.jpg")).collect(),
         ),
+        // A wrong --scans, not a campaign of no pages.
+        (
+            "no page can be sent; sn00000001_1900-01-01_ed-1_seq-1: no directory of --scans holds a/8.jpg",
+            vec![row(1, "a/8.jpg"), row(2, "a/9.jpg")],
+        ),
     ] {
         let error = format!("{:#}", list(&rows).unwrap_err());
         assert!(error.contains(says), "{says}: {error}");
@@ -230,11 +238,31 @@ fn a_page_list_that_cannot_be_sent_is_refused() {
     // A JP2 cut short: a 'jp2c' box that declares 256 bytes and holds 4.
     let cut = b"\x00\x00\x00\x0cjP  \r\n\x87\n\x00\x00\x01\x00jp2c\xff\x4f\xff\x51";
     std::fs::write(site.path("scans/a/2.jp2"), cut).unwrap();
-    let s = list(&[row(1, "a/1.jpg"), row(2, "a/2.jp2")]).unwrap();
-    assert_eq!((s.staged, s.refused), (1, 1));
+    std::fs::write(site.path("scans/a/3.jpg"), "").unwrap();
+    let over = std::fs::File::create(site.path("scans/a/4.jpg")).unwrap();
+    over.set_len(usnm_ocr_contract::boinc::MAX_SCAN as u64 + 1)
+        .unwrap();
+    let s = list(&[
+        row(2, "a/2.jp2"),
+        row(3, "a/3.jpg"),
+        row(4, "a/4.jpg"),
+        row(5, "a/5.jpg"),
+        row(1, "a/1.jpg"),
+    ])
+    .unwrap();
+    assert_eq!((s.staged, s.refused), (1, 4));
     let (_, rows) = site.collect("one");
-    assert_eq!(rows[1]["status"], "not_staged");
-    assert_eq!(rows[1]["doc_id"], doc(2));
+    for (row, (n, says)) in rows[1..].iter().zip([
+        (2, "cut short"),
+        (3, "empty"),
+        (4, "over size limit"),
+        (5, "no directory of --scans holds a/5.jpg"),
+    ]) {
+        assert_eq!(row["status"], "not_staged");
+        assert_eq!(row["doc_id"], doc(n));
+        assert!(row["reason"].as_str().unwrap().contains(says), "{row}");
+    }
+    assert_eq!(rows.len(), 5);
 }
 
 #[tokio::test]
@@ -293,7 +321,7 @@ async fn units_are_pinned_and_none_is_submitted_twice() {
 
     let template = |name: &str| std::fs::read_to_string(site.path("project").join(name)).unwrap();
     let input = template("templates/usnm_trial_v1_2_in");
-    // The deleter removes only the job; the models also stay on the computer.
+    // The scan and the models are for other units too; the models also stay on the computer.
     assert_eq!(input.matches("<no_delete/>").count(), 3);
     assert_eq!(input.matches("<sticky/>").count(), 2);
     assert_eq!(input.matches("<copy_file/>").count(), 4);
@@ -378,14 +406,52 @@ async fn a_submit_that_must_not_start_leaves_nothing() {
         let c = Campaign::load(&site.path("one")).unwrap();
         assert!(c.submits.is_empty());
     }
-    // A scan that changed since the stage is not published.
+    // Without a single page to send, there is no submit to record.
     std::fs::write(site.path("scans/a/1.jpg"), "scan X").unwrap();
-    assert!(submit::run(&site.submit("one")).await.is_err());
+    let s = submit::run(&site.submit("one")).await.unwrap();
+    assert_eq!((s.submitted, s.skipped.len()), (0, 1));
     assert!(site.created().is_empty());
-    assert!(!site
-        .downloads()
-        .iter()
-        .any(|n| n.starts_with("usnm_trial_scan_")));
+    let c = Campaign::load(&site.path("one")).unwrap();
+    assert!(c.submits.is_empty());
+}
+
+/// A scan that is gone or changed since the stage is not published, and the other pages are sent.
+#[tokio::test]
+async fn a_bad_scan_keeps_only_its_own_page_from_being_sent() {
+    let site = Site::new(5);
+    stage::run(&site.stage("one")).unwrap();
+    std::fs::remove_file(site.path("scans/a/1.jpg")).unwrap();
+    std::fs::write(site.path("scans/a/3.jpg"), "scan X").unwrap();
+    let mut opts = site.submit("one");
+    opts.max_units = 2;
+    let s = submit::run(&opts).await.unwrap();
+    assert_eq!(s.submitted, 2);
+    let skipped: Vec<_> = s.skipped.iter().map(|r| r.doc_id.clone()).collect();
+    assert_eq!(skipped, [doc(1), doc(3)]);
+    assert!(s.skipped[0].reason.contains("holds a/1.jpg"), "{s:?}");
+    assert!(s.skipped[1].reason.contains("campaign.json"), "{s:?}");
+    let c = Campaign::load(&site.path("one")).unwrap();
+    let created = site.created();
+    assert_eq!(created.len(), 2);
+    for (args, n) in created.iter().zip([2, 4]) {
+        assert!(args.contains(&c.pages[n - 1].workunit), "{n}: {args}");
+    }
+    let scans = || {
+        let all = site.downloads();
+        all.iter()
+            .filter(|n| n.starts_with("usnm_trial_scan_"))
+            .count()
+    };
+    assert_eq!(scans(), 2);
+
+    // With the staged scans back, the next run sends the rest.
+    for n in [1, 3] {
+        std::fs::write(site.path(&format!("scans/a/{n}.jpg")), format!("scan {n}")).unwrap();
+    }
+    opts.max_units = 10;
+    let s = submit::run(&opts).await.unwrap();
+    assert_eq!((s.submitted, s.already, s.skipped.len()), (3, 2, 0));
+    assert_eq!(scans(), 5);
 }
 
 #[tokio::test]
@@ -463,6 +529,7 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
         ["collected", "collected", "refused", "failed", "pending"]
     );
     assert_eq!(rows[0]["control"], "eng");
+    assert_eq!(rows[0]["engine_base"], one.engine.bases[1]);
     assert_eq!(rows[0]["control_is_production_text"], true);
     // The page list said nothing of the second page's production text.
     assert!(rows[1]["control_is_production_text"].is_null());
@@ -514,28 +581,35 @@ async fn the_command_line_takes_scans_from_several_directories() {
     let site = Site::new(2);
     std::fs::create_dir_all(site.path("more/a")).unwrap();
     std::fs::rename(site.path("scans/a/2.jpg"), site.path("more/a/2.jpg")).unwrap();
-    let (dir, sum) = (site.dir.path().display(), "a".repeat(64));
+    let (dir, sum, other) = (site.dir.path().display(), "a".repeat(64), "b".repeat(64));
     let stage = |scans: &str| {
         format!(
             "trial stage --root {dir}/one --scans {scans} --pages {dir}/pages.jsonl \
              --model first={dir}/first.traineddata --campaign one \
-             --engine-image sha256:{sum} --engine-base sha256:{sum}"
+             --engine-image sha256:{sum} --engine-base sha256:{sum} --engine-base sha256:{other}"
         )
     };
-    let error = run(stage(&format!("{dir}/scans"))).await.unwrap_err();
+    let error = run(stage(&format!("{dir}/none"))).await.unwrap_err();
     let error = format!("{error:#}");
     assert!(
-        error.contains("no directory of --scans holds a/2.jpg"),
+        error.contains("no directory of --scans holds a/1.jpg"),
         "{error}"
     );
     let scans = format!("{dir}/none:{dir}/scans:{dir}/more");
     run(stage(&scans)).await.unwrap();
-    run(format!(
-        "trial submit --root {dir}/one --project {dir}/project --scans {scans} \
-         --app-version-num 116 --max-units 24 --priority -2 --min-free-gib 0"
-    ))
-    .await
-    .unwrap();
+    let c = Campaign::load(&site.path("one")).unwrap();
+    assert_eq!(c.engine.bases.len(), 2);
+    let submit = |scans: &str| {
+        format!(
+            "trial submit --root {dir}/one --project {dir}/project --scans {scans} \
+             --app-version-num 116 --max-units 24 --priority -2 --min-free-gib 0"
+        )
+    };
+    // A page without its scan fails the command, but not the other pages.
+    let error = run(submit(&format!("{dir}/scans"))).await.unwrap_err();
+    assert!(error.to_string().contains("1 page(s) not sent"));
+    assert_eq!(site.created().len(), 1);
+    run(submit(&scans)).await.unwrap();
     let created = site.created();
     assert_eq!(created.len(), 2);
     assert!(created.iter().all(|args| has(args, "--priority -2")));

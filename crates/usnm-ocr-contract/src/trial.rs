@@ -18,6 +18,7 @@ pub const LAYOUTS_FILE: &str = "layouts.bin";
 pub const CONTROL: &str = "eng";
 pub const MAX_MODELS: usize = 8;
 pub const MAX_MODEL: usize = 64 << 20;
+pub const MAX_BASES: usize = 4;
 pub const MAX_JSON: usize = 16 << 10;
 pub const MAX_RESULT: usize = 64 << 10;
 /// The most characters a failed reading keeps of what went wrong.
@@ -45,9 +46,10 @@ pub struct Scan {
 pub struct Engine {
     /// The worker image's full digest.
     pub image: String,
-    /// The Tesseract image it was built on, pinned by digest. The worker image names its own as
-    /// `USNM_TESSERACT_IMAGE` and refuses a unit staged for another.
-    pub base: String,
+    /// The Tesseract images it was built on, pinned by digest: one for each processor kind in the
+    /// worker image. A worker names its own as `USNM_TESSERACT_IMAGE` and refuses a unit that does
+    /// not list it.
+    pub bases: Vec<String>,
     pub version: String,
     pub psm: u8,
     pub dpi: u16,
@@ -154,13 +156,20 @@ impl Job {
             "engine image must be a full digest"
         );
         ensure!(
-            e.base
-                .rsplit_once("sha256:")
-                .is_some_and(|(_, d)| is_sha256(d))
-                && e.base.len() <= 256
-                && !e.base.chars().any(|c| c.is_control() || c.is_whitespace()),
-            "engine base must be pinned by full digest"
+            (1..=MAX_BASES).contains(&e.bases.len()),
+            "a trial names 1 to {MAX_BASES} engine bases"
         );
+        let mut seen = std::collections::BTreeSet::new();
+        for base in &e.bases {
+            ensure!(
+                base.rsplit_once("sha256:")
+                    .is_some_and(|(_, d)| is_sha256(d))
+                    && base.len() <= 256
+                    && !base.chars().any(|c| c.is_control() || c.is_whitespace()),
+                "engine base must be pinned by full digest"
+            );
+            ensure!(seen.insert(base), "engine base {base} is named twice");
+        }
         ensure!(
             (1..=64).contains(&e.version.len())
                 && !e
@@ -282,6 +291,8 @@ pub struct Result {
     pub job_sha256: String,
     /// What the worker's Tesseract says its version is.
     pub engine_version: String,
+    /// The one of the job's [`Engine::bases`] that the worker was built on.
+    pub engine_base: String,
     /// The control, then the job's models in the job's order.
     pub readings: Vec<Reading>,
     pub completed_at: String,
@@ -297,6 +308,10 @@ impl Result {
         ensure!(
             self.engine_version == job.engine.version,
             "the result is of another engine version"
+        );
+        ensure!(
+            job.engine.bases.contains(&self.engine_base),
+            "the result is of another Tesseract image"
         );
         chrono::DateTime::parse_from_rfc3339(&self.completed_at)?;
         ensure!(
@@ -371,7 +386,10 @@ mod tests {
             },
             engine: Engine {
                 image: format!("sha256:{}", "b".repeat(64)),
-                base: format!("registry.example/tesseract@sha256:{}", "c".repeat(64)),
+                bases: vec![
+                    format!("registry.example/tesseract@sha256:{}", "c".repeat(64)),
+                    format!("sha256:{}", "9".repeat(64)),
+                ],
                 version: "5.5.0".into(),
                 psm: 3,
                 dpi: 300,
@@ -418,7 +436,7 @@ mod tests {
             |j| j.models.swap(0, 1),
             |j| j.scan.sha256 = "0".repeat(64),
             |j| j.engine.image = format!("sha256:{}", "0".repeat(64)),
-            |j| j.engine.base = format!("sha256:{}", "0".repeat(64)),
+            |j| j.engine.bases[1] = format!("sha256:{}", "0".repeat(64)),
             |j| j.control.sha256 = "0".repeat(64),
             |j| j.campaign = "test-2".into(),
         ];
@@ -432,7 +450,7 @@ mod tests {
 
     #[test]
     fn a_job_outside_the_rules_is_refused() {
-        let bad: [fn(&mut Job); 20] = [
+        let bad: [fn(&mut Job); 23] = [
             |j| j.v = 2,
             |j| j.kind = "page".into(),
             |j| j.campaign = "-a".into(),
@@ -442,7 +460,14 @@ mod tests {
             |j| j.scan.bytes = 0,
             |j| j.scan.sha256 = "A".repeat(64),
             |j| j.engine.image = "local".into(),
-            |j| j.engine.base = "tesseract:latest".into(),
+            |j| j.engine.bases[1] = "tesseract:latest".into(),
+            |j| j.engine.bases[1] = j.engine.bases[0].clone(),
+            |j| j.engine.bases.clear(),
+            |j| {
+                j.engine.bases = (0..=MAX_BASES)
+                    .map(|i| format!("sha256:{}", i.to_string().repeat(64)))
+                    .collect()
+            },
             |j| j.engine.psm = 6,
             |j| j.engine.timeout_secs = 0,
             |j| j.control.name = "first".into(),
@@ -535,6 +560,7 @@ mod tests {
             v: VERSION,
             job_sha256: job.identity().unwrap(),
             engine_version: "5.5.0".into(),
+            engine_base: job.engine.bases[1].clone(),
             readings,
             completed_at: "2026-12-31T00:00:00Z".into(),
         };
@@ -551,7 +577,7 @@ mod tests {
         let mut other = j.clone();
         other.models[1].sha256 = "0".repeat(64);
         assert!(r.check(&other, &texts, &layouts).is_err());
-        let bad: [fn(&mut Result, &mut Vec<u8>); 9] = [
+        let bad: [fn(&mut Result, &mut Vec<u8>); 10] = [
             |r, _| r.readings.swap(1, 2),
             |r, _| r.readings[2].model_sha256 = "0".repeat(64),
             |r, _| {
@@ -561,6 +587,7 @@ mod tests {
             |r, _| r.readings[0].seconds = Some(0.0),
             |r, _| r.readings[0].peak_rss_kib = Some(0),
             |r, _| r.engine_version = "5.4.0".into(),
+            |r, _| r.engine_base = format!("sha256:{}", "0".repeat(64)),
             |_, t| t[4] ^= 1,
             |_, t| t.push(b'x'),
         ];
