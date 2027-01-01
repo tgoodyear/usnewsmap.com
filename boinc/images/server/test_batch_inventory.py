@@ -3,10 +3,12 @@ import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -56,22 +58,40 @@ class InventoryTests(unittest.TestCase):
         self.write("_error")
         self.assertEqual(self.payload()["jobs"][self.job]["spool"], str(self.spool))
 
-    def test_trial_units_beside_a_checkout_are_passed_over(self):
-        # A trial goes to batch 1, as a version checkout does (docs/boinc/apps/trial-models.md).
+    def test_the_trials_batch_is_passed_over(self):
+        # Trials have a batch of their own (docs/boinc/apps/trial-models.md). Even a job's own
+        # complete outputs are not taken from there, and production's batches still are.
+        trials = self.results / str(inventory.TRIAL_BATCH)
+        self.spool = trials
+        trials.mkdir()
+        for suffix in ("__file_result.json", "__file_text.txt", "__file_layout.xml"):
+            self.write(suffix)
+        for trial in (self.job, "c" * 64):
+            for suffix in ("__file_result.json", "__file_texts.bin", "__file_layouts.bin", "_error"):
+                (trials / f"usnm_trial_{trial}{suffix}").write_text("test")
+        self.assertEqual(self.payload()["jobs"], {self.job: {"stage": "submitted", "spool": None}})
         self.spool = self.results / "1"
         self.spool.mkdir()
         for suffix in ("__file_result.json", "__file_text.txt", "__file_layout.xml"):
             self.write(suffix)
-        before = self.payload()
-        self.assertEqual(before["jobs"], {self.job: {"stage": "submitted", "spool": str(self.spool)}})
-        # One carries the job's own sum after its prefix, the nearest a trial's name can come.
-        for trial in (self.job, "c" * 64):
-            for suffix in ("__file_result.json", "__file_texts.bin", "__file_layouts.bin", "_error"):
-                (self.spool / f"usnm_trial_{trial}{suffix}").write_text("test")
-        self.assertEqual(self.payload()["jobs"], before["jobs"])
+        self.assertEqual(self.payload()["jobs"],
+                         {self.job: {"stage": "submitted", "spool": str(self.spool)}})
+        # Nor does a trial's name pass for a production workunit's.
         pattern = re.search("REGEXP '([^']+)'", inventory.QUERY)[1]
         self.assertTrue(re.search(pattern, "usnm_" + self.job))
         self.assertIsNone(re.search(pattern, "usnm_trial_" + self.job))
+
+    def test_the_count_of_each_app_leaves_trials_out(self):
+        # The one statement in SQLite; InventorySQLTests runs the whole query in MySQL.
+        count, = (q for q in inventory.query().split(";") if "SELECT 'app'" in q)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+CREATE TABLE app (id INTEGER, name TEXT);
+CREATE TABLE workunit (appid INTEGER, batch INTEGER, assimilate_state INTEGER);
+INSERT INTO app VALUES (1, 'usnm_ocr'), (2, 'usnm_qwen');
+INSERT INTO workunit VALUES (1, 0, 0), (1, 1, 1), (1, 1, 2), (2, 8, 0), (1, 7301, 0), (1, 7301, 1);
+""")
+            self.assertEqual(db.execute(count).fetchall(), [("app", "usnm_ocr", 2), ("app", "usnm_qwen", 1)])
 
     def test_an_exact_only_settle_marker_in_results_0_is_a_failed_spool(self):
         # #2600: the server settles a reserved exact-only job with this marker in results/0.
@@ -679,7 +699,7 @@ class InventorySQLTests(unittest.TestCase):
              "--database=mysql", "--batch", "--raw", "--skip-column-names"],
             input="""
 CREATE TEMPORARY TABLE workunit (id INTEGER NOT NULL AUTO_INCREMENT PRIMARY KEY, assimilate_state INTEGER NOT NULL,
- name VARCHAR(254), appid INTEGER NOT NULL);
+ name VARCHAR(254), appid INTEGER NOT NULL, batch INTEGER NOT NULL DEFAULT 0);
 CREATE TEMPORARY TABLE assignment (workunitid INTEGER NOT NULL, target_type INTEGER NOT NULL, target_id INTEGER NOT NULL);
 CREATE TEMPORARY TABLE host (id INTEGER NOT NULL PRIMARY KEY, rpc_time DOUBLE NOT NULL,
  p_ncpus INTEGER NOT NULL DEFAULT 0);
@@ -699,6 +719,8 @@ INSERT INTO workunit (assimilate_state, name, appid) VALUES (0,'other-app',2),(1
  (2,'done',2),(2,'usnm_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',1),(9,'unknown',2),
  (0,'usnm_ocrb_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',1),(0,'usnm_ocrb_short',1),(0,'orphan',7),
  (0,'usnm_dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',4),(2,'usnm_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',4);
+-- An unfinished trial is no app's pending work.
+INSERT INTO workunit (assimilate_state, name, appid, batch) VALUES (0,'usnm_trial_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',1,7301);
 -- The unassimilated native unit counts against its host; the assimilated one, and a host-type (2) row, don't.
 INSERT INTO assignment VALUES (9,1,13),(10,1,13),(1,2,13);
 INSERT INTO host VALUES (1,0,4),(2,UNIX_TIMESTAMP()-90000,8),(13,UNIX_TIMESTAMP(),24),(3,UNIX_TIMESTAMP()-1,2);

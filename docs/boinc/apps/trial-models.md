@@ -7,8 +7,8 @@ One workunit is one page. One computer reads the page with `eng` from the worker
 control), then with each new model, using the same engine and the same options. A difference
 between two readings of a page is then a difference between the models, not between computers.
 
-Trials use the app `usnm_ocr`, in batch 1, with one result per page. Each unit is pinned to one app
-version. Its name is `usnm_trial_<sha256 of the job>`.
+Trials use the app `usnm_ocr`, in [a batch of their own](#batch-7301), with one result per page.
+Each unit is pinned to one app version. Its name is `usnm_trial_<sha256 of the job>`.
 
 ## Why the models are sent and not built in
 
@@ -28,11 +28,11 @@ download them. Don't send a model that must stay private.
   isn't a trial.
 - `trial submit` makes no job record, ledger row, plan scope or trust entry. Production collection
   refuses a result that has no record of its submission.
-- Batch 1 sends the results to `results/1`, not to `results/0`, where production's pages go. The
-  batch inventory lists the names in both, but looks only at files of jobs in its journals, and a
-  trial isn't one. The [version checkout](version-checkout.md) uses the same batch.
-- `trial collect` has no option for a store, a ledger or a trust file. It reads only its own
-  campaign's names in the spool, and marks every row `"use": "study"`.
+- Every trial unit is in [batch 7301](#batch-7301), which nothing else uses. Its results go to
+  `results/7301`, a directory that no production step opens.
+- `trial collect` has no option for a store, a ledger or a trust file, nor for another directory of
+  results. It reads only its own campaign's names in `results/7301`, and marks every row
+  `"use": "study"`.
 - The controller's key can't start the trial steps. An operator starts them.
 
 Workers built before trials existed don't know `trial.json` and fail such a unit without a reading.
@@ -45,17 +45,44 @@ fail the unit. A control that fails does fail the unit, and BOINC then sends it 
 times in all. A unit sent to one computer only is
 [never sent again](#units-for-one-computer).
 
+### Batch 7301
+
+The number is `BATCH` in `crates/usnm-ocr-contract/src/trial.rs`, and every place below has it too.
+`test_trials_have_a_batch_of_their_own` in `boinc/project/test_config.py` fails when one of them
+differs, or when another app or plan class takes the number.
+
+| Where                                                    | What it does with batch 7301                                            |
+| -------------------------------------------------------- | ----------------------------------------------------------------------- |
+| scheduler (`patch-server-apple-gpu.py`)                  | sends it with plan class `docker` only; other plan classes never get it |
+| batch inventory (`batch-inventory.py`)                   | leaves it out of each app's count, and doesn't open `results/7301`      |
+| queue monitor (`feed_collect.py`)                        | counts it neither as queued work nor as a sign of a submit              |
+| server status page (`patch-status-trials.py`)            | leaves it out of each app's unsent and in-progress counts               |
+| results of a new app version (`app-version-outcomes.py`) | counts it neither for nor against the version                           |
+
+Production's controller takes its backlog from the batch inventory, so a trial never looks like one.
+
+Some numbers still include trials, because they are about all the work computers did: the status
+page's totals for the whole project, credit, and the activity reports (`work-volume.py`, the pipeline
+and work summary pages, and the weekly export).
+
 ## Before the first trial
 
 1. Build the `usnm_ocr` container app from a commit that has trials, with the next unused version
    number. A build made earlier can't read them.
 2. Sign it and [publish it on hold](app-release.md#held-versions) for every platform that has the
    live version.
-3. Roll the server image, so that the `trial-submit` and `trial-collect` steps exist.
+3. Build the server's base image and the server image from such a commit, and roll the server. Until
+   then there are no `trial-submit` and `trial-collect` steps, and the scheduler refuses batch 7301:
+   its log says `App version for assigned WU not found`, and the units are never sent.
 4. Take the version through the [version checkout](version-checkout.md), including the
    `min_version` check, so that production units pinned to the live version stay loaded.
 5. Release the version on every container platform before any trial without a target. A computer
    with no version for a unit can otherwise get no `usnm_ocr` work in that request.
+6. Check that the database has no workunit in the batch yet. This must print 0:
+
+   ```sql
+   SELECT COUNT(*) FROM workunit WHERE batch = 7301;
+   ```
 
 ## Send a model
 
@@ -115,8 +142,8 @@ reading. A large float model may need more memory than the 1536 MiB the unit dec
 
 Then send at most 24 units without a target, and check that at least 2 computers returned some.
 After that, send chunks of about 500. Before each chunk, check the free space of the download tree
-and that production's queue and completed count haven't fallen. Trial units count as `usnm_ocr`
-work, so they can slow production's refill.
+and that production's queue and completed count haven't fallen. Production's refill doesn't count
+trial units, but the computers that read them do less production work meanwhile.
 
 The step refuses to start when the download tree has less than `TRIAL_MIN_FREE_GIB` free.
 `TRIAL_PRIORITY` can't be above 0, the priority of the bulk work.
@@ -148,10 +175,10 @@ only after its deadline of 3 days.
 
 ```sh
 boinc/scripts/onprem-step.sh --env prod --target bridge --step trial-collect \
-  --var TRIAL_CAMPAIGN=news-models-1 --var TRIAL_SPOOL=/project/usnmocr/results/1 --wait-mins 30
+  --var TRIAL_CAMPAIGN=news-models-1 --wait-mins 30
 ```
 
-It writes `out/<doc id>/<model>.txt` and `.xml` (ALTO) for each reading, with `eng` for the control,
+It reads `results/7301` and writes `out/<doc id>/<model>.txt` and `.xml` (ALTO) for each reading, with `eng` for the control,
 and `out/index.jsonl` with one line per page. It can be run again as more results arrive.
 
 | Status          | Meaning                                                                     |

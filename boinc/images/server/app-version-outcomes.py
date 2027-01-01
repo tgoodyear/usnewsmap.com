@@ -50,7 +50,8 @@ def main(argv=None):
          f"--database={args.database}", "--execute",
          "SELECT outcome, validate_state, COUNT(*) FROM result "
          f"WHERE app_version_id = {args.app_version_id} AND received_time >= {args.since} "
-         "AND server_state = 5 GROUP BY outcome, validate_state"],
+         # Batch 7301 holds the trials of new Tesseract models, whose failures say nothing of a release.
+         "AND server_state = 5 AND batch <> 7301 GROUP BY outcome, validate_state"],
         check=True, capture_output=True, text=True)
     rows = [tuple(int(x) for x in line.split("\t")) for line in result.stdout.splitlines() if line]
     print(json.dumps(summary(rows, args.app_version_id, args.since), sort_keys=True))

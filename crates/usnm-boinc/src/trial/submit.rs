@@ -17,13 +17,11 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use usnm_ocr_contract::trial::{
-    max_layouts, max_texts, Job, Model, LAYOUTS_FILE, MAX_JSON, MAX_RESULT, RESULT_FILE, TEXTS_FILE,
+    max_layouts, max_texts, Job, Model, BATCH, LAYOUTS_FILE, MAX_JSON, MAX_RESULT, RESULT_FILE,
+    TEXTS_FILE,
 };
 
 const APP: &str = "usnm_ocr";
-/// The version checkout's batch (docs/boinc/apps/version-checkout.md): its results go to
-/// `results/1`, apart from production's pages.
-const BATCH: &str = "1";
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -130,7 +128,7 @@ fn create_work_args(job: &Job, opts: &Options) -> anyhow::Result<Vec<String>> {
         "--result_template",
         &output,
         "--batch",
-        BATCH,
+        &BATCH.to_string(),
         "--app_version_num",
         &opts.app_version_num.to_string(),
         "--min_quorum",

@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
 pub const KIND: &str = "trial";
+/// The BOINC batch of every trial workunit, used by nothing else: results go to `results/7301`.
+/// The server's scripts name it too, and boinc/project/test_config.py checks that they agree.
+pub const BATCH: u32 = 7301;
 /// The unit's request in the BOINC slot.
 pub const JOB_FILE: &str = "trial.json";
 pub const RESULT_FILE: &str = "result.json";

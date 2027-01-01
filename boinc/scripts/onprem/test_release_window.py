@@ -4,10 +4,12 @@ import io
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("release_window", HERE / "release-window.py")
@@ -231,6 +233,22 @@ class OutcomesTests(unittest.TestCase):
     def test_summary(self):
         doc = avo.summary([(1, 1, 3), (3, 0, 1), (1, 2, 1), (6, 0, 2)], 138, 100)
         self.assertEqual((doc["valid"], doc["invalid"], doc["client_errors"], doc["validate_errors"]), (3, 1, 1, 2))
+
+    def test_trials_do_not_count_for_or_against_a_version(self):
+        # A new model that fails in a trial (batch 7301) must not hold a released version again.
+        with patch.object(avo.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            run.return_value.stdout = ""
+            self.assertEqual(avo.main(["--mysql-defaults-file", "x", "--database", "db", "--app-version-id", "7",
+                                       "--since", "100"]), 0)
+        sql = run.call_args.args[0][-1]
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+CREATE TABLE result (app_version_id INTEGER, batch INTEGER, received_time INTEGER, server_state INTEGER,
+ outcome INTEGER, validate_state INTEGER);
+INSERT INTO result VALUES (7, 1, 100, 5, 1, 1), (7, 0, 100, 5, 3, 0), (7, 7301, 100, 5, 3, 0),
+ (7, 7301, 100, 5, 1, 1), (8, 1, 100, 5, 1, 1), (7, 1, 99, 5, 1, 1);
+""")
+            self.assertEqual(sorted(db.execute(sql)), [(1, 1, 1), (3, 0, 1)])
 
     def test_argument_checks(self):
         self.assertEqual(avo.main(["--mysql-defaults-file", "x", "--database", "a;b", "--app-version-id", "1",

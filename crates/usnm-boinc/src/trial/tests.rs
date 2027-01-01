@@ -31,7 +31,7 @@ impl Site {
             "project/bin",
             "project/download",
             "project/templates",
-            "results/1",
+            "project/results/7301",
         ] {
             std::fs::create_dir_all(site.path(sub)).unwrap();
         }
@@ -115,7 +115,7 @@ impl Site {
         let out = self.path("out");
         let summary = collect::run(&collect::Options {
             root: self.path(campaign),
-            spool: self.path("results/1"),
+            project: self.path("project"),
             out: out.clone(),
         })
         .unwrap();
@@ -171,7 +171,11 @@ impl Site {
             (TEXTS_FILE, texts),
             (LAYOUTS_FILE, layouts),
         ] {
-            std::fs::write(self.path(&format!("results/1/{wu}__file_{name}")), bytes).unwrap();
+            std::fs::write(
+                self.path(&format!("project/results/7301/{wu}__file_{name}")),
+                bytes,
+            )
+            .unwrap();
         }
     }
 }
@@ -283,7 +287,7 @@ async fn units_are_pinned_and_none_is_submitted_twice() {
     for (args, page) in created.iter().zip(&c.pages) {
         for pair in [
             "--appname usnm_ocr",
-            "--batch 1",
+            "--batch 7301",
             "--app_version_num 116",
             "--min_quorum 1",
             "--target_nresults 1",
@@ -482,12 +486,20 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
     }
     let one = Campaign::load(&site.path("one")).unwrap();
     let two = Campaign::load(&site.path("two")).unwrap();
-    // Another campaign's result, and a version checkout's page.
+    // A whole result of page 5 in another batch's directory isn't a trial's.
+    site.return_page(&one, 5, "eng");
+    std::fs::create_dir_all(site.path("project/results/1")).unwrap();
+    for name in [RESULT_FILE, TEXTS_FILE, LAYOUTS_FILE] {
+        let name = format!("{}__file_{name}", one.pages[4].workunit);
+        let at = |batch: u32| site.path(&format!("project/results/{batch}/{name}"));
+        std::fs::rename(at(7301), at(1)).unwrap();
+    }
+    // Another campaign's result, and a page of production's.
     site.return_page(&two, 5, "eng");
     let checkout = format!("usnm_{}", "c".repeat(64));
     for name in ["result.json", "text.txt", "layout.xml"] {
         std::fs::write(
-            site.path(&format!("results/1/{checkout}__file_{name}")),
+            site.path(&format!("project/results/7301/{checkout}__file_{name}")),
             "x",
         )
         .unwrap();
@@ -497,7 +509,7 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
     // Page 3 has the whole result of page 1.
     let spool = |page: usize, name: &str| {
         site.path(&format!(
-            "results/1/{}__file_{name}",
+            "project/results/7301/{}__file_{name}",
             one.pages[page - 1].workunit
         ))
     };
@@ -505,7 +517,10 @@ async fn collect_reads_its_own_campaign_and_says_what_became_of_every_page() {
         std::fs::copy(spool(1, name), spool(3, name)).unwrap();
     }
     std::fs::write(
-        site.path(&format!("results/1/{}_error", one.pages[3].workunit)),
+        site.path(&format!(
+            "project/results/7301/{}_error",
+            one.pages[3].workunit
+        )),
         "",
     )
     .unwrap();
@@ -614,7 +629,7 @@ async fn the_command_line_takes_scans_from_several_directories() {
     assert_eq!(created.len(), 2);
     assert!(created.iter().all(|args| has(args, "--priority -2")));
     run(format!(
-        "trial collect --root {dir}/one --spool {dir}/results/1 --out {dir}/out"
+        "trial collect --root {dir}/one --project {dir}/project --out {dir}/out"
     ))
     .await
     .unwrap();
@@ -650,7 +665,7 @@ async fn production_collect_refuses_a_trial() {
     ] {
         let refused = crate::trust::collect(
             &site.path(root),
-            &site.path("results/1"),
+            &site.path("project/results/7301"),
             id,
             &trust,
             Some(7),

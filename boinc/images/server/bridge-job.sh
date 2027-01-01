@@ -25,7 +25,7 @@
 #                               [TRIAL_SCANS=<directory>[:<directory>...]] (where the campaign's
 #                               scan paths start, default USNM_KEPT_SCANS or
 #                               /project/handoff-scans; only read)
-#   BRIDGE_STEP=trial-collect   TRIAL_SPOOL=<assimilator results directory>, writes <campaign>/out
+#   BRIDGE_STEP=trial-collect   reads results/7301, the trials' own batch; writes <campaign>/out
 #
 # The gold check (#462, docs/boinc/server/gold-check.md#gold-check), under $SHARE_DIR/gold/<GOLD_CAMPAIGN> (one
 # campaign per bundle and engine build; same name rule as ASSESS_CAMPAIGN). Copy the bundle tar
@@ -603,7 +603,7 @@ case "$step" in
       --results "$ASSESS/out/results.jsonl" --crash "$ASSESS/out/crash.jsonl" > "$ASSESS/out/tables.md"
     exit 0 ;;
   trial-collect)
-    exec usnm-boinc trial collect --root "$TRIAL" --spool "${TRIAL_SPOOL:?set TRIAL_SPOOL}" --out "$TRIAL/out" ;;
+    exec usnm-boinc trial collect --root "$TRIAL" --project "$PROJ" --out "$TRIAL/out" ;;
   surya-benchmark-stage)
     [[ "${SURYA_BENCHMARK_SHA256:-}" =~ ^[a-f0-9]{64}$ ]] || fail "SURYA_BENCHMARK_SHA256 must pin inputs.json"
     exec usnm-boinc surya benchmark-stage --manifest "$SHARE_DIR/surya-inputs/$SURYA_CAMPAIGN/inputs.json" \

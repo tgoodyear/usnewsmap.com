@@ -31,6 +31,31 @@ class DaemonConfig(unittest.TestCase):
         submit = (root.parents[1] / "crates/usnm-boinc/src/submit.rs").read_text()
         self.assertIn("pub const LINE_BATCH: u32 = 1621;", submit)
 
+    def test_trials_have_a_batch_of_their_own(self):
+        # docs/boinc/apps/trial-models.md. usnm-boinc puts every trial in this batch, and each
+        # script that counts or sends production's work names the same number.
+        root = Path(__file__).resolve().parents[2]
+        contract = (root / "crates/usnm-ocr-contract/src/trial.rs").read_text()
+        batch = re.search(r"^pub const BATCH: u32 = (\d+);$", contract, re.M)[1]
+        for name, text in (
+            ("boinc/scripts/patch-server-apple-gpu.py", "wu->batch == {};"),
+            ("boinc/scripts/feed_collect.py", "w.batch<>{}"),
+            ("boinc/images/server/batch-inventory.py", "TRIAL_BATCH = {}\n"),
+            ("boinc/images/server/patch-status-trials.py", "and batch<>{}'"),
+            ("boinc/images/server/app-version-outcomes.py", "AND batch <> {} "),
+        ):
+            self.assertIn(text.format(batch), (root / name).read_text(), name)
+        # No plan class serves a range of batches with this one in it.
+        for plan in ET.parse(Path(__file__).parent / "plan_class_spec.xml").findall("plan_class"):
+            low, high = plan.findtext("min_batch"), plan.findtext("max_batch")
+            if low is not None or high is not None:
+                self.assertFalse(int(low or 0) <= int(batch) <= int(high or 2**31), plan.findtext("name"))
+        # Nor is it any other kind of work's batch.
+        others = [n for path in (root / "crates/usnm-boinc/src").rglob("*.rs")
+                  for n in re.findall(r"BATCH: \w+ = (\d+);", path.read_text())]
+        self.assertIn("1621", others)
+        self.assertNotIn(batch, others)
+
     def test_intel_pilot_has_distinct_eligibility_and_assigned_dispatch(self):
         root = Path(__file__).parent
         config = ET.parse(root / "config.xml.template")

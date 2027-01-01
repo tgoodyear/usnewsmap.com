@@ -313,8 +313,9 @@ fn trial_steps_run_only_the_trial_commands() {
         )
     );
     assert_eq!(
-        run("trial-collect", &[campaign, ("TRIAL_SPOOL", "/results/1")]).unwrap(),
-        "trial collect --root /share/trial/one --spool /results/1 --out /share/trial/one/out\n"
+        run("trial-collect", &[campaign]).unwrap(),
+        "trial collect --root /share/trial/one --project /nonexistent/proj \
+         --out /share/trial/one/out\n"
     );
     for (step, env, says) in [
         ("trial-submit", vec![version, free], "TRIAL_CAMPAIGN"),
@@ -338,7 +339,7 @@ fn trial_steps_run_only_the_trial_commands() {
             vec![campaign, version, free, ("TRIAL_TARGET_HOST", "0")],
             "TRIAL_TARGET_HOST",
         ),
-        ("trial-collect", vec![campaign], "TRIAL_SPOOL"),
+        ("trial-collect", vec![], "TRIAL_CAMPAIGN"),
         ("trial-other", vec![campaign], "JOB_ID"),
     ] {
         let said = run(step, &env).unwrap_err();

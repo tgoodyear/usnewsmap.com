@@ -1,24 +1,26 @@
 //! Copy a campaign's results out of the spool of stock `batch_collect_assimilator`
 //! (`<workunit>__file_<open name>`), for study only.
 //!
-//! The spool also holds version checkouts and other campaigns, so only the names of this
-//! campaign's own units are looked for. Writes to `--out`:
+//! It reads the trials' own batch directory, `results/7301`, and no other. That one also holds other
+//! campaigns, so only the names of this campaign's own units are looked for. Writes to `--out`:
 //!
 //! - `<doc id>/<model>.txt` and `<doc id>/<model>.xml` for each reading, `eng` being the control
 //! - `index.jsonl`: one line for every page of the campaign, whatever became of it
 use super::campaign::{unit_dir, Campaign, Page};
 use crate::{atomic, read};
+use anyhow::ensure;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use usnm_ocr_contract::trial::{
-    max_layouts, max_texts, Job, Outcome, Result as TrialResult, LAYOUTS_FILE, MAX_RESULT,
+    max_layouts, max_texts, Job, Outcome, Result as TrialResult, BATCH, LAYOUTS_FILE, MAX_RESULT,
     RESULT_FILE, TEXTS_FILE,
 };
 
 #[derive(Debug, Clone)]
 pub struct Options {
     pub root: PathBuf,
-    pub spool: PathBuf,
+    /// The BOINC project, whose `results/7301` is the spool.
+    pub project: PathBuf,
     pub out: PathBuf,
 }
 
@@ -36,6 +38,11 @@ pub struct Summary {
     pub pending: usize,
     /// Never submitted, or uncertain.
     pub not_submitted: usize,
+}
+
+/// Where BOINC's assimilator puts the trials' results. It makes the directory with the first one.
+pub(super) fn spool(project: &Path) -> PathBuf {
+    project.join("results").join(BATCH.to_string())
 }
 
 /// A page's result, checked against its job.
@@ -97,15 +104,21 @@ fn write(out: &Path, page: &Page, got: &Got, summary: &mut Summary) -> anyhow::R
 
 pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     let campaign = Campaign::load(&opts.root)?;
+    ensure!(
+        opts.project.join("results").is_dir(),
+        "--project has no results directory: {}",
+        opts.project.display()
+    );
+    let spool = spool(&opts.project);
     let mut summary = Summary::default();
     let mut index = String::new();
     for page in &campaign.pages {
         let unit = unit_dir(&opts.root, &page.doc_id);
         let wu = &page.workunit;
-        let file = |name: &str| opts.spool.join(format!("{wu}__file_{name}"));
+        let file = |name: &str| spool.join(format!("{wu}__file_{name}"));
         let gave_up = ["error", "no_output_files"]
             .into_iter()
-            .find(|e| opts.spool.join(format!("{wu}_{e}")).exists());
+            .find(|e| spool.join(format!("{wu}_{e}")).exists());
         let (status, detail) = if let Some(why) = gave_up {
             summary.failed += 1;
             ("failed", json!({ "reason": why }))

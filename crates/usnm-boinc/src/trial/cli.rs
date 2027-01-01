@@ -39,7 +39,7 @@ pub enum TrialCommands {
         #[arg(long, default_value_t = 100)]
         max_pages: usize,
     },
-    /// Submit staged units with stock create_work, one result each, in batch 1.
+    /// Submit staged units with stock create_work, one result each, in the trials' own batch.
     Submit {
         #[arg(long)]
         root: PathBuf,
@@ -67,8 +67,9 @@ pub enum TrialCommands {
     Collect {
         #[arg(long)]
         root: PathBuf,
+        /// The BOINC project. Its results/7301, the trials' own batch, is the spool.
         #[arg(long)]
-        spool: PathBuf,
+        project: PathBuf,
         #[arg(long)]
         out: PathBuf,
     },
@@ -137,8 +138,8 @@ pub async fn run(command: TrialCommands) -> anyhow::Result<()> {
                 s.skipped.len()
             );
         }
-        TrialCommands::Collect { root, spool, out } => {
-            let s = x::collect::run(&x::collect::Options { root, spool, out })?;
+        TrialCommands::Collect { root, project, out } => {
+            let s = x::collect::run(&x::collect::Options { root, project, out })?;
             eprintln!("{s:?}");
         }
     }
