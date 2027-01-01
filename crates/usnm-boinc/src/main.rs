@@ -64,9 +64,10 @@ enum Commands {
     PsuStage(job::PsuStageArgs),
     /// Reconcile an uncertain submission after checking the server for its workunit name.
     Reconcile(job::ReconcileArgs),
-    /// Settle the uncertain submissions an inventory names by looking each workunit's name up in
-    /// BOINC's database, once their submit can't be running any more. Prints one JSON line for
-    /// each; changes the journals only with --apply (docs/boinc/server/batch-scheduler.md).
+    /// Mark the uncertain submissions an inventory names as submitted when BOINC's database has
+    /// their workunit. One whose workunit is missing is left until a person names it with
+    /// --absent. Prints one JSON line for each; changes the journals only with --apply
+    /// (docs/boinc/server/batch-scheduler.md).
     SettleSubmitting(settle::SettleArgs),
     /// Read stock batch_collect_assimilator's spool and publish native ALTO/Parquet: one job
     /// (--root, --spool, --job), or a group of jobs in one process (--jobs).

@@ -45,12 +45,12 @@ up. An advisory lock serializes bridge processes sharing that directory.
   journals replay the exact existing rows and reserve only still-fresh pages.
   The original request time is retained at native microsecond precision.
 - Before `create_work`, submission records `submitting`. After an error or crash
-  the job is not submitted again until BOINC's database has shown that its
-  workunit was never made. With the controller, the `batch-inventory` step looks
-  that up and settles the job
-  ([A submit that stopped part way](batch-scheduler.md#a-submit-that-stopped-part-way-1698)).
-  For a job it leaves, inspect BOINC for `usnm_JOB_ID`. Only after verifying
-  whether it exists, run `reconcile --root DIR --job ID --found present` (mark
+  the job is not submitted again until a person has checked that its workunit
+  was never made. With the controller, the `batch-inventory` step marks the job
+  submitted if the workunit exists, and leaves it otherwise
+  ([A submit that stopped part way](batch-scheduler.md#a-submit-that-stopped-part-way-1698)
+  lists the checks and the command). Without it, inspect BOINC for
+  `usnm_JOB_ID`. Only after verifying whether it exists, run `reconcile --root DIR --job ID --found present` (mark
   submitted) or `--found absent` (permit submission again).
 - The importer snapshots the first accepted bytes before external publication.
   Fixed object names and byte comparisons recover a lost upload response or a

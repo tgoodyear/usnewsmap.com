@@ -150,8 +150,8 @@ line that has the class. The server keeps it in the note it writes for the page.
 - **Reconciliation.** An uncertain bundle submission leaves every member `submitting`, and
   the controller stops as it does for a page. `usnm-boinc status` names the bundle's
   workunit. Reconciling any member reconciles all of them; `--found absent` also takes them
-  out of the bundle. The bridge's `batch-inventory` step does the same by itself when
-  the database gives a clear answer
+  out of the bundle. The bridge's `batch-inventory` step marks them submitted by itself when
+  the database has the bundle's workunit
   ([A submit that stopped part way](../server/batch-scheduler.md#a-submit-that-stopped-part-way-1698)).
 - **Validation.** `sample_trivial_validator` and `batch_collect_assimilator` are unchanged.
   Per-page validation is the hand-off `collect`'s, as before.

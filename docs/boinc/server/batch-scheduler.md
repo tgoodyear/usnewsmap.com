@@ -694,28 +694,42 @@ The Tesseract page deadline (`engine.timeout_secs`, export `--timeout-secs`) def
 
 ### A submit that stopped part way (#1698)
 
-A submit writes `submitting` to a job's journal on the BOINC server before it runs `create_work`. If it stops before it can write the end, nobody knows from the journal whether the workunit was made, and no plan takes new work while such a job is open. The bridge's `batch-inventory` step settles it. Once the inventory is written, `usnm-boinc settle-submitting` looks at the jobs the inventory lists as `submitting`, and asks the BOINC database for their workunit by its unique name (`usnm_<job id>`, or `usnm_ocrb_<bundle id>` for a bundle). That name is fixed before `create_work` runs. The next inventory then has the settled stage, and the controller goes on by itself.
+A submit writes `submitting` to a job's journal on the BOINC server before it runs `create_work`. If it stops before it can write the end, nobody knows from the journal whether the workunit was made, and no plan takes new work while such a job is open. The workunit's unique name (`usnm_<job id>`, or `usnm_ocrb_<bundle id>` for a bundle) is fixed before `create_work` runs, so the BOINC database can be asked for it.
 
-| Found                                                                   | The job becomes                                              |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------ |
-| The workunit exists                                                     | `submitted`, and is collected as any other                   |
-| No workunit, and the last write of the journal is 1 hour to 14 days ago | `reserved`, out of its bundle, and can be submitted again    |
-| Anything else (the list below), or the database can't be read           | nothing changes, and the step prints the workunit and reason |
+**If the workunit exists, the bridge settles the job by itself.** The `batch-inventory` step runs `usnm-boinc settle-submitting` once the inventory is written. Each job the inventory lists as `submitting` and whose workunit the database has becomes `submitted`, and is collected as any other. The next inventory has the new stage, and the controller goes on. The command takes the hand-off root's lock, which a submit holds, and waits until an hour after the last write of the journal. If the lock is held, it changes nothing in that run.
 
-It never acts while a submit could still make the workunit:
+**Everything else is left for a person.** The step prints one JSON line for each workunit, with `event` `boinc_uncertain_submit`, `action` (`submitted` or `left`), the jobs and the reason:
 
-- It takes the hand-off root's lock, which a submit holds from before it writes `submitting` until `create_work` has ended. If the lock is held, it changes nothing in that run. It reads the journals again under the lock.
-- It waits until an hour after the last write of the journal. The controllers stop a submit step after 35 minutes at most.
+| Reason in the line                                                           | What to do                                                                                                                                                                                                             |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No workunit                                                                  | [Check that it was never made](#a-missing-workunit), then run the step `settle-absent`                                                                                                                                 |
+| No workunit, but it was made (output, or what its bundle's other pages show) | Find out what became of the workunit and its output first. `settle-absent` refuses such a job                                                                                                                          |
+| The submit stopped before it set `max_error_results` to 0                    | A workunit for one host is made with 1, and its first error would then leave it open for good. Set it to 0 in the database, and `transition_time` to now. The next inventory step then settles the jobs                |
+| The workunit exists for one host, but was never assigned to it               | `create_work` writes the two one after the other, and without the second no computer is given the work. Cancel the workunit, then run `reconcile` with `BRIDGE_FOUND=present`, so that the page is collected as failed |
+| A retry's submit                                                             | It also holds a native reservation. Check BOINC, then use the bridge step `reconcile` (`BRIDGE_FOUND=present` or `absent`)                                                                                             |
+| The bundle's page list or a journal can't be read, or can't be written       | Repair the file. The other workunits are settled all the same, and after a failed write the command ends with an error, which the bridge logs                                                                          |
 
-These are left for a person, who checks BOINC and uses the bridge step `reconcile` (`BRIDGE_FOUND=present` or `absent`):
+`USNM_SETTLE_SUBMITTING` in the BOINC host's `bridge.env` is the switch: unset or `1` applies, `preview` prints `would be submitted` and changes nothing, `0` skips the step. Any other value is logged and skips the step. If the step fails, the bridge logs it and the inventory is sent as usual.
 
-- There is no workunit, but the journal is 14 days old or older. `db_purge` deletes finished workunits after 30 days, so an old one may have existed.
-- There is no workunit, but the job has output, or another page of its bundle is past `submitting`.
-- The workunit was made for one host and was never assigned to it. `create_work` writes the two one after the other, and without the second no computer is given the work.
-- The job is a retry, whose submit also holds a native reservation.
-- The bundle's page list can't be read.
+#### A missing workunit
 
-Each workunit gives one JSON line in the step's log, with `event` `boinc_uncertain_submit`, `action` (`submitted`, `reserved` or `left`), the jobs, the age and the reason. `USNM_SETTLE_SUBMITTING` in the BOINC host's `bridge.env` is the switch: unset or `1` applies, `preview` prints `would be submitted` or `would be reserved` and changes nothing, `0` skips the step. Any other value is logged and skips the step. If the step fails, the bridge logs it and the inventory is sent as usual.
+A missing name does not prove that the workunit was never made, and a page submitted twice is read twice. The command can't see the following, so check it first:
+
+1. **No `create_work` is still running**, and no bridge step that submits. If a submit is killed, its `create_work` can go on without the lock.
+2. **The database was not restored or [failed over](db-replica.md#failover) since the submit.** Either can lose the last rows, and a computer may already have the task. If one happened, leave the job `submitting` until that is ruled out.
+3. **There is no partial output.** The inventory knows only complete output. Look in the project's `results` directories for any file whose name starts with the workunit's name.
+4. **The submit is under 14 days old.** `db_purge` deletes finished workunits after 30 days. The journal has no submit time, so the command uses the `stamp` in it, which is when the job was prepared, before the submit. It refuses a job that was prepared 14 days ago or earlier, or whose stamp can't be read.
+
+Then name the workunit, as root on the BOINC host. The first command only says what it would do:
+
+```sh
+usnm-boinc-step --env prod --target bridge --step settle-absent --wait-mins 15 \
+  --var ABSENT_WORKUNIT=usnm_<job id>
+# Put its jobs back to reserved, out of their bundle, so that they can be submitted again:
+… --var ABSENT_APPLY=1
+```
+
+It settles that workunit alone, and takes an inventory of its own first. It refuses with an error when a step holds the lock, the journal was written less than an hour ago, the workunit exists, a job has output, another page of the bundle is past `submitting` or was taken out of that bundle, or the job is a retry.
 
 ### A single page that runs past the Tesseract limit (#2518)
 
@@ -857,8 +871,8 @@ Nothing settled is ever discarded: another plan's published or scope-held journa
 **The 25 Nov native-feed-8 page** (`sn82014138/1860-03-21/ed-1/seq-3`) is the reached-BOINC case: a reserved root with a bridge journal, from a plan retired without a timer. Settle it by letting native-feed-8 collect it:
 
 1. On the BOINC host, read the job's bridge journal: `jq -r .stage /srv/usnm-boinc/project/handoff/jobs/<job id>/record.json` (the job id is in `boinc_batch_ownership_conflict`'s journal, or `archive_history.py reconcile`'s dry run under `skipped.reserved_with_bridge_journal`).
-2. If it is `submitting` (an uncertain submission), the `batch-inventory` step settles it after an hour ([A submit that stopped part way](#a-submit-that-stopped-part-way-1698)). If the step's log says it was left, check BOINC for workunit `usnm_<job id>` (`usnm-boinc status`) and record what you find with the bridge step `reconcile` (`BRIDGE_FOUND=present` or `absent`), as for any uncertain submission.
-3. With every plan running, start one tick of the plan by hand with its flags file and `--drain`: `systemctl start usnm-boinc-priority-controller@native-feed-8.service` (its unit reads `boinc-priority-controller.native-feed-8.flags`; add `--drain` there first if it isn't). A `submitted` job is collected when its result is in; `absent` puts the job back to `reserved`, which the draining tick never submits, and `reconcile --kind unsubmitted` then gives it back.
+2. If it is `submitting` (an uncertain submission), the `batch-inventory` step marks it `submitted` after an hour if its workunit exists. If the step's log says it was left, follow [A submit that stopped part way](#a-submit-that-stopped-part-way-1698).
+3. With every plan running, start one tick of the plan by hand with its flags file and `--drain`: `systemctl start usnm-boinc-priority-controller@native-feed-8.service` (its unit reads `boinc-priority-controller.native-feed-8.flags`; add `--drain` there first if it isn't). A `submitted` job is collected when its result is in; `settle-absent` puts the job back to `reserved`, which the draining tick never submits, and `reconcile --kind unsubmitted` then gives it back.
 4. Check the live plans' next ticks: `ownership_conflicts` 0, `settled_elsewhere` (or the page exported by its claimant).
 
 The usual cause is a draining plan's stranded page ([above](#drain-without-changing-the-allocation)). `boinc/scripts/archive_history.py reconcile` gives the draining plan's stranded claimed pages back, by kind (`--kind`, repeatable; all three by default):

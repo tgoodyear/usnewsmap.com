@@ -1170,6 +1170,34 @@ pub(crate) mod native_tests {
         assert_eq!(stage(&s, &ids[0]), Stage::Submitted);
     }
 
+    /// A native unit's submit that stops in `create_work`: the page, which is left `submitting`,
+    /// and the `--max_error_results` the unit was made with.
+    pub(crate) async fn stopped() -> (Server, String, String) {
+        let (s, ids) = Server::new(&[1]);
+        let trust = trust(&s.root, &[13]);
+        std::fs::write(s.project.join("config.xml"), ASSIGNMENT).unwrap();
+        publish(&s, "1.0", &job(1).engine.image);
+        s.tool(true);
+        submit_native(
+            &s.root,
+            &s.project,
+            &ids[0],
+            None,
+            Some(13),
+            &trust,
+            &builds(),
+            &[100],
+        )
+        .await
+        .unwrap_err();
+        let calls = s.calls();
+        assert_eq!(calls.len(), 1);
+        let mut args = calls[0].split(' ');
+        args.find(|arg| *arg == "--max_error_results").unwrap();
+        let created_with = args.next().unwrap().to_owned();
+        (s, ids[0].clone(), created_with)
+    }
+
     #[tokio::test]
     async fn a_job_that_was_given_up_gets_no_native_unit() {
         let (s, ids) = Server::new(&[1]);

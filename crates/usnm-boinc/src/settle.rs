@@ -1,8 +1,8 @@
 //! Settling uncertain submits (docs/boinc/server/batch-scheduler.md). A bridge that stops between
 //! `submitting` and the end of `create_work` leaves jobs that stop every plan's new work. Their
-//! workunit's name was fixed before `create_work` ran, so once no submit can still be running the
-//! BOINC database says whether the workunit exists. A job is changed only on clear evidence; any
-//! other is left as it is and named in the output.
+//! workunit's name was fixed before `create_work` ran. If the BOINC database has that name, the
+//! submit went through and the jobs become `submitted`. A missing name is no proof that there
+//! never was a workunit, so the jobs are left until a person who has checked names the workunit.
 use crate::{bundle::submit::bundle_dir, load, recall, submit, Lock, LockHeld, Record, Stage};
 use anyhow::{bail, ensure, Context};
 use serde::Deserialize;
@@ -21,8 +21,8 @@ use usnm_ocr_contract::boinc::{
 /// root's lock all along, which a settle takes too.
 const SETTLE_AFTER: Duration = Duration::from_secs(60 * 60);
 
-/// Past this a missing workunit proves nothing: `db_purge` deletes finished ones after 30 days
-/// (`boinc/project/config.xml.template`), so it may have existed.
+/// A submit this old may have made a workunit that is gone: `db_purge` deletes finished ones after
+/// 30 days (`boinc/project/config.xml.template`).
 const ABSENT_BEFORE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 #[derive(Debug, clap::Args)]
@@ -36,6 +36,10 @@ pub struct SettleArgs {
     pub inventory: PathBuf,
     #[command(flatten)]
     pub database: recall::Database,
+    /// Settle only this workunit, as one that was never made, so its jobs can be submitted again.
+    /// Check first what batch-scheduler.md lists: a missing workunit is no proof by itself.
+    #[arg(long)]
+    pub absent: Option<String>,
     /// Change the journals. Without it the command only prints what it would do.
     #[arg(long)]
     pub apply: bool,
@@ -57,7 +61,8 @@ struct InventoryJob {
 struct Unit {
     /// Its jobs that are `submitting`.
     uncertain: Vec<Record>,
-    /// Another of its jobs is past `submitting`, or has output.
+    /// Another of its jobs is past `submitting` or was taken out of the bundle, or one has
+    /// output, so the workunit was made.
     seen: bool,
     /// Since the last write of any of its uncertain jobs' journals.
     age: Duration,
@@ -69,12 +74,7 @@ struct Found {
     transitioner_flags: u32,
     results: u64,
     assignments: u64,
-}
-
-enum Verdict {
-    Present,
-    Absent,
-    Unclear(&'static str),
+    max_error_results: u32,
 }
 
 pub async fn settle(args: SettleArgs) -> anyhow::Result<()> {
@@ -102,12 +102,12 @@ where
         .filter(|(_, job)| job.stage == Stage::Submitting)
         .map(|(id, _)| id.as_str())
         .collect();
-    if named.is_empty() {
+    if named.is_empty() && args.absent.is_none() {
         return Ok(());
     }
     // A submit holds this from before it writes `submitting` until `create_work` has ended.
     let _lock = match Lock::take(&args.root) {
-        Err(error) if error.is::<LockHeld>() => {
+        Err(error) if error.is::<LockHeld>() && args.absent.is_none() => {
             print(serde_json::json!({
                 "event": "boinc_uncertain_submits_skipped", "jobs": named.len(),
                 "reason": "another step, maybe the submit, is at work in the hand-off root",
@@ -116,18 +116,37 @@ where
         }
         taken => taken?,
     };
+    if let Some(name) = &args.absent {
+        return settle_absent(args, name, &named, &inventory.jobs, query, now, print).await;
+    }
+    let mut left = |workunit: Option<&str>, jobs: &[&str], reason: String| {
+        print(serde_json::json!({
+            "event": "boinc_uncertain_submit", "action": "left", "workunit": workunit,
+            "jobs": jobs, "reason": reason,
+        }));
+    };
     let mut units = BTreeMap::new();
+    let mut gathered = BTreeSet::new();
     for id in named {
         // Under the lock, since the inventory may be older than the submit's last write.
-        match unit(&args.root, id, &inventory.jobs, now) {
-            Ok(None) => {}
-            Ok(Some((name, unit))) => {
+        let record = match submitting(&args.root, id) {
+            Ok(Some(record)) => record,
+            Ok(None) => continue,
+            Err(error) => {
+                left(None, &[id], format!("{error:#}"));
+                continue;
+            }
+        };
+        let name = record.workunit();
+        // A bundle is gathered with its first page, whatever came of it.
+        if !gathered.insert(name.clone()) {
+            continue;
+        }
+        match unit(&args.root, record, &inventory.jobs, now) {
+            Ok(unit) => {
                 units.insert(name, unit);
             }
-            Err(error) => print(serde_json::json!({
-                "event": "boinc_uncertain_submit", "action": "left", "job": id,
-                "reason": format!("{error:#}"),
-            })),
+            Err(error) => left(Some(&name), &[id], format!("{error:#}")),
         }
     }
     let due: Vec<&String> = units
@@ -139,67 +158,135 @@ where
     for names in due.chunks(recall::NAMES_PER_QUERY) {
         found.extend(rows(&query(units_sql(names)?).await?, names)?);
     }
+    let mut failed = None;
     for (name, unit) in &mut units {
-        let (action, reason) = match verdict(unit, found.get(name)) {
-            Verdict::Unclear(reason) => ("left", reason),
-            known => {
-                let present = matches!(known, Verdict::Present);
-                if args.apply {
-                    submit::record_outcome(&args.root, &mut unit.uncertain, present)
-                        .with_context(|| format!("settling {name}"))?;
+        let (action, reason) = match why_left(unit, found.get(name)) {
+            Some(reason) => ("left", reason.to_owned()),
+            None if !args.apply => ("would be submitted", EXISTS.to_owned()),
+            None => match submit::record_outcome(&args.root, &mut unit.uncertain, true) {
+                Ok(()) => ("submitted", EXISTS.to_owned()),
+                // The other units don't depend on this one's journals.
+                Err(error) => {
+                    let reason = format!("the journal could not be written: {error:#}");
+                    failed.get_or_insert(error.context(format!("settling {name}")));
+                    ("left", reason)
                 }
-                let action = match (args.apply, present) {
-                    (true, true) => "submitted",
-                    (true, false) => "reserved",
-                    (false, true) => "would be submitted",
-                    (false, false) => "would be reserved",
-                };
-                let reason = if present {
-                    "the workunit exists"
-                } else {
-                    "the workunit was never created"
-                };
-                (action, reason)
-            }
+            },
         };
-        print(serde_json::json!({
-            "event": "boinc_uncertain_submit", "action": action, "workunit": name,
-            "jobs": unit.uncertain.iter().map(|r| &r.job.id).collect::<Vec<_>>(),
-            "age_secs": unit.age.as_secs(), "reason": reason,
-        }));
+        print(line(name, unit, action, &reason));
     }
+    failed.map_or(Ok(()), Err)
+}
+
+const EXISTS: &str = "the workunit exists";
+
+fn line(name: &str, unit: &Unit, action: &str, reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "event": "boinc_uncertain_submit", "action": action, "workunit": name,
+        "jobs": unit.uncertain.iter().map(|r| &r.job.id).collect::<Vec<_>>(),
+        "age_secs": unit.age.as_secs(), "reason": reason,
+    })
+}
+
+/// Puts the jobs of workunit `name` back to `reserved`, on the word of a person who has checked
+/// that it was never made. Whatever speaks against that is an error, and nothing changes.
+async fn settle_absent<Q>(
+    args: &SettleArgs,
+    name: &str,
+    named: &BTreeSet<&str>,
+    inventory: &BTreeMap<String, InventoryJob>,
+    query: Q,
+    now: SystemTime,
+    mut print: impl FnMut(serde_json::Value),
+) -> anyhow::Result<()>
+where
+    Q: AsyncFn(String) -> anyhow::Result<String>,
+{
+    let mut record = None;
+    for id in named {
+        // Another job's unreadable journal is not this one's.
+        record = submitting(&args.root, id).ok().flatten();
+        if record.as_ref().is_some_and(|r| r.workunit() == name) {
+            break;
+        }
+        record = None;
+    }
+    let record = record.with_context(|| {
+        format!("no readable journal that the inventory lists as submitting names {name}")
+    })?;
+    let mut unit = unit(&args.root, record, inventory, now)?;
+    ensure!(
+        unit.age >= SETTLE_AFTER,
+        "{name} is left: its submit may still be running"
+    );
+    for record in &unit.uncertain {
+        let age = since_prepared(record, now)
+            .with_context(|| format!("{name} is left: the age of its submit is not known"))?;
+        ensure!(
+            age < ABSENT_BEFORE,
+            "{name} is left: job {} was prepared {} days ago, and a finished workunit may have \
+             been purged since",
+            record.job.id,
+            age.as_secs() / (24 * 60 * 60)
+        );
+    }
+    ensure!(
+        !unit.seen,
+        "{name} is left: one of its jobs is past submitting, was taken out of this bundle, or \
+         has output"
+    );
+    let asked = name.to_owned();
+    let names = [&asked];
+    ensure!(
+        rows(&query(units_sql(&names)?).await?, &names)?.is_empty(),
+        "{name} is left: the workunit exists"
+    );
+    let action = if args.apply {
+        submit::record_outcome(&args.root, &mut unit.uncertain, false)
+            .with_context(|| format!("settling {name}"))?;
+        "reserved"
+    } else {
+        "would be reserved"
+    };
+    print(line(
+        name,
+        &unit,
+        action,
+        "no workunit has this name, and a person says that it was never made",
+    ));
     Ok(())
 }
 
-/// The workunit job `id` was being submitted in, or nothing if the job is no longer `submitting`.
+/// Job `id`'s journal, or nothing if it is no longer `submitting`.
+fn submitting(root: &Path, id: &str) -> anyhow::Result<Option<Record>> {
+    ensure!(boinc::is_sha256(id), "invalid job id");
+    Ok(Some(load(root, id)?).filter(|record| record.stage == Stage::Submitting))
+}
+
+/// The workunit `record` was being submitted in.
 fn unit(
     root: &Path,
-    id: &str,
+    record: Record,
     inventory: &BTreeMap<String, InventoryJob>,
     now: SystemTime,
-) -> anyhow::Result<Option<(String, Unit)>> {
-    ensure!(boinc::is_sha256(id), "invalid job id");
-    let record = load(root, id)?;
-    if record.stage != Stage::Submitting {
-        return Ok(None);
-    }
+) -> anyhow::Result<Unit> {
     ensure!(
         record.retry.is_none(),
         "a retry's submit also holds a native reservation; reconcile it by hand"
     );
-    let name = record.workunit();
-    let members = match &record.bundle {
-        None => vec![record],
-        Some(bundle) => members(root, bundle, id)?,
+    let (members, was_member) = match &record.bundle {
+        None => (vec![record], false),
+        Some(bundle) => members(root, bundle, &record.job.id)?,
     };
     let has_output = |r: &Record| {
         inventory
             .get(&r.job.id)
             .is_some_and(|job| job.spool.is_some())
     };
-    let seen = members
-        .iter()
-        .any(|r| r.stage != Stage::Submitting || has_output(r));
+    let seen = was_member
+        || members
+            .iter()
+            .any(|r| r.stage != Stage::Submitting || has_output(r));
     let uncertain: Vec<Record> = members
         .into_iter()
         .filter(|r| r.stage == Stage::Submitting)
@@ -208,19 +295,17 @@ fn unit(
     for record in &uncertain {
         age = age.min(since_written(root, &record.job.id, now)?);
     }
-    Ok(Some((
-        name,
-        Unit {
-            uncertain,
-            seen,
-            age,
-        },
-    )))
+    Ok(Unit {
+        uncertain,
+        seen,
+        age,
+    })
 }
 
-/// The jobs whose journal names `bundle`. The bundle's own file, which is written before the
+/// The jobs whose journal names `bundle`, and whether another was taken out of it again, which
+/// only happens once its workunit has come back. The bundle's own file, which is written before the
 /// first of them, lists all its pages, so the other journals need no look.
-fn members(root: &Path, bundle: &str, id: &str) -> anyhow::Result<Vec<Record>> {
+fn members(root: &Path, bundle: &str, id: &str) -> anyhow::Result<(Vec<Record>, bool)> {
     let held: Bundle = serde_json::from_slice(
         &crate::read(&bundle_dir(root, bundle)?.join(JOB_FILE), MAX_JSON)
             .context("reading the bundle's page list")?,
@@ -232,14 +317,30 @@ fn members(root: &Path, bundle: &str, id: &str) -> anyhow::Result<Vec<Record>> {
         "the bundle's page list is another bundle's"
     );
     let mut members = vec![];
+    let mut was_member = false;
     for page in &held.pages {
         let record = load(root, &page.job.id)?;
         // A stop while the pages were being marked leaves the rest reserved, in no bundle.
         if record.bundle.as_deref() == Some(bundle) {
             members.push(record);
+        } else {
+            was_member |= [&record.left_bundle, &record.unbundled]
+                .into_iter()
+                .any(|left| left.as_deref() == Some(bundle));
         }
     }
-    Ok(members)
+    Ok((members, was_member))
+}
+
+/// The time since the job was prepared. Its stamp is set then and never changes, also when a
+/// restore writes the journal again. The submit came later, so it is no older than this.
+fn since_prepared(record: &Record, now: SystemTime) -> anyhow::Result<Duration> {
+    let prepared = chrono::NaiveDateTime::parse_from_str(&record.stamp, "%Y%m%dT%H%M%S%6fZ")
+        .with_context(|| format!("job {} has no usable stamp", record.job.id))?
+        .and_utc();
+    now.duration_since(prepared.into())
+        .ok()
+        .with_context(|| format!("job {}'s stamp is in the future", record.job.id))
 }
 
 /// The time since the journal's file was last written or put in place. The change time counts
@@ -277,8 +378,8 @@ fn units_sql(names: &[&String]) -> anyhow::Result<String> {
     Ok(format!(
         "SELECT w.name, w.transitioner_flags, \
          (SELECT COUNT(*) FROM result r WHERE r.workunitid=w.id), \
-         (SELECT COUNT(*) FROM assignment a WHERE a.workunitid=w.id) \
-         FROM workunit w WHERE w.name IN ({names}); SELECT '{END}'"
+         (SELECT COUNT(*) FROM assignment a WHERE a.workunitid=w.id), \
+         w.max_error_results FROM workunit w WHERE w.name IN ({names}); SELECT '{END}'"
     ))
 }
 
@@ -288,7 +389,8 @@ fn rows(out: &str, names: &[&String]) -> anyhow::Result<BTreeMap<String, Found>>
     let mut found = BTreeMap::new();
     for line in lines {
         let columns: Vec<&str> = line.split('\t').collect();
-        let [name, transitioner_flags, results, assignments] = columns[..] else {
+        let [name, transitioner_flags, results, assignments, max_error_results] = columns[..]
+        else {
             bail!("unexpected workunit row");
         };
         ensure!(
@@ -299,6 +401,7 @@ fn rows(out: &str, names: &[&String]) -> anyhow::Result<BTreeMap<String, Found>>
             transitioner_flags: transitioner_flags.parse()?,
             results: results.parse()?,
             assignments: assignments.parse()?,
+            max_error_results: max_error_results.parse()?,
         };
         ensure!(
             found.insert(name.to_owned(), row).is_none(),
@@ -308,9 +411,10 @@ fn rows(out: &str, names: &[&String]) -> anyhow::Result<BTreeMap<String, Found>>
     Ok(found)
 }
 
-fn verdict(unit: &Unit, found: Option<&Found>) -> Verdict {
+/// Why a unit is left as it is, or nothing if its workunit exists and can be collected.
+fn why_left(unit: &Unit, found: Option<&Found>) -> Option<&'static str> {
     if unit.age < SETTLE_AFTER {
-        return Verdict::Unclear("its submit may still be running");
+        return Some("its submit may still be running");
     }
     match found {
         // `create_work --target_host` inserts the workunit, which gets no results by itself, and
@@ -318,16 +422,24 @@ fn verdict(unit: &Unit, found: Option<&Found>) -> Verdict {
         Some(found)
             if found.transitioner_flags != 0 && found.results == 0 && found.assignments == 0 =>
         {
-            Verdict::Unclear("the workunit exists for one host, but was never assigned to it")
+            Some("the workunit exists for one host, but was never assigned to it")
         }
-        Some(_) => Verdict::Present,
-        None if unit.seen => {
-            Verdict::Unclear("no workunit, but one of its jobs is past submitting or has output")
-        }
-        None if unit.age >= ABSENT_BEFORE => {
-            Verdict::Unclear("no workunit, but a finished one may have been purged since")
-        }
-        None => Verdict::Absent,
+        // Only a unit for one host is made with 1, and the bridge sets it to 0 after
+        // `create_work`. With 1 its first error would leave it open for good (#1919).
+        Some(found) if found.max_error_results == 1 => Some(
+            "the workunit exists, but the submit stopped before it set max_error_results to 0; \
+             set it, and the next run settles the workunit",
+        ),
+        Some(_) => None,
+        None if unit.seen => Some(
+            "no workunit, but it was made: one of its jobs is past submitting, was taken out of \
+             this bundle, or has output",
+        ),
+        None => Some(
+            "no workunit: a person checks that no create_work is still running, that the database \
+             was not restored or failed over since the submit, that there is no partial output \
+             and that the submit is under 14 days old, and then settles it with --absent",
+        ),
     }
 }
 
@@ -347,6 +459,7 @@ mod tests {
             record.stage = Stage::Submitting;
             record.error = Some("submission uncertain".into());
             crate::save(&s.root, &record).unwrap();
+            prepared(&s, id, HOUR);
         }
         (s, ids)
     }
@@ -360,6 +473,9 @@ mod tests {
             .unwrap_err();
         let name = load(&s.root, &ids[0]).unwrap().workunit();
         assert!(name.starts_with("usnm_ocrb_"));
+        for id in &ids {
+            prepared(&s, id, HOUR);
+        }
         (s, ids, name)
     }
 
@@ -400,133 +516,305 @@ mod tests {
         load(&s.root, id).unwrap().stage
     }
 
-    /// Settles with the inventory of the journals as they are, `age` after they were written.
-    /// `spooled` has output, and the database has `rows`.
-    async fn run(
-        s: &Server,
-        spooled: &[&str],
-        rows: &[(&str, &str)],
+    /// One run over the journals as they are.
+    struct Run<'a> {
+        /// The jobs that have output.
+        spooled: &'a [&'a str],
+        /// The database's workunits: the name, and the other columns.
+        rows: &'a [(&'a str, &'a str)],
+        /// How long after the journals were written it is.
         age: Duration,
+        absent: Option<&'a str>,
         apply: bool,
-    ) -> anyhow::Result<Vec<Value>> {
-        let mut jobs = serde_json::Map::new();
-        for record in crate::records(&s.root).unwrap() {
-            let id = record.job.id;
-            let spool = spooled.contains(&id.as_str()).then_some("/results/0");
-            jobs.insert(id, json!({"stage": record.stage, "spool": spool}));
-        }
-        let inventory = s.root.join("inventory.json");
-        std::fs::write(&inventory, json!({"v": 1, "jobs": jobs}).to_string()).unwrap();
-        let args = SettleArgs {
-            root: s.root.clone(),
-            inventory,
-            database: recall::Database {
-                mysql_defaults_file: "unused".into(),
-                mysql_ca_file: "unused".into(),
-                database: "unused".into(),
-            },
-            apply,
-        };
-        let query = async |sql: String| {
-            // The lock a submit needs is held while the database is asked.
-            assert!(Lock::take(&s.root).is_err());
-            let mut out = String::new();
-            for (name, columns) in rows {
-                if sql.contains(&format!("'{name}'")) {
-                    out += &format!("{name}\t{columns}\n");
-                }
+        /// A job whose journal can't be written.
+        stuck: Option<&'a str>,
+    }
+
+    const RUN: Run = Run {
+        spooled: &[],
+        rows: &[],
+        age: Duration::from_secs(2 * 60 * 60),
+        absent: None,
+        apply: true,
+        stuck: None,
+    };
+
+    impl Run<'_> {
+        /// What the run printed, and how it ended.
+        async fn on(self, s: &Server) -> (Vec<Value>, anyhow::Result<()>) {
+            let mut jobs = serde_json::Map::new();
+            for record in crate::records(&s.root).unwrap() {
+                let id = record.job.id;
+                let spool = self.spooled.contains(&id.as_str()).then_some("/results/0");
+                jobs.insert(id, json!({"stage": record.stage, "spool": spool}));
             }
-            Ok(out + END + "\n")
-        };
-        let mut lines = vec![];
-        // The journals were written a moment ago, so the clock is moved and not the files.
-        let now = SystemTime::now() + age;
-        settle_with(&args, query, now, |line| lines.push(line)).await?;
-        Ok(lines)
+            let inventory = s.root.join("inventory.json");
+            std::fs::write(&inventory, json!({"v": 1, "jobs": jobs}).to_string()).unwrap();
+            let args = SettleArgs {
+                root: s.root.clone(),
+                inventory,
+                database: recall::Database {
+                    mysql_defaults_file: "unused".into(),
+                    mysql_ca_file: "unused".into(),
+                    database: "unused".into(),
+                },
+                absent: self.absent.map(str::to_owned),
+                apply: self.apply,
+            };
+            let query = async |sql: String| {
+                // The lock a submit needs is held while the database is asked.
+                assert!(Lock::take(&s.root).is_err());
+                if let Some(id) = self.stuck {
+                    // A file can't be renamed onto a directory.
+                    let journal = s.root.join("jobs").join(id).join("record.json");
+                    std::fs::remove_file(&journal).unwrap();
+                    std::fs::create_dir(&journal).unwrap();
+                }
+                let mut out = String::new();
+                for (name, columns) in self.rows {
+                    if sql.contains(&format!("'{name}'")) {
+                        out += &format!("{name}\t{columns}\n");
+                    }
+                }
+                Ok(out + END + "\n")
+            };
+            let mut lines = vec![];
+            // The journals were written a moment ago, so the clock is moved and not the files.
+            let now = SystemTime::now() + self.age;
+            let ended = settle_with(&args, query, now, |line| lines.push(line)).await;
+            (lines, ended)
+        }
+
+        /// The lines of a run that ends well.
+        async fn lines(self, s: &Server) -> Vec<Value> {
+            let (lines, ended) = self.on(s).await;
+            ended.unwrap();
+            lines
+        }
+
+        /// The error of a run that settles and prints nothing.
+        async fn refused(self, s: &Server) -> String {
+            let (lines, ended) = self.on(s).await;
+            assert!(lines.is_empty(), "{lines:?}");
+            format!("{:#}", ended.unwrap_err())
+        }
+    }
+
+    /// The name of the workunit of job `id` alone.
+    fn wu(id: &str) -> String {
+        format!("usnm_{id}")
+    }
+
+    /// Writes job `id`'s journal as if it had been prepared `ago`.
+    fn prepared(s: &Server, id: &str, ago: Duration) {
+        let mut record = load(&s.root, id).unwrap();
+        let at: chrono::DateTime<chrono::Utc> = (SystemTime::now() - ago).into();
+        record.stamp = at.format("%Y%m%dT%H%M%S%6fZ").to_string();
+        crate::save(&s.root, &record).unwrap();
     }
 
     #[tokio::test]
-    async fn the_workunits_name_settles_both_ways() {
+    async fn only_a_workunit_that_exists_is_settled_by_itself() {
         let (s, ids) = single();
-        let name = format!("usnm_{}", ids[0]);
-        let lines = run(&s, &[], &[(&name, "0\t0\t0")], HOUR * 2, true)
-            .await
-            .unwrap();
+        let name = wu(&ids[0]);
+        let run = Run {
+            rows: &[(&name, "0\t0\t0\t3")],
+            ..RUN
+        };
+        let lines = run.lines(&s).await;
         assert_eq!(lines.len(), 2);
-        assert_eq!(stage(&s, &ids[0]), Stage::Submitted);
-        assert_eq!(stage(&s, &ids[1]), Stage::Reserved);
-        for id in &ids {
-            assert_eq!(load(&s.root, id).unwrap().error, None);
-        }
-        // Nothing is left to look at, so the next run asks nothing.
-        assert!(run(&s, &[], &[], HOUR * 2, true).await.unwrap().is_empty());
+        let record = load(&s.root, &ids[0]).unwrap();
+        assert_eq!((record.stage, record.error), (Stage::Submitted, None));
+        // The missing one is left, and the line says what to check.
+        let missing = lines.iter().find(|l| l["jobs"] == json!([ids[1]])).unwrap();
+        assert_eq!(missing["action"], "left");
+        assert!(missing["reason"].as_str().unwrap().contains("--absent"));
+        let record = load(&s.root, &ids[1]).unwrap();
+        assert_eq!(record.stage, Stage::Submitting);
+        assert!(record.error.is_some());
     }
 
     #[tokio::test]
     async fn a_preview_changes_nothing() {
         let (s, ids) = single();
-        let lines = run(&s, &[], &[], HOUR * 2, false).await.unwrap();
-        assert_eq!(lines[0]["action"], "would be reserved");
-        assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
+        let name = wu(&ids[0]);
+        let rows = [(name.as_str(), "0\t0\t0\t3")];
+        for (rows, absent, action) in [
+            (&rows[..], None, "would be submitted"),
+            (&[], Some(name.as_str()), "would be reserved"),
+        ] {
+            let run = Run {
+                rows,
+                absent,
+                apply: false,
+                ..RUN
+            };
+            let lines = run.lines(&s).await;
+            assert!(lines.iter().any(|l| l["action"] == action), "{lines:?}");
+            assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
+        }
     }
 
     #[tokio::test]
     async fn a_recent_submit_is_left() {
         let (s, ids) = single();
-        let lines = run(&s, &[], &[], HOUR / 2, true).await.unwrap();
-        assert_eq!(lines[0]["action"], "left");
+        let name = wu(&ids[0]);
+        let run = Run {
+            rows: &[(&name, "0\t0\t0\t3")],
+            age: HOUR / 2,
+            ..RUN
+        };
+        assert_eq!(run.lines(&s).await[0]["action"], "left");
+        // Also when a copy has put an old journal back: the clock starts again.
+        let path = s.root.join("jobs").join(&ids[0]).join("record.json");
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - HOUR * 5).unwrap();
+        let run = Run {
+            absent: Some(&name),
+            age: HOUR / 2,
+            ..RUN
+        };
+        assert!(run.refused(&s).await.contains("may still be running"));
         assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
     }
 
     #[tokio::test]
     async fn a_running_submit_is_left() {
         let (s, ids) = single();
-        let submit = Lock::take(&s.root).unwrap();
-        let lines = run(&s, &[], &[], HOUR * 2, true).await.unwrap();
+        let name = wu(&ids[0]);
+        let _submit = Lock::take(&s.root).unwrap();
+        let rows = [(name.as_str(), "0\t0\t0\t3")];
+        let lines = Run { rows: &rows, ..RUN }.lines(&s).await;
         assert_eq!(lines[0]["event"], "boinc_uncertain_submits_skipped");
-        assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
-        drop(submit);
-        run(&s, &[], &[], HOUR * 2, true).await.unwrap();
-        assert_eq!(stage(&s, &ids[0]), Stage::Reserved);
-    }
-
-    #[tokio::test]
-    async fn an_old_copy_of_a_journal_is_not_old_evidence() {
-        let (s, ids) = single();
-        let path = s.root.join("jobs").join(&ids[0]).join("record.json");
-        let file = std::fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(SystemTime::now() - HOUR * 5).unwrap();
-        run(&s, &[], &[], HOUR / 2, true).await.unwrap();
+        // A person is told with an error.
+        let run = Run {
+            absent: Some(&name),
+            ..RUN
+        };
+        run.refused(&s).await;
         assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
     }
 
     #[tokio::test]
-    async fn a_missing_workunit_is_not_always_proof() {
+    async fn a_person_settles_one_missing_workunit() {
         let (s, ids) = single();
-        // Output without a workunit, and a submit old enough for db_purge.
-        for (spooled, age) in [(vec![ids[0].as_str()], HOUR * 2), (vec![], HOUR * 24 * 15)] {
-            run(&s, &spooled, &[], age, true).await.unwrap();
-            assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
+        let name = wu(&ids[0]);
+        let run = Run {
+            absent: Some(&name),
+            ..RUN
+        };
+        let lines = run.lines(&s).await;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["action"], "reserved");
+        let record = load(&s.root, &ids[0]).unwrap();
+        assert_eq!((record.stage, record.error), (Stage::Reserved, None));
+        assert_eq!(stage(&s, &ids[1]), Stage::Submitting);
+        // It is no longer uncertain, and so is a name nobody was submitting.
+        for absent in [name, wu(&"a".repeat(64))] {
+            let run = Run {
+                absent: Some(&absent),
+                ..RUN
+            };
+            assert!(run.refused(&s).await.contains("no readable journal"));
         }
-        // A workunit that is there is proof at any age.
-        let name = format!("usnm_{}", ids[0]);
-        run(&s, &[], &[(&name, "0\t1\t0")], HOUR * 24 * 15, true)
-            .await
-            .unwrap();
-        assert_eq!(stage(&s, &ids[0]), Stage::Submitted);
+    }
+
+    #[tokio::test]
+    async fn a_person_is_refused_when_the_workunit_may_have_been_made() {
+        let (s, ids) = single();
+        let name = wu(&ids[0]);
+        let absent = Some(name.as_str());
+        let run = Run {
+            absent,
+            rows: &[(&name, "0\t0\t0\t3")],
+            ..RUN
+        };
+        assert!(run.refused(&s).await.contains("the workunit exists"));
+        let run = Run {
+            absent,
+            spooled: &[&ids[0]],
+            ..RUN
+        };
+        assert!(run.refused(&s).await.contains("has output"));
+        // The journal was written a moment ago, as a restore would, but the job is 15 days old.
+        prepared(&s, &ids[0], HOUR * 24 * 15);
+        assert!(Run { absent, ..RUN }.refused(&s).await.contains("purged"));
+        // No usable stamp, or one in the future, says nothing of the age.
+        prepared(&s, &ids[0], Duration::ZERO);
+        let mut record = load(&s.root, &ids[0]).unwrap();
+        for stamp in ["s", "29990101T000000000000Z"] {
+            record.stamp = stamp.into();
+            crate::save(&s.root, &record).unwrap();
+            assert!(Run { absent, ..RUN }
+                .refused(&s)
+                .await
+                .contains("not known"));
+        }
+        assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
+        prepared(&s, &ids[0], HOUR * 24 * 13);
+        Run { absent, ..RUN }.lines(&s).await;
+        assert_eq!(stage(&s, &ids[0]), Stage::Reserved);
     }
 
     #[tokio::test]
     async fn a_half_made_targeted_workunit_is_left() {
         let (s, ids) = single();
-        let names: Vec<String> = ids.iter().map(|id| format!("usnm_{id}")).collect();
+        let names = [wu(&ids[0]), wu(&ids[1])];
         let rows = [
-            (names[0].as_str(), "2\t0\t0"),
-            (names[1].as_str(), "2\t0\t1"),
+            (names[0].as_str(), "2\t0\t0\t0"),
+            (names[1].as_str(), "2\t0\t1\t0"),
         ];
-        run(&s, &[], &rows, HOUR * 2, true).await.unwrap();
+        Run { rows: &rows, ..RUN }.lines(&s).await;
         assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
         assert_eq!(stage(&s, &ids[1]), Stage::Submitted);
+    }
+
+    #[tokio::test]
+    async fn a_native_workunit_that_cannot_fail_for_good_is_left() {
+        // The submit stops in create_work, so the bridge never gets to its UPDATE.
+        let (s, id, created_with) = crate::submit::native_tests::stopped().await;
+        assert_eq!(created_with, "1");
+        assert_eq!(stage(&s, &id), Stage::Submitting);
+        let name = wu(&id);
+        let row = format!("2\t0\t1\t{created_with}");
+        let rows = [(name.as_str(), row.as_str())];
+        let lines = Run { rows: &rows, ..RUN }.lines(&s).await;
+        assert_eq!(lines[0]["action"], "left");
+        assert!(lines[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("max_error_results to 0"));
+        assert_eq!(stage(&s, &id), Stage::Submitting);
+        // Once it is set, the next run settles it.
+        let rows = [(name.as_str(), "2\t0\t1\t0")];
+        Run { rows: &rows, ..RUN }.lines(&s).await;
+        assert_eq!(stage(&s, &id), Stage::Submitted);
+    }
+
+    #[tokio::test]
+    async fn a_journal_that_cannot_be_written_does_not_stop_the_others() {
+        let (s, mut ids) = single();
+        ids.sort();
+        let names = [wu(&ids[0]), wu(&ids[1])];
+        let rows = [
+            (names[0].as_str(), "0\t0\t0\t3"),
+            (names[1].as_str(), "0\t0\t0\t3"),
+        ];
+        let run = Run {
+            rows: &rows,
+            stuck: Some(&ids[0]),
+            ..RUN
+        };
+        let (lines, ended) = run.on(&s).await;
+        let actions: Vec<_> = lines.iter().map(|l| l["action"].clone()).collect();
+        assert_eq!(actions, ["left", "submitted"]);
+        assert!(lines[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not be written"));
+        assert_eq!(stage(&s, &ids[1]), Stage::Submitted);
+        let error = format!("{:#}", ended.unwrap_err());
+        assert!(error.contains(&names[0]), "{error}");
     }
 
     #[tokio::test]
@@ -534,22 +822,35 @@ mod tests {
         let (s, ids) = single();
         let retry = retried(load(&s.root, &ids[0]).unwrap());
         crate::save(&s.root, &retry).unwrap();
-        let lines = run(&s, &[], &[], HOUR * 2, true).await.unwrap();
-        let line = lines.iter().find(|l| l["job"] == json!(retry.job.id));
+        let names = [retry.workunit(), wu(&ids[1])];
+        let rows = [
+            (names[0].as_str(), "0\t0\t0\t3"),
+            (names[1].as_str(), "0\t0\t0\t3"),
+        ];
+        let lines = Run { rows: &rows, ..RUN }.lines(&s).await;
+        let line = lines.iter().find(|l| l["workunit"] == json!(names[0]));
         assert_eq!(line.unwrap()["action"], "left");
+        let run = Run {
+            absent: Some(&names[0]),
+            ..RUN
+        };
+        assert!(run.refused(&s).await.contains("native reservation"));
         assert_eq!(stage(&s, &retry.job.id), Stage::Submitting);
         // An ordinary page in the same run is settled.
-        assert_eq!(stage(&s, &ids[1]), Stage::Reserved);
+        assert_eq!(stage(&s, &ids[1]), Stage::Submitted);
     }
 
     #[tokio::test]
     async fn a_bundle_settles_as_one() {
         for present in [true, false] {
             let (s, ids, name) = bundled().await;
-            let rows = [(name.as_str(), "0\t0\t0")];
-            let rows = if present { &rows[..] } else { &[] };
-            let lines = run(&s, &[], rows, HOUR * 2, true).await.unwrap();
-            assert_eq!(lines.len(), 1, "one line for the bundle");
+            let rows = [(name.as_str(), "0\t0\t0\t3")];
+            let run = Run {
+                rows: if present { &rows } else { &[] },
+                absent: (!present).then_some(&name),
+                ..RUN
+            };
+            assert_eq!(run.lines(&s).await.len(), 1, "one line for the bundle");
             for id in &ids {
                 let record = load(&s.root, id).unwrap();
                 assert_eq!(record.bundle.is_some(), present);
@@ -571,29 +872,51 @@ mod tests {
         second.stage = Stage::Reserved;
         second.bundle = None;
         crate::save(&s.root, &second).unwrap();
-        run(&s, &[], &[], HOUR * 2, true).await.unwrap();
+        let absent = Some(name.as_str());
+        Run { absent, ..RUN }.lines(&s).await;
         assert_eq!(stage(&s, &ids[0]), Stage::Reserved);
 
-        // After it: a page already marked submitted says that the workunit was made.
-        let (s, ids, _) = bundled().await;
-        let mut second = load(&s.root, &ids[1]).unwrap();
-        second.stage = Stage::Submitted;
-        crate::save(&s.root, &second).unwrap();
-        run(&s, &[], &[], HOUR * 2, true).await.unwrap();
-        assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
-        run(&s, &[], &[(&name, "0\t1\t0")], HOUR * 2, true)
-            .await
-            .unwrap();
-        assert_eq!(stage(&s, &ids[0]), Stage::Submitted);
+        // After it: a page already marked submitted says that the workunit was made, and so does
+        // one that has left the bundle since.
+        for left in ["marked", "left_bundle", "unbundled"] {
+            let (s, ids, name) = bundled().await;
+            let mut second = load(&s.root, &ids[1]).unwrap();
+            second.stage = Stage::Submitted;
+            if left != "marked" {
+                second.stage = Stage::Reserved;
+                let bundle = second.bundle.take();
+                if left == "unbundled" {
+                    second.unbundled = bundle;
+                } else {
+                    second.left_bundle = bundle;
+                }
+            }
+            crate::save(&s.root, &second).unwrap();
+            let lines = RUN.lines(&s).await;
+            assert!(lines[0]["reason"].as_str().unwrap().contains("was made"));
+            let absent = Some(name.as_str());
+            assert!(Run { absent, ..RUN }
+                .refused(&s)
+                .await
+                .contains("was taken out"));
+            assert_eq!(stage(&s, &ids[0]), Stage::Submitting, "{left}");
+            let rows = [(name.as_str(), "0\t1\t0\t3")];
+            Run { rows: &rows, ..RUN }.lines(&s).await;
+            assert_eq!(stage(&s, &ids[0]), Stage::Submitted);
+            assert_eq!(stage(&s, &ids[1]), second.stage);
+        }
     }
 
     #[tokio::test]
     async fn a_bundle_without_its_page_list_is_left() {
-        let (s, ids, _) = bundled().await;
+        let (s, ids, name) = bundled().await;
         let bundle = load(&s.root, &ids[0]).unwrap().bundle.unwrap();
         std::fs::remove_file(bundle_dir(&s.root, &bundle).unwrap().join(JOB_FILE)).unwrap();
-        let lines = run(&s, &[], &[], HOUR * 2, true).await.unwrap();
-        assert!(lines.iter().all(|l| l["action"] == "left"));
+        let lines = RUN.lines(&s).await;
+        // Its pages' list is looked for once, not once for each page.
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["action"], "left");
+        assert_eq!(lines[0]["workunit"], json!(name));
         assert_eq!(stage(&s, &ids[0]), Stage::Submitting);
     }
 
@@ -602,10 +925,10 @@ mod tests {
         let name = "usnm_a".to_owned();
         let names = [&name];
         assert!(rows("", &names).is_err());
-        assert!(rows("usnm_a\t0\t0\t0\n", &names).is_err());
-        assert!(rows("usnm_b\t0\t0\t0\nend\n", &names).is_err());
-        assert!(rows("usnm_a\t0\t0\nend\n", &names).is_err());
-        assert_eq!(rows("usnm_a\t0\t0\t0\nend\n", &names).unwrap().len(), 1);
+        assert!(rows("usnm_a\t0\t0\t0\t3\n", &names).is_err());
+        assert!(rows("usnm_b\t0\t0\t0\t3\nend\n", &names).is_err());
+        assert!(rows("usnm_a\t0\t0\t0\nend\n", &names).is_err());
+        assert_eq!(rows("usnm_a\t0\t0\t0\t3\nend\n", &names).unwrap().len(), 1);
         assert!(rows("end\n", &names).unwrap().is_empty());
     }
 }
